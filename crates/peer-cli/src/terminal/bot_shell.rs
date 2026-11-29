@@ -72,6 +72,40 @@ enum BotCardAction {
     Command(String),
 }
 
+fn memory_policy_lines(
+    policy: &peer_project_agent::memory::policy::EffectiveMemoryPolicy,
+) -> Vec<String> {
+    let state = |flag: Option<bool>| match flag {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unknown",
+    };
+    let mut lines = vec![
+        format!("Memory v{}", policy.policy_epoch),
+        format!(
+            "Global {} · Project {} · Curate {} · Learn {}",
+            state(policy.global_enabled),
+            state(policy.project_enabled),
+            state(policy.raw_auto_curate),
+            state(policy.raw_learn_preferences),
+        ),
+        format!(
+            "Effective use {} · collect {} · curate {} · learn {}",
+            state(Some(policy.use_memory)),
+            state(Some(policy.collect_episodes)),
+            state(Some(policy.auto_curate)),
+            state(Some(policy.learn_preferences)),
+        ),
+    ];
+    lines.extend(
+        policy
+            .reason_codes
+            .iter()
+            .map(|reason| (*reason).to_owned()),
+    );
+    lines
+}
+
 fn is_transient_nav_command(raw: &str) -> bool {
     matches!(
         parse_project_command(raw),
@@ -193,6 +227,7 @@ struct BotShellState<'a> {
     lease_banner: Option<String>,
     messages: Vec<BotMessageView>,
     tasks: Vec<BotTaskRow>,
+    memory_policy: Vec<String>,
     memories: Vec<String>,
     objectives: Vec<String>,
     cards: Vec<BotCardRow>,
@@ -312,6 +347,7 @@ impl<'a> BotShellState<'a> {
             lease_banner: None,
             messages: Vec::new(),
             tasks: Vec::new(),
+            memory_policy: Vec::new(),
             memories: Vec::new(),
             objectives: Vec::new(),
             cards: Vec::new(),
@@ -914,15 +950,18 @@ impl<'a> BotShellState<'a> {
         // Memories & Objectives (lazy-loaded when their subview is open)
         if self.screen == BotScreen::Memory {
             let policy = self.host.memory_policy(&ws_id);
-            self.memories = vec![crate::bots::format_memory_policy(&policy)];
-            self.memories.extend(
+            self.memory_policy = memory_policy_lines(&policy);
+            self.memories = if policy.allows_legacy_read() {
                 self.host
                     .memory()
                     .visible_search_items(Some(&ws_id))
                     .into_iter()
                     .take(50)
-                    .map(|m| format!("[{}/{}] {}", m.scope, m.kind, m.text)),
-            );
+                    .map(|m| format!("[{}/{}] {}", m.scope, m.kind, m.text))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         }
         let all_objectives = self.host.objectives().list(&ws_id).unwrap_or_default();
         let active_objectives_count = all_objectives
@@ -2160,6 +2199,7 @@ impl<'a> BotShellState<'a> {
                     messages: &self.messages,
                     live_activity: live_activity.as_deref(),
                     tasks: &self.tasks,
+                    memory_policy: &self.memory_policy,
                     memories: &self.memories,
                     objectives: &self.objectives,
                     cards: &self.cards,

@@ -124,33 +124,6 @@ impl MemoryPolicyCommand {
     }
 }
 
-pub(crate) fn format_memory_policy(
-    policy: &peer_project_agent::memory::policy::EffectiveMemoryPolicy,
-) -> String {
-    let state = |flag: Option<bool>| match flag {
-        Some(true) => "on",
-        Some(false) => "off",
-        None => "unknown",
-    };
-    format!(
-        "Memory v{} · Global {} · Project {} · Curate {} · Learn {} · Effective {} / {} / {} / {}{}",
-        policy.policy_epoch,
-        state(policy.global_enabled),
-        state(policy.project_enabled),
-        state(policy.raw_auto_curate),
-        state(policy.raw_learn_preferences),
-        state(Some(policy.use_memory)),
-        state(Some(policy.collect_episodes)),
-        state(Some(policy.auto_curate)),
-        state(Some(policy.learn_preferences)),
-        if policy.reason_codes.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", policy.reason_codes.join(", "))
-        },
-    )
-}
-
 async fn daemon_policy(home: &Path, command: &MemoryPolicyCommand) -> io::Result<Option<Value>> {
     let connected = tokio::time::timeout(
         DAEMON_QUERY_TIMEOUT,
