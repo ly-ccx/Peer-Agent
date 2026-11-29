@@ -63,6 +63,7 @@ import { createEvidenceDeliveryProjection, createScopedExternalEvidenceReader } 
 import { readProjectInstructionLines } from './project-instruction-lines.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
 import { createWorkPanelGitStatus } from './work-panel-git-status.mjs';
+import { createBotGitService } from './bot-git-service.mjs';
 import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
 import { createProjectObjectivesService } from './project-objectives-service.mjs';
 import { createProjectMemoryIpcRegistrations } from '../ipc/register-project-memory-ipc.mjs';
@@ -946,9 +947,16 @@ export function registerDesktopProjectAgent({
       return dialog.showSaveDialog(parent, options);
     },
   });
+  const resolveBotWorkspaceRoot = workspaceId => {
+    const workspace = registry.get(workspaceId);
+    if (!workspace) return undefined;
+    const profile = profileStore.read(workspace.workspaceId);
+    return profile && profile.status !== 'archived' ? workspace.realPath : undefined;
+  };
   return [
     ...createProjectAgentIpcRegistrations({ projectAgent,
-      readGitStatus: createWorkPanelGitStatus({ resolveWorkspacePath: workspaceId => registry.get(workspaceId)?.path }),
+      readGitStatus: createWorkPanelGitStatus({ resolveWorkspacePath: resolveBotWorkspaceRoot, scopeToWorkspace: true }),
+      botGit: createBotGitService({ resolveWorkspaceRoot: resolveBotWorkspaceRoot }),
     }),
     ...createProjectMemoryIpcRegistrations({ memory }),
     ...createProjectObjectivesIpcRegistrations({ objectives }),

@@ -16,6 +16,7 @@ import { taskCancellationFocus } from '../state/taskCancellationFocus';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
+import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { verdictStrip } from './verdictStrip';
@@ -506,6 +507,9 @@ export function TaskWorkspaceView({
           </div>
         </header>
 
+        <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
+          i18n={i18n} onOpen={() => openInspectorTab('coordination')} />
+
         {/* Contextual 1-line notices (only shown for actionable states: approval / question / failure / feedback) */}
         {pendingApproval ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
@@ -656,7 +660,8 @@ export function TaskWorkspaceView({
         hasReadReport={Boolean(reportRead.detail)}
         context={context}
         botName={profile.displayName}
-        initialTab={inspectorTab}
+        tab={inspectorTab}
+        onTabChange={setInspectorTab}
         i18n={i18n}
         triggerRef={inspectorTriggerRef}
         onClose={onCloseInspector}

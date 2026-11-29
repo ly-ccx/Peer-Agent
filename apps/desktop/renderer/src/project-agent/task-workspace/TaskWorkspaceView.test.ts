@@ -40,6 +40,7 @@ test('task workspace places current plan above the conversation and hides earlie
     '../state/taskCancellationFocus': {},
     '../conversation/ComposerTouchBar': { ComposerTouchBar: 'composer' },
     '../drawer/ConversationScene': { ConversationSceneDrawer: 'conversation' },
+    './TaskBranchLineage': { TaskBranchLineage: 'branch-lineage' },
     './TaskEvidenceInspector': { TaskEvidenceInspector: 'inspector' },
     './TaskWorkingPlanStrip': { TaskWorkingPlanStrip: 'working-plan' },
     './verdictStrip': {},

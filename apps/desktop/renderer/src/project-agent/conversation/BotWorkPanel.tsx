@@ -158,7 +158,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
             <BotWorkMaterials materials={materials.references} i18n={i18n} onOpenTask={actions.onOpenTask} />
             {!materials.references.length ? <p className="bot-work-panel-note">{i18n.t('projectAgent.workPanel.emptyReferences')}</p> : null}
           </details>
-          {git.status ? <BotWorkGitSection key={workspaceId} {...git} i18n={i18n}
+          {git.status || git.repos?.length ? <BotWorkGitSection key={workspaceId} {...git} i18n={i18n}
             onOpen={workspacePath ? (path, kind) => leave(() => resources?.openReference({ workspaceId, path, kind }, { literalPath: true })) : undefined} /> : null}
         </div> : null}
       </div>

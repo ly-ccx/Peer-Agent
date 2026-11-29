@@ -21,6 +21,7 @@ const stubs: Record<string, string> = {
   '../state/TaskCancellation': 'export const useTaskCancellation = () => null;',
   '../conversation/ComposerTouchBar': 'export const ComposerTouchBar = () => null;',
   '../drawer/ConversationScene': 'export const ConversationSceneDrawer = () => null;',
+  './TaskBranchLineage': 'export const TaskBranchLineage = () => null;',
   './TaskEvidenceInspector': 'export const TaskEvidenceInspector = () => null;',
 };
 // Node's test runner strips .ts types but does not transform JSX. Keep the

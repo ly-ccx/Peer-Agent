@@ -21,7 +21,7 @@ async function openablePath(repoRoot, workspacePath, path) {
   } catch { return undefined; }
 }
 
-function summarize({ repositoryPath: repoRoot, records, filtersDisabled, observedAt }) {
+export function summarizeWorkPanelGit({ repositoryPath: repoRoot, records, filtersDisabled, observedAt }) {
   let branch = null, headShort = null, unborn = false, detached = false;
   let stagedCount = 0, unstagedCount = 0, untrackedCount = 0, totalEntries = 0;
   const entries = [];
@@ -57,14 +57,17 @@ function summarize({ repositoryPath: repoRoot, records, filtersDisabled, observe
     truncated: totalEntries > entries.length, totalEntries, observedAt };
 }
 
-export function createWorkPanelGitStatus({ resolveWorkspacePath,
+export function createWorkPanelGitStatus({ resolveWorkspacePath, scopeToWorkspace = false,
   read = createWorkPanelGitRead({ timeoutMs: 3000, maxBytes: 512 * 1024 }) }) {
   const pending = new Map();
 
   async function observe(path) {
-    // Desktop may observe the enclosing repo and linked-worktree metadata for a registered folder.
-    const observation = await read({ path }, { authorize: async () => {} });
-    const status = summarize(observation);
+    const observation = await read({ path }, { authorize: async observedPath => {
+      if (scopeToWorkspace && !inside(path, observedPath)) {
+        throw Object.assign(new Error('git_not_repository'), { reason: 'git_not_repository' });
+      }
+    } });
+    const status = summarizeWorkPanelGit(observation);
     status.entries = await Promise.all(status.entries.map(async entry => {
       const openPath = await openablePath(status.repoRoot, observation.workspacePath, entry.path);
       return openPath === undefined ? entry : { ...entry, openPath };

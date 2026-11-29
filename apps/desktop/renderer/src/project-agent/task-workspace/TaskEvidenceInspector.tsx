@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useRef } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
@@ -8,6 +8,7 @@ import type { TaskConversationContext, TaskConversationRequest } from '../state/
 import { TaskVerification } from '../drawer/TaskVerification';
 import { CoordinationDetails } from '../drawer/CoordinationDetails';
 import { EvidencePreview } from '../drawer/EvidencePreview';
+import { TaskBranchLineageDetails } from './TaskBranchLineage';
 
 export type InspectorTab = 'brief' | 'verdict' | 'coordination';
 
@@ -20,7 +21,8 @@ export interface TaskEvidenceInspectorProps {
   readonly hasReadReport: boolean;
   readonly context: TaskConversationContext | null;
   readonly botName: string;
-  readonly initialTab?: InspectorTab;
+  readonly tab: InspectorTab;
+  readonly onTabChange: (tab: InspectorTab) => void;
   readonly i18n: I18nRuntime;
   readonly triggerRef: React.RefObject<HTMLElement | null>;
   readonly onClose: () => void;
@@ -38,7 +40,8 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
   hasReadReport,
   context,
   botName,
-  initialTab = 'brief',
+  tab,
+  onTabChange,
   i18n,
   triggerRef,
   onClose,
@@ -55,13 +58,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
       )
     ),
   );
-  const resolvedInitialTab: InspectorTab = initialTab === 'verdict' && !hasVerification ? 'brief' : initialTab;
-  const [tab, setTab] = useState<InspectorTab>(resolvedInitialTab);
   const panelRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    if (open) setTab(resolvedInitialTab);
-  }, [resolvedInitialTab, open]);
 
   useInteractionLayer(open && overlay, {
     roots: [panelRef],
@@ -119,7 +116,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
             role="tab"
             aria-selected={activeTab === key}
             className={`bot-inspector-tab${activeTab === key ? ' is-active' : ''}`}
-            onClick={() => setTab(key)}
+            onClick={() => onTabChange(key)}
           >
             {label}
           </button>
@@ -200,6 +197,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
               onSelect={onSelectSession}
             />
             <dl className="bot-inspector-meta">
+              <TaskBranchLineageDetails binding={session.deliveryBinding} i18n={i18n} />
               <div>
                 <dt>{i18n.t('projectAgent.drawer.task.id')}</dt>
                 <dd><code>{session.sessionId}</code></dd>

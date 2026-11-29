@@ -15,6 +15,7 @@ export type PeerIconName =
   | 'arrowUpRight'
   | 'send'
   | 'arrowDown'
+  | 'arrowUp'
   | 'terminal'
   | 'hand'
   | 'shieldAlert'
@@ -25,6 +26,7 @@ export type PeerIconName =
   | 'stop'
   | 'settings'
   | 'history'
+  | 'gitBranch'
   | 'search'
   | 'repeat'
   | 'blocks'
@@ -80,6 +82,7 @@ const PATHS: Record<PeerIconName, ReactNode> = {
   // Lucide user-round (ISC); source and notice in LUCIDE-LICENSE.
   userRound: <g data-license={lucideLicense}><circle cx="12" cy="8" r="5" /><path d="M20 21a8 8 0 0 0-16 0" /></g>,
   settings: <><path d="M3 6h5m4 0h9M3 12h10m4 0h4M3 18h3m4 0h11" /><circle cx="10" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="8" cy="18" r="2" /></>,
+  gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="6" r="2" /><path d="M6 7v10m12-9a7 7 0 0 1-7 7H6" /></>,
   history: <><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2" /></>,
   search: <><circle cx="10.5" cy="10.5" r="7.5" /><path d="m16 16 5 5" /></>,
   repeat: <><path d="m17 2 4 4-4 4M3 11V8a2 2 0 0 1 2-2h16M7 22l-4-4 4-4m14-1v3a2 2 0 0 1-2 2H3" /></>,
@@ -125,6 +128,7 @@ const PATHS: Record<PeerIconName, ReactNode> = {
       <path d="m5 12 7-7 7 7" />
     </>
   ),
+  arrowUp: <path d="M12 19V5m-6 6 6-6 6 6" />,
   arrowDown: (
     <>
       <path d="M12 5v14" />

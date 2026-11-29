@@ -4,6 +4,7 @@
  */
 
 import { controlPhasesForOrigin } from './session-control.ts';
+import type { GoalDeliveryBinding } from './goal.ts';
 import type { ModelSelectionSnapshot } from './model-routing.ts';
 import {
   decideLifecycle,
@@ -79,7 +80,25 @@ export interface SessionQueueFacts {
   readonly queueReason?: 'dependencies' | 'dependency_missing' | 'dependency_failed' | 'read_slot' | 'write_slot' | 'disk_space' | 'isolation_failed' | 'resource_protection' | 'resource_recovery' | null;
 }
 
+/** Persisted delivery facts displayed by the work session. Legacy records may have only a commit. */
+export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding,
+  'targetBranch' | 'baseCommit' | 'taskBranch' | 'executionIsolation' | 'worktreePath' | 'targetWorkspacePath'>>;
+
+export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDeliveryBinding | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const facts: Record<string, string> = {};
+  for (const key of ['targetBranch', 'baseCommit', 'taskBranch', 'worktreePath', 'targetWorkspacePath']) {
+    const field = raw[key];
+    if (typeof field === 'string' && field.trim()) facts[key] = field;
+  }
+  const isolation = raw.executionIsolation;
+  if (isolation === 'worktree' || isolation === 'none') facts.executionIsolation = isolation;
+  return Object.keys(facts).length ? facts : undefined;
+}
+
 export interface WorkSessionConversationMeta extends SessionQueueFacts {
+  readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly coordination?: import('./delegation-coordination.ts').CoordinationSessionFacts;
   readonly sessionId?: string;
   readonly conversationId?: string;
@@ -101,6 +120,7 @@ export interface WorkSessionConversationMeta extends SessionQueueFacts {
 }
 
 export interface WorkSession extends SessionQueueFacts {
+  readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
   readonly executionOwnership?: ExecutionOwnership;
   readonly followUp?: import('./task-overview.ts').FollowUpProjection;
@@ -561,6 +581,7 @@ export function projectWorkSession(
     ...(conversationMeta.endedAt ? { endedAt: conversationMeta.endedAt } : {}),
     ...(conversationMeta.conversationId ? { conversationId: conversationMeta.conversationId } : {}),
     origin: conversationMeta.origin,
+    ...(conversationMeta.deliveryBinding ? { deliveryBinding: conversationMeta.deliveryBinding } : {}),
     ...(conversationMeta.resourceBlocker ? { resourceBlocker: conversationMeta.resourceBlocker } : {}),
     ...(conversationMeta.executionClaimClosure ? { executionClaimClosure: conversationMeta.executionClaimClosure } : {}),
     ...(conversationMeta.unknownOutcomePolicy ? { unknownOutcomePolicy: conversationMeta.unknownOutcomePolicy } : {}),

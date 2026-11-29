@@ -1685,6 +1685,32 @@ fn obligation_disposition_for_session(
         .map(str::to_owned)
 }
 
+fn session_delivery_binding(plan: &Value) -> Option<Value> {
+    let binding = &plan["deliveryBinding"];
+    let mut facts = Map::new();
+    for key in [
+        "targetBranch",
+        "baseCommit",
+        "taskBranch",
+        "worktreePath",
+        "targetWorkspacePath",
+    ] {
+        if opt_str(&binding[key]).is_some() {
+            facts.insert(key.to_owned(), binding[key].clone());
+        }
+    }
+    if matches!(
+        binding["executionIsolation"].as_str(),
+        Some("worktree" | "none")
+    ) {
+        facts.insert(
+            "executionIsolation".into(),
+            binding["executionIsolation"].clone(),
+        );
+    }
+    (!facts.is_empty()).then_some(Value::Object(facts))
+}
+
 fn project_session_value(
     supervisor: &SessionSupervisor,
     plan: &Value,
@@ -1770,6 +1796,9 @@ fn project_session_value(
         session.insert("conversationId".into(), json!(summary.conversation_id));
     }
     session.insert("origin".into(), origin.clone());
+    if let Some(binding) = session_delivery_binding(plan) {
+        session.insert("deliveryBinding".into(), binding);
+    }
     if let Some(epoch) = summary.follow_up_epoch {
         session.insert("followUpEpoch".into(), json!(epoch));
     }
@@ -2282,6 +2311,26 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn partial_session_delivery_binding_preserves_only_recorded_facts() {
+        let plan = json!({
+            "targetBranch": "unbound-target",
+            "deliveryBinding": {
+                "baseCommit": "15f4a144c2a2923997f1744f33629c61af2e8e05",
+                "taskBranch": null,
+                "executionIsolation": "invalid"
+            }
+        });
+        assert_eq!(
+            session_delivery_binding(&plan),
+            Some(json!({ "baseCommit": "15f4a144c2a2923997f1744f33629c61af2e8e05" }))
+        );
+        assert_eq!(
+            session_delivery_binding(&json!({ "deliveryBinding": {} })),
+            None
+        );
+    }
+
+    #[test]
     fn lifecycle_report_completion_review_and_supervision_recovery_match_contract() {
         let dir = tempdir().unwrap();
         let home = dir.path();
@@ -2355,6 +2404,14 @@ mod tests {
             "planId": "plan-rev-1",
             "conversationId": child_id,
             "title": "Review Task",
+            "deliveryBinding": {
+                "targetBranch": "PeerAgent/dev/0.1.0",
+                "baseCommit": "15f4a144c2a2923997f1744f33629c61af2e8e05",
+                "taskBranch": "feat/review",
+                "executionIsolation": "worktree",
+                "worktreePath": "/workspace/worktrees/review",
+                "targetWorkspacePath": "/workspace/Peer-Agent"
+            },
             "goal": "Implement and verify manual DoD",
             "status": "executing",
             "createdAt": "2026-11-22T01:01:00.000Z",
@@ -2447,6 +2504,8 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0]["sessionId"], "sess-rev-1");
         assert_eq!(all[0]["status"], "waiting_user");
+        assert_eq!(all[0]["deliveryBinding"], plan_review["deliveryBinding"]);
+        assert!(all[1].get("deliveryBinding").is_none());
         assert_eq!(all[0]["completionReviewRequired"], true);
         assert_eq!(all[0]["followUp"]["owner"], "user");
         assert!(all[0]["sourceRevision"].as_str().is_some());
@@ -2460,6 +2519,13 @@ mod tests {
 
         // get_session detail=report includes summary, agentSupervision & verification
         let full = get_session_projected(home, "sess-rev-1", Some("report")).unwrap();
+        assert_eq!(full["deliveryBinding"], plan_review["deliveryBinding"]);
+        assert!(
+            get_session_projected(home, "sess-done-2", Some("report"))
+                .unwrap()
+                .get("deliveryBinding")
+                .is_none()
+        );
         assert_eq!(full["report"]["summary"], "Completed refactor safely.");
         assert_eq!(full["report"]["contentSource"]["kind"], "worker_message");
         assert_eq!(

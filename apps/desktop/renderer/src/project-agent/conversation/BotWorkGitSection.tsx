@@ -1,16 +1,16 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
-import type { WorkPanelGitEntry, WorkPanelGitStatus } from '../gitStatusTypes';
+import type { BotGitRepository, WorkPanelGitEntry, WorkPanelGitStatus } from '../gitStatusTypes';
 
 type GitStatus = Extract<WorkPanelGitStatus, { kind: 'status' }>;
 
-export function gitBranchLabel(status: GitStatus, i18n: I18nRuntime) {
+export function gitBranchLabel(status: Pick<GitStatus, 'branch' | 'detached' | 'unborn' | 'headShort'>, i18n: I18nRuntime) {
   if (status.detached) return i18n.t('projectAgent.workPanel.gitDetached', { commit: status.headShort ?? '—' });
   const branch = status.branch ?? '—';
   return status.unborn ? i18n.t('projectAgent.workPanel.gitUnborn', { branch }) : branch;
 }
 
-export function gitChangeLabel(status: GitStatus, i18n: I18nRuntime) {
+export function gitChangeLabel(status: Pick<GitStatus, 'changedCount' | 'clean'>, i18n: I18nRuntime) {
   if (status.changedCount) return i18n.t('projectAgent.workPanel.gitChanged', { count: status.changedCount });
   return i18n.t(status.clean === true ? 'projectAgent.workPanel.gitClean' : 'projectAgent.workPanel.gitUnknown');
 }
@@ -21,12 +21,24 @@ export function gitEntryLabel(entry: WorkPanelGitEntry, i18n: I18nRuntime) {
     ? i18n.t('projectAgent.workPanel.gitUntracked') : i18n.t('projectAgent.workPanel.gitXY', { status: mark }) };
 }
 
-export function BotWorkGitSection({ status, loading, error, reload, i18n, onOpen }: {
-  status?: GitStatus; loading: boolean; error: boolean; reload: () => void; i18n: I18nRuntime; onOpen?: (path: string, kind: 'file' | 'directory') => void;
+export function BotWorkGitSection({ status, repos, loading, error, reload, i18n, onOpen }: {
+  status?: GitStatus; repos?: readonly BotGitRepository[]; loading: boolean; error: boolean; reload: () => void; i18n: I18nRuntime; onOpen?: (path: string, kind: 'file' | 'directory') => void;
 }) {
-  if (!status) return null;
-  const branch = gitBranchLabel(status, i18n);
   const refreshLabel = i18n.t('projectAgent.workPanel.gitRefresh');
+  if (!status) return repos?.length ? <div className="bot-work-panel-git" aria-busy={loading}>
+    <details>
+      <summary><PeerIcon name="chevronRight" size={12} />{i18n.t('projectAgent.workPanel.git')}
+        <span>{i18n.t('projectAgent.git.repos', { count: repos.length })}</span></summary>
+      <div className="bot-work-panel-git-body">
+        {error ? <p role="status">{i18n.t('projectAgent.workPanel.gitUnavailable')}</p> : null}
+        {repos.map(repo => <p key={repo.repoKey}><bdi>{repo.name}</bdi> · <bdi>{gitBranchLabel(repo, i18n)}</bdi> · {gitChangeLabel(repo, i18n)}
+          {repo.behind ? ` · ${i18n.t('projectAgent.git.behind', { count: repo.behind })}` : null}</p>)}
+      </div>
+    </details>
+    <button type="button" className="ui-button is-icon bot-work-panel-git-refresh" title={refreshLabel}
+      aria-label={refreshLabel} disabled={loading} onClick={reload}><PeerIcon name="repeat" size={14} /></button>
+  </div> : null;
+  const branch = gitBranchLabel(status, i18n);
   return <div className="bot-work-panel-git" aria-busy={loading}>
     <details>
       <summary><PeerIcon name="chevronRight" size={12} /><span className="bot-work-panel-git-summary">
