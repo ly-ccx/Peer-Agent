@@ -12,7 +12,9 @@ use peer_protocol::memory::{MemoryErrorCode, MemoryScopeKey};
 use peer_store::{
     HOST_LEASE_STALE_MS, HostLeaseStore,
     memory_governance::MemoryGovernance,
-    memory_migration_io::{MemoryMigrationLock, open_memory_source, sync_memory_directory},
+    memory_migration_io::{
+        MemoryMigrationLock, open_memory_source, protect_memory_file, sync_memory_directory,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -197,7 +199,7 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
         let mut key = [0; 32];
         key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        write_new(&path, &key, false)?;
+        write_new(&path, &key)?;
     }
     let file = open_memory_source(&path).map_err(io_error)?;
     #[cfg(unix)]
@@ -375,14 +377,16 @@ fn has_fence(path: &Path) -> Result<bool> {
 }
 
 fn place_fence(path: &Path) -> Result<()> {
-    if has_fence(path)? {
-        return Ok(());
-    }
-    private_dir(path)?;
-    write_new(&path.join(FENCE_MARKER), FENCE_CONTENT, true)?;
+    let marker = path.join(FENCE_MARKER);
     if !has_fence(path)? {
-        return Err(failure("legacy_fence_conflict"));
+        private_dir(path)?;
+        write_new(&marker, FENCE_CONTENT)?;
+        if !has_fence(path)? {
+            return Err(failure("legacy_fence_conflict"));
+        }
     }
+    protect_memory_file(&marker).map_err(io_error)?;
+    sync_memory_directory(path).map_err(io_error)?;
     sync_memory_directory(path.parent().expect("legacy file parent")).map_err(io_error)
 }
 
@@ -470,15 +474,10 @@ fn read_small(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn write_new(path: &Path, bytes: &[u8], readonly: bool) -> Result<()> {
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| failure("memory_path_escape"))?;
     let mut draft = NamedTempFile::new_in(parent).map_err(io_error)?;
     draft.write_all(bytes).map_err(io_error)?;
-    if readonly {
-        let mut perms = draft.as_file().metadata().map_err(io_error)?.permissions();
-        perms.set_readonly(true);
-        draft.as_file().set_permissions(perms).map_err(io_error)?;
-    }
     draft.as_file().sync_all().map_err(io_error)?;
     match draft.persist_noclobber(path) {
         Ok(file) => drop(file),

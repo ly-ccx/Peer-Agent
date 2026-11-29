@@ -320,23 +320,18 @@ pub fn export_rc46_compat(
     let stage_root = staged.path();
     for (directory, bytes) in exported {
         let directory = device_directory(stage_root, &directory)?;
-        write_new(&directory.join(ITEMS), &bytes, false)?;
+        write_new(&directory.join(ITEMS), &bytes)?;
     }
     if let Some(registry) = read_stable(&checked_path(source_root, "projects/registry.json")?)? {
         let value: Value = serde_json::from_slice(&registry.bytes).map_err(json_error)?;
         if !json_has_credential(&value) {
             private_dir(&stage_root.join("projects"))?;
-            write_new(
-                &stage_root.join("projects/registry.json"),
-                &registry.bytes,
-                false,
-            )?;
+            write_new(&stage_root.join("projects/registry.json"), &registry.bytes)?;
         }
     }
     write_new(
         &stage_root.join(REPORT),
         &serde_json::to_vec_pretty(&report).map_err(json_error)?,
-        false,
     )?;
     published(source_root, governance)?;
     if report.exported.iter().any(|reference| !allowed(reference)) {

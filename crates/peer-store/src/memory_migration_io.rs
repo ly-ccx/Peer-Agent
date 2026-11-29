@@ -29,6 +29,42 @@ pub fn open_memory_source(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Apply the final archive attribute after publication. tempfile persistence
+/// clears temporary-file attributes on Windows, including READONLY.
+pub fn protect_memory_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = open_memory_source(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        file.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let observed = open_memory_source(path)?;
+        if observed.metadata()?.permissions().readonly() {
+            return Ok(());
+        }
+        let identity = same_file::Handle::from_file(observed)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(platform::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if platform::is_reparse_point(&metadata)
+            || same_file::Handle::from_file(file.try_clone()?)? != identity
+        {
+            return Err(io::Error::other("memory file identity changed"));
+        }
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions)?;
+        file.sync_all()
+    }
+}
+
 pub fn sync_memory_directory(path: &Path) -> io::Result<()> {
     platform::sync_dir(path)
 }
