@@ -101,6 +101,15 @@ test('getAll tolerates corrupted file', () => {
   assert.deepEqual(store.getAll(), {});
 });
 
+test('settings migration and merge preserve a malformed memory setting byte for byte', () => {
+  const store = createSettingsStore({ settingsFile });
+  const original = '{ "schemaVersion": 1, "memory": { "enabled": "false" }, "locale": "en-US" }\n';
+  writeFileSync(settingsFile, original);
+  assert.equal(store.getAll().locale, 'en-US');
+  assert.throws(() => store.merge({ locale: 'zh-CN' }), /invalid_memory_settings/);
+  assert.equal(readFileSync(settingsFile, 'utf8'), original);
+});
+
 test('R5-03 reading metadata round-trips in existing workbench settings without touching execution policy', () => {
   const store = createSettingsStore({ settingsFile });
   writeFileSync(settingsFile, JSON.stringify({ schemaVersion: 3, memory: { enabled: false } }));

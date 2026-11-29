@@ -61,8 +61,6 @@ import { createProjectMemoryIpcRegistrations } from '../ipc/register-project-mem
 import { installSessionVerification, createSessionVerification } from './session-verification.mjs';
 import { installProjectProactivity } from './proactivity-port.mjs';
 import { installDeliveryFacts } from './delivery-facts-port.mjs';
-import { installMemoryGate } from './memory-gate-port.mjs';
-import { liveMemoryIndex } from './memory-index-port.mjs';
 import { createProjectMemoryService } from './project-memory-service.mjs';
 import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { installDelegation } from './delegation-port.mjs';
@@ -205,7 +203,6 @@ export function registerDesktopProjectAgent({
   const uninstallInteractive = installDesktopInteractiveRuntime({ runtime: interactive, enabled: interactiveEnabled });
   configurePermissions?.(approvalStore);
   const memoryChanged = workspaceId => {
-    liveMemoryIndex().rebuild();
     if (typeof broadcast === 'function') broadcast('project-agent:changed', { workspaceIds: [workspaceId] });
   };
   // Observe externally applied CLI/CAS updates, including standalone updates.
@@ -322,8 +319,6 @@ export function registerDesktopProjectAgent({
       return { ok: true, level };
     },
   });
-  // The legacy executor cannot enforce an applied native policy generation.
-  const uninstallMemory = installMemoryGate({ enabled: () => false });
   const summaryHistory = createBotSummaryHistory(conversationStore);
   const botAdapter = createBotSqliteAdapter(conversationStore);
   const botSessions = createSessionService(botAdapter);
@@ -881,7 +876,7 @@ export function registerDesktopProjectAgent({
       objectiveWatches,
       interactive,
       readInputDraft: projectAgent.readInputDraft,
-      dispose: () => { for (const watcher of policyWatchers) watcher.close(); uninstallInteractive(); interactive.close(); accessAuthority.close(); projectAgent.dispose(); uninstallYield?.(); host.dispose();void objectiveWatches.dispose(); uninstallDelegation(); uninstallVerification(); uninstallDelivery(); uninstallProactivity(); uninstallMemory(); },
+      dispose: () => { for (const watcher of policyWatchers) watcher.close(); uninstallInteractive(); interactive.close(); accessAuthority.close(); projectAgent.dispose(); uninstallYield?.(); host.dispose();void objectiveWatches.dispose(); uninstallDelegation(); uninstallVerification(); uninstallDelivery(); uninstallProactivity(); },
     });
   }
   const memory = createProjectMemoryService({

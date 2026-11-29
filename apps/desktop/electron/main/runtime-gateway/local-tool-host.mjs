@@ -15,8 +15,6 @@ import { createDesktopReplyComposer } from '../project-agent/reply-composer-port
 import { liveSessionVerification } from '../project-agent/session-verification.mjs';
 import { liveProjectProactivity } from '../project-agent/proactivity-port.mjs';
 import { createLocalMemoryProvider } from './local-memory-provider.mjs';
-import { liveMemoryGate } from '../project-agent/memory-gate-port.mjs';
-import { installMemoryIndex } from '../project-agent/memory-index-port.mjs';
 import { createLocalGoalProvider } from './local-goal-provider.mjs';
 import { createLocalInteractionProvider } from './local-interaction-provider.mjs';
 import { createLocalMcpProvider } from './local-mcp-provider.mjs';
@@ -64,12 +62,8 @@ export function createLocalToolHost({
   executionGate = null,
 }) {
   const activeMemoryProvider = memoryProvider ?? createLocalMemoryProvider({
-    enabled: (workspaceId) => liveMemoryGate().enabled(workspaceId),
-  });
-  installMemoryIndex({
-    rebuild() {
-      activeMemoryProvider.rebuildIndex?.();
-    },
+    // Native Core owns policy admission and the ordinary memory index.
+    enabled: () => false,
   });
   const activeDelegationProvider = delegationProvider ?? createLocalDelegationProvider({
     supervisor: liveDelegationSupervisor(),

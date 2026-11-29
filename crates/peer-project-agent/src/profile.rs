@@ -444,11 +444,14 @@ impl BotProfileStore {
         // Ordinary profile mutations must not roll back a newer policy update.
         match fs::read(&path) {
             Ok(bytes) => {
-                let stored: Value = serde_json::from_slice(&bytes)
+                let stored: Map<String, Value> = serde_json::from_slice(&bytes)
                     .map_err(|_| ProjectError::code("invalid_memory_profile"))?;
                 let target = document.as_object_mut().expect("serialized profile object");
                 target.remove("memoryEnabled");
                 if let Some(flag) = stored.get("memoryEnabled") {
+                    if !flag.is_boolean() {
+                        return Err(ProjectError::code("invalid_memory_profile"));
+                    }
                     target.insert("memoryEnabled".into(), flag.clone());
                 }
             }
@@ -975,6 +978,33 @@ mod tests {
             .unwrap();
         assert!(!is_new2);
         assert_eq!(again.display_name, "Peer Bot");
+    }
+
+    #[test]
+    fn profile_save_preserves_malformed_memory_switch() {
+        let dir = tempdir().unwrap();
+        let store = BotProfileStore::new(dir.path());
+        let (mut profile, _) = store
+            .create(&CreateBotProfile {
+                workspace_id: "ws-1",
+                display_name: "Peer Bot",
+                managed: false,
+                agent_conversation_id: "conv-1",
+                avatar_salt: "",
+            })
+            .unwrap();
+        let file = store.profile_file("ws-1");
+        let mut document: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        document["memoryEnabled"] = Value::Null;
+        let original = serde_json::to_vec(&document).unwrap();
+        fs::write(&file, &original).unwrap();
+
+        profile.display_name = "Renamed".into();
+        assert_eq!(
+            store.save(profile).unwrap_err().code,
+            "invalid_memory_profile"
+        );
+        assert_eq!(fs::read(file).unwrap(), original);
     }
 
     #[test]

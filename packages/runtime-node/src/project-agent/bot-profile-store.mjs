@@ -110,8 +110,10 @@ export function createBotProfileStore({
       const next = { ...profile };
       // Profile edits outside the native owner use the same file lock and
       // preserve the native policy field from the latest committed document.
-      if (current && Object.hasOwn(current, 'memoryEnabled')) next.memoryEnabled = current.memoryEnabled;
-      else delete next.memoryEnabled;
+      if (current && Object.hasOwn(current, 'memoryEnabled')) {
+        if (typeof current.memoryEnabled !== 'boolean') throw Error('invalid_memory_profile');
+        next.memoryEnabled = current.memoryEnabled;
+      } else delete next.memoryEnabled;
       const temporary = path.join(directory(profile.workspaceId), `profile.${randomUUID()}.tmp`);
       try {
         writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });

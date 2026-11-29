@@ -65,6 +65,14 @@ function sanitizeRuntimeModelRouting(raw) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function hasValidMemoryFields(document) {
+  if (!Object.hasOwn(document, 'memory')) return true;
+  const { memory } = document;
+  return !!memory && typeof memory === 'object' && !Array.isArray(memory)
+    && ['enabled', 'autoCurate', 'learnPreferences'].every(key =>
+      !Object.hasOwn(memory, key) || typeof memory[key] === 'boolean');
+}
+
 export function createSettingsStore({ settingsFile = pathOf('settings'), onChange = null } = {}) {
   // The native policy writer uses the same mkdir lock for settings.json CAS.
   function withSettingsLock(run) {
@@ -95,7 +103,14 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
 
   function getAll() {
     if (!existsSync(settingsFile)) return {};
-    return withSettingsLock(() => loadMigratedSettings(settingsFile));
+    return withSettingsLock(() => {
+      let stored;
+      try { stored = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { return {}; }
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
+      // Preserve invalid settings for Core diagnostics and explicit repair.
+      if (!hasValidMemoryFields(stored)) return stored;
+      return loadMigratedSettings(settingsFile);
+    });
   }
 
   // Runtime gates need fresh policy, not a repeated full workspace identity repair.
@@ -125,7 +140,9 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
     const next = withSettingsLock(() => {
       if (existsSync(settingsFile)) {
         const stored = JSON.parse(readFileSync(settingsFile, 'utf8'));
-        if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw Error('invalid_memory_settings');
+        if (!stored || typeof stored !== 'object' || Array.isArray(stored) || !hasValidMemoryFields(stored)) {
+          throw Error('invalid_memory_settings');
+        }
       }
       const merged = { ...loadMigratedSettings(settingsFile), ...update };
       writeAll(merged);

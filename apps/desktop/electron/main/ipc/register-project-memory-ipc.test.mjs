@@ -104,4 +104,9 @@ test('a legacy profile edit preserves the committed native memory switch', t => 
   assert.equal(profiles.save({ ...created.profile, displayName: 'After', memoryEnabled: true }).ok, true);
   assert.equal(profiles.read(workspaceId).displayName, 'After');
   assert.equal(profiles.read(workspaceId).memoryEnabled, false);
+
+  const malformed = JSON.stringify({ ...created.profile, memoryEnabled: null });
+  writeFileSync(file, malformed);
+  assert.throws(() => profiles.save({ ...created.profile, displayName: 'Renamed' }), /invalid_memory_profile/);
+  assert.equal(readFileSync(file, 'utf8'), malformed);
 });
