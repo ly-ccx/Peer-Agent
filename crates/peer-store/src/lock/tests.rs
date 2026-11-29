@@ -197,7 +197,24 @@ fn concurrent_reclaimers_retire_one_candidate() {
                     let observed = Owner::read(&path).unwrap();
                     assert!(pid_is_dead(observed.pid));
                     ready.wait();
-                    quarantine_lock(&path, &id, Some(&observed.nonce)).unwrap()
+                    quarantine_lock(&path, &id, Some(&observed.nonce)).unwrap_or_else(|error| {
+                        let entries = fs::read_dir(root.path())
+                            .unwrap()
+                            .flatten()
+                            .map(|entry| {
+                                let children = fs::read_dir(entry.path()).map(|items| {
+                                    items
+                                        .flatten()
+                                        .map(|item| item.file_name())
+                                        .collect::<Vec<_>>()
+                                });
+                                (entry.file_name(), children)
+                            })
+                            .collect::<Vec<_>>();
+                        panic!(
+                            "concurrent recovery failed: {error:?}; fixture contents: {entries:?}"
+                        )
+                    })
                 })
             })
             .collect::<Vec<_>>();
@@ -212,6 +229,30 @@ fn concurrent_reclaimers_retire_one_candidate() {
     assert_busy(&file);
     next.check_owned().unwrap();
     next.release().unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn quarantine_cleanup_waits_for_a_concurrent_owner_read_handle() {
+    let root = tempfile::tempdir().unwrap();
+    let path = lock_path(&root.path().join("llm-providers.json"));
+    fs::create_dir(&path).unwrap();
+    let id = directory_identity(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    write_owner(&path, &owner);
+    let moved = root.path().join("quarantine");
+    fs::rename(&path, &moved).unwrap();
+    let reader = platform::open_readonly_nofollow(&moved.join(OWNER_FILE)).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(reader);
+        });
+        finish_quarantine(&moved, &id, Some(&owner.nonce)).unwrap();
+    });
+    drop(id);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 

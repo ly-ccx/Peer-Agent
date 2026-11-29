@@ -173,6 +173,20 @@ function lockMatches(lock, id, nonce) {
   catch { return false; }
 }
 
+function removeLockDirectory(lock, id) {
+  for (let attempt = 0; ; attempt++) {
+    if (lockIdentity(lock) !== id) fail('model_config_lock_changed');
+    try { rmdirSync(lock); return; }
+    catch (error) {
+      // A Windows probe can keep an already unlinked owner entry pending until
+      // its handle closes. Retry only rmdir so unknown contents stay untouched.
+      if (process.platform !== 'win32' || attempt === 8
+        || !['ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+}
+
 function quarantineLock(lock, id, nonce) {
   if (!lockMatches(lock, id, nonce)) return false;
   const moved = `${lock}.reclaim.${randomUUID()}`;
@@ -186,7 +200,7 @@ function quarantineLock(lock, id, nonce) {
   if (!lockMatches(moved, id, nonce)) fail('model_config_lock_changed');
   try {
     if (nonce !== null) unlinkSync(path.join(moved, OWNER_FILE));
-    rmdirSync(moved);
+    removeLockDirectory(moved, id);
   } catch { fail('model_config_lock_changed'); }
   return true;
 }
@@ -258,7 +272,7 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
     try { mkdirSync(lock, { mode: 0o700 }); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      // A zero-wait attempt can perform one recovery probe without sleeping.
+      // A zero-wait attempt can perform one recovery probe without waiting for a holder.
       if (performance.now() >= deadline && !(timeoutMs === 0 && firstContention)) fail('model_config_lock_busy');
       firstContention = false;
       const id = lockIdentity(lock);
@@ -287,7 +301,7 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
     if (!lockMatches(lock, owner.id, owner.nonce)) ownershipError(owner);
     try {
       unlinkSync(path.join(lock, OWNER_FILE));
-      rmdirSync(lock);
+      removeLockDirectory(lock, owner.id);
     } catch { ownershipError(owner); }
   }
 }

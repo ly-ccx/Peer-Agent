@@ -145,6 +145,33 @@ fn lock_matches(lock: &Path, id: &DirectoryIdentity, nonce: Option<&str>) -> boo
         && path_has_identity(lock, id)
 }
 
+fn remove_lock_directory(path: &Path, id: &DirectoryIdentity) -> Result<(), StoreError> {
+    let mut attempts = 0;
+    loop {
+        if !path_has_identity(path, id) {
+            return Err(StoreError::LockOwnershipChanged);
+        }
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && attempts < 8
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                // Windows can keep a previously unlinked owner file directory
+                // entry until a concurrent probe closes its handle. Retry only
+                // rmdir, which still refuses any unknown contents.
+                attempts += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(StoreError::LockOwnershipChanged),
+        }
+    }
+}
+
 fn finish_quarantine(
     moved: &Path,
     id: &DirectoryIdentity,
@@ -158,7 +185,7 @@ fn finish_quarantine(
     if nonce.is_some() {
         fs::remove_file(moved.join(OWNER_FILE)).map_err(|_| StoreError::LockOwnershipChanged)?;
     }
-    fs::remove_dir(moved).map_err(|_| StoreError::LockOwnershipChanged)
+    remove_lock_directory(moved, id)
 }
 
 fn quarantine_lock(
@@ -360,7 +387,7 @@ impl DirectoryLock {
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     // The cancellable native model runtime polls with zero-wait
-                    // attempts. Permit one recovery probe without any sleep.
+                    // attempts. Permit one recovery probe without waiting for a holder.
                     let may_probe =
                         began.elapsed() < timeout || (timeout.is_zero() && first_contention);
                     first_contention = false;
@@ -408,6 +435,7 @@ impl DirectoryLock {
             }
             fs::remove_file(self.path.join(OWNER_FILE))
                 .map_err(|_| StoreError::LockOwnershipChanged)?;
+            return remove_lock_directory(&self.path, directory);
         }
         fs::remove_dir(&self.path).map_err(|_| StoreError::LockOwnershipChanged)
     }
