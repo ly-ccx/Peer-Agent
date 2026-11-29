@@ -15,7 +15,8 @@ assert.ok(feedback);
 function fixture({ feedbackPort = true } = {}) {
   let leased = true, enabled = true, parent = 'parent-a';
   const plan = { planId: 'plan-a', conversationId: 'worker-a', createdAt: '2026-11-03T00:00:00Z', delegationOrigin: {
-    workspaceId: 'bot-a', sessionId: 'session-a', parentConversationId: 'parent-a', phase: 'running', readOnly: true, executionGeneration: 'generation-a' } };
+    workspaceId: 'bot-a', sessionId: 'session-a', parentConversationId: 'parent-a', phase: 'running', readOnly: true,
+    executionGeneration: 'generation-a', capabilityAdmission: { required: [PUBLISH] } } };
   const other = { ...structuredClone(plan), planId: 'plan-b', conversationId: 'worker-b', delegationOrigin: { ...structuredClone(plan.delegationOrigin), sessionId: 'session-b' } };
   const plans = new Map([[plan.planId, plan], [other.planId, other]]), messages = [];
   const fixedResult = { reference: fixed, source: { ...executionIdentity(plan), conversationId: plan.conversationId, toolCallId: 'publish-a' } };
@@ -33,7 +34,10 @@ function fixture({ feedbackPort = true } = {}) {
     setEnabled: value => { enabled = value; }, setParent: value => { parent = value; } };
 }
 test('role inventory maps actual work_session profiles and only admitted workers receive publish', () => {
-  assert.deepEqual(interactiveCapabilitiesForProfile({ role: 'work_session', agentKind: 'worker' }), [PUBLISH, INSPECT]);
+  const worker = { role: 'work_session', agentKind: 'worker' };
+  assert.deepEqual(interactiveCapabilitiesForProfile(worker), []);
+  assert.deepEqual(interactiveCapabilitiesForProfile({ ...worker, requiredCapabilities: [INSPECT] }), [INSPECT]);
+  assert.deepEqual(interactiveCapabilitiesForProfile({ ...worker, requiredCapabilities: [PUBLISH] }), [PUBLISH, INSPECT]);
   for (const kind of ['verifier', 'visual_verifier']) assert.deepEqual(interactiveCapabilitiesForProfile({ role: 'work_session', agentKind: kind }), [INSPECT]);
   for (const profile of [{ role: 'work_session', agentKind: 'explorer' }, { role: 'session_worker' }, {}, { role: 'chat' }]) assert.deepEqual(interactiveCapabilitiesForProfile(profile), []);
   assert.equal(interactiveExecutionRole({ role: 'work_session', agentKind: 'worker' }), 'session_worker');
@@ -41,6 +45,11 @@ test('role inventory maps actual work_session profiles and only admitted workers
 test('authority binds canonical plan, owner, current generation and actual host lease, not model arguments', () => {
   const f = fixture(), authority = f.resolve();
   assert.deepEqual(authority.owner, owner); assert.equal(authority.source.toolCallId, 'publish-a');
+  assert.deepEqual(authority.capabilityIds, [PUBLISH, INSPECT]);
+  f.plan.delegationOrigin.capabilityAdmission.required = [INSPECT];
+  assert.equal(authority.assertCurrent(), false);
+  assert.deepEqual(f.resolve({ turnProfile: { ...f.profile, requiredCapabilities: [PUBLISH] } }).capabilityIds, [INSPECT]);
+  f.plan.delegationOrigin.capabilityAdmission.required = [PUBLISH];
   assert.equal(authority.assertCurrent(), true); assert.equal(authority.dataLevel, 'D3_private');
   f.setLeased(false); assert.equal(authority.assertCurrent(), false);
   assert.throws(() => f.resolve(), { code: 'interactive_execution_stale' });

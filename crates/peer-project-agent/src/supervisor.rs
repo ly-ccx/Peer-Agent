@@ -2746,11 +2746,6 @@ impl SessionSupervisor {
                     Some(bridge.as_ref()),
                     can_publish_interactive,
                 ));
-                if can_publish_interactive && continuation.is_none() {
-                    prompt.push_str(
-                        "- `publish_interactive_result` IS projected in this session. Follow the `Peer Interactive Results Catalog & Rules` section in your system context strictly (`peer-basic-1` DSL), pass `publication: {\"kind\": \"create\"}`, valid `title`, `textFallback`, `program`, and `inputs`, and cite the returned `artifactRef` (`interactive-result://...`) in your final report.\n",
-                    );
-                }
             }
             let precreated_worker_cid: Option<String> = if continuation.is_none() {
                 let canonical_ws =

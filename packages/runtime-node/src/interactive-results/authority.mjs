@@ -1,5 +1,5 @@
 import { interactiveToken, normalizeInteractiveOwner, normalizeInteractiveReference, restoreResourceFeedbackTransport } from '@peer-agent/protocol';
-import { interactiveExecutionRole, interactiveCapabilitiesForProfile } from './role-policy.mjs';
+import { interactiveExecutionRole, interactiveCapabilitiesForProfile, workSessionCapabilityRequirements } from './role-policy.mjs';
 export { interactiveExecutionRole, interactiveCapabilitiesForProfile } from './role-policy.mjs';
 import { executionIdentity, sameExecution } from '../project-agent/session-control-kernel.mjs';
 import { sessionExecutionCurrent } from '../project-agent/execution-ownership.mjs';
@@ -28,6 +28,7 @@ export function createInteractiveAuthority({ goalPlanStore, conversationStore, r
     const expectedPolicyRevision = access?.policy?.revision;
     const policyRevision = access?.policy ? `bot:${owner.workspaceId}:${owner.conversationId}:${expectedPolicyRevision}` : undefined;
     const expectedExecution = plan?.delegationOrigin ? executionIdentity(plan) : null;
+    const capabilityIds = interactiveCapabilitiesForProfile(profile, workSessionCapabilityRequirements(plan?.delegationOrigin));
     function current() {
       if (enabled(workspaceId) !== true || holdsLease(workspaceId) !== true || getBotConversationId(workspaceId) !== owner.conversationId
         || interactiveExecutionRole(profile) !== role || profile.workspaceId !== owner.workspaceId) return false;
@@ -40,6 +41,7 @@ export function createInteractiveAuthority({ goalPlanStore, conversationStore, r
       if (verifying) { try { if (!same(verification.owner, owner) || verification.assertCurrent() !== true) return false; } catch { return false; } }
       const fresh = goalPlanStore.getPlan(profile.planId), origin = fresh?.delegationOrigin;
       return !!origin && origin.workspaceId === owner.workspaceId && origin.parentConversationId === owner.conversationId
+        && same(capabilityIds, interactiveCapabilitiesForProfile(profile, workSessionCapabilityRequirements(origin)))
         && fresh.conversationId === conversationId && profile.sessionId === origin.sessionId
         && sameExecution(profile.executionIdentity, executionIdentity(fresh)) && sameExecution(expectedExecution, executionIdentity(fresh))
         && sessionExecutionCurrent(fresh);
@@ -104,7 +106,7 @@ export function createInteractiveAuthority({ goalPlanStore, conversationStore, r
       return [...admittedVersions.values()].some(fixed => (fixed.provenance ?? []).some(record =>
         same(record.source, source) && same(record.selector ?? {}, selector ?? {})));
     }
-    return { owner, role, dataLevel, currentDataLevel, capabilityIds: interactiveCapabilitiesForProfile(profile), assertCurrent: current,
+    return { owner, role, dataLevel, currentDataLevel, capabilityIds, assertCurrent: current,
       ...(policyRevision ? { policyRevision } : {}),
       ...(verifying ? { inspectionReview: verification.review } : {}),
       ...(plan ? { source: { ...expectedExecution, conversationId: plan.conversationId,

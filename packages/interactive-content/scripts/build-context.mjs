@@ -20,7 +20,8 @@ const specHash = `sha256:${createHash('sha256').update(canonicalJSON(spec)).dige
 const lines = [
   'Peer interactive result language (trusted catalog rules; not runtime authority).',
   `Library ${spec.version}; specHash ${specHash}.`,
-  'Publish only if publish_interactive_result is projected to this worker. Inspectors never gain publish rights. This is a fixed snapshot, not a live website.',
+  'Publish only if publish_interactive_result is projected for this turn. Inspectors never gain publish rights. The result uses a fixed snapshot.',
+  'Default to plain Markdown for status reports, Git branch or commit checks, code-change summaries, static lists, and plain-text Worker reports. Never publish a card that wraps or repeats prose already in the reply. Publish when the user or delegated task explicitly requests an interactive view, dashboard, calculator, filter, chart, or visual comparison, or when genuine controls or a structured visual comparison add value Markdown cannot express clearly.',
   'DSL: one name=expression per line; root=component is required. Component arguments are positional in the order below; optional trailing arguments may be omitted. Arrays use [], objects use {key:value}. Use references by name. State defaults are $name=finiteNumber|string|boolean literals; use $name directly in each input value position. Never quote a state binding.',
   'Functions use @Name(args). Operators: + - * / % == != > < >= <= && || ! and ternary ?:; numeric operands must be numbers, never divide/modulo by zero. No loops, recursion, dynamic functions, JavaScript, HTML, CSS, URLs, imports, Query, Mutation, MCP, network, Now or Random. Only the names below exist.',
   'key means /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/. All numbers are finite IEEE754; specify units. Decimal uses 0..6 decimal places. Layout children contain only registered elements. IDs and table row keys must be stable and unique. Chart xKey values are unique; series values are numeric.',

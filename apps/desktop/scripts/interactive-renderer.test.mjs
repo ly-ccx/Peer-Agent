@@ -11,6 +11,7 @@ import { build } from 'vite';
 const desktop = fileURLToPath(new URL('..', import.meta.url)), require = createRequire(new URL('../package.json', import.meta.url));
 const rowCount = 500;
 const program = '$divisor=2\n$label="Trial"\n$mode="all"\n$include=true\n$budget=100\nrows=$mode=="all" ? @Data("facts") : @RowsWhere(@Data("facts"),"cost","gt",480)\nroot=Col([Title($label),Input("label","Trial name",$label),NumberInput("divisor","Divisor",$divisor,0,10,1),Select("mode","Rows",$mode,[{value:"all",label:"All"},{value:"expensive",label:"Above 480"}]),Checkbox("include","Include calculation",$include),Slider("budget","Budget",$budget,0,1000,1),Metric("Trial total",$include ? $budget/$divisor : 0),Table("Observations",[{key:"id",label:"ID"},{key:"cost",label:"Cost"}],rows,"id"),Chart("Costs","bar","id",[{key:"cost",label:"Cost"}],rows),Button("Reset budget",@Reset($budget)),SourceReference("facts","Fixed observations"),Divider(),Card("Chart detail",[Row([Text("Synthetic planning values"),Caption("Use the data tables for exact values")]),Chart("Cost trend","line","id",[{key:"cost",label:"Cost"}],rows)])])';
+const displayProgram = '$amount=100\nroot=Col([Title("固定成本对比"),Metric("固定预算",$amount,"元"),Chart("方案成本","bar","plan",[{key:"cost",label:"成本"}],[{plan:"A",cost:60},{plan:"B",cost:90}])])';
 
 async function buildFixture(output, mode) {
   const entryId = '\0peer-interactive-fixture.tsx';
@@ -21,15 +22,18 @@ async function buildFixture(output, mode) {
     import {interactiveSessionRegistry} from './renderer/src/workbench/interactive/interactiveSessionRegistry.ts';
     import './renderer/src/styles.css';
     (async()=>{
-      const content=await validateDraft({title:'Fixed observations',textFallback:'Model trial, unverified.',program:${JSON.stringify(program)}},
-        {bindings:{facts:Array.from({length:${rowCount}},(_,id)=>({id,cost:id+1}))}});
+      const displayOnly = location.search.includes('display-only');
+      const isZh = displayOnly || location.search.includes('zh');
+      const content=await validateDraft({title:displayOnly ? '固定成本对比' : 'Fixed observations',textFallback:'Model trial, unverified.',
+        program:displayOnly ? ${JSON.stringify(displayProgram)} : ${JSON.stringify(program)}},
+        {bindings:displayOnly ? {} : {facts:Array.from({length:${rowCount}},(_,id)=>({id,cost:id+1}))}});
       const owner={workspaceId:'fixture-bot',conversationId:'fixture-parent'};
       const reference={owner,resultId:'fixture-result',contentVersion:'sha256:'+'a'.repeat(64)};
       let state={result:reference,specHash:content.specHash,stateSchemaHash:content.stateSchemaHash,stateRevision:0,values:content.initialValues,inputDrafts:{},stateDigest:await digestJSON({values:content.initialValues,inputDrafts:{}}),updatedAt:new Date().toISOString(),requestId:'initial'};
       const handle={viewId:'fixture-view',windowId:'fixture-window',generation:'fixture-generation'};
       const writer={viewId:handle.viewId,generation:'fixture-writer',token:'fixture-token'};
-      const provenance=[{bindingId:'facts',source:{kind:'user-material',messageId:'fixture-message',attachmentId:'fixture-upload',expectedContentVersion:'sha256:'+'b'.repeat(64)},observedAt:'2026-11-03T00:01:00.000Z',selector:{path:['rows'],fields:['id','cost'],start:0,limit:500},truncated:true,redacted:false,dataLevel:'D3_private'}];
-      const sourceIssues=[{bindingId:'facts',status:'attachment_removed'}];
+      const provenance=displayOnly ? [] : [{bindingId:'facts',source:{kind:'user-material',messageId:'fixture-message',attachmentId:'fixture-upload',expectedContentVersion:'sha256:'+'b'.repeat(64)},observedAt:'2026-11-03T00:01:00.000Z',selector:{path:['rows'],fields:['id','cost'],start:0,limit:500},truncated:true,redacted:false,dataLevel:'D3_private'}];
+      const sourceIssues=displayOnly ? [] : [{bindingId:'facts',status:'attachment_removed'}];
       const opened={handle,result:{reference,content,provenance},state,sourceIssues};
       let rejectSave=false;
       const api={open:async()=>({ok:true,...opened}),readState:async()=>({ok:true,state}),acquire:async()=>({ok:true,writer}),
@@ -45,7 +49,7 @@ async function buildFixture(output, mode) {
         fail:()=>{globalThis.fixtureSdkFault=true;rejectSave=true;session().editValue('$budget',321);}};
       const onRecoverView=async()=>{recovery.push({budget:state.values.$budget,revision:state.stateRevision});return true;};
       createRoot(document.getElementById('root')).render(React.createElement('main',{style:{padding:24,maxWidth:1000,margin:'0 auto'}},
-        React.createElement(InteractiveResource,{reference,api,active:true,isZh:false,onRecoverView})));
+        React.createElement(InteractiveResource,{reference,api,active:true,isZh,inline:isZh,onRecoverView})));
     })().catch(error=>{document.getElementById('root').textContent='Fixture failed: '+error.stack;throw error;});`;
   await build({ root: desktop, configFile: path.join(desktop, 'vite.config.ts'), base: './', mode, logLevel: 'error',
     define: { 'process.env.NODE_ENV': JSON.stringify(mode) },
@@ -80,6 +84,8 @@ test('the real SDK mounts Peer controls without tools or telemetry and recovers 
       await page.goto(pathToFileURL(path.join(output, 'index.html')).href);
       await page.getByLabel('Divisor', { exact: true }).waitFor();
       await page.waitForFunction(() => document.querySelector('.interactive-metric dd')?.textContent === '50');
+      await page.getByRole('button', { name: 'Reset conditions', exact: true }).waitFor();
+      await page.getByText('Initial conditions', { exact: true }).waitFor();
       await page.getByText('Source status at opening. This result still uses the saved snapshot.', { exact: true }).waitFor();
       await page.getByRole('listitem').filter({ hasText: 'facts The attachment was removed from its source message.' }).waitFor();
       await page.getByRole('complementary').getByText('Source truncated', { exact: true }).waitFor();
@@ -248,6 +254,31 @@ test('the real SDK mounts Peer controls without tools or telemetry and recovers 
         assert.ok(receipt.revision > 0);
         assert.equal(await page.evaluate(() => interactiveFixture.snapshot().dirty), false);
         assert.deepEqual(external, []);
+
+        const fixture = pathToFileURL(path.join(output, 'index.html')).href;
+        await page.setViewportSize({ width: 920, height: 730 });
+        for (const displayOnly of [true, false]) {
+          await page.goto(fixture + (displayOnly ? '?display-only' : '?zh'));
+          const surface = page.getByRole('region', { name: displayOnly ? '固定成本对比' : 'Fixed observations', exact: true });
+          const caption = surface.getByText('模型生成的试算，使用固定材料。下方生成控件仅调整本机试算条件。', { exact: true });
+          const reset = surface.getByRole('button', { name: '恢复初始条件', exact: true });
+          const initial = surface.getByText('初始条件', { exact: true });
+          if (displayOnly) {
+            await surface.getByRole('img', { name: '方案成本', exact: true }).waitFor();
+            assert.equal(await reset.count(), 0);
+            assert.equal(await initial.count(), 0);
+            assert.equal(await caption.count(), 0);
+            assert.equal(await surface.getByRole('button', { name: '将当前条件放入草稿' }).count(), 0);
+          } else {
+            await reset.waitFor();
+            await initial.waitFor();
+            await caption.waitFor();
+          }
+          for (const theme of ['light', 'dark']) {
+            await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+            await page.screenshot({ path: path.join(root, `card-${displayOnly ? 'display' : 'controls'}-${theme}.png`), animations: 'disabled' });
+          }
+        }
       }
     } finally { await app.close(); }
   }

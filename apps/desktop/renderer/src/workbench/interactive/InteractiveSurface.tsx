@@ -48,8 +48,13 @@ export function InteractiveSurface({ session, provenance, sourceIssues, isZh, in
   useLayoutEffect(() => { if (sdkReady && !announced.current) { announced.current = true; onReady?.(); } }, [sdkReady, onReady]);
   const error = state.calculationError ?? (mirrorError || sdkReady && sdkErrors.some(error => error.severity !== 'warning') ? 'evaluation_unavailable' : null);
   const readonly = !state.writer || ['writer_lost', 'closing', 'closed'].includes(state.phase);
-  return <section className={`interactive-surface${inline ? ' is-inline' : ''}`} aria-label={session.content.title} aria-describedby={descriptionId}>
-    <div className="interactive-surface-meta">
+  // A control can disappear after a state change. Leave reset and recovery available
+  // while there are local conditions to restore, including previously saved conditions.
+  const showConditions = state.hasAdjustableControls || state.dirty || Object.keys(state.inputDrafts).length > 0
+    || Object.entries(session.content.initialValues).some(([key, value]) => !Object.is(state.values[key], value));
+  return <section className={`interactive-surface${inline ? ' is-inline' : ''}`} aria-label={session.content.title}
+    aria-describedby={state.hasAdjustableControls ? descriptionId : undefined}>
+    {showConditions ? <div className="interactive-surface-meta">
       <div className="interactive-toolbar">
         <p className={`interactive-state-badge${state.dirty ? ' is-dirty' : state.confirmed.stateRevision ? ' is-saved' : ''}`} role="status">
           {state.phase === 'saving' ? (isZh ? '正在保存条件…' : 'Saving conditions…') : state.dirty ? (isZh ? '条件尚未保存' : 'Unsaved conditions') : state.confirmed.stateRevision ? (isZh ? '条件已保存' : 'Conditions saved') : (isZh ? '初始条件' : 'Initial conditions')}
@@ -57,11 +62,11 @@ export function InteractiveSurface({ session, provenance, sourceIssues, isZh, in
         <div className="interactive-toolbar-actions">{readonly ? <button type="button" className="ui-button is-compact" disabled={state.phase === 'closed' || state.phase === 'closing'} onClick={() => { void session.acquire(state.saveError === 'interactive_writer_busy' || state.phase === 'writer_lost'); }}>{state.saveError === 'interactive_writer_busy' || state.phase === 'writer_lost' ? (isZh ? '在此接管试算' : 'Continue calculation here') : (isZh ? '开始试算' : 'Start calculation')}</button> : <button type="button" className="ui-button is-compact" disabled={state.composing} onClick={() => session.reset()}>{isZh ? '恢复初始条件' : 'Reset conditions'}</button>}
         {state.saveError || state.dirty ? <button type="button" className="ui-button is-compact" disabled={readonly || state.composing || state.phase === 'saving'} onClick={() => { void session.flush(); }}>{isZh ? '保存条件' : 'Save conditions'}</button> : null}</div>
       </div>
-      <p id={descriptionId} className="interactive-caption">{isZh ? '模型生成的试算，使用固定材料。下方生成控件仅调整本机试算条件。' : 'Model-generated trial using fixed material. The generated controls below only change local trial conditions.'}</p>
-    </div>
+      {state.hasAdjustableControls ? <p id={descriptionId} className="interactive-caption">{isZh ? '模型生成的试算，使用固定材料。下方生成控件仅调整本机试算条件。' : 'Model-generated trial using fixed material. The generated controls below only change local trial conditions.'}</p> : null}
+    </div> : null}
     {state.phase === 'closing' ? <p className="interactive-notice" role="status">{isZh ? '关闭确认尚未返回，已保存的输入保留。可以再次关闭此标签核对回执。' : 'Close confirmation is pending. Saved input is preserved. Close this tab again to check the receipt.'}</p>
-      : state.saveError ? <p className="interactive-notice" role="alert">{state.saveError === 'interactive_state_protected' ? calculationMessage(state.saveError, isZh) : state.saveError === 'interactive_writer_busy' ? (isZh ? '另一个视图正在修改条件；这里保持只读。接管会使原视图停止保存。' : 'Another view is editing. This view is read-only. Taking over stops saves from the other view.') : state.phase === 'writer_lost' ? (isZh ? '保存身份已失效，当前输入保留。接管后可重试保存。' : 'The writer is no longer current. Your input is preserved. Take over to retry.') : (isZh ? '条件尚未确认保存，当前输入保留。可以重试。' : 'Saving is unconfirmed. Your input is preserved. Retry saving.')}</p> : null}
-    {error && error !== state.saveError ? <p className="interactive-notice" role="status">{calculationMessage(error, isZh)}</p> : null}
+      : showConditions && state.saveError ? <p className="interactive-notice" role="alert">{state.saveError === 'interactive_state_protected' ? calculationMessage(state.saveError, isZh) : state.saveError === 'interactive_writer_busy' ? (isZh ? '另一个视图正在修改条件；这里保持只读。接管会使原视图停止保存。' : 'Another view is editing. This view is read-only. Taking over stops saves from the other view.') : state.phase === 'writer_lost' ? (isZh ? '保存身份已失效，当前输入保留。接管后可重试保存。' : 'The writer is no longer current. Your input is preserved. Take over to retry.') : (isZh ? '条件尚未确认保存，当前输入保留。可以重试。' : 'Saving is unconfirmed. Your input is preserved. Retry saving.')}</p> : null}
+    {error && error !== state.saveError ? <p className="interactive-notice" role="status">{showConditions ? calculationMessage(error, isZh) : (isZh ? '暂时无法显示已保存的视图。' : 'Unable to display the saved view.')}</p> : null}
     <InteractiveSourceIssues issues={sourceIssues} isZh={isZh} />
     <InteractiveRenderContext.Provider value={{ session, state, showResults: sdkReady && !error, provenance, isZh }}>
       <Renderer.Root response={session.content.program} library={library} initialState={initial} toolProvider={null} publishObservability={false} onError={onError} onStateUpdate={onStateUpdate}>
@@ -69,7 +74,7 @@ export function InteractiveSurface({ session, provenance, sourceIssues, isZh, in
         <Renderer.Content />
       </Renderer.Root>
     </InteractiveRenderContext.Provider>
-    <InteractiveDraftPreparation session={session} isZh={isZh} />
+    {showConditions ? <InteractiveDraftPreparation session={session} isZh={isZh} /> : null}
     <InteractiveSources provenance={provenance} isZh={isZh} />
   </section>;
 }

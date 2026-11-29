@@ -18,6 +18,7 @@ test('Desktop projects only enabled role capabilities and returns real file obse
   const model = { providerId: 'test', modelId: 'test', modelProviderId: 'test', family: 'test' };
   const plan = plans.createPlan({ planId: 'plan-a', conversationId: 'child-a', title: 'Compare costs', tasks: [],
     delegationOrigin: { workspaceId: 'bot-a', parentConversationId: 'parent-a', sessionId: 'session-a', readOnly: true, phase: 'running',
+      capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' },
       anchorMessageId: 'anchor-a', inputId: 'input-a', modelSelection: { worker: model, explorer: model, verifier: model,
         source: { worker: 'global' }, resolvedAt: '2026-11-03T00:00:00Z' } } });
   let enabled = true;
@@ -30,6 +31,8 @@ test('Desktop projects only enabled role capabilities and returns real file obse
   const capabilities = turnProfile => createRuntimeToolProjection({ projectionOptions: { mode: turnProfile.role === 'project_agent' ? 'project_agent' : ['explorer', 'verifier'].includes(turnProfile.agentKind) ? 'explorer' : 'goal',
     turnProfile, readOnlyWorkSession: true } }).projection.capabilities.map(tool => tool.capabilityId).filter(id => id.startsWith('local.interactive.'));
   assert.deepEqual(capabilities(profile), ['local.interactive.publish', 'local.interactive.inspect']);
+  assert.deepEqual(capabilities({ ...profile, requiredCapabilities: [] }), []);
+  assert.deepEqual(capabilities({ ...profile, requiredCapabilities: ['local.interactive.inspect'] }), ['local.interactive.inspect']);
   assert.deepEqual(capabilities({ role: 'project_agent', workspaceId: 'bot-a' }), ['local.interactive.inspect']);
   assert.deepEqual(capabilities({ ...profile, agentKind: 'explorer' }), []);
   assert.deepEqual(capabilities({ ...profile, agentKind: 'verifier' }), ['local.interactive.inspect']);

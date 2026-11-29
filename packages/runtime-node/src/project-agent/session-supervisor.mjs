@@ -1,6 +1,6 @@
 import { CONTINUITY_CAPABILITY_IDS } from './working-context-specs.mjs';
 import { INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_PUBLISH_CAPABILITY } from '@peer-agent/protocol';
-import { interactiveRoleAllows } from '../interactive-results/role-policy.mjs';
+import { interactiveRoleAllows, workSessionCapabilityRequirements } from '../interactive-results/role-policy.mjs';
 import { controlProjectWork } from './work-control.mjs';
 import { executionAdmissionDenial } from './execution-admission.mjs';
 import { createSessionControl } from './session-control.mjs';
@@ -29,7 +29,7 @@ import { verificationProgressFromPlan } from './verification-progress.mjs';
 import { buildVerificationDetail } from './verification-detail.mjs';
 import { sessionFactsFromPlan } from './session-facts.mjs';
 import { admitDelegationCriteria } from './criterion-authority.mjs';
-import { evaluateDelegationCapabilities, validCapabilityRequirements } from './capability-admission.mjs';
+import { delegationCapabilityRequirements, evaluateDelegationCapabilities, validCapabilityRequirements } from './capability-admission.mjs';
 import { isHostHandoffPause } from './session-host-handoff.mjs';
 import { hasCurrentUserUrgency, isCanonicalUserInput } from './user-priority.mjs';
 import path from 'node:path';
@@ -94,15 +94,16 @@ export function evaluateWorkSessionWrite(plan, action = {}) {
   if (!sessionExecutionCurrent(plan)) return { allowed: false, error: 'work_execution_stopped' };
   const resourceDenial = executionAdmissionDenial(plan, action);
   if (resourceDenial) return { allowed: false, error: resourceDenial };
-  if (!interactiveRoleAllows(action.capabilityId, action.turnProfile)) return { allowed: false, error: 'interactive_role_denied' };
+  const requiredCapabilities = workSessionCapabilityRequirements(plan?.delegationOrigin);
+  if (!interactiveRoleAllows(action.capabilityId, action.turnProfile, requiredCapabilities)) return { allowed: false, error: 'interactive_role_denied' };
   if (action.capabilityId === INTERACTIVE_PUBLISH_CAPABILITY && (!plan?.delegationOrigin || !action.executionIdentity
     || !sameExecution(action.executionIdentity, executionIdentity(plan)))) return { allowed: false, error: 'interactive_execution_stale' };
   if (plan?.delegationOrigin?.readOnly !== true) return { allowed: true };
-  return readOnlyWorkCapabilityAllowed(action) ? { allowed: true } : { allowed: false, error: 'read_only', message: '只读任务不能写入。' };
+  return readOnlyWorkCapabilityAllowed(action, requiredCapabilities) ? { allowed: true } : { allowed: false, error: 'read_only', message: '只读任务不能写入。' };
 }
 
 /** Inventory has no execution grant. Actual dispatch additionally checks plan/epoch above. */
-export function readOnlyWorkCapabilityAllowed(action = {}) {
+export function readOnlyWorkCapabilityAllowed(action = {}, requiredCapabilities = undefined) {
   const capabilityId = typeof action.capabilityId === 'string' ? action.capabilityId : '';
   const permissionKind = typeof action.permissionKind === 'string' ? action.permissionKind : '';
   const toolName = typeof action.toolName === 'string'
@@ -114,9 +115,9 @@ export function readOnlyWorkCapabilityAllowed(action = {}) {
   // Bookkeeping of task facts and loading Skill text do not execute project mutations.
   const reading = READ_ONLY_CAPABILITIES.has(capabilityId) || capabilityId.startsWith('local.skill.')
     || (capabilityId.startsWith('local.mcp.') && ['L0_inert', 'L1_local_read'].includes(action.riskLevel));
-  const internalPublication = capabilityId === INTERACTIVE_PUBLISH_CAPABILITY && interactiveRoleAllows(capabilityId, action.turnProfile)
+  const internalPublication = capabilityId === INTERACTIVE_PUBLISH_CAPABILITY
     && (action.riskLevel === undefined || ['L2_local_write', 'L2_low_write'].includes(action.riskLevel));
-  return !writing && (reading || internalPublication) && interactiveRoleAllows(capabilityId, action.turnProfile);
+  return !writing && (reading || internalPublication) && interactiveRoleAllows(capabilityId, action.turnProfile, requiredCapabilities);
 }
 
 export function resolvePlanApproval(policy, input = {}) {
@@ -507,7 +508,8 @@ export function createSessionSupervisor({
       return { ok: false, error: 'invalid_capability_requirements' };
     }
     let availableCapabilities;
-    try { availableCapabilities = await readDelegationCapabilities?.({ readOnly: input.readOnly === true, workspaceId }); }
+    try { availableCapabilities = await readDelegationCapabilities?.({ readOnly: input.readOnly === true, workspaceId,
+      requiredCapabilities: delegationCapabilityRequirements(input).required }); }
     catch { availableCapabilities = undefined; }
     const worker = evaluateDelegationCapabilities(input, availableCapabilities);
     if (!worker.ok || !worker.required.includes(INTERACTIVE_PUBLISH_CAPABILITY)) return worker;
