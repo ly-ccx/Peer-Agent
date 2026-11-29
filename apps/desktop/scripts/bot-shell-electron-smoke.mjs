@@ -216,7 +216,7 @@ const liveMessages = seededMessages.length > 4096 && !recoveryOnly
   ? [seededMessages[100], ...seededMessages.slice(-3800)] : seededMessages;
 writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
-settings.memory = { enabled: !memoryPolicyOnly };
+settings.memory = { enabled: false };
 if (classicUiFixture) settings.workspaces.push({ id: 'rc-ui-classic-workspace', path: classicUiFixture.workspacePath, name: 'UI 规范回归' });
 if (botModelFixtures.length) settings.fallbackVision = { providerId: botModelFixtures[0].id };
 const isolation = prepareLabIsolation({ sourceRoot: source, labHome: home });
@@ -586,6 +586,20 @@ try {
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
   await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
   await until(() => page.locator('.bot-row').count(), count => sharedUiOnly ? count >= fixture.scale.bots : count === fixture.scale.bots);
+  if (!memoryPolicyOnly && fixture.scale.memories > 0) {
+    // Keep bootstrap isolated from the seeded memory corpus. Existing ordinary
+    // memory projections use an applied Core receipt before their first read.
+    report.memoryFixturePolicy = await page.evaluate(async workspaceId => {
+      const result = await window.peerAgent.projectMemoryPolicy({ workspaceId });
+      const { settingsRevision, profileRevision } = result.policy;
+      return window.peerAgent.projectMemorySetSwitches({
+        workspaceId,
+        expected: { settingsRevision, profileRevision },
+        patch: { globalEnabled: true },
+      });
+    }, fixture.bots[0].workspaceId);
+    assert.equal(report.memoryFixturePolicy.ok, true);
+  }
   if (memoryPolicyOnly) {
     await selectBotByName(page, path.basename(fixture.bots[0].path));
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });

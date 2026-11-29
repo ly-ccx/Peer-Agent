@@ -871,7 +871,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 .bot-memory-setting-row .bot-drawer-note { margin: 0; font-size: var(--ui-font-meta); }
 .bot-drawer-body .bot-memory-setting-row .peer-switch { flex: 0 0 auto; min-width: 32px; min-height: 32px; }
 @media (forced-colors: active) {
-  .bot-drawer-body .bot-memory-setting-row .peer-switch .peer-switch-thumb {
+  .bot-drawer-body .bot-memory-setting-row .peer-switch[data-state] .peer-switch-thumb {
     forced-color-adjust: none;
     background: ButtonText;
   }

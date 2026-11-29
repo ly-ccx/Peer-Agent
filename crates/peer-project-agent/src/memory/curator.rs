@@ -718,7 +718,7 @@ mod tests {
         fs::write(ws.path().join("src/config.rs"), b"const PG: u8 = 16;\n").unwrap();
 
         let curator = MemoryCurator::new(home.path());
-        let mut last_out = None;
+        let mut learned_ids = Vec::new();
         for idx in 1..=3 {
             let ep = MemoryEpisode {
                 id: format!("ep-{idx}"),
@@ -758,18 +758,26 @@ mod tests {
                     }
                 ]
             });
-            last_out = Some(curator.apply_episode_output(
+            let outcome = curator.apply_episode_output(
                 "ws-c",
                 ws.path(),
                 &ep,
                 &model_json.to_string(),
                 true,
                 &[],
-            ));
+            );
+            learned_ids.extend(outcome.learned_ids);
         }
 
-        let out = last_out.unwrap();
-        assert!(!out.learned_ids.is_empty());
+        let facts = curator.store().list(&crate::memory::MemoryFilter {
+            scope: Some("project"),
+            workspace_id: Some("ws-c"),
+            kind: Some("fact"),
+            status: Some("active"),
+        });
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].text, "uses postgres 16");
+        assert_eq!(learned_ids, [facts[0].id.clone()]);
         let all = curator.store().list(&crate::memory::MemoryFilter {
             scope: Some("user"),
             workspace_id: None,

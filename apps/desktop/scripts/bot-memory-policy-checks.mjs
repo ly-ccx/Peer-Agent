@@ -81,6 +81,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     const offThumb = await thumb(global);
     const onThumb = await thumb(project);
     assert.notEqual(offThumb.color, 'rgba(0, 0, 0, 0)');
+    assert.equal(onThumb.color, offThumb.color, 'both thumb states use the system foreground color');
     assert.ok(onThumb.inset > offThumb.inset, 'forced-colors switch states retain distinct thumb positions');
     const forced = path.join(captureDirectory, 'adr140-memory-policy-forced-colors.png');
     await controls.screenshot({ path: forced, animations: 'disabled' });
