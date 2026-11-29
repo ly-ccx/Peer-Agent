@@ -1,7 +1,8 @@
 // Shared configuration ownership; no credential, model or execution authority.
 import { constants, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
-  openSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+  openSync, opendirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import path from 'node:path';
 
 /** @param {object | null | undefined} row @returns {string | null} */
@@ -104,46 +105,190 @@ function readFileBounded(fd, bytes) {
   }
   return used;
 }
+const OWNER_FILE = 'owner.json';
+const MAX_OWNER_BYTES = 1024;
+const NOFOLLOW_READ = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+// Directory times can change on publication or rename. Some filesystems also
+// report birthtime as ctime, so pair the stable file ID with the owner's nonce.
+const objectId = stat => `${stat.dev}:${stat.ino}`;
+
+function lockIdentity(lock) {
+  try {
+    const stat = lstatSync(lock, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink()) fail('model_config_lock_invalid');
+    return objectId(stat);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function readLockOwner(lock) {
+  const file = path.join(lock, OWNER_FILE);
+  let fd;
+  try {
+    const before = lstatSync(file, { bigint: true });
+    if (!before.isFile() || before.size > BigInt(MAX_OWNER_BYTES)) return null;
+    fd = openSync(file, NOFOLLOW_READ);
+    if (stamp(fstatSync(fd, { bigint: true })) !== stamp(before)) return null;
+    const bytes = Buffer.alloc(MAX_OWNER_BYTES + 1);
+    const count = readFileBounded(fd, bytes);
+    if (BigInt(count) !== before.size || stamp(lstatSync(file, { bigint: true })) !== stamp(before)) return null;
+    const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, count));
+    const owner = JSON.parse(content);
+    if (!record(owner) || Object.keys(owner).length !== 5 || owner.version !== 1
+      || !Number.isInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff
+      || !validHost(owner.host)
+      || !Number.isSafeInteger(owner.createdAtMs) || owner.createdAtMs <= 0
+      || typeof owner.nonce !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(owner.nonce)) return null;
+    // JSON.parse collapses duplicate keys and accepts floats that deserialize
+    // differently in Rust. The owner document has five scalar fields.
+    const tokens = content.match(/"(?:\\.|[^"\\])*"(?:\s*:)?|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g) ?? [];
+    if (tokens.filter(token => token.endsWith(':')).length !== 5
+      || tokens.some(token => !token.startsWith('"') && !/^\d+$/.test(token))) return null;
+    return owner;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function validHost(host) {
+  return typeof host === 'string' && host.isWellFormed() && Buffer.byteLength(host) <= 255
+    && host.length > 0 && !/[\x00-\x20\x7f]/.test(host);
+}
+
+function hasLockBody(lock, nonce) {
+  const dir = opendirSync(lock);
+  try {
+    const first = dir.readSync();
+    return nonce === null ? first === null
+      : first?.name === OWNER_FILE && dir.readSync() === null && readLockOwner(lock)?.nonce === nonce;
+  } finally { dir.closeSync(); }
+}
+
+function lockMatches(lock, id, nonce) {
+  try { return lockIdentity(lock) === id && hasLockBody(lock, nonce) && lockIdentity(lock) === id; }
+  catch { return false; }
+}
+
+function quarantineLock(lock, id, nonce) {
+  if (!lockMatches(lock, id, nonce)) return false;
+  const moved = `${lock}.reclaim.${randomUUID()}`;
+  try { renameSync(lock, moved); }
+  catch (error) {
+    if (['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(error.code) || !lockMatches(lock, id, nonce)) return false;
+    throw error;
+  }
+  // rename cannot compare the source identity atomically. Preserve the whole
+  // quarantine if a replacement was moved. Its holder's path check fences it.
+  if (!lockMatches(moved, id, nonce)) fail('model_config_lock_changed');
+  try {
+    if (nonce !== null) unlinkSync(path.join(moved, OWNER_FILE));
+    rmdirSync(moved);
+  } catch { fail('model_config_lock_changed'); }
+  return true;
+}
+
+// Offline maintenance only. The caller must have stopped all writers for file,
+// including RC.46. An empty directory has no evidence of its owner's liveness.
+export function reclaimEmptyLegacyModelConfigLock(file) {
+  const lock = `${canonicalFile(file)}.lock`;
+  const id = lockIdentity(lock);
+  return id !== null && quarantineLock(lock, id, null);
+}
+
+function isDead(pid) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === 'ESRCH'; }
+}
+
+function initializeLock(lock, identity, metadata) {
+  const file = path.join(lock, OWNER_FILE);
+  let openedId;
+  try {
+    const fd = openSync(file, 'wx', 0o600);
+    try {
+      openedId = objectId(fstatSync(fd, { bigint: true }));
+      writeFileSync(fd, JSON.stringify(metadata));
+    } finally { closeSync(fd); }
+  } catch (error) {
+    // Remove only what this exclusive create published, even on a short write.
+    try {
+      if (lockIdentity(lock) === identity) {
+        if (openedId !== undefined) {
+          const stat = lstatSync(file, { bigint: true });
+          if (stat.isFile() && objectId(stat) === openedId) unlinkSync(file);
+        }
+        rmdirSync(lock);
+      }
+    } catch { /* Preserve an unknown body and report the original write error. */ }
+    throw error;
+  }
+}
+
+function ownershipError(owner) {
+  fail(owner.committed ? 'model_config_commit_unknown' : 'model_config_lock_changed');
+}
+
+function checkLock(lock, owner) {
+  let current;
+  try {
+    current = lockIdentity(lock) === owner.id && readLockOwner(lock)?.nonce === owner.nonce
+      && lockIdentity(lock) === owner.id;
+  } catch { ownershipError(owner); }
+  if (!current) ownershipError(owner);
+}
+
+// Shared mkdir protocol with Rust. Only a proven dead local owner is eligible
+// for online recovery. Legacy and incomplete lock bodies stay busy.
 export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
   mkdirSync(path.dirname(file), { recursive: true });
   const canonical = canonicalFile(file);
   const lock = `${canonical}.lock`;
   const existing = owners.get(canonical);
-  const ownershipError = owner => fail(owner.committed ? 'model_config_commit_unknown' : 'model_config_lock_changed');
-  const check = owner => {
-    let current;
-    try { current=identity(lock); } catch { ownershipError(owner); }
-    if (current !== owner.id) ownershipError(owner);
-  };
-  if (existing) { check(existing); return action(); }
+  if (existing) { checkLock(lock, existing); return action(); }
+  const host = hostname();
+  const metadata = { version: 1, pid: process.pid, host, createdAtMs: Date.now(), nonce: randomUUID() };
+  if (!validHost(host) || metadata.createdAtMs <= 0) fail('model_config_lock_invalid');
   const deadline = performance.now() + timeoutMs;
+  let firstContention = true;
   for (;;) {
     try { mkdirSync(lock, { mode: 0o700 }); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      if (performance.now() >= deadline) fail('model_config_lock_busy');
-      let current;
-      try { current=lstatSync(lock); }
-      catch (inspectError) {
-        if (inspectError.code==='ENOENT') continue; // Owner released after mkdir.
-        throw inspectError;
+      // A zero-wait attempt can perform one recovery probe without sleeping.
+      if (performance.now() >= deadline && !(timeoutMs === 0 && firstContention)) fail('model_config_lock_busy');
+      firstContention = false;
+      const id = lockIdentity(lock);
+      if (id !== null) {
+        const owner = readLockOwner(lock);
+        if (owner?.host === host && owner.pid !== process.pid && isDead(owner.pid)
+          && quarantineLock(lock, id, owner.nonce)) continue;
       }
-      if (!current.isDirectory() || current.isSymbolicLink()) fail('model_config_lock_invalid');
-      Atomics.wait(pause, 0, 0, Math.min(5, Math.max(0, deadline - performance.now())));
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) fail('model_config_lock_busy');
+      if (id !== null) Atomics.wait(pause, 0, 0, Math.min(5, remaining));
     }
   }
-  const owner = {id: identity(lock), committed: false};
-  if (owner.id===null) fail('model_config_lock_changed');
+  const owner = { id: lockIdentity(lock), nonce: metadata.nonce, committed: false };
+  if (owner.id === null) fail('model_config_lock_changed');
+  initializeLock(lock, owner.id, metadata);
+  checkLock(lock, owner);
   owners.set(canonical, owner);
   try {
     const result = action();
     if (result && typeof result.then === 'function') fail('model_config_async_transaction');
-    check(owner);
+    checkLock(lock, owner);
     return result;
   } finally {
     owners.delete(canonical);
-    check(owner); // Never remove a replacement owner or an unknown lock body.
-    try { rmdirSync(lock); } catch { ownershipError(owner); }
+    if (!lockMatches(lock, owner.id, owner.nonce)) ownershipError(owner);
+    try {
+      unlinkSync(path.join(lock, OWNER_FILE));
+      rmdirSync(lock);
+    } catch { ownershipError(owner); }
   }
 }
 export function replaceModelConfigFile(file, expected, value) {
@@ -153,13 +298,16 @@ export function replaceModelConfigFile(file, expected, value) {
     if (bytes.length > MAX_BYTES) fail('model_config_limit');
     if (readModelConfigFile(file).revision !== expected) fail('model_config_changed');
     const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+    const canonical = canonicalFile(file);
+    const owner = owners.get(canonical);
     let fd, renamed = false;
     try {
       fd = openSync(temporary, 'wx', 0o600);
       writeFileSync(fd, bytes); fsyncSync(fd); closeSync(fd); fd = undefined;
       if (readModelConfigFile(file).revision !== expected) fail('model_config_changed');
+      checkLock(`${canonical}.lock`, owner);
       renameSync(temporary, file); renamed = true;
-      owners.get(canonicalFile(file)).committed = true;
+      owner.committed = true;
       fd = openSync(path.dirname(file), 'r'); fsyncSync(fd); closeSync(fd); fd = undefined;
       return readModelConfigFile(file);
     } catch (error) { if (renamed) fail('model_config_commit_unknown'); throw error; }
