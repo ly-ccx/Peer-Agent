@@ -35,24 +35,8 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh }: {
 
   return (
     <section className="bot-working-plan" aria-label={isZh ? '工作计划' : 'Working plan'}>
-      <div className="bot-working-plan-strip">
-        <span className="bot-working-plan-count" aria-label={isZh ? `已完成 ${completed} 项，共 ${total} 项` : `${completed} of ${total} steps completed`}>
-          {completed}/{total}
-        </span>
-        <span className="bot-working-plan-preview" title={preview}>{preview}</span>
-        <button
-          className="bot-working-plan-toggle"
-          type="button"
-          aria-label={toggleLabel}
-          title={toggleLabel}
-          aria-expanded={expanded}
-          aria-controls={detailsId}
-          onClick={() => setExpanded(open => !open)}
-        >
-          <PeerIcon name={expanded ? 'chevronUp' : 'chevronDown'} size={14} />
-        </button>
-      </div>
-      <div id={detailsId} className="bot-working-plan-details" hidden={!expanded}>
+      <div id={detailsId} className="bot-working-plan-details" role="region" tabIndex={0}
+        aria-label={isZh ? '工作计划步骤' : 'Working plan steps'} hidden={!expanded}>
         {expanded ? (
           <>
             <ol className="bot-working-plan-steps" role="list">
@@ -76,6 +60,23 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh }: {
           </>
         ) : null}
       </div>
+      <button
+        className="bot-working-plan-strip"
+        type="button"
+        aria-label={toggleLabel}
+        title={toggleLabel}
+        aria-expanded={expanded}
+        aria-controls={detailsId}
+        aria-describedby={`${detailsId}-count ${detailsId}-preview`}
+        onClick={() => setExpanded(open => !open)}
+      >
+        <span id={`${detailsId}-count`} className="bot-working-plan-count"
+          aria-label={isZh ? `已完成 ${completed} 项，共 ${total} 项` : `${completed} of ${total} steps completed`}>
+          {completed}/{total}
+        </span>
+        <span id={`${detailsId}-preview`} className="bot-working-plan-preview" title={preview}>{preview}</span>
+        <PeerIcon name={expanded ? 'chevronDown' : 'chevronUp'} size={14} />
+      </button>
     </section>
   );
 }

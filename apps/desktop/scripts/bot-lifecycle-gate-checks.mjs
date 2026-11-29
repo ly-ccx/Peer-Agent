@@ -51,7 +51,7 @@ export async function checkBotLifecycleGates({page, until, report, captureDirect
       const activeRow = await taskEntry(page, session, { source: 'active' });
       await activeRow.focus(); await page.keyboard.press('Enter');
       const detail = page.locator('.bot-task-workspace');
-      await until(() => detail.locator('.bot-task-status-pill').innerText(), text => text === expected);
+      await until(() => detail.locator('.bot-tb-status-text').innerText(), text => text === expected);
       assert.equal(await detail.getAttribute('data-status'), decision.status);
       assert.equal(await detail.locator('.bot-task-inspector').count(), 0);
       assert.equal(await page.getByRole('button', { name: '任务详情', exact: true }).getAttribute('aria-expanded'), 'false');

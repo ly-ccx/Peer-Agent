@@ -21,6 +21,7 @@ import { checkBotChatDetails } from './bot-shell-chat-detail-checks.mjs';
 import { checkModelSwitchOnly } from './bot-model-switch-checks.mjs';
 import { checkSurfaceMotion } from './bot-surface-motion-checks.mjs';
 import { checkBotCoordination } from './bot-coordination-checks.mjs';
+import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
@@ -66,7 +67,8 @@ const startupOnly = process.argv.includes('--startup-only');
 const startupCommand = path.join(root, 'startup-command.json');
 if (startupOnly) writeFileSync(startupCommand, JSON.stringify({ release: false }));
 const sharedUiOnly = process.argv.includes('--shared-ui-only');
-const workSurfaces = process.argv.includes('--task-detail-only') || process.argv.includes('--completion-review-only') || process.argv.includes('--verification-only') || process.argv.includes('--lifecycle-only') || process.argv.includes('--access-policy-only') || process.argv.includes('--conversation-typography-only') || process.argv.includes('--reply-receipt-only') || process.argv.includes('--work-surfaces') || process.argv.includes('--work-surfaces-only') || process.argv.includes('--history-motion-only') || process.argv.includes('--agent-activity-only') || process.argv.includes('--task-cancel-only') || process.argv.includes('--image-permission-only');
+const focusedTaskWorkspace = process.argv.includes('--task-workspace-only');
+const workSurfaces = focusedTaskWorkspace || process.argv.includes('--task-detail-only') || process.argv.includes('--completion-review-only') || process.argv.includes('--verification-only') || process.argv.includes('--lifecycle-only') || process.argv.includes('--access-policy-only') || process.argv.includes('--conversation-typography-only') || process.argv.includes('--reply-receipt-only') || process.argv.includes('--work-surfaces') || process.argv.includes('--work-surfaces-only') || process.argv.includes('--history-motion-only') || process.argv.includes('--agent-activity-only') || process.argv.includes('--task-cancel-only') || process.argv.includes('--image-permission-only');
 const workCommand = path.join(root, 'work-command.json');
 const effortCommand = path.join(root, 'effort-command.json');
 writeFileSync(effortCommand, JSON.stringify({ failNext: false }));
@@ -81,7 +83,7 @@ const focusedCancellation = process.argv.includes('--task-cancel-only');
 const focusedReplyQuote = process.argv.includes('--reply-quote-only');
 const focusedWorkSurfaces = process.argv.includes('--work-surfaces-only');
 const fixture = seedBotShellHome({ home, ...(longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
-  : focusedQuickChat || focusedAttention || focusedCancellation ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
+  : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } } : {}) });
 const recoveryHistories = recoveryOnly ? await Promise.all(fixture.bots.map(bot => seedHistoryRecovery({ home, bot }))) : [];
@@ -104,7 +106,7 @@ let botModelFixtures = [];
     providerFetch: () => { throw Error('No fixture model network allowed'); },
   });
   for (const suffix of ['A', 'B']) models.addProvider({ provider: 'openai', groupId: 'rc-model-menu-fixture', model: `rc-bot-model-${suffix.toLowerCase()}`,
-    modelLabel: `RC Bot model ${suffix}`, name: 'RC synthetic channel', apiKey: 'rc-fixture-only-not-a-real-key', baseUrl: model.url,
+    modelLabel: focusedTaskWorkspace && suffix === 'A' ? 'Claude Opus 4.6' : `RC Bot model ${suffix}`, name: 'RC synthetic channel', apiKey: 'rc-fixture-only-not-a-real-key', baseUrl: model.url,
     wireOverride: 'openai-chat', metadataSource: 'custom', supportsVision: true, supportsReasoning: true,
     reasoningParamStyle: 'openai-effort', reasoningEffortValues,
     reasoningEffortMap: Object.fromEntries(reasoningEffortValues.map(effort => [effort, effort])) });
@@ -620,6 +622,10 @@ try {
     await page.getByRole('button', { name: '刷新诊断', exact: true }).click();
     await page.locator('.project-diagnostics__summary').waitFor();
     await checkSharedUiConventions({ page, app, report, captureDirectory: root, classicFixture: classicUiFixture });
+  } else if (focusedTaskWorkspace) {
+    await selectBotByName(page, 'project-000');
+    await checkBotTaskWorkspace({ page, until, report, captureDirectory: artifactDirectory ?? root, home,
+      bot: fixture.bots[0], model: botModelFixtures[0], commandFile: workCommand });
   } else if (process.argv.includes('--task-detail-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
@@ -881,6 +887,8 @@ try {
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
     await checkBotWindowMaterial({ page, until, report, captureDirectory: root });
     await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand });
+    await checkBotTaskWorkspace({ page, until, report, captureDirectory: root, home,
+      bot: fixture.bots[0], model: botModelFixtures[0], commandFile: workCommand });
     await checkBotTaskDetails({ page, until, report, captureDirectory: root, commandFile: workCommand, readTurns: () => readObserved('turns').length });
     await checkBotLifecycleGates({page,until,report,captureDirectory:root,commandFile:workCommand});
     await checkBotCoordination({page,until,report,captureDirectory:root,commandFile:workCommand});
@@ -926,7 +934,7 @@ try {
     captureDirectory: root, fixtureBot: fixture.bots[0], effortCommandFile: process.argv.includes('--effort-stability') ? effortCommand : null });
   }
   if (process.argv.includes('--work-surfaces')) await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
-  if (!process.argv.includes('--completion-review-only') && !process.argv.includes('--verification-only') && !process.argv.includes('--conversation-typography-only') && !process.argv.includes('--reply-receipt-only') && !process.argv.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
+  if (!focusedTaskWorkspace && !process.argv.includes('--completion-review-only') && !process.argv.includes('--verification-only') && !process.argv.includes('--conversation-typography-only') && !process.argv.includes('--reply-receipt-only') && !process.argv.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
   if (process.argv.includes('--diagnostics')) await checkBotShellDiagnostics({ page, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   assert.deepEqual(report.pageErrors, []);

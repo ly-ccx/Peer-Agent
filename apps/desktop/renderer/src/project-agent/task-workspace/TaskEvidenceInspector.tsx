@@ -1,8 +1,10 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useRef } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
 import type { DrawerSession } from '../state/drawerState';
+import type { FrozenTaskModel } from './frozenTaskModel';
+import { verdictStrip } from './verdictStrip';
 import type { TaskReportState } from '../state/taskDetailState';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { TaskVerification } from '../drawer/TaskVerification';
@@ -12,15 +14,17 @@ import { EvidencePreview } from '../drawer/EvidencePreview';
 export type InspectorTab = 'brief' | 'verdict' | 'coordination';
 
 export interface TaskEvidenceInspectorProps {
-  readonly open: boolean;
+  readonly id: string;
   readonly overlay: boolean;
   readonly workspaceId: string;
   readonly session: DrawerSession;
+  readonly model: FrozenTaskModel | null;
   readonly reportState: TaskReportState;
   readonly hasReadReport: boolean;
   readonly context: TaskConversationContext | null;
   readonly botName: string;
-  readonly initialTab?: InspectorTab;
+  readonly tab: InspectorTab | null;
+  readonly onSelectTab: (tab: InspectorTab) => void;
   readonly i18n: I18nRuntime;
   readonly triggerRef: React.RefObject<HTMLElement | null>;
   readonly onClose: () => void;
@@ -30,15 +34,17 @@ export interface TaskEvidenceInspectorProps {
 }
 
 export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
-  open,
+  id,
   overlay,
   workspaceId,
   session,
+  model,
   reportState,
   hasReadReport,
   context,
   botName,
-  initialTab = 'brief',
+  tab,
+  onSelectTab,
   i18n,
   triggerRef,
   onClose,
@@ -49,21 +55,15 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
   const isZh = i18n.locale.startsWith('zh');
   const hasVerification = Boolean(
     session.verification && (
-      session.verification.reviewAttempts.length > 0
+      verdictStrip(session.verification, isZh).tone || session.verification.reviewAttempts.length > 0
       || session.verification.checks.some(
         (check) => check.name === 'independent_verifier' && check.reason !== 'not_required',
       )
     ),
   );
-  const resolvedInitialTab: InspectorTab = initialTab === 'verdict' && !hasVerification ? 'brief' : initialTab;
-  const [tab, setTab] = useState<InspectorTab>(resolvedInitialTab);
   const panelRef = useRef<HTMLElement>(null);
 
-  useEffect(() => {
-    if (open) setTab(resolvedInitialTab);
-  }, [resolvedInitialTab, open]);
-
-  useInteractionLayer(open && overlay, {
+  useInteractionLayer(tab !== null && overlay, {
     roots: [panelRef],
     trigger: triggerRef,
     modal: false,
@@ -71,7 +71,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
     onClose,
   });
 
-  if (!open) return null;
+  if (!tab) return null;
 
   const tabs: ReadonlyArray<readonly [InspectorTab, string]> = hasVerification
     ? [
@@ -94,6 +94,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
 
   return (
     <aside
+      id={id}
       ref={panelRef}
       className={`bot-task-inspector${overlay ? ' is-overlay' : ''}`}
       aria-label={isZh ? '任务详情' : 'Task details'}
@@ -119,7 +120,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
             role="tab"
             aria-selected={activeTab === key}
             className={`bot-inspector-tab${activeTab === key ? ' is-active' : ''}`}
-            onClick={() => setTab(key)}
+            onClick={() => onSelectTab(key)}
           >
             {label}
           </button>
@@ -204,10 +205,10 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
                 <dt>{i18n.t('projectAgent.drawer.task.id')}</dt>
                 <dd><code>{session.sessionId}</code></dd>
               </div>
-              {session.modelLabel ? (
+              {model ? (
                 <div>
                   <dt>{i18n.t('projectAgent.drawer.frozenModel')}</dt>
-                  <dd>{session.modelLabel}</dd>
+                  <dd title={model.title}>{model.name}{model.effort ? ` · ${model.effort}` : null}</dd>
                 </div>
               ) : null}
               {session.anchorMessageId ? (

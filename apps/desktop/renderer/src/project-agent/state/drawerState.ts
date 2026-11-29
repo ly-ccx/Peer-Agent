@@ -3,8 +3,8 @@
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from '@peer-agent/protocol';
-import { normalizeExecutionResourceScope } from '@peer-agent/protocol';
+import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from '@peer-agent/protocol';
+import { isModelReasoningEffort, normalizeExecutionResourceScope } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 
 export const DRAWER_WIDTH = 380;
@@ -65,6 +65,9 @@ export interface DrawerSession {
   readonly anchorMessageId: string;
   readonly objectiveId?: string;
   readonly modelLabel: string;
+  readonly modelProviderId?: string;
+  readonly modelId?: string;
+  readonly modelEffort?: ModelReasoningEffort;
   readonly summary: string;
   readonly workerOutput?: string;
   readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
@@ -370,7 +373,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     conversationId: readString(record.conversationId),
     anchorMessageId: readString(origin.anchorMessageId),
     ...(readString(origin.objectiveId) ? {objectiveId:readString(origin.objectiveId)} : {}),
-    modelLabel: frozenModelLabel(origin.modelSelection),
+    ...readFrozenWorkerModel(origin.modelSelection),
     // This drawer field is the task instruction disclosure. Worker output now
     // has a distinct source; it must not be relabeled as task instructions.
     summary: readString(report.taskBrief) || (report.contentSource ? '' : readString(report.summary)),
@@ -468,12 +471,18 @@ export function briefFromMemories(items: readonly DrawerMemoryItem[]): string {
   return pinned?.text ?? '';
 }
 
-function frozenModelLabel(selection: unknown): string {
-  if (!selection || typeof selection !== 'object') return '';
-  const worker = (selection as { worker?: unknown }).worker;
-  if (!worker || typeof worker !== 'object') return '';
-  const record = worker as Record<string, unknown>;
-  return readString(record.modelId) || readString(record.modelProviderId);
+function readFrozenWorkerModel(selection: unknown): Pick<DrawerSession, 'modelLabel' | 'modelProviderId' | 'modelId' | 'modelEffort'> {
+  const worker = (selection as { worker?: unknown } | null)?.worker;
+  const record = worker && typeof worker === 'object' ? worker as Record<string, unknown> : {};
+  const modelId = readString(record.modelId);
+  const modelProviderId = readString(record.modelProviderId);
+  const modelEffort = record.reasoningEffort;
+  return {
+    modelLabel: modelId || modelProviderId || readString(worker),
+    ...(modelId ? { modelId } : {}),
+    ...(modelProviderId ? { modelProviderId } : {}),
+    ...(isModelReasoningEffort(modelEffort) ? { modelEffort } : {}),
+  };
 }
 
 function readStringList(value: unknown): string[] {
