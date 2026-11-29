@@ -1159,10 +1159,10 @@ export interface BootstrapPreloadApi {
   readonly projectAgentRetry: (params: { workspaceId: string; turnId: string }) => Promise<{ ok: boolean; code?: string }>;
   readonly projectAgentStopResponse: (params: ProjectAgentStopResponseRequest) => Promise<ProjectAgentStopResponseResult>;
   readonly projectAgentReadGitStatus: (params: { workspaceId: string }) => Promise<import('../../project-agent/gitStatusTypes').WorkPanelGitStatus>;
-  readonly projectAgentGitOverview: (params: import('../../project-agent/gitStatusTypes').BotGitWorkspaceRequest) => Promise<import('../../project-agent/gitStatusTypes').BotGitOverview>;
-  readonly projectAgentGitBranches: (params: import('../../project-agent/gitStatusTypes').BotGitRepositoryRequest) => Promise<import('../../project-agent/gitStatusTypes').BotGitBranches>;
-  readonly projectAgentGitSwitchBranch: (params: import('../../project-agent/gitStatusTypes').BotGitSwitchRequest) => Promise<import('../../project-agent/gitStatusTypes').BotGitMutation>;
-  readonly projectAgentGitCreateBranch: (params: import('../../project-agent/gitStatusTypes').BotGitCreateRequest) => Promise<import('../../project-agent/gitStatusTypes').BotGitMutation>;
+  readonly projectAgentGitOverview: (params: import('@peer-agent/protocol').BotGitWorkspaceRequest) => Promise<import('@peer-agent/protocol').BotGitOverview>;
+  readonly projectAgentGitBranches: (params: import('@peer-agent/protocol').BotGitRepositoryRequest) => Promise<import('@peer-agent/protocol').BotGitBranches>;
+  readonly projectAgentGitSwitchBranch: (params: import('@peer-agent/protocol').BotGitSwitchRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
+  readonly projectAgentGitCreateBranch: (params: import('@peer-agent/protocol').BotGitCreateRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
   readonly projectObjectivesList: (params: ProjectObjectiveListRequest) => Promise<ProjectObjectiveListResult>;
   readonly projectObjectivesUpdate: (params: ProjectObjectiveUpdateRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesPause: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;

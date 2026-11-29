@@ -956,7 +956,10 @@ export function registerDesktopProjectAgent({
   return [
     ...createProjectAgentIpcRegistrations({ projectAgent,
       readGitStatus: createWorkPanelGitStatus({ resolveWorkspacePath: resolveBotWorkspaceRoot, scopeToWorkspace: true }),
-      botGit: createBotGitService({ resolveWorkspaceRoot: resolveBotWorkspaceRoot }),
+      botGit: createBotGitService({
+        resolveWorkspaceRoot: resolveBotWorkspaceRoot,
+        withUserDirectoryMutation: executionScheduler.withUserDirectoryMutation,
+      }),
     }),
     ...createProjectMemoryIpcRegistrations({ memory }),
     ...createProjectObjectivesIpcRegistrations({ objectives }),

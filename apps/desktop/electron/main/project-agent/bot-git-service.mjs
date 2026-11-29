@@ -132,7 +132,12 @@ function operationError(error) {
   return fallbackError;
 }
 
-export function createBotGitService({ resolveWorkspaceRoot }) {
+/** @typedef {import('@peer-agent/protocol').BotGitOverview} BotGitOverview */
+/** @typedef {import('@peer-agent/protocol').BotGitBranches} BotGitBranches */
+/** @typedef {import('@peer-agent/protocol').BotGitMutation} BotGitMutation */
+
+export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMutation }) {
+  if (typeof withUserDirectoryMutation !== 'function') throw new TypeError('Git mutation requires resource admission');
   const readStatus = createWorkPanelGitRead({ timeoutMs: 3000, maxBytes: 512 * 1024 });
   const mutations = new Set();
 
@@ -202,6 +207,7 @@ export function createBotGitService({ resolveWorkspaceRoot }) {
       changedCount, stagedCount, unstagedCount, untrackedCount, clean };
   }
 
+  /** @returns {Promise<BotGitOverview>} */
   async function overview(payload) {
     try {
       const { root, assertCurrent } = await scope(payload);
@@ -214,6 +220,7 @@ export function createBotGitService({ resolveWorkspaceRoot }) {
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
+  /** @returns {Promise<BotGitBranches>} */
   async function branches(payload) {
     try {
       const { root, assertCurrent } = await scope(payload, 'repoKey');
@@ -228,6 +235,7 @@ export function createBotGitService({ resolveWorkspaceRoot }) {
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
+  /** @returns {Promise<BotGitMutation>} */
   async function mutate(payload, create) {
     try {
       const { root, assertCurrent } = await scope(payload, 'repoKey', ...(create ? ['name', 'startPoint'] : ['branch']));
@@ -270,10 +278,14 @@ export function createBotGitService({ resolveWorkspaceRoot }) {
         const filterOverrides = await checkoutFilterOverrides(repo, commit);
         const current = await probe(root, directory);
         if (current?.gitDir !== repo.gitDir || current?.commonDir !== commonDir) throw fail('invalid_repository');
-        await assertCurrent();
-        await runGit(directory, [...filterOverrides, 'switch', '--no-guess', '--no-recurse-submodules',
-          '--no-overwrite-ignore', ...args], { ...repo, writing: true });
-        return { ok: true, branch };
+        return await withUserDirectoryMutation([...new Set([directory, commonDir])], async () => {
+          try {
+            await assertCurrent();
+            await runGit(directory, [...filterOverrides, 'switch', '--no-guess', '--no-recurse-submodules',
+              '--no-overwrite-ignore', ...args], { ...repo, writing: true });
+            return { ok: true, branch };
+          } catch (error) { return { ok: false, code: operationError(error) }; }
+        });
       } finally { mutations.delete(commonDir); }
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }

@@ -1,6 +1,7 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
-import type { BotGitRepository, WorkPanelGitEntry, WorkPanelGitStatus } from '../gitStatusTypes';
+import type { BotGitRepository } from '@peer-agent/protocol';
+import type { WorkPanelGitEntry, WorkPanelGitStatus } from '../gitStatusTypes';
 
 type GitStatus = Extract<WorkPanelGitStatus, { kind: 'status' }>;
 

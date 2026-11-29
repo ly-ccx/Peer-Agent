@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
-import type { BotGitBranches, BotGitErrorCode, BotGitMutation, BotGitOverview, BotGitRepository } from '../gitStatusTypes';
+import type { BotGitBranches, BotGitErrorCode, BotGitMutation, BotGitOverview, BotGitRepository } from '@peer-agent/protocol';
 import { refreshBotGit } from '../state/botGitRefresh';
 import { gitBranchLabel, gitChangeLabel } from './BotWorkGitSection';
 import '../styles/bot-branch-pill.css';
@@ -45,10 +45,20 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
   }, [workspaceId, refresh]);
 
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const reload = () => setRefresh(value => value + 1);
+    const unsubscribe = clientApi.onProjectAgentChanged(event => {
+      if (event?.workspaceIds?.length && !event.workspaceIds.includes(workspaceId)) return;
+      clearTimeout(timer);
+      timer = setTimeout(reload, 120);
+    });
     window.addEventListener('focus', reload);
-    return () => window.removeEventListener('focus', reload);
-  }, []);
+    return () => {
+      clearTimeout(timer);
+      unsubscribe();
+      window.removeEventListener('focus', reload);
+    };
+  }, [workspaceId]);
 
   useLayoutEffect(() => {
     if (!open) return;

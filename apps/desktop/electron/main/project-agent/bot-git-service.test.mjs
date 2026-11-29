@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createExecutionScheduler } from '@peer-agent/runtime-node/project-agent';
 import { createBotGitService } from './bot-git-service.mjs';
 
 function fixture(t) {
@@ -20,7 +21,10 @@ function fixture(t) {
     if (previous[index] === undefined) delete process.env[name];
     else process.env[name] = previous[index];
   }));
-  const service = createBotGitService({ resolveWorkspaceRoot: id => id === 'bot' ? root : null });
+  const scheduler = createExecutionScheduler({ rootDir: join(folder, 'project-runtime') });
+  t.after(() => scheduler.close());
+  const service = createBotGitService({ resolveWorkspaceRoot: id => id === 'bot' ? root : null,
+    withUserDirectoryMutation: scheduler.withUserDirectoryMutation });
   const request = { workspaceId: 'bot' };
   function repository(dir, initial = 'main') {
     mkdirSync(dir, { recursive: true });
@@ -39,7 +43,7 @@ function fixture(t) {
     const base = commit();
     return { git, put, commit, base };
   }
-  return { folder, root, service, request, repository };
+  return { folder, root, service, request, repository, scheduler };
 }
 
 test('single repository reports local divergence, dirty counts and detached HEAD', async t => {
@@ -145,4 +149,43 @@ test('external checkout filters are blocked before touching the worktree', async
   assert.equal(readFileSync(join(root, 'tracked.txt'), 'utf8'), 'baseline\n');
   assert.equal(existsSync(join(root, '.gitattributes')), false);
   assert.equal(existsSync(join(root, 'filter-ran')), false);
+});
+
+test('active and reconciling resource claims block changing the current checkout', async t => {
+  const { root, request, service, repository, scheduler } = fixture(t);
+  const { git } = repository(root);
+  git('branch', 'destination');
+  const plan = { planId: 'plan', title: 'Writing task', targetWorkspacePath: root,
+    delegationOrigin: { workspaceId: 'bot', sessionId: 'session' } };
+  assert.equal(scheduler.reserveResources(plan).allowed, true);
+  assert.equal(scheduler.activateResources(plan), true);
+  const requestAtRoot = { ...request, repoKey: '.', branch: 'destination' };
+  assert.deepEqual(await service.switchBranch(requestAtRoot), { ok: false, code: 'repository_busy' });
+  scheduler.protectResources(plan, { state: 'reconciling', evidenceCalls: ['unknown-call'] });
+  assert.deepEqual(await service.switchBranch(requestAtRoot), { ok: false, code: 'repository_busy' });
+  assert.equal(git('branch', '--show-current'), 'main');
+});
+
+test('a second execution host can read existing claims but cannot reserve during user checkout', async t => {
+  const { folder, root, repository, scheduler } = fixture(t);
+  repository(root);
+  const otherHost = createExecutionScheduler({ rootDir: join(folder, 'project-runtime') });
+  t.after(() => otherHost.close());
+  const plan = { planId: 'next', targetWorkspacePath: root,
+    delegationOrigin: { workspaceId: 'bot', sessionId: 'next' } };
+  otherHost.prepareResources();
+  const entered = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const operation = scheduler.withUserDirectoryMutation([root], async () => {
+    entered.resolve();
+    await complete.promise;
+    return { ok: true };
+  });
+  await entered.promise;
+  try {
+    assert.deepEqual(otherHost.resourceSnapshot(), []);
+    assert.equal(otherHost.reserveResources(plan).allowed, false);
+  } finally { complete.resolve(); }
+  assert.deepEqual(await operation, { ok: true });
+  assert.equal(otherHost.reserveResources(plan).allowed, true);
 });

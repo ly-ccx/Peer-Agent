@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import { BOT_GIT_REFRESH } from './botGitRefresh';
-import type { BotGitRepository, WorkPanelGitStatus } from '../gitStatusTypes';
+import type { BotGitRepository } from '@peer-agent/protocol';
+import type { WorkPanelGitStatus } from '../gitStatusTypes';
 
 type GitStatus = Extract<WorkPanelGitStatus, { kind: 'status' }>;
 

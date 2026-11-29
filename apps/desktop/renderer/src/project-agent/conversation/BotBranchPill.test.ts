@@ -6,7 +6,7 @@ import type { ReactElement, ReactNode } from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
-import type { BotGitRepository } from '../gitStatusTypes';
+import type { BotGitRepository } from '@peer-agent/protocol';
 
 type Element = ReactElement<{ children?: ReactNode; [key: string]: any }>;
 const onlyRepo: BotGitRepository = {
