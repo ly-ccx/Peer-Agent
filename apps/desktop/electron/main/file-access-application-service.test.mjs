@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import test from 'node:test';
+import { createBotDocumentResolver } from './bot-document-reference.mjs';
 import { createFileAccessApplicationService } from './file-access-application-service.mjs';
 
 test('Bot filename search uses only the host-resolved directory and fails closed on denial', async () => {
@@ -313,6 +316,48 @@ test('git diff handles recovered untracked files and non-repositories', async ()
     diffText: '',
     error: 'not_a_git_repository',
   });
+});
+
+test('scoped reads, file Diff and historical versions use the file’s nested Git repository', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'peer-nested-git-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'Peer-Knowledge');
+  const docs = path.join(repo, 'design', 'product');
+  const target = path.join(docs, 'foo.md');
+  fs.mkdirSync(docs, { recursive: true });
+  const git = args => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  const executeGit = promisify(execFile);
+  git(['init', '--quiet']);
+  fs.writeFileSync(target, '# Committed\n');
+  git(['add', '.']);
+  git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'initial file']);
+  const commit = git(['rev-parse', 'HEAD']);
+  fs.writeFileSync(target, '# Working tree\n');
+  const service = createFileAccessApplicationService({
+    resolveBotDocument: createBotDocumentResolver({ environment: {}, getWorkspace: () => ({ ok: true, path: root }) }),
+    getSettings: () => ({}), pathExists: fs.existsSync, statPath: fs.statSync, readDirectory: fs.readdirSync,
+    readFile: fs.readFileSync, writeFile: fs.writeFileSync, createDirectory: fs.mkdirSync, watchDirectory: fs.watch,
+    executeGit: (cwd, args, options) => executeGit('git', ['-C', cwd, ...args], options),
+  });
+  const reference = { workspaceId: 'bot', path: './Peer-Knowledge/design/product/foo.md' };
+  const live = await service.readFile({ documentReference: reference });
+  assert.equal(live.content, '# Working tree\n');
+  assert.equal(live.resolvedFrom, root);
+  const diff = await service.getGitDiff({ documentReference: { ...reference, path: live.resolvedPath }, comparison: 'working' });
+  assert.equal(diff.status, 'modified');
+  assert.equal(diff.resolvedFrom, root);
+  assert.match(diff.diffText, /^-# Committed/m);
+  assert.match(diff.diffText, /^\+# Working tree/m);
+  const rangeDiff = await service.getGitRangeDiff({ documentReference: { ...reference, path: './Peer-Knowledge' }, fromRef: commit, comparison: 'working' });
+  assert.equal(rangeDiff.workspaceRoot, repo);
+  assert.match(rangeDiff.diffText, /^\+# Working tree/m);
+
+  fs.unlinkSync(target);
+  const old = await service.readFile({ documentReference: { ...reference, revision: { kind: 'git', commit } } });
+  assert.equal(old.content, '# Committed\n');
+  assert.equal(old.revision.path, 'design/product/foo.md');
+  const reopened = await service.readFile({ documentReference: { ...reference, path: old.resolvedPath, revision: old.revision } });
+  assert.deepEqual(reopened.observation, old.observation);
 });
 
 test('git range diff and branch list stay inside a known repository', async () => {

@@ -264,6 +264,7 @@ import { createConversationSessionApplicationService } from './conversation-sess
 import { createFileAccessApplicationService } from './file-access-application-service.mjs';
 import { readBoundedDirectoryEntries } from './workspace-file-search.mjs';
 import { createBotDocumentResolver } from './bot-document-reference.mjs';
+import { createBotDocumentSources } from './bot-document-sources.mjs';
 import { createGoalApplicationService } from './goal-application-service.mjs';
 import { createOpenPathApplicationService } from './open-path-application-service.mjs';
 import { createEditorLaunchService } from './editor-launch-service.mjs';
@@ -1930,14 +1931,8 @@ const workspaceApplicationService = createWorkspaceApplicationService({
 });
 
 const resolveBotDocumentReference = createBotDocumentResolver({
-  getWorkspace: workspaceId => projectAgentDirectory.projectAccess?.directory?.get(workspaceId),
-  getTaskSession: sessionId => projectAgentDirectory.projectAccess?.getSession(sessionId),
+  ...createBotDocumentSources({ getSettings: () => settingsStore.getAll(), getProjectAccess: () => projectAgentDirectory.projectAccess }),
   getTaskPlan: planId => goalPlanStore.getPlan(planId),
-  getKnownRoots: () => {
-    const settings = settingsStore.getAll();
-    return [...(settings.workspaces || []).map(item => typeof item === 'string' ? item : item?.path), settings.activeWorkspace]
-      .filter(value => typeof value === 'string' && path.isAbsolute(value));
-  },
   readGitOrigin: async root => {
     const [location, remote] = await Promise.all([
       execFileAsync('git', ['-C', root, 'rev-parse', '--show-toplevel']),

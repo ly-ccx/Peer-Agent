@@ -211,35 +211,18 @@ export function writeJsonAtomic(filePath, obj) {
 /** 单文件 JSON 读缓存（plan 详情热路径，避免 overview 反复 readFile+JSON.parse）。 */
 const jsonReadCache = new Map();
 
-// filePath -> { mtimeMs, size, value }
-
+// Native Core may atomically replace a plan without going through writeJsonAtomic.
 export function readJson(filePath) {
-  if (!existsSync(filePath)) {
-    jsonReadCache.delete(filePath);
-    return null;
-  }
-  let stat = null;
-  try {
-    stat = statSync(filePath);
-  } catch {
+  const version = goalFileVersion(filePath);
+  if (!version) {
     jsonReadCache.delete(filePath);
     return null;
   }
   const cached = jsonReadCache.get(filePath);
-  if (
-    cached &&
-    cached.mtimeMs === stat.mtimeMs &&
-    cached.size === stat.size
-  ) {
-    return cached.value;
-  }
+  if (cached?.version === version) return cached.value;
   try {
     const value = JSON.parse(readFileSync(filePath, 'utf8'));
-    jsonReadCache.set(filePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      value,
-    });
+    jsonReadCache.set(filePath, { version, value });
     return value;
   } catch {
     jsonReadCache.delete(filePath);
