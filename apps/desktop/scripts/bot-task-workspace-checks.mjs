@@ -47,6 +47,8 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
   const summary = plan.locator('.bot-working-plan-strip');
   const badge = form.locator('.bot-task-frozen-model');
   const details = header.getByRole('button', { name: '任务详情', exact: true });
+  const sidebar = page.locator('.bot-column-resizer');
+  const originalSidebarWidth = await sidebar.getAttribute('aria-valuenow');
   const modelText = model.modelLabel + ' · 高';
   const capture = name => page.screenshot({ path: path.join(captureDirectory, name + '.png'), animations: 'disabled', scale: 'css' });
 
@@ -97,12 +99,18 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
     await capture('dark-inspector-open');
     await details.click();
 
+    await sidebar.press('End');
+    assert.equal(await sidebar.getAttribute('aria-valuenow'), await sidebar.getAttribute('aria-valuemax'));
     await page.setViewportSize({ width: 690, height: 860 });
     for (const element of [header, workspace, form, plan]) {
       assert.equal(await element.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
     }
     assert.equal(await badge.textContent(), modelText);
-    assert.equal(await badge.locator('.bot-task-frozen-model-name').evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+    const labelWidth = await badge.locator('.bot-task-frozen-model-name').evaluate(node => ({
+      available: node.clientWidth, required: node.scrollWidth,
+    }));
+    assert.ok(labelWidth.required <= labelWidth.available + 1, JSON.stringify(labelWidth));
+    await form.getByText('完全访问', { exact: true }).waitFor();
     assert.equal(await form.locator('.bot-task-followup-hint').isVisible(), false);
 
     const finished = { ...session, status: 'result_ready', endedAt: new Date().toISOString(), observationRevision: 'reviewed' };
@@ -127,6 +135,10 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
     writeFileSync(commandFile + '.next', JSON.stringify({ ...initial, seq: ++seq }));
     renameSync(commandFile + '.next', commandFile);
     if (viewport) await page.setViewportSize(viewport);
+    if (originalSidebarWidth !== await sidebar.getAttribute('aria-valuenow')) {
+      if (originalSidebarWidth === await sidebar.getAttribute('aria-valuemin')) await sidebar.press('Home');
+      else await sidebar.dblclick();
+    }
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   }
 }

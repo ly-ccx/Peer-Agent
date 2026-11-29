@@ -45,3 +45,8 @@ test('the docked plan shares the composer surface and bounds its scrollable deta
   assert.match(ruleBody(planCss, '.bot-working-plan-details'), /max-height: min\(240px, 34vh\)[^}]+overflow: auto/);
   assert.match(ruleBody(planCss, '.bot-working-plan + .bot-touchbar-strip'), /border-radius: 0/);
 });
+
+test('a narrow task composer gives the frozen model room to wrap beside access controls', () => {
+  assert.match(workspaceCss, /@container task-stage \(max-width: 440px\) \{\s*\.bot-task-stage > \.bot-composer-shell/);
+  assert.match(workspaceCss, /@container task-followup \(max-width: 500px\) \{\s*\.bot-task-followup-leading \{ flex-wrap: wrap/);
+});

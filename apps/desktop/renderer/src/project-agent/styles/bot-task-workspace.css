@@ -21,6 +21,13 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  container: task-stage / inline-size;
+}
+
+@container task-stage (max-width: 440px) {
+  .bot-task-stage > .bot-composer-shell {
+    width: calc(100% - 2 * var(--space-2));
+  }
 }
 
 .bot-task-notice-action {
@@ -210,6 +217,7 @@
   align-items: center;
   gap: var(--space-1);
   min-width: 0;
+  max-width: 100%;
   padding: var(--space-1) var(--space-2);
   border-radius: var(--ui-radius-pill);
   background: var(--control-fill);
@@ -234,6 +242,7 @@
 }
 
 @container task-followup (max-width: 500px) {
+  .bot-task-followup-leading { flex-wrap: wrap; row-gap: var(--space-1); }
   .bot-task-followup-hint { display: none; }
 }
 
