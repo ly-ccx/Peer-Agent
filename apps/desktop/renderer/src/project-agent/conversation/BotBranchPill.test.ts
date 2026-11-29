@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import type { ReactElement, ReactNode } from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
-import type { BotGitRepository } from '@peer-agent/protocol';
+import type { BotGitBranches, BotGitCreateRequest, BotGitMutation, BotGitRepository, BotGitSwitchRequest } from '@peer-agent/protocol';
 
 type Element = ReactElement<{ children?: ReactNode; [key: string]: any }>;
 const onlyRepo: BotGitRepository = {
@@ -27,7 +28,15 @@ const compiled = ts.transpileModule(readFileSync(new URL('./BotBranchPill.tsx', 
 
 function mount(mode: 'single' | 'multi' | 'none') {
   const state: unknown[] = [];
+  const branches: BotGitBranches = {
+    ok: true, current: onlyRepo.branch, defaultRef: 'origin/main',
+    localBranches: ['feat/target', 'PeerAgent/dev/0.1.0'], remoteBranches: ['origin/main'],
+  };
+  const actionState: unknown[] = [branches];
+  let currentState = state;
   let cursor = 0;
+  const switches: BotGitSwitchRequest[] = [];
+  const creates: BotGitCreateRequest[] = [];
   let dismiss: () => void;
   const response = mode === 'single' ? [onlyRepo] : mode === 'multi'
     ? [{ ...onlyRepo, repoKey: 'Peer-Agent' }, { ...onlyRepo, repoKey: 'Peer-Knowledge', name: 'Peer-Knowledge', branch: 'main' }]
@@ -38,8 +47,9 @@ function mount(mode: 'single' | 'multi' | 'none') {
       useEffect() {}, useLayoutEffect() {},
       useState(initial: unknown) {
         const index = cursor++;
-        if (!(index in state)) state[index] = initial;
-        return [state[index], (next: unknown) => { state[index] = typeof next === 'function' ? next(state[index]) : next; }];
+        const values = currentState;
+        if (!(index in values)) values[index] = initial;
+        return [values[index], (next: unknown) => { values[index] = typeof next === 'function' ? next(values[index]) : next; }];
       },
     },
     'react/jsx-runtime': jsxRuntime,
@@ -47,7 +57,16 @@ function mount(mode: 'single' | 'multi' | 'none') {
     '../../app/hooks/useInteractionLayer': { useInteractionLayer(open: boolean, options: { onClose: () => void }) {
       if (open) dismiss = options.onClose;
     } },
-    '../../clientApi': { clientApi: {} },
+    '../../clientApi': { clientApi: {
+      async projectAgentGitSwitchBranch(input: BotGitSwitchRequest): Promise<BotGitMutation> {
+        switches.push(input);
+        return { ok: false, code: 'worktree_conflict' };
+      },
+      async projectAgentGitCreateBranch(input: BotGitCreateRequest): Promise<BotGitMutation> {
+        creates.push(input);
+        return { ok: true, branch: input.name };
+      },
+    } },
     '../../ui/icons': { PeerIcon: () => null },
     '../state/botGitRefresh': {},
     './BotWorkGitSection': { gitBranchLabel: (repo: BotGitRepository) => repo.branch, gitChangeLabel: () => '' },
@@ -58,9 +77,18 @@ function mount(mode: 'single' | 'multi' | 'none') {
   state[0] = { ok: true, mode, repos: response };
   const render = () => {
     cursor = 0;
+    currentState = state;
     return children(exports.BotBranchPill({ workspaceId: 'bot', i18n: createI18n('zh-CN') }));
   };
-  return { render, dismiss: () => dismiss() };
+  const renderActions = () => {
+    const actions = render().find(element => typeof element.type === 'function' && element.props.mutate)!;
+    assert.equal(typeof actions.type, 'function');
+    currentState = actionState;
+    cursor = 0;
+    const component = actions.type as (props: Element['props']) => ReactNode;
+    return children(component({ ...actions.props, mutate: (action: () => Promise<BotGitMutation>) => action() }));
+  };
+  return { render, renderActions, switches, creates, dismiss: () => dismiss() };
 }
 
 test('single chip projects branch, divergence and dirty state and exposes popover dismissal', () => {
@@ -87,4 +115,31 @@ test('multi chip names both repositories and selects actions by repo key, and no
   assert.equal(view.render().find(element => element.key === 'Peer-Knowledge' && element.type === 'button')?.props['aria-pressed'], true);
   assert.equal(view.render().find(element => typeof element.type === 'function' && element.props.mutate)?.props.repo.repoKey, 'Peer-Knowledge');
   assert.deepEqual(mount('none').render(), []);
+});
+
+test('branch actions send scoped refs, surface conflicts and require an explicitly selected baseline', async () => {
+  const view = mount('single');
+  view.render().find(element => element.props.className === 'bot-branch-trigger')!.props.onClick();
+  const current = () => view.renderActions().find(element => element.props['aria-current'] === 'true')!;
+  const create = () => view.renderActions().find(element => element.type === 'button' && element.props.className === 'ui-button is-compact')!;
+  const named = () => view.renderActions().find(element => element.props['aria-label'] === '新分支名')!;
+  assert.equal(current().props.title, onlyRepo.branch);
+  assert.equal(current().props.disabled, true);
+  named().props.onChange({ target: { value: 'feat/new' } });
+  assert.equal(create().props.disabled, true);
+
+  const search = view.renderActions().find(element => element.props['aria-label'] === '搜索分支')!;
+  search.props.onChange({ target: { value: 'feat/target' } });
+  assert.equal(view.renderActions().filter(element => element.props.className === 'bot-branch-choice').length, 1);
+  view.renderActions().find(element => element.props.title === 'feat/target')!.props.onClick();
+  await setImmediate();
+  assert.deepEqual(JSON.parse(JSON.stringify(view.switches)), [{ workspaceId: 'bot', repoKey: '.', branch: 'refs/heads/feat/target' }]);
+  assert.match(view.renderActions().find(element => element.props.role === 'alert')!.props.children, /现有改动与目标分支冲突/);
+
+  view.renderActions().find(element => element.type === 'select')!.props.onChange({ target: { value: 'refs/remotes/origin/main' } });
+  assert.equal(create().props.disabled, false);
+  create().props.onClick();
+  await setImmediate();
+  assert.deepEqual(JSON.parse(JSON.stringify(view.creates)), [{ workspaceId: 'bot', repoKey: '.', name: 'feat/new', startPoint: 'refs/remotes/origin/main' }]);
+  assert.equal(view.renderActions().find(element => element.props.role === 'status')!.props.children, '已切换到 feat/new');
 });
