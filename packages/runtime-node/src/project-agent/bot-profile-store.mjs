@@ -1,3 +1,4 @@
+import { withStoreFileLock } from '../store-file-lock.mjs';
 /**
  * 机器人档案。真源是 projects/<workspaceId>/profile.json。
  * 不写 settings.workspaces。头像图片放在同一目录的 avatar.<ext>。
@@ -102,13 +103,24 @@ export function createBotProfileStore({
   }
 
   function write(profile) {
-    const dir = directory(profile.workspaceId);
-    mkdirSync(dir, { recursive: true });
     const target = file(profile.workspaceId);
-    const temporary = path.join(dir, `profile.${randomUUID()}.tmp`);
-    writeFileSync(temporary, `${JSON.stringify(profile, null, 2)}\n`, 'utf8');
-    renameSync(temporary, target);
-    return profile;
+    return withStoreFileLock(target, () => {
+      const current = read(profile.workspaceId);
+      if (!current && existsSync(target)) throw Error('invalid_memory_profile');
+      const next = { ...profile };
+      // Profile edits outside the native owner use the same file lock and
+      // preserve the native policy field from the latest committed document.
+      if (current && Object.hasOwn(current, 'memoryEnabled')) next.memoryEnabled = current.memoryEnabled;
+      else delete next.memoryEnabled;
+      const temporary = path.join(directory(profile.workspaceId), `profile.${randomUUID()}.tmp`);
+      try {
+        writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+        renameSync(temporary, target);
+      } finally {
+        if (existsSync(temporary)) rmSync(temporary);
+      }
+      return next;
+    });
   }
 
   function generatedAvatar(workspaceId, salt) {

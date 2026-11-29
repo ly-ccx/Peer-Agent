@@ -901,3 +901,126 @@ fn adr140_g02_unreadable_or_oversized_policy_stays_closed() {
         );
     }
 }
+
+#[tokio::test]
+async fn adr140_g02_nonmemory_tools_keep_their_current_turn_results() {
+    let f = Fixture::new();
+    assert!(
+        f.patch(PolicyPatch {
+            global_enabled: Some(false),
+            ..Default::default()
+        })
+        .ok
+    );
+    let server = start_mock_server(vec![
+        Box::new(|_| sse_tool_call("read", "read_file", &json!({"path": "readme.md"}))),
+        Box::new(|body| {
+            let messages = body["messages"].to_string();
+            assert!(messages.contains("Test workspace"), "{messages}");
+            assert!(!messages.contains(CANARY));
+            sse_text("Read the README.")
+        }),
+    ]);
+    let input = f
+        .host
+        .submit_user_input(&f.workspace, "ordinary-tool", "Read the README.", None)
+        .unwrap();
+    let result = f
+        .host
+        .runner()
+        .run_turn(
+            &f.opts(&f.project(), &[input]),
+            &mock_model(&server.endpoint),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.end,
+        peer_project_agent::TurnEndKind::ReplyCommitted { .. }
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn adr140_g02_memory_off_can_compact_user_history_without_replaying_memory() {
+    use project_model::start_http_mock_server;
+    let f = Fixture::new();
+    assert!(
+        f.patch(PolicyPatch {
+            global_enabled: Some(false),
+            ..Default::default()
+        })
+        .ok
+    );
+    let at = now_iso();
+    for (id, role, kind, text) in [
+        (
+            "input-old",
+            "user",
+            "user_input",
+            "Earlier safe subject from the user",
+        ),
+        (
+            "reply-old",
+            "assistant",
+            "agent_reply",
+            "Old assistant text using alloy-sentinel",
+        ),
+    ] {
+        f.host
+            .conversations()
+            .append_message_idempotent(
+                &f.conversation,
+                &json!({"id": id, "role": role, "kind": kind, "content": text, "createdAt": at}),
+                &at,
+                None,
+            )
+            .unwrap();
+    }
+    let server = start_http_mock_server(vec![
+        Box::new(|_| {
+            (
+                413,
+                "application/json",
+                json!({"error":{"message":"context_length_exceeded"}}).to_string(),
+            )
+        }),
+        Box::new(|body| {
+            let wire = body["messages"].to_string();
+            assert!(
+                wire.contains("Earlier safe subject from the user"),
+                "{wire}"
+            );
+            assert!(wire.contains("compaction summary"), "{wire}");
+            assert!(!wire.contains("alloy-sentinel"));
+            (
+                200,
+                "text/event-stream",
+                sse_text("Continued after compaction."),
+            )
+        }),
+    ]);
+    let input = f
+        .host
+        .submit_user_input(&f.workspace, "compact-tool", "Continue now.", None)
+        .unwrap();
+    let result = f
+        .host
+        .runner()
+        .run_turn(
+            &f.opts(&f.project(), &[input]),
+            &mock_model(&server.endpoint),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            result.end,
+            peer_project_agent::TurnEndKind::ReplyCommitted { .. }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}

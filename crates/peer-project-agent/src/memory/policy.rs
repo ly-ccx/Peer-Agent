@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
+    io::Write,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -601,14 +602,35 @@ fn commit_document(
     let Ok(bytes) = serde_json::to_vec_pretty(&document) else {
         return Failed;
     };
-    if bytes.len() as u64 > LIMIT || lock.check_owned().is_err() {
+    if bytes.len() as u64 > LIMIT {
+        return Failed;
+    }
+    let parent = path.parent().expect("configuration parent");
+    let Ok(mut draft) = tempfile::NamedTempFile::new_in(parent) else {
+        return Failed;
+    };
+    if draft
+        .write_all(&bytes)
+        .and_then(|_| draft.as_file().sync_all())
+        .is_err()
+        || lock.check_owned().is_err()
+    {
         return Failed;
     }
     if Document::read(root, name).revision != current.revision {
         return Conflict;
     }
-    if atomic_write(&path, &bytes).is_err() {
-        return Failed;
+    let published = if current.revision == MISSING {
+        draft.persist_noclobber(&path)
+    } else {
+        draft.persist(&path)
+    };
+    if let Err(error) = published {
+        return if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            Conflict
+        } else {
+            Failed
+        };
     }
     if Document::read(root, name).revision != sha256_hex(&bytes)
         || peer_store::memory_migration_io::sync_memory_directory(

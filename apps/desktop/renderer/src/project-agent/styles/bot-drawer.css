@@ -868,8 +868,15 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 }
 
 .bot-memory-setting-row > div { min-width: 0; }
-.bot-memory-setting-row .bot-drawer-note { margin: 0; }
-.bot-memory-setting-row .peer-switch { flex: 0 0 auto; min-width: 32px; min-height: 32px; }
+.bot-memory-setting-row .bot-drawer-note { margin: 0; font-size: var(--ui-font-meta); }
+.bot-drawer-body .bot-memory-setting-row .peer-switch { flex: 0 0 auto; min-width: 32px; min-height: 32px; }
+@media (forced-colors: active) {
+  .bot-drawer-body .bot-memory-setting-row .peer-switch .peer-switch-thumb {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+}
+
 .bot-memory-policy-status { color: var(--graphite-soft); font-size: var(--ui-font-meta); }
 .bot-memory-policy-status p { margin: var(--space-2) 0; }
 

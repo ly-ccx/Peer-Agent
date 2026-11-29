@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createBotProfileStore } from '@peer-agent/runtime-node';
 
 import { createProjectMemoryService } from '../project-agent/project-memory-service.mjs';
 import { createProjectMemoryIpcRegistrations } from './register-project-memory-ipc.mjs';
@@ -70,8 +71,9 @@ test('memory IPC fails closed when the native owner is unavailable', async () =>
   }
 });
 
-test('export rereads native admission after the user chooses the destination', async () => {
+test('export rereads native admission after the user chooses the destination', async t => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'adr140-memory-export-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const filePath = path.join(directory, 'archive.json');
   let policy = enabled;
   const bridge = {
@@ -89,4 +91,17 @@ test('export rereads native admission after the user chooses the destination', a
   const open = createProjectMemoryService({ classicCoreBridge: bridge, showSaveDialog: async () => ({ filePath }) });
   assert.equal((await open.exportMemory({ workspaceId, format: 'json' })).ok, true);
   assert.match(readFileSync(filePath, 'utf8'), /Native item/);
+});
+
+test('a legacy profile edit preserves the committed native memory switch', t => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'adr140-memory-profile-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const profiles = createBotProfileStore({ rootDir: root });
+  const created = profiles.create({ workspaceId, displayName: 'Before', agentConversationId: 'conv-1' });
+  assert.equal(created.ok, true);
+  const file = path.join(root, 'projects', workspaceId, 'profile.json');
+  writeFileSync(file, JSON.stringify({ ...created.profile, memoryEnabled: false }));
+  assert.equal(profiles.save({ ...created.profile, displayName: 'After', memoryEnabled: true }).ok, true);
+  assert.equal(profiles.read(workspaceId).displayName, 'After');
+  assert.equal(profiles.read(workspaceId).memoryEnabled, false);
 });

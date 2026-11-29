@@ -1650,15 +1650,67 @@ fn push_public_update(updates: &mut Vec<Value>, total_chars: &mut usize, text: &
 struct TurnCompactionOutcome {
     summary: String,
     compaction_epoch: u64,
+    memory_free: bool,
 }
 
 const MEMORY_ADMISSION_CHANGED: &str = "memory_policy_changed_before_send";
 
-struct MemorySendContext<'a> {
+struct MemorySendContext {
     epoch: u64,
     initially_allowed: bool,
     lease_epoch: Option<String>,
-    safe_prompt: &'a str,
+    safe_prompt: String,
+    memory_free_attempt: AtomicBool,
+    memory_free_calls: HashSet<String>,
+}
+
+impl MemorySendContext {
+    fn is_current(&self, home: &Path, workspace: &str) -> bool {
+        self.initially_allowed
+            && crate::memory::policy::effective_memory_policy(home, workspace)
+                .admits_epoch(self.epoch)
+    }
+
+    fn remember_calls(&mut self, calls: &[Value]) {
+        if !self.memory_free_attempt.load(Ordering::Relaxed) {
+            return;
+        }
+        self.memory_free_calls
+            .extend(calls.iter().filter_map(|call| {
+                let name = call["name"].as_str()?;
+                if name.starts_with("memory_") {
+                    return None;
+                }
+                call["id"].as_str().map(str::to_owned)
+            }));
+    }
+
+    fn safe_history(&self, messages: &[Value]) -> Vec<Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message["role"].as_str() {
+                Some("user") => Some(message.clone()),
+                Some("assistant") => {
+                    let mut calls = message["toolCalls"].as_array()?.clone();
+                    calls.retain(|call| {
+                        call["id"]
+                            .as_str()
+                            .is_some_and(|id| self.memory_free_calls.contains(id))
+                    });
+                    (!calls.is_empty())
+                        .then(|| json!({"role": "assistant", "content": null, "toolCalls": calls}))
+                }
+                Some("tool")
+                    if message["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| self.memory_free_calls.contains(id)) =>
+                {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl ProjectAgentRunner {
@@ -1675,7 +1727,7 @@ impl ProjectAgentRunner {
         accounting: &mut RuntimeUsageAccounting,
         cancel: &CancellationToken,
         context: (&str, u64, &SectionFingerprints),
-        memory: &MemorySendContext<'_>,
+        memory: &MemorySendContext,
     ) -> Result<ModelTurn, ModelError> {
         let delays = self
             .retry_delays_ms
@@ -1686,9 +1738,7 @@ impl ProjectAgentRunner {
         if cancel.is_cancelled() {
             return Err(ModelError::new("CANCELLED"));
         }
-        let mut use_memory = memory.initially_allowed
-            && crate::memory::policy::effective_memory_policy(&self.data_home, workspace_id)
-                .admits_epoch(memory.epoch);
+        let mut use_memory = memory.is_current(&self.data_home, workspace_id);
         let mut prepared = None;
         let safe_tools = crate::skill_packs::without_memory_definitions(tools_json);
         let safe_live = LiveHistory::default();
@@ -1701,11 +1751,11 @@ impl ProjectAgentRunner {
             }
             let active_tools = if use_memory { tools_json } else { &safe_tools };
             if prepared.is_none() {
-                let messages: Vec<_> = live_messages
-                    .iter()
-                    .filter(|message| use_memory || message["role"] == "user")
-                    .cloned()
-                    .collect();
+                let messages = if use_memory {
+                    std::borrow::Cow::Borrowed(live_messages)
+                } else {
+                    std::borrow::Cow::Owned(memory.safe_history(live_messages))
+                };
                 prepared = Some(
                     model
                         .prepare_materialized_request(
@@ -1714,7 +1764,7 @@ impl ProjectAgentRunner {
                             if use_memory {
                                 system_prompt
                             } else {
-                                memory.safe_prompt
+                                &memory.safe_prompt
                             },
                             &json!({"messages": messages}),
                             active_tools,
@@ -1842,6 +1892,9 @@ impl ProjectAgentRunner {
             record_attempt_usage(accounting, &result, true);
             match result {
                 Ok(turn) => {
+                    memory
+                        .memory_free_attempt
+                        .store(!use_memory, Ordering::Relaxed);
                     if use_memory {
                         self.context_tracker
                             .commit(context.0, context.1, context.2.clone());
@@ -1880,7 +1933,8 @@ impl ProjectAgentRunner {
         committed_ids: &mut Vec<Option<String>>,
         accounting: &mut RuntimeUsageAccounting,
         cancel: &CancellationToken,
-        admission: (&str, u64),
+        workspace_id: &str,
+        memory: &MemorySendContext,
     ) -> Result<Option<TurnCompactionOutcome>, ModelError> {
         let Some(last_user_idx) = live_messages.iter().rposition(|m| m["role"] == "user") else {
             return Ok(None);
@@ -1904,18 +1958,23 @@ impl ProjectAgentRunner {
         } else {
             live_messages[1..split_at].to_vec()
         };
-        let summary_msgs = prepare_summary_messages(&old_slice);
-        if summary_msgs.is_empty() {
-            return Ok(None);
-        }
-        let continuity_val = continuity_summary.map(|s| json!({ "summary": s }));
-        let Ok(input) = build_compaction_summary_input(continuity_val.as_ref(), summary_msgs)
-        else {
-            return Ok(None);
+        let current = || memory.is_current(&self.data_home, workspace_id);
+        let structural_without_memory = || {
+            let messages = prepare_summary_messages(&memory.safe_history(&old_slice));
+            let input = build_compaction_summary_input(None, messages).ok()?;
+            build_structural_compaction_summary(&input).ok()
         };
-
-        let (method, summary) = match compaction_summary_prompts() {
-            Ok((sys, prompt)) => {
+        let normal = if current() {
+            let summary_msgs = prepare_summary_messages(&old_slice);
+            if summary_msgs.is_empty() {
+                return Ok(None);
+            }
+            let continuity_val = continuity_summary.map(|s| json!({ "summary": s }));
+            let Ok(input) = build_compaction_summary_input(continuity_val.as_ref(), summary_msgs)
+            else {
+                return Ok(None);
+            };
+            let llm = if let Ok((sys, prompt)) = compaction_summary_prompts() {
                 let summary_hist = json!({
                     "messages": [{
                         "role": "user",
@@ -1930,10 +1989,10 @@ impl ProjectAgentRunner {
                         || {
                             let (gate, policy) = crate::memory::policy::PolicyGate::open(
                                 &self.data_home,
-                                admission.0,
+                                workspace_id,
                             )
                             .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
-                            if !policy.admits_epoch(admission.1) {
+                            if !policy.admits_epoch(memory.epoch) {
                                 return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
                             }
                             Ok(gate)
@@ -1943,26 +2002,37 @@ impl ProjectAgentRunner {
                     .await;
                 record_attempt_usage(accounting, &res, false);
                 match res {
-                    Ok(t) if t.calls.is_empty() && !t.content.trim().is_empty() => {
-                        ("llm", t.content)
+                    Ok(turn) if turn.calls.is_empty() && !turn.content.trim().is_empty() => {
+                        Some(turn.content)
                     }
-                    Err(e)
-                        if e.code == "CANCELLED"
-                            || e.code == ModelError::AUTH_REJECTED
-                            || e.code == MEMORY_ADMISSION_CHANGED =>
+                    Err(error)
+                        if error.code == "CANCELLED" || error.code == ModelError::AUTH_REJECTED =>
                     {
-                        return Err(e);
+                        return Err(error);
                     }
-                    _ => match build_structural_compaction_summary(&input) {
-                        Ok(s) => ("structured", s),
-                        Err(_) => return Ok(None),
-                    },
+                    _ => None,
                 }
+            } else {
+                None
+            };
+            if current() {
+                llm.map(|summary| ("llm", summary)).or_else(|| {
+                    build_structural_compaction_summary(&input)
+                        .ok()
+                        .map(|summary| ("structured", summary))
+                })
+            } else {
+                None
             }
-            Err(_) => match build_structural_compaction_summary(&input) {
-                Ok(s) => ("structured", s),
-                Err(_) => return Ok(None),
-            },
+        } else {
+            None
+        };
+        let (method, summary, memory_free) = if let Some((method, summary)) = normal {
+            (method, summary, false)
+        } else if let Some(summary) = structural_without_memory() {
+            ("structured", summary, true)
+        } else {
+            return Ok(None);
         };
 
         let retained_id = if last_user_idx > 0 {
@@ -2031,6 +2101,7 @@ impl ProjectAgentRunner {
         Ok(Some(TurnCompactionOutcome {
             summary,
             compaction_epoch: next_epoch,
+            memory_free,
         }))
     }
 
@@ -2811,12 +2882,13 @@ impl ProjectAgentRunner {
             let current = memory_is_current();
             build_context(continuity.filter(|_| current), epoch, current)
         };
-        let safe_system_prompt = build_context(None, compaction_epoch, false).0;
-        let memory_send = MemorySendContext {
+        let mut memory_send = MemorySendContext {
             epoch: memory_epoch,
             initially_allowed: memory_enabled,
             lease_epoch: self.coordination.lease_epoch(opts.workspace_id),
-            safe_prompt: &safe_system_prompt,
+            safe_prompt: build_context(None, compaction_epoch, false).0,
+            memory_free_attempt: AtomicBool::new(false),
+            memory_free_calls: HashSet::new(),
         };
         let (mut system_prompt, mut fingerprints) =
             build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
@@ -2949,12 +3021,17 @@ impl ProjectAgentRunner {
                         &mut committed_message_ids,
                         &mut accounting,
                         cancel,
-                        (opts.workspace_id, memory_epoch),
+                        opts.workspace_id,
+                        &memory_send,
                     )
                     .await
             {
                 continuity_summary = Some(done.summary);
                 compaction_epoch = done.compaction_epoch;
+                if done.memory_free {
+                    memory_send.safe_prompt =
+                        build_context(continuity_summary.as_deref(), compaction_epoch, false).0;
+                }
                 (system_prompt, fingerprints) =
                     build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
                 compacted_this_turn = true;
@@ -3079,13 +3156,22 @@ impl ProjectAgentRunner {
                             &mut committed_message_ids,
                             &mut accounting,
                             cancel,
-                            (opts.workspace_id, memory_epoch),
+                            opts.workspace_id,
+                            &memory_send,
                         )
                         .await
                     {
                         Ok(Some(done)) => {
                             continuity_summary = Some(done.summary);
                             compaction_epoch = done.compaction_epoch;
+                            if done.memory_free {
+                                memory_send.safe_prompt = build_context(
+                                    continuity_summary.as_deref(),
+                                    compaction_epoch,
+                                    false,
+                                )
+                                .0;
+                            }
                             (system_prompt, fingerprints) = build_system_prompt(
                                 continuity_summary.as_deref(),
                                 compaction_epoch,
@@ -3464,6 +3550,7 @@ impl ProjectAgentRunner {
             }));
 
             if !assistant_tool_calls.is_empty() {
+                memory_send.remember_calls(&assistant_tool_calls);
                 let sanitized = neutralize_tool_call_syntax(&strip_literal_tool_call_blocks(
                     &peer_runtime::canonical_history::sanitize_assistant(&model_turn.content),
                 ));
@@ -3607,7 +3694,9 @@ impl ProjectAgentRunner {
                             "toolCalls": [],
                         }));
                         self.set_activity_phase(opts.workspace_id, "thinking", Some(""), false);
-                        let mut flattened = flatten_history_for_prose_synthesis(&live_messages);
+                        let mut flattened = flatten_history_for_prose_synthesis(
+                            &memory_send.safe_history(&live_messages),
+                        );
                         flattened.push(json!({
                             "role": "user",
                             "content": "Your previous synthesis response emitted raw tool-call markup (DSML/XML), which is invalid here because tools are disabled. Write your final answer to the user strictly in plain prose without any <｜DSML｜...>, <|DSML|...>, <tool_call>, <function_calls>, <invoke>, or <parameter> tags.",

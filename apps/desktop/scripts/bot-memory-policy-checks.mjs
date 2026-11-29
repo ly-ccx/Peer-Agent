@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 
@@ -35,10 +35,13 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     await page.keyboard.press('Tab');
     assert.equal(await project.evaluate(node => node === document.activeElement), true);
     const target = await project.boundingBox();
-    assert.ok(target.width >= 24 && target.height >= 24, 'switch target');
+    assert.ok(target.width >= 24 && target.height >= 24, `switch target: ${JSON.stringify(target)}`);
     const before = await page.evaluate(workspaceId => window.peerAgent.projectMemoryPolicy({ workspaceId }), bot.workspaceId);
     const listed = await page.evaluate(workspaceId => window.peerAgent.projectMemoryList({ workspaceId }), bot.workspaceId);
     assert.equal(listed.items.length > 0, true);
+    const openCapture = path.join(captureDirectory, 'adr140-memory-policy-enabled.png');
+    await panel.screenshot({ path: openCapture, animations: 'disabled' });
+    snapshots.push(openCapture);
     await step(false, 'Enter');
     assert.equal(await page.locator('.bot-memory-list li').count(), 0);
     assert.match(await panel.innerText(), /全局记忆关闭/);
@@ -68,11 +71,51 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     const accessible = await panel.ariaSnapshot();
     assert.match(accessible, /switch "全局记忆"/);
     assert.match(accessible, /switch "当前项目记忆".*\[checked\]/);
+    const thumb = async control => control.evaluate(node => {
+      const dot = node.querySelector('.peer-switch-thumb');
+      return { color: getComputedStyle(dot).backgroundColor, inset: dot.getBoundingClientRect().left - node.getBoundingClientRect().left };
+    });
+    const offThumb = await thumb(global);
+    const onThumb = await thumb(project);
+    assert.notEqual(offThumb.color, 'rgba(0, 0, 0, 0)');
+    assert.ok(onThumb.inset > offThumb.inset, 'forced-colors switch states retain distinct thumb positions');
     const forced = path.join(captureDirectory, 'adr140-memory-policy-forced-colors.png');
     await panel.screenshot({ path: forced, animations: 'disabled' });
     snapshots.push(forced);
     await step(true, 'Space');
     await page.locator('.bot-memory-list li').first().waitFor();
+    await page.emulateMedia({ forcedColors: null, reducedMotion: null });
+    await page.evaluate(() => { document.documentElement.style.removeProperty('font-size'); });
+    const settingsFile = path.join(home, 'settings.json');
+    const stableSettings = readFileSync(settingsFile, 'utf8');
+    const malformed = JSON.parse(stableSettings);
+    malformed.memory.enabled = 'false';
+    const corrupt = JSON.stringify(malformed);
+    writeFileSync(settingsFile, corrupt);
+    try {
+      await until(() => panel.innerText(), text => text.includes('全局记忆设置不可读'));
+      assert.equal(await global.count(), 0);
+      assert.equal(await page.locator('.bot-memory-list li').count(), 0);
+      assert.equal(readFileSync(settingsFile, 'utf8'), corrupt);
+      const file = path.join(captureDirectory, 'adr140-memory-policy-invalid.png');
+      await panel.screenshot({ path: file, animations: 'disabled' });
+      snapshots.push(file);
+    } finally {
+      writeFileSync(settingsFile, stableSettings);
+    }
+    await global.waitFor();
+    const marker = path.join(home, 'project-runtime', 'memory-format.json');
+    writeFileSync(marker, JSON.stringify({ writerFloor: 17 }));
+    try {
+      await until(() => panel.innerText(), text => text.includes('记忆档案需要更新版本'));
+      assert.equal(await page.locator('.bot-memory-list li').count(), 0);
+      const file = path.join(captureDirectory, 'adr140-memory-policy-read-only.png');
+      await panel.screenshot({ path: file, animations: 'disabled' });
+      snapshots.push(file);
+    } finally {
+      unlinkSync(marker);
+    }
+    await until(() => panel.innerText(), text => !text.includes('记忆档案需要更新版本'));
     report.memoryPolicy = { before: before.policy, disabled: after.policy, native, snapshots, accessible };
     report.checks.push('ADR 140 UX-06/10 applies Native Core policy and hides ordinary memory with keyboard and both Frost themes');
     if (original === 'false') await step(false, 'Space');

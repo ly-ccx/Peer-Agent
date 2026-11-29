@@ -1,3 +1,4 @@
+import { createResourceReader } from '../../ui/resources/resourceState.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
@@ -378,4 +379,17 @@ test('working plan drops the whole invalid payload while retaining the session',
     assert.equal(parsed?.workingPlan, undefined);
   }
   assert.equal(readDrawerSession({ sessionId: 'work' })?.workingPlan, undefined);
+});
+
+
+test('a delayed memory list cannot undo an applied hot-close receipt', async () => {
+  type Snapshot = { policyEpoch: number; useMemory: boolean; items: readonly string[] };
+  let reply: (value: Snapshot) => void = () => assert.fail('missing request');
+  const reader = createResourceReader(() => new Promise<Snapshot>(resolve => { reply = resolve; }));
+  const pending = reader.reload();
+  const applied = { policyEpoch: 12, useMemory: false, items: [] };
+  reader.accept(applied);
+  reply({ policyEpoch: 11, useMemory: true, items: ['stale memory'] });
+  assert.equal(await pending, false);
+  assert.deepEqual(reader.snapshot().value, applied);
 });
