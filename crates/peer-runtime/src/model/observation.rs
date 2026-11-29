@@ -1,6 +1,7 @@
 //! Factual model usage captured before a Host can reject a late response.
 use super::{ModelError, ModelTurn};
 use peer_protocol::UsageAmounts;
+use std::sync::Arc;
 
 /// Captured before the ownership wait can reject a late result. Known provider
 /// facts survive lease loss; executable calls still require the ownership gate.
@@ -9,7 +10,7 @@ pub(crate) struct ModelObservation {
     pub(crate) usage: Option<UsageAmounts>,
     pub(crate) fingerprint: Option<String>,
     pub(crate) invalid: bool,
-    pub(crate) request_spend: Option<peer_protocol::RequestSpend>,
+    pub(crate) request_spend: Option<Arc<peer_protocol::RequestSpend>>,
 }
 impl ModelObservation {
     pub(crate) fn usage(&self) -> Option<&UsageAmounts> {

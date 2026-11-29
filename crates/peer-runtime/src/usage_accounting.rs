@@ -5,6 +5,7 @@ use peer_protocol::{
     UsageAmounts, UsagePurpose,
 };
 use serde::Serialize;
+use std::sync::Arc;
 const MAX: u64 = 9_007_199_254_740_991;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +69,7 @@ impl RuntimeUsageAccounting {
         &mut self,
         usage: Option<UsageAmounts>,
         metadata: RequestMetadata<'_>,
-        spend: Option<RequestSpend>,
+        spend: Option<Arc<RequestSpend>>,
     ) -> Result<(), &'static str> {
         if metadata.fingerprint.is_some_and(|s| s.len() > 1024) {
             return Err("native_usage_limit");
@@ -105,13 +106,13 @@ impl RuntimeUsageAccounting {
         if let Some(spend) = spend
             && !self.breakdown_limited
         {
-            let bytes = serde_json::to_vec(&spend)
+            let bytes = serde_json::to_vec(spend.as_ref())
                 .map_err(|_| "native_usage_invalid")?
                 .len()
                 + 1;
             if self.breakdown_bytes + bytes + 2 <= MAX_REQUEST_BREAKDOWN_BYTES {
                 self.breakdown_bytes += bytes;
-                self.request_breakdown.push(spend);
+                self.request_breakdown.push(Arc::unwrap_or_clone(spend));
             } else {
                 self.breakdown_limited = true;
             }

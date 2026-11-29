@@ -48,7 +48,7 @@ pub struct NativeModel {
     context_window: Option<u64>,
     headers: reqwest::header::HeaderMap,
     compatibility: Option<Arc<grok::Compatibility>>,
-    pricing: pricing::RequestPricing,
+    pricing: Arc<pricing::RequestPricing>,
 }
 /// An encoded request bound to the exact provider instance that built it.
 /// Preflight counting and all physical sends use its original immutable wire bytes.
@@ -82,7 +82,7 @@ pub struct ModelTurn {
     pub calls: Vec<ModelToolCall>,
     pub usage: Option<Value>,
     pub request_fingerprint: String,
-    pub request_spend: Option<peer_protocol::RequestSpend>,
+    pub request_spend: Option<Arc<peer_protocol::RequestSpend>>,
     pub(crate) continuation: Option<continuation::Continuation>,
 }
 
@@ -106,7 +106,7 @@ pub enum ModelDelta<'a> {
 
 impl NativeModel {
     pub(crate) fn with_pricing(mut self, pricing: pricing::RequestPricing) -> Self {
-        self.pricing = pricing;
+        self.pricing = Arc::new(pricing);
         self
     }
 
@@ -207,7 +207,7 @@ impl NativeModel {
             context_window: None,
             headers: reqwest::header::HeaderMap::new(),
             compatibility: None,
-            pricing: pricing::RequestPricing::default(),
+            pricing: Arc::default(),
         })
     }
     pub async fn turn(
@@ -531,7 +531,8 @@ impl PreparedRequest<'_> {
             biased;
             _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
             _ = retry_timeout => Err(ModelError::new("model_timeout")),
-            result = read => result,
+            // Keep the streaming reader off the enclosing conversation future's stack.
+            result = Box::pin(read) => result,
         };
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
@@ -545,7 +546,7 @@ impl PreparedRequest<'_> {
                     let price = observation
                         .as_ref()
                         .and_then(|u| model.pricing.quote(model, u, &spend_facts, &at));
-                    peer_protocol::RequestSpend {
+                    Arc::new(peer_protocol::RequestSpend {
                         id,
                         at,
                         group_id: group_id.clone(),
@@ -555,7 +556,7 @@ impl PreparedRequest<'_> {
                         usage: observation.clone(),
                         estimated_cost_usd: price.map(|(cost, _)| cost),
                         pricing_source: price.map(|(_, source)| source.to_owned()),
-                    }
+                    })
                 });
         result
             .map(|mut turn| {

@@ -1,12 +1,13 @@
 use peer_protocol::UsageAmounts;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// A failed request may still have provider-observed usage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequestObservation {
     pub request_fingerprint: String,
     pub usage: Option<UsageAmounts>,
-    pub request_spend: Option<peer_protocol::RequestSpend>,
+    pub request_spend: Option<Arc<peer_protocol::RequestSpend>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +252,7 @@ impl ModelError {
         mut self,
         fingerprint: String,
         usage: Option<UsageAmounts>,
-        request_spend: Option<peer_protocol::RequestSpend>,
+        request_spend: Option<Arc<peer_protocol::RequestSpend>>,
     ) -> Self {
         self.observation = Some(Box::new(ModelRequestObservation {
             request_fingerprint: fingerprint,
