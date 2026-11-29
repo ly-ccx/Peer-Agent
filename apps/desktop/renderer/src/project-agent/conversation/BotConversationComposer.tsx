@@ -105,7 +105,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       botName={label}
       resourceRecipientConversationId={agentConversationId}
       permissionControls={permissionControls}
-      branchPill={<BotBranchPill key={workspaceId} workspaceId={workspaceId} i18n={i18n} />}
+      branchPill={<BotBranchPill workspaceId={workspaceId} i18n={i18n} />}
       modelUpdating={modelUpdating}
       draftRequest={draftRequest}
       onDraftPrepared={onDraftPrepared}
