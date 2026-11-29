@@ -20,7 +20,10 @@ export function classifyGemini429(body) {
       evidence.push(detail.reason, detail.metadata?.quota_limit, detail.metadata?.quota_metric);
     } else if (detail?.['@type'] === 'type.googleapis.com/google.rpc.RetryInfo'
        && /^\d+(?:\.\d{1,9})?s$/.test(detail.retryDelay) && retryAfterMs === undefined) {
-      retryAfterMs = Math.min(600_000, Math.ceil(Number(detail.retryDelay.slice(0, -1)) * 1000));
+      const [whole, fraction = ''] = detail.retryDelay.slice(0, -1).split('.');
+      const millis = Number(whole) * 1000 + Number(fraction.slice(0, 3).padEnd(3, '0')) +
+        Number(/[1-9]/.test(fraction.slice(3)));
+      if (Number.isSafeInteger(millis)) retryAfterMs = millis;
     }
   }
   const safe = evidence.filter(text => typeof text === 'string' && text.length <= 4096);

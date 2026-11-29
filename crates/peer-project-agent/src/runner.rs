@@ -3747,7 +3747,13 @@ impl ProjectAgentRunner {
                 } else {
                     None
                 }
-                .unwrap_or_else(|| format!("{}::{}", model.provider(), model.model_id()));
+                .unwrap_or_else(|| {
+                    if model.provider_id() == model.provider() {
+                        format!("{}::{}", model.provider(), model.model_id())
+                    } else {
+                        model.provider_id().to_owned()
+                    }
+                });
             let attribution = json!({
                 "id": format!("bot_turn_{turn_id}"),
                 "streamId": turn_id,

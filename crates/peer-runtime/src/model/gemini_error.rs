@@ -116,14 +116,12 @@ fn retry_delay(delay: &str) -> Option<u64> {
         .take(3)
         .fold(0u64, |n, b| n * 10 + u64::from(b - b'0'));
     let ceil = u64::from(fraction.bytes().skip(3).any(|b| b != b'0'));
-    Some(
-        whole
-            .parse::<u64>()
-            .ok()?
-            .saturating_mul(1000)
-            .saturating_add(millis + ceil)
-            .min(600_000),
-    )
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(millis + ceil)
+        .filter(|value| *value <= 9_007_199_254_740_991)
 }
 
 #[cfg(test)]
@@ -133,6 +131,7 @@ mod tests {
 
     #[test]
     fn only_specific_upstream_evidence_assigns_a_cause() {
+        assert_eq!(retry_delay("3600s"), Some(3_600_000));
         let retry =
             json!({"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1.2501s"});
         let details = |extra: Value| json!({"details":[retry.clone(), extra]});
