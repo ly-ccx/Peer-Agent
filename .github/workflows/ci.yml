@@ -200,6 +200,17 @@ jobs:
       - name: Check workspace compilation on Windows MSVC
         run: cargo check --locked --workspace
 
+      - name: Verify Windows JavaScript and Rust model lock recovery
+        shell: pwsh
+        run: |
+          cargo build --locked -p peer-store --features test-fixtures --example model-config-conformance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern=quarantine packages/runtime-node/src/model-config-file.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/native-cli/model-config-store.mjs --locks-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-store --lib lock::tests -- --nocapture
+
       - name: Build Windows release binaries (peer-native + peer-credential-helper)
         run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
 

@@ -29,7 +29,8 @@ test('actual TUI GoalHost → Executor → Pipeline → readonly Provider indexe
     tasks: [{ taskId: 'trial', title: 'Publish trial', status: 'pending' }],
     successCriteria: [{ id: 'meaning', kind: 'model_review', description: 'The fixed program divides the total by the selected divisor.' }],
     delegationOrigin: { workspaceId: 'bot', parentConversationId: parent.id, sessionId: 'session', anchorMessageId: 'anchor', inputId: 'input',
-      phase: 'running', readOnly: true, modelSelection: { worker: model, explorer: model, verifier: model, resolvedAt: new Date().toISOString() } } });
+      phase: 'running', readOnly: true, capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' },
+      modelSelection: { worker: model, explorer: model, verifier: model, resolvedAt: new Date().toISOString() } } });
   const interactive = createInteractiveRuntime({ rootDir: path.join(root, 'runtime'), goalPlanStore: plans, conversationStore: conversations,
     getBotConversationId: () => parent.id, holdsLease: () => true, enabled: () => true, classifyContext: () => 'D3_private' });
   const owner = { workspaceId: 'bot', conversationId: parent.id };

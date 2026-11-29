@@ -621,6 +621,22 @@ fn resolve_confined_criterion_path(
     matches.into_iter().next()
 }
 
+/// The native worker hosts share the same frozen selection. Coordinated
+/// legacy plans load their binding through the goal runner.
+pub fn frozen_worker_selection(origin: &Value) -> Option<&Value> {
+    if origin["coordinationBinding"].is_object() {
+        return None;
+    }
+    let worker = &origin["modelSelection"]["worker"];
+    let provider = worker["providerId"].as_str()?;
+    let model = worker["modelId"].as_str()?;
+    (!provider.is_empty()
+        && provider != "native"
+        && !model.is_empty()
+        && (model != "default" || worker["modelProviderId"] != provider))
+        .then_some(worker)
+}
+
 fn normalize_model_selection_slot(raw: &Value) -> Value {
     let model_id = raw["modelId"]
         .as_str()
@@ -2746,11 +2762,6 @@ impl SessionSupervisor {
                     Some(bridge.as_ref()),
                     can_publish_interactive,
                 ));
-                if can_publish_interactive && continuation.is_none() {
-                    prompt.push_str(
-                        "- `publish_interactive_result` IS projected in this session. Follow the `Peer Interactive Results Catalog & Rules` section in your system context strictly (`peer-basic-1` DSL), pass `publication: {\"kind\": \"create\"}`, valid `title`, `textFallback`, `program`, and `inputs`, and cite the returned `artifactRef` (`interactive-result://...`) in your final report.\n",
-                    );
-                }
             }
             let precreated_worker_cid: Option<String> = if continuation.is_none() {
                 let canonical_ws =
@@ -2879,7 +2890,10 @@ impl SessionSupervisor {
                         image_paths: &[],
                         provider_id: worker_model.provider(),
                         mode: RuntimeMode::Chat,
-                        effort: "default",
+                        effort:
+                            plan["delegationOrigin"]["modelSelection"]["worker"]["reasoningEffort"]
+                                .as_str()
+                                .unwrap_or("default"),
                         persist_model_selection: false,
                         allowlist: Some(&session_profile.allowlist),
                         max_turns: Some(effective_max_turns),
@@ -4252,7 +4266,10 @@ mod tests {
                     supersedes: None,
                     objective_id: None,
                     isolation: "none".into(),
-                    worker_model_selection: json!({"providerId":"env","model":"test"}),
+                    worker_model_selection: json!({
+                        "providerId": "env", "modelProviderId": "worker-config",
+                        "modelId": "worker-model", "family": "openai", "reasoningEffort": "high",
+                    }),
                 },
                 true,
             )
@@ -4271,6 +4288,17 @@ mod tests {
         assert!(queued["spawnedAt"].is_string());
         assert!(queued.get("startedAt").is_none());
         assert!(queued.get("endedAt").is_none());
+        let frozen_worker = &queued["origin"]["modelSelection"]["worker"];
+        assert_eq!(frozen_worker["modelId"], "worker-model");
+        assert_eq!(frozen_worker["reasoningEffort"], "high");
+        assert_eq!(
+            frozen_worker_selection(&queued["origin"]),
+            Some(frozen_worker)
+        );
+        assert_eq!(
+            sup.read_plan(&spawned.plan_id).unwrap()["delegationOrigin"]["modelSelection"]["worker"],
+            *frozen_worker
+        );
         let promoted = sup.promote_queued("ws-1", true).unwrap();
         assert_eq!(promoted.start, vec![spawned.session_id.clone()]);
 
@@ -4301,8 +4329,23 @@ mod tests {
         let mut saved = sup.read_plan(&spawned.plan_id).unwrap();
         assert_eq!(saved["sessionExecution"]["endedAt"], ended_at);
         saved["updatedAt"] = json!("2099-01-02T00:00:00.000Z");
+        saved["delegationOrigin"]["modelSelection"]["worker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoningEffort");
         sup.save_plan_json(&saved).unwrap();
-        assert_eq!(project()["endedAt"], ended_at);
+        let legacy = project();
+        assert_eq!(legacy["endedAt"], ended_at);
+        let legacy_worker = &legacy["origin"]["modelSelection"]["worker"];
+        assert_eq!(legacy_worker["modelId"], "worker-model");
+        assert!(legacy_worker.get("reasoningEffort").is_none());
+        assert_eq!(
+            frozen_worker_selection(&legacy["origin"]),
+            Some(legacy_worker)
+        );
+        let unresolved =
+            json!({"modelSelection":canonical_model_selection_snapshot(&json!({}), "legacy")});
+        assert!(frozen_worker_selection(&unresolved).is_none());
     }
 
     #[test]

@@ -17,6 +17,7 @@ test('TUI executes readOnly publication through real host authorization and reta
   const model = { providerId: 'test', modelId: 'test', modelProviderId: 'test', family: 'test' };
   const plan = plans.createPlan({ planId: 'plan-a', conversationId: 'child-a', title: 'Compare costs', status: 'executing', tasks: [{ taskId: 'publish', title: 'Publish', status: 'pending' }], delegationOrigin: {
     workspaceId: 'bot-a', parentConversationId: 'parent-a', sessionId: 'session-a', readOnly: true, phase: 'running',
+    capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' },
     anchorMessageId: 'anchor-a', inputId: 'input-a', modelSelection: { worker: model, explorer: model, verifier: model,
       source: { worker: 'global' }, resolvedAt: '2026-11-03T00:00:00Z' } } });
   let leased = true;

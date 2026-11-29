@@ -1,4 +1,5 @@
-import { INTERACTIVE_INSPECT_CAPABILITY as INSPECT, INTERACTIVE_PUBLISH_CAPABILITY as PUBLISH } from '@peer-agent/protocol';
+import { INTERACTIVE_INSPECT_CAPABILITY as INSPECT, INTERACTIVE_INSPECT_TOOL,
+  INTERACTIVE_PUBLISH_CAPABILITY as PUBLISH, INTERACTIVE_PUBLISH_TOOL } from '@peer-agent/protocol';
 
 /** The same role map is used by inventory, projection and the actual Provider. */
 export function interactiveExecutionRole(profile = {}) {
@@ -10,16 +11,23 @@ export function interactiveExecutionRole(profile = {}) {
   }
   return null;
 }
-export function interactiveCapabilitiesForProfile(profile) {
+export function workSessionCapabilityRequirements(origin) {
+  const required = origin?.requiredCapabilities ?? origin?.capabilityAdmission?.required;
+  return Array.isArray(required) ? required : [];
+}
+export function interactiveCapabilitiesForProfile(profile, required = profile?.requiredCapabilities ?? profile?.turnContext?.requiredCapabilities) {
   const role = interactiveExecutionRole(profile);
-  return role === 'session_worker' ? [PUBLISH, INSPECT] : role ? [INSPECT] : [];
+  if (role !== 'session_worker') return role ? [INSPECT] : [];
+  const requested = Array.isArray(required) ? required.filter(id => typeof id === 'string').map(id => id.trim().toLowerCase()) : [];
+  if (requested.includes(PUBLISH) || requested.includes(INTERACTIVE_PUBLISH_TOOL)) return [PUBLISH, INSPECT];
+  return requested.includes(INSPECT) || requested.includes(INTERACTIVE_INSPECT_TOOL) ? [INSPECT] : [];
 }
 export function interactiveExcludedCapabilityPrefixes(profile) {
   const allowed = interactiveCapabilitiesForProfile(profile);
   return [PUBLISH, INSPECT].filter(capabilityId => !allowed.includes(capabilityId));
 }
-export function interactiveRoleAllows(capabilityId, profile) {
-  return ![PUBLISH, INSPECT].includes(capabilityId) || interactiveCapabilitiesForProfile(profile).includes(capabilityId);
+export function interactiveRoleAllows(capabilityId, profile, required) {
+  return ![PUBLISH, INSPECT].includes(capabilityId) || interactiveCapabilitiesForProfile(profile, required).includes(capabilityId);
 }
 
 /** Publishing requires its original-call status/read path in the same projection.

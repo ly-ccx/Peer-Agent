@@ -234,6 +234,7 @@ export function createLlmConfigStore({
   providerFetch = fetchWithConnectionRecovery,
 } = {}) {
   let productionCredentialClient;
+  let warnedMigrationBusy = false;
   const accountUsageRevisions = createAccountUsageRevisions();
   function credentials() {
     if (providedCredentialClient) return providedCredentialClient;
@@ -264,7 +265,7 @@ export function createLlmConfigStore({
     if (!tokens?.access) return false;
     try {
       return withModelConfigLock(configFile, () => {
-        const items = readAllUnlocked();
+        const { items } = readAndMigrateLocked();
         const matches = items.filter((entry) => entry.id === id);
         if (
           matches.length !== 1
@@ -786,7 +787,15 @@ export function createLlmConfigStore({
   }
 
   function readStoredState() {
-    const snapshot = readModelConfigFile(configFile);
+    let snapshot;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        snapshot = readModelConfigFile(configFile);
+        break;
+      } catch (error) {
+        if (error.message !== 'model_config_changed' || attempt === 4) throw error;
+      }
+    }
     const parsed = snapshot.value;
     const flat = Array.isArray(parsed) ? parsed : parsed.providers;
     if (Array.isArray(flat)) {
@@ -821,15 +830,33 @@ export function createLlmConfigStore({
   }
 
   function readAll() {
-    return withModelConfigLock(configFile, readAllUnlocked);
+    return readConfigView().items;
   }
-  function readAllUnlocked() {
+
+  function readConfigView() {
+    const view = readNormalizedSnapshot();
+    if (!view.migrated) return view;
+    try {
+      const current = withModelConfigLock(configFile, readAndMigrateLocked);
+      warnedMigrationBusy = false;
+      return current;
+    } catch (error) {
+      if (error.message !== 'model_config_lock_busy') throw error;
+      if (!warnedMigrationBusy) {
+        warnedMigrationBusy = true;
+        console.warn('Model configuration migration deferred while its write lock is busy. Showing the current configuration.');
+      }
+      return view;
+    }
+  }
+
+  function readNormalizedSnapshot() {
     const state = readStoredState();
     const channels = new Map(state.channels.map((channel) => [channel.id || channel.groupId, channel]));
     let legacyChannelValuesCleaned = false;
     const parsed = state.models.filter(model => !retiredRowCode(model, channels)).map((model) => {
       const channel = channels.get(groupKey(model));
-      if (!channel) return model;
+      if (!channel) return { ...model };
       // 模型条目值优先于渠道级残留值（thinking 档位等模型级字段是按模型声明的；
       // 渠道层若曾因 writeAll 白名单缺口沾上模型值，以模型值为准并忽略渠道残留）。
       const merged = { ...channel, ...model, groupId: channel.id || channel.groupId, spendBudget: channel.spendBudget };
@@ -853,6 +880,7 @@ export function createLlmConfigStore({
       if (migrateChannelItem(item)) migrated = true;
       if (migrateSubscriptionItem(item)) migrated = true;
       if (migrateGroupId(item)) migrated = true;
+      if (item.apiKey !== undefined || item.oauthTokens !== undefined) migrated = true;
       if (Object.hasOwn(item, 'oauthClientId')) {
         delete item.oauthClientId;
         migrated = true;
@@ -866,21 +894,23 @@ export function createLlmConfigStore({
         migrated = true;
       }
     }
-    const credentialSnapshots = migrateLegacyCredentials(parsed);
-    if (credentialSnapshots) migrated = true;
-    if (migrated) {
-      try {
-        writeAll(parsed);
-      } catch (error) {
-        if (credentialSnapshots) rollbackCredentialSnapshots(credentialSnapshots, error);
-        throw error;
-      }
-    }
-    return parsed;
+    return { state, items: parsed, migrated };
   }
 
-  function writeAll(items, channelsOverride) {
-    const previous = readStoredState();
+  function readAndMigrateLocked() {
+    const view = readNormalizedSnapshot();
+    if (!view.migrated) return view;
+    const credentialSnapshots = migrateLegacyCredentials(view.items);
+    try {
+      writeAll(view.items, undefined, view.state);
+    } catch (error) {
+      if (credentialSnapshots) rollbackCredentialSnapshots(credentialSnapshots, error);
+      throw error;
+    }
+    return view;
+  }
+
+  function writeAll(items, channelsOverride, previous = readStoredState()) {
     const channels = new Map(
       (channelsOverride || previous.channels).map((channel) => [channel.id || channel.groupId, channel]),
     );
@@ -1062,8 +1092,7 @@ export function createLlmConfigStore({
   }
 
   function listGroups() {
-    const state = readStoredState();
-    const models = readAll();
+    const { state, items: models } = readConfigView();
     const modelsByGroup = new Map();
     for (const model of models) {
       const groupId = groupKey(model);
@@ -1853,7 +1882,7 @@ export function createLlmConfigStore({
 
   const locked = method => (...args) => withModelConfigLock(configFile, () => method(...args));
   return { resolveCredentialAsync: createPredictionCredentialResolver({ configFile, dataHome: credentialDataHome || getDataHome() }),
-    listProviders: locked(listProviders), listGroups: locked(listGroups), listChatProviders: locked(listChatProviders),
+    listProviders, listGroups, listChatProviders,
     addProvider: locked(addProvider), addModel: locked(addModel), updateProvider: locked(updateProvider),
     duplicateProvider: locked(duplicateProvider), duplicateModel: locked(duplicateModel),
     removeProvider: locked(removeProvider), removeGroup: locked(removeGroup), setDefault: locked(setDefault),

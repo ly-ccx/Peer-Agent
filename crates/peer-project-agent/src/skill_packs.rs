@@ -150,13 +150,14 @@ pub const SKILL_PACKS: [SkillPackSpec; 7] = [
     },
     SkillPackSpec {
         id: "interactive",
-        summary: "publish interactive OpenUI reply cards directly (Desktop) or inspect admitted interactive results",
+        summary: "publish requested or useful interactive or visual results (Desktop), or inspect admitted fixed results",
         capabilities: &[
             peer_protocol::interactive_result::INTERACTIVE_PUBLISH_CAPABILITY,
             crate::INTERACTIVE_INSPECT_CAPABILITY,
         ],
         guide: "# Interactive Results Guide\n\
-                - On Desktop with Interactive Results enabled, call `publish_interactive_result` directly to attach an interactive OpenUI card (filterable table, chart, comparison, or calculator) that renders inline inside your reply bubble, then summarize via `post_reply`.\n\
+                - Default to Markdown, including status reports, Git checks, code-change summaries and plain-text Worker reports. Never publish a card that repeats the prose.\n\
+                - On enabled Desktop, use `publish_interactive_result` directly for explicitly requested interactive views, dashboards, filters, calculators, charts or visual comparisons, or when meaningful controls or a structured visual comparison add value Markdown cannot express clearly. Then give a short conclusion via `post_reply`.\n\
                 - Use `inspect_interactive_result` with `view: \"metadata\"` or `\"text\"` to inspect admitted interactive results belonging to this project.\n\
                 - Interactive controls stay local and never grant file write, shell, or approval authority.",
     },

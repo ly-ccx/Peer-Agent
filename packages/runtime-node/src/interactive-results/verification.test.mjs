@@ -40,7 +40,7 @@ async function fixture(t, { program, facts, retention = false } = {}) {
     tasks: [{ taskId: 'result', title: 'Publish fixed result', status: 'pending' }], successCriteria: [{ id: 'semantics', kind: 'model_review', description: 'The program computes the declared scenarios.' }],
     delegationOrigin: { workspaceId: 'bot', parentConversationId: parent.id, sessionId: 'session', anchorMessageId: 'anchor', inputId: 'input', phase: 'running', executionGeneration: 'generation',
       modelSelection: { worker: model, explorer: model, verifier: model, resolvedAt: new Date().toISOString() },
-      capabilityAdmission: { required: [PUBLISH] } } });
+      capabilityAdmission: { required: [PUBLISH], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' } } });
   let enabled = true, leased = true, parentId = parent.id, count = 0, contextLevel = 'D3_private';
   const runtimeRoot = path.join(root, 'runtime');
   const validateInteractiveFeedback = (row, workspaceId) => runtime.feedback.validate(row, workspaceId);

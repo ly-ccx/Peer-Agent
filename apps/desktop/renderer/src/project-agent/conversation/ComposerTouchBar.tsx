@@ -22,14 +22,13 @@ export interface BotChatTouchBarProps {
 export interface TaskWorkspaceTouchBarProps {
   readonly kind: 'task';
   readonly session: DrawerSession;
-  readonly evidenceCount: number;
-  readonly inspectorOpen: boolean;
+  readonly scopeOpen: boolean;
   readonly hasPendingApproval: boolean;
   readonly approvalBusy?: boolean;
   readonly verifyBusy?: boolean;
   readonly cancelBusy?: boolean;
   readonly i18n: I18nRuntime;
-  readonly onToggleInspector: () => void;
+  readonly onOpenScope: () => void;
   readonly onApprove?: () => void;
   readonly onReject?: () => void;
   readonly onVerify?: () => void;
@@ -90,7 +89,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
     );
   }
 
-  const { session, inspectorOpen, hasPendingApproval, i18n } = props;
+  const { session, scopeOpen, hasPendingApproval, i18n } = props;
   const followUp = session.followUp;
   const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused', 'failed'].includes(session.status);
   const verifyFailed = isVerificationFailed(session);
@@ -131,7 +130,8 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
       <div className="bot-tb-right">
         {hasPendingApproval ? (
           <>
-            <button type="button" className={`bot-tb-chip${inspectorOpen ? ' is-toggle-active' : ''}`} onClick={props.onToggleInspector}>
+            <button type="button" className={`bot-tb-chip${scopeOpen ? ' is-toggle-active' : ''}`}
+              aria-expanded={scopeOpen} onClick={props.onOpenScope}>
               <PeerIcon name="panelRight" size={13} />
               <span>{isZh ? '核查范围' : 'Scope'}</span>
             </button>

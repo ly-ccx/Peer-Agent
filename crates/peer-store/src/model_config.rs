@@ -77,7 +77,7 @@ impl ModelConfigStore {
     ) -> Result<ModelConfigTransaction, StoreError> {
         let home = durable_jsonl::directory(self.file.parent().ok_or(StoreError::InvalidInput)?)?;
         let store = Self::new(home);
-        let lock = DirectoryLock::acquire(&store.file, timeout, cancel)?;
+        let lock = DirectoryLock::acquire_recoverable(&store.file, timeout, cancel)?;
         let snapshot = store.read()?;
         Ok(ModelConfigTransaction {
             store,
@@ -108,16 +108,19 @@ impl ModelConfigTransaction {
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelConfigSnapshot, StoreError> {
         self.lock.check_owned()?;
-        if self.snapshot.source_revision != expected
-            || self.store.read()?.source_revision != expected
-        {
+        if self.snapshot.source_revision != expected {
             return Err(StoreError::VersionChanged);
         }
         let bytes = serde_json::to_vec_pretty(value).map_err(|_| StoreError::InvalidInput)?;
         decode(&bytes)?;
         durable_jsonl::check_cancel(cancel)?;
         self.lock.check_owned()?;
-        durable_jsonl::replace(&self.store.file, &bytes, cancel)?;
+        durable_jsonl::replace_checked(&self.store.file, &bytes, cancel, || {
+            if self.store.read()?.source_revision != expected {
+                return Err(StoreError::VersionChanged);
+            }
+            self.lock.check_owned()
+        })?;
         let next = self.store.read().map_err(|_| StoreError::CommitUncertain)?;
         self.lock
             .release()
@@ -149,8 +152,9 @@ mod tests {
         assert!(matches!(tx.finish(), Err(StoreError::LockOwnershipChanged)));
         assert!(lock.is_dir());
         assert!(displaced.is_dir());
-        // Both directories belong to this fixture, not to a personal runtime.
+        // The displaced directory retains its original owner record.
         std::fs::remove_dir(lock).unwrap();
+        std::fs::remove_file(displaced.join("owner.json")).unwrap();
         std::fs::remove_dir(displaced).unwrap();
         store.begin(Duration::ZERO, None).unwrap().finish().unwrap();
     }
