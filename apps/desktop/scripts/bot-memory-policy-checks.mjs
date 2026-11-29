@@ -19,10 +19,17 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
   await global.waitFor();
   assert.equal(await panel.getByRole('switch').count(), 4);
   const original = await global.getAttribute('aria-checked');
-  const originalTheme = await page.evaluate(() => ({
+  const originalView = await page.evaluate(() => ({
     theme: document.documentElement.dataset.theme,
     palette: document.documentElement.dataset.palette,
+    fontSize: document.documentElement.style.fontSize,
+    forcedColors: matchMedia('(forced-colors: active)').matches,
+    reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
   }));
+  const originalMedia = {
+    forcedColors: originalView.forcedColors ? 'active' : 'none',
+    reducedMotion: originalView.reducedMotion ? 'reduce' : 'no-preference',
+  };
   const step = async (checked, key) => {
     await global.press(key);
     await until(() => global.getAttribute('aria-checked'), value => value === String(checked));
@@ -88,8 +95,8 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     snapshots.push(forced);
     await step(true, 'Space');
     await page.locator('.bot-memory-list li').first().waitFor();
-    await page.emulateMedia({ forcedColors: null, reducedMotion: null });
-    await page.evaluate(() => { document.documentElement.style.removeProperty('font-size'); });
+    await page.emulateMedia(originalMedia);
+    await page.evaluate(fontSize => { document.documentElement.style.fontSize = fontSize; }, originalView.fontSize);
     const settingsFile = path.join(home, 'settings.json');
     const stableSettings = readFileSync(settingsFile, 'utf8');
     const malformed = JSON.parse(stableSettings);
@@ -124,14 +131,14 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     report.checks.push('ADR 140 UX-06/10 applies Native Core policy and hides ordinary memory with keyboard and both Frost themes');
     if (original === 'false') await step(false, 'Space');
   } finally {
-    await page.emulateMedia({ forcedColors: null, reducedMotion: null });
+    await page.emulateMedia(originalMedia);
     await page.evaluate(original => {
-      document.documentElement.style.removeProperty('font-size');
+      document.documentElement.style.fontSize = original.fontSize;
       for (const key of ['theme', 'palette']) {
         if (original[key] == null) delete document.documentElement.dataset[key];
         else document.documentElement.dataset[key] = original[key];
       }
-    }, originalTheme);
+    }, originalView);
     if (!open) await page.locator(BOT_DETAIL_CLOSE).click();
   }
 }
