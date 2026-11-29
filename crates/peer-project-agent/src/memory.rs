@@ -742,14 +742,17 @@ impl MemoryStore {
             for entry in entries.flatten() {
                 if let Some(ws) = entry.file_name().to_str()
                     && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && let Ok(file) = self.project_file(ws)
+                    // An empty project contributes no corpus. Resolve its policy
+                    // only when there is a source that could be exposed.
+                    && file.is_file()
                     && gate.permits_legacy_read(ws)
                 {
-                    items.extend(self.list(&MemoryFilter {
-                        scope: Some("project"),
-                        workspace_id: Some(ws),
-                        kind: None,
-                        status: Some("active"),
-                    }));
+                    items.extend(
+                        self.fold_file(&file)
+                            .into_iter()
+                            .filter(|item| item.status == "active"),
+                    );
                 }
             }
         }

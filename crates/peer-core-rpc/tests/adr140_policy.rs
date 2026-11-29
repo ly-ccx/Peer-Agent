@@ -370,22 +370,25 @@ async fn adr140_g02_six_surfaces_all_sixteen_combinations() {
             if enabled { 2 } else { 0 },
             "list {mask}"
         );
-        let search = rpc
-            .call(
-                "project.bot.search",
+        for (surface, params) in [
+            (
+                "project palette",
                 json!({"query": "alloy-sentinel", "workspaceId": f.workspace}),
-            )
-            .await;
-        assert_eq!(
-            search["hits"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|hit| hit["kind"] == "memory")
-                .count(),
-            usize::from(enabled),
-            "palette {mask}"
-        );
+            ),
+            ("global palette", json!({"query": "alloy-sentinel"})),
+        ] {
+            let search = rpc.call("project.bot.search", params).await;
+            assert_eq!(
+                search["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|hit| hit["kind"] == "memory")
+                    .count(),
+                usize::from(enabled),
+                "{surface} {mask}"
+            );
+        }
     }
 }
 

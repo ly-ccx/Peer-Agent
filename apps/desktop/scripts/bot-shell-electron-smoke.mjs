@@ -775,7 +775,10 @@ try {
   report.metrics.visibleSearch = metric('search', report.searchSamples);
   report.searchTimings = readObserved('search');
   assert.equal(report.metrics.visibleSearch.pass, true, 'input to visible full-corpus result p50 must stay below 150ms');
-  await page.locator('.bot-search').fill('');
+  const search = page.locator('.bot-search');
+  await search.fill('');
+  await search.press('Escape');
+  await search.waitFor({ state: 'detached' });
   await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
   report.checks.push('five input-to-visible searches across the real message corpus under budget');
   await interaction('open-bot');
