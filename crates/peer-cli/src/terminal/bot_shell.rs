@@ -19,8 +19,8 @@ use super::{
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use peer_project_agent::{
     BotProfile, DraftBody, DraftWriteRequest, FamiliarizeKind, ForegroundTickReport, LeaseStatus,
-    MemoryFilter, NativeProjectHost, QuestionState, TurnEndKind, load_local_image_attachment,
-    now_iso, parse_iso_ms, project_reply_questions, project_reply_questions_with_queued,
+    NativeProjectHost, QuestionState, TurnEndKind, load_local_image_attachment, now_iso,
+    parse_iso_ms, project_reply_questions, project_reply_questions_with_queued,
     task_result_references,
 };
 use peer_protocol::interactive_result::{InteractiveAvailability, InteractiveOwner};
@@ -913,18 +913,16 @@ impl<'a> BotShellState<'a> {
 
         // Memories & Objectives (lazy-loaded when their subview is open)
         if self.screen == BotScreen::Memory {
-            self.memories = self
-                .host
-                .memory()
-                .list(&MemoryFilter {
-                    workspace_id: Some(&ws_id),
-                    status: Some("active"),
-                    ..Default::default()
-                })
-                .into_iter()
-                .take(50)
-                .map(|m| format!("[{}/{}] {}", m.scope, m.kind, m.text))
-                .collect();
+            let policy = self.host.memory_policy(&ws_id);
+            self.memories = vec![crate::bots::format_memory_policy(&policy)];
+            self.memories.extend(
+                self.host
+                    .memory()
+                    .visible_search_items(Some(&ws_id))
+                    .into_iter()
+                    .take(50)
+                    .map(|m| format!("[{}/{}] {}", m.scope, m.kind, m.text)),
+            );
         }
         let all_objectives = self.host.objectives().list(&ws_id).unwrap_or_default();
         let active_objectives_count = all_objectives

@@ -238,10 +238,6 @@ impl BotProfile {
         self.status == "active"
     }
 
-    pub fn is_memory_enabled(&self) -> bool {
-        self.memory_enabled != Some(false)
-    }
-
     pub fn communication_style_str(&self) -> &str {
         self.effective_communication_style("natural")
     }
@@ -438,11 +434,32 @@ impl BotProfileStore {
     }
 
     fn write(&self, profile: &BotProfile) -> Result<BotProfile, ProjectError> {
-        let mut body = serde_json::to_string_pretty(profile)
+        let path = self.profile_file(&profile.workspace_id);
+        fs::create_dir_all(self.project_dir(&profile.workspace_id))
+            .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+        let _lock =
+            peer_store::DirectoryLock::acquire(&path, std::time::Duration::from_millis(750), None)?;
+        let mut document = serde_json::to_value(profile)
+            .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
+        // Ordinary profile mutations must not roll back a newer policy update.
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let stored: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| ProjectError::code("invalid_memory_profile"))?;
+                let target = document.as_object_mut().expect("serialized profile object");
+                target.remove("memoryEnabled");
+                if let Some(flag) = stored.get("memoryEnabled") {
+                    target.insert("memoryEnabled".into(), flag.clone());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(ProjectError::new("IO_ERROR", err.to_string())),
+        }
+        let mut body = serde_json::to_string_pretty(&document)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         body.push('\n');
-        atomic_write(&self.profile_file(&profile.workspace_id), body.as_bytes())?;
-        Ok(profile.clone())
+        atomic_write(&path, body.as_bytes())?;
+        serde_json::from_value(document).map_err(|_| ProjectError::code("invalid_memory_profile"))
     }
 
     /// Create a bot profile idempotently. Returns `(profile, created)`.

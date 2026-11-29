@@ -224,6 +224,29 @@ pub fn build_allowlist(initial_packs: &[String], activated_packs: &[String]) -> 
     out
 }
 
+pub fn is_memory_capability(capability: &str) -> bool {
+    capability.starts_with("local.memory.")
+}
+
+pub(crate) fn without_memory_definitions(definitions: &Value) -> Value {
+    let mut tools = definitions.as_array().cloned().unwrap_or_default();
+    tools.retain(|tool| {
+        !tool["function"]["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("memory_"))
+    });
+    for tool in &mut tools {
+        if tool["function"]["name"] == ACTIVATE_SKILL_PACK_TOOL
+            && let Some(packs) =
+                tool["function"]["parameters"]["properties"]["packs"]["items"]["enum"]
+                    .as_array_mut()
+        {
+            packs.retain(|pack| pack != "memory");
+        }
+    }
+    Value::Array(tools)
+}
+
 /// Return tool definitions sorted by `ordered_caps` so newly activated packs always append
 /// to the end of `tools_json`, preserving provider KV prompt-cache prefixes across rounds.
 pub fn ordered_definitions(projection: &RuntimeProjection, ordered_caps: &[String]) -> Value {

@@ -365,7 +365,7 @@ let lastProjectAgentShell = null;
 const settingsStore = createSettingsStore({
   onChange: (partial, next) => {
     if (!partial || typeof partial !== 'object') return;
-    const touchesBotPolicy = Object.hasOwn(partial, 'projectAgent') || Object.hasOwn(partial, 'memory');
+    const touchesBotPolicy = Object.hasOwn(partial, 'projectAgent');
     if (!touchesBotPolicy) return;
     const nextShell = next?.projectAgent?.shell === 'classic' ? 'classic' : 'bots';
     const switchedFromClassic = lastProjectAgentShell === 'classic' && nextShell !== 'classic';
@@ -459,7 +459,6 @@ function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
   return {
     enabled,
     ...(typeof policy?.projectAgent?.proactivity === 'string' ? { proactivity: policy.projectAgent.proactivity } : {}),
-    learnPreferences: policy?.memory?.learnPreferences !== false,
     interactiveResults: policy?.projectAgent?.interactiveResults === true,
     interactiveContext: INTERACTIVE_CONTEXT.content,
     ...(Number.isInteger(policy?.projectAgent?.concurrency) && policy.projectAgent.concurrency > 0

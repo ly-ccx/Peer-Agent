@@ -52,6 +52,8 @@ pub struct ProjectInput {
     pub resource_feedback: Option<Vec<Value>>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_source_admission: Option<crate::memory::policy::SourceAdmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_ref: Option<Value>,
@@ -290,6 +292,16 @@ impl InputQueue {
             let history_snapshot_id =
                 optional_history_token(request.history_snapshot_id.as_deref());
             let history_confirmed = (request.history_confirmed == Some(true)).then_some(true);
+            use crate::memory::policy::{PolicyGate, SourceAdmission};
+            let source_gate = self
+                .runtime_root
+                .parent()
+                .and_then(|root| PolicyGate::open(root, ws).ok());
+            let source_admission = source_gate
+                .as_ref()
+                .map_or(SourceAdmission::Blocked, |(_, policy)| {
+                    SourceAdmission::from_policy(policy)
+                });
             let row = ProjectInput {
                 input_id: input_id.to_owned(),
                 workspace_id: ws.to_owned(),
@@ -302,6 +314,7 @@ impl InputQueue {
                 attachments: normalized_attachments,
                 resource_feedback: None,
                 created_at: now_iso(),
+                memory_source_admission: Some(source_admission),
                 answer_to: request.answer_to.clone(),
                 history_ref,
                 history_snapshot_id,

@@ -222,6 +222,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p peer-protocol --test memory_wire
 
+      - name: Run ADR 140 G02 policy on Windows MSVC
+        shell: pwsh
+        run: |
+          $policyQa = Join-Path $env:RUNNER_TEMP ("adr140-policy-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $policyQa | Out-Null
+          $env:PEER_AGENT_HOME = Join-Path $policyQa "home"
+          cargo test --locked -p peer-core-rpc --test adr140_policy adr140_g02
+
       - name: Run ADR 140 G08 against RC.46 on Windows MSVC
         run: node scripts/adr140-rc46-fixture.mjs
 

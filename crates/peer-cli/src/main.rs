@@ -63,7 +63,7 @@ fn run() -> io::Result<CliExit> {
         Command::Version => finish_stdout(writeln!(out, "peer {}", VERSION.trim()))?,
         Command::Help => finish_stdout(writeln!(
             out,
-            "peer {}\n\nUsage:\n  peer                      Open this project bot (or ask to bind it)\n  peer bots [--json]        Browse your bots (or list as JSON; `--standalone` skips daemon)\n  peer --classic            Open ordinary task mode, even when a bot is bound\n  peer --version            Print version\n  peer --help               Show this help\n  peer update [--check]     Install or check the newest release on this channel\n  peer sessions             List, resume, or delete stored sessions\n  peer models               List configured models (or auth|logout|status|reconcile <channel>)\n  peer doctor               Check the local install\n  peer completions          Print a shell completion script (<bash|zsh|fish>)\n  peer export <id>          Export a stored session as Markdown\n  peer exec [options] [prompt]\n  peer acp                  Run the ACP agent on stdio\n  peer core --stdio | --daemon | status | stop\n  peer result <interactive-result://…> [--json]\n  peer result-cleanup-receipt < request.json\n  peer recover --session <conversation-id> | --plan <goal-id>\n  peer mcp <auth|refresh> <server-id>\n\nUse `peer exec --help`, `peer update --help`, `peer sessions --help`, `peer doctor --help`,\n`peer completions --help`, or `peer export --help` for subcommand details.\nInside bot mode, press F2 or type /classic to switch to task mode.\nNo Bun/Node sidecar is started.",
+            "peer {}\n\nUsage:\n  peer                      Open this project bot (or ask to bind it)\n  peer bots [--json]        Browse your bots (or list as JSON; `--standalone` skips daemon)\n  peer bots memory-policy --workspace ID [--set KEY true|false] [--json] [--standalone]\n  peer --classic            Open ordinary task mode, even when a bot is bound\n  peer --version            Print version\n  peer --help               Show this help\n  peer update [--check]     Install or check the newest release on this channel\n  peer sessions             List, resume, or delete stored sessions\n  peer models               List configured models (or auth|logout|status|reconcile <channel>)\n  peer doctor               Check the local install\n  peer completions          Print a shell completion script (<bash|zsh|fish>)\n  peer export <id>          Export a stored session as Markdown\n  peer exec [options] [prompt]\n  peer acp                  Run the ACP agent on stdio\n  peer core --stdio | --daemon | status | stop\n  peer result <interactive-result://…> [--json]\n  peer result-cleanup-receipt < request.json\n  peer recover --session <conversation-id> | --plan <goal-id>\n  peer mcp <auth|refresh> <server-id>\n\nUse `peer exec --help`, `peer update --help`, `peer sessions --help`, `peer doctor --help`,\n`peer completions --help`, or `peer export --help` for subcommand details.\nInside bot mode, press F2 or type /classic to switch to task mode.\nNo Bun/Node sidecar is started.",
             VERSION.trim()
         ))?,
         Command::Update { check_only } => {
@@ -110,6 +110,9 @@ fn run() -> io::Result<CliExit> {
         Command::Doctor => {
             drop(out);
             return peer_cli::doctor::run();
+        }
+        Command::BotsMemoryPolicy(command) => {
+            return peer_cli::bots::memory_policy(command);
         }
         Command::BotsJson { standalone } => {
             drop(out);

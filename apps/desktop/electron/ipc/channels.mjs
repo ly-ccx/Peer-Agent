@@ -340,6 +340,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-memory:forget',
   'project-memory:list',
   'project-memory:pin',
+  'project-memory:policy',
   'project-memory:restore',
   'project-memory:set-switches',
   'prompt-context-epochs:chain',

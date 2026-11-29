@@ -168,6 +168,7 @@ const unavailableApi: ClientApi = {
   projectObjectivesPause: unavailableMethod('projectObjectivesPause'),
   projectObjectivesResume: unavailableMethod('projectObjectivesResume'),
   projectObjectivesDelete: unavailableMethod('projectObjectivesDelete'),
+  projectMemoryPolicy: unavailableMethod('projectMemoryPolicy'),
   projectMemoryList: unavailableMethod('projectMemoryList'),
   projectMemoryPin: unavailableMethod('projectMemoryPin'),
   projectMemoryForget: unavailableMethod('projectMemoryForget'),

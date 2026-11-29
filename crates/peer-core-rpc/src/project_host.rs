@@ -136,7 +136,6 @@ impl InteractiveContentBridge for RpcInteractiveContentBridge {
 #[derive(Debug, Clone)]
 pub(crate) struct HostRuntimeSettings {
     pub proactivity: String,
-    pub learn_preferences: bool,
     pub concurrency: Option<usize>,
     pub heartbeat_interval_ms: u64,
 }
@@ -145,7 +144,6 @@ impl Default for HostRuntimeSettings {
     fn default() -> Self {
         Self {
             proactivity: "standard".to_owned(),
-            learn_preferences: true,
             concurrency: None,
             heartbeat_interval_ms: HEARTBEAT_INTERVAL.as_millis() as u64,
         }
@@ -338,17 +336,24 @@ impl ProjectHostRuntime {
     }
 
     pub fn emit_changed(&self, workspace_ids: Vec<String>) {
+        self.emit_workspace_changes(workspace_ids, false);
+    }
+
+    pub fn emit_memory_policy_changed(&self, workspace_ids: Vec<String>) {
+        self.emit_workspace_changes(workspace_ids, true);
+    }
+
+    fn emit_workspace_changes(&self, workspace_ids: Vec<String>, memory_policy_changed: bool) {
         if workspace_ids.is_empty() {
             return;
         }
         let peer = self.peer.clone();
         self.spawner.spawn_send(async move {
-            let _ = peer
-                .notify(
-                    "project.bot.changed",
-                    json!({ "workspaceIds": workspace_ids }),
-                )
-                .await;
+            let mut event = json!({ "workspaceIds": workspace_ids });
+            if memory_policy_changed {
+                event["memoryPolicyChanged"] = json!(true);
+            }
+            let _ = peer.notify("project.bot.changed", event).await;
         });
     }
 
@@ -383,9 +388,6 @@ impl ProjectHostRuntime {
         if let Ok(mut st) = self.settings.lock() {
             if let Some(p) = params.get("proactivity").and_then(Value::as_str) {
                 st.proactivity = p.to_owned();
-            }
-            if let Some(lp) = params.get("learnPreferences").and_then(Value::as_bool) {
-                st.learn_preferences = lp;
             }
             if let Some(c) = params.get("concurrency").and_then(Value::as_u64) {
                 st.concurrency = usize::try_from(c).ok().filter(|n| *n > 0);
@@ -752,11 +754,14 @@ impl ProjectHostRuntime {
             if !self.spawner.spawn_isolated_local(
                 &format!("peer-maint-{ws_id}"),
                 move || async move {
-                    let model_opt = rt
-                        .load_model_for_role(&ws, "memory_curator", &maint_cancel)
-                        .await
-                        .ok()
-                        .map(|(m, _)| m);
+                    let model_opt = if rt.host().memory_policy(&ws).allows_curation() {
+                        rt.load_model_for_role(&ws, "memory_curator", &maint_cancel)
+                            .await
+                            .ok()
+                            .map(|(m, _)| m)
+                    } else {
+                        None
+                    };
                     let at = now_iso();
                     if !maint_cancel.is_cancelled()
                         && rt.host.holds_lease(&ws)

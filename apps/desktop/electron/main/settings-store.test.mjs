@@ -28,13 +28,13 @@ test('runtime policy rereads external changes and admits neither identity nor cr
   writeFileSync(settingsFile,JSON.stringify({schemaVersion:3,workspaces:[{id:'private-id',path:'/private/path'}],remoteAccess:{token:'secret'},apiKey:'secret',
     modelRouting:{tiers:{strong:{primary:'model-strong',fallbacks:[],secret:'secret'}},roles:{project_agent:{mode:'tier',tier:'strong',apiKey:'secret'}},secret:'secret'},
     projectAgent:{shell:'bots',concurrency:2,interactiveResults:true,managedRoot:'/private',quietHours:{enabled:true,start:'23:00',end:'06:00',apiKey:'secret'}},memory:{enabled:true,learnPreferences:true,secret:'secret'}}));
-  const first=store.getRuntimePolicy();assert.equal(first.projectAgent.shell,'bots');assert.equal(first.memory.enabled,true);
+  const first=store.getRuntimePolicy();assert.equal(first.projectAgent.shell,'bots');assert.equal(first.memory, undefined);
   assert.equal(first.projectAgent.interactiveResults, true);
   assert.equal(first.modelRouting.tiers.strong.primary, 'model-strong');
   assert.equal(first.modelRouting.roles.project_agent.tier, 'strong');
   assert.equal(JSON.stringify(first).includes('private'),false);assert.equal(JSON.stringify(first).includes('secret'),false);
   writeFileSync(settingsFile,JSON.stringify({schemaVersion:3,projectAgent:{shell:'classic',concurrency:1},memory:{enabled:false,learnPreferences:false}}));
-  const next=store.getRuntimePolicy();assert.equal(next.projectAgent.shell,'classic');assert.equal(next.projectAgent.concurrency,1);assert.deepEqual(next.memory,{enabled:false,learnPreferences:false});
+  const next=store.getRuntimePolicy();assert.equal(next.projectAgent.shell,'classic');assert.equal(next.projectAgent.concurrency,1);assert.equal(next.memory, undefined);
   assert.equal(next.projectAgent.interactiveResults, false);
   assert.equal(first.projectAgent.shell,'bots');
 });
@@ -54,7 +54,7 @@ test('runtime policy upgrades an older schema through existing backup and atomic
   writeFileSync(settingsFile,original);assert.equal(store.getRuntimePolicy().projectAgent.shell,'bots');
   const migrated=JSON.parse(readFileSync(settingsFile,'utf8'));assert.equal(migrated.schemaVersion,3);assert.ok(migrated.workspaces[0].id);
   const backup=readdirSync(tmpRoot).find(name=>name.startsWith('settings.json.bak-v1-'));assert.ok(backup);assert.equal(readFileSync(path.join(tmpRoot,backup),'utf8'),original);
-  assert.equal(store.getRuntimePolicy().memory.enabled,false);
+  assert.equal(store.getAll().memory.enabled,false);
 });
 
 test('merge writes file and is shallow (only overrides given keys)', () => {
@@ -103,7 +103,8 @@ test('getAll tolerates corrupted file', () => {
 
 test('R5-03 reading metadata round-trips in existing workbench settings without touching execution policy', () => {
   const store = createSettingsStore({ settingsFile });
-  store.merge({ localAccessLevel: 'ask', memory: { enabled: false }, workbench: { width: 420, open: false,
+  writeFileSync(settingsFile, JSON.stringify({ schemaVersion: 3, memory: { enabled: false } }));
+  store.merge({ localAccessLevel: 'ask', memory: { enabled: true }, workbench: { width: 420, open: false,
     browserSessions: { A: { tabs: [{ id: 'page', url: 'https://example.com', title: 'Page', visited: true }], activeTabId: 'page' } },
     directorySessions: { botA: { source: 'Peer-Knowledge', readings: [{ root: '/synthetic/knowledge', expanded: ['knowledge'],
       selected: 'knowledge/guide.md', filter: 'guide', top: 250, left: 0 }] } } } });

@@ -136,10 +136,27 @@ export interface ProjectMemoryRecord extends MemoryValidityFields {
   readonly forgetReason?: string;
 }
 
-export interface ProjectMemorySwitches {
-  readonly memoryEnabled: boolean;
+export interface EffectiveMemoryPolicy {
+  readonly workspaceId: string;
+  readonly settingsRevision: string;
+  readonly profileRevision: string;
+  readonly policyEpoch: number;
+  readonly globalEnabled: boolean | null;
+  readonly projectEnabled: boolean | null;
+  readonly rawAutoCurate: boolean | null;
+  readonly rawLearnPreferences: boolean | null;
   readonly useMemory: boolean;
+  readonly collectEpisodes: boolean;
+  readonly autoCurate: boolean;
   readonly learnPreferences: boolean;
+  readonly reasonCodes: readonly string[];
+  readonly rootStatus: { readonly status: string; readonly readOnly: boolean };
+}
+
+export interface ProjectMemoryPolicyResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly policy?: EffectiveMemoryPolicy;
 }
 
 export interface ProjectMemoryListRequest {
@@ -154,7 +171,7 @@ export interface ProjectMemoryListResult {
   readonly ok: boolean;
   readonly code?: string;
   readonly items?: readonly ProjectMemoryRecord[];
-  readonly switches?: ProjectMemorySwitches;
+  readonly policy?: EffectiveMemoryPolicy;
 }
 
 export interface ProjectMemoryPinRequest {
@@ -202,15 +219,21 @@ export interface ProjectMemoryExportResult {
 
 export interface ProjectMemorySetSwitchesRequest {
   readonly workspaceId: string;
-  readonly memoryEnabled?: boolean;
-  readonly useMemory?: boolean;
-  readonly learnPreferences?: boolean;
+  readonly patch: Partial<Record<'globalEnabled' | 'projectEnabled' | 'autoCurate' | 'learnPreferences', boolean>>;
+  readonly expected: Pick<EffectiveMemoryPolicy, 'settingsRevision' | 'profileRevision'>;
 }
+
+export type MemoryPolicyCommitStatus = 'unchanged' | 'applied' | 'conflict' | 'invalid' | 'failed' | 'unconfirmed';
 
 export interface ProjectMemorySetSwitchesResult {
   readonly ok: boolean;
   readonly code?: string;
-  readonly switches?: ProjectMemorySwitches;
+  readonly settingsRevision?: string;
+  readonly profileRevision?: string;
+  readonly policyEpoch?: number;
+  readonly settingsCommit?: MemoryPolicyCommitStatus;
+  readonly profileCommit?: MemoryPolicyCommitStatus;
+  readonly effective?: EffectiveMemoryPolicy;
 }
 
 export type MemoryAdmission =

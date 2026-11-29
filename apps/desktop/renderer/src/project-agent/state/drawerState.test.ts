@@ -21,7 +21,6 @@ import {
   filterMemoryRecords,
   readMemoryItems,
   readMemoryRecords,
-  readMemorySwitches,
   resizeDrawer,
   writeDrawerMemory,
   type DrawerMemory,
@@ -220,11 +219,6 @@ test('记忆只读投影和对话模型标签', () => {
   ]);
   assert.equal(records.length, 2);
   assert.deepEqual(filterMemoryRecords(records, { kind: 'fact', trust: 'verified', status: 'active' }).map((item) => item.id), ['m1']);
-  assert.deepEqual(readMemorySwitches({ memoryEnabled: false, useMemory: true }), {
-    memoryEnabled: false,
-    useMemory: true,
-    learnPreferences: true,
-  });
   assert.equal(conversationModelLabel({
     resolutions: [{ role: 'session_worker', label: '工人' }, { role: 'project_agent', label: '对话模型' }],
   }), '对话模型');

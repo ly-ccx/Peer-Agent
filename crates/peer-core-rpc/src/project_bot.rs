@@ -7,9 +7,9 @@ use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     AvatarPartsPatch, BOT_AVATAR_COLORS, BOT_AVATAR_HEADS, BOT_AVATAR_NECKS, BOT_AVATAR_SHAPES,
     BotDirectory, BotProfileStore, ConversationSearchDocument, ConversationSearchHit,
-    ConversationSearchIndex, MemoryFilter, MemoryStore, ProjectError, ProjectRegistry,
-    SessionSupervisor, clean_display_name, collect_conversation_search_documents,
-    is_effective_memory, is_valid_workspace_id, now_iso, parse_iso_ms,
+    ConversationSearchIndex, MemoryStore, ProjectError, ProjectRegistry, SessionSupervisor,
+    clean_display_name, collect_conversation_search_documents, is_effective_memory,
+    is_valid_workspace_id, now_iso, parse_iso_ms,
 };
 use peer_protocol::LocalAccessLevel;
 use peer_store::{
@@ -1252,12 +1252,7 @@ pub fn handle_bot_search(ctx: &ServerContext, params_val: Value) -> Result<Value
 
     let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
     let memories: Vec<_> = MemoryStore::new(data_home)
-        .list(&MemoryFilter {
-            scope: None,
-            workspace_id: None,
-            kind: None,
-            status: Some("active"),
-        })
+        .visible_search_items(workspace_id)
         .into_iter()
         .filter(|m| is_effective_memory(m, now_ms))
         .collect();

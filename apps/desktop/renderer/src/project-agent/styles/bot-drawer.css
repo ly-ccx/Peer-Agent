@@ -853,62 +853,25 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   background: var(--chrome-canvas);
 }
 
-.bot-memory-setting-group {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  padding: 12px 14px;
-}
-
-.bot-memory-setting-group + .bot-memory-setting-group {
-  border-top: 1px solid var(--chrome-hairline);
-}
-
-.bot-memory-setting-scope {
-  color: var(--graphite-fade);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-}
-
 .bot-memory-setting-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 38px;
-  gap: 16px;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   color: var(--graphite-base);
-  font-size: 13px;
+  font-size: var(--ui-font-control);
 }
 
-.bot-memory-setting-row > span {
-  min-width: 0;
+.bot-memory-setting-row + .bot-memory-setting-row {
+  border-top: 1px solid var(--chrome-hairline);
 }
 
-.bot-memory-setting-group .bot-drawer-note {
-  margin: 2px 0 0;
-  font-size: 11px;
-}
-
-.bot-drawer-tab .bot-memory-setting-row .peer-switch {
-  flex: 0 0 auto;
-  width: 36px;
-  height: 20px;
-  padding: 1px;
-  border: 1px solid var(--graphite-hairline);
-  border-radius: var(--ui-radius-pill);
-  background: var(--control-fill);
-}
-
-.bot-drawer-tab .bot-memory-setting-row .peer-switch:hover:not(:disabled) {
-  background: var(--control-fill-hover);
-}
-
-.bot-drawer-tab .bot-memory-setting-row .peer-switch[data-state='checked'],
-.bot-drawer-tab .bot-memory-setting-row .peer-switch[data-state='checked']:hover:not(:disabled) {
-  border-color: var(--state-active-on);
-  background: var(--state-active-on);
-}
+.bot-memory-setting-row > div { min-width: 0; }
+.bot-memory-setting-row .bot-drawer-note { margin: 0; }
+.bot-memory-setting-row .peer-switch { flex: 0 0 auto; min-width: 32px; min-height: 32px; }
+.bot-memory-policy-status { color: var(--graphite-soft); font-size: var(--ui-font-meta); }
+.bot-memory-policy-status p { margin: var(--space-2) 0; }
 
 .bot-memory-empty {
   display: flex;
@@ -1461,14 +1424,12 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 .bot-overview-identity h2 { margin: 2px 0 7px; font-size: 16px; color: var(--graphite-base); }
 .bot-overview-identity p { margin: 0; color: var(--graphite-soft); font-size: 12px; line-height: 1.75; }
 .bot-drawer-chrome .bot-inspect-back { align-self: flex-start; border: 0; background: transparent; font-size: 12px; color: var(--graphite-soft); padding: 4px 0; cursor: pointer; }
-.bot-inspect-back:focus-visible, .bot-memory-controls > summary:focus-visible, .bot-memory-provenance > summary:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
-.bot-memory-controls { border-top: 1px solid var(--chrome-hairline); padding-top: 14px; }
-.bot-memory-controls > summary, .bot-memory-provenance > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--graphite-soft); font-size: 12px; padding: 4px 0; }
-.bot-memory-controls > summary::-webkit-details-marker, .bot-memory-provenance > summary::-webkit-details-marker { display: none; }
-.bot-memory-controls > summary::marker, .bot-memory-provenance > summary::marker { content: ''; }
-.bot-memory-controls > summary > svg, .bot-memory-provenance > summary > svg { flex-shrink: 0; transition: transform 160ms ease; }
-.bot-memory-controls[open] > summary > svg, .bot-memory-provenance[open] > summary > svg { transform: rotate(90deg); }
-.bot-memory-controls .bot-memory-settings-card { margin-top: 12px; }
+.bot-inspect-back:focus-visible, .bot-memory-provenance > summary:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
+.bot-memory-provenance > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--graphite-soft); font-size: 12px; padding: 4px 0; }
+.bot-memory-provenance > summary::-webkit-details-marker { display: none; }
+.bot-memory-provenance > summary::marker { content: ''; }
+.bot-memory-provenance > summary > svg { flex-shrink: 0; transition: transform 160ms ease; }
+.bot-memory-provenance[open] > summary > svg { transform: rotate(90deg); }
 .bot-memory-provenance { color: var(--graphite-soft); font-size: 11px; }
 .bot-memory-provenance > summary { font-size: 11px; }
 .bot-memory-provenance p { margin: 6px 0; overflow-wrap: anywhere; }

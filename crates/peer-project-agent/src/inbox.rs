@@ -307,6 +307,16 @@ impl ProjectInbox {
         let mut appended = 0usize;
         let mut duplicates = Vec::new();
         let mut lines = String::new();
+        use crate::memory::policy::{PolicyGate, SourceAdmission};
+        let source_gate = incoming
+            .iter()
+            .any(crate::memory::is_task_end_event)
+            .then(|| {
+                self.runtime_root
+                    .parent()
+                    .and_then(|root| PolicyGate::open(root, workspace_id).ok())
+            })
+            .flatten();
         let stamp = now_iso();
         for ev in incoming {
             let Some(obj) = ev.as_object() else { continue };
@@ -323,6 +333,15 @@ impl ProjectInbox {
             }
             seq += 1;
             let mut stored = obj.clone();
+            if crate::memory::is_task_end_event(ev) {
+                let source_admission = source_gate
+                    .as_ref()
+                    .and_then(|(_, policy)| {
+                        SourceAdmission::admits(None, ev["at"].as_str().unwrap_or(&stamp), policy)
+                    })
+                    .unwrap_or(SourceAdmission::Blocked);
+                stored.insert("memorySourceAdmission".into(), json!(source_admission));
+            }
             if stored
                 .get("workspaceId")
                 .and_then(Value::as_str)

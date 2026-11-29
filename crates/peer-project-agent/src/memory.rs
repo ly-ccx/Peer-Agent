@@ -13,6 +13,7 @@ pub mod file_anchors;
 pub mod index;
 pub mod maintenance;
 pub mod migration;
+pub mod policy;
 pub mod snapshot;
 
 use crate::{ProjectError, is_valid_workspace_id, now_iso, parse_iso_ms};
@@ -42,6 +43,7 @@ pub use episodes::{
 pub use file_anchors::{capture_file_anchors, read_file_anchor};
 pub use index::{MemoryHit, MemoryIndex};
 pub use maintenance::{MaintenanceOutcome, MemoryMaintenance};
+pub(crate) use snapshot::create_snapshot_if_allowed;
 pub use snapshot::{FrozenMemoryItem, MemorySnapshot, create_snapshot, read_snapshots};
 
 const TEXT_MAX: usize = 2000;
@@ -680,15 +682,90 @@ impl MemoryStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, ProjectError> {
-        if !migration::legacy_read_allowed(&self.data_home) {
+        let Some(workspace) = workspace_id else {
+            return self.search_items(None, query, limit, self.visible_search_items(None));
+        };
+        let Ok((_gate, policy)) = policy::PolicyGate::open(&self.data_home, workspace) else {
+            return Ok(Vec::new());
+        };
+        if !policy.allows_legacy_read() {
             return Ok(Vec::new());
         }
-        let items = self.list(&MemoryFilter {
-            scope: None,
-            workspace_id,
+        self.search_admitted(workspace, query, limit)
+    }
+
+    pub(crate) fn search_admitted(
+        &self,
+        workspace: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>, ProjectError> {
+        self.search_items(
+            Some(workspace),
+            query,
+            limit,
+            self.list(&MemoryFilter {
+                scope: None,
+                workspace_id: Some(workspace),
+                kind: None,
+                status: Some("active"),
+            }),
+        )
+    }
+
+    /// Fresh corpus admission for the CLI and Desktop search indexes.
+    pub fn visible_search_items(&self, workspace: Option<&str>) -> Vec<MemoryItem> {
+        let Ok(gate) = policy::PolicyGate::acquire(&self.data_home) else {
+            return Vec::new();
+        };
+        if let Some(workspace) = workspace {
+            if !gate.permits_legacy_read(workspace) {
+                return Vec::new();
+            }
+            return self.list(&MemoryFilter {
+                scope: None,
+                workspace_id: Some(workspace),
+                kind: None,
+                status: Some("active"),
+            });
+        }
+        if !gate.permits_legacy_read("global") {
+            return Vec::new();
+        }
+        let mut items = self.list(&MemoryFilter {
+            scope: Some("user"),
+            workspace_id: None,
             kind: None,
             status: Some("active"),
         });
+        if let Ok(entries) = fs::read_dir(self.data_home.join("projects")) {
+            for entry in entries.flatten() {
+                if let Some(ws) = entry.file_name().to_str()
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && gate.permits_legacy_read(ws)
+                {
+                    items.extend(self.list(&MemoryFilter {
+                        scope: Some("project"),
+                        workspace_id: Some(ws),
+                        kind: None,
+                        status: Some("active"),
+                    }));
+                }
+            }
+        }
+        items
+    }
+
+    fn search_items(
+        &self,
+        workspace_id: Option<&str>,
+        query: &str,
+        limit: usize,
+        items: Vec<MemoryItem>,
+    ) -> Result<Vec<MemoryItem>, ProjectError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let effective: Vec<MemoryItem> = items
             .into_iter()

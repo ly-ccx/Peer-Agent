@@ -1652,6 +1652,15 @@ struct TurnCompactionOutcome {
     compaction_epoch: u64,
 }
 
+const MEMORY_ADMISSION_CHANGED: &str = "memory_policy_changed_before_send";
+
+struct MemorySendContext<'a> {
+    epoch: u64,
+    initially_allowed: bool,
+    lease_epoch: Option<String>,
+    safe_prompt: &'a str,
+}
+
 impl ProjectAgentRunner {
     #[allow(clippy::too_many_arguments)]
     async fn call_model_with_retry(
@@ -1666,6 +1675,7 @@ impl ProjectAgentRunner {
         accounting: &mut RuntimeUsageAccounting,
         cancel: &CancellationToken,
         context: (&str, u64, &SectionFingerprints),
+        memory: &MemorySendContext<'_>,
     ) -> Result<ModelTurn, ModelError> {
         let delays = self
             .retry_delays_ms
@@ -1676,35 +1686,74 @@ impl ProjectAgentRunner {
         if cancel.is_cancelled() {
             return Err(ModelError::new("CANCELLED"));
         }
-        let prepared = model
-            .prepare_materialized_request(
-                &self.data_home,
-                conversation_id,
-                system_prompt,
-                &json!({"messages": live_messages}),
-                tools_json,
-                live,
-                cancel,
-            )
-            .await?;
+        let mut use_memory = memory.initially_allowed
+            && crate::memory::policy::effective_memory_policy(&self.data_home, workspace_id)
+                .admits_epoch(memory.epoch);
+        let mut prepared = None;
+        let safe_tools = crate::skill_packs::without_memory_definitions(tools_json);
+        let safe_live = LiveHistory::default();
         let mut attempts = 0;
         let mut deadline = None;
         let mut permit = None;
-        let reply_offered = tools_json.as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == "post_reply")
-        });
         loop {
             if cancel.is_cancelled() {
                 return Err(ModelError::new("CANCELLED"));
             }
+            let active_tools = if use_memory { tools_json } else { &safe_tools };
+            if prepared.is_none() {
+                let messages: Vec<_> = live_messages
+                    .iter()
+                    .filter(|message| use_memory || message["role"] == "user")
+                    .cloned()
+                    .collect();
+                prepared = Some(
+                    model
+                        .prepare_materialized_request(
+                            &self.data_home,
+                            conversation_id,
+                            if use_memory {
+                                system_prompt
+                            } else {
+                                memory.safe_prompt
+                            },
+                            &json!({"messages": messages}),
+                            active_tools,
+                            if use_memory { live } else { &safe_live },
+                            cancel,
+                        )
+                        .await?,
+                );
+            }
+            let reply_offered = active_tools.as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "post_reply")
+            });
             attempts += 1;
             let stream_state = Mutex::new((Some(String::new()), String::new()));
             let result = prepared
-                .send_with_deltas(
+                .as_ref()
+                .expect("prepared request")
+                .send_with_admission(
                     cancel,
                     deadline,
+                    || {
+                        if memory.lease_epoch.as_deref().is_some_and(|epoch| {
+                            !self.coordination.holds_generation(workspace_id, epoch)
+                        }) {
+                            return Err(ModelError::new("LEASE_REQUIRED"));
+                        }
+                        if !use_memory {
+                            return Ok(None);
+                        }
+                        let (gate, current) =
+                            crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
+                                .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
+                        if !current.admits_epoch(memory.epoch) {
+                            return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
+                        }
+                        Ok(Some(gate))
+                    },
                     // Preview state belongs to this physical attempt.
                     async |delta| {
                         if let Ok(mut state) = stream_state.lock() {
@@ -1780,11 +1829,23 @@ impl ProjectAgentRunner {
             {
                 self.set_activity_phase(workspace_id, "thinking", Some(""), false);
             }
+            if use_memory
+                && result
+                    .as_ref()
+                    .is_err_and(|error| error.code == MEMORY_ADMISSION_CHANGED)
+            {
+                use_memory = false;
+                prepared = None;
+                attempts -= 1;
+                continue;
+            }
             record_attempt_usage(accounting, &result, true);
             match result {
                 Ok(turn) => {
-                    self.context_tracker
-                        .commit(context.0, context.1, context.2.clone());
+                    if use_memory {
+                        self.context_tracker
+                            .commit(context.0, context.1, context.2.clone());
+                    }
                     return Ok(turn);
                 }
                 Err(mut err) => {
@@ -1819,6 +1880,7 @@ impl ProjectAgentRunner {
         committed_ids: &mut Vec<Option<String>>,
         accounting: &mut RuntimeUsageAccounting,
         cancel: &CancellationToken,
+        admission: (&str, u64),
     ) -> Result<Option<TurnCompactionOutcome>, ModelError> {
         let Some(last_user_idx) = live_messages.iter().rposition(|m| m["role"] == "user") else {
             return Ok(None);
@@ -1861,12 +1923,22 @@ impl ProjectAgentRunner {
                     }]
                 });
                 let res = model
-                    .turn_with_history(
-                        &sys,
-                        &summary_hist,
-                        &json!([]),
-                        &LiveHistory::default(),
+                    .prepare_request(&sys, &summary_hist, &json!([]), &LiveHistory::default())?
+                    .send_with_admission(
                         cancel,
+                        None,
+                        || {
+                            let (gate, policy) = crate::memory::policy::PolicyGate::open(
+                                &self.data_home,
+                                admission.0,
+                            )
+                            .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
+                            if !policy.admits_epoch(admission.1) {
+                                return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
+                            }
+                            Ok(gate)
+                        },
+                        async |_| Ok(()),
                     )
                     .await;
                 record_attempt_usage(accounting, &res, false);
@@ -1874,7 +1946,11 @@ impl ProjectAgentRunner {
                     Ok(t) if t.calls.is_empty() && !t.content.trim().is_empty() => {
                         ("llm", t.content)
                     }
-                    Err(e) if e.code == "CANCELLED" || e.code == ModelError::AUTH_REJECTED => {
+                    Err(e)
+                        if e.code == "CANCELLED"
+                            || e.code == ModelError::AUTH_REJECTED
+                            || e.code == MEMORY_ADMISSION_CHANGED =>
+                    {
                         return Err(e);
                     }
                     _ => match build_structural_compaction_summary(&input) {
@@ -2306,7 +2382,10 @@ impl ProjectAgentRunner {
             .as_ref()
             .map(|p| p.effective_communication_style(&global_communication_style))
             .unwrap_or(global_communication_style.as_str());
-        let memory_enabled = profile.as_ref().is_none_or(|p| p.is_memory_enabled());
+        let initial_memory =
+            crate::memory::policy::effective_memory_policy(&self.data_home, opts.workspace_id);
+        let memory_epoch = initial_memory.policy_epoch;
+        let memory_enabled = initial_memory.allows_legacy_read();
         let mut unreported_anchor_sessions = Vec::new();
         for s in &sessions {
             if s.status != "result_ready" {
@@ -2410,7 +2489,10 @@ impl ProjectAgentRunner {
                 let home = self.data_home.clone();
                 let workspace = opts.workspace_id.to_owned();
                 move || {
-                    if memory_enabled {
+                    if let Ok((_gate, policy)) =
+                        crate::memory::policy::PolicyGate::open(&home, &workspace)
+                        && policy.admits_epoch(memory_epoch)
+                    {
                         MemoryStore::new(&home)
                             .list(&MemoryFilter {
                                 scope: None,
@@ -2687,7 +2769,7 @@ impl ProjectAgentRunner {
             model.provider(),
             model.model_id()
         );
-        let build_system_prompt = |continuity: Option<&str>, epoch| {
+        let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
             let prior = self.context_tracker.prior(&context_id, epoch);
             assemble_project_agent_context_with_delta(
                 &ProjectAgentContextInput {
@@ -2699,16 +2781,16 @@ impl ProjectAgentRunner {
                     model: model.model_id(),
                     turn_kind: opts.kind,
                     instructions: &instructions,
-                    memories: &memories,
+                    memories: if include_memory { &memories } else { &[] },
                     sessions: &sessions,
                     objectives: &objectives,
                     current_input_anchors: &current_input_anchors,
                     wake_events: opts.wake_events,
                     continuity_summary: continuity,
-                    retry_continuity: retry_continuity.as_ref(),
-                    working_context: working_context.as_ref(),
-                    agent_messages: &agent_messages,
-                    skill_pack_catalog: skill_pack_catalog.as_deref(),
+                    retry_continuity: retry_continuity.as_ref().filter(|_| include_memory),
+                    working_context: working_context.as_ref().filter(|_| include_memory),
+                    agent_messages: if include_memory { &agent_messages } else { &[] },
+                    skill_pack_catalog: skill_pack_catalog.as_deref().filter(|_| include_memory),
                     mounted_capabilities_summary: mounted_capabilities_summary.as_deref(),
                     host_surface,
                     interactive_publishing_available,
@@ -2716,6 +2798,25 @@ impl ProjectAgentRunner {
                 },
                 &prior,
             )
+        };
+        let memory_is_current = || {
+            memory_enabled
+                && crate::memory::policy::effective_memory_policy(
+                    &self.data_home,
+                    opts.workspace_id,
+                )
+                .admits_epoch(memory_epoch)
+        };
+        let build_system_prompt = |continuity: Option<&str>, epoch| {
+            let current = memory_is_current();
+            build_context(continuity.filter(|_| current), epoch, current)
+        };
+        let safe_system_prompt = build_context(None, compaction_epoch, false).0;
+        let memory_send = MemorySendContext {
+            epoch: memory_epoch,
+            initially_allowed: memory_enabled,
+            lease_epoch: self.coordination.lease_epoch(opts.workspace_id),
+            safe_prompt: &safe_system_prompt,
         };
         let (mut system_prompt, mut fingerprints) =
             build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
@@ -2759,7 +2860,8 @@ impl ProjectAgentRunner {
                 Arc::clone(&self.coordination),
                 Arc::clone(&turn_state),
             )
-            .with_verifier_model(verifier_model.unwrap_or(model).clone()),
+            .with_verifier_model(verifier_model.unwrap_or(model).clone())
+            .with_memory_epoch(memory_epoch),
         ));
         if let Some(bridge) = interactive_bridge {
             let direct_plan_id = format!("bot-reply:{turn_id}");
@@ -2788,12 +2890,18 @@ impl ProjectAgentRunner {
         }
         let (mut projection, mut tools_json) = if projection_mode == ToolProjectionMode::Progressive
         {
-            let allowlist = build_allowlist(&initial_packs, &[]);
+            let mut allowlist = build_allowlist(&initial_packs, &[]);
+            if !memory_is_current() {
+                allowlist.retain(|cap| !crate::skill_packs::is_memory_capability(cap));
+            }
             let proj = registry.project_for_mode(RuntimeMode::ProjectAgent, Some(&allowlist))?;
             let defs = ordered_definitions(&proj, &allowlist);
             (proj, defs)
         } else {
-            let proj = registry.project_for_mode(RuntimeMode::ProjectAgent, None)?;
+            let mut proj = registry.project_for_mode(RuntimeMode::ProjectAgent, None)?;
+            if !memory_is_current() {
+                proj = proj.excluding(crate::skill_packs::is_memory_capability)?;
+            }
             let defs = proj.definitions();
             (proj, defs)
         };
@@ -2841,6 +2949,7 @@ impl ProjectAgentRunner {
                         &mut committed_message_ids,
                         &mut accounting,
                         cancel,
+                        (opts.workspace_id, memory_epoch),
                     )
                     .await
             {
@@ -2947,6 +3056,7 @@ impl ProjectAgentRunner {
                     &mut accounting,
                     cancel,
                     (&context_id, compaction_epoch, &fingerprints),
+                    &memory_send,
                 )
                 .await
             {
@@ -2969,6 +3079,7 @@ impl ProjectAgentRunner {
                             &mut committed_message_ids,
                             &mut accounting,
                             cancel,
+                            (opts.workspace_id, memory_epoch),
                         )
                         .await
                     {
@@ -2993,6 +3104,7 @@ impl ProjectAgentRunner {
                                     &mut accounting,
                                     cancel,
                                     (&context_id, compaction_epoch, &fingerprints),
+                                    &memory_send,
                                 )
                                 .await
                             {
@@ -3389,7 +3501,10 @@ impl ProjectAgentRunner {
                     .unwrap_or_default();
                 if activated_now.len() > observed_activated_packs {
                     observed_activated_packs = activated_now.len();
-                    let allowlist = build_allowlist(&initial_packs, &activated_now);
+                    let mut allowlist = build_allowlist(&initial_packs, &activated_now);
+                    if !memory_is_current() {
+                        allowlist.retain(|cap| !crate::skill_packs::is_memory_capability(cap));
+                    }
                     if let Ok(next_proj) =
                         registry.project_for_mode(RuntimeMode::ProjectAgent, Some(&allowlist))
                     {
@@ -3478,6 +3593,7 @@ impl ProjectAgentRunner {
                     &mut accounting,
                     cancel,
                     (&context_id, compaction_epoch, &fingerprints),
+                    &memory_send,
                 )
                 .await
             {
@@ -3508,6 +3624,7 @@ impl ProjectAgentRunner {
                             &mut accounting,
                             cancel,
                             (&context_id, compaction_epoch, &fingerprints),
+                            &memory_send,
                         )
                         .await
                     } else {
@@ -3985,14 +4102,14 @@ impl ProjectAgentRunner {
                 | TurnEndKind::Preempted
         ) {
             let curator = crate::MemoryCurator::new(&self.data_home);
-            if opts.kind == "user" && !opts.user_inputs.is_empty() {
-                let texts: Vec<String> = opts.user_inputs.iter().map(|u| u.text.clone()).collect();
-                let anchor = current_input_anchors.last().map(String::as_str);
-                let _ = curator.record_user_inputs(opts.workspace_id, &texts, anchor, &finished_at);
-            } else if opts.kind == "wake" && !opts.wake_events.is_empty() {
-                let _ =
-                    curator.record_task_events(opts.workspace_id, opts.wake_events, &finished_at);
-            }
+            curator.record_turn_sources(
+                opts.workspace_id,
+                opts.user_inputs,
+                opts.wake_events,
+                memory_epoch,
+                &finished_at,
+                current_input_anchors.last().map(String::as_str),
+            );
         }
 
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();

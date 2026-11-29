@@ -128,6 +128,19 @@ impl NativeModel {
         }
         Ok(self)
     }
+    #[cfg(feature = "test-fixtures")]
+    pub fn with_grok_compatibility_fixture(
+        self,
+        home: &std::path::Path,
+    ) -> Result<Self, ModelError> {
+        if !home.join(".native-cli-fixture").is_file()
+            || !home.join(".native-model-oauth-fixture.json").is_file()
+        {
+            return Err(ModelError::new("model_oauth_fixture_denied"));
+        }
+        self.with_compatibility(home, "oauth_grok")
+    }
+
     pub(crate) fn validate_saved_media(&self, history: &Value) -> Result<(), ModelError> {
         media::admit(history, self.wire)
     }
@@ -387,6 +400,19 @@ impl PreparedRequest<'_> {
         &self,
         cancel: &CancellationToken,
         retry_deadline: Option<tokio::time::Instant>,
+        publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
+    ) -> Result<ModelTurn, ModelError> {
+        self.send_with_admission(cancel, retry_deadline, || Ok(()), publish)
+            .await
+    }
+
+    /// The admission guard lives through the first transport poll. Credential
+    /// and compatibility awaits take place before admission on every send.
+    pub async fn send_with_admission<G>(
+        &self,
+        cancel: &CancellationToken,
+        retry_deadline: Option<tokio::time::Instant>,
+        admit: impl Fn() -> Result<G, ModelError> + Sync,
         mut publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
     ) -> Result<ModelTurn, ModelError> {
         use ModelFailurePhase::{Connect, FirstByte, Headers, MidStream, Terminal};
@@ -399,14 +425,14 @@ impl PreparedRequest<'_> {
         let read = async {
             let send_request = async {
                 match &model.compatibility {
-                    Some(adapter) => adapter.send(model, &self.bytes, cancel).await,
-                    None => model
-                        .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
-                        .await?
-                        .body(self.bytes.clone())
-                        .send()
-                        .await
-                        .map_err(ModelError::request_failed),
+                    Some(adapter) => adapter.send(model, &self.bytes, cancel, &admit).await,
+                    None => {
+                        let request = model
+                            .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
+                            .await?
+                            .body(self.bytes.clone());
+                        send_admitted(request, &admit).await
+                    }
                 }
             };
             let mut response = tokio::time::timeout(model.deadline, send_request)
@@ -568,6 +594,23 @@ fn decode(bytes: &[u8], max: usize) -> Result<Value, ModelError> {
     )
     .map(|v| v.value)
     .map_err(|_| ModelError::new("model_payload_invalid"))
+}
+
+async fn send_admitted<G>(
+    request: reqwest::RequestBuilder,
+    admit: &(impl Fn() -> Result<G, ModelError> + Sync),
+) -> Result<reqwest::Response, ModelError> {
+    let mut first = true;
+    let mut send = std::pin::pin!(request.send());
+    std::future::poll_fn(|cx| {
+        let _guard = if std::mem::take(&mut first) {
+            Some(admit()?)
+        } else {
+            None
+        };
+        std::future::Future::poll(send.as_mut(), cx).map_err(ModelError::request_failed)
+    })
+    .await
 }
 
 #[cfg(test)]

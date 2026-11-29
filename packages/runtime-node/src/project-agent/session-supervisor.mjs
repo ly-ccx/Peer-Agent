@@ -138,6 +138,7 @@ export function createSessionSupervisor({
   catalog = [],
   resolveModel = null,
   memoryStore = null,
+  captureMemorySnapshot = true,
   routing = null,
   projectPolicy = null,
   abortStream = null,
@@ -660,8 +661,8 @@ export function createSessionSupervisor({
       });
       if (!stored) throw new Error('delegation message was not stored');
 
-      const snapshot = createSnapshot(workspaceId, memoryStore ? { store: memoryStore } : {});
-      if (!snapshot.ok || typeof snapshot.snapshotId !== 'string') {
+      const snapshot = captureMemorySnapshot ? createSnapshot(workspaceId, memoryStore ? { store: memoryStore } : {}) : null;
+      if (snapshot && (!snapshot.ok || typeof snapshot.snapshotId !== 'string')) {
         const error = new Error(snapshot.reason || 'memory snapshot failed');
         error.code = 'memory_snapshot_failed';
         throw error;
@@ -685,7 +686,7 @@ export function createSessionSupervisor({
           ...(text(context?.workId) ? { workId: text(context.workId) } : {}),
           ...(context?.coordinationBinding ? { coordinationBinding: { ...structuredClone(context.coordinationBinding), sessionId } } : {}),
           surface: surfaceOf(context?.surface),
-          memorySnapshotId: snapshot.snapshotId,
+          ...(snapshot ? { memorySnapshotId: snapshot.snapshotId } : {}),
           modelSelection: frozen.snapshot,
           depth: Number.isInteger(context?.depth) && context.depth >= 0 ? context.depth : 1,
           workspaceId,
