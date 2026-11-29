@@ -230,7 +230,12 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
           if (error?.code !== 'ENOENT') return failure(permission(error) ? 'permission_denied' : 'invalid_path');
           localPrefix = false;
         }
-        if (localPrefix) return scopedTarget(localTarget, mostSpecificRoot(known, prefix, root), reference, known);
+        if (localPrefix) {
+          const local = scopedTarget(localTarget, mostSpecificRoot(known, prefix, root), reference, known);
+          // A configured companion can answer a missing qualifier. A literal match or an
+          // explicitly local path keeps its source, as does a virtual historical locator.
+          if (local.status !== 'not_found' || !configuration || /^\.\//.test(raw)) return local;
+        }
         if (qualifiedKnowledge) {
           companion ??= await knowledgeRoot(root, registered, { configuration });
           if (!companion.ok) return companion;

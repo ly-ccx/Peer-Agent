@@ -132,13 +132,22 @@ test('literal references reach an in-workspace companion with no registered or s
 test('explicit companion and document origins retain scope when a same-named local directory exists', async () => {
   const f = fixture('peer-dev');
   try {
-    mkdirSync(path.join(f.root, 'Peer-Knowledge'));
+    const local = path.join(f.root, 'Peer-Knowledge', 'knowledge');
+    mkdirSync(local, { recursive: true });
     const resolve = createBotDocumentResolver(f.options);
     const external = path.join(f.knowledge, 'knowledge', 'ADR.md');
+    const reference = { workspaceId: 'bot', path: 'Peer-Knowledge/knowledge/ADR.md' };
     assert.equal((await resolve({ workspaceId: 'bot', path: external })).target, external);
     assert.equal((await resolve({ workspaceId: 'bot', path: './ADR.md', relativeTo: external })).target, external);
-    assert.equal((await resolve({ workspaceId: 'bot', path: 'Peer-Knowledge/knowledge/ADR.md' })).status, 'not_found');
+    assert.equal((await resolve(reference)).status, 'not_found');
     assert.equal((await resolve({ workspaceId: 'bot', path: 'Peer-Knowledge/../Peer-Knowledge/knowledge/ADR.md' })).status, 'scope_denied');
+
+    const configured = createBotDocumentResolver({ ...f.options, environment: { PEER_KNOWLEDGE_ROOT: f.knowledge } });
+    assert.equal((await configured(reference)).target, external);
+    assert.equal((await configured({ ...reference, path: `./${reference.path}` })).status, 'not_found');
+    const nested = path.join(local, 'ADR.md');
+    writeFileSync(nested, '# local');
+    assert.equal((await configured(reference)).target, nested);
   } finally { f.dispose(); }
 });
 
