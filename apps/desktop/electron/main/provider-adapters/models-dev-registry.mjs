@@ -170,8 +170,9 @@ function enrichModelsWithRegistry(models, registry) {
     const metadata = lookupModelsDevMetadata(registry, modelId);
     if (!metadata) return model;
     const providerHasMetadata = model.metadataSource === 'provider';
-    const providerHasPricing = ['provider', 'gemini-official-reference'].includes(model.pricingSource);
-    const merged = mergeDefinedFallback(model, providerHasPricing
+    const preservePricingGaps = ['manual', 'gemini-official-reference'].includes(model.pricingSource);
+    const providerHasPricing = preservePricingGaps || model.pricingSource === 'provider';
+    const merged = mergeDefinedFallback(model, preservePricingGaps
       ? Object.fromEntries(Object.entries(metadata).filter(([key]) => !PRICING_FIELDS.includes(key)))
       : metadata);
     // 思考档位声明是渠道/注册表二选一，不允许逐字段混合：

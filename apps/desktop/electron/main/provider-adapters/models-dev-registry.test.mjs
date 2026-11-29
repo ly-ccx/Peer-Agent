@@ -64,6 +64,17 @@ test('enrichModelsWithRegistry matches canonical model ids', () => {
   assert.equal(enriched.pricingSource, 'models.dev-reference');
 });
 
+test('manual and Gemini reference prices retain their own billing dimensions', () => {
+  const registry = buildModelsDevIndex(registryPayload);
+  for (const pricingSource of ['manual', 'gemini-official-reference']) {
+    const [model] = enrichModelsWithRegistry([{ id: 'gpt-5.6-terra', inputPrice: 9, pricingSource }], registry);
+    assert.equal(model.inputPrice, 9);
+    assert.equal(model.outputPrice, undefined);
+    assert.equal(model.contextWindow, 200_000);
+    assert.equal(model.pricingSource, pricingSource);
+  }
+});
+
 test('fillMissingPricingFromRegistry only fills blank price fields', () => {
   const index = buildModelsDevIndex(registryPayload);
   const { item, changed } = fillMissingPricingFromRegistry(

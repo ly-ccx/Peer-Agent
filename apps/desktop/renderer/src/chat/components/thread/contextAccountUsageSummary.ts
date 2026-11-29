@@ -1,6 +1,5 @@
-import { budgetOrigin, budgetSummary } from "../../../app/components/accountUsagePresentation";
 import type { LlmSubscriptionQuota, LlmSubscriptionQuotaWindow } from '@peer-agent/protocol';
-import { usageMoney, usageNumber, usageWindows } from '../../../app/components/accountUsagePresentation.ts';
+import { budgetOrigin, budgetSummary, usageMoney, usageNumber, usageWindows } from '../../../app/components/accountUsagePresentation.ts';
 
 function remainingValue(window: LlmSubscriptionQuotaWindow, zh: boolean): string | undefined {
   const finite = (value: number | undefined): value is number => value !== undefined && Number.isFinite(value);
