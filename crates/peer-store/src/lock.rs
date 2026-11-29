@@ -176,16 +176,34 @@ fn finish_quarantine(
     moved: &Path,
     id: &DirectoryIdentity,
     nonce: Option<&str>,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     // rename cannot compare the source identity atomically. Preserve the
     // entire quarantine if a replacement was moved; path checks fence its holder.
     if !lock_matches(moved, id, nonce) {
+        if nonce.is_some() && quarantine_owner_retired(moved, id) {
+            return Ok(false);
+        }
         return Err(StoreError::LockOwnershipChanged);
     }
-    if nonce.is_some() {
-        fs::remove_file(moved.join(OWNER_FILE)).map_err(|_| StoreError::LockOwnershipChanged)?;
+    if nonce.is_some() && fs::remove_file(moved.join(OWNER_FILE)).is_err() {
+        if quarantine_owner_retired(moved, id) {
+            return Ok(false);
+        }
+        return Err(StoreError::LockOwnershipChanged);
     }
-    remove_lock_directory(moved, id)
+    match remove_lock_directory(moved, id) {
+        Ok(()) => Ok(true),
+        Err(_) if nonce.is_some() && quarantine_missing(moved) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn quarantine_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn quarantine_owner_retired(path: &Path, id: &DirectoryIdentity) -> bool {
+    quarantine_missing(path) || lock_matches(path, id, None)
 }
 
 fn quarantine_lock(
@@ -197,8 +215,14 @@ fn quarantine_lock(
         return Ok(false);
     }
     let mut moved = lock.as_os_str().to_owned();
-    moved.push(format!(".reclaim.{}", Uuid::new_v4()));
+    // Windows can open the source of a rename before a competing move takes
+    // effect. Contenders for one generation must target the same quarantine.
+    let suffix = nonce.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+    moved.push(format!(".reclaim.{suffix}"));
     let moved = PathBuf::from(moved);
+    if !quarantine_missing(&moved) {
+        return Ok(false);
+    }
     match fs::rename(lock, &moved) {
         Ok(()) => (),
         Err(error)
@@ -213,8 +237,7 @@ fn quarantine_lock(
         }
         Err(_) => return Err(StoreError::ReadFailed),
     }
-    finish_quarantine(&moved, id, nonce)?;
-    Ok(true)
+    finish_quarantine(&moved, id, nonce)
 }
 
 fn create_private_directory(path: &Path) -> io::Result<()> {

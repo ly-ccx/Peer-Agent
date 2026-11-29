@@ -152,6 +152,21 @@ test('bare locks stay busy at any age until explicit offline reclamation', () =>
   assert.deepEqual(readdirSync(root), []);
 }));
 
+test('a preexisting generation quarantine is preserved', () => fixture(file => {
+  const lock = `${file}.lock`;
+  const owner = ownerFor(exitedPid());
+  const raw = JSON.stringify(owner);
+  const ownerFile = path.join(lock, 'owner.json');
+  const quarantine = `${lock}.reclaim.${owner.nonce}`;
+  mkdirSync(lock);
+  mkdirSync(quarantine);
+  writeFileSync(ownerFile, raw);
+
+  assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 20 }), /model_config_lock_busy/);
+  assert.ok(existsSync(quarantine));
+  assert.equal(readFileSync(ownerFile, 'utf8'), raw);
+}));
+
 test('owner symlinks are preserved and a changed nonce fences the holder', () => fixture((file, root) => {
   const lock = `${file}.lock`;
   const ownerFile = path.join(lock, 'owner.json');

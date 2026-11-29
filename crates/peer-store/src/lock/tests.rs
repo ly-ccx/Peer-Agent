@@ -232,6 +232,25 @@ fn concurrent_reclaimers_retire_one_candidate() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
+#[test]
+fn a_preexisting_generation_quarantine_is_preserved() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    let raw = write_owner(&path, &owner);
+    let moved = root
+        .path()
+        .join(format!("llm-providers.json.lock.reclaim.{}", owner.nonce));
+    fs::create_dir(&moved).unwrap();
+
+    assert_busy(&file);
+    assert!(moved.is_dir());
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), raw);
+}
+
 #[cfg(windows)]
 #[test]
 fn quarantine_cleanup_waits_for_a_concurrent_owner_read_handle() {
@@ -250,7 +269,7 @@ fn quarantine_cleanup_waits_for_a_concurrent_owner_read_handle() {
             thread::sleep(Duration::from_millis(20));
             drop(reader);
         });
-        finish_quarantine(&moved, &id, Some(&owner.nonce)).unwrap();
+        assert!(finish_quarantine(&moved, &id, Some(&owner.nonce)).unwrap());
     });
     drop(id);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);

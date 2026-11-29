@@ -187,9 +187,21 @@ function removeLockDirectory(lock, id) {
   }
 }
 
+function quarantineMissing(path) {
+  try { lstatSync(path); return false; }
+  catch (error) { return error.code === 'ENOENT'; }
+}
+
+function quarantineOwnerRetired(path, id) {
+  return quarantineMissing(path) || lockMatches(path, id, null);
+}
+
 function quarantineLock(lock, id, nonce) {
   if (!lockMatches(lock, id, nonce)) return false;
-  const moved = `${lock}.reclaim.${randomUUID()}`;
+  // Windows can open the source of a rename before a competing move takes
+  // effect. Contenders for one generation must target the same quarantine.
+  const moved = `${lock}.reclaim.${nonce ?? randomUUID()}`;
+  if (!quarantineMissing(moved)) return false;
   try { renameSync(lock, moved); }
   catch (error) {
     if (['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(error.code) || !lockMatches(lock, id, nonce)) return false;
@@ -197,11 +209,23 @@ function quarantineLock(lock, id, nonce) {
   }
   // rename cannot compare the source identity atomically. Preserve the whole
   // quarantine if a replacement was moved. Its holder's path check fences it.
-  if (!lockMatches(moved, id, nonce)) fail('model_config_lock_changed');
+  if (!lockMatches(moved, id, nonce)) {
+    if (nonce !== null && quarantineOwnerRetired(moved, id)) return false;
+    fail('model_config_lock_changed');
+  }
+  if (nonce !== null) {
+    try { unlinkSync(path.join(moved, OWNER_FILE)); }
+    catch {
+      if (quarantineOwnerRetired(moved, id)) return false;
+      fail('model_config_lock_changed');
+    }
+  }
   try {
-    if (nonce !== null) unlinkSync(path.join(moved, OWNER_FILE));
     removeLockDirectory(moved, id);
-  } catch { fail('model_config_lock_changed'); }
+  } catch {
+    if (nonce !== null && quarantineMissing(moved)) return false;
+    fail('model_config_lock_changed');
+  }
   return true;
 }
 
