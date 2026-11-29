@@ -387,18 +387,28 @@ fn scope_paths_names_and_anchor_reparse_points_are_confined() {
     }
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("outside.md"), "outside").unwrap();
-    let link = fixture.root.path().join("bound/link");
+    let link = fixture.root.path().join("bound").join("link");
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
     #[cfg(windows)]
     {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(outside.path())
-            .status()
+        use std::os::windows::{fs::MetadataExt, process::CommandExt};
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C"])
+            .raw_arg(format!(r#"mklink /J link "{}""#, outside.path().display()))
+            .current_dir(link.parent().unwrap())
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "mklink did not create the fixture: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert_ne!(
+            fs::symlink_metadata(&link).unwrap().file_attributes() & 0x0400,
+            0
+        );
     }
 
     fs::write(
