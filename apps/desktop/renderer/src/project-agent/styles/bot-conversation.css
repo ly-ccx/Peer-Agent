@@ -159,7 +159,7 @@
   justify-content: center;
 }
 
-.bot-thread[data-single-system="true"] .bot-system {
+.bot-thread[data-single-system="true"] .bot-system:not(:has(.bot-reply-body)) {
   width: min(420px, 100%);
   margin-inline: auto;
 }
@@ -212,7 +212,6 @@
 .bot-system:has(.bot-stopped-reply) {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 12px;
 }
 
@@ -577,7 +576,8 @@
   gap: 2px;
   margin: 8px var(--bot-reply-inline-padding) 0;
   min-width: 0;
-  width: calc(min(680px, 100%) - 2 * var(--bot-reply-inline-padding));
+  width: calc(100% - 2 * var(--bot-reply-inline-padding));
+  max-width: 100%;
 }
 
 .bot-inline-worker-row {
@@ -808,8 +808,8 @@
   --graphite-soft: var(--bot-reply-secondary);
   --za-text-soft: var(--bot-reply-secondary);
   box-sizing: border-box;
-  width: fit-content;
-  max-width: min(680px, 100%);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
   padding: 10px var(--bot-reply-inline-padding, 14px);
   border-radius: var(--ui-radius-message);
