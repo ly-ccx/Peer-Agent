@@ -2,7 +2,7 @@ use super::*;
 use std::{
     io::Read,
     process::{Child, Command, Stdio},
-    sync::{Arc, Barrier},
+    sync::Barrier,
 };
 
 #[test]
@@ -180,56 +180,147 @@ fn bare_legacy_lock_stays_busy_until_explicit_offline_reclaim() {
 
 #[test]
 fn concurrent_reclaimers_retire_one_candidate() {
+    const ROUNDS: usize = 50;
+    const CONTENDERS: usize = 4;
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("llm-providers.json");
     let path = lock_path(&file);
-    fs::create_dir(&path).unwrap();
-    let mut owner = Owner::local().unwrap();
-    owner.pid = dead_child_pid();
-    write_owner(&path, &owner);
+    let dead_pid = dead_child_pid();
+    for round in 1..=ROUNDS {
+        fs::create_dir(&path).unwrap();
+        let mut owner = Owner::local().unwrap();
+        owner.pid = dead_pid;
+        write_owner(&path, &owner);
 
-    let ready = Arc::new(Barrier::new(2));
-    let won = thread::scope(|scope| {
-        let contenders = (0..2)
-            .map(|_| {
-                scope.spawn(|| {
-                    let id = directory_identity(&path).unwrap();
-                    let observed = Owner::read(&path).unwrap();
-                    assert!(pid_is_dead(observed.pid));
-                    ready.wait();
-                    quarantine_lock(&path, &id, Some(&observed.nonce)).unwrap_or_else(|error| {
-                        let entries = fs::read_dir(root.path())
-                            .unwrap()
-                            .flatten()
-                            .map(|entry| {
-                                let children = fs::read_dir(entry.path()).map(|items| {
-                                    items
-                                        .flatten()
-                                        .map(|item| item.file_name())
-                                        .collect::<Vec<_>>()
-                                });
-                                (entry.file_name(), children)
-                            })
-                            .collect::<Vec<_>>();
-                        panic!(
-                            "concurrent recovery failed: {error:?}; fixture contents: {entries:?}"
-                        )
+        let ready = Barrier::new(CONTENDERS);
+        let won = thread::scope(|scope| {
+            let contenders = (0..CONTENDERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let id = directory_identity(&path).unwrap();
+                        let observed = Owner::read(&path).unwrap();
+                        ready.wait();
+                        quarantine_lock(&path, id, Some(&observed.nonce))
                     })
                 })
-            })
-            .collect::<Vec<_>>();
-        contenders
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .filter(|won| *won)
-            .count()
-    });
-    assert_eq!(won, 1);
+                .collect::<Vec<_>>();
+            contenders
+                .into_iter()
+                .map(|thread| {
+                    thread.join().unwrap().unwrap_or_else(|error| {
+                        panic!("concurrent recovery failed in round {round}: {error:?}")
+                    })
+                })
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(won, 1, "round {round}");
+        assert_eq!(
+            fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "round {round}"
+        );
+    }
+    println!("{ROUNDS} rounds with {CONTENDERS} reclaimers produced one winner each");
     let next = DirectoryLock::acquire_recoverable(&file, Duration::ZERO, None).unwrap();
     assert_busy(&file);
     next.check_owned().unwrap();
     next.release().unwrap();
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_quarantine_move_refuses_existing_targets_and_sharing_conflicts() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use winsafe::co::ERROR;
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let target_id = directory_identity(&target).unwrap();
+    let collision = platform::move_lock_noreplace(&source, &target).unwrap_err();
+    assert!(
+        matches!(
+            collision.kind(),
+            io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+        ),
+        "existing-target error: {collision:?}"
+    );
+    assert!(path_has_identity(&target, &target_id));
+    drop(target_id);
+    fs::remove_dir(&target).unwrap();
+
+    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&source)
+        .unwrap();
+    let sharing = platform::move_lock_noreplace(&source, &target).unwrap_err();
+    assert_eq!(
+        sharing.raw_os_error(),
+        Some(ERROR::SHARING_VIOLATION.raw() as i32)
+    );
+    assert!(!target.exists());
+    drop(held);
+
+    platform::move_lock_noreplace(&source, &target).unwrap();
+    let missing = platform::move_lock_noreplace(&source, &target).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    println!(
+        "Win32 move errors: existing target {collision:?}, sharing {sharing:?}, missing source {missing:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_concurrent_raw_quarantine_moves_preserve_the_directory() {
+    use std::collections::BTreeMap;
+
+    const ROUNDS: usize = 50;
+    let mut outcomes = BTreeMap::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    for round in 1..=ROUNDS {
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("body"), b"verify source identity").unwrap();
+        let ready = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let contender = || {
+                let id = directory_identity(&source).unwrap();
+                ready.wait();
+                (id, platform::move_lock_noreplace(&source, &target))
+            };
+            let first = scope.spawn(contender);
+            let second = scope.spawn(contender);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        // MoveFileEx may accept a same-object rename. Production must arbitrate
+        // before it calls this API, regardless of how many raw calls succeed.
+        assert!(
+            results.iter().any(|(_, result)| result.is_ok()),
+            "round {round}: {results:?}"
+        );
+        for (id, result) in results {
+            assert!(path_has_identity(&target, &id));
+            let code = result.err().map(|error| error.raw_os_error().unwrap());
+            *outcomes.entry(code).or_insert(0) += 1;
+        }
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(target.join("body")).unwrap(),
+            b"verify source identity"
+        );
+        fs::remove_file(target.join("body")).unwrap();
+        fs::remove_dir(&target).unwrap();
+    }
+    println!("{ROUNDS} rounds of unguarded Win32 moves (None is success): {outcomes:?}");
 }
 
 #[test]

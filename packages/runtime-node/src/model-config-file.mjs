@@ -192,16 +192,32 @@ function quarantineMissing(path) {
   catch (error) { return error.code === 'ENOENT'; }
 }
 
-function quarantineOwnerRetired(path, id) {
-  return quarantineMissing(path) || lockMatches(path, id, null);
-}
-
 function quarantineLock(lock, id, nonce) {
   if (!lockMatches(lock, id, nonce)) return false;
-  // Windows can open the source of a rename before a competing move takes
-  // effect. Contenders for one generation must target the same quarantine.
-  const moved = `${lock}.reclaim.${nonce ?? randomUUID()}`;
-  if (!quarantineMissing(moved)) return false;
+  const reservation = `${lock}.reclaim.${nonce ?? randomUUID()}`;
+  // Node and Rust elect a single reclaimer with mkdir before any move.
+  // An existing quarantine belongs to another attempt or has unknown contents.
+  try { mkdirSync(reservation, { mode: 0o700 }); }
+  catch (error) {
+    if (error.code === 'EEXIST' || !lockMatches(lock, id, nonce)) return false;
+    throw error;
+  }
+  const reservationId = lockIdentity(reservation);
+  if (reservationId === null) fail('model_config_lock_changed');
+  let won;
+  try {
+    won = lockMatches(lock, id, nonce) && moveToQuarantine(lock, path.join(reservation, 'lock'), id, nonce);
+  } catch (error) {
+    // rmdir preserves a quarantine that contains a displaced or unknown body.
+    try { removeLockDirectory(reservation, reservationId); } catch { /* Keep the original failure. */ }
+    throw error;
+  }
+  removeLockDirectory(reservation, reservationId);
+  return won;
+}
+
+function moveToQuarantine(lock, moved, id, nonce) {
+  if (!quarantineMissing(moved)) fail('model_config_lock_changed');
   try { renameSync(lock, moved); }
   catch (error) {
     if (['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(error.code) || !lockMatches(lock, id, nonce)) return false;
@@ -209,21 +225,11 @@ function quarantineLock(lock, id, nonce) {
   }
   // rename cannot compare the source identity atomically. Preserve the whole
   // quarantine if a replacement was moved. Its holder's path check fences it.
-  if (!lockMatches(moved, id, nonce)) {
-    if (nonce !== null && quarantineOwnerRetired(moved, id)) return false;
-    fail('model_config_lock_changed');
-  }
-  if (nonce !== null) {
-    try { unlinkSync(path.join(moved, OWNER_FILE)); }
-    catch {
-      if (quarantineOwnerRetired(moved, id)) return false;
-      fail('model_config_lock_changed');
-    }
-  }
+  if (!lockMatches(moved, id, nonce)) fail('model_config_lock_changed');
   try {
+    if (nonce !== null) unlinkSync(path.join(moved, OWNER_FILE));
     removeLockDirectory(moved, id);
   } catch {
-    if (nonce !== null && quarantineMissing(moved)) return false;
     fail('model_config_lock_changed');
   }
   return true;

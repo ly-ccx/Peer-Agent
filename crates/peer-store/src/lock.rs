@@ -180,64 +180,81 @@ fn finish_quarantine(
     // rename cannot compare the source identity atomically. Preserve the
     // entire quarantine if a replacement was moved; path checks fence its holder.
     if !lock_matches(moved, id, nonce) {
-        if nonce.is_some() && quarantine_owner_retired(moved, id) {
-            return Ok(false);
-        }
         return Err(StoreError::LockOwnershipChanged);
     }
     if nonce.is_some() && fs::remove_file(moved.join(OWNER_FILE)).is_err() {
-        if quarantine_owner_retired(moved, id) {
-            return Ok(false);
-        }
         return Err(StoreError::LockOwnershipChanged);
     }
-    match remove_lock_directory(moved, id) {
-        Ok(()) => Ok(true),
-        Err(_) if nonce.is_some() && quarantine_missing(moved) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn quarantine_missing(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-}
-
-fn quarantine_owner_retired(path: &Path, id: &DirectoryIdentity) -> bool {
-    quarantine_missing(path) || lock_matches(path, id, None)
+    remove_lock_directory(moved, id)?;
+    Ok(true)
 }
 
 fn quarantine_lock(
     lock: &Path,
+    id: DirectoryIdentity,
+    nonce: Option<&str>,
+) -> Result<bool, StoreError> {
+    if !lock_matches(lock, &id, nonce) {
+        return Ok(false);
+    }
+    let mut reservation = lock.as_os_str().to_owned();
+    let suffix = nonce.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+    reservation.push(format!(".reclaim.{suffix}"));
+    let reservation = PathBuf::from(reservation);
+
+    // Node and Rust elect a single reclaimer with mkdir before any move.
+    // An existing quarantine belongs to another attempt or has unknown contents.
+    match create_private_directory(&reservation) {
+        Ok(()) => (),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists || !lock_matches(lock, &id, nonce) =>
+        {
+            return Ok(false);
+        }
+        Err(_) => return Err(StoreError::ReadFailed),
+    }
+    let reservation_id = directory_identity(&reservation).map_err(|_| StoreError::ReadFailed)?;
+    let moved = reservation.join("lock");
+    let result = if lock_matches(lock, &id, nonce) {
+        move_to_quarantine(lock, &moved, &id, nonce)
+    } else {
+        Ok(false)
+    };
+    // On Windows our identity handle can keep the retired child name pending.
+    #[cfg(windows)]
+    drop(id);
+    // rmdir preserves a quarantine that contains a displaced or unknown body.
+    let cleanup = remove_lock_directory(&reservation, &reservation_id);
+    result.and_then(|won| cleanup.map(|()| won))
+}
+
+fn move_to_quarantine(
+    lock: &Path,
+    moved: &Path,
     id: &DirectoryIdentity,
     nonce: Option<&str>,
 ) -> Result<bool, StoreError> {
-    if !lock_matches(lock, id, nonce) {
-        return Ok(false);
-    }
-    let mut moved = lock.as_os_str().to_owned();
-    // Windows can open the source of a rename before a competing move takes
-    // effect. Contenders for one generation must target the same quarantine.
-    let suffix = nonce.map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
-    moved.push(format!(".reclaim.{suffix}"));
-    let moved = PathBuf::from(moved);
-    if !quarantine_missing(&moved) {
-        return Ok(false);
-    }
-    match fs::rename(lock, &moved) {
-        Ok(()) => (),
+    #[cfg(windows)]
+    let moved_result = platform::move_lock_noreplace(lock, moved);
+    #[cfg(unix)]
+    let moved_result = {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, lock, CWD, moved, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    };
+    match moved_result {
+        Ok(()) => finish_quarantine(moved, id, nonce),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound
                     | io::ErrorKind::AlreadyExists
                     | io::ErrorKind::DirectoryNotEmpty
-            ) || !path_has_identity(lock, id) =>
+            ) || !lock_matches(lock, id, nonce) =>
         {
-            return Ok(false);
+            Ok(false)
         }
-        Err(_) => return Err(StoreError::ReadFailed),
+        Err(_) => Err(StoreError::ReadFailed),
     }
-    finish_quarantine(&moved, id, nonce)
 }
 
 fn create_private_directory(path: &Path) -> io::Result<()> {
@@ -421,7 +438,7 @@ impl DirectoryLock {
                         && observed.host == owner.host
                         && observed.pid != owner.pid
                         && pid_is_dead(observed.pid)
-                        && quarantine_lock(&path, &id, Some(&observed.nonce))?
+                        && quarantine_lock(&path, id, Some(&observed.nonce))?
                     {
                         continue;
                     }
@@ -442,7 +459,7 @@ impl DirectoryLock {
     pub fn reclaim_empty_legacy(file: &Path) -> Result<bool, StoreError> {
         let path = lock_path(file);
         match directory_identity(&path) {
-            Ok(id) => quarantine_lock(&path, &id, None),
+            Ok(id) => quarantine_lock(&path, id, None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(_) => Err(StoreError::ReadFailed),
         }
