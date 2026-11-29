@@ -40,6 +40,7 @@ test('active identity lookup preserves profile gating without reading conversati
       listApprovals: unexpected, listConfirmations: unexpected, readQuestionCards: unexpected,
     });
     assert.equal(directory.hasActiveBot(entry.workspaceId), true);
+    assert.deepEqual(directory.workspacePaths(), [entry.path]);
     for (const id of [undefined, null, '', '../outside', 'missing']) {
       assert.equal(directory.hasActiveBot(id), false);
     }
@@ -47,6 +48,7 @@ test('active identity lookup preserves profile gating without reading conversati
     const profile = JSON.parse(readFileSync(file, 'utf8'));
     writeFileSync(file, JSON.stringify({ ...profile, status: 'archived' }));
     assert.equal(directory.hasActiveBot(entry.workspaceId), false);
+    assert.deepEqual(directory.workspacePaths(), []);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

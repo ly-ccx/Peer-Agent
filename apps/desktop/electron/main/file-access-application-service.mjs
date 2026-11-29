@@ -125,7 +125,8 @@ export function createFileAccessApplicationService(options = {}) {
       if (documentReference !== undefined) {
         const resolved = await options.resolveBotDocument?.({ ...documentReference, kind: 'file' });
         if (!resolved?.ok) return { ...resolved, ok: false, status: resolved?.status ?? 'invalid_path', diffText: '' };
-        const result = await getGitDiff({ absPath: resolved.target, workspaceRoot: resolved.root, comparison });
+        // Start Git at the checked file's directory so a parent workspace can contain nested repositories.
+        const result = await getGitDiff({ absPath: resolved.target, workspaceRoot: path.dirname(resolved.target), comparison });
         return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.root };
       }
       if (!absPath || typeof absPath !== 'string') {
