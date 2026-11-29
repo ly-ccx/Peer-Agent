@@ -621,6 +621,22 @@ fn resolve_confined_criterion_path(
     matches.into_iter().next()
 }
 
+/// The native worker hosts share the same frozen selection. Coordinated
+/// legacy plans load their binding through the goal runner.
+pub fn frozen_worker_selection(origin: &Value) -> Option<&Value> {
+    if origin["coordinationBinding"].is_object() {
+        return None;
+    }
+    let worker = &origin["modelSelection"]["worker"];
+    let provider = worker["providerId"].as_str()?;
+    let model = worker["modelId"].as_str()?;
+    (!provider.is_empty()
+        && provider != "native"
+        && !model.is_empty()
+        && (model != "default" || worker["modelProviderId"] != provider))
+        .then_some(worker)
+}
+
 fn normalize_model_selection_slot(raw: &Value) -> Value {
     let model_id = raw["modelId"]
         .as_str()
@@ -4281,6 +4297,10 @@ mod tests {
         assert_eq!(frozen_worker["modelId"], "worker-model");
         assert_eq!(frozen_worker["reasoningEffort"], "high");
         assert_eq!(
+            frozen_worker_selection(&queued["origin"]),
+            Some(frozen_worker)
+        );
+        assert_eq!(
             sup.read_plan(&spawned.plan_id).unwrap()["delegationOrigin"]["modelSelection"]["worker"],
             *frozen_worker
         );
@@ -4324,6 +4344,13 @@ mod tests {
         let legacy_worker = &legacy["origin"]["modelSelection"]["worker"];
         assert_eq!(legacy_worker["modelId"], "worker-model");
         assert!(legacy_worker.get("reasoningEffort").is_none());
+        assert_eq!(
+            frozen_worker_selection(&legacy["origin"]),
+            Some(legacy_worker)
+        );
+        let unresolved =
+            json!({"modelSelection":canonical_model_selection_snapshot(&json!({}), "legacy")});
+        assert!(frozen_worker_selection(&unresolved).is_none());
     }
 
     #[test]

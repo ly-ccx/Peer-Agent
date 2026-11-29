@@ -196,8 +196,13 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
     assert.equal(result.ok, true, JSON.stringify(result));
     return result.sessions.find(session => session.title === '核对项目说明');
   }, Boolean);
-  assert.ok(model.requests.some(request => request.scenario.startsWith('Delegated Task: 核对项目说明')));
+  const workerRequest = model.requests.find(request => request.scenario.startsWith('Delegated Task: 核对项目说明'));
+  assert.ok(workerRequest);
   const plan = JSON.parse(readFileSync(path.join(home, 'goal-plans', child.planId + '.json')));
+  const frozenWorker = plan.delegationOrigin.modelSelection.worker;
+  assert.deepEqual(child.origin.modelSelection.worker, frozenWorker);
+  assert.equal(workerRequest.model, frozenWorker.modelId);
+  assert.equal(workerRequest.effort, frozenWorker.reasoningEffort);
   const rows = history(home, { conversationId: plan.delegationOrigin.workerConversationId });
   const reads = rows.flatMap(row => (row.segments || []).filter(segment => segment.type === 'tool-call' && segment.tool === 'read_file')
     .map(segment => ({ segment, grant: row.permissionGrants?.find(item => item.toolCallId === segment.toolCallId) })));

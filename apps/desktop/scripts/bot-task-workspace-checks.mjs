@@ -85,6 +85,8 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
     await capture('dark-expanded');
     await summary.press('Enter');
     await steps.waitFor({ state: 'hidden' });
+    assert.equal(await summary.evaluate(node => document.activeElement === node), true);
+    await summary.evaluate(node => node.blur());
 
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
     await capture('light-collapsed');

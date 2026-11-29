@@ -15,6 +15,7 @@ use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, ProjectAgentActivity, ProjectError, is_valid_workspace_id,
     needs_recovery_attention, now_iso, now_iso_offset_ms, sha256_json,
+    supervisor::frozen_worker_selection,
 };
 use peer_protocol::{HostSurface, approval_args_digest};
 use peer_runtime::{
@@ -1363,19 +1364,12 @@ impl ProjectHostRuntime {
         origin: &Value,
         cancel: &CancellationToken,
     ) -> Result<NativeModel, String> {
-        let frozen = &origin["modelSelection"]["worker"];
-        // Legacy plans without a resolved worker slot retain their existing routing.
-        if origin["coordinationBinding"].is_object()
-            || frozen["modelId"].as_str().is_none_or(str::is_empty)
-            || frozen["providerId"]
-                .as_str()
-                .is_none_or(|id| id.is_empty() || id == "native")
-        {
+        let Some(frozen) = frozen_worker_selection(origin) else {
             return self
                 .load_model_for_role(workspace_id, "session_worker", cancel)
                 .await
                 .map(|(model, _)| model);
-        }
+        };
         if let Some(loader) = &self.model_loader {
             return loader(
                 self.data_home.clone(),
