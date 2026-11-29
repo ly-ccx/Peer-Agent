@@ -23,7 +23,7 @@ export async function checkBotCoordination({page,until,report,captureDirectory,c
       const row = await taskEntry(page, base, { source: state === 'cancelled' ? 'history' : 'board' });
       await row.click();
       const label = state === 'handoff' ? '正在接手' : state === 'stopping' ? '正在停止' : state === 'cancelled' ? '已取消' : '执行结果待核实';
-      await until(() => workspace.locator('.bot-task-status-pill').innerText(), text => text === label);
+      await until(() => workspace.locator('.bot-tb-status-text').innerText(), text => text === label);
       const inspector = await openTaskInspector(page);
       assert.equal(await inspector.locator('.bot-task-question').count(), 0);
       await inspector.getByRole('tab', { name: '边界与信息', exact: true }).click();
@@ -35,7 +35,7 @@ export async function checkBotCoordination({page,until,report,captureDirectory,c
       await page.screenshot({ path: path.join(captureDirectory, `coordination-${state}-${width}-${appearance}.png`), animations: 'disabled' });
       if (state === 'cancelled') {
         await inspector.getByRole('button', { name: '后续任务：检查引用卡片圆角', exact: true }).click();
-        await workspace.getByRole('heading', { name: replacement.title, exact: true }).waitFor();
+        await page.locator('.bot-main-head').getByRole('heading', { name: replacement.title, exact: true }).waitFor();
       }
       await page.locator('.bot-crumb-parent').click();
       await workspace.waitFor({ state: 'hidden' });

@@ -213,7 +213,7 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   await composer.fill(original);
   await reference.focus();
   await page.keyboard.press('Enter');
-  await page.locator('.bot-task-workspace').getByRole('heading', { name: '核对项目说明', exact: true }).waitFor();
+  await page.locator('.bot-main-head').getByRole('heading', { name: '核对项目说明', exact: true }).waitFor();
   await page.screenshot({ path: path.join(captureDirectory, 'native-work-session.png') });
   await page.locator('.bot-crumb-parent').click();
   assert.equal(await composer.inputValue(), original);

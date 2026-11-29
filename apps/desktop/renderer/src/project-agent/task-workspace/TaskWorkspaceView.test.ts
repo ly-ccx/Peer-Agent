@@ -2,76 +2,95 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
-import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
-import * as drawerState from '../state/drawerState.ts';
-import { mergeTaskDetail } from '../state/taskDetailState.ts';
-import { taskExecutionTitle } from '../state/taskExecutionDuration.ts';
+import { readDrawerSession } from '../state/drawerState.ts';
+import { frozenTaskModel } from './frozenTaskModel.ts';
+import { verdictStrip } from './verdictStrip.ts';
 
-test('task workspace places current plan above the conversation and hides earlier epochs', () => {
-  const reports: unknown[][] = [];
-  const jsx = (type: unknown, props: unknown) => ({ type, props });
-  const imports: Record<string, unknown> = {
-    react: {
-      memo: (value: unknown) => value,
-      useCallback: (value: unknown) => value,
-      useEffect() {},
-      useLayoutEffect() {},
-      useMemo: (fn: () => unknown) => fn(),
-      useRef: () => ({ current: null }),
-      useState: (initial: unknown) => [initial, () => {}],
-    },
-    'react/jsx-runtime': { jsx, jsxs: jsx },
-    '@peer-agent/protocol': { WORK_SESSION_STATUSES },
-    '../../clientApi': { clientApi: {} },
-    '../../ui/icons': { PeerIcon: 'icon' },
-    '../../app/hooks/useCompositionGuard': {},
-    '../BotAccessControl': { BotAccessControl: 'access' },
-    '../state/drawerState': drawerState,
-    '../state/taskDetailState': { mergeTaskDetail },
-    '../TaskExecutionDuration': { TaskExecutionDuration: 'execution-duration' },
-    '../state/taskExecutionDuration': { taskExecutionTitle },
-    '../state/useTaskReport': { useTaskReport: (...args: unknown[]) => {
-      reports.push(args);
-      return { detail: null, state: 'ready' };
-    } },
-    '../state/TaskCancellation': { useTaskCancellation: () => null },
-    '../state/taskCancellationFocus': {},
-    '../conversation/ComposerTouchBar': { ComposerTouchBar: 'composer' },
-    '../drawer/ConversationScene': { ConversationSceneDrawer: 'conversation' },
-    './TaskEvidenceInspector': { TaskEvidenceInspector: 'inspector' },
-    './TaskWorkingPlanStrip': { TaskWorkingPlanStrip: 'working-plan' },
-    './verdictStrip': {},
-    '../styles/bot-task-workspace.css': {},
-    '../styles/bot-touchbar.css': {},
-  };
-  const exports: Record<string, (props: unknown) => any> = {};
-  runInNewContext(ts.transpileModule(readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8'), {
+function loadComponent(name: string, imports: Record<string, unknown>) {
+  const exports: Record<string, React.ComponentType<Record<string, unknown>>> = {};
+  runInNewContext(ts.transpileModule(readFileSync(new URL(name, import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText, { exports, require(id: string) { assert.ok(Object.hasOwn(imports, id), id); return imports[id]; } });
-  const plan = {
-    epoch: 1, revision: 2, updatedAt: '2026-11-27T00:00:00Z',
-    total: 1, completed: 0, blocked: 0, steps: [{ title: 'Verify', status: 'pending' }],
-  };
-  const render = (epoch: number, status: string) => {
-    const liveSession = drawerState.readDrawerSession({ sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status, workingPlan: plan });
-    const tree = exports.TaskWorkspaceView({
-      workspaceId: 'project', sessionId: 'task', liveSession, sessionsAvailable: true,
-      profile: { displayName: 'Bot' }, i18n: createI18n('en'), isZh: false,
-    });
-    const stage = tree.props.children[0];
-    const children: any[] = stage.props.children.filter(Boolean);
-    const stripIndex = children.findIndex(node => node.type === 'working-plan');
-    assert.ok(stripIndex >= 0);
-    const conversation = children[stripIndex + 1];
-    assert.equal(conversation.props.className, 'bot-task-conversation-stage');
-    assert.equal(conversation.props.children.type, 'conversation');
-    return children[stripIndex].props.workingPlan;
-  };
+  return exports;
+}
 
-  assert.deepEqual(render(1, 'running'), plan);
-  assert.equal(render(2, 'queued'), undefined);
-  assert.equal(reports[0][6], 3_600);
-  assert.equal(reports[1][6], undefined);
+const react = await import('react');
+const jsx = await import('react/jsx-runtime');
+const icon = { PeerIcon: () => null };
+const nothing = () => null;
+const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
+  react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
+  '../../app/hooks/useInteractionLayer': { useInteractionLayer: nothing },
+  '../drawer/CoordinationDetails': { CoordinationDetails: nothing },
+  '../drawer/EvidencePreview': { EvidencePreview: nothing },
+  '../drawer/TaskVerification': { TaskVerification: nothing },
+  './verdictStrip': { verdictStrip },
+});
+const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
+  react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
+});
+const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
+  react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
+  '../../clientApi': { clientApi: {} },
+  '../../app/hooks/useCompositionGuard': { useCompositionGuard: () => ({}) },
+  '../BotAccessControl': { BotAccessControl: () => createElement('span', { className: 'access' }) },
+  '../state/drawerState': await import('../state/drawerState.ts'),
+  '../state/TaskCancellation': { useTaskCancellation: nothing },
+  '../state/taskCancellationFocus': {},
+  '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
+  '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
+  './TaskEvidenceInspector': { TaskEvidenceInspector },
+  './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
+  './frozenTaskModel': { frozenTaskModel },
+  '../styles/bot-task-workspace.css': {}, '../styles/bot-touchbar.css': {},
+});
+
+const plan = {
+  epoch: 1, revision: 2, updatedAt: '2026-11-27T00:00:00Z', total: 1, completed: 0, blocked: 0,
+  steps: [{ title: 'Verify', status: 'in_progress' }],
+};
+const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
+function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US') {
+  const session = readDrawerSession({
+    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: 'running', workingPlan: plan,
+    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release' },
+  });
+  return renderToStaticMarkup(createElement(TaskWorkspaceView, {
+    workspaceId: 'project', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
+    taskReport: { detail: session, state: 'ready' }, profile: { displayName: 'Bot' }, models,
+    inspectorId: 'inspector', inspectorTab: 'coordination', i18n: createI18n(locale), isZh: locale === 'zh-CN',
+  }));
+}
+
+test('the task stage has no second header and docks the current plan before the Touch Bar', () => {
+  const markup = render();
+  assert.match(markup, /aria-labelledby="task-title"/);
+  assert.doesNotMatch(markup, /bot-task-strip|View task brief|class="bot-task-notice-action"[^>]*>Brief<\/button>/);
+  assert.match(markup, /bot-task-conversation-stage.*bot-composer-unit"><section class="bot-working-plan".*bot-working-plan-preview" title="Verify">Verify<\/span>.*bot-touchbar-strip/s);
+  assert.doesNotMatch(render(2), /bot-working-plan/);
+});
+
+test('the composer and inspector use the same frozen model name and localized effort', () => {
+  const worker = { modelId: 'opus-4-6', modelProviderId: 'worker-option', reasoningEffort: 'high' };
+  const en = render(1, worker);
+  assert.match(en, /class="access".*class="bot-task-frozen-model"[^>]*title="Frozen execution model for this task: Claude Opus 4.6 \(Thinking effort: High\)"[^>]*aria-label="[^"]*Thinking effort: High[^"]*"/);
+  assert.match(en, /bot-task-frozen-model-name">Claude Opus 4.6<\/span><span class="bot-task-frozen-model-effort"> · High<\/span>/);
+  assert.match(en, /<dt>Execution model<\/dt><dd[^>]*>Claude Opus 4.6 · High<\/dd>/);
+  const zh = render(1, worker, 'zh-CN');
+  assert.match(zh, /思考强度：高/);
+  assert.match(zh, /Claude Opus 4.6 · 高<\/dd>/);
+});
+
+test('history uses only the frozen model name even when the catalog has an effort default', () => {
+  const worker = { modelId: 'opus-4-6', modelProviderId: 'worker-option' };
+  const markup = render(1, worker);
+  assert.match(markup, /bot-task-frozen-model-name">Claude Opus 4.6<\/span><\/span>/);
+  assert.match(markup, /<dt>Execution model<\/dt><dd[^>]*>Claude Opus 4.6<\/dd>/);
+  assert.doesNotMatch(markup, /Thinking effort|bot-task-frozen-model-effort/);
+  assert.match(render(1, { ...worker, modelId: 'historical-model' }), /bot-task-frozen-model-name">historical-model<\/span>/);
+  assert.doesNotMatch(render(), /bot-task-frozen-model|<dt>Execution model<\/dt>/);
 });

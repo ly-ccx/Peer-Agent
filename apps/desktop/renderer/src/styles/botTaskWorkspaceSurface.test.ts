@@ -18,7 +18,6 @@ test('the seamless worker chat shares the task workspace paper', () => {
   const paper = /background:\s*var\(--paper-base\);/;
   for (const selector of [
     '.bot-task-workspace',
-    '.bot-task-strip',
     embeddedChat,
     `${embeddedChat} > .chat-composer-wrap`,
   ]) {
@@ -36,4 +35,13 @@ test('standalone chat and its composer backing keep the shared chrome canvas', (
     assert.match(ruleBody(chatCss, selector), canvas, selector);
   }
   assert.doesNotMatch(workspaceCss, /^\.chat-(?:surface|composer-wrap)\b/m);
+});
+
+test('the docked plan shares the composer surface and bounds its scrollable details', () => {
+  const planCss = readFileSync(new URL('../project-agent/styles/task-working-plan-strip.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(workspaceCss, /\.bot-task-strip/);
+  assert.match(ruleBody(planCss, '.bot-working-plan'), /border-bottom: 1px solid var\(--chrome-hairline\)/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-strip'), /background: transparent/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-details'), /max-height: min\(240px, 34vh\)[^}]+overflow: auto/);
+  assert.match(ruleBody(planCss, '.bot-working-plan + .bot-touchbar-strip'), /border-radius: 0/);
 });

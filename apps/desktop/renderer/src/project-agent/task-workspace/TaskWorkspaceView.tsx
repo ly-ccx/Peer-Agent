@@ -1,16 +1,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { BotProfile, InputDraftTaskRef } from '@peer-agent/protocol';
-import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
+import type { BotProfile, InputDraftTaskRef, ModelRoutingMenuOption } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { BotAccessControl } from '../BotAccessControl';
-import { formatDrawerSessionStatus, formatDrawerStamp, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
-import { TaskExecutionDuration } from '../TaskExecutionDuration';
-import { taskExecutionTitle } from '../state/taskExecutionDuration';
-import { mergeTaskDetail } from '../state/taskDetailState';
-import { useTaskReport } from '../state/useTaskReport';
+import { formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
+import type { TaskReportRead } from '../state/taskDetailState';
 import { useTaskCancellation } from '../state/TaskCancellation';
 import { taskCancellationFocus } from '../state/taskCancellationFocus';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
@@ -18,7 +14,7 @@ import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
-import { verdictStrip } from './verdictStrip';
+import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
 import '../styles/bot-task-workspace.css';
 import '../styles/bot-touchbar.css';
 
@@ -36,21 +32,24 @@ export interface TaskWorkspaceViewProps {
   readonly workspacePath: string;
   readonly profile: BotProfile;
   readonly sessionId: string;
-  readonly liveSession: DrawerSession | null;
-  readonly sessionsAvailable: boolean;
+  readonly session: DrawerSession | null;
+  readonly title: string;
+  readonly titleId: string;
+  readonly taskReport: TaskReportRead;
+  readonly models: readonly ModelRoutingMenuOption[];
   readonly context: TaskConversationContext | null;
-  readonly inspectorOpen: boolean;
+  readonly inspectorId: string;
+  readonly inspectorTab: InspectorTab | null;
   readonly inspectorTriggerRef: React.RefObject<HTMLElement | null>;
   readonly i18n: I18nRuntime;
   readonly isZh: boolean;
-  readonly onToggleInspector: () => void;
+  readonly onOpenInspectorTab: (tab: InspectorTab) => void;
   readonly onCloseInspector: () => void;
   readonly onBackToBot: (focusMessageId?: string) => void;
   readonly onTaskConversation: (request: Omit<TaskConversationRequest, 'id'>) => void;
   readonly onOpenTask: (sessionId: string) => void;
   readonly onCiteToBot: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly onRefreshSessions: () => Promise<void>;
-  readonly onEvidenceCountChange?: (count: number) => void;
 }
 
 const INSPECTOR_PUSH_MIN = 960;
@@ -107,6 +106,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   title,
   botDisplayName,
   answerTo,
+  model,
   i18n,
   isZh,
   onFeedback,
@@ -116,6 +116,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   readonly title: string;
   readonly botDisplayName: string;
   readonly answerTo?: string;
+  readonly model: FrozenTaskModel | null;
   readonly i18n: I18nRuntime;
   readonly isZh: boolean;
   readonly onFeedback: (feedback: TaskFollowUpFeedback | null) => void;
@@ -190,6 +191,13 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
       <div className="bot-task-followup-foot bot-composer-bar">
         <div className="bot-task-followup-leading">
           <BotAccessControl workspaceId={workspaceId} i18n={i18n} onSavingChange={setPermissionSaving} />
+          {model ? (
+            <span className="bot-task-frozen-model" role="group" title={model.title} aria-label={model.title}>
+              <PeerIcon name="agentSpark" size={13} />
+              <span className="bot-task-frozen-model-name">{model.name}</span>
+              {model.effort ? <span className="bot-task-frozen-model-effort"> · {model.effort}</span> : null}
+            </span>
+          ) : null}
           <span className="bot-task-followup-hint">
             {isZh ? `围绕当前任务发送给 ${botDisplayName}` : `Sends to ${botDisplayName} with task context`}
           </span>
@@ -213,63 +221,33 @@ export function TaskWorkspaceView({
   workspacePath,
   profile,
   sessionId,
-  liveSession,
-  sessionsAvailable,
+  session,
+  title,
+  titleId,
+  taskReport,
+  models,
   context,
-  inspectorOpen,
+  inspectorId,
+  inspectorTab,
   inspectorTriggerRef,
   i18n,
   isZh,
-  onToggleInspector,
+  onOpenInspectorTab,
   onCloseInspector,
   onBackToBot,
   onTaskConversation,
   onOpenTask,
   onCiteToBot,
   onRefreshSessions,
-  onEvidenceCountChange,
 }: TaskWorkspaceViewProps) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const titleRef = useRef<HTMLHeadingElement>(null);
   const [overlayInspector, setOverlayInspector] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('brief');
   const [pendingApproval, setPendingApproval] = useState<PendingTaskApproval | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [feedback, setFeedback] = useState<TaskFollowUpFeedback | null>(null);
   const [liveTick, setLiveTick] = useState(0);
   const cancellation = useTaskCancellation();
-
-  const reportRead = useTaskReport(
-    workspaceId,
-    sessionId,
-    true,
-    liveSession?.status,
-    sessionsAvailable || !liveSession,
-    `${liveSession?.sourceRevision || ''}:${liveSession?.observationRevision || ''}`,
-    liveSession?.status === 'running' ? 3_600 : undefined,
-  );
-  const session = useMemo(() => {
-    const merged = mergeTaskDetail(liveSession, reportRead.detail);
-    if (!merged) return null;
-    const verification = reportRead.state === 'ready' && !['queued', 'starting', 'running', 'verifying', 'awaiting_approval'].includes(merged.status)
-      ? merged.verification : undefined;
-    if (liveSession && !sessionsAvailable) return {
-      ...merged, status: 'unavailable', statusLabel: i18n.t('projectAgent.chat.work.unavailable'), cancelable: false, verification: undefined,
-    };
-    const status = WORK_SESSION_STATUSES.find(value => value === merged.status);
-    const statusLabel = merged.statusLabel || (status ? i18n.t(status === 'waiting_user' ? 'projectAgent.chat.work.waiting'
-      : status === 'result_ready' ? 'projectAgent.chat.work.resultReady' : `projectAgent.chat.sessionState.${status}`) : merged.status);
-    return { ...merged, statusLabel, verification };
-  }, [i18n, liveSession, reportRead.detail, reportRead.state, sessionsAvailable]);
-
-  const visibleSessionId = session?.sessionId;
-  useLayoutEffect(() => {
-    const title = titleRef.current;
-    if (!title) return;
-    const { activeElement, body } = title.ownerDocument;
-    if (activeElement === body || activeElement?.closest('[hidden], [inert]')) title.focus({ preventScroll: true });
-  }, [visibleSessionId]);
 
   const isLiveSession = Boolean(
     session?.conversationId
@@ -284,19 +262,6 @@ export function TaskWorkspaceView({
     }, 1800);
     return () => window.clearInterval(timer);
   }, [isLiveSession, session?.conversationId]);
-
-  const evidenceCount = useMemo(() => {
-    if (!session) return 0;
-    return new Set([
-      ...session.evidenceRefs,
-      ...(session.verification?.checks.flatMap((c) => c.evidenceRefs) ?? []),
-      ...(session.verification?.outputs.map((o) => o.evidenceRef) ?? []),
-    ]).size;
-  }, [session]);
-
-  useEffect(() => {
-    onEvidenceCountChange?.(evidenceCount);
-  }, [evidenceCount, onEvidenceCountChange]);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -346,11 +311,6 @@ export function TaskWorkspaceView({
     });
   }, [loadApprovals, workspaceId]);
 
-  const openInspectorTab = useCallback((tab: InspectorTab) => {
-    setInspectorTab(tab);
-    if (!inspectorOpen) onToggleInspector();
-  }, [inspectorOpen, onToggleInspector]);
-
   const handleApprovalDecision = useCallback(async (decision: 'approve' | 'reject') => {
     if (!pendingApproval || approvalBusy) return;
     setApprovalBusy(true);
@@ -373,12 +333,12 @@ export function TaskWorkspaceView({
             : (isZh ? '已拒绝该计划，任务未启动并已记录回执。' : 'Plan rejected; receipt recorded.'),
         });
         await Promise.all([onRefreshSessions(), loadApprovals()]);
-        reportRead.refresh();
+        taskReport.refresh();
       }
     } finally {
       setApprovalBusy(false);
     }
-  }, [pendingApproval, approvalBusy, workspaceId, isZh, onRefreshSessions, loadApprovals, reportRead]);
+  }, [pendingApproval, approvalBusy, workspaceId, isZh, onRefreshSessions, loadApprovals, taskReport]);
 
   const handleReverify = useCallback(async () => {
     if (verifyBusy) return;
@@ -396,12 +356,12 @@ export function TaskWorkspaceView({
           text: isZh ? '已完成本轮独立只读核验，结果已更新。' : 'Independent verification complete.',
         });
         await onRefreshSessions();
-        reportRead.refresh();
+        taskReport.refresh();
       }
     } finally {
       setVerifyBusy(false);
     }
-  }, [verifyBusy, workspaceId, sessionId, isZh, onRefreshSessions, reportRead]);
+  }, [verifyBusy, workspaceId, sessionId, isZh, onRefreshSessions, taskReport]);
 
   const originMessageId = context?.messageId || session?.anchorMessageId || undefined;
   const sceneTask = useMemo(
@@ -415,16 +375,16 @@ export function TaskWorkspaceView({
 
   if (!session) {
     return (
-      <div className="bot-task-workspace" ref={rootRef}>
+      <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef}>
         <div className="bot-task-stage">
           <div className="bot-task-empty-stage">
             <p className="bot-inspector-empty">
-              {reportRead.state === 'loading'
+              {taskReport.state === 'loading'
                 ? (isZh ? '正在读取子任务会话…' : 'Loading task session…')
                 : (isZh ? '暂时无法读取该子任务。' : 'Task details are unavailable.')}
             </p>
-            {reportRead.state === 'unavailable' ? (
-              <button type="button" className="bot-task-btn" onClick={reportRead.refresh}>
+            {taskReport.state === 'unavailable' ? (
+              <button type="button" className="bot-task-btn" onClick={taskReport.refresh}>
                 {i18n.t('projectAgent.background.retry')}
               </button>
             ) : null}
@@ -434,12 +394,7 @@ export function TaskWorkspaceView({
     );
   }
 
-  const title = session.title && session.title !== session.sessionId
-    ? session.title
-    : i18n.t('projectAgent.chat.work.related');
   const statusLabel = formatDrawerSessionStatus(session, i18n);
-  const stamp = formatDrawerStamp(session.spawnedAt);
-  const executionTitle = taskExecutionTitle(session, i18n);
   const followUp = session.followUp;
   const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status);
   const tone = pendingApproval || followUp?.owner === 'user'
@@ -465,55 +420,18 @@ export function TaskWorkspaceView({
     : '';
   const workingPlan = session.followUpEpoch === undefined || session.workingPlan?.epoch === session.followUpEpoch
     ? session.workingPlan : undefined;
-  const verdict = !verifying && session.verification ? verdictStrip(session.verification, isZh) : null;
+  const model = frozenTaskModel(session, models, i18n);
 
   return (
-    <div className="bot-task-workspace" ref={rootRef} data-status={session.status}>
+    <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
-        {/* Compact Single-Line Status Strip (keeps full height for the worker conversation) */}
-        <header className="bot-task-strip">
-          <div className="bot-task-strip-leading">
-            <span className="bot-task-status-pill" data-tone={tone} title={executionTitle}>
-              <PeerIcon
-                name={tone === 'good' ? 'check' : tone === 'warn' || tone === 'danger' ? 'warning' : spinning ? 'loader' : 'circle'}
-                size={12}
-                className={spinning ? 'motion-spin' : undefined}
-              />
-              <span>{statusLabel}</span>
-            </span>
-            <TaskExecutionDuration surface="header" timing={session} i18n={i18n} />
-            <h1 ref={titleRef} tabIndex={-1} className="bot-task-strip-title" title={title}>{title}</h1>
-            {stamp ? (
-              <span className="bot-task-meta-text">{stamp}</span>
-            ) : null}
-          </div>
-          <div className="bot-task-strip-actions">
-            {verdict && verdict.tone ? (
-              <button
-                type="button"
-                className="bot-task-strip-btn"
-                data-tone={verdict.tone}
-                onClick={() => openInspectorTab('verdict')}
-              >
-                {verdict.label}
-              </button>
-            ) : null}
-            {session.summary && !inspectorOpen ? (
-              <button type="button" className="bot-task-strip-btn" onClick={() => openInspectorTab('brief')}>
-                {isZh ? '任务说明' : 'Brief'}
-              </button>
-            ) : null}
-          </div>
-        </header>
-
-        {/* Contextual 1-line notices (only shown for actionable states: approval / question / failure / feedback) */}
         {pendingApproval ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
             <PeerIcon name="warning" size={14} />
             <span className="bot-task-notice-text">
               {pendingApproval.summary || (isZh ? '需要你确认是否批准执行该计划（操作按钮在下方）。' : 'Plan approval required (actions below).')}
             </span>
-            <button type="button" className="bot-task-strip-btn" onClick={() => openInspectorTab('coordination')}>
+            <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('coordination')}>
               {isZh ? '核查边界' : 'Inspect scope'}
             </button>
           </div>
@@ -534,7 +452,7 @@ export function TaskWorkspaceView({
             <span className="bot-task-notice-text">
               {formatFailureReason(session.failure, isZh)}
             </span>
-            <button type="button" className="bot-task-strip-btn" onClick={() => openInspectorTab('brief')}>
+            <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('brief')}>
               {isZh ? '详情' : 'Details'}
             </button>
           </div>
@@ -542,7 +460,7 @@ export function TaskWorkspaceView({
           <div className="bot-task-notice" data-tone="danger" role="status">
             <PeerIcon name="warning" size={14} />
             <span className="bot-task-notice-text">{verificationNotice}</span>
-            <button type="button" className="bot-task-strip-btn" onClick={() => openInspectorTab('verdict')}>
+            <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('verdict')}>
               {isZh ? '查看核验' : 'View verdict'}
             </button>
           </div>
@@ -559,8 +477,6 @@ export function TaskWorkspaceView({
               ? 'projectAgent.task.withdrawFailed' : 'projectAgent.task.cancelFailed')}</span>
           </div>
         ) : null}
-
-        <TaskWorkingPlanStrip key={`${session.sessionId}:${session.followUpEpoch ?? 0}`} workingPlan={workingPlan} isZh={isZh} />
 
         {/* Primary Stage: Direct Native Worker Conversation Stream (full height, zero card chrome) */}
         <div className="bot-task-conversation-stage">
@@ -597,11 +513,6 @@ export function TaskWorkspaceView({
                       : session.status === 'starting' ? (isZh ? '正在启动执行会话…' : 'Starting execution session…')
                         : statusLabel}
               </p>
-              {session.summary ? (
-                <button type="button" className="bot-task-btn" onClick={() => openInspectorTab('brief')}>
-                  {isZh ? '查看任务说明' : 'View task brief'}
-                </button>
-              ) : null}
             </div>
           )}
         </div>
@@ -609,17 +520,17 @@ export function TaskWorkspaceView({
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">
           <div className="bot-composer-unit">
+            <TaskWorkingPlanStrip key={`${session.sessionId}:${session.followUpEpoch ?? 0}`} workingPlan={workingPlan} isZh={isZh} />
             <ComposerTouchBar
               kind="task"
               session={session}
-              evidenceCount={evidenceCount}
-              inspectorOpen={inspectorOpen}
+              scopeOpen={inspectorTab === 'coordination'}
               hasPendingApproval={Boolean(pendingApproval)}
               approvalBusy={approvalBusy}
               verifyBusy={verifyBusy}
               cancelBusy={Boolean(cancelState?.pending || session.status === 'stopping')}
               i18n={i18n}
-              onToggleInspector={onToggleInspector}
+              onOpenScope={() => onOpenInspectorTab('coordination')}
               onApprove={pendingApproval ? () => void handleApprovalDecision('approve') : undefined}
               onReject={pendingApproval ? () => void handleApprovalDecision('reject') : undefined}
               onVerify={() => void handleReverify()}
@@ -639,6 +550,7 @@ export function TaskWorkspaceView({
               title={title}
               botDisplayName={profile.displayName}
               answerTo={context?.question?.cardId}
+              model={model}
               i18n={i18n}
               isZh={isZh}
               onFeedback={setFeedback}
@@ -648,19 +560,21 @@ export function TaskWorkspaceView({
       </div>
 
       <TaskEvidenceInspector
-        open={inspectorOpen}
+        id={inspectorId}
         overlay={overlayInspector}
         workspaceId={workspaceId}
         session={session}
-        reportState={reportRead.state}
-        hasReadReport={Boolean(reportRead.detail)}
+        model={model}
+        reportState={taskReport.state}
+        hasReadReport={Boolean(taskReport.detail)}
         context={context}
         botName={profile.displayName}
-        initialTab={inspectorTab}
+        tab={inspectorTab}
+        onSelectTab={onOpenInspectorTab}
         i18n={i18n}
         triggerRef={inspectorTriggerRef}
         onClose={onCloseInspector}
-        onRetryReport={liveSession && !sessionsAvailable ? onRefreshSessions : reportRead.refresh}
+        onRetryReport={session.status === 'unavailable' ? onRefreshSessions : taskReport.refresh}
         onTaskConversation={onTaskConversation}
         onSelectSession={onOpenTask}
       />

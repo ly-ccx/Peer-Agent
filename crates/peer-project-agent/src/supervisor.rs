@@ -2879,7 +2879,10 @@ impl SessionSupervisor {
                         image_paths: &[],
                         provider_id: worker_model.provider(),
                         mode: RuntimeMode::Chat,
-                        effort: "default",
+                        effort:
+                            plan["delegationOrigin"]["modelSelection"]["worker"]["reasoningEffort"]
+                                .as_str()
+                                .unwrap_or("default"),
                         persist_model_selection: false,
                         allowlist: Some(&session_profile.allowlist),
                         max_turns: Some(effective_max_turns),
@@ -4252,7 +4255,10 @@ mod tests {
                     supersedes: None,
                     objective_id: None,
                     isolation: "none".into(),
-                    worker_model_selection: json!({"providerId":"env","model":"test"}),
+                    worker_model_selection: json!({
+                        "providerId": "env", "modelProviderId": "worker-config",
+                        "modelId": "worker-model", "family": "openai", "reasoningEffort": "high",
+                    }),
                 },
                 true,
             )
@@ -4271,6 +4277,13 @@ mod tests {
         assert!(queued["spawnedAt"].is_string());
         assert!(queued.get("startedAt").is_none());
         assert!(queued.get("endedAt").is_none());
+        let frozen_worker = &queued["origin"]["modelSelection"]["worker"];
+        assert_eq!(frozen_worker["modelId"], "worker-model");
+        assert_eq!(frozen_worker["reasoningEffort"], "high");
+        assert_eq!(
+            sup.read_plan(&spawned.plan_id).unwrap()["delegationOrigin"]["modelSelection"]["worker"],
+            *frozen_worker
+        );
         let promoted = sup.promote_queued("ws-1", true).unwrap();
         assert_eq!(promoted.start, vec![spawned.session_id.clone()]);
 
@@ -4301,8 +4314,16 @@ mod tests {
         let mut saved = sup.read_plan(&spawned.plan_id).unwrap();
         assert_eq!(saved["sessionExecution"]["endedAt"], ended_at);
         saved["updatedAt"] = json!("2099-01-02T00:00:00.000Z");
+        saved["delegationOrigin"]["modelSelection"]["worker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoningEffort");
         sup.save_plan_json(&saved).unwrap();
-        assert_eq!(project()["endedAt"], ended_at);
+        let legacy = project();
+        assert_eq!(legacy["endedAt"], ended_at);
+        let legacy_worker = &legacy["origin"]["modelSelection"]["worker"];
+        assert_eq!(legacy_worker["modelId"], "worker-model");
+        assert!(legacy_worker.get("reasoningEffort").is_none());
     }
 
     #[test]

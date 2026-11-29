@@ -73,7 +73,7 @@ export async function checkBotVerification({ page, until, report, captureDirecto
     await verdict.click();
     await until(() => page.locator('.bot-task-verification').getAttribute('data-outcome'), value => value === 'passed');
     change('passed', { sessions: [{ ...session, status: 'running', statusLabel: '正在处理任务', observationRevision: `working-${seq}` }] });
-    await until(() => workspace.locator('.bot-task-status-pill').innerText(), value => value === '正在处理任务');
+    await until(() => workspace.locator('.bot-tb-status-text').innerText(), value => value === '正在处理任务');
     assert.equal(await page.locator('.bot-task-verification').count(), 0, 'a running task cannot display its earlier verdict as the current result');
     await page.locator('.bot-crumb-parent').click();
     await workspace.waitFor({ state: 'hidden' });

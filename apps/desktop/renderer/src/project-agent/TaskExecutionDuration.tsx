@@ -12,7 +12,7 @@ function DurationLabel({ surface, timing, i18n, now, title }: Props & { now: num
   const text = taskExecutionLabel(timing, surface, now, i18n);
   if (!text) return null;
   return (
-    <span className={surface === 'header' ? 'bot-task-strip-duration' : 'bot-sidebar-task-duration'} title={title}>
+    <span className={surface === 'header' ? 'bot-task-duration' : 'bot-sidebar-task-duration'} title={title}>
       {text}
     </span>
   );
