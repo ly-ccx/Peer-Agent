@@ -298,6 +298,18 @@ impl MemoryGovernance {
         self.read(|conn| epoch(conn, scope))
     }
 
+    /// Compatibility import cannot prove a legacy row's canonical revision.
+    pub fn is_identity_revoked(&self, scope: &MemoryScopeKey, id: &str) -> Result<bool> {
+        safe_id(id)?;
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_versions WHERE scope_key=?1 AND id=?2)",
+                params![scope.as_str(), id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn is_revoked(&self, reference: &MemoryRef) -> Result<bool> {
         self.read(|conn| revoked(conn, reference))
     }
@@ -358,7 +370,7 @@ impl MemoryGovernance {
         self.read(|conn| admit_ref(conn, reference, &token))
     }
 
-    pub(crate) fn check_recovered(&self, scope: &MemoryScopeKey) -> Result<()> {
+    pub fn check_recovered(&self, scope: &MemoryScopeKey) -> Result<()> {
         self.read(|conn| {
             let pending: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND kind='markdown_write' AND state IN ('prepared','blocked'))",
@@ -918,7 +930,7 @@ fn convert_journal(row: RawJournal) -> DbResult<JournalEntry> {
 }
 
 impl MemoryGovernance {
-    pub(crate) fn owns_root(&self, data_root: &Path) -> Result<bool> {
+    pub fn owns_root(&self, data_root: &Path) -> Result<bool> {
         let path = std::fs::canonicalize(data_root).map_err(|_| Code::InvalidScope)?;
         Ok(self.directory.path().parent() == Some(&path))
     }

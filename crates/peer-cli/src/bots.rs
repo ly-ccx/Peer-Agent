@@ -1,6 +1,6 @@
 //! Native `peer bots --json` machine-readable Bot roster listing (ADR 80, ADR 122, ADR 129, ADR 133).
 
-use peer_core_rpc::{DaemonClient, read_daemon_descriptor};
+use peer_core_rpc::DaemonClient;
 use peer_project_agent::{NativeProjectHost, bot_list_json};
 use peer_protocol::{CliExit, data_home};
 use serde_json::{Value, json};
@@ -22,11 +22,10 @@ fn env_truthy(key: &str) -> bool {
 }
 
 fn try_list_via_daemon(data_home: &Path) -> Option<Value> {
-    let descriptor = read_daemon_descriptor(data_home).ok().flatten()?;
     crate::cancellation::run(|_| async move {
         tokio::time::timeout(DAEMON_QUERY_TIMEOUT, async {
-            let mut client = DaemonClient::connect_descriptor(
-                &descriptor,
+            let mut client = DaemonClient::connect_data_home(
+                data_home,
                 "peer-cli",
                 crate::VERSION.trim(),
                 vec![],
@@ -58,6 +57,7 @@ pub fn list_json(standalone: bool) -> io::Result<CliExit> {
         writeln!(io::stderr(), "peer bots: data home unavailable")?;
         return Ok(CliExit::Runtime);
     };
+    crate::core_rpc::report_memory_guard(&home)?;
     let force_standalone = standalone || env_truthy("PEER_STANDALONE");
     let payload = if !force_standalone && let Some(items) = try_list_via_daemon(&home) {
         items

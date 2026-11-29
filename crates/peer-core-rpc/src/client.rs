@@ -232,13 +232,31 @@ impl DaemonClient {
                 "peer core daemon is not running",
             ));
         };
-        Self::connect_descriptor(
+        let status = peer_project_agent::memory::migration::memory_root_status(data_home);
+        let client = Self::connect_descriptor(
             &descriptor,
             client_name,
             client_version,
             external_capabilities,
         )
-        .await
+        .await?;
+        if status != peer_project_agent::memory::migration::MemoryRootStatus::Legacy
+            && !client
+                .init
+                .memory_writer_guard
+                .as_ref()
+                .is_some_and(|guard| {
+                    guard.read_only
+                        && guard.writer_floor
+                            >= peer_project_agent::memory::migration::MEMORY_WRITER_FLOOR
+                })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "memory_writer_floor_unsupported",
+            ));
+        }
+        Ok(client)
     }
 
     pub async fn connect_descriptor(

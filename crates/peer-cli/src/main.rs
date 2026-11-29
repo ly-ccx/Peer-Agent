@@ -37,6 +37,13 @@ fn run() -> io::Result<CliExit> {
             drop(out);
             return peer_cli::acp::run();
         }
+        Command::CoreMemoryWriterFloor => {
+            finish_stdout(writeln!(
+                out,
+                "{}",
+                peer_project_agent::memory::migration::MEMORY_WRITER_FLOOR
+            ))?;
+        }
         Command::CoreStdio => {
             drop(out);
             return peer_cli::core_rpc::run();
