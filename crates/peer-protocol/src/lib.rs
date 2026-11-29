@@ -39,8 +39,13 @@ pub use compaction::{
 };
 
 mod coordination;
+mod spend_budget;
 mod usage;
-pub use usage::{ProviderRequestUsage, RuntimeTurnUsage, UsageAmounts, UsagePurpose};
+pub use spend_budget::*;
+pub use usage::{
+    MAX_REQUEST_BREAKDOWN_BYTES, ProviderRequestUsage, RequestSpend, RuntimeTurnUsage,
+    UsageAmounts, UsagePurpose,
+};
 mod native_episode;
 mod native_usage;
 pub use native_episode::normalize_native_episode_recorder;

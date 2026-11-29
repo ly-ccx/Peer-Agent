@@ -35,9 +35,7 @@ use crate::{
         wake_event_session_id,
     },
 };
-use peer_protocol::{
-    UsageAmounts, UsagePurpose, build_compaction_marker, interactive_result::InteractiveOwner,
-};
+use peer_protocol::{UsagePurpose, build_compaction_marker, interactive_result::InteractiveOwner};
 use peer_runtime::{
     CancellationToken, build_compaction_summary_input, build_structural_compaction_summary,
     compaction_summary_prompts,
@@ -1261,24 +1259,26 @@ fn record_attempt_usage(
 ) {
     match result {
         Ok(turn) => {
-            let _ = accounting.observe(
+            let _ = accounting.observe_request(
                 turn.usage_amounts(),
                 RequestMetadata {
                     fingerprint: Some(&turn.request_fingerprint),
                     purpose: UsagePurpose::Agent,
                     capacity_bearing,
                 },
+                turn.request_spend.clone(),
             );
         }
         Err(err) => {
             if let Some(obs) = err.observation.as_deref() {
-                let _ = accounting.observe(
+                let _ = accounting.observe_request(
                     obs.usage.clone(),
                     RequestMetadata {
                         fingerprint: Some(&obs.request_fingerprint),
                         purpose: UsagePurpose::Agent,
                         capacity_bearing,
                     },
+                    obs.request_spend.clone(),
                 );
             }
         }
@@ -2092,6 +2092,11 @@ impl ProjectAgentRunner {
         };
 
         let conv_store = ConversationStore::new(&self.data_home);
+        match conv_store.recover_pending_runtime_usage() {
+            // An active foreign writer already owns the shared settlement.
+            Ok(()) | Err(peer_store::StoreError::LockBusy) => {}
+            Err(error) => return Err(error.into()),
+        }
         let conv_dir = self.data_home.join("conversations");
         let conv_file = conv_dir.join(format!("{}.jsonl", opts.conversation_id));
         if !conv_file.exists()
@@ -3730,9 +3735,10 @@ impl ProjectAgentRunner {
             }
         }
 
-        // Persist canonical usage ledger record when provider tokens were observed.
+        // Finish the shared ledger settlement independently of the turn's outcome.
         let turn_usage = accounting.snapshot().turn_total;
-        if turn_usage.provider_request_count > 0 && turn_usage.amounts != UsageAmounts::default() {
+        let mut usage_write_error = None;
+        if turn_usage.billable_observation() {
             let model_provider_id =
                 if opts.worker_model_selection["modelId"].as_str() == Some(model.model_id()) {
                     opts.worker_model_selection["modelProviderId"]
@@ -3741,7 +3747,13 @@ impl ProjectAgentRunner {
                 } else {
                     None
                 }
-                .unwrap_or_else(|| format!("{}::{}", model.provider(), model.model_id()));
+                .unwrap_or_else(|| {
+                    if model.provider_id() == model.provider() {
+                        format!("{}::{}", model.provider(), model.model_id())
+                    } else {
+                        model.provider_id().to_owned()
+                    }
+                });
             let attribution = json!({
                 "id": format!("bot_turn_{turn_id}"),
                 "streamId": turn_id,
@@ -3751,12 +3763,24 @@ impl ProjectAgentRunner {
                 "providerName": model.provider(),
                 "modelProviderId": model_provider_id,
             });
-            let _ = conv_store.record_runtime_turn_usage(
-                opts.conversation_id,
-                &turn_usage,
-                &attribution,
-                None,
-            );
+            let settle = || {
+                conv_store.record_runtime_turn_usage(
+                    opts.conversation_id,
+                    &turn_usage,
+                    &attribution,
+                    None,
+                )
+            };
+            let result = match settle() {
+                Err(
+                    peer_store::StoreError::LockBusy | peer_store::StoreError::UsageCommitUncertain,
+                ) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    settle()
+                }
+                result => result,
+            };
+            usage_write_error = result.err().map(|err| err.code());
         }
 
         // Persist durable hidden agent_turn process record for diagnostics and replay.
@@ -3900,6 +3924,9 @@ impl ProjectAgentRunner {
         }
         if !completed_tools_summary.is_empty() {
             meta["completedToolsSummary"] = json!(completed_tools_summary);
+        }
+        if let Some(code) = usage_write_error {
+            meta["usageSettlementError"] = json!(code);
         }
         let mut agent_turn_msg = json!({
             "id": turn_id,

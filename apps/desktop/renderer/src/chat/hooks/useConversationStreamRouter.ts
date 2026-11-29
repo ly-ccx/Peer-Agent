@@ -1,3 +1,4 @@
+import { isGeminiUsageLimit } from '../state/streamResume';
 // 应用级单例流订阅路由器（方案 C / 甲-1）。
 //
 // 根因背景：
@@ -582,7 +583,11 @@ export function useConversationStreamRouter(params: ConversationStreamRouterPara
         if (isStaleStreamTerminal(prev.streamId, streamId)) return {};
         const msgs = prev.messages as ChatMsg[];
         const last = msgs[msgs.length - 1];
+        const retry = streamFailure?.retryAfterMs;
         const settled = {
+          geminiRetryHint: isGeminiUsageLimit(error) && typeof retry === 'number' && Number.isFinite(retry) && retry > 0
+            ? { code: error, seconds: Math.ceil(retry / 1000) }
+            : null,
           isStreaming: false,
           compactionState: IDLE_COMPACTION_STATE,
           activeUsage: null,

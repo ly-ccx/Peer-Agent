@@ -237,6 +237,8 @@ import { createPendingTaskIpcRegistrations } from './ipc/register-pending-task-i
 import { createPasswordVaultIpcRegistrations } from './ipc/register-password-vault-ipc.mjs';
 import { createProviderConfigurationIpcRegistrations } from './ipc/register-provider-configuration-ipc.mjs';
 import { createProviderAccessIpcRegistrations } from './ipc/register-provider-access-ipc.mjs';
+import { createProviderSpendIpcRegistrations } from './ipc/register-provider-spend-ipc.mjs';
+import { createProviderBillingSync } from './provider-billing-sync.mjs';
 import { createRuntimeHostIpcRegistrations } from './ipc/register-runtime-host-ipc.mjs';
 import { createWorkspaceIpcRegistrations } from './ipc/register-workspace-ipc.mjs';
 import { registerDesktopProjectAgent } from './project-agent/project-agent-host.mjs';
@@ -743,7 +745,7 @@ function desktopContinuityContextFromProjection(projection) {
 function broadcastToAllWindows(channel, payload) {
   const wins = BrowserWindow.getAllWindows();
   for (const win of wins) {
-    if (!win.isDestroyed()) win.webContents.send(channel, payload);
+    if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
   }
   if (channel === 'project-agent:changed') {
     try {
@@ -1626,11 +1628,25 @@ const providerConfigurationApplicationService = createProviderConfigurationAppli
   },
 });
 
+const providerBillingSync = createProviderBillingSync({
+  BrowserWindow, session,
+  getProvider: groupId => llmConfigStore.listProviders().find(item => (item.groupId || item.id) === groupId),
+  readBudget: classicCoreBridge.getChannelBudget,
+  saveBudget: classicCoreBridge.saveChannelBudget,
+});
+
+function getOrdinaryBrowserContents(id) {
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  const contents = webContents.fromId(id);
+  return providerBillingSync.ownsContents(contents) ? null : contents;
+}
+
 const providerAccessApplicationService = createProviderAccessApplicationService({
   fetchQuota: (id, force) => fetchProviderSubscriptionQuota({
     providerId: id,
     llmConfigStore,
     force,
+    readBudget: classicCoreBridge.getChannelBudget,
     fetchImpl: (url, init) => fetchWithConnectionRecovery(url, init, {
       provider: 'subscription-quota',
       model: 'quota',
@@ -1766,11 +1782,14 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
     report: notice => { if (!sourceSender.isDestroyed()) sourceSender.send('resource-feedback:notice', notice); },
   }),
   getActiveWebContentsId: () => getActiveWebContentsId(),
-  registerWebContents: (registration) => registerBrowserWebContents(registration),
+  registerWebContents: (registration) => {
+    if (!getOrdinaryBrowserContents(Number(registration?.webContentsId))) return { ok: false, error: "invalid_web_contents_id" };
+    return registerBrowserWebContents(registration);
+  },
   unregisterWebContents: (registration) => unregisterBrowserWebContents(registration),
   rebuildMenu: () => rebuildAppMenu(),
   getBrowserSession: () => session.fromPartition(PEER_BROWSER_PARTITION),
-  getWebContentsById: (id) => webContents.fromId(id),
+  getWebContentsById: getOrdinaryBrowserContents,
   resolveWindowFromSender: (sender) => BrowserWindow.fromWebContents(sender),
   showSaveDialog: (window, options) => dialog.showSaveDialog(window, options),
   getDownloadsPath: () => app.getPath('downloads'),
@@ -1827,7 +1846,7 @@ const browserFdaDragApplicationService = createBrowserFdaDragApplicationService(
 
 const passwordVaultFillApplicationService = createPasswordVaultFillApplicationService({
   revealPassword: (id) => passwordVaultStore.revealPassword(id),
-  getWebContents: (id) => webContents.fromId(id),
+  getWebContents: getOrdinaryBrowserContents,
 });
 
 const conversationSessionApplicationService = createConversationSessionApplicationService({
@@ -2002,7 +2021,7 @@ browserWindowController = createBrowserWindowController({
   getFeedbackRecipient: feedbackRecipientForConversation,
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request), popupFeedback: popupResourceFeedback, isZh: () => sessionStore.getSession().locale?.startsWith('zh'),
   BrowserWindow, WebContentsView, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
-  preloadPath: path.join(__dirname, '../preload/browser-window.cjs'), getWebContents: id => webContents.fromId(id),
+  preloadPath: path.join(__dirname, '../preload/browser-window.cjs'), getWebContents: getOrdinaryBrowserContents,
   getEntry: (conversationId, tabId) => tabId ? getBrowserEntry(conversationId, tabId) : getActiveBrowserEntry(conversationId),
   register: registerBrowserWebContents, unregister: unregisterBrowserWebContents, rebuildMenu: () => rebuildAppMenu(),
   getOwner: conversationId => {
@@ -2749,6 +2768,11 @@ function registerDesktopIpcHost() {
     }),
     ...createProviderAccessIpcRegistrations({
       providers: providerAccessApplicationService,
+    }),
+    ...createProviderSpendIpcRegistrations({
+      billingSync: providerBillingSync,
+      readBudget: classicCoreBridge.getChannelBudget,
+      saveBudget: classicCoreBridge.saveChannelBudget,
     }),
     ...createWorkspaceIpcRegistrations({ workspace: workspaceApplicationService, searchFiles: fileAccessApplicationService.searchWorkspaceFiles }),
     ...createFileAccessIpcRegistrations({ fileAccess: fileAccessApplicationService }),
@@ -3942,6 +3966,7 @@ function startLocalRuntime() {
     // goalPlanStore 实例，避免出现"两个实例指向同磁盘、需重挂载才同步"的 bug。
     goalProvider: createLocalGoalProvider({ goalPlanStore }),
     ensureBrowserReady: browserPanelRevealCoordinator.ensureBrowserReady,
+    resolveBrowserContents: getOrdinaryBrowserContents,
     webUiCapture,
     extraProviders: [
       ...(skillStore ? [createLocalSkillProvider({ skillStore })] : []),

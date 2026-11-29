@@ -38,6 +38,7 @@ import type {
   LlmServiceTemplateDescriptor,
   LlmProviderConfigView,
   LlmProviderTestResult, LlmSubscriptionQuota,
+  BillingSyncConfirm, BillingSyncPreview, BillingSyncResult, ChannelBudgetView, ChannelBudgetUpdate,
   LocalMcpServerUpsertRequest,
   LocalMcpServerView,
   LocaleCode,
@@ -1667,6 +1668,15 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     readonly providerId?: string;
     readonly latencyMs?: number;
   }>;
+  readonly usageGetChannelBudget: (params: { groupId: string; nowUtc?: string }) => Promise<ChannelBudgetView>;
+  readonly llmSaveSpendBudget: (params: ChannelBudgetUpdate) => Promise<{ revision: string }>;
+  readonly onBillingSyncInvalidated: (callback: (notice: { syncId: string }) => void) => () => void;
+  readonly onBillingSyncClosed: (callback: (notice: { syncId: string }) => void) => () => void;
+  readonly llmOpenBillingSync: (params: { groupId: string }) => Promise<BillingSyncResult<{ syncId: string }>>;
+  readonly llmReadBillingSync: (params: { syncId: string }) => Promise<BillingSyncResult<BillingSyncPreview>>;
+  readonly llmConfirmBillingSync: (params: BillingSyncConfirm) => Promise<BillingSyncResult<{ revision: string }>>;
+  readonly llmCloseBillingSync: (params: { syncId: string }) => Promise<BillingSyncResult>;
+  readonly llmClearBillingSyncSession: () => Promise<BillingSyncResult>;
   readonly llmGetSubscriptionQuota: (params: { id: string; force?: boolean }) => Promise<LlmSubscriptionQuota>;
   // ADR 28: 启动 ChatGPT 订阅 OAuth 登录(browser 模式)。
   // 链路契约:"先登录、成功后才落盘"。

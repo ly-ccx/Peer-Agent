@@ -40,6 +40,19 @@ impl Stream {
             serde_json::from_value(normalized).ok()
         }
     }
+    pub fn gemini_spend_facts(&self, body: &Value) -> super::pricing::GeminiSpendFacts {
+        if let Self::Other(stream) = self
+            && let Decoder::Gemini(gemini) = &stream.decoder
+        {
+            return super::pricing::GeminiSpendFacts::read(
+                gemini.usage.as_ref(),
+                gemini.model_version.clone(),
+                body,
+            );
+        }
+        super::pricing::GeminiSpendFacts::default()
+    }
+
     pub fn new(wire: Wire) -> Self {
         let decoder = match wire {
             Wire::Chat => return Self::Chat(Box::default()),
@@ -80,7 +93,7 @@ impl Stream {
             Self::Other(s) => match &s.decoder {
                 Decoder::Anthropic(d) => d.done,
                 Decoder::Responses(d) => d.done,
-                Decoder::Gemini(d) => d.done,
+                Decoder::Gemini(d) => d.terminal(),
             },
         }
     }
@@ -202,6 +215,7 @@ fn finish(
             .map(|u| super::usage::normalize(wire, u))
             .transpose()?,
         request_fingerprint: fingerprint,
+        request_spend: None,
         continuation: None,
     })
 }

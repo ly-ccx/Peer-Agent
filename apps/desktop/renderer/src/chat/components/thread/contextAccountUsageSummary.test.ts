@@ -76,3 +76,16 @@ test('summary/empty/loading-is-not-zero', () => {
   assert.match(summary(undefined, true, true)[0], /查询中/);
   assert.doesNotMatch(summary(undefined, false, true)[0], /0/);
 });
+
+test('unsupported remote allowance still shows the local monthly budget', () => {
+  const snapshot: NonNullable<LlmSubscriptionQuota['localBudget']> = {
+    groupId: 'gemini', periodKey: '2026-11', resetTimezone: 'America/Los_Angeles',
+    windowStartUtc: '2026-11-01T07:00:00Z', windowEndUtc: '2026-12-01T08:00:00Z',
+    nextResetAtUtc: '2026-12-01T08:00:00Z', effectiveLimitUsd: '200', limitSource: 'configured',
+    estimatedSpendUsd: '102.58', localDeltaSpendUsd: '102.58', anchor: null, anchorActive: false,
+    anchorExpired: false, sourceKind: 'local_estimate', scopeLabel: 'channel_group', coverage: 'complete',
+    unpricedRequestCount: 0, truncated: false, percentUsed: 51.29, alertLevel: 'normal', pricingNote: null,
+  };
+  assert.deepEqual(summary({ success: false, status: 'unsupported', localBudget: snapshot }, false, true),
+    ['本月预算 $102.58 / $200.00 · 51.3% · 本地估算']);
+});

@@ -96,6 +96,9 @@ export function modelMetadataPatch(
   if (typeof model.outputPrice === 'number') patch.outputPrice = model.outputPrice;
   if (typeof model.cacheReadPrice === 'number') patch.cacheReadPrice = model.cacheReadPrice;
   if (typeof model.cacheWritePrice === 'number') patch.cacheWritePrice = model.cacheWritePrice;
+  for (const field of ["longContextInputThreshold", "longContextInputPrice", "longContextOutputPrice", "longContextCacheReadPrice"] as const) {
+    if (typeof model[field] === "number") patch[field] = model[field];
+  }
   if (typeof model.supportsVision === 'boolean') patch.supportsVision = model.supportsVision;
   if (typeof model.supportsReasoning === 'boolean') patch.supportsReasoning = model.supportsReasoning;
   // 思考档位声明：undefined（上游未声明）不落字段，避免发明空档位；
@@ -189,11 +192,19 @@ export function modelCatalogMetadataDiffers(
   if (typeof model.outputPrice === 'number') comparable.outputPrice = model.outputPrice;
   if (typeof model.cacheReadPrice === 'number') comparable.cacheReadPrice = model.cacheReadPrice;
   if (typeof model.cacheWritePrice === 'number') comparable.cacheWritePrice = model.cacheWritePrice;
+  for (const field of ["longContextInputThreshold", "longContextInputPrice", "longContextOutputPrice", "longContextCacheReadPrice"] as const) {
+    if (typeof model[field] === "number") comparable[field] = model[field];
+  }
   if (typeof model.supportsVision === 'boolean') comparable.supportsVision = model.supportsVision;
   if (typeof model.supportsReasoning === 'boolean') comparable.supportsReasoning = model.supportsReasoning;
   // 思考档位声明变化也算元数据差异：同步声明可更新已落库模型的档位。
   if (model.reasoningEffortValues !== undefined) comparable.reasoningEffortValues = [...model.reasoningEffortValues];
   if (model.modelOptions) comparable.modelOptions = model.modelOptions;
+  if (configured.pricingSource === 'manual') {
+    for (const key of Object.keys(comparable)) {
+      if (key === 'pricingSource' || /Price$|^longContext/.test(key)) delete comparable[key];
+    }
+  }
   return Object.entries(comparable).some(([key, value]) => (
     !metadataValueEqual(configured[key as keyof LlmProviderConfigView], value)
   ));

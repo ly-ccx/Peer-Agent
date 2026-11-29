@@ -2754,7 +2754,7 @@ impl CognitionHost for Host<'_> {
         let unknown = observed.usage.is_none() || observed.invalid;
         let invalid = observed.invalid;
         accounting
-            .observe(
+            .observe_request(
                 observed.usage,
                 RequestMetadata {
                     fingerprint: observed.fingerprint.as_deref(),
@@ -2765,6 +2765,7 @@ impl CognitionHost for Host<'_> {
                     },
                     capacity_bearing: capacity,
                 },
+                observed.request_spend,
             )
             .map_err(HostError)?;
         let receipt = self.store.observe_conversation_usage(

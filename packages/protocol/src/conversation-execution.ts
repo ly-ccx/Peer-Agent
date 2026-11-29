@@ -25,7 +25,7 @@ export interface ConversationExecution {
   }[];
   readonly handles: readonly { readonly handleId: string; readonly toolCallId: string;
     readonly state: 'active' | 'ended'; readonly metadata: Readonly<Record<string, unknown>> }[];
-  readonly usage: null | { readonly usageScope: 'runtime_turn'; readonly providerRequestCount: number;
+  readonly usage: null | { readonly requestBreakdown?: readonly import("./usage-accounting.js").RequestSpend[]; readonly usageScope: 'runtime_turn'; readonly providerRequestCount: number;
     readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens: number;
     readonly cacheWriteTokens: number; readonly totalTokens: number };
   readonly unknownUsage: boolean;
@@ -130,6 +130,30 @@ function validHookHandle(
 }
 /** Strict decoding: unknown versions/fields are preserved by the caller and block
  * execution. Return a clone so a parser consumer cannot change the stored fact. */
+export function validConversationSpend(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > 1000 || new TextEncoder().encode(JSON.stringify(value)).length > 128 * 1024) return false;
+  const ids = new Set<string>();
+  return value.every(row => {
+    if (!object(row) || !keys(row, ['id', 'at', 'groupId', 'model', 'modelVersion', 'rawPromptTokens', 'usage', 'estimatedCostUsd', 'pricingSource'])
+      || typeof row.id !== 'string' || !text(row.id, 64) || ids.has(row.id)
+      || !text(row.at, 64) || !text(row.groupId, 200) || !text(row.model, 512)
+      || row.modelVersion !== undefined && !text(row.modelVersion, 128)
+      || row.rawPromptTokens !== undefined && !safe(row.rawPromptTokens)) return false;
+    if (row.estimatedCostUsd === null) {
+      if (row.pricingSource !== undefined) return false;
+    } else if (typeof row.estimatedCostUsd !== 'string' || row.estimatedCostUsd.length > 64
+      || !/^\d+(?:\.\d+)?$/.test(row.estimatedCostUsd)
+      || !['manual', 'provider', 'gemini-official-reference', 'models.dev-reference'].some(s => s === row.pricingSource)
+      || row.usage === null) return false;
+    const usage = row.usage;
+    if (usage !== null && (!object(usage) || !keys(usage, [...amountKeys, 'totalTokens'])
+      || !amountKeys.every(k => safe(usage[k])) || !safe(usage.totalTokens)
+      || amountKeys.reduce((sum, k) => sum + (usage[k] as number), 0) !== usage.totalTokens)) return false;
+    ids.add(row.id);
+    return true;
+  });
+}
+
 export function normalizeConversationExecution(raw: unknown): ConversationExecution {
   const invalid = (): never => { throw new Error('conversation_execution_invalid'); };
   if (!object(raw) || !keys(raw, ['schemaVersion', 'identity', 'engine', 'owner', 'revision', 'phase', 'pendingTools',
@@ -148,7 +172,8 @@ export function normalizeConversationExecution(raw: unknown): ConversationExecut
     || at.role != null && at.role !== 'chat') return invalid();
   if (raw.usage !== null) {
     const u = raw.usage;
-    if (!object(u) || Object.keys(u).length !== 7 || !keys(u, ['usageScope', 'providerRequestCount', ...amountKeys, 'totalTokens'])
+    if (!object(u) || Object.keys(u).length !== 7 + Number(Object.hasOwn(u, 'requestBreakdown')) || !keys(u, ['usageScope', 'providerRequestCount', ...amountKeys, 'totalTokens', 'requestBreakdown'])
+      || u.requestBreakdown !== undefined && !validConversationSpend(u.requestBreakdown)
       || u.usageScope !== 'runtime_turn' || !safe(u.providerRequestCount) || !safe(u.totalTokens)
       || !amountKeys.every(k => safe(u[k])) || amountKeys.reduce((n,k) => n + (u[k] as number), 0) !== u.totalTokens
       || u.totalTokens > 0 && u.providerRequestCount === 0) return invalid();

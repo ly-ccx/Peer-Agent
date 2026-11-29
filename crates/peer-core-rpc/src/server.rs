@@ -1115,6 +1115,10 @@ impl ServerContext {
             "classic.usage.stats" => classic_usage::handle_stats(self, params),
             "classic.usage.daily" => classic_usage::handle_daily(self, params),
             "classic.usage.day" => classic_usage::handle_day(self, params),
+            "classic.usage.channelBudget" => classic_usage::handle_channel_budget(self, params),
+            "classic.usage.saveChannelBudget" => {
+                classic_usage::handle_save_channel_budget(self, params)
+            }
             "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self),
             "classic.skills.list" => classic_skills::handle_list(self, params),
             "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),

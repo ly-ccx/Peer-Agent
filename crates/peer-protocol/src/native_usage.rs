@@ -115,14 +115,24 @@ pub fn normalize_native_usage_snapshot(
     if total != amounts.total_tokens || total > SAFE as u64 || count == 0 {
         return None;
     }
+    let usage = RuntimeTurnUsage {
+        provider_request_count: count,
+        amounts,
+        request_breakdown: u
+            .get("requestBreakdown")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .ok()?
+            .unwrap_or_default(),
+    };
+    if !usage.valid_breakdown() {
+        return None;
+    }
     Some(NativeUsageSnapshot {
         execution,
         conversation_id: conversation.into(),
         attribution: a.clone(),
-        usage: RuntimeTurnUsage {
-            provider_request_count: count,
-            amounts,
-        },
+        usage,
     })
 }
 #[cfg(test)]

@@ -159,7 +159,7 @@ function hasAnyPricing(source) {
 }
 
 function resolvePricingSource(model, metadata, providerHasPricing) {
-  if (providerHasPricing) return 'provider';
+  if (providerHasPricing) return model.pricingSource;
   if (hasAnyPricing(model) || hasAnyPricing(metadata)) return 'models.dev-reference';
   return undefined;
 }
@@ -170,8 +170,11 @@ function enrichModelsWithRegistry(models, registry) {
     const metadata = lookupModelsDevMetadata(registry, modelId);
     if (!metadata) return model;
     const providerHasMetadata = model.metadataSource === 'provider';
-    const providerHasPricing = model.pricingSource === 'provider';
-    const merged = mergeDefinedFallback(model, metadata);
+    const preservePricingGaps = ['manual', 'gemini-official-reference'].includes(model.pricingSource);
+    const providerHasPricing = preservePricingGaps || model.pricingSource === 'provider';
+    const merged = mergeDefinedFallback(model, preservePricingGaps
+      ? Object.fromEntries(Object.entries(metadata).filter(([key]) => !PRICING_FIELDS.includes(key)))
+      : metadata);
     // 思考档位声明是渠道/注册表二选一，不允许逐字段混合：
     // 渠道(provider)已声明时保持原值；否则整体采用注册表声明（含「空声明」语义）。
     // 未声明（两侧都无）时不写该字段，保持目录条目形状稳定。
@@ -203,7 +206,7 @@ function fillMissingPricingFromRegistry(item, registry) {
   if (!metadata) return { item, changed: false };
 
   // Do not clobber prices the user explicitly marked as provider-owned.
-  if (item.pricingSource === 'provider') return { item, changed: false };
+  if (['manual', 'provider', 'gemini-official-reference'].includes(item.pricingSource)) return { item, changed: false };
 
   // Some provider adapters explicitly own cache semantics and remove unsupported
   // cache prices while normalizing their catalog records. Do not reintroduce those

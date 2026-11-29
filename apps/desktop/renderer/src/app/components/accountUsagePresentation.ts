@@ -1,3 +1,4 @@
+import type { ChannelLocalBudgetSnapshot } from "@peer-agent/protocol";
 import type { LlmSubscriptionQuota, LlmSubscriptionQuotaWindow } from '@peer-agent/protocol';
 
 const locale = (zh: boolean) => zh ? 'zh-CN' : 'en-US';
@@ -90,4 +91,30 @@ export function usageSummaryChip(quota: LlmSubscriptionQuota | undefined, zh: bo
   if (windows.length) return `${windows.length} ${zh ? '个额度窗口' : 'usage windows'}`;
   if (quota.localUsage) return zh ? '仅本地统计' : 'Local usage only';
   return undefined;
+}
+
+// Keep the decimal supplied by Core. The UI only rounds the displayed percentage.
+export function budgetMoney(amount: string | null, zh: boolean): string {
+  if (amount == null) return zh ? '未知' : 'Unknown';
+  const [integer, decimals = ''] = amount.split('.');
+  return `$${integer!.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${decimals.padEnd(2, '0')}`;
+}
+
+export function budgetOrigin(snapshot: ChannelLocalBudgetSnapshot, zh: boolean): string {
+  switch (snapshot.sourceKind) {
+    case 'anchor_plus_local': return zh ? '官方校准 + 本地增量' : 'AI Studio anchor + local usage';
+    case 'manual_anchor_plus_local': return zh ? '手动校准 + 本地增量' : 'Manual anchor + local usage';
+    default: return zh ? '本地估算' : 'Local estimate';
+  }
+}
+
+export function budgetSummary(snapshot: ChannelLocalBudgetSnapshot, zh: boolean): string {
+  const amount = budgetMoney(snapshot.estimatedSpendUsd, zh);
+  const limit = snapshot.effectiveLimitUsd == null ? '' : ` / ${budgetMoney(snapshot.effectiveLimitUsd, zh)}`;
+  const percent = snapshot.percentUsed == null ? '' : ` · ${new Intl.NumberFormat(zh ? 'zh-CN' : 'en-US', {maximumFractionDigits: 1}).format(snapshot.percentUsed)}%`;
+  return `${amount}${limit}${percent}`;
+}
+
+export function budgetReset(at: string, zone: string, zh: boolean): string {
+  return new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', { timeZone: zone, dateStyle: 'medium', timeStyle: 'short' }).format(new Date(at));
 }

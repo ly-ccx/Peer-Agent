@@ -1,3 +1,5 @@
+import { geminiStandardPricing } from '@peer-agent/protocol';
+
 /**
  * Gemini 模型目录。
  *
@@ -113,6 +115,7 @@ function cloneModels(models) {
     description: model.description,
     contextWindow: model.contextWindow,
     maxOutputTokens: model.maxOutputTokens,
+    ...geminiReferencePrice(model.id),
   }));
 }
 
@@ -149,4 +152,22 @@ export function listGeminiModels({ includePreview = true } = {}) {
     models: cloneModels(models),
     source: 'builtin',
   };
+}
+
+// UI reference metadata. The Rust quote uses the wire modelVersion and request time.
+export function geminiReferencePrice(model, at = new Date().toISOString()) {
+  let id = String(model).replace(/^models\//, '');
+  if (Date.parse(at) >= Date.parse('2026-12-01T08:00:00Z')) {
+    id = ({ 'gemini-2.5-pro': 'gemini-3.8-flash', 'gemini-2.5-flash': 'gemini-3.5-flash-lite' })[id] ?? id;
+  }
+  if (!Object.hasOwn(geminiStandardPricing, id)) return {};
+  const row = geminiStandardPricing[id];
+  const rate = Date.parse(at) >= Date.parse('2027-01-01T08:00:00Z') && row.afterNewYear ? row.afterNewYear : row.standard;
+  const result = { inputPrice: Number(rate.inputPrice), outputPrice: Number(rate.outputPrice),
+    cacheReadPrice: Number(rate.cacheReadPrice), pricingSource: 'gemini-official-reference' };
+  if (row.longContext) Object.assign(result, { longContextInputThreshold: 200_000,
+    longContextInputPrice: Number(row.longContext.inputPrice),
+    longContextOutputPrice: Number(row.longContext.outputPrice),
+    longContextCacheReadPrice: Number(row.longContext.cacheReadPrice) });
+  return result;
 }

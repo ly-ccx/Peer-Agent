@@ -87,6 +87,7 @@ export interface ConversationRuntimeState {
   readonly isStreaming: boolean;
   readonly compactionState: CompactionState;
   readonly streamError: string | null;
+  readonly geminiRetryHint: { readonly code: string; readonly seconds: number } | null;
   readonly tokenUsage: TokenUsageState | null;
   readonly activeUsage: TokenUsageState | null;
   /** ADR 56: renderer consumes the provider-backed snapshot verbatim. */
@@ -120,6 +121,7 @@ export const EMPTY_CONVERSATION_STATE: ConversationRuntimeState = Object.freeze(
   isStreaming: false,
   compactionState: IDLE_COMPACTION_STATE,
   streamError: null,
+  geminiRetryHint: null,
   tokenUsage: null,
   activeUsage: null,
   contextAccounting: null,
@@ -426,6 +428,7 @@ export class ConversationStore {
       isStreaming: false,
       compactionState: IDLE_COMPACTION_STATE,
       streamError: null,
+      geminiRetryHint: null,
       toolProgress: null,
       pendingPermissionCalls: Object.freeze([]) as readonly ClientToolCall[],
       providerRecoveryNotice: null,
