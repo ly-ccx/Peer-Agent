@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, cpSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, cpSync, writeFileSync, lstatSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -64,7 +64,7 @@ export const DATA_STORE_ENTRIES = {
   // 稳定项目身份。注册表文件是 projects/registry.json，随设置一起迁移。
   // 项目记忆在 projects/<workspaceId>/memory/，目标定义与观察在 objectives/，不另开根。
   projects:          { rel: 'projects',                kind: 'dir',  scope: 'portable' },
-  // 跨项目用户偏好。条目真源是 memory/items.jsonl。
+  // 跨项目用户偏好。受治理格式通过 Core 显式导出和再接纳。
   userMemory:        { rel: 'memory',                  kind: 'dir',  scope: 'portable' },
   // 项目运行时事实（待批准、后续宿主租约）。设备本地，不随设置导出。
   // Includes coordination.jsonl, coordination-snapshot.json and protected checkpoints/<id>.json;
@@ -83,9 +83,121 @@ export const DATA_STORE_ENTRIES = {
   // Missing/corrupt state requires reconciliation, never deletion to unlock. Back up through SQLite.
   // interactive-results/store.sqlite (+ WAL/SHM) retains device-local immutable result/material objects,
   // publication receipts/outbox, version heads, UI state/writers and frozen followups. Never portable authority.
+  // ADR 140 memory format, governance WAL, purge key and upgrade gate are device-local.
   projectRuntime:    { rel: 'project-runtime',         kind: 'dir',  scope: 'device'   },
   executionResources: { rel: 'project-runtime/execution-resources.sqlite', kind: 'file', scope: 'device' },
 };
+
+const MEMORY_FORMAT = 'project-runtime/memory-format.json';
+const MEMORY_LEGACY_FILES = ['items.jsonl', 'episodes.jsonl', 'candidates.jsonl', 'snapshots.jsonl', 'curator-clock.json'];
+const MEMORY_FENCE = 'RC.46 memory is archived. Use a supported Peer Agent to access it.\n';
+const WORKSPACE_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+
+function lstatOptional(target) {
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) throw new Error('memory_path_escape');
+    return info;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function readSmallJson(file, maximum) {
+  const info = lstatOptional(file);
+  if (!info) return null;
+  if (!info.isFile() || info.size > maximum) throw new Error('invalid_memory_format');
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+function hasLegacyDrift(root) {
+  const projects = path.join(root, 'projects');
+  const projectMetadata = lstatOptional(projects);
+  if (projectMetadata && !projectMetadata.isDirectory()) return true;
+  const registry = readSmallJson(path.join(projects, 'registry.json'), 16 * 1024 * 1024);
+  const homes = [path.join(root, 'memory')];
+  if (registry) {
+    if (registry.schemaVersion !== 1 || !Array.isArray(registry.projects)) return true;
+    const registered = new Set();
+    for (const project of registry.projects) {
+      const id = project?.workspaceId;
+      if (typeof id !== 'string' || !WORKSPACE_UUID.test(id) || registered.has(id.toLowerCase())) return true;
+      registered.add(id.toLowerCase());
+      const directory = path.join(projects, id);
+      const info = lstatOptional(directory);
+      if (info && !info.isDirectory()) return true;
+      homes.push(path.join(directory, 'memory'));
+    }
+  }
+  for (const home of homes) {
+    const info = lstatOptional(home);
+    if (info && !info.isDirectory()) return true;
+    for (const name of MEMORY_LEGACY_FILES) {
+      const file = path.join(home, name);
+      const old = lstatOptional(file);
+      if (!old) continue;
+      if (!old.isDirectory()) return true;
+      const marker = path.join(file, '.peer-migrated-v16');
+      const markerInfo = lstatOptional(marker);
+      if (!markerInfo?.isFile() || markerInfo.size !== Buffer.byteLength(MEMORY_FENCE)
+        || readFileSync(marker, 'utf8') !== MEMORY_FENCE) return true;
+    }
+  }
+  return false;
+}
+
+/** Bootstrap projection of the device writer guard. Native Core enforces writes. */
+export function readMemoryWriterGuard(root) {
+  const result = (code, writerFloor = null) => ({ code, writerFloor, readOnly: code !== 'legacy' });
+  let format;
+  try {
+    lstatOptional(root);
+    const runtime = lstatOptional(path.join(root, 'project-runtime'));
+    if (runtime && !runtime.isDirectory()) return result('invalid_memory_format');
+    const marker = path.join(root, MEMORY_FORMAT);
+    if (!lstatOptional(marker)) return result('legacy');
+    format = readSmallJson(marker, 4096);
+  } catch {
+    return result('invalid_memory_format');
+  }
+  if (Number.isInteger(format?.writerFloor) && format.writerFloor > 16) {
+    return result('memory_writer_floor_unsupported', format.writerFloor);
+  }
+  if (format?.writerFloor !== 16 || format.schemaVersion !== 1
+    || typeof format.migrationId !== 'string' || !WORKSPACE_UUID.test(format.migrationId)
+    || typeof format.updatedAt !== 'string' || !Number.isFinite(Date.parse(format.updatedAt))
+    || !['inventory', 'quiesced', 'staged', 'checked', 'fenced', 'published'].includes(format.phase)
+    || Object.keys(format).some((key) => !['writerFloor', 'schemaVersion', 'migrationId', 'updatedAt', 'phase'].includes(key))) {
+    return result('invalid_memory_format');
+  }
+  if (format.phase !== 'published') return result('memory_migration_incomplete', 16);
+  try {
+    if (!hasLegacyDrift(root)) return result('legacy_memory_writer_fenced', 16);
+  } catch {
+    // An unreadable or linked path cannot establish a safe published root.
+  }
+  return result('legacy_drift_detected', 16);
+}
+
+function copyEntry(source, target, entry, managedMemory) {
+  const filter = (current) => {
+    const parts = path.relative(source, current).split(path.sep);
+    if (entry.rel === 'project-runtime') {
+      return !/^memory-(?:governance\.sqlite(?:-(?:wal|shm|journal))?|format\.json|purge\.key)$/i.test(parts[0])
+        && parts[0] !== '.memory-upgrade';
+    }
+    if (entry.rel !== 'memory' && entry.rel !== 'projects') return true;
+    if (lstatSync(current).isSymbolicLink()) return false;
+    if (parts.some((part) => part.toLowerCase() === '_legacy')) return false;
+    // Bulk copy carries ordinary project configuration. Managed memory needs
+    // the same identity and credential admission used by Core compatibility I/O.
+    if (managedMemory && entry.rel === 'memory') return false;
+    if (managedMemory && entry.rel === 'projects' && parts[1]?.toLowerCase() === 'memory') return false;
+    return !parts.some((part) => part === '.peer-migrated-v16');
+  };
+  cpSync(source, target, { recursive: true, force: true, filter });
+}
 
 /** 返回数据根并确保其存在。mkdir recursive 对已存在目录是 no-op，可安全多次调用。 */
 export function getDataHome() {
@@ -119,13 +231,14 @@ export function migrateFromLegacy(legacyUserDataPath) {
   const home = getDataHome();
   if (!legacyUserDataPath || legacyUserDataPath === home) return { migrated: [] };
 
+  const managedMemory = [home, legacyUserDataPath].some((root) => readMemoryWriterGuard(root).readOnly);
   const done = [];
   for (const [key, entry] of Object.entries(DATA_STORE_ENTRIES)) {
     const from = path.join(legacyUserDataPath, entry.rel);
     const to = path.join(home, entry.rel);
-    if (existsSync(from) && !existsSync(to)) {
+    if (!(managedMemory && key === 'userMemory') && existsSync(from) && !existsSync(to)) {
       try {
-        cpSync(from, to, { recursive: true });
+        copyEntry(from, to, entry, managedMemory);
         done.push(key);
       } catch (error) {
         console.warn(`[data-store] migrate failed for ${key}:`, error?.message ?? error);
@@ -145,11 +258,12 @@ export function migrateFromLegacy(legacyUserDataPath) {
 export function exportBundle(targetDir) {
   if (!targetDir) return { exported: [], targetDir: null };
   mkdirSync(targetDir, { recursive: true });
+  const managedMemory = readMemoryWriterGuard(getDataHome()).readOnly;
   const exported = [];
   for (const entry of listEntries({ scope: 'portable' })) {
-    if (!existsSync(entry.path)) continue;
+    if ((managedMemory && entry.key === 'userMemory') || !existsSync(entry.path)) continue;
     try {
-      cpSync(entry.path, path.join(targetDir, entry.rel), { recursive: true });
+      copyEntry(entry.path, path.join(targetDir, entry.rel), entry, managedMemory);
       exported.push(entry.key);
     } catch (error) {
       console.warn(`[data-store] export failed for ${entry.key}:`, error?.message ?? error);
@@ -171,12 +285,14 @@ export function importBundle(sourceDir) {
     mkdirSync(runtime, { recursive: true });
     writeFileSync(path.join(runtime, 'bot-access-imported.json'), JSON.stringify({ schemaVersion: 1, importedAt: new Date().toISOString() }));
   }
+  const managedMemory = [home, sourceDir].some((root) => readMemoryWriterGuard(root).readOnly)
+    || existsSync(path.join(sourceDir, 'memory-compat-report.json'));
   const imported = [];
   for (const entry of listEntries({ scope: 'portable' })) {
     const from = path.join(sourceDir, entry.rel);
-    if (!existsSync(from)) continue;
+    if ((managedMemory && entry.key === 'userMemory') || !existsSync(from)) continue;
     try {
-      cpSync(from, path.join(home, entry.rel), { recursive: true, force: true });
+      copyEntry(from, path.join(home, entry.rel), entry, managedMemory);
       imported.push(entry.key);
     } catch (error) {
       console.warn(`[data-store] import failed for ${entry.key}:`, error?.message ?? error);

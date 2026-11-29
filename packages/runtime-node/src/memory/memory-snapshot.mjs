@@ -10,6 +10,7 @@ import {
   readFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { getDataHome, readMemoryWriterGuard } from '../data-store.mjs';
 
 import { createMemoryStore, isEffectiveMemory, isMemoryWorkspaceId } from './memory-store.mjs';
 
@@ -78,6 +79,8 @@ function readLines(file) {
  */
 export function createSnapshot(workspaceId, options = {}) {
   if (!isMemoryWorkspaceId(workspaceId)) return fail('invalid_workspace');
+  const guard = readMemoryWriterGuard(options.rootDir || getDataHome());
+  if (guard.readOnly) return fail(guard.code);
   const store = options.store || createMemoryStore(options);
   const now = options.now || (() => new Date());
   const active = store.list({ workspaceId, status: 'active' })

@@ -33,6 +33,7 @@ pub enum Command {
     Version,
     Acp,
     CoreStdio,
+    CoreMemoryWriterFloor,
     CoreDaemon {
         socket: Option<PathBuf>,
         quiet: bool,
@@ -220,6 +221,7 @@ fn parse_core_command(args: &[String]) -> Command {
     };
     match first {
         "--stdio" if args.len() == 1 => Command::CoreStdio,
+        "memory-writer-floor" if args.len() == 1 => Command::CoreMemoryWriterFloor,
         "--daemon" => {
             let mut socket = None;
             let mut quiet = false;

@@ -73,6 +73,7 @@ pub fn create_snapshot(
     data_home: &Path,
     workspace_id: &str,
 ) -> Result<MemorySnapshot, ProjectError> {
+    let _writer = super::migration::legacy_write_guard(data_home)?;
     let file = snapshots_file(data_home, workspace_id)?;
     let store = MemoryStore::new(data_home);
     let at = now_iso();
@@ -115,6 +116,9 @@ pub fn create_snapshot(
 }
 
 pub fn read_snapshots(data_home: &Path, workspace_id: &str) -> Vec<MemorySnapshot> {
+    if !super::migration::legacy_read_allowed(data_home) {
+        return Vec::new();
+    }
     let Ok(file) = snapshots_file(data_home, workspace_id) else {
         return Vec::new();
     };

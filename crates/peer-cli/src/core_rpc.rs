@@ -4,19 +4,36 @@ use peer_core_rpc::{
     CoreServerConfig, DaemonClient, DaemonOptions, DaemonReadyCallback, cleanup_stale_descriptor,
     daemon_descriptor_path, read_daemon_descriptor, serve_daemon, serve_stdio,
 };
+use peer_project_agent::memory::migration::{MemoryRootStatus, memory_root_status};
 use peer_protocol::CliExit;
 use serde_json::json;
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) fn report_memory_guard(data_home: &Path) -> io::Result<()> {
+    let status = memory_root_status(data_home);
+    if !matches!(
+        status,
+        MemoryRootStatus::Legacy | MemoryRootStatus::Published
+    ) {
+        writeln!(
+            io::stderr().lock(),
+            "{}",
+            json!({ "code": status.code(), "readOnly": true })
+        )?;
+    }
+    Ok(())
+}
+
 pub fn run() -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
+    report_memory_guard(&data_home)?;
     let config = CoreServerConfig::new(crate::VERSION.trim(), data_home);
     let outcome = crate::cancellation::run(|cancel| async move {
         let server_cancel = cancel.clone();
@@ -33,6 +50,7 @@ pub fn run() -> io::Result<CliExit> {
 pub fn run_daemon(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
+    report_memory_guard(&data_home)?;
     let config = CoreServerConfig::new(crate::VERSION.trim(), data_home);
     let on_ready: Option<DaemonReadyCallback> = if quiet {
         None
