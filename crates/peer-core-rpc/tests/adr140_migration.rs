@@ -100,12 +100,14 @@ impl Fixture {
     fn full(&self) {
         let mut active = self.item("current", "active", "stated");
         active["pinned"] = true.into();
-        active["expiresAt"] = "2099-09-01T00:00:00.000Z".into();
+        active["expiresAt"] = "2099-09-01T08:00:00+08:00".into();
         active["fileAnchors"] =
             json!([{"path":"module.rs","contentHash":"original-anchor-digest"}]);
         active["topicKey"] = "same-topic".into();
         active["topicValue"] = "when feature flag is enabled".into();
         active["extension"] = json!({"unknown": ["preserved", 42]});
+        let mut expired = self.item("expired", "expired", "stated");
+        expired["expiresAt"] = "2020-09-01".into();
         let mut review = self.item("review", "active", "verified");
         review["topicKey"] = "same-topic".into();
         review["topicValue"] = "when running offline".into();
@@ -118,12 +120,14 @@ impl Fixture {
         quarantined["extension"] = json!({"raw": SECRET});
         let mut spoof = self.item("spoof", "active", "stated");
         spoof["workspaceId"] = "another-owner".into();
+        let mut invalid_expiry = self.item("invalid-expiry", "active", "stated");
+        invalid_expiry["expiresAt"] = "2099-09-31".into();
         write_lines(
             &self.project().join("items.jsonl"),
             &[
                 self.item("lost", "active", "stated"),
                 active,
-                self.item("expired", "expired", "stated"),
+                expired,
                 self.item("conflicted", "conflicted", "stated"),
                 revoked,
                 superseded,
@@ -131,6 +135,7 @@ impl Fixture {
                 quarantined,
                 spoof,
                 self.item("no-evidence", "active", "verified"),
+                invalid_expiry,
             ],
         );
         let mut items = OpenOptions::new()
@@ -275,6 +280,7 @@ fn adr140_g08_full_project_and_global_byte_accounting() {
             SafeStatus::Credential,
             SafeStatus::ScopeMismatch,
             SafeStatus::NeedsReverify,
+            SafeStatus::Unsupported,
             SafeStatus::BadJson,
         ]
     );
@@ -294,15 +300,18 @@ fn adr140_g08_full_project_and_global_byte_accounting() {
     assert_eq!(doc(1).reference, items.lines[1].target_ref.clone().unwrap());
     assert!(doc(1).metadata.pinned);
     assert_eq!(doc(1).metadata.anchors, ["module.rs"]);
+    assert_eq!(doc(1).metadata.status, MemoryStatus::Active);
     assert_eq!(
         doc(1).metadata.expires_at.as_deref(),
-        Some("2099-09-01T00:00:00.000Z")
+        Some("2099-09-01T00:00:00Z")
     );
     assert!(doc(1).body().contains("when feature flag is enabled"));
     assert_eq!(doc(2).metadata.status, MemoryStatus::Archived);
+    assert_eq!(doc(2).metadata.expires_at.as_deref(), Some("2020-09-01"));
     assert_eq!(doc(3).metadata.status, MemoryStatus::Conflicted);
     assert_eq!(doc(6).metadata.status, MemoryStatus::NeedsReverify);
     assert_eq!(doc(9).metadata.status, MemoryStatus::NeedsReverify);
+    assert!(items.lines[10].target_ref.is_none());
     let global = receipt(&governance, &MemoryScopeKey::global(), "items.jsonl");
     assert_eq!(global.lines[0].safe_status, SafeStatus::Active);
     assert_eq!(global.lines[1].safe_status, SafeStatus::NeedsReverify);
@@ -318,6 +327,24 @@ fn adr140_g08_full_project_and_global_byte_accounting() {
                 "credential in {path:?}"
             );
         }
+    }
+}
+
+#[test]
+fn adr140_g08_migrated_handbooks_are_admitted() {
+    let fixture = Fixture::new();
+    fixture.minimum();
+    fixture.migrate();
+    let governance = open_memory_governance(&fixture.root).unwrap();
+    for (scope, binding) in [
+        (fixture.scope(), Some(fixture.binding.as_path())),
+        (MemoryScopeKey::global(), None),
+    ] {
+        let reference = receipt(&governance, &scope, "items.jsonl").guide.unwrap();
+        let markdown = MemoryMarkdown::open(&fixture.root, scope, binding, &governance).unwrap();
+        let document = markdown.admit("MEMORY.md", Some(&reference.id), 0).unwrap();
+        assert_eq!(document.metadata.status, MemoryStatus::Active);
+        assert_eq!(document.reference, reference);
     }
 }
 

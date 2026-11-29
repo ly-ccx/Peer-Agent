@@ -22,7 +22,10 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    Date, OffsetDateTime, UtcOffset,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 
 const ITEMS: &str = "items.jsonl";
 const GUIDE: &str = "MEMORY.md";
@@ -455,7 +458,7 @@ impl<'a> Inventory<'a> {
                     MemoryKind::Preference
                 },
                 trust: MemoryTrust::Stated,
-                status: MemoryStatus::NeedsReverify,
+                status: MemoryStatus::Active,
                 pinned: false,
                 updated_at: format.updated_at.clone(),
                 expires_at: None,
@@ -865,6 +868,14 @@ fn classify_item(item: &MemoryItem, scope: &MemoryScopeKey) -> SafeStatus {
     }
 }
 
+fn normalized_timestamp(value: &str) -> Option<String> {
+    OffsetDateTime::parse(value, &Rfc3339)
+        .ok()?
+        .checked_to_offset(UtcOffset::UTC)?
+        .format(&Rfc3339)
+        .ok()
+}
+
 fn topic(item: &MemoryItem, status: SafeStatus) -> Option<(String, MemoryFrontmatter, String)> {
     let kind: MemoryKind = serde_json::from_value(Value::String(item.kind.clone())).ok()?;
     let trust: MemoryTrust = serde_json::from_value(Value::String(item.trust.clone())).ok()?;
@@ -875,11 +886,15 @@ fn topic(item: &MemoryItem, status: SafeStatus) -> Option<(String, MemoryFrontma
         SafeStatus::NeedsReverify => MemoryStatus::NeedsReverify,
         _ => return None,
     };
-    let updated_at = OffsetDateTime::parse(&item.updated_at, &Rfc3339)
-        .ok()?
-        .to_offset(time::UtcOffset::UTC)
-        .format(&Rfc3339)
-        .ok()?;
+    let updated_at = normalized_timestamp(&item.updated_at)?;
+    let expires_at = match item.expires_at.as_deref() {
+        // Civil dates preserve their date-only expiration semantics.
+        Some(value) if value.len() == 10 && Date::parse(value, &Iso8601::DATE).is_ok() => {
+            Some(value.to_owned())
+        }
+        Some(value) => Some(normalized_timestamp(value)?),
+        None => None,
+    };
     let topic = item.topic_key.as_deref().unwrap_or(kind.as_str());
     let slug: String = topic
         .chars()
@@ -916,7 +931,7 @@ fn topic(item: &MemoryItem, status: SafeStatus) -> Option<(String, MemoryFrontma
         status,
         pinned: item.pinned,
         updated_at,
-        expires_at: item.expires_at.clone(),
+        expires_at,
         anchors,
     };
     // The exact original conditions, version ancestry and extension data are

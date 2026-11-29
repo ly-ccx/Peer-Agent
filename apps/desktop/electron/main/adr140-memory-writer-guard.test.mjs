@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 
 import { DATA_STORE_ENTRIES, exportBundle, importBundle, readMemoryWriterGuard } from '@peer-agent/runtime-node/data-store';
@@ -37,6 +39,8 @@ test('ADR 140 rejects an old binary and forces Native over every legacy selector
   const client = createPeerCoreClient({
     dataHome: home,
     binaryPath: 'old-fixture',
+    transport: 'daemon',
+    fallbackToStdio: true,
     spawnImpl() {
       assert.fail('old binary was not allowed to start against the selected home');
     },
@@ -50,6 +54,65 @@ test('ADR 140 rejects an old binary and forces Native over every legacy selector
   });
   await assert.rejects(client.start(), { code: 'memory_writer_floor_unsupported', readOnly: true });
   assert.equal(calls, 1);
+  assert.equal(client.status().state, 'exited');
+});
+
+test('ADR 140 rejects a live old daemon without starting a new Core', async (t) => {
+  const { temp, home, write } = fixture(t);
+  const endpoint = process.platform === 'win32'
+    ? `\\\\.\\pipe\\adr140-${randomUUID()}`
+    : path.join(temp, 'c');
+  const authToken = randomUUID();
+  write(home, 'core-daemon.json', { version: 1, endpoint, authToken, pid: process.pid });
+
+  const requests = [];
+  let connection;
+  const server = net.createServer((socket) => {
+    connection = socket;
+    const lines = createInterface({ input: socket });
+    lines.on('line', (line) => {
+      const request = JSON.parse(line);
+      requests.push(request);
+      const reply = {
+        jsonrpc: '2.0',
+        id: request.id,
+        result: { protocolVersion: 1, server: { version: '0.1.0-rc.46' }, pid: process.pid },
+      };
+      socket.write(`${JSON.stringify(reply)}\n`);
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(endpoint, resolve);
+  });
+  t.after(async () => {
+    connection?.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const spawns = [];
+  const client = createPeerCoreClient({
+    dataHome: home,
+    binaryPath: 'v16-fixture',
+    transport: 'daemon',
+    fallbackToStdio: true,
+    spawnSyncImpl: () => ({ status: 0, stdout: '16\n' }),
+    spawnImpl(_binary, args) {
+      spawns.push(args);
+      throw new Error('unexpected Core launch');
+    },
+    logger: {},
+  });
+  t.after(() => client.dispose());
+
+  const error = await client.start().catch((failure) => failure);
+  assert.deepEqual(spawns, []);
+  assert.equal(error.code, 'memory_writer_floor_unsupported');
+  assert.equal(error.readOnly, true);
+  assert.equal(client.status().state, 'exited');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'core.initialize');
+  assert.equal(requests[0].params.authToken, authToken);
 });
 
 test('ADR 140 reports actual legacy drift and partial or future formats', (t) => {

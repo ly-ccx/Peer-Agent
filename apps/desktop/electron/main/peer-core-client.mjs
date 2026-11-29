@@ -827,7 +827,8 @@ export function createPeerCoreClient(options = {}) {
       try {
         return await connectToDaemonDescriptor(existingDescriptor, generation, { owned: false });
       } catch (err) {
-        if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
+        if (err?.code === 'memory_writer_floor_unsupported'
+          || state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
           throw err;
         }
         logger?.info?.('[peer-core] stale daemon descriptor detected, spawning fresh daemon:', err?.message || err);
@@ -852,7 +853,8 @@ export function createPeerCoreClient(options = {}) {
       try {
         return await spawnDaemonAndInitialize();
       } catch (daemonErr) {
-        if (state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
+        if (daemonErr?.code === 'memory_writer_floor_unsupported'
+          || state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
           if (state !== 'disposing' && state !== 'disposed') {
             state = 'exited';
           }
