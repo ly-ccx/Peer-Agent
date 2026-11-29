@@ -207,6 +207,16 @@ jobs:
       - name: Run Windows cross-platform integration tests
         run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared
 
+      - name: Test Markdown memory transactions on Windows MSVC
+        shell: pwsh
+        run: |
+          $memoryQa = Join-Path $env:RUNNER_TEMP ("adr140-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $memoryQa | Out-Null
+          $env:PEER_AGENT_HOME = Join-Path $memoryQa "home"
+          cargo test --locked -p peer-store --features test-fixtures --test memory_markdown
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-protocol --test memory_wire
+
       - name: Smoke test peer-native.exe
         shell: pwsh
         run: |

@@ -218,3 +218,6 @@ fn valid_id(id: &str, workspace: bool) -> bool {
                 || workspace && matches!(c, b'.' | b':')
         })
 }
+
+pub mod memory_governance;
+pub mod memory_markdown;

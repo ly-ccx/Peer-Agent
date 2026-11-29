@@ -2101,7 +2101,9 @@ name = "peer-store"
 version = "0.1.0-rc.46"
 dependencies = [
  "fs2",
+ "hmac",
  "peer-protocol",
+ "regex",
  "rusqlite",
  "rustix",
  "same-file",

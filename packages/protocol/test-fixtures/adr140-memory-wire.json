@@ -1,0 +1,48 @@
+{
+  "scopes": ["global", "project:workspace-01"],
+  "kinds": ["fact", "decision", "procedure", "responsibility", "preference"],
+  "trustLevels": ["stated", "verified", "inferred"],
+  "statuses": ["active", "needs_reverify", "conflicted", "quarantined", "archived"],
+  "sourceKinds": ["unknown", "user_message_span", "local_user_edit", "independent_verification", "workspace_file", "web", "attachment", "mcp", "model"],
+  "errorCodes": ["parse_warning", "quarantined", "revision_conflict", "commit_unknown", "memory_governance_unavailable", "invalid_scope", "path_escape", "duplicate_id", "memory_disabled", "invalid_id", "invalid_revision", "needs_reverify", "not_eligible", "missing_id", "not_found", "cancelled", "revoked", "purged", "storage_unavailable"],
+  "reference": {
+    "scopeKey": "project:workspace-01",
+    "id": "topic-01",
+    "revision": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  },
+  "provenance": {
+    "sourceKind": "model",
+    "sources": ["attachment:brief", "workspace:file"],
+    "taintSet": ["workspace_file", "attachment", "model"],
+    "refs": [
+      {
+        "scopeKey": "project:workspace-01",
+        "id": "topic-01",
+        "revision": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      }
+    ]
+  },
+  "receipt": {
+    "mutationId": "batch-1",
+    "scopeKey": "project:workspace-01",
+    "id": "topic-01",
+    "revision": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "previousRevision": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "status": "conflict",
+    "code": "revision_conflict"
+  },
+  "newFileReceipt": {
+    "mutationId": "op-2",
+    "scopeKey": "global",
+    "id": "preference-01",
+    "revision": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "status": "committed"
+  },
+  "health": {
+    "scopeKey": "global",
+    "code": "parse_warning",
+    "line": 3,
+    "column": 1,
+    "reason": "duplicate_key"
+  }
+}

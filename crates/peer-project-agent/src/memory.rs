@@ -16,7 +16,6 @@ pub mod snapshot;
 
 use crate::{ProjectError, is_valid_workspace_id, now_iso, parse_iso_ms};
 use peer_store::DirectoryLock;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -24,7 +23,6 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::Duration,
 };
 
@@ -111,30 +109,7 @@ fn default_confirmed_count() -> u32 {
     1
 }
 
-/// Union of protocol secret patterns and shell redaction rules (`memory-redaction.mjs`).
-/// Any match rejects the entire memory write rather than saving redacted text.
-pub fn memory_secret_reason(value: &str) -> Option<&'static str> {
-    if value.is_empty() {
-        return None;
-    }
-    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-    let patterns = PATTERNS.get_or_init(|| {
-        [
-            r"(?i)sk-[A-Za-z0-9]{8,}|api[_-]?key\s*[:=]|bearer\s+[A-Za-z0-9._-]{8,}",
-            r"AKIA[0-9A-Z]{16}",
-            r"sk-[A-Za-z0-9_-]{20,}",
-            r"(?i)Bearer\s+[A-Za-z0-9._-]+",
-            r"(?i)[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY)=[^\s]+",
-        ]
-        .iter()
-        .map(|p| Regex::new(p).expect("compiled secret regex"))
-        .collect()
-    });
-    patterns
-        .iter()
-        .any(|re| re.is_match(value))
-        .then_some("sensitive")
-}
+pub use peer_store::memory_markdown::legacy_memory_secret_reason as memory_secret_reason;
 
 /// Matches `isEffectiveMemory` in `packages/runtime-node/src/memory/memory-store.mjs`.
 pub fn is_effective_memory(item: &MemoryItem, at_ms: i64) -> bool {

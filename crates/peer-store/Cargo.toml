@@ -29,6 +29,8 @@ name = "model-config-conformance"
 required-features = ["test-fixtures"]
 
 [dependencies]
+hmac = "=0.12.1"
+regex = "1"
 peer-protocol = { path = "../peer-protocol" }
 serde.workspace = true
 serde_json.workspace = true
