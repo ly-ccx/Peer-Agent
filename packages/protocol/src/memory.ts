@@ -8,7 +8,69 @@ export type MemoryKind = 'fact' | 'preference' | 'decision' | 'procedure' | 'res
 
 export type MemoryTrust = 'verified' | 'stated' | 'inferred';
 
-export type MemoryStatus = 'active' | 'forgotten' | 'expired' | 'conflicted';
+export type MemoryStatus = 'active' | 'needs_reverify' | 'conflicted' | 'quarantined' | 'archived';
+export type LegacyMemoryStatus = Extract<MemoryStatus, 'active' | 'conflicted'> | 'forgotten' | 'expired';
+
+export type MemoryScopeKey = 'global' | `project:${string}`;
+export type MemoryRevision = string;
+
+export function isMemoryScopeKey(value: unknown): value is MemoryScopeKey {
+  if (value === 'global') return true;
+  if (typeof value !== 'string' || !value.startsWith('project:')) return false;
+  const workspace = value.slice('project:'.length);
+  return /^[a-z0-9][a-z0-9_.-]{0,127}$(?![\s\S])/i.test(workspace) && !workspace.endsWith('.') &&
+    !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(workspace);
+}
+
+export function isMemoryRevision(value: unknown): value is MemoryRevision {
+  return typeof value === 'string' && /^[a-f0-9]{64}$(?![\s\S])/.test(value);
+}
+
+export interface MemoryRef {
+  readonly scopeKey: MemoryScopeKey;
+  readonly id: string;
+  readonly revision: MemoryRevision;
+}
+
+export type MemorySourceKind =
+  | 'user_message_span' | 'local_user_edit' | 'independent_verification' | 'workspace_file'
+  | 'web' | 'attachment' | 'mcp' | 'model' | 'unknown';
+
+export interface MemoryProvenance {
+  readonly sourceKind: MemorySourceKind;
+  readonly sources: readonly string[];
+  readonly taintSet: readonly MemorySourceKind[];
+  readonly refs: readonly MemoryRef[];
+}
+
+export type MemoryErrorCode =
+  | 'parse_warning' | 'quarantined' | 'revision_conflict' | 'commit_unknown'
+  | 'memory_governance_unavailable' | 'invalid_scope' | 'path_escape' | 'duplicate_id'
+  | 'memory_disabled' | 'invalid_id' | 'invalid_revision' | 'needs_reverify'
+  | 'not_eligible' | 'missing_id' | 'not_found' | 'cancelled' | 'revoked' | 'purged'
+  | 'storage_unavailable';
+
+export type MemoryMutationStatus = 'prepared' | 'committed' | 'conflict' | 'blocked';
+
+export interface MemoryMutationReceipt {
+  readonly mutationId: string;
+  readonly scopeKey: MemoryScopeKey;
+  readonly id: string;
+  readonly revision?: MemoryRevision;
+  readonly previousRevision?: MemoryRevision;
+  readonly status: MemoryMutationStatus;
+  readonly code?: MemoryErrorCode;
+  readonly reason?: string;
+}
+
+export interface MemoryHealth {
+  readonly scopeKey: MemoryScopeKey;
+  readonly code: MemoryErrorCode;
+  readonly line?: number;
+  readonly column?: number;
+  readonly reason?: string;
+}
+
 
 export interface MemoryValidityFields {
   readonly expiresAt?: string;
@@ -30,7 +92,7 @@ export interface MemoryItem extends MemoryValidityFields {
   readonly trust: MemoryTrust;
   readonly sourceRefs: readonly string[];
   readonly pinned: boolean;
-  readonly status: MemoryStatus;
+  readonly status: LegacyMemoryStatus;
   readonly confirmedCount: number;
   readonly createdAt: string;
   readonly lastUsedAt?: string;
@@ -65,7 +127,7 @@ export interface ProjectMemoryRecord extends MemoryValidityFields {
   readonly trust: MemoryTrust;
   readonly sourceRefs: readonly string[];
   readonly pinned: boolean;
-  readonly status: MemoryStatus;
+  readonly status: LegacyMemoryStatus;
   readonly confirmedCount: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -84,7 +146,7 @@ export interface ProjectMemoryListRequest {
   readonly workspaceId: string;
   readonly kind?: MemoryKind;
   readonly trust?: MemoryTrust;
-  readonly status?: MemoryStatus;
+  readonly status?: LegacyMemoryStatus;
   readonly ids?: readonly string[];
 }
 
