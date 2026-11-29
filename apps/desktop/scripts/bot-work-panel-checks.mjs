@@ -25,7 +25,7 @@ export async function taskEntry(page, session, { source = 'board' } = {}) {
     return page.locator('.bot-touchbar-tray .bot-tray-row').filter({ has: page.getByText(session.title, { exact: true }) });
   }
   await openWorkPanel(page);
-  return page.locator('.bot-work-panel .bot-work-panel-session.is-task')
+  return page.locator('.bot-work-panel .bot-work-panel-session[data-session-id]')
     .filter({ has: page.getByText(session.title, { exact: true }) });
 }
 
@@ -87,7 +87,7 @@ export async function checkWorkPanelLayout({ page, report, captureDirectory }) {
 
 /** Independent task rows navigate by session identity instead of impersonating a task group. */
 export async function checkParallelPanelTasks({ page, until, report, captureDirectory, change, initial }) {
-  const panel = page.locator('.bot-work-panel'), rows = panel.locator('.bot-work-panel-session.is-task');
+  const panel = page.locator('.bot-work-panel'), rows = panel.locator('.bot-work-panel-session[data-session-id]');
   const parallel = { ...initial.sessions[0], sessionId: 'rc-independent-work', title: '三处界面改动一起提交到当前分支',
     origin: { ...initial.sessions[0].origin, anchorMessageId: 'rc-message-9498' } };
   const viewport = page.viewportSize(), theme = await page.evaluate(() => document.documentElement.dataset.theme);

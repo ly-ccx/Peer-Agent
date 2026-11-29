@@ -24,6 +24,47 @@ export function workPanelActivity(rows: readonly ConversationDisplayRow[]): Proj
 }
 
 export const WORK_PANEL_LANES = ['needsYou', 'doing', 'todo', 'delivered'] as const;
+export const WORK_PANEL_DELIVERY_PREVIEW = 5;
+
+/** Delivery is a chronological feed: count individual rows, not parent trees. */
+export function workPanelDeliveryPreview(nodes: readonly WorkPanelNode[], expanded: boolean) {
+  const flatten = (items: readonly WorkPanelNode[]): WorkPanelNode[] =>
+    items.flatMap(node => [{ ...node, children: [] }, ...flatten(node.children)]);
+  const ordered = flatten(nodes).sort((a, b) => deliveryTime(b) - deliveryTime(a));
+  return { rows: expanded ? ordered : ordered.slice(0, WORK_PANEL_DELIVERY_PREVIEW),
+    remaining: Math.max(0, ordered.length - WORK_PANEL_DELIVERY_PREVIEW) };
+}
+
+function deliveryTime(node: WorkPanelNode): number {
+  return node.kind === 'session' ? Date.parse(workPanelSessionTime(node.session)) || 0 : 0;
+}
+
+export function workPanelInteractiveRefs(messages: readonly BotChatMessage[]): string[] {
+  return [...new Set([...messages].reverse().flatMap(message => message.meta?.evidenceRefs ?? [])
+    .filter(ref => ref.startsWith('interactive-result://')))];
+}
+
+export function workPanelSessionTime(session: DrawerSession): string {
+  return session.endedAt || session.startedAt || session.spawnedAt;
+}
+
+export function workPanelRelativeTime(value: string, now: number, isZh: boolean): string {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return '';
+  const minutes = Math.max(0, Math.floor((now - timestamp) / 60_000));
+  if (minutes < 1) return isZh ? '刚刚' : 'Now';
+  if (minutes < 60) return isZh ? `${minutes} 分钟` : `${minutes}m`;
+  if (minutes < 1440) return isZh ? `${Math.floor(minutes / 60)} 小时` : `${Math.floor(minutes / 60)}h`;
+  return isZh ? `${Math.floor(minutes / 1440)} 天` : `${Math.floor(minutes / 1440)}d`;
+}
+
+export function workPanelRowTone(session: DrawerSession, lane: WorkPanelLane) {
+  if (session.status === 'failed' || session.verification?.outcome === 'failed') return 'failed';
+  if (session.status === 'cancelled' || session.status === 'superseded') return 'cancelled';
+  if (lane === 'needsYou') return 'attention';
+  if (lane === 'delivered') return 'delivered';
+  return session.status === 'queued' ? 'queued' : 'running';
+}
 export type WorkPanelLane = typeof WORK_PANEL_LANES[number];
 
 interface WorkPanelGrant {
@@ -75,11 +116,12 @@ export function workPanelNeedsUser(session: DrawerSession): boolean {
 
 function sessionLane(session: DrawerSession): WorkPanelLane | undefined {
   const { status, followUp } = session;
-  if (followUp?.reason === 'obligation_indexed' || status === 'cancelled' || status === 'superseded') return;
+  if (followUp?.reason === 'obligation_indexed' || status === 'superseded') return;
+  if (status === 'cancelled') return 'delivered';
   if (followUp?.inCurrentList !== false && (workPanelNeedsUser(session)
     || ['verification_failed', 'technical_block', 'local_persistence_failed', 'execution_failed'].some(reason => reason === followUp?.reason)
     || status === 'failed')) return 'needsYou';
-  if (status === 'accepted' || status === 'result_ready') return 'delivered';
+  if (status === 'accepted' || status === 'result_ready' || status === 'failed') return 'delivered';
   if (followUp?.inCurrentList === false) return;
   if (status === 'queued') return 'todo';
   if (followUp?.inCurrentList || ['starting', 'running', 'waiting_user', 'waiting_agent', 'stopping', 'awaiting_outcome', 'verifying'].includes(status)) return 'doing';
@@ -99,14 +141,11 @@ export function workPanelGroups(index: BotWorkIndex, objectives: readonly Projec
   const covered = new Set(grants.flatMap(grant => grant.items.map(item => item.sessionId)));
   const linkedObjectives = new Set<string>();
   const sessions = index.available ? [...index.byId.values()] : [];
-  // The archive remains available separately; cap only terminal rows, not active or blocked work.
-  let recentDeliveries = 0;
   for (const session of sessions) {
     const sessionCards = cardsBySession.get(session.sessionId) ?? [];
     const lane = sessionCards.length ? 'needsYou' : sessionLane(session);
     if (!lane || covered.has(session.sessionId)) continue;
     for (const card of sessionCards) embeddedCards.add(card.id);
-    if (lane === 'delivered' && recentDeliveries++ >= 8) continue;
     if (session.objectiveId && lane !== 'delivered') linkedObjectives.add(session.objectiveId);
     const parent = session.parentSessionId && session.parentSessionId !== session.sessionId
       ? index.byId.get(session.parentSessionId) : undefined;

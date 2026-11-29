@@ -34,7 +34,7 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
     controls: `${idPrefix}-content`,
     icon: <PeerIcon name={tabIconForKind(item.kind)} size={14} />,
   }));
-  if (workbench.activeTab === 'launcher' || items.length === 0) {
+  if (workspace?.effectiveTab === 'launcher' || items.length === 0) {
     items.push({
       id: LAUNCHER_TAB,
       label: isZh ? '新标签页' : 'New tab',
@@ -44,10 +44,10 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
     });
   }
   return <header className="resource-workspace-header">
-    {workspace?.detailActive ? <div className="resource-detail-heading">
+    {workspace?.detailActive && workspace.detail ? <div className="resource-detail-heading">
       <button className="ui-button" type="button" onClick={workspace.returnToResources}
         aria-label={isZh ? '返回资源' : 'Return to resources'} title={isZh ? '返回资源' : 'Return to resources'}><PeerIcon name="back" size={16} /></button>
-      <span>{workspace.detail?.title || (isZh ? '详情' : 'Details')}</span>
+      <span>{workspace.detail.title}</span>
     </div> : <ResourceTabStrip ensureActiveVisible idPrefix={idPrefix} ariaLabel={isZh ? '资源标签' : 'Resource tabs'} items={items}
       activeId={presentation.active} closeLabel={isZh ? '关闭标签' : 'Close tab'}
       onActivate={presentation.activate} onClose={key => {

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { WorkbenchTabId } from './workbenchTabState';
 import { sameResourceDetail, type ResourceDetailDescriptor, type ResourceDetailRef } from './resourceDetailState';
 
@@ -19,15 +19,23 @@ export function useResourceDetails(ports: {
   if (ports.activeTab !== 'details') lastResource.current = ports.activeTab;
   const current = detail?.target.workspaceId === ports.workspaceId ? detail : null;
   const currentRef = useRef(current); currentRef.current = current;
-  const detailActive = ports.activeTab === 'details';
+  const detailActive = ports.ready && ports.activeTab === 'details' && !!current;
+  const effectiveTab = ports.activeTab === 'details' && !detailActive ? 'launcher' : ports.activeTab;
+  useLayoutEffect(() => {
+    if (effectiveTab !== ports.activeTab) ports.setTab(effectiveTab);
+  }, [effectiveTab, ports.activeTab, ports.setTab]);
   const registerDetail = useCallback((next: ResourceDetailDescriptor) => {
     if (next.target.workspaceId !== latest.current.workspaceId) return;
     setDetail(previous => sameResourceDetail(previous?.target, next.target) && previous?.title === next.title ? previous : next);
   }, []);
-  const showDetails = useCallback(() => {
-    if (!latest.current.ready) return;
+  const showDetails = useCallback((next?: ResourceDetailDescriptor) => {
+    const owner = latest.current.workspaceId;
+    if (!latest.current.ready || !owner || !(next ?? currentRef.current)
+      || (next ?? currentRef.current)?.target.workspaceId !== owner) return;
+    if (next) registerDetail(next);
     setOrigin(null); latest.current.setTab('details'); latest.current.reveal();
-  }, []);
+  }, [registerDetail]);
+  const returnToDetail = useCallback(() => showDetails(), [showDetails]);
   const clearDetail = useCallback(() => {
     setDetail(null); setOrigin(null);
     if (latest.current.activeTab === 'details') latest.current.setTab(lastResource.current);
@@ -41,8 +49,8 @@ export function useResourceDetails(ports: {
     latest.current.setTab(lastResource.current); latest.current.reveal();
   }, []);
   const canReturn = !!current && sameResourceDetail(origin, current.target) && origin?.workspaceId === ports.workspaceId;
-  return { detailTarget: target, bindDetailTarget, detail: current, detailActive,
+  return { detailTarget: target, bindDetailTarget, detail: current, detailActive, effectiveTab,
     detailsVisible: ports.ready && ports.visible && detailActive, registerDetail, clearDetail, showDetails, rememberDetailSource, returnToResources,
     returnDetail: canReturn ? origin : null,
-    returnToDetail: showDetails };
+    returnToDetail };
 }

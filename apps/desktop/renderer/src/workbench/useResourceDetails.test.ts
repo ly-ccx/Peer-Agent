@@ -13,6 +13,7 @@ function harness() {
     useState(value: any) { const i = index++; if (!(i in slots)) slots[i] = value;
       return [slots[i], (next: any) => { slots[i] = typeof next === 'function' ? next(slots[i]) : next; }]; },
     useCallback: (value: any) => value,
+    useLayoutEffect: (effect: () => void) => effect(),
   };
   runInNewContext(ts.transpileModule(readFileSync(new URL('./useResourceDetails.ts', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS },
@@ -49,6 +50,19 @@ test('unready or hidden presentation cannot reopen another source or capture an 
   h.setReady(true); ui = h.render(); ui.registerDetail({ target: { workspaceId: 'A', kind: 'bot' }, title: 'Bot' });
   ui = h.render(); ui.showDetails(); h.setVisible(false); ui = h.render(); assert.equal(ui.detailsVisible, false);
   ui.rememberDetailSource(); h.setTab('documents'); assert.equal(h.render().returnDetail, null);
+});
+
+test('a stale details tab without a current descriptor falls back to launcher before paint', () => {
+  const h = harness();
+  h.setTab('details');
+  const ui = h.render();
+  assert.equal(ui.effectiveTab, 'launcher');
+  assert.equal(ui.detailActive, false);
+  assert.equal(ui.detailsVisible, false);
+  assert.equal(h.getTab(), 'launcher');
+  ui.showDetails({ target: { workspaceId: 'B', kind: 'bot' }, title: 'Other Bot' });
+  ui.showDetails();
+  assert.equal(h.reveals(), 0);
 });
 
 test('returning to Bot settings clears only inspection and restores the retained resource without reopening it', () => {

@@ -15,6 +15,8 @@ const gitConfigEnv = {
   XDG_CONFIG_HOME: home,
   GIT_CONFIG_GLOBAL: devNull,
   GIT_CONFIG_NOSYSTEM: '1',
+  // A fixture under the repository's TMPDIR must not discover its enclosing worktree.
+  GIT_CEILING_DIRECTORIES: realpathSync(tmpdir()),
 };
 const fixtureGitEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name))),

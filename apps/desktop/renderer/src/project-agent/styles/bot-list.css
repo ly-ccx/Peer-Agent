@@ -663,6 +663,8 @@
 }
 
 .bot-avatar-backdrop {
+  /* SVG percentages resolve against the 64-unit viewBox; the plate is 58 units wide. */
+  rx: calc(var(--ui-radius-avatar) * 0.90625);
   fill: var(--cat-bg-light, var(--chrome-hover));
   stroke: var(--cat-ring-light, var(--chrome-hairline));
 }

@@ -9,6 +9,8 @@ import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import type { WorkPanelGitStatus } from '../gitStatusTypes';
 import * as workPanelState from '../state/botWorkPanelState.ts';
+import { indexBotWork } from '../state/botWorkState.ts';
+import { readDrawerSession } from '../state/drawerState.ts';
 
 function load<T>(file: string, imports: Record<string, unknown> = {}, globals: Record<string, unknown> = {}): T {
   const exports = {};
@@ -60,7 +62,7 @@ test('Git is collapsed by default; refresh is outside details and only live path
   const section = view.BotWorkGitSection(props);
   const html = renderToStaticMarkup(section);
   assert.match(html, /<details><summary>/);
-  assert.match(html, /<summary><svg data-icon="chevronRight"/);
+  assert.match(html, /<summary><svg data-icon="chevronDown"/);
   assert.match(html, /feature\/docs/);
   assert.match(html, /已暂存 1 · 未暂存 2 · 未跟踪 1/);
   assert.match(html, /仅显示前 2 项（共 4 项）/);
@@ -79,31 +81,128 @@ test('Git is collapsed by default; refresh is outside details and only live path
   assert.match(renderToStaticMarkup(view.BotWorkGitSection({ ...props, error: true, loading: true })), /disabled=""/);
 });
 
-test('BotWorkPanel puts the Git disclosure after the matter board and reference folds, with scoped resource navigation', () => {
+const actions = { onOpenTask: noop, onOpenBlocker: noop, onOpenCard: noop, onOpenGrant: noop, onOpenObjective: noop };
+
+function loadPanel(overrides: Record<string, unknown> = {}) {
   let current: Status | undefined = status;
   const opened: unknown[][] = [];
-  const { BotWorkPanel } = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
-    react: { useId: () => 'board', useLayoutEffect: noop, useMemo: (read: () => unknown) => read(),
-      useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'boolean' ? true : value, noop] },
-    'react-dom': {}, '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
+  const react = { useId: () => 'board', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
+    useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] };
+  const panel = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
+    react, 'react-dom': {}, '../../clientApi': {}, '../../ui/resources/useResourceState': {}, './InlineInteractiveReplies': {},
+    '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ owner: { workspaceId: 'bot', path: '/repo/nested' }, ready: true, openReference: (...args: unknown[]) => opened.push(args) }) },
     '../state/botWorkPanelState': workPanelState, '../state/useBotWorkPanelData': { useBotWorkPanelData: () => ({ items: [] }) },
     '../state/useBotWorkPanelObjectives': { useBotWorkPanelObjectives: () => ({ items: [] }) },
     '../state/useBotWorkPanelGitStatus': { useBotWorkPanelGitStatus: () => ({ status: current, loading: false, error: false, reload: noop }) },
-    './BotWorkGitSection': view, './BotWorkSessionRow': {}, './BotWorkMaterials': {}, '../styles/bot-work-panel.css': {},
+    './BotWorkGitSection': view, './BotWorkSessionRow': { BotWorkSessionRow: ({ session }: { session: { sessionId: string } }) =>
+      jsxRuntime.jsx('button', { 'data-session-id': session.sessionId }) }, './BotWorkMaterials': {}, '../styles/bot-work-panel.css': {},
+    ...overrides,
   });
   const props = { workspaceId: 'bot', workIndex: { byId: new Map(), byAnchor: new Map(), available: true }, rows: [], messages: [], recovering: false,
-    headerTarget: null, i18n, botName: 'Bot', avatar: null, onOpenSettings: noop, onOpenHistory: noop, onRefreshWork: async () => {},
-    obligationGrants: [], children: null, onOpenTask: noop, onOpenBlocker: noop, onOpenCard: noop, onOpenGrant: noop, onOpenObjective: noop };
-  const all = elements(BotWorkPanel(props));
-  const disclosures = all.filter(node => node.type === 'details' || node.type === view.BotWorkGitSection);
-  assert.deepEqual(disclosures.map(node => node.type), ['details', 'details', view.BotWorkGitSection]);
-  const git = disclosures.at(-1)!;
+    headerTarget: null, i18n, botName: 'Bot', avatar: null, onOpenAutomations: noop, onOpenHistory: noop, onRefreshWork: async () => {},
+    obligationGrants: [], children: null, ...actions } satisfies Parameters<typeof panel.BotWorkPanel>[0];
+  return { ...panel, props, opened, clearGit: () => { current = undefined; } };
+}
+
+test('BotWorkPanel nests Git inside outputs and retains scoped resource and history navigation', () => {
+  const { BotWorkPanel, props, opened, clearGit } = loadPanel();
+  let history = 0;
+  const all = elements(BotWorkPanel({ ...props, onOpenHistory: () => { history++; } }));
+  const head = all.find(node => node.props.className === 'bot-work-panel-head');
+  assert.ok(head);
+  const headerButtons = elements(head).filter(node => node.type === 'button');
+  assert.deepEqual(headerButtons.map(node => node.props['aria-label']), [i18n.t('projectAgent.workPanel.close')]);
+  const folds = all.filter(node => node.type === 'details');
+  assert.equal(folds.length, 2);
+  const git = elements(folds[0]).find(node => node.type === view.BotWorkGitSection)!;
   (git.props.onOpen as (path: string, kind: string) => void)('report.md#L7', 'file');
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [[{ workspaceId: 'bot', path: 'report.md#L7', kind: 'file' }, { literalPath: true }]]);
-  current = undefined;
+  (all.find(node => String(node.props.className).includes('bot-work-panel-history'))!.props.onClick as () => void)();
+  assert.equal(history, 1);
+  clearGit();
   assert.ok(!elements(BotWorkPanel(props)).some(node => node.type === view.BotWorkGitSection));
+});
+
+test('matter lanes are native disclosures; delivered shows five newest individual rows until expanded', () => {
+  let expanded = false;
+  const { BotWorkMatterList } = loadPanel({ react: {
+    useId: () => 'delivered-rows', useEffect: noop,
+    useState: (value: boolean | (() => number)) => typeof value === 'function' ? [value(), noop]
+      : [expanded, (next: (previous: boolean) => boolean) => { expanded = next(expanded); }],
+  } });
+  const groups = workPanelState.workPanelGroups(indexBotWork([
+    ...Array.from({ length: 7 }, (_, i) => readDrawerSession({ sessionId: `done-${i}`, status: 'accepted',
+      endedAt: `2026-11-26T0${i}:00:00Z`, ...(i === 6 ? { origin: { parentSessionId: 'done-0' } } : {}) })!),
+    readDrawerSession({ sessionId: 'running', status: 'running' })!,
+  ], true));
+  const render = () => BotWorkMatterList({ groups, active: false, showEmpty: true, i18n, actions });
+  const delivery = () => elements(render()).find(node => node.props['data-lane'] === 'delivered')!;
+  for (const lane of ['doing', 'delivered']) {
+    const fold = elements(render()).find(node => node.props['data-lane'] === lane)!;
+    assert.equal(fold.type, 'details');
+    assert.equal(fold.props.open, true);
+    assert.equal(elements(fold)[1]?.type, 'summary');
+  }
+  const ids = () => [...renderToStaticMarkup(delivery()).matchAll(/data-session-id="([^"]+)"/g)].map(match => match[1]);
+  const toggle = () => elements(delivery()).find(node => node.props['aria-controls'] === 'delivered-rows')!;
+  assert.deepEqual(ids(), ['done-6', 'done-5', 'done-4', 'done-3', 'done-2']);
+  assert.equal(toggle().props['aria-expanded'], false);
+  (toggle().props.onClick as () => void)();
+  assert.deepEqual(ids(), ['done-6', 'done-5', 'done-4', 'done-3', 'done-2', 'done-1', 'done-0']);
+  assert.equal(toggle().props['aria-expanded'], true);
+  (toggle().props.onClick as () => void)();
+  assert.equal(ids().length, 5);
+});
+
+test('automation disclosure reads only when active, filters the workspace, and separates data, empty and retry states', async () => {
+  const path = '/repo/nested';
+  const fixture = (workspacePath: string, status: string, name: string) => ({ definition: { workspacePath, status, name, automationId: name } });
+  let entries = [fixture(path, 'active', 'Daily report'), fixture('/other', 'active', 'Unrelated'), fixture(path, 'archived', 'Archived')];
+  let expanded = false, enabled = false, loaded = false, error = false;
+  let value: typeof entries | undefined, retries = 0, opened = 0;
+  let read: () => Promise<typeof entries> = async () => [];
+  const { BotWorkPanel, props } = loadPanel({
+    react: { useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (get: () => unknown) => get(),
+      useRef: (initial: unknown) => ({ current: initial }), useState: (initial: unknown) => [initial === false ? expanded : initial,
+        (next: boolean) => { expanded = next; }] },
+    '../../clientApi': { clientApi: { automationsList: async (args: { workspacePath: string }) => {
+      assert.equal(args.workspacePath, path); return entries;
+    } } },
+    '../../ui/resources/useResourceState': { useResourceRead: (key: string, load: typeof read, active: boolean) => {
+      assert.equal(key, path); read = load; enabled = active;
+      return { value, loaded, error, reload: () => { retries++; } };
+    } },
+  });
+  const view = (active: boolean) => {
+    // Render the actual child via the element produced by the parent; fake only state and IPC boundaries.
+    const panel = BotWorkPanel({ ...props, onOpenAutomations: () => { opened++; } });
+    const section = elements(panel).find(node => node.props.workspacePath === path && 'active' in node.props)!;
+    const component = section.type as (props: Record<string, unknown>) => ReactElement;
+    return component({ ...section.props, active });
+  };
+  const html = () => renderToStaticMarkup(view(true));
+  const fold = view(true) as Node;
+  assert.equal(fold.type, 'details');
+  assert.equal(fold.props.open, undefined);
+  assert.equal(enabled, false);
+  (fold.props.onToggle as (event: unknown) => void)({ currentTarget: { open: true } });
+  view(false); assert.equal(enabled, false);
+  assert.match(html(), /role="status"/); assert.equal(enabled, true);
+  value = await read(); loaded = true;
+  assert.match(html(), /Daily report/);
+  assert.doesNotMatch(html(), /Unrelated|Archived/);
+  entries = []; value = await read();
+  assert.ok(html().includes(i18n.t('projectAgent.workPanel.automationEmpty')));
+  error = true;
+  assert.ok(html().includes(i18n.t('resources.readFailed')));
+  assert.ok(!html().includes(i18n.t('projectAgent.workPanel.automationEmpty')));
+  const errorChild = elements(view(true)).find(node => node.props.message === i18n.t('resources.readFailed'))!;
+  (errorChild.props.retry as () => void)();
+  const openButton = elements(view(true)).find(node => node.props.children === i18n.t('projectAgent.workPanel.openAutomations'))!;
+  (openButton.props.onClick as () => void)();
+  assert.deepEqual([retries, opened], [1, 1]);
 });
 
 test('hook reads only while open and discards old responses on workspace, session, refresh and close transitions', async () => {

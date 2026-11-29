@@ -29,7 +29,7 @@ export function BotWorkGitSection({ status, loading, error, reload, i18n, onOpen
   const refreshLabel = i18n.t('projectAgent.workPanel.gitRefresh');
   return <div className="bot-work-panel-git" aria-busy={loading}>
     <details>
-      <summary><PeerIcon name="chevronRight" size={12} /><span className="bot-work-panel-git-summary">
+      <summary><PeerIcon name="chevronDown" size={12} /><span className="bot-work-panel-git-summary">
         {i18n.t('projectAgent.workPanel.git')}<bdi title={branch}>{branch}</bdi>
         <span>{error ? i18n.t('projectAgent.workPanel.gitUnknown') : gitChangeLabel(status, i18n)}</span>
       </span></summary>

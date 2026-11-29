@@ -11,7 +11,16 @@ import {
   workPanelMaterialSections,
   workPanelMaterials,
   workPanelNeedsUser,
+  workPanelRowTone,
 } from './botWorkPanelState.ts';
+
+test('a recorded failed verification controls the compact row tone', () => {
+  const ready = session('ready', undefined, 'result_ready');
+  const verification = { sessionId: ready.sessionId, outcome: 'failed' as const, checks: [], workerModel: null,
+    verifierModel: null, sameSource: false, reviewAttempts: [], outputs: [] };
+  assert.equal(workPanelRowTone({ ...ready, verification }, 'delivered'), 'failed');
+  assert.equal(workPanelRowTone({ ...ready, verification: { ...verification, outcome: 'passed' } }, 'delivered'), 'delivered');
+});
 
 const session = (sessionId: string, parentSessionId?: string, status = 'running') => readDrawerSession({
   sessionId, planId: `plan-${sessionId}`, title: `Task ${sessionId}`, status,

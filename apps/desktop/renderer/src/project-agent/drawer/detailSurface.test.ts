@@ -89,12 +89,13 @@ test('Bot management never reveals resources; explicit reply inspection reveals 
   let pane = { ready: true, owner: { workspaceId: 'A' }, open: false, detailActive: false,
     registerDetail() {}, showDetails() { reveals++; pane.open = true; pane.detailActive = true; } };
   const effects: (() => void)[] = [];
+  function enqueueEffect(effect: () => void, deps: readonly unknown[]) {
+    const slot = index++, previous = slots[slot];
+    if (!previous || deps.some((value, i) => !Object.is(value, previous[i]))) effects.push(effect);
+    slots[slot] = deps;
+  }
   const hooks = moduleFrom('./useBotDetailWorkspace.ts', {
-    react: { useEffect(effect: () => void, deps: readonly unknown[]) {
-      const slot = index++, previous = slots[slot];
-      if (!previous || deps.some((value, i) => !Object.is(value, previous[i]))) effects.push(effect);
-      slots[slot] = deps;
-    } },
+    react: { useEffect: enqueueEffect, useLayoutEffect: enqueueEffect },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => pane },
     './botDetailReference': { botDetailReference: (workspaceId: string, _memory: unknown, inspect: unknown) => ({ workspaceId, inspect }) },
     '../../workbench/resourceDetailState': { resourceDetailKey: JSON.stringify },
