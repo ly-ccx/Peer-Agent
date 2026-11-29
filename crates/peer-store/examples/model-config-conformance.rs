@@ -1,4 +1,4 @@
-use peer_store::ModelConfigStore;
+use peer_store::{ModelConfigStore, StoreError};
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 fn main() {
@@ -18,6 +18,15 @@ fn main() {
             }
         }
         Some("read") => (),
+        Some("acquire") => store.begin(Duration::ZERO, None).unwrap().finish().unwrap(),
+        Some("abandon-lock") => {
+            let _held = store.begin(Duration::from_secs(1), None).unwrap();
+            std::process::exit(0); // Fixture: crash without running DirectoryLock::drop.
+        }
+        Some("expect-busy") => assert!(matches!(
+            store.begin(Duration::from_millis(30), None),
+            Err(StoreError::LockBusy)
+        )),
         _ => panic!("unknown conformance operation"),
     }
     let result = store.read().unwrap();

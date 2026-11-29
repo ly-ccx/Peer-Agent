@@ -381,7 +381,6 @@ test('working plan drops the whole invalid payload while retaining the session',
   assert.equal(readDrawerSession({ sessionId: 'work' })?.workingPlan, undefined);
 });
 
-
 test('a delayed memory list cannot undo an applied hot-close receipt', async () => {
   type Snapshot = { policyEpoch: number; useMemory: boolean; items: readonly string[] };
   let reply: (value: Snapshot) => void = () => assert.fail('missing request');
@@ -392,4 +391,24 @@ test('a delayed memory list cannot undo an applied hot-close receipt', async () 
   reply({ policyEpoch: 11, useMemory: true, items: ['stale memory'] });
   assert.equal(await pending, false);
   assert.deepEqual(reader.snapshot().value, applied);
+});
+
+test('frozen worker selection carries only the recorded and recognized effort', () => {
+  const read = (worker: unknown) => readDrawerSession({
+    sessionId: 'session', origin: { modelSelection: { worker, verifier: { reasoningEffort: 'max' } } },
+    modelEffort: 'high',
+  })!;
+  const worker = { modelId: 'worker-model', modelProviderId: 'worker-id' };
+  const recorded = read({ ...worker, reasoningEffort: 'xhigh' });
+  assert.equal(recorded.modelLabel, 'worker-model');
+  assert.equal(recorded.modelId, 'worker-model');
+  assert.equal(recorded.modelProviderId, 'worker-id');
+  assert.equal(recorded.modelEffort, 'xhigh');
+  assert.equal(read({ ...worker, reasoningEffort: 'off' }).modelEffort, 'off');
+  for (const legacy of [worker, { ...worker, reasoningEffort: 'unknown' }, { ...worker, reasoningEffort: null }]) {
+    assert.equal(read(legacy).modelLabel, 'worker-model');
+    assert.equal('modelEffort' in read(legacy), false);
+  }
+  assert.equal(read('legacy-model').modelLabel, 'legacy-model');
+  assert.equal(read('legacy-model').modelEffort, undefined);
 });

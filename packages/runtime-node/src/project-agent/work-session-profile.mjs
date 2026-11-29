@@ -1,5 +1,5 @@
 import { executionIdentity } from './session-control-kernel.mjs';
-import { interactiveExcludedCapabilityPrefixes } from '../interactive-results/role-policy.mjs';
+import { interactiveExcludedCapabilityPrefixes, workSessionCapabilityRequirements } from '../interactive-results/role-policy.mjs';
 /**
  * 带 delegationOrigin 的 GoalPlan 是任务。
  * 任务回合使用开任务时冻结的模型；没有快照时由调用方传入 B1-09 的解析结果。
@@ -103,6 +103,7 @@ export function resolveWorkSessionProfile({ plan, kind = 'worker', fallback = nu
   const sessionId = text(origin.sessionId) || text(plan.sessionId) || text(plan.planId);
   const memorySnapshotId = text(origin.memorySnapshotId);
   const planId = text(plan.planId);
+  const requiredCapabilities = workSessionCapabilityRequirements(origin);
   return {
     role: 'work_session',
     agentKind: kind,
@@ -112,6 +113,7 @@ export function resolveWorkSessionProfile({ plan, kind = 'worker', fallback = nu
     ...(workspaceId ? { workspaceId } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(planId ? { planId } : {}),
+    ...(requiredCapabilities.length ? { requiredCapabilities: [...requiredCapabilities] } : {}),
     ...(memorySnapshotId ? { memorySnapshotId } : {}),
     excludeCapabilityPrefixes: [...WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES],
     ...(modelSelection ? { modelSelection } : {}),

@@ -164,6 +164,7 @@ test('actual terminal project host returns fixed report references and attaches 
   const plan = host.plans.createPlan({ title: 'Fixed trial', conversationId: child.id, status: 'executing',
     tasks: [{ taskId: 'trial', title: 'Fixed trial', status: 'pending' }, { taskId: 'remaining', title: 'Remaining analysis', status: 'pending' }],
     delegationOrigin: { workspaceId: f.workspaceId, parentConversationId: f.conversationId, sessionId: 'fixed-session', phase: 'running',
+      capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: new Date().toISOString() },
       anchorMessageId: 'fixed-anchor', inputId: 'fixed-input', modelSelection: { worker: selection, explorer: selection, verifier: selection, resolvedAt: new Date().toISOString() } } } as never);
   const published = await host.interactive.provider.executeCapability({ call: { toolCallId: 'fixed-publication', capabilityId: 'local.interactive.publish', arguments: {
     publication: { kind: 'create' }, title: 'Fixed terminal trial', textFallback: 'Unverified saved model trial.', program: 'root=Metric("Value",2)', inputs: [],
@@ -183,7 +184,8 @@ test('actual terminal project host returns fixed report references and attaches 
     cleanups.push(() => { if (child.exitCode === null) child.kill(); });
     return Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   };
-  const cli = run('show-fixed-result', prompt);
+  // The first reply crosses two processes and includes cold host recovery.
+  const cli = run('show-fixed-result', prompt, 15_000);
   for (let attempt = 0; attempt < 80 && !host.inputs.findSubmission(f.workspaceId, 'show-fixed-result'); attempt++) await Bun.sleep(25);
   expect(host.inputs.findSubmission(f.workspaceId, 'show-fixed-result')?.text).toBe(prompt);
   await host.tick();
@@ -211,7 +213,7 @@ test('actual terminal project host returns fixed report references and attaches 
   expect(rounds).toBe(2); expect((reply as any).meta.evidenceRefs).toEqual([fixed]);
   expect((host.supervisor.get({ sessionId: 'fixed-session', detail: 'report' }) as any).report.evidenceRefs).toEqual([fixed]);
   expect((reply as any).marks.some((mark: any) => mark.outcome === 'passed')).toBe(false);
-});
+}, 25_000);
 
 test('terminal plan approval is durable before admission and replays only an awaiting plan', async () => {
   const f = fixture(), host = start(f, async () => ({ ok: true, text: 'ready' }));

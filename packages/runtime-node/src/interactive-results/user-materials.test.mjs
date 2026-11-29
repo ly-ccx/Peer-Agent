@@ -26,6 +26,7 @@ test('canonical inline uploads produce scoped version references and immutable p
   const model = { providerId: 'test', modelId: 'test', modelProviderId: 'test', family: 'test' };
   const plan = plans.createPlan({ planId: 'plan-a', conversationId: child.id, title: 'Compare uploaded estimates', tasks: [], delegationOrigin: {
     workspaceId: 'bot-a', parentConversationId: parent.id, sessionId: 'session-a', readOnly: true, phase: 'running', anchorMessageId: 'anchor-a', inputId: 'input-a',
+    capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' },
     modelSelection: { worker: model, explorer: model, verifier: model, source: { worker: 'global' }, resolvedAt: '2026-11-03T00:00:00Z' } } });
   let dataLevel = 'D4_regulated';
   const runtime = createInteractiveRuntime({ rootDir: path.join(root, 'runtime'), goalPlanStore: plans, conversationStore: conversations,
@@ -123,7 +124,8 @@ test('canonical inline uploads produce scoped version references and immutable p
 
 test('missing observation time, unsupported upload types and forged source kinds are not advertised as canonical materials', () => {
   const plan = { planId: 'p', conversationId: 'child', createdAt: '2026-11-03T00:00:00Z', delegationOrigin: {
-    workspaceId: 'bot', parentConversationId: 'parent', sessionId: 's', phase: 'running' } };
+    workspaceId: 'bot', parentConversationId: 'parent', sessionId: 's', phase: 'running',
+    capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' } } };
   const original = { id: 'u', role: 'user', attachments: [{ id: 'a', kind: 'text', sourceKind: 'user_upload', text: 'text', size: 4 }] };
   let message = original;
   const runtime = createInteractiveRuntime({ goalPlanStore: { getPlan: () => plan }, conversationStore: {

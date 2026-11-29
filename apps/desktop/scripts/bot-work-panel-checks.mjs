@@ -111,7 +111,7 @@ export async function checkParallelPanelTasks({ page, until, report, captureDire
       await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `parallel-work-${width}-${appearance}.png`) });
       for (const session of [initial.sessions[0], parallel]) {
         await rows.filter({ has: page.getByText(session.title, { exact: true }) }).click();
-        await workspace.getByRole('heading', { name: session.title, exact: true }).waitFor();
+        await page.locator('.bot-main-head').getByRole('heading', { name: session.title, exact: true }).waitFor();
         await openTaskInspector(page);
         await inspector.getByRole('tab', { name: '边界与信息', exact: true }).click();
         await inspector.getByText(session.sessionId, { exact: true }).waitFor();

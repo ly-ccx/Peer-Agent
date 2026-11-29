@@ -1426,26 +1426,54 @@ impl<'a> BotShellState<'a> {
         if self.active_workers.contains_key(&session_id) {
             return;
         }
-        let worker_resolved = match self
-            .resolve_role_selection("session_worker")
-            .or_else(|_| self.resolve_role_selection("project_agent"))
-        {
-            Ok(s) => s,
-            Err(err) => {
-                self.notice = Some(format!(
-                    "后台任务无法启动模型（{}）；可按 `/model` 检查配置。",
-                    err.detail
-                ));
-                return;
-            }
+        let Some(plan) = self
+            .host
+            .supervisor()
+            .find_plan_by_session(&ws_id, &session_id)
+        else {
+            return;
+        };
+        let worker_selection = match peer_project_agent::supervisor::frozen_worker_selection(
+            &plan["delegationOrigin"],
+        ) {
+            Some(selection) => selection.clone(),
+            None => match self
+                .resolve_role_selection("session_worker")
+                .or_else(|_| self.resolve_role_selection("project_agent"))
+            {
+                Ok(resolved) => resolved.selection,
+                Err(err) => {
+                    self.notice = Some(format!(
+                        "后台任务无法启动模型（{}）；可按 `/model` 检查配置。",
+                        err.detail
+                    ));
+                    return;
+                }
+            },
         };
         let verifier_selection = self
             .resolve_role_selection("verifier")
             .ok()
-            .and_then(|r| (r.selection != worker_resolved.selection).then_some(r.selection));
+            .map(|r| r.selection)
+            .filter(|verifier| {
+                [
+                    "providerId",
+                    "modelId",
+                    "family",
+                    "reasoningEffort",
+                    "fastMode",
+                ]
+                .iter()
+                .any(|key| verifier[*key] != worker_selection[*key])
+                    || verifier["modelProviderId"]
+                        .as_str()
+                        .or_else(|| verifier["providerId"].as_str())
+                        != worker_selection["modelProviderId"]
+                            .as_str()
+                            .or_else(|| worker_selection["providerId"].as_str())
+            });
         let home = self.home.clone();
         let host = Arc::clone(&self.host);
-        let worker_selection = worker_resolved.selection;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let prompt_tx = self.worker_prompt_tx.clone();

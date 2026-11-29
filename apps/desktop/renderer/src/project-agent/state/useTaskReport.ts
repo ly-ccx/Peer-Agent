@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { clientApi } from '../../clientApi';
-import { settleTaskReport, type TaskReportState } from './taskDetailState';
+import { settleTaskReport, type TaskReportRead, type TaskReportState } from './taskDetailState';
 import type { DrawerSession } from './drawerState';
 
 /** Scoped report reads never replace live status or another task's information. */
 export function useTaskReport(workspaceId: string, sessionId: string | null, open: boolean,
-  status: string | undefined, available: boolean, revision?: string, refreshIntervalMs?: number) {
+  status: string | undefined, available: boolean, revision?: string, refreshIntervalMs?: number): TaskReportRead {
   const [retry, setRetry] = useState(0);
   const [read, setRead] = useState<{ workspaceId: string; sessionId: string | null; detail: DrawerSession | null; state: TaskReportState } | null>(null);
   const matches = read?.workspaceId === workspaceId && read.sessionId === sessionId;

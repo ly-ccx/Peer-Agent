@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, renameSync, existsSync, symlinkSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import fs, { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, mkdirSync, renameSync, existsSync,
+  symlinkSync, statSync, rmdirSync, unlinkSync, utimesSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
+import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock } from './model-config-file.mjs';
+import { readModelConfigFile, reclaimEmptyLegacyModelConfigLock, replaceModelConfigFile, withModelConfigLock } from './model-config-file.mjs';
 
 function fixture(action) {
   const root = mkdtempSync(path.join(tmpdir(), 'peer-model-config-file-'));
@@ -49,8 +52,10 @@ test('replacement lock owner is preserved and a verified subsequent owner can pr
   const lock = `${file}.lock`, displaced = path.join(root, 'displaced');
   assert.throws(() => withModelConfigLock(file, () => { renameSync(lock, displaced); mkdirSync(lock); }), /model_config_lock_changed/);
   assert.ok(existsSync(displaced)); assert.ok(existsSync(lock));
-  // Test owns both empty directories; this is not stale-lock reclamation.
-  rmSync(lock, {recursive:true});rmSync(displaced,{recursive:true});
+  assert.equal(JSON.parse(readFileSync(path.join(displaced, 'owner.json'))).pid, process.pid);
+  unlinkSync(path.join(displaced, 'owner.json'));
+  rmdirSync(displaced);
+  rmdirSync(lock);
   withModelConfigLock(file, () => {});
 }));
 
@@ -62,8 +67,171 @@ test('a lost owner after rename reports commit unknown and actual state reconcil
   }),/model_config_commit_unknown/);
   assert.equal(readModelConfigFile(file).value.committed,true);
   assert.ok(existsSync(`${file}.lock`));
-  rmSync(`${file}.lock`,{recursive:true});rmSync(displaced,{recursive:true});
+  unlinkSync(path.join(displaced, 'owner.json'));
+  rmdirSync(displaced);
+  rmdirSync(`${file}.lock`);
   const current=readModelConfigFile(file);
   replaceModelConfigFile(file,current.revision,{...current.value,next:true});
   assert.equal(readModelConfigFile(file).value.next,true);
+}));
+
+function exitedPid() {
+  const child = spawnSync(process.execPath, ['-e', ''], { timeout: 5000 });
+  assert.equal(child.status, 0, child.error?.message);
+  assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' });
+  return child.pid;
+}
+
+function ownerFor(pid, host = hostname()) {
+  return { version: 1, pid, host, createdAtMs: Date.now(), nonce: randomUUID() };
+}
+
+test('recovers a real departed local owner and publishes a private replacement', () => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const stale = ownerFor(exitedPid());
+  mkdirSync(lock);
+  writeFileSync(ownerFile, JSON.stringify(stale));
+
+  withModelConfigLock(file, () => {
+    const current = JSON.parse(readFileSync(ownerFile));
+    assert.equal(current.version, 1);
+    assert.equal(current.pid, process.pid);
+    assert.equal(current.host, hostname());
+    assert.notEqual(current.nonce, stale.nonce);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(ownerFile).mode & 0o777, 0o600);
+      assert.equal(statSync(lock).mode & 0o777, 0o700);
+    }
+  }, { timeoutMs: 0 });
+  assert.deepEqual(readdirSync(root), []);
+}));
+
+test('preserves live, permission-denied, foreign and unidentified lock owners', t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const dead = exitedPid();
+  process.kill(process.ppid, 0);
+  const protect = raw => {
+    writeFileSync(ownerFile, raw);
+    assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 20 }), /model_config_lock_busy/);
+    assert.equal(readFileSync(ownerFile, 'utf8'), raw);
+    assert.equal(reclaimEmptyLegacyModelConfigLock(file), false);
+  };
+  mkdirSync(lock);
+  protect(JSON.stringify(ownerFor(process.ppid)));
+  protect(JSON.stringify(ownerFor(process.pid)));
+  protect(JSON.stringify(ownerFor(dead, 'different-fixture-host.invalid')));
+  protect(JSON.stringify({ ...ownerFor(dead), extra: true }));
+  protect(`{"pid":${process.pid},${JSON.stringify(ownerFor(dead)).slice(1)}`);
+  protect(JSON.stringify(ownerFor(dead)).replace('"version":1', '"version":1.0'));
+  protect('x'.repeat(1025));
+  const probe = t.mock.method(process, 'kill', () => { throw Object.assign(Error(), { code: 'EPERM' }); });
+  protect(JSON.stringify(ownerFor(dead)));
+  assert.ok(probe.mock.callCount() > 0);
+  probe.mock.restore();
+
+  const unknown = path.join(lock, 'unknown');
+  writeFileSync(unknown, 'preserve me');
+  protect(JSON.stringify(ownerFor(dead)));
+  assert.equal(readFileSync(unknown, 'utf8'), 'preserve me');
+  assert.deepEqual(readdirSync(root), ['llm-providers.json.lock']);
+}));
+
+test('bare locks stay busy at any age until explicit offline reclamation', () => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  mkdirSync(lock);
+  assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 0 }), /model_config_lock_busy/);
+  const old = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  utimesSync(lock, old, old);
+  assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 20 }), /model_config_lock_busy/);
+  assert.ok(existsSync(lock));
+  assert.equal(reclaimEmptyLegacyModelConfigLock(file), true);
+  assert.equal(reclaimEmptyLegacyModelConfigLock(file), false);
+  withModelConfigLock(file, () => {});
+  assert.deepEqual(readdirSync(root), []);
+}));
+
+test('a preexisting generation quarantine is preserved', () => fixture(file => {
+  const lock = `${file}.lock`;
+  const owner = ownerFor(exitedPid());
+  const raw = JSON.stringify(owner);
+  const ownerFile = path.join(lock, 'owner.json');
+  const quarantine = `${lock}.reclaim.${owner.nonce}`;
+  mkdirSync(lock);
+  mkdirSync(quarantine);
+  writeFileSync(ownerFile, raw);
+
+  assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 20 }), /model_config_lock_busy/);
+  assert.ok(existsSync(quarantine));
+  assert.equal(readFileSync(ownerFile, 'utf8'), raw);
+}));
+
+test('owner symlinks are preserved and a changed nonce fences the holder', () => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const outside = path.join(root, 'outside');
+  const raw = JSON.stringify(ownerFor(exitedPid()));
+  mkdirSync(lock);
+  writeFileSync(outside, raw);
+  symlinkSync(outside, ownerFile);
+  assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 20 }), /model_config_lock_busy/);
+  assert.equal(readFileSync(outside, 'utf8'), raw);
+  assert.equal(reclaimEmptyLegacyModelConfigLock(file), false);
+  unlinkSync(ownerFile);
+  rmdirSync(lock);
+
+  assert.throws(() => withModelConfigLock(file, () => {
+    writeFileSync(ownerFile, raw);
+  }), /model_config_lock_changed/);
+  assert.equal(readFileSync(ownerFile, 'utf8'), raw);
+}));
+
+test('quarantine preserves a live replacement moved after the last identity check', t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const stale = JSON.stringify(ownerFor(exitedPid()));
+  const replacement = JSON.stringify(ownerFor(process.pid));
+  mkdirSync(lock);
+  writeFileSync(ownerFile, stale);
+  const rename = renameSync;
+  let moved;
+  const intercepted = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.includes('.lock.reclaim.')) {
+      moved = to;
+      rename(from, path.join(root, 'original'));
+      mkdirSync(from);
+      writeFileSync(path.join(from, 'owner.json'), replacement);
+      writeFileSync(path.join(from, 'unknown'), 'preserve me');
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => withModelConfigLock(file, assert.fail), /model_config_lock_changed/);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(path.join(moved, 'owner.json'), 'utf8'), replacement);
+  assert.equal(readFileSync(path.join(moved, 'unknown'), 'utf8'), 'preserve me');
+  assert.equal(readFileSync(path.join(root, 'original', 'owner.json'), 'utf8'), stale);
+}));
+
+test('an owner publication error removes only the file created by this attempt', t => fixture((file, root) => {
+  const write = writeFileSync;
+  const noSpace = Object.assign(Error('simulated partial write'), { code: 'ENOSPC' });
+  const intercepted = t.mock.method(fs, 'writeFileSync', fd => {
+    write(fd, '{"version":');
+    throw noSpace;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => withModelConfigLock(file, assert.fail), noSpace);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(root), []);
+  withModelConfigLock(file, () => {});
 }));
