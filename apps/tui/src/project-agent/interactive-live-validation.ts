@@ -96,6 +96,7 @@ export async function runInteractiveLiveCase(options: {
       confirmMissing: true, title: 'Isolated interactive validation', workspaceId } as never);
     const plans = createGoalPlanStore({ storeDir: path.join(directory, 'plans') });
     const selection = { modelProviderId: model.credentialId, providerId: model.providerId, modelId: model.model, family: model.providerId };
+    const checkedAt = new Date().toISOString();
     const plan = plans.createPlan({ title: 'Synthetic comparison', goal: INTERACTIVE_LIVE_TASK, conversationId: child.id, status: 'executing',
       tasks: [{ taskId: 'generate', title: 'Publish comparison', status: 'pending' }],
       ...(scenario === 'verify' ? { successCriteria: [{ id: 'meaning', kind: 'model_review',
@@ -103,8 +104,8 @@ export async function runInteractiveLiveCase(options: {
       delegationOrigin: {
         workspaceId, parentConversationId: parentId, sessionId: 'live-session', anchorMessageId: 'anchor', inputId: 'live-input',
         phase: 'running', readOnly: true, executionGeneration: 'live-generation',
-        modelSelection: { worker: selection, explorer: selection, verifier: selection, resolvedAt: new Date().toISOString() },
-        capabilityAdmission: { required: [PUBLISH, INSPECT] },
+        modelSelection: { worker: selection, explorer: selection, verifier: selection, resolvedAt: checkedAt },
+        capabilityAdmission: { required: [PUBLISH, INSPECT], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt },
       } } as never);
     interactive = createInteractiveRuntime({ rootDir: path.join(directory, 'runtime'), goalPlanStore: plans, conversationStore: conversations,
       getBotConversationId: () => parentId, holdsLease: () => true, enabled: () => true, classifyContext: () => 'D3_private' });

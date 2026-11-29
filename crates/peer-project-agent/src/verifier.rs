@@ -301,18 +301,19 @@ pub fn resolve_work_session_profile_with_interactive(
         }
     }
 
-    // ADR 118 §9.1: When interactive results are enabled on Desktop, workers (including
-    // readOnly workers) receive `local.interactive.publish` + `local.interactive.inspect`,
-    // whereas verifiers receive `local.interactive.inspect` ONLY (never publish).
+    // ADR 118 §9.1: Worker publication requires an explicit request, even for
+    // writable tasks. Include inspection for publication receipt reconciliation.
     if interactive_enabled {
         match agent_kind {
             "worker" => {
-                if requested_interactive_publish || requested_interactive_inspect || !read_only {
+                if requested_interactive_publish {
                     push_unique(
                         INTERACTIVE_PUBLISH_CAPABILITY.to_owned(),
                         &mut allowlist,
                         &mut seen,
                     );
+                }
+                if requested_interactive_publish || requested_interactive_inspect {
                     push_unique(
                         INTERACTIVE_INSPECT_CAPABILITY.to_owned(),
                         &mut allowlist,

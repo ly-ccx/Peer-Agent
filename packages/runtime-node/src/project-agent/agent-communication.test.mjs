@@ -246,7 +246,10 @@ test('real GoalRunner parks a worker question and resumes the same plan with the
 
 test('only main Bot and the fixed worker role project agent communication', () => {
   assert.deepEqual(agentCommunicationExcludedPrefixes({role: 'project_agent'}), ['local.interactive.publish']);
-  assert.deepEqual(agentCommunicationExcludedPrefixes({role: 'work_session', agentKind: 'worker'}), []);
+  assert.deepEqual(agentCommunicationExcludedPrefixes({role: 'work_session', agentKind: 'worker'}),
+    ['local.interactive.publish', 'local.interactive.inspect']);
+  assert.deepEqual(agentCommunicationExcludedPrefixes({role: 'work_session', agentKind: 'worker',
+    requiredCapabilities: ['local.interactive.publish']}), []);
   for (const profile of [null, {role: 'chat'}, {role: 'goal_runner'}, {role: 'work_session', agentKind: 'explorer'}])
     assert.deepEqual(agentCommunicationExcludedPrefixes(profile), ['local.delegation.send_agent_message', 'local.continuity.', 'local.interactive.publish', 'local.interactive.inspect']);
   assert.deepEqual(agentCommunicationExcludedPrefixes({role: 'work_session', agentKind: 'verifier'}),

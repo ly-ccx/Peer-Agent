@@ -33,7 +33,8 @@ test('actual ToolHost publication → Supervisor report → post_reply → persi
     tasks: [{ taskId: 'result', title: 'Compare fixed result', status: 'pending' }],
     successCriteria: [{ id: 'semantics', kind: 'model_review', description: 'Check the fixed result' }],
     delegationOrigin: { workspaceId: 'bot', parentConversationId: parent.id, sessionId: 'session', anchorMessageId: 'anchor', inputId: 'input',
-      phase: 'running', executionGeneration: 'generation', modelSelection: { worker: model, explorer: model, verifier: model, resolvedAt: new Date().toISOString() } } });
+      phase: 'running', executionGeneration: 'generation', capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' },
+      modelSelection: { worker: model, explorer: model, verifier: model, resolvedAt: new Date().toISOString() } } });
   let supervisor;
   const runtime = createInteractiveRuntime({ rootDir: path.join(root, 'runtime'), goalPlanStore: plans, conversationStore: conversations,
     getBotConversationId: () => parent.id, holdsLease: () => true, enabled: () => true, classifyContext: () => 'D3_private',

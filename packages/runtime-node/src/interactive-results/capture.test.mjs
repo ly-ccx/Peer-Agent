@@ -42,7 +42,8 @@ test('actual observations retain the owner privacy floor even when content is to
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'interactive-observed-privacy-')));
   const index = createGoalPlanStore({ storeDir: path.join(root, 'goals') });
   const plan = { planId: 'plan-a', conversationId: 'worker-a', createdAt: now(), delegationOrigin: {
-    workspaceId: 'bot-a', parentConversationId: 'parent-a', sessionId: 'session-a', phase: 'running', executionGeneration: 'generation-a' } };
+    workspaceId: 'bot-a', parentConversationId: 'parent-a', sessionId: 'session-a', phase: 'running', executionGeneration: 'generation-a',
+    capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' } } };
   let enabled = false;
   const runtime = createInteractiveRuntime({ rootDir: path.join(root, 'runtime'), goalPlanStore: { ...index, getPlan: () => plan },
     getBotConversationId: () => 'parent-a', enabled: () => enabled, holdsLease: () => true, classifyContext: () => 'D3_private', now });
@@ -86,6 +87,7 @@ test('shared host captures a real Node file execution, then publishes historical
   const model = { providerId: 'test', modelId: 'test', modelProviderId: 'test', family: 'test' };
   const plan = index.createPlan({ planId: 'plan-a', conversationId: 'worker-a', title: 'Compare budgets', tasks: [], delegationOrigin: {
     sessionId: 'session-a', workspaceId: 'bot-a', parentConversationId: 'parent-a', readOnly: true, phase: 'running', anchorMessageId: 'anchor-a', inputId: 'input-a',
+    capabilityAdmission: { required: ['local.interactive.publish'], inventoryHash: null, inventoryKnown: true, requirementsDeclared: true, checkedAt: '2026-11-03T00:00:00Z' },
     modelSelection: { worker: model, explorer: model, verifier: model, source: { worker: 'global' }, resolvedAt: now() } } });
   const runtime = createInteractiveRuntime({ rootDir: path.join(root, 'runtime'), goalPlanStore: index,
     conversationStore: { getPersistedConversationHistory: () => ({ messages: [] }) }, getBotConversationId: () => 'parent-a',
