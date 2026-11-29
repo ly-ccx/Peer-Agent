@@ -689,6 +689,8 @@ export type TranslationKey =
   | 'projectAgent.drawer.legacyAutomationsEmpty'
   | 'projectAgent.drawer.anchor'
   | 'projectAgent.drawer.frozenModel'
+  | 'projectAgent.task.frozenModel'
+  | 'projectAgent.task.frozenModelWithEffort'
   | 'projectAgent.drawer.conclusion'
   | 'projectAgent.drawer.evidence'
   | 'projectAgent.drawer.progress'
@@ -2549,6 +2551,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.legacyAutomationsEmpty': '这个项目没有旧的自动化',
     'projectAgent.drawer.anchor': '来源消息标识',
     'projectAgent.drawer.frozenModel': '执行模型',
+    'projectAgent.task.frozenModel': '当前子任务已冻结执行模型：{name}',
+    'projectAgent.task.frozenModelWithEffort': '当前子任务已冻结执行模型：{name}（思考强度：{effort}）',
     'projectAgent.drawer.conclusion': '结论',
     'projectAgent.drawer.evidence': '证据',
     'projectAgent.drawer.progress': '最近进展',
@@ -4147,6 +4151,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.legacyAutomationsEmpty': 'This project has no legacy automations',
     'projectAgent.drawer.anchor': 'Source message ID',
     'projectAgent.drawer.frozenModel': 'Execution model',
+    'projectAgent.task.frozenModel': 'Frozen execution model for this task: {name}',
+    'projectAgent.task.frozenModelWithEffort': 'Frozen execution model for this task: {name} (Thinking effort: {effort})',
     'projectAgent.drawer.conclusion': 'Conclusion',
     'projectAgent.drawer.evidence': 'Evidence',
     'projectAgent.drawer.progress': 'Latest progress',

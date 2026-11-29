@@ -1,7 +1,7 @@
 /* ─────────────────────────────────────────────────────────────
  * Conversation-First Subtask Workspace & On-Demand Inspector
  * Renders the worker's native ChatSurface directly as the main stage,
- * framed by a minimal single-line status strip and bottom Touch Bar.
+ * with task controls docked above the follow-up input.
  * ───────────────────────────────────────────────────────────── */
 
 .bot-task-workspace {
@@ -21,57 +21,17 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  container: task-stage / inline-size;
 }
 
-/* Compact Single-Line Status Strip */
-.bot-task-strip {
+@container task-stage (max-width: 440px) {
+  .bot-task-stage > .bot-composer-shell {
+    width: calc(100% - 2 * var(--space-2));
+  }
+}
+
+.bot-task-notice-action {
   flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 40px;
-  padding: 6px 20px;
-  border-bottom: 1px solid var(--chrome-hairline);
-  background: var(--paper-base);
-}
-
-.bot-task-strip-leading {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1;
-}
-
-.bot-task-strip-duration {
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--graphite-soft);
-}
-
-.bot-task-strip-title {
-  margin: 0;
-  min-width: 0;
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--graphite-base);
-}
-
-.bot-task-strip-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-
-.bot-task-strip-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -89,57 +49,9 @@
   transition: background var(--za-motion-fast, 120ms) ease, color var(--za-motion-fast, 120ms) ease;
 }
 
-.bot-task-strip-btn:hover:not(:disabled) {
+.bot-task-notice-action:hover:not(:disabled) {
   background: var(--paper-hover);
   color: var(--graphite-base);
-}
-
-.bot-task-strip-btn[data-tone="good"] {
-  color: var(--state-success);
-  border-color: color-mix(in srgb, var(--state-success) 30%, transparent);
-}
-
-.bot-task-strip-btn[data-tone="danger"] {
-  color: var(--state-danger);
-  border-color: color-mix(in srgb, var(--state-danger) 30%, transparent);
-}
-
-.bot-task-status-pill {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: var(--ui-radius-pill);
-  font-size: 11.5px;
-  font-weight: 600;
-  background: var(--control-fill);
-  color: var(--graphite-soft);
-}
-
-.bot-task-status-pill[data-tone="azure"] {
-  background: color-mix(in srgb, var(--azure-seal) 14%, transparent);
-  color: var(--azure-seal);
-}
-.bot-task-status-pill[data-tone="good"] {
-  background: var(--state-success-soft);
-  color: var(--state-success);
-}
-.bot-task-status-pill[data-tone="warn"] {
-  background: var(--state-warn-soft);
-  color: var(--state-confirm);
-}
-.bot-task-status-pill[data-tone="danger"] {
-  background: var(--state-danger-soft);
-  color: var(--state-danger);
-}
-
-.bot-task-meta-text {
-  flex: none;
-  font-size: 12px;
-  color: var(--graphite-fade);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 /* Contextual 1-Line Notice Bar (failure / approval / question / feedback) */
@@ -283,7 +195,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--space-2);
+  container: task-followup / inline-size;
 }
 
 .bot-task-followup-leading {
@@ -292,6 +205,45 @@
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+
+.bot-task-followup-leading .bot-access-control {
+  flex: none;
+  max-width: 45%;
+}
+
+.bot-task-frozen-model {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--ui-radius-pill);
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font-size: var(--ui-font-meta);
+  line-height: var(--ui-line-control);
+  white-space: nowrap;
+}
+
+.bot-task-frozen-model > svg,
+.bot-task-frozen-model-effort {
+  flex: none;
+}
+
+.bot-task-frozen-model > svg {
+  color: var(--graphite-soft);
+}
+
+.bot-task-frozen-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container task-followup (max-width: 500px) {
+  .bot-task-followup-leading { flex-wrap: wrap; row-gap: var(--space-1); }
+  .bot-task-followup-hint { display: none; }
 }
 
 .bot-task-followup-hint {
@@ -304,6 +256,7 @@
 
 .bot-task-send-btn {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 30px;

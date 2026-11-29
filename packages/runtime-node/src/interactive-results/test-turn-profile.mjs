@@ -80,12 +80,14 @@ export function normalizeTurnProfile(value) {
   const identity = normalizeSessionExecutionIdentity(value.executionIdentity);
   const execution = identity?.planId === planId && identity.sessionId === sessionId ? identity : null;
   const interactiveReview = normalizeInteractiveReviewBinding(value.interactiveReview);
+  const requiredCapabilities = value.requiredCapabilities;
   return {
     role,
     ...(typeof value.agentKind === 'string' ? { agentKind: value.agentKind } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(planId ? { planId } : {}),
+    ...(Array.isArray(requiredCapabilities) ? { requiredCapabilities: [...requiredCapabilities] } : {}),
     ...(execution ? { executionIdentity: execution } : {}),
     ...(interactiveReview ? { interactiveReview } : {}),
     ...(workId ? { workId } : {}),

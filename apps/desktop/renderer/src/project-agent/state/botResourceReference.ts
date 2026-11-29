@@ -22,7 +22,7 @@ export function resolveBotResourceDisplay(path: string, references: readonly Bot
   const suffix = normalized.replace(/^\.\//, '');
   const matches = botResourceCandidates(path, references);
   if (matches.length === 1) return matches[0];
-  if (matches.length > 1 || !suffix.includes('/')) return null;
+  if (matches.length > 1 || !normalized.startsWith('./') && !suffix.includes('/')) return null;
   // An explicit relative path remains a reference for host resolution, never a guessed basename.
   return path;
 }

@@ -93,7 +93,7 @@ export async function checkBotUserReceipt({ page, until, report, captureDirector
     await action.waitFor({ state: 'visible' });
     await action.focus(); await action.press('Enter');
     const detail = page.locator('.bot-task-workspace');
-    const heading = detail.getByRole('heading', { name: titles[0], exact: true });
+    const heading = page.locator('.bot-main-head').getByRole('heading', { name: titles[0], exact: true });
     await heading.waitFor();
     await until(() => heading.evaluate(node => node === document.activeElement), Boolean);
     if (width === 760) assert.equal(await page.locator('.bot-resource-layout').getAttribute('data-resource-focus'), 'primary');

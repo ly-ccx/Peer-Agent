@@ -1183,7 +1183,8 @@
   font-size: 13px;
   font-weight: 560;
   cursor: pointer;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 42%;
 }
 
@@ -1215,6 +1216,7 @@
 }
 
 .bot-crumb-current {
+  margin: 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1222,6 +1224,45 @@
   font-size: 13.5px;
   font-weight: 600;
   color: var(--graphite-base);
+}
+
+.bot-crumb-current:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+  border-radius: var(--ui-radius-control-compact);
+}
+
+.bot-task-duration {
+  flex-shrink: 0;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bot-task-verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--ui-radius-pill);
+  background: var(--state-success-soft);
+  color: var(--state-success);
+  font: inherit;
+  font-size: var(--ui-font-meta);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.bot-task-verdict[data-tone="danger"] {
+  background: var(--state-danger-soft);
+  color: var(--state-danger);
+}
+
+.bot-task-verdict:hover {
+  background: var(--paper-hover);
 }
 
 .bot-inspector-toggle.is-active {
@@ -1249,6 +1290,25 @@
   background: var(--paper-sheet);
   border-bottom: 1px solid var(--chrome-hairline);
   -webkit-app-region: drag;
+}
+
+.bot-main-head.is-task {
+  gap: var(--space-2);
+  padding-inline-end: var(--space-4);
+  container: task-header / inline-size;
+}
+
+@container task-header (max-width: 475px) {
+  .bot-inspector-toggle > span,
+  .bot-task-verdict > span { display: none; }
+}
+
+@container task-header (max-width: 335px) {
+  .bot-main-crumbs { gap: var(--space-1); }
+  .bot-crumb-parent { padding: var(--space-1); }
+  .bot-crumb-parent > span:not(.bot-avatar) { display: none; }
+  .bot-inspector-toggle,
+  .bot-main-head .bot-cap-trigger.is-inherited { padding-inline: var(--space-2); }
 }
 
 .bot-main-empty h1 {

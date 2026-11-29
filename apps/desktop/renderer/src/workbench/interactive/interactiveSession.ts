@@ -1,4 +1,4 @@
-import type { InteractiveFollowup, InteractiveOpenView, InteractiveResultsApi, InteractiveStateSnapshot, InteractiveStateValue,
+import type { InteractiveElement, InteractiveFollowup, InteractiveOpenView, InteractiveResultsApi, InteractiveStateSnapshot, InteractiveStateValue,
   InteractiveStateValues, InteractiveWriter } from '@peer-agent/protocol';
 import { canonicalJSON } from '@peer-agent/interactive-content/values';
 import { validateEditingState, validateState } from '@peer-agent/interactive-content/state';
@@ -11,6 +11,7 @@ export interface InteractiveSessionSnapshot {
   readonly values: InteractiveStateValues;
   readonly inputDrafts: Readonly<Record<string, string>>;
   readonly sdkValues: InteractiveStateValues;
+  readonly hasAdjustableControls: boolean;
   readonly confirmed: InteractiveStateSnapshot;
   readonly writer: InteractiveWriter | null;
   readonly phase: 'readonly' | 'ready' | 'saving' | 'save_failed' | 'writer_lost' | 'closing' | 'closed';
@@ -32,6 +33,13 @@ const numeric = (raw: string) => /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?
 const code = (error: unknown) => typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : 'interactive_storage_unavailable';
 const lost = (value: string) => ['interactive_writer_stale', 'interactive_state_conflict', 'interactive_view_stale'].includes(value);
 
+function hasAdjustableControls(node: InteractiveElement): boolean {
+  // The evaluator admits input bindings and local Set/Reset actions before returning the tree.
+  if (node.stateTarget) return true;
+  if (node.typeName === 'Button' && (node.props.action as { steps: readonly unknown[] }).steps.length > 0) return true;
+  return (node.props.children as readonly InteractiveElement[] | undefined)?.some(hasAdjustableControls) ?? false;
+}
+
 /** Local drafts and request ordering. Only confirmed host replies advance the save checkpoint. */
 export function createInteractiveSession({ api, opened, evaluator, createId = () => crypto.randomUUID() }: {
   readonly api: InteractiveResultsApi; readonly opened: InteractiveOpenView; readonly evaluator: InteractiveEvaluator; readonly createId?: () => string;
@@ -42,7 +50,7 @@ export function createInteractiveSession({ api, opened, evaluator, createId = ()
   let retainOnAcquire = false;
   let candidate: FollowupCandidate | null = null;
   const initial = validateState(opened.state.values, content.stateSchema, opened.state.inputDrafts);
-  let state: InteractiveSessionSnapshot = { ...initial, sdkValues: clone(content.initialValues), confirmed: clone(opened.state), writer: null,
+  let state: InteractiveSessionSnapshot = { ...initial, sdkValues: clone(content.initialValues), hasAdjustableControls: false, confirmed: clone(opened.state), writer: null,
     phase: 'readonly', dirty: false, composing: false, ownerReplaced: false, savePending: false,
     calculationError: null, saveError: null, preparation: 'idle', preparationError: null, frozen: null,
     draftPreparation: 'idle', draftError: null };
@@ -54,8 +62,8 @@ export function createInteractiveSession({ api, opened, evaluator, createId = ()
     try {
       validateState(state.values, content.stateSchema, state.inputDrafts);
       if (incomplete) throw { code: 'input_incomplete' };
-      evaluator.evaluate(state.values);
-      changed({ sdkValues: clone(state.values), calculationError: null });
+      const { tree } = evaluator.evaluate(state.values);
+      changed({ sdkValues: clone(state.values), hasAdjustableControls: hasAdjustableControls(tree), calculationError: null });
     } catch (error) { changed({ calculationError: code(error) }); }
   }
   calculate();
