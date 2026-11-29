@@ -1254,6 +1254,13 @@ fn build_handoff_cards(handoffs: &[HandoffFact], out: &mut Vec<DraftCard>) {
 }
 
 fn build_memory_conflict_cards(data_home: &Path, workspace_id: &str, out: &mut Vec<DraftCard>) {
+    let Ok((_gate, policy)) = crate::memory::policy::PolicyGate::open(data_home, workspace_id)
+    else {
+        return;
+    };
+    if !policy.allows_legacy_read() {
+        return;
+    }
     let items = MemoryStore::new(data_home).list(&MemoryFilter {
         scope: None,
         workspace_id: Some(workspace_id),

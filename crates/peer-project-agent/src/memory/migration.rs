@@ -410,7 +410,7 @@ fn metadata(path: &Path) -> Result<Option<Metadata>> {
     }
 }
 
-fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
+pub(super) fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
     metadata(root)?;
     let relative = Path::new(relative);
     let mut path = root.to_path_buf();
@@ -447,7 +447,7 @@ fn private_dir(path: &Path) -> Result<()> {
     }
 }
 
-fn device_directory(root: &Path, relative: &str) -> Result<PathBuf> {
+pub(super) fn device_directory(root: &Path, relative: &str) -> Result<PathBuf> {
     if metadata(root)?.is_none() {
         fs::create_dir_all(root).map_err(io_error)?;
     }
@@ -459,7 +459,7 @@ fn device_directory(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn read_small(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_small(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     if metadata(path)?.is_none() {
         return Ok(None);
     }

@@ -19,7 +19,14 @@ pub const FINGERPRINT_MAX: usize = 200;
 pub fn is_task_end_event(event: &Value) -> bool {
     matches!(
         event["kind"].as_str(),
-        Some("session_verified" | "result_ready" | "failed" | "cancelled" | "interrupted")
+        Some(
+            "session_ended"
+                | "session_verified"
+                | "result_ready"
+                | "failed"
+                | "cancelled"
+                | "interrupted"
+        )
     )
 }
 
@@ -79,6 +86,8 @@ pub struct MemoryEpisode {
     pub fingerprint: String,
     #[serde(default)]
     pub extracted: bool,
+    #[serde(default)]
+    pub project_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,7 +182,7 @@ impl EpisodeLog {
         atomic_write(&file, body.as_bytes())
     }
 
-    pub fn note_user_texts(&self, workspace_id: &str, texts: &[String]) -> CuratorClock {
+    pub(super) fn note_user_texts(&self, workspace_id: &str, texts: &[String]) -> CuratorClock {
         let incoming = clean_strings(texts, 32, 2000);
         if !is_valid_workspace_id(workspace_id) || incoming.is_empty() {
             return CuratorClock::default();
@@ -187,7 +196,7 @@ impl EpisodeLog {
         clock
     }
 
-    pub fn take_user_material(&self, workspace_id: &str) -> Option<Vec<String>> {
+    pub(super) fn take_user_material(&self, workspace_id: &str) -> Option<Vec<String>> {
         let mut clock = self.read_clock(workspace_id);
         if clock.user_inputs < USER_INPUTS_PER_RUN || clock.pending_texts.is_empty() {
             return None;

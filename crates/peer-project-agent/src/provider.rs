@@ -86,6 +86,8 @@ pub struct ProjectCapabilityProvider {
     coordination: Arc<CoordinationHub>,
     verifier_model: Option<NativeModel>,
     state: Arc<Mutex<TurnExecutionState>>,
+    memory_epoch: Option<u64>,
+    lease_epoch: Option<String>,
 }
 
 impl ProjectCapabilityProvider {
@@ -108,13 +110,24 @@ impl ProjectCapabilityProvider {
         coordination: Arc<CoordinationHub>,
         state: Arc<Mutex<TurnExecutionState>>,
     ) -> Self {
+        let lease_epoch = state
+            .lock()
+            .ok()
+            .and_then(|state| coordination.lease_epoch(&state.workspace_id));
         Self {
             data_home: data_home.as_ref().to_path_buf(),
             supervisor,
             coordination,
             verifier_model: None,
             state,
+            memory_epoch: None,
+            lease_epoch,
         }
+    }
+
+    pub(crate) fn with_memory_epoch(mut self, epoch: u64) -> Self {
+        self.memory_epoch = Some(epoch);
+        self
     }
 
     pub(crate) fn with_verifier_model(mut self, model: NativeModel) -> Self {
@@ -881,6 +894,8 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             coordination: Arc::clone(&self.coordination),
             verifier_model: self.verifier_model.clone(),
             state: Arc::clone(&self.state),
+            memory_epoch: self.memory_epoch,
+            lease_epoch: self.lease_epoch.clone(),
         }))
     }
 }
@@ -893,6 +908,8 @@ struct PreparedProjectEffect {
     coordination: Arc<CoordinationHub>,
     verifier_model: Option<NativeModel>,
     state: Arc<Mutex<TurnExecutionState>>,
+    memory_epoch: Option<u64>,
+    lease_epoch: Option<String>,
 }
 
 impl PreparedEffect for PreparedProjectEffect {
@@ -925,7 +942,15 @@ impl PreparedEffect for PreparedProjectEffect {
                     not_dispatched: true,
                 };
             }
-            let res = if self.capability == "local.delegation.verify_session" {
+            let res = if self.capability.starts_with("local.memory.")
+                || (self.capability == ACTIVATE_SKILL_PACK_CAPABILITY
+                    && self.args["packs"].as_array().is_some_and(|packs| {
+                        packs
+                            .iter()
+                            .any(|pack| pack.as_str().is_some_and(|id| id.trim() == "memory"))
+                    })) {
+                self.execute_memory(call.tool_call_id())
+            } else if self.capability == "local.delegation.verify_session" {
                 self.verify_session(&cancel).await
             } else if matches!(
                 self.capability.as_str(),
@@ -993,6 +1018,42 @@ impl PreparedEffect for PreparedProjectEffect {
 }
 
 impl PreparedProjectEffect {
+    fn execute_memory(&self, call_id: &str) -> Result<Value, CapFailure> {
+        use crate::memory::policy::{PolicyGate, effective_memory_policy};
+        let workspace = self
+            .state
+            .lock()
+            .map_err(|_| ProjectError::code("turn_state_unavailable"))?
+            .workspace_id
+            .clone();
+        let rejection = |policy: crate::memory::policy::EffectiveMemoryPolicy| CapFailure {
+            err: ProjectError::code("memory_disabled"),
+            extra: Some(policy.rejection()),
+        };
+        let (_gate, policy) = PolicyGate::open(&self.data_home, &workspace)
+            .map_err(|_| rejection(effective_memory_policy(&self.data_home, &workspace)))?;
+        if self
+            .lease_epoch
+            .as_deref()
+            .is_some_and(|epoch| !self.coordination.holds_generation(&workspace, epoch))
+        {
+            return Err(ProjectError::code("LEASE_REQUIRED").into());
+        }
+        if !policy.admits_epoch(self.memory_epoch.unwrap_or(policy.policy_epoch)) {
+            return Err(rejection(policy));
+        }
+        // The same gate protects the tool entry and all synchronous store commits.
+        execute_project_capability(
+            &self.capability,
+            &self.args,
+            &self.data_home,
+            &self.supervisor,
+            &self.coordination,
+            &self.state,
+            call_id,
+        )
+    }
+
     async fn verify_session(&self, cancel: &CancellationToken) -> Result<Value, CapFailure> {
         let sid = self.args["sessionId"]
             .as_str()
@@ -2960,7 +3021,7 @@ fn execute_project_capability(
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
             let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
             let hits =
-                MemoryStore::new(data_home).search(Some(&state.workspace_id), query, limit)?;
+                MemoryStore::new(data_home).search_admitted(&state.workspace_id, query, limit)?;
             for h in &hits {
                 if !state.memory_used.contains(&h.id) {
                     state.memory_used.push(h.id.clone());

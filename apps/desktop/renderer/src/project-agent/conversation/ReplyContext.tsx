@@ -1,5 +1,5 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatMessage } from '../state/botConversationState';
@@ -10,6 +10,7 @@ import type { BotAvatar as BotAvatarModel, ProjectAgentActivity } from '@peer-ag
 import { BotAvatar } from '../BotAvatar';
 import { replyActivityLabel } from '../state/replyActivityLabel';
 import { useReplyFooterBounds } from './useReplyFooterBounds';
+import { useResourceRead } from '../../ui/resources/useResourceState';
 
 const VERDICTS = {
   passed: 'projectAgent.chat.verdict.passed', failed: 'projectAgent.chat.verdict.failed',
@@ -58,11 +59,27 @@ export function ReplyDetailsContext({ workspaceId, message, i18n, onOpenEvidence
   const refs = [...new Set(message?.meta.evidenceRefs ?? [])];
   const surfacing = message?.meta.surfacing;
   const verdicts = message?.marks.filter(mark => mark.outcome && mark.outcome in VERDICTS) ?? [];
+  const hasMemoryRefs = Boolean(message?.meta.memoryUsed?.length || message?.meta.memoryLearned?.length);
+  const policy = useResourceRead(workspaceId, async () => {
+    const result = await clientApi.projectMemoryPolicy({ workspaceId });
+    if (!result.ok || !result.policy) throw Error(result.code);
+    return result.policy;
+  }, hasMemoryRefs);
+  useEffect(() => {
+    if (!hasMemoryRefs) return;
+    return clientApi.onProjectAgentChanged(event => {
+      if (event.memoryPolicyChanged && event.workspaceIds?.includes(workspaceId)) void policy.reload();
+    });
+  }, [hasMemoryRefs, workspaceId, policy.reload]);
+  const showMemory = hasMemoryRefs && !policy.loading && !policy.error
+    && policy.value?.useMemory === true && !policy.value.rootStatus.readOnly;
   return <div className="bot-reply-context-body">
       {children}
       {refs.length ? <EvidenceList refs={refs} i18n={i18n} onOpen={onOpenEvidence} /> : null}
-      <MemoryContext workspaceId={workspaceId} ids={message?.meta.memoryUsed ?? []} i18n={i18n} learned={false} />
-      <MemoryContext workspaceId={workspaceId} ids={message?.meta.memoryLearned ?? []} i18n={i18n} learned />
+      {showMemory ? <>
+        <MemoryContext workspaceId={workspaceId} ids={message?.meta.memoryUsed ?? []} i18n={i18n} learned={false} />
+        <MemoryContext workspaceId={workspaceId} ids={message?.meta.memoryLearned ?? []} i18n={i18n} learned />
+      </> : null}
       {verdicts.length || surfacing && surfacing in SURFACING ? <div className="bot-context-metadata">
         {verdicts.map((mark, index) => <span key={index}>{i18n.t(VERDICTS[mark.outcome as keyof typeof VERDICTS])}</span>)}
         {surfacing && surfacing in SURFACING ? <span className="bot-reply-delivery"><PeerIcon name="info" size={13} />{i18n.t('projectAgent.chat.surfacingLabel')}{i18n.t(SURFACING[surfacing as keyof typeof SURFACING])}</span> : null}

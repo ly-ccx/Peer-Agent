@@ -1007,7 +1007,6 @@ impl ServerContext {
                 | "project.memory.forget"
                 | "project.memory.restore"
                 | "project.memory.edit"
-                | "project.memory.setSwitches"
         ) {
             let status = memory_root_status(&self.config.data_home);
             if status != MemoryRootStatus::Legacy {
@@ -1142,6 +1141,10 @@ impl ServerContext {
             "classic.llm.catalog" => classic_llm::handle_catalog(self),
             "classic.llm.complete" => classic_llm::handle_complete(self, params).await,
             "classic.llm.quota" => classic_llm::handle_quota(self, params).await,
+            "project.memory.policy" => project::handle_memory_policy(self, params),
+            "project.memory.governanceStatus" => {
+                project::handle_memory_governance_status(self, params)
+            }
             "project.memory.list" => project::handle_memory_list(self, params),
             "project.memory.pin" => project::handle_memory_pin(self, params),
             "project.memory.forget" => project::handle_memory_forget(self, params),

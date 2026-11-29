@@ -102,12 +102,6 @@ export interface MemoryRecord {
   readonly sourceRefs?: readonly string[];
 }
 
-export interface MemorySwitches {
-  readonly memoryEnabled: boolean;
-  readonly useMemory: boolean;
-  readonly learnPreferences: boolean;
-}
-
 export interface MemoryFilter {
   readonly kind: string;
   readonly trust: string;
@@ -436,15 +430,6 @@ export function readMemoryRecords(raw: unknown): MemoryRecord[] {
     });
   }
   return items;
-}
-
-export function readMemorySwitches(raw: unknown): MemorySwitches {
-  const record = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  return {
-    memoryEnabled: record.memoryEnabled !== false,
-    useMemory: record.useMemory !== false,
-    learnPreferences: record.learnPreferences !== false,
-  };
 }
 
 export function filterMemoryRecords(items: readonly MemoryRecord[], filter: MemoryFilter): MemoryRecord[] {

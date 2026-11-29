@@ -9,6 +9,7 @@ function owner(ownerName, register) {
 
 export function createProjectMemoryIpcRegistrations({ memory } = {}) {
   const ports = {
+    policy: assertFunction(memory?.policy, 'memory.policy'),
     list: assertFunction(memory?.list, 'memory.list'),
     pin: assertFunction(memory?.pin, 'memory.pin'),
     forget: assertFunction(memory?.forget, 'memory.forget'),
@@ -21,6 +22,7 @@ export function createProjectMemoryIpcRegistrations({ memory } = {}) {
   return Object.freeze([
     owner('project-memory-ipc', (ipc) => {
       ipc.handle('project-memory:list', (_event, payload) => ports.list(payload));
+      ipc.handle('project-memory:policy', (_event, payload) => ports.policy(payload));
       ipc.handle('project-memory:pin', (_event, payload) => ports.pin(payload));
       ipc.handle('project-memory:forget', (_event, payload) => ports.forget(payload));
       ipc.handle('project-memory:restore', (_event, payload) => ports.restore(payload));

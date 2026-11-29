@@ -4494,6 +4494,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
             untrusted: false,
             fingerprint: format!("fp-mem-{}", idx + 1),
             extracted: false,
+            project_only: false,
         };
         host.memory_curator()
             .episodes()
@@ -4546,7 +4547,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
     // verified fact with file anchor is stored.
     let out1 = host
         .memory_curator()
-        .extract_due_with_model(&ws_id, ws.path(), timestamps[0], true, &model, &cancel)
+        .extract_due_with_model(&ws_id, ws.path(), timestamps[0], &model, &cancel)
         .await
         .unwrap();
     assert!(!out1.learned_ids.is_empty());
@@ -4579,7 +4580,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
     // Episode 2: still below 3-episode threshold.
     let _out2 = host
         .memory_curator()
-        .extract_due_with_model(&ws_id, ws.path(), timestamps[1], true, &model, &cancel)
+        .extract_due_with_model(&ws_id, ws.path(), timestamps[1], &model, &cancel)
         .await
         .unwrap();
     assert!(
@@ -4593,20 +4594,26 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
             .is_empty()
     );
 
-    // Episode 3 via host.run_background_maintenance: activates user preference at count 3.
+    // Episode 3 records the candidate while explicit preference confirmation is unavailable.
     let maint_rep = host
         .run_background_maintenance(&ws_id, timestamps[2], Some(&model), &cancel)
         .await
         .unwrap();
-    assert!(!maint_rep.curator_learned_ids.is_empty());
+    assert!(maint_rep.curator_learned_ids.is_empty());
     let active_prefs_after_3 = host.memory().list(&MemoryFilter {
         scope: Some("user"),
         workspace_id: None,
         kind: Some("preference"),
         status: Some("active"),
     });
-    assert_eq!(active_prefs_after_3.len(), 1);
-    assert_eq!(active_prefs_after_3[0].confirmed_count, 3);
+    assert!(active_prefs_after_3.is_empty());
+    let candidates = host.memory_curator().episodes().list_candidates(&ws_id);
+    let preference = candidates
+        .iter()
+        .find(|row| row.candidate["kind"] == "preference")
+        .unwrap();
+    assert_eq!(preference.episode_ids.len(), 3);
+    assert_eq!(preference.status, "candidate");
 
     // Write an expired memory and mutate src/db.rs, then run next-day daily maintenance.
     let exp_item = host

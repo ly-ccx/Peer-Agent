@@ -1,3 +1,4 @@
+import { checkBotMemoryPolicy } from './bot-memory-policy-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import { seedHistoryRecovery, checkHistoryRecovery } from './bot-history-recovery-checks.mjs';
 import { checkBotWindowMaterial } from './bot-window-material-checks.mjs';
@@ -63,6 +64,7 @@ const artifactDirectory = outputFile ? path.dirname(outputFile) : null;
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
 const home = path.join(root, 'data'); mkdirSync(home);
+const memoryPolicyOnly = process.argv.includes('--memory-policy-only');
 const startupOnly = process.argv.includes('--startup-only');
 const startupCommand = path.join(root, 'startup-command.json');
 if (startupOnly) writeFileSync(startupCommand, JSON.stringify({ release: false }));
@@ -82,7 +84,7 @@ const focusedAttention = process.argv.includes('--attention-only');
 const focusedCancellation = process.argv.includes('--task-cancel-only');
 const focusedReplyQuote = process.argv.includes('--reply-quote-only');
 const focusedWorkSurfaces = process.argv.includes('--work-surfaces-only');
-const fixture = seedBotShellHome({ home, ...(longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
+const fixture = seedBotShellHome({ home, ...(memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } } : {}) });
@@ -586,7 +588,24 @@ try {
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
   await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
   await until(() => page.locator('.bot-row').count(), count => sharedUiOnly ? count >= fixture.scale.bots : count === fixture.scale.bots);
-  if (recoveryOnly) {
+  if (!memoryPolicyOnly && fixture.scale.memories > 0) {
+    // Keep bootstrap isolated from the seeded memory corpus. Existing ordinary
+    // memory projections use an applied Core receipt before their first read.
+    report.memoryFixturePolicy = await page.evaluate(async workspaceId => {
+      const result = await window.peerAgent.projectMemoryPolicy({ workspaceId });
+      const { settingsRevision, profileRevision } = result.policy;
+      return window.peerAgent.projectMemorySetSwitches({
+        workspaceId,
+        expected: { settingsRevision, profileRevision },
+        patch: { globalEnabled: true },
+      });
+    }, fixture.bots[0].workspaceId);
+    assert.equal(report.memoryFixturePolicy.ok, true);
+  }
+  if (memoryPolicyOnly) {
+    await selectBotByName(page, path.basename(fixture.bots[0].path));
+    await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });
+  } else if (recoveryOnly) {
     await checkHistoryRecovery({ page, until, report, captureDirectory: root, bots: fixture.bots, histories: recoveryHistories, readTurns: () => readObserved('turns') });
   } else if (process.argv.includes('--surface-motion-only')) {
     assert.ok(process.argv.includes('--effort-stability'), '--surface-motion-only requires controlled save latency/failure');
@@ -762,7 +781,10 @@ try {
   report.metrics.visibleSearch = metric('search', report.searchSamples);
   report.searchTimings = readObserved('search');
   assert.equal(report.metrics.visibleSearch.pass, true, 'input to visible full-corpus result p50 must stay below 150ms');
-  await page.locator('.bot-search').fill('');
+  const search = page.locator('.bot-search');
+  await search.fill('');
+  await search.press('Escape');
+  await search.waitFor({ state: 'detached' });
   await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
   report.checks.push('five input-to-visible searches across the real message corpus under budget');
   await interaction('open-bot');
@@ -899,9 +921,11 @@ try {
     await checkBotHistoryMotion({ page, until, report, captureDirectory: root, commandFile: workCommand,
       fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
   }
+  if (workSurfaces) await selectBotByName(page, path.basename(fixture.bots[0].path));
   await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
   assert.equal(await page.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true');
   await page.screenshot({ path: path.join(root, 'bot-profile.png') });
+  if (workSurfaces) await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore, open: true });
   await page.locator(BOT_DETAIL_CLOSE).click();
   report.checks.push('Bot settings opens configuration directly');
   await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();

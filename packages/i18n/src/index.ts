@@ -831,7 +831,28 @@ export type TranslationKey =
   | 'projectAgent.drawer.memory.projectSwitch'
   | 'projectAgent.drawer.memory.useMemory'
   | 'projectAgent.drawer.memory.learnPreferences'
-  | 'projectAgent.drawer.memory.learnLater'
+  | 'projectAgent.drawer.memory.autoCurate'
+  | 'projectAgent.drawer.memory.coveredGlobal'
+  | 'projectAgent.drawer.memory.coveredProject'
+  | 'projectAgent.drawer.memory.coveredCurator'
+  | 'projectAgent.drawer.memory.effectiveOn'
+  | 'projectAgent.drawer.memory.effectiveOff'
+  | 'projectAgent.drawer.memory.unknown'
+  | 'projectAgent.drawer.memory.applying'
+  | 'projectAgent.drawer.memory.appliedVersion'
+  | 'projectAgent.drawer.memory.partial'
+  | 'projectAgent.drawer.memory.conflict'
+  | 'projectAgent.drawer.memory.commitFailed'
+  | 'projectAgent.drawer.memory.invalidSettings'
+  | 'projectAgent.drawer.memory.invalidProfile'
+  | 'projectAgent.drawer.memory.invalidScope'
+  | 'projectAgent.drawer.memory.policyUnavailable'
+  | 'projectAgent.drawer.memory.rootPublished'
+  | 'projectAgent.drawer.memory.rootIncomplete'
+  | 'projectAgent.drawer.memory.rootUnsupported'
+  | 'projectAgent.drawer.memory.rootInvalid'
+  | 'projectAgent.drawer.memory.rootDrift'
+  | 'projectAgent.drawer.memory.disabledNotice'
   | 'projectAgent.drawer.settings.name'
   | 'projectAgent.drawer.settings.appearance'
   | 'projectAgent.drawer.settings.workflow'
@@ -2690,10 +2711,31 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.memory.save': '保存',
     'projectAgent.drawer.memory.exportJson': '导出 JSON',
     'projectAgent.drawer.memory.exportMarkdown': '导出 Markdown',
-    'projectAgent.drawer.memory.projectSwitch': '启用记忆',
-    'projectAgent.drawer.memory.useMemory': '对话时使用记忆',
-    'projectAgent.drawer.memory.learnPreferences': '从我的习惯里学偏好',
-    'projectAgent.drawer.memory.learnLater': '学偏好会在后续阶段生效，这个开关现在就会记住。',
+    'projectAgent.drawer.memory.projectSwitch': '当前项目记忆',
+    'projectAgent.drawer.memory.useMemory': '全局记忆',
+    'projectAgent.drawer.memory.learnPreferences': '跨项目偏好学习',
+    'projectAgent.drawer.memory.autoCurate': '自动整理提炼',
+    'projectAgent.drawer.memory.coveredGlobal': '全局记忆关闭，本项目中暂不生效。',
+    'projectAgent.drawer.memory.coveredProject': '当前项目记忆关闭，本项目中暂不生效。',
+    'projectAgent.drawer.memory.coveredCurator': '自动整理关闭，偏好学习暂不生效。',
+    'projectAgent.drawer.memory.effectiveOn': '在此项目中生效',
+    'projectAgent.drawer.memory.effectiveOff': '在此项目中未生效',
+    'projectAgent.drawer.memory.unknown': '无法读取开关状态',
+    'projectAgent.drawer.memory.applying': '正在应用设置…',
+    'projectAgent.drawer.memory.appliedVersion': '当前生效版本 {version}',
+    'projectAgent.drawer.memory.partial': '仅部分设置已应用。上方显示磁盘上的生效状态。',
+    'projectAgent.drawer.memory.conflict': '设置已在别处修改。已刷新，请核对后重试。',
+    'projectAgent.drawer.memory.commitFailed': '未能确认本次设置应用。请查看当前状态后重试。',
+    'projectAgent.drawer.memory.invalidSettings': '全局记忆设置不可读。请检查 settings.json 中的 memory 字段。',
+    'projectAgent.drawer.memory.invalidProfile': '项目记忆设置不可读。请检查当前项目 profile.json 中的 memoryEnabled。',
+    'projectAgent.drawer.memory.invalidScope': '无法识别当前项目。',
+    'projectAgent.drawer.memory.policyUnavailable': '宿主暂时无法确认记忆策略。',
+    'projectAgent.drawer.memory.rootPublished': '数据已迁移，当前版本的常规记忆入口受只读保护。',
+    'projectAgent.drawer.memory.rootIncomplete': '迁移尚未完成，记忆数据受只读保护。',
+    'projectAgent.drawer.memory.rootUnsupported': '记忆档案需要更新版本的 Peer，现已设为只读。',
+    'projectAgent.drawer.memory.rootInvalid': '无法读取记忆档案格式。请检查迁移状态。',
+    'projectAgent.drawer.memory.rootDrift': '发现迁移后出现旧格式写入，档案已设为只读。',
+    'projectAgent.drawer.memory.disabledNotice': '常规记忆已关闭，既有档案仍保留。',
     'projectAgent.drawer.settings.name': '名字',
     'projectAgent.drawer.settings.appearance': '外观',
     'projectAgent.drawer.settings.workflow': '工作方式',
@@ -4290,10 +4332,31 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.memory.save': 'Save',
     'projectAgent.drawer.memory.exportJson': 'Export JSON',
     'projectAgent.drawer.memory.exportMarkdown': 'Export Markdown',
-    'projectAgent.drawer.memory.projectSwitch': 'Enable memory',
-    'projectAgent.drawer.memory.useMemory': 'Use memory in conversations',
+    'projectAgent.drawer.memory.projectSwitch': 'Project memory',
+    'projectAgent.drawer.memory.useMemory': 'Global memory',
     'projectAgent.drawer.memory.learnPreferences': 'Learn preferences from my habits',
-    'projectAgent.drawer.memory.learnLater': 'Preference learning starts in a later step. This switch is saved now.',
+    'projectAgent.drawer.memory.autoCurate': 'Automatic curation',
+    'projectAgent.drawer.memory.coveredGlobal': 'Paused here while global memory is off.',
+    'projectAgent.drawer.memory.coveredProject': 'Paused here while project memory is off.',
+    'projectAgent.drawer.memory.coveredCurator': 'Paused while automatic curation is off.',
+    'projectAgent.drawer.memory.effectiveOn': 'Effective in this project',
+    'projectAgent.drawer.memory.effectiveOff': 'Inactive in this project',
+    'projectAgent.drawer.memory.unknown': 'Switch status unavailable',
+    'projectAgent.drawer.memory.applying': 'Applying settings…',
+    'projectAgent.drawer.memory.appliedVersion': 'Applied version {version}',
+    'projectAgent.drawer.memory.partial': 'Only part of the change applied. The controls show the current saved settings.',
+    'projectAgent.drawer.memory.conflict': 'Settings changed elsewhere. Review the refreshed values and try again.',
+    'projectAgent.drawer.memory.commitFailed': 'The change could not be confirmed. Review the current state before trying again.',
+    'projectAgent.drawer.memory.invalidSettings': 'Global memory settings are unreadable. Check the memory field in settings.json.',
+    'projectAgent.drawer.memory.invalidProfile': 'Project memory settings are unreadable. Check memoryEnabled in this project’s profile.json.',
+    'projectAgent.drawer.memory.invalidScope': 'The current project could not be resolved.',
+    'projectAgent.drawer.memory.policyUnavailable': 'The host could not confirm the memory policy.',
+    'projectAgent.drawer.memory.rootPublished': 'The archive has been migrated. Routine memory access is protected in this version.',
+    'projectAgent.drawer.memory.rootIncomplete': 'Migration is incomplete. The memory archive is protected.',
+    'projectAgent.drawer.memory.rootUnsupported': 'This archive requires a newer version of Peer and is protected.',
+    'projectAgent.drawer.memory.rootInvalid': 'The archive format is unreadable. Check the migration status.',
+    'projectAgent.drawer.memory.rootDrift': 'Legacy writes were detected after migration. The archive is protected.',
+    'projectAgent.drawer.memory.disabledNotice': 'Routine memory is off. Your existing archive is preserved.',
     'projectAgent.drawer.settings.name': 'Name',
     'projectAgent.drawer.settings.appearance': 'Appearance',
     'projectAgent.drawer.settings.workflow': 'Working style',

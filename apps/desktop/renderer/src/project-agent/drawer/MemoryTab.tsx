@@ -1,5 +1,6 @@
 import { MotionDetails } from '../../app/components/MotionDetails';
 import type { I18nRuntime } from '@peer-agent/i18n';
+import type { EffectiveMemoryPolicy, ProjectMemorySetSwitchesRequest, ProjectMemorySetSwitchesResult } from '@peer-agent/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Dropdown } from '../../app/components/Dropdown';
 import { clientApi } from '../../clientApi';
@@ -12,9 +13,7 @@ import { memoryPage } from '../state/memoryPage';
 import {
   readMemoryItems,
   readMemoryRecords,
-  readMemorySwitches,
   type DrawerMemoryItem,
-  type MemorySwitches,
 } from '../state/drawerState';
 
 const KINDS = [
@@ -38,6 +37,32 @@ const STATUSES = [
   { value: 'conflicted', key: 'projectAgent.drawer.memory.status.conflicted' },
 ] as const;
 
+const POLICY_CONTROLS = [
+  { key: 'globalEnabled', raw: 'globalEnabled', label: 'useMemory', effective: 'useMemory' },
+  { key: 'projectEnabled', raw: 'projectEnabled', label: 'projectSwitch', effective: 'useMemory' },
+  { key: 'autoCurate', raw: 'rawAutoCurate', label: 'autoCurate', effective: 'autoCurate' },
+  { key: 'learnPreferences', raw: 'rawLearnPreferences', label: 'learnPreferences', effective: 'learnPreferences' },
+] as const;
+
+const POLICY_REASONS = {
+  invalid_memory_settings: 'invalidSettings',
+  invalid_memory_profile: 'invalidProfile',
+  invalid_memory_scope: 'invalidScope',
+  memory_policy_unavailable: 'policyUnavailable',
+  legacy_memory_writer_fenced: 'rootPublished',
+  memory_migration_incomplete: 'rootIncomplete',
+  memory_writer_floor_unsupported: 'rootUnsupported',
+  invalid_memory_format: 'rootInvalid',
+  legacy_drift_detected: 'rootDrift',
+} as const;
+
+function effectiveLabel(policy: EffectiveMemoryPolicy, control: typeof POLICY_CONTROLS[number]) {
+  if (policy.globalEnabled === false && control.key !== 'globalEnabled') return 'coveredGlobal';
+  if (policy.projectEnabled === false && control.key !== 'projectEnabled') return 'coveredProject';
+  if (control.key === 'learnPreferences' && policy.rawAutoCurate === false) return 'coveredCurator';
+  return policy[control.effective] && !policy.rootStatus.readOnly ? 'effectiveOn' : 'effectiveOff';
+}
+
 function memoryLabel(i18n: I18nRuntime, value: string, options: readonly { value: string; key: Parameters<I18nRuntime['t']>[0] }[]) {
   const option = options.find((item) => item.value === value);
   return option ? i18n.t(option.key) : value;
@@ -59,17 +84,22 @@ function MemoryScope({
 }) {
   const resource = useResourceRead(workspaceId, async () => {
     const result = await clientApi.projectMemoryList({ workspaceId });
-    if (!result.ok || !result.items || !result.switches) throw Error(result.code || 'READ_FAILED');
-    return { items: readMemoryRecords(result.items), switches: readMemorySwitches(result.switches) };
+    if (!result.ok || !result.items || !result.policy) throw Error(result.code || 'READ_FAILED');
+    return { items: readMemoryRecords(result.items), policy: result.policy };
   });
   useEffect(() => clientApi.onProjectAgentChanged(event => {
     if (event.workspaceIds?.includes(workspaceId)) void resource.reload();
   }), [workspaceId, resource.reload]);
   const actions = useResourceActions(workspaceId);
-  const items = resource.value?.items ?? [];
-  const switches = resource.value?.switches;
+  const [receipt, setReceipt] = useState<ProjectMemorySetSwitchesResult | null>(null);
+  const [controlsOpen, setControlsOpen] = useState<boolean>();
+  const policy = resource.value?.policy;
+  const canUse = !resource.error && policy?.useMemory === true && !policy.rootStatus.readOnly;
+  const items = canUse ? resource.value?.items ?? [] : [];
   const notify = useRef(onItems); notify.current = onItems;
-  useEffect(() => { if (resource.value) notify.current?.(readMemoryItems(resource.value.items)); }, [resource.value]);
+  useEffect(() => {
+    if (resource.loaded) notify.current?.(readMemoryItems(canUse ? resource.value?.items : []));
+  }, [resource.loaded, resource.value, canUse]);
   const [exported, setExported] = useState<string | null>(null);
   const memoryRoot = useRef<HTMLDivElement | null>(null);
   const editorTrigger = useRef<HTMLButtonElement | null>(null);
@@ -102,16 +132,42 @@ function MemoryScope({
   const page = memoryPage(items, { kind, trust, status }, pageState.scope === pageScope ? pageState.index : 0);
   const visible = page.items;
 
-  function updateSwitch(patch: Partial<MemorySwitches>) {
-    void command('switches', () => clientApi.projectMemorySetSwitches({ workspaceId, ...patch }));
+  function updateSwitch(patch: ProjectMemorySetSwitchesRequest['patch']) {
+    if (!policy) return;
+    void actions.run('switches', async () => {
+      setReceipt(null);
+      const result = await clientApi.projectMemorySetSwitches({
+        workspaceId, patch,
+        expected: { settingsRevision: policy.settingsRevision, profileRevision: policy.profileRevision },
+      });
+      setReceipt(result);
+      const snapshot = resource.snapshot().value;
+      if (result.effective && (!snapshot || result.effective.policyEpoch === 0
+        || result.effective.policyEpoch >= snapshot.policy.policyEpoch)) {
+        resource.accept({
+          policy: result.effective,
+          items: result.effective.useMemory && !result.effective.rootStatus.readOnly
+            ? snapshot?.items ?? [] : [],
+        });
+      }
+      void reload();
+      if (!result.ok && !result.effective) throw Error(result.code);
+    });
   }
+
+  const statusKeys = policy?.reasonCodes.map(code => POLICY_REASONS[code as keyof typeof POLICY_REASONS])
+    .filter(key => key != null) ?? [];
+  const policyBusy = actions.get('switches').pending;
+  const commitStatuses = [receipt?.settingsCommit, receipt?.profileCommit];
+  const partial = receipt?.ok === false && commitStatuses.includes('applied');
+  const conflict = commitStatuses.includes('conflict');
 
   return (
     <div ref={memoryRoot} tabIndex={-1} className="bot-drawer-tab bot-memory-tab">
-      <section className="bot-memory-section">
+      <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={resource.error} onReload={reload} />
+      {canUse ? <section className="bot-memory-section">
         <h2>{i18n.t('projectAgent.drawer.memory.saved')}</h2>
         <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p>
-        <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={resource.error} onReload={reload} />
         {resource.loaded && !resource.error && items.length === 0 ? (
           <div className="bot-memory-empty" role="status">
             <svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
@@ -256,52 +312,53 @@ function MemoryScope({
             </div>
           </>
         ) : null}
-      </section>
+      </section> : null}
+      <MotionDetails className="bot-memory-controls"
+        open={controlsOpen ?? Boolean(policy && !canUse)}
+        onToggle={event => {
+          if (event.target === event.currentTarget) setControlsOpen(event.currentTarget.open);
+        }}>
+        <summary id="bot-memory-policy-title"><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
+        <section className="bot-memory-policy" aria-labelledby="bot-memory-policy-title">
+          {policy && !resource.error ? <>
+            <div className="bot-memory-settings-card" aria-busy={policyBusy}>
+              {POLICY_CONTROLS.map(control => {
+                const label = i18n.t(`projectAgent.drawer.memory.${control.label}`);
+                const flag = policy[control.raw];
+                const descriptionId = `memory-policy-${control.key}`;
+                return <div className="bot-memory-setting-row" key={control.key}>
+                  <div>
+                    <span>{label}</span>
+                    <p className="bot-drawer-note" id={descriptionId}>
+                      {i18n.t(`projectAgent.drawer.memory.${flag == null ? 'unknown' : effectiveLabel(policy, control)}`)}
+                    </p>
+                  </div>
+                  {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy}
+                    aria-label={label} aria-describedby={descriptionId}
+                    onCheckedChange={checked => updateSwitch({ [control.key]: checked })} />}
+                </div>;
+              })}
+            </div>
+            <div className="bot-memory-policy-status" role="status">
+              {policyBusy ? <p>{i18n.t('projectAgent.drawer.memory.applying')}</p>
+                : policy.policyEpoch > 0 ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
+              {receipt?.ok === false ? <p>{i18n.t(partial
+                ? 'projectAgent.drawer.memory.partial'
+                : conflict ? 'projectAgent.drawer.memory.conflict' : 'projectAgent.drawer.memory.commitFailed')}</p> : null}
+              {statusKeys.map(key => <p key={key}>{i18n.t(`projectAgent.drawer.memory.${key}`)}</p>)}
+              {!canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
+            </div>
+          </> : null}
+          {actions.get('switches').error && !receipt?.effective
+            ? <ResourceFeedback i18n={i18n} action={actions.get('switches')} onReload={reload} />
+            : null}
+        </section>
+      </MotionDetails>
       <ResourceFeedback i18n={i18n} action={actions.get('export')} onReload={reload} />
       {exported ? <div><p>{i18n.t('resources.exported')}: <code>{exported}</code></p>
         <button type="button" className="ui-button" disabled={actions.get('openExport').pending} onClick={() => void actions.run('openExport', async () => {
           const result = await clientApi.openPath(exported, undefined, { mode: 'reveal' }); if (!result.ok) throw Error('OPEN_FAILED');
         })}>{i18n.t('resources.openFile')}</button><ResourceFeedback i18n={i18n} action={actions.get('openExport')} /></div> : null}
-      <ResourceFeedback i18n={i18n} action={actions.get('switches')} onReload={reload} />
-      <MotionDetails className="bot-memory-controls">
-        <summary><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
-        <div className="bot-memory-settings-card" hidden={!switches}>
-          <div className="bot-memory-setting-group">
-            <span className="bot-memory-setting-scope">{i18n.t('projectAgent.drawer.memory.scope.project')}</span>
-            <div className="bot-memory-setting-row">
-              <span>{i18n.t('projectAgent.drawer.memory.projectSwitch')}</span>
-              <Switch
-                disabled={locked || actions.get('switches').pending}
-                checked={switches?.memoryEnabled ?? false}
-                aria-label={i18n.t('projectAgent.drawer.memory.projectSwitch')}
-                onCheckedChange={(checked) => updateSwitch({ memoryEnabled: checked })}
-              />
-            </div>
-          </div>
-          <div className="bot-memory-setting-group">
-            <span className="bot-memory-setting-scope">{i18n.t('projectAgent.drawer.memory.scope.global')}</span>
-            <div className="bot-memory-setting-row">
-              <span>{i18n.t('projectAgent.drawer.memory.useMemory')}</span>
-              <Switch
-                disabled={locked || actions.get('switches').pending}
-                checked={switches?.useMemory ?? false}
-                aria-label={i18n.t('projectAgent.drawer.memory.useMemory')}
-                onCheckedChange={(checked) => updateSwitch({ useMemory: checked })}
-              />
-            </div>
-            <div className="bot-memory-setting-row">
-              <span>{i18n.t('projectAgent.drawer.memory.learnPreferences')}</span>
-              <Switch
-                disabled={locked || actions.get('switches').pending}
-                checked={switches?.learnPreferences ?? false}
-                aria-label={i18n.t('projectAgent.drawer.memory.learnPreferences')}
-                onCheckedChange={(checked) => updateSwitch({ learnPreferences: checked })}
-              />
-            </div>
-            <p className="bot-drawer-note">{i18n.t('projectAgent.drawer.memory.learnLater')}</p>
-          </div>
-        </div>
-      </MotionDetails>
     </div>
   );
 }

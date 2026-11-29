@@ -315,6 +315,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectObjectivesPause: (params) => ipcRenderer.invoke('project-objectives:pause', params),
   projectObjectivesResume: (params) => ipcRenderer.invoke('project-objectives:resume', params),
   projectObjectivesDelete: (params) => ipcRenderer.invoke('project-objectives:delete', params),
+  projectMemoryPolicy: (params) => ipcRenderer.invoke('project-memory:policy', params),
   projectMemoryList: (params) => ipcRenderer.invoke('project-memory:list', params),
   projectMemoryPin: (params) => ipcRenderer.invoke('project-memory:pin', params),
   projectMemoryForget: (params) => ipcRenderer.invoke('project-memory:forget', params),

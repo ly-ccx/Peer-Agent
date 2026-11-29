@@ -305,7 +305,7 @@ export function createClassicCoreBridge({
         ? params.workspaceIds.filter((id) => typeof id === 'string' && id)
         : [];
       if (workspaceIds.length > 0) {
-        broadcast?.('project-agent:changed', { workspaceIds });
+        broadcast?.('project-agent:changed', { workspaceIds, ...(params?.memoryPolicyChanged === true ? { memoryPolicyChanged: true } : {}) });
       }
       scheduleProjectBotHostStatusRefresh();
       return;
@@ -1156,6 +1156,10 @@ export function createClassicCoreBridge({
     return requireClient().request('classic.llm.quota', { id }, { timeoutMs: 25_000 });
   }
 
+  async function projectMemoryPolicy(params = {}) {
+    return requireClient().request('project.memory.policy', params || {});
+  }
+
   async function projectMemoryList(params = {}) {
     return requireClient().request('project.memory.list', params || {});
   }
@@ -1500,6 +1504,7 @@ export function createClassicCoreBridge({
     listLlmCatalog,
     completeLlmPrompt,
     fetchLlmQuota,
+    projectMemoryPolicy,
     projectMemoryList,
     projectMemoryPin,
     projectMemoryForget,

@@ -63,6 +63,7 @@ import type {
   ProjectMemoryExportResult,
   ProjectMemoryForgetRequest,
   ProjectMemoryItemResult,
+  ProjectMemoryPolicyResult,
   ProjectMemoryListRequest,
   ProjectMemoryListResult,
   ProjectMemoryPinRequest,
@@ -1169,6 +1170,7 @@ export interface BootstrapPreloadApi {
   readonly projectObjectivesPause: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesResume: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesDelete: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
+  readonly projectMemoryPolicy: (params: { readonly workspaceId: string }) => Promise<ProjectMemoryPolicyResult>;
   readonly projectMemoryList: (params: ProjectMemoryListRequest) => Promise<ProjectMemoryListResult>;
   readonly projectMemoryPin: (params: ProjectMemoryPinRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryForget: (params: ProjectMemoryForgetRequest) => Promise<ProjectMemoryItemResult>;
@@ -1176,7 +1178,7 @@ export interface BootstrapPreloadApi {
   readonly projectMemoryEdit: (params: ProjectMemoryEditRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryExport: (params: ProjectMemoryExportRequest) => Promise<ProjectMemoryExportResult>;
   readonly projectMemorySetSwitches: (params: ProjectMemorySetSwitchesRequest) => Promise<ProjectMemorySetSwitchesResult>;
-  readonly onProjectAgentChanged: (listener: (event: { workspaceIds: readonly string[] }) => void) => () => void;
+  readonly onProjectAgentChanged: (listener: (event: { workspaceIds: readonly string[]; memoryPolicyChanged?: boolean }) => void) => () => void;
   readonly onProjectAgentObligationGrants: (listener: (event: { workspaceId?: string; grantId?: string | null; status?: string | null }) => void) => () => void;
   readonly onProjectAgentConversationChanged: (listener: (event: { workspaceIds: readonly string[] }) => void) => () => void;
   readonly onProjectAgentActivity: (listener: (event: ProjectAgentActivity) => void) => () => void;

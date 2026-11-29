@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { loadMigratedSettings, normalizeProjectAgentSettings, SETTINGS_MIGRATIONS } from '@peer-agent/runtime-node';
 import { pathOf } from './data-store.mjs';
@@ -64,18 +65,52 @@ function sanitizeRuntimeModelRouting(raw) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function hasValidMemoryFields(document) {
+  if (!Object.hasOwn(document, 'memory')) return true;
+  const { memory } = document;
+  return !!memory && typeof memory === 'object' && !Array.isArray(memory)
+    && ['enabled', 'autoCurate', 'learnPreferences'].every(key =>
+      !Object.hasOwn(memory, key) || typeof memory[key] === 'boolean');
+}
+
 export function createSettingsStore({ settingsFile = pathOf('settings'), onChange = null } = {}) {
-  function readAll() {
-    return loadMigratedSettings(settingsFile);
+  // The native policy writer uses the same mkdir lock for settings.json CAS.
+  function withSettingsLock(run) {
+    const lock = `${settingsFile}.lock`;
+    const deadline = Date.now() + 500;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      try {
+        mkdirSync(lock);
+        break;
+      } catch (error) {
+        if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
+        Atomics.wait(wait, 0, 0, 5);
+      }
+    }
+    try { return run(); } finally { rmdirSync(lock); }
   }
 
   function writeAll(obj) {
-    mkdirSync(path.dirname(settingsFile), { recursive: true });
-    writeFileSync(settingsFile, JSON.stringify(obj, null, 2), 'utf8');
+    const stage = `${settingsFile}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(stage, JSON.stringify(obj, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      renameSync(stage, settingsFile);
+    } finally {
+      if (existsSync(stage)) unlinkSync(stage);
+    }
   }
 
   function getAll() {
-    return readAll();
+    if (!existsSync(settingsFile)) return {};
+    return withSettingsLock(() => {
+      let stored;
+      try { stored = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { return {}; }
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
+      // Preserve invalid settings for Core diagnostics and explicit repair.
+      if (!hasValidMemoryFields(stored)) return stored;
+      return loadMigratedSettings(settingsFile);
+    });
   }
 
   // Runtime gates need fresh policy, not a repeated full workspace identity repair.
@@ -85,13 +120,12 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
     try { settings = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { return {}; }
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return {};
     const current = SETTINGS_MIGRATIONS.reduce((max, migration) => Math.max(max, migration.version), 0);
-    if (!Number.isSafeInteger(settings.schemaVersion) || settings.schemaVersion < current) settings = readAll();
-    const agent = normalizeProjectAgentSettings(settings.projectAgent), memory = settings.memory;
+    if (!Number.isSafeInteger(settings.schemaVersion) || settings.schemaVersion < current) settings = getAll();
+    const agent = normalizeProjectAgentSettings(settings.projectAgent);
     const modelRouting = sanitizeRuntimeModelRouting(settings.modelRouting);
     return {
       projectAgent: Object.fromEntries(['shell', 'concurrency', 'proactivity', 'communicationStyle', 'quietHours', 'digestTime', 'interactiveResults']
         .map(key => [key, agent[key]])),
-      memory: { enabled: memory?.enabled !== false, learnPreferences: memory?.learnPreferences !== false },
       ...(modelRouting ? { modelRouting } : {}),
     };
   }
@@ -99,13 +133,24 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
   /** 浅合并写入（只覆盖传入的顶层 key），返回合并后的完整设置。 */
   function merge(partial) {
     if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
-      return readAll();
+      return getAll();
     }
-    const next = { ...readAll(), ...partial };
-    writeAll(next);
+    const { memory: _nativePolicy, ...update } = partial;
+    mkdirSync(path.dirname(settingsFile), { recursive: true });
+    const next = withSettingsLock(() => {
+      if (existsSync(settingsFile)) {
+        const stored = JSON.parse(readFileSync(settingsFile, 'utf8'));
+        if (!stored || typeof stored !== 'object' || Array.isArray(stored) || !hasValidMemoryFields(stored)) {
+          throw Error('invalid_memory_settings');
+        }
+      }
+      const merged = { ...loadMigratedSettings(settingsFile), ...update };
+      writeAll(merged);
+      return merged;
+    });
     if (typeof onChange === 'function') {
       try {
-        onChange(partial, next);
+        onChange(update, next);
       } catch {
         // listener errors must not roll back persisted settings
       }

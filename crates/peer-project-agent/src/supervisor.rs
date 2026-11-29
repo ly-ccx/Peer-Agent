@@ -13,7 +13,7 @@ use crate::{
         decide_session_acceptance,
     },
     atomic_write, interactive_context_extension, is_interactive_results_enabled_in_settings,
-    memory::create_snapshot,
+    memory::create_snapshot_if_allowed,
     now_iso,
     scheduler::{ExecutionScheduler, SelectionOutcome},
     sha256_json,
@@ -2053,7 +2053,7 @@ impl SessionSupervisor {
         }
         self.check_delegation_capabilities(&req)?;
         let at = now_iso();
-        let snapshot = create_snapshot(&self.data_home, &req.workspace_id)?;
+        let snapshot = create_snapshot_if_allowed(&self.data_home, &req.workspace_id)?;
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
         let use_worktree = !req.read_only
             && (req.isolation == "worktree"
@@ -2215,7 +2215,6 @@ impl SessionSupervisor {
                 "requirementsDeclared": !req.required_capabilities.is_empty(),
                 "checkedAt": at,
             },
-            "memorySnapshotId": snapshot.snapshot_id,
             "priority": req.priority,
             "dependsOn": req.depends_on,
             "isolation": req.isolation,
@@ -2223,6 +2222,16 @@ impl SessionSupervisor {
             "executionGeneration": execution_generation,
             "depth": 1,
             "modelSelection": model_selection,
+        });
+        let snapshot_admission = snapshot.and_then(|snapshot| {
+            let (gate, policy) =
+                crate::memory::policy::PolicyGate::open(&self.data_home, &req.workspace_id).ok()?;
+            if snapshot.policy_epoch == Some(policy.policy_epoch) && policy.allows_legacy_read() {
+                origin["memorySnapshotId"] = json!(snapshot.snapshot_id);
+                Some(gate)
+            } else {
+                None
+            }
         });
         if let Some(ref predecessor) = req.supersedes {
             origin["supersedes"] = json!(predecessor);
@@ -2287,6 +2296,7 @@ impl SessionSupervisor {
             "progress": {"total": 1, "completed": 0, "failed": 0, "blocked": 0, "percent": 0},
         });
         self.write_plan(&plan)?;
+        drop(snapshot_admission);
 
         if let Some(ref aid) = approval_id {
             let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));

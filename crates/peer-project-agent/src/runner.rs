@@ -1650,6 +1650,108 @@ fn push_public_update(updates: &mut Vec<Value>, total_chars: &mut usize, text: &
 struct TurnCompactionOutcome {
     summary: String,
     compaction_epoch: u64,
+    memory_free: bool,
+}
+
+const MEMORY_ADMISSION_CHANGED: &str = "memory_policy_changed_before_send";
+
+#[derive(Clone, Copy)]
+enum ModelRequestShape {
+    Standard,
+    FinalToolRound,
+    Synthesis,
+    ProseSynthesisRetry,
+}
+
+impl ModelRequestShape {
+    fn system_prompt(self, base: &str) -> std::borrow::Cow<'_, str> {
+        let instruction = match self {
+            Self::Standard => return std::borrow::Cow::Borrowed(base),
+            Self::FinalToolRound => {
+                "FINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. If you need to delegate work, call `spawn_session` now. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
+            }
+            Self::Synthesis | Self::ProseSynthesisRetry => {
+                "FINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response because the per-turn tool-round limit has been reached. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
+            }
+        };
+        std::borrow::Cow::Owned(format!("{base}\n\n{instruction}"))
+    }
+
+    fn messages<'a>(
+        self,
+        messages: &'a [Value],
+        memory_free: Option<&MemorySendContext>,
+    ) -> std::borrow::Cow<'a, [Value]> {
+        let admitted = memory_free.map_or(std::borrow::Cow::Borrowed(messages), |memory| {
+            std::borrow::Cow::Owned(memory.safe_history(messages))
+        });
+        // Flatten only after admission so tool observations retain their source
+        // identity for filtering if a memory-bearing request must be rebuilt.
+        match self {
+            Self::ProseSynthesisRetry => {
+                std::borrow::Cow::Owned(flatten_history_for_prose_synthesis(&admitted))
+            }
+            _ => admitted,
+        }
+    }
+}
+
+struct MemorySendContext {
+    epoch: u64,
+    initially_allowed: bool,
+    lease_epoch: Option<String>,
+    safe_prompt: String,
+    memory_free_attempt: AtomicBool,
+    memory_free_calls: HashSet<String>,
+}
+
+impl MemorySendContext {
+    fn is_current(&self, home: &Path, workspace: &str) -> bool {
+        self.initially_allowed
+            && crate::memory::policy::effective_memory_policy(home, workspace)
+                .admits_epoch(self.epoch)
+    }
+
+    fn remember_calls(&mut self, calls: &[Value]) {
+        if !self.memory_free_attempt.load(Ordering::Relaxed) {
+            return;
+        }
+        self.memory_free_calls
+            .extend(calls.iter().filter_map(|call| {
+                let name = call["name"].as_str()?;
+                if name.starts_with("memory_") {
+                    return None;
+                }
+                call["id"].as_str().map(str::to_owned)
+            }));
+    }
+
+    fn safe_history(&self, messages: &[Value]) -> Vec<Value> {
+        messages
+            .iter()
+            .filter_map(|message| match message["role"].as_str() {
+                Some("user") => Some(message.clone()),
+                Some("assistant") => {
+                    let mut calls = message["toolCalls"].as_array()?.clone();
+                    calls.retain(|call| {
+                        call["id"]
+                            .as_str()
+                            .is_some_and(|id| self.memory_free_calls.contains(id))
+                    });
+                    (!calls.is_empty())
+                        .then(|| json!({"role": "assistant", "content": null, "toolCalls": calls}))
+                }
+                Some("tool")
+                    if message["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| self.memory_free_calls.contains(id)) =>
+                {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl ProjectAgentRunner {
@@ -1660,12 +1762,14 @@ impl ProjectAgentRunner {
         workspace_id: &str,
         conversation_id: &str,
         system_prompt: &str,
+        shape: ModelRequestShape,
         live_messages: &[Value],
         tools_json: &Value,
         live: &LiveHistory,
         accounting: &mut RuntimeUsageAccounting,
         cancel: &CancellationToken,
         context: (&str, u64, &SectionFingerprints),
+        memory: &MemorySendContext,
     ) -> Result<ModelTurn, ModelError> {
         let delays = self
             .retry_delays_ms
@@ -1676,35 +1780,69 @@ impl ProjectAgentRunner {
         if cancel.is_cancelled() {
             return Err(ModelError::new("CANCELLED"));
         }
-        let prepared = model
-            .prepare_materialized_request(
-                &self.data_home,
-                conversation_id,
-                system_prompt,
-                &json!({"messages": live_messages}),
-                tools_json,
-                live,
-                cancel,
-            )
-            .await?;
+        let mut use_memory = memory.is_current(&self.data_home, workspace_id);
+        let mut prepared = None;
+        let safe_tools = crate::skill_packs::without_memory_definitions(tools_json);
+        let safe_live = LiveHistory::default();
         let mut attempts = 0;
         let mut deadline = None;
         let mut permit = None;
-        let reply_offered = tools_json.as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == "post_reply")
-        });
         loop {
             if cancel.is_cancelled() {
                 return Err(ModelError::new("CANCELLED"));
             }
+            let active_tools = if use_memory { tools_json } else { &safe_tools };
+            if prepared.is_none() {
+                let messages = shape.messages(live_messages, (!use_memory).then_some(memory));
+                let system_prompt = shape.system_prompt(if use_memory {
+                    system_prompt
+                } else {
+                    &memory.safe_prompt
+                });
+                prepared = Some(
+                    model
+                        .prepare_materialized_request(
+                            &self.data_home,
+                            conversation_id,
+                            &system_prompt,
+                            &json!({"messages": messages}),
+                            active_tools,
+                            if use_memory { live } else { &safe_live },
+                            cancel,
+                        )
+                        .await?,
+                );
+            }
+            let reply_offered = active_tools.as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "post_reply")
+            });
             attempts += 1;
             let stream_state = Mutex::new((Some(String::new()), String::new()));
             let result = prepared
-                .send_with_deltas(
+                .as_ref()
+                .expect("prepared request")
+                .send_with_admission(
                     cancel,
                     deadline,
+                    || {
+                        if memory.lease_epoch.as_deref().is_some_and(|epoch| {
+                            !self.coordination.holds_generation(workspace_id, epoch)
+                        }) {
+                            return Err(ModelError::new("LEASE_REQUIRED"));
+                        }
+                        if !use_memory {
+                            return Ok(None);
+                        }
+                        let (gate, current) =
+                            crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
+                                .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
+                        if !current.admits_epoch(memory.epoch) {
+                            return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
+                        }
+                        Ok(Some(gate))
+                    },
                     // Preview state belongs to this physical attempt.
                     async |delta| {
                         if let Ok(mut state) = stream_state.lock() {
@@ -1780,11 +1918,26 @@ impl ProjectAgentRunner {
             {
                 self.set_activity_phase(workspace_id, "thinking", Some(""), false);
             }
+            if use_memory
+                && result
+                    .as_ref()
+                    .is_err_and(|error| error.code == MEMORY_ADMISSION_CHANGED)
+            {
+                use_memory = false;
+                prepared = None;
+                attempts -= 1;
+                continue;
+            }
             record_attempt_usage(accounting, &result, true);
             match result {
                 Ok(turn) => {
-                    self.context_tracker
-                        .commit(context.0, context.1, context.2.clone());
+                    memory
+                        .memory_free_attempt
+                        .store(!use_memory, Ordering::Relaxed);
+                    if use_memory {
+                        self.context_tracker
+                            .commit(context.0, context.1, context.2.clone());
+                    }
                     return Ok(turn);
                 }
                 Err(mut err) => {
@@ -1819,6 +1972,8 @@ impl ProjectAgentRunner {
         committed_ids: &mut Vec<Option<String>>,
         accounting: &mut RuntimeUsageAccounting,
         cancel: &CancellationToken,
+        workspace_id: &str,
+        memory: &MemorySendContext,
     ) -> Result<Option<TurnCompactionOutcome>, ModelError> {
         let Some(last_user_idx) = live_messages.iter().rposition(|m| m["role"] == "user") else {
             return Ok(None);
@@ -1842,18 +1997,23 @@ impl ProjectAgentRunner {
         } else {
             live_messages[1..split_at].to_vec()
         };
-        let summary_msgs = prepare_summary_messages(&old_slice);
-        if summary_msgs.is_empty() {
-            return Ok(None);
-        }
-        let continuity_val = continuity_summary.map(|s| json!({ "summary": s }));
-        let Ok(input) = build_compaction_summary_input(continuity_val.as_ref(), summary_msgs)
-        else {
-            return Ok(None);
+        let current = || memory.is_current(&self.data_home, workspace_id);
+        let structural_without_memory = || {
+            let messages = prepare_summary_messages(&memory.safe_history(&old_slice));
+            let input = build_compaction_summary_input(None, messages).ok()?;
+            build_structural_compaction_summary(&input).ok()
         };
-
-        let (method, summary) = match compaction_summary_prompts() {
-            Ok((sys, prompt)) => {
+        let normal = if current() {
+            let summary_msgs = prepare_summary_messages(&old_slice);
+            if summary_msgs.is_empty() {
+                return Ok(None);
+            }
+            let continuity_val = continuity_summary.map(|s| json!({ "summary": s }));
+            let Ok(input) = build_compaction_summary_input(continuity_val.as_ref(), summary_msgs)
+            else {
+                return Ok(None);
+            };
+            let llm = if let Ok((sys, prompt)) = compaction_summary_prompts() {
                 let summary_hist = json!({
                     "messages": [{
                         "role": "user",
@@ -1861,32 +2021,57 @@ impl ProjectAgentRunner {
                     }]
                 });
                 let res = model
-                    .turn_with_history(
-                        &sys,
-                        &summary_hist,
-                        &json!([]),
-                        &LiveHistory::default(),
+                    .prepare_request(&sys, &summary_hist, &json!([]), &LiveHistory::default())?
+                    .send_with_admission(
                         cancel,
+                        None,
+                        || {
+                            let (gate, policy) = crate::memory::policy::PolicyGate::open(
+                                &self.data_home,
+                                workspace_id,
+                            )
+                            .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
+                            if !policy.admits_epoch(memory.epoch) {
+                                return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
+                            }
+                            Ok(gate)
+                        },
+                        async |_| Ok(()),
                     )
                     .await;
                 record_attempt_usage(accounting, &res, false);
                 match res {
-                    Ok(t) if t.calls.is_empty() && !t.content.trim().is_empty() => {
-                        ("llm", t.content)
+                    Ok(turn) if turn.calls.is_empty() && !turn.content.trim().is_empty() => {
+                        Some(turn.content)
                     }
-                    Err(e) if e.code == "CANCELLED" || e.code == ModelError::AUTH_REJECTED => {
-                        return Err(e);
+                    Err(error)
+                        if error.code == "CANCELLED" || error.code == ModelError::AUTH_REJECTED =>
+                    {
+                        return Err(error);
                     }
-                    _ => match build_structural_compaction_summary(&input) {
-                        Ok(s) => ("structured", s),
-                        Err(_) => return Ok(None),
-                    },
+                    _ => None,
                 }
+            } else {
+                None
+            };
+            if current() {
+                llm.map(|summary| ("llm", summary)).or_else(|| {
+                    build_structural_compaction_summary(&input)
+                        .ok()
+                        .map(|summary| ("structured", summary))
+                })
+            } else {
+                None
             }
-            Err(_) => match build_structural_compaction_summary(&input) {
-                Ok(s) => ("structured", s),
-                Err(_) => return Ok(None),
-            },
+        } else {
+            None
+        };
+        let (method, summary, memory_free) = if let Some((method, summary)) = normal {
+            (method, summary, false)
+        } else if let Some(summary) = structural_without_memory() {
+            ("structured", summary, true)
+        } else {
+            return Ok(None);
         };
 
         let retained_id = if last_user_idx > 0 {
@@ -1955,6 +2140,7 @@ impl ProjectAgentRunner {
         Ok(Some(TurnCompactionOutcome {
             summary,
             compaction_epoch: next_epoch,
+            memory_free,
         }))
     }
 
@@ -2311,7 +2497,10 @@ impl ProjectAgentRunner {
             .as_ref()
             .map(|p| p.effective_communication_style(&global_communication_style))
             .unwrap_or(global_communication_style.as_str());
-        let memory_enabled = profile.as_ref().is_none_or(|p| p.is_memory_enabled());
+        let initial_memory =
+            crate::memory::policy::effective_memory_policy(&self.data_home, opts.workspace_id);
+        let memory_epoch = initial_memory.policy_epoch;
+        let memory_enabled = initial_memory.allows_legacy_read();
         let mut unreported_anchor_sessions = Vec::new();
         for s in &sessions {
             if s.status != "result_ready" {
@@ -2415,7 +2604,10 @@ impl ProjectAgentRunner {
                 let home = self.data_home.clone();
                 let workspace = opts.workspace_id.to_owned();
                 move || {
-                    if memory_enabled {
+                    if let Ok((_gate, policy)) =
+                        crate::memory::policy::PolicyGate::open(&home, &workspace)
+                        && policy.admits_epoch(memory_epoch)
+                    {
                         MemoryStore::new(&home)
                             .list(&MemoryFilter {
                                 scope: None,
@@ -2692,7 +2884,7 @@ impl ProjectAgentRunner {
             model.provider(),
             model.model_id()
         );
-        let build_system_prompt = |continuity: Option<&str>, epoch| {
+        let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
             let prior = self.context_tracker.prior(&context_id, epoch);
             assemble_project_agent_context_with_delta(
                 &ProjectAgentContextInput {
@@ -2704,16 +2896,16 @@ impl ProjectAgentRunner {
                     model: model.model_id(),
                     turn_kind: opts.kind,
                     instructions: &instructions,
-                    memories: &memories,
+                    memories: if include_memory { &memories } else { &[] },
                     sessions: &sessions,
                     objectives: &objectives,
                     current_input_anchors: &current_input_anchors,
                     wake_events: opts.wake_events,
                     continuity_summary: continuity,
-                    retry_continuity: retry_continuity.as_ref(),
-                    working_context: working_context.as_ref(),
-                    agent_messages: &agent_messages,
-                    skill_pack_catalog: skill_pack_catalog.as_deref(),
+                    retry_continuity: retry_continuity.as_ref().filter(|_| include_memory),
+                    working_context: working_context.as_ref().filter(|_| include_memory),
+                    agent_messages: if include_memory { &agent_messages } else { &[] },
+                    skill_pack_catalog: skill_pack_catalog.as_deref().filter(|_| include_memory),
                     mounted_capabilities_summary: mounted_capabilities_summary.as_deref(),
                     host_surface,
                     interactive_publishing_available,
@@ -2721,6 +2913,26 @@ impl ProjectAgentRunner {
                 },
                 &prior,
             )
+        };
+        let memory_is_current = || {
+            memory_enabled
+                && crate::memory::policy::effective_memory_policy(
+                    &self.data_home,
+                    opts.workspace_id,
+                )
+                .admits_epoch(memory_epoch)
+        };
+        let build_system_prompt = |continuity: Option<&str>, epoch| {
+            let current = memory_is_current();
+            build_context(continuity.filter(|_| current), epoch, current)
+        };
+        let mut memory_send = MemorySendContext {
+            epoch: memory_epoch,
+            initially_allowed: memory_enabled,
+            lease_epoch: self.coordination.lease_epoch(opts.workspace_id),
+            safe_prompt: build_context(None, compaction_epoch, false).0,
+            memory_free_attempt: AtomicBool::new(false),
+            memory_free_calls: HashSet::new(),
         };
         let (mut system_prompt, mut fingerprints) =
             build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
@@ -2764,7 +2976,8 @@ impl ProjectAgentRunner {
                 Arc::clone(&self.coordination),
                 Arc::clone(&turn_state),
             )
-            .with_verifier_model(verifier_model.unwrap_or(model).clone()),
+            .with_verifier_model(verifier_model.unwrap_or(model).clone())
+            .with_memory_epoch(memory_epoch),
         ));
         if let Some(bridge) = interactive_bridge {
             let direct_plan_id = format!("bot-reply:{turn_id}");
@@ -2793,12 +3006,18 @@ impl ProjectAgentRunner {
         }
         let (mut projection, mut tools_json) = if projection_mode == ToolProjectionMode::Progressive
         {
-            let allowlist = build_allowlist(&initial_packs, &[]);
+            let mut allowlist = build_allowlist(&initial_packs, &[]);
+            if !memory_is_current() {
+                allowlist.retain(|cap| !crate::skill_packs::is_memory_capability(cap));
+            }
             let proj = registry.project_for_mode(RuntimeMode::ProjectAgent, Some(&allowlist))?;
             let defs = ordered_definitions(&proj, &allowlist);
             (proj, defs)
         } else {
-            let proj = registry.project_for_mode(RuntimeMode::ProjectAgent, None)?;
+            let mut proj = registry.project_for_mode(RuntimeMode::ProjectAgent, None)?;
+            if !memory_is_current() {
+                proj = proj.excluding(crate::skill_packs::is_memory_capability)?;
+            }
             let defs = proj.definitions();
             (proj, defs)
         };
@@ -2846,11 +3065,17 @@ impl ProjectAgentRunner {
                         &mut committed_message_ids,
                         &mut accounting,
                         cancel,
+                        opts.workspace_id,
+                        &memory_send,
                     )
                     .await
             {
                 continuity_summary = Some(done.summary);
                 compaction_epoch = done.compaction_epoch;
+                if done.memory_free {
+                    memory_send.safe_prompt =
+                        build_context(continuity_summary.as_deref(), compaction_epoch, false).0;
+                }
                 (system_prompt, fingerprints) =
                     build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
                 compacted_this_turn = true;
@@ -2930,28 +3155,25 @@ impl ProjectAgentRunner {
             let near_cutoff = opts.kind == "user"
                 && can_deliver
                 && (round >= max_rounds || max_tool_calls.saturating_sub(total_tool_calls) <= 2);
-            fn round_prompt_for(base: &str, near_cutoff: bool) -> std::borrow::Cow<'_, str> {
-                if near_cutoff {
-                    std::borrow::Cow::Owned(format!(
-                        "{base}\n\nFINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. If you need to delegate work, call `spawn_session` now. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
-                    ))
-                } else {
-                    std::borrow::Cow::Borrowed(base)
-                }
-            }
-            let round_system_prompt = round_prompt_for(&system_prompt, near_cutoff);
+            let round_shape = if near_cutoff {
+                ModelRequestShape::FinalToolRound
+            } else {
+                ModelRequestShape::Standard
+            };
             let model_turn = match self
                 .call_model_with_retry(
                     model,
                     opts.workspace_id,
                     opts.conversation_id,
-                    &round_system_prompt,
+                    &system_prompt,
+                    round_shape,
                     &live_messages,
                     &tools_json,
                     &live,
                     &mut accounting,
                     cancel,
                     (&context_id, compaction_epoch, &fingerprints),
+                    &memory_send,
                 )
                 .await
             {
@@ -2974,30 +3196,41 @@ impl ProjectAgentRunner {
                             &mut committed_message_ids,
                             &mut accounting,
                             cancel,
+                            opts.workspace_id,
+                            &memory_send,
                         )
                         .await
                     {
                         Ok(Some(done)) => {
                             continuity_summary = Some(done.summary);
                             compaction_epoch = done.compaction_epoch;
+                            if done.memory_free {
+                                memory_send.safe_prompt = build_context(
+                                    continuity_summary.as_deref(),
+                                    compaction_epoch,
+                                    false,
+                                )
+                                .0;
+                            }
                             (system_prompt, fingerprints) = build_system_prompt(
                                 continuity_summary.as_deref(),
                                 compaction_epoch,
                             );
-                            let retry_system_prompt = round_prompt_for(&system_prompt, near_cutoff);
                             live = LiveHistory::default();
                             match self
                                 .call_model_with_retry(
                                     model,
                                     opts.workspace_id,
                                     opts.conversation_id,
-                                    &retry_system_prompt,
+                                    &system_prompt,
+                                    round_shape,
                                     &live_messages,
                                     &tools_json,
                                     &live,
                                     &mut accounting,
                                     cancel,
                                     (&context_id, compaction_epoch, &fingerprints),
+                                    &memory_send,
                                 )
                                 .await
                             {
@@ -3357,6 +3590,7 @@ impl ProjectAgentRunner {
             }));
 
             if !assistant_tool_calls.is_empty() {
+                memory_send.remember_calls(&assistant_tool_calls);
                 let sanitized = neutralize_tool_call_syntax(&strip_literal_tool_call_blocks(
                     &peer_runtime::canonical_history::sanitize_assistant(&model_turn.content),
                 ));
@@ -3394,7 +3628,10 @@ impl ProjectAgentRunner {
                     .unwrap_or_default();
                 if activated_now.len() > observed_activated_packs {
                     observed_activated_packs = activated_now.len();
-                    let allowlist = build_allowlist(&initial_packs, &activated_now);
+                    let mut allowlist = build_allowlist(&initial_packs, &activated_now);
+                    if !memory_is_current() {
+                        allowlist.retain(|cap| !crate::skill_packs::is_memory_capability(cap));
+                    }
                     if let Ok(next_proj) =
                         registry.project_for_mode(RuntimeMode::ProjectAgent, Some(&allowlist))
                     {
@@ -3459,9 +3696,6 @@ impl ProjectAgentRunner {
                 .unwrap_or(false);
         if needs_synthesis {
             self.set_activity_phase(opts.workspace_id, "thinking", None, false);
-            let synthesis_system_prompt = format!(
-                "{system_prompt}\n\nFINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response because the per-turn tool-round limit has been reached. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
-            );
             let mut synthesis_messages = live_messages.clone();
             synthesis_messages.push(json!({
                 "role": "user",
@@ -3476,13 +3710,15 @@ impl ProjectAgentRunner {
                     model,
                     opts.workspace_id,
                     opts.conversation_id,
-                    &synthesis_system_prompt,
+                    &system_prompt,
+                    ModelRequestShape::Synthesis,
                     &synthesis_messages,
                     &json!([]),
                     &live,
                     &mut accounting,
                     cancel,
                     (&context_id, compaction_epoch, &fingerprints),
+                    &memory_send,
                 )
                 .await
             {
@@ -3496,8 +3732,8 @@ impl ProjectAgentRunner {
                             "toolCalls": [],
                         }));
                         self.set_activity_phase(opts.workspace_id, "thinking", Some(""), false);
-                        let mut flattened = flatten_history_for_prose_synthesis(&live_messages);
-                        flattened.push(json!({
+                        let mut retry_messages = live_messages.clone();
+                        retry_messages.push(json!({
                             "role": "user",
                             "content": "Your previous synthesis response emitted raw tool-call markup (DSML/XML), which is invalid here because tools are disabled. Write your final answer to the user strictly in plain prose without any <｜DSML｜...>, <|DSML|...>, <tool_call>, <function_calls>, <invoke>, or <parameter> tags.",
                         }));
@@ -3506,13 +3742,15 @@ impl ProjectAgentRunner {
                             model,
                             opts.workspace_id,
                             opts.conversation_id,
-                            &synthesis_system_prompt,
-                            &flattened,
+                            &system_prompt,
+                            ModelRequestShape::ProseSynthesisRetry,
+                            &retry_messages,
                             &json!([]),
                             &no_live,
                             &mut accounting,
                             cancel,
                             (&context_id, compaction_epoch, &fingerprints),
+                            &memory_send,
                         )
                         .await
                     } else {
@@ -4012,14 +4250,14 @@ impl ProjectAgentRunner {
                 | TurnEndKind::Preempted
         ) {
             let curator = crate::MemoryCurator::new(&self.data_home);
-            if opts.kind == "user" && !opts.user_inputs.is_empty() {
-                let texts: Vec<String> = opts.user_inputs.iter().map(|u| u.text.clone()).collect();
-                let anchor = current_input_anchors.last().map(String::as_str);
-                let _ = curator.record_user_inputs(opts.workspace_id, &texts, anchor, &finished_at);
-            } else if opts.kind == "wake" && !opts.wake_events.is_empty() {
-                let _ =
-                    curator.record_task_events(opts.workspace_id, opts.wake_events, &finished_at);
-            }
+            curator.record_turn_sources(
+                opts.workspace_id,
+                opts.user_inputs,
+                opts.wake_events,
+                memory_epoch,
+                &finished_at,
+                current_input_anchors.last().map(String::as_str),
+            );
         }
 
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();
@@ -4418,6 +4656,38 @@ mod tests {
         let obs = flattened[1]["content"].as_str().unwrap();
         assert!(obs.contains("read_file"));
         assert!(!obs.contains("<｜DSML｜"));
+    }
+
+    #[test]
+    fn synthesis_retry_filters_tool_provenance_before_flattening() {
+        let memory = MemorySendContext {
+            epoch: 1,
+            initially_allowed: true,
+            lease_epoch: None,
+            safe_prompt: "Project instructions".into(),
+            memory_free_attempt: AtomicBool::new(true),
+            memory_free_calls: HashSet::from(["file".into()]),
+        };
+        let history = [
+            json!({ "role": "user", "content": "Inspect the repository" }),
+            json!({ "role": "assistant", "toolCalls": [
+                { "id": "memory", "name": "memory_search", "arguments": "{}" },
+                { "id": "file", "name": "read_file", "arguments": "{}" }
+            ] }),
+            json!({ "role": "tool", "toolCallId": "memory", "content": "memory canary" }),
+            json!({ "role": "tool", "toolCallId": "file", "content": "verified file" }),
+        ];
+        let shape = ModelRequestShape::ProseSynthesisRetry;
+        let admitted = json!(shape.messages(&history, None)).to_string();
+        let fallback = json!(shape.messages(&history, Some(&memory))).to_string();
+        assert!(admitted.contains("memory canary"));
+        assert!(!fallback.contains("memory canary"));
+        assert!(fallback.contains("verified file"));
+        assert!(
+            shape
+                .system_prompt(&memory.safe_prompt)
+                .contains("FINAL SYNTHESIS OVERRIDE")
+        );
     }
 
     #[test]

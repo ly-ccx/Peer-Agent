@@ -121,6 +121,7 @@ pub struct BotShellView<'a> {
     pub messages: &'a [BotMessageView],
     pub live_activity: Option<&'a str>,
     pub tasks: &'a [BotTaskRow],
+    pub memory_policy: &'a [String],
     pub memories: &'a [String],
     pub objectives: &'a [String],
     pub cards: &'a [BotCardRow],
@@ -2332,16 +2333,31 @@ pub fn render_bot_shell_with_links(
             frame.render_widget(Paragraph::new(lines), body_area);
         }
         BotScreen::Memory => {
+            let zh = view.locale.is_zh();
             let mut lines = vec![Line::styled(
-                "项目记忆（Esc 返回对话）",
+                if zh {
+                    "项目记忆（Esc 返回对话）"
+                } else {
+                    "Project memory (Esc to return)"
+                },
                 Style::new()
                     .fg(palette.text_soft)
                     .bg(palette.background)
                     .add_modifier(Modifier::BOLD),
             )];
+            lines.extend(view.memory_policy.iter().map(|status| {
+                Line::styled(
+                    terminal_text(status),
+                    Style::new().fg(palette.text).bg(palette.background),
+                )
+            }));
             if view.memories.is_empty() {
                 lines.push(Line::styled(
-                    "暂无记忆条目。",
+                    if zh {
+                        "暂无记忆条目。"
+                    } else {
+                        "No memory entries."
+                    },
                     Style::new().fg(palette.muted).bg(palette.background),
                 ));
             } else {
@@ -2356,7 +2372,7 @@ pub fn render_bot_shell_with_links(
                     ));
                 }
             }
-            frame.render_widget(Paragraph::new(lines), body_area);
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_area);
         }
         BotScreen::Objectives => {
             let mut lines = vec![Line::styled(
@@ -2715,6 +2731,7 @@ mod tests {
                     messages: &[],
                     live_activity: None,
                     tasks: &[],
+                    memory_policy: &[],
                     memories: &[],
                     objectives: &[],
                     cards: &[],
@@ -2794,6 +2811,7 @@ mod tests {
                         messages: &msgs,
                         live_activity: None,
                         tasks: &[],
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -2875,6 +2893,7 @@ mod tests {
                             messages: &[],
                             live_activity: None,
                             tasks: &[],
+                            memory_policy: &[],
                             memories: &[],
                             objectives: &[],
                             cards: &[],
@@ -3005,6 +3024,7 @@ mod tests {
                         messages: &[],
                         live_activity: None,
                         tasks: &[],
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &cards,
@@ -3104,6 +3124,7 @@ mod tests {
                             messages: &[],
                             live_activity: None,
                             tasks: &[],
+                            memory_policy: &[],
                             memories: &[],
                             objectives: &[],
                             cards: &[],
@@ -3197,6 +3218,7 @@ mod tests {
                     messages: &[],
                     live_activity: None,
                     tasks: &tasks,
+                    memory_policy: &[],
                     memories: &[],
                     objectives: &[],
                     cards: &[],
@@ -3250,6 +3272,7 @@ mod tests {
                         messages: &[],
                         live_activity: None,
                         tasks: &tasks,
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -3312,6 +3335,7 @@ mod tests {
                         messages: &terminal_only_msgs,
                         live_activity: None,
                         tasks: terminal_only_tasks,
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -3363,6 +3387,7 @@ mod tests {
                         messages: &[],
                         live_activity: None,
                         tasks: &[],
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -3411,6 +3436,7 @@ mod tests {
                         messages: &[],
                         live_activity: None,
                         tasks: &[],
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -3467,6 +3493,7 @@ mod tests {
                         messages: &[],
                         live_activity: None,
                         tasks: &[],
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &cards,
@@ -3537,6 +3564,7 @@ mod tests {
                     messages: &msgs,
                     live_activity: None,
                     tasks: &[],
+                    memory_policy: &[],
                     memories: &[],
                     objectives: &[],
                     cards: &[],
@@ -3605,6 +3633,7 @@ mod tests {
                     messages: &[],
                     live_activity: None,
                     tasks: &[],
+                    memory_policy: &[],
                     memories: &[],
                     objectives: &[],
                     cards: &[],
@@ -3669,6 +3698,7 @@ mod tests {
                         messages: &[],
                         live_activity: None,
                         tasks: &[],
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -3798,6 +3828,7 @@ mod tests {
                         messages: &msgs,
                         live_activity: None,
                         tasks: &active_tasks,
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],
@@ -3861,6 +3892,7 @@ mod tests {
                         messages: &msgs,
                         live_activity: None,
                         tasks: &active_tasks,
+                        memory_policy: &[],
                         memories: &[],
                         objectives: &[],
                         cards: &[],

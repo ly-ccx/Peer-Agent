@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const root = new URL('../../', import.meta.url);
 const read = (path: string) => readFile(new URL(path, root), 'utf8');
+const memoryTab = 'project-agent/drawer/MemoryTab.tsx';
 
 const businessFiles = [
   'app/components/AppshotsPanel.tsx',
@@ -13,7 +14,7 @@ const businessFiles = [
   'automations/AutomationCenter.tsx',
   'capabilities/components/SkillDetailDialog.tsx',
   'capabilities/components/SkillsInstalledPanel.tsx',
-  'project-agent/drawer/MemoryTab.tsx',
+  memoryTab,
   'workbench/views/SessionImportWizard.tsx',
 ] as const;
 
@@ -62,11 +63,21 @@ test('boolean control CSS uses only declared Peer Frost tokens and all required 
   }
 });
 
-test('all product boolean usages follow the 13 Switch and 2 Checkbox semantic matrix', async () => {
+test('all product boolean usages follow the 14 Switch and 2 Checkbox semantic matrix', async () => {
   const sources = await Promise.all(businessFiles.map(read));
   const joined = sources.join('\n');
 
-  assert.equal((joined.match(/<Switch\b/g) ?? []).length, 13);
+  const memoryIndex = businessFiles.indexOf(memoryTab);
+  const memory = sources[memoryIndex];
+  const staticSwitches = sources.filter((_, index) => index !== memoryIndex).join('\n');
+  assert.equal((staticSwitches.match(/<Switch\b/g) ?? []).length, 10);
+  assert.equal((memory.match(/<Switch\b/g) ?? []).length, 1);
+  assert.match(memory, /POLICY_CONTROLS\.map\(control =>/);
+  const controls = memory.match(/const POLICY_CONTROLS = \[([\s\S]*?)\] as const/);
+  assert.ok(controls, 'memory exposes one Switch per policy control');
+  assert.deepEqual([...controls[1].matchAll(/\bkey: '([^']+)'/g)].map(match => match[1]), [
+    'globalEnabled', 'projectEnabled', 'autoCurate', 'learnPreferences',
+  ]);
   assert.equal((joined.match(/<Checkbox\b/g) ?? []).length, 2);
   assert.equal(joined.includes('type="checkbox"'), false);
   assert.equal(joined.includes('role="switch"'), false);

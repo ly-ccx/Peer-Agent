@@ -124,24 +124,23 @@ impl Compatibility {
             Err(error) => Err(error),
         }
     }
-    pub(super) async fn send(
+    pub(super) async fn send<G>(
         &self,
         model: &NativeModel,
         body: &[u8],
         cancel: &CancellationToken,
+        admit: &(impl Fn() -> Result<G, ModelError> + Sync),
     ) -> Result<Response, ModelError> {
         let version = self.version(model, cancel, false).await?;
         let send = async |version: &str| {
             // In particular this rechecks actual credentials/config after metadata wait,
             // and again before the one permitted pre-inference compatibility resend.
-            model
+            let request = model
                 .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
                 .await?
                 .header("x-grok-client-version", version)
-                .body(body.to_vec())
-                .send()
-                .await
-                .map_err(ModelError::request_failed)
+                .body(body.to_vec());
+            super::send_admitted(request, admit).await
         };
         let response = send(&version).await?;
         if response.status() != reqwest::StatusCode::UPGRADE_REQUIRED {

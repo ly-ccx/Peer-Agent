@@ -7,7 +7,7 @@ import {
 } from "@peer-agent/runtime-node/project-agent";
 import {createDesktopObjectiveWatchHost} from './objective-watch-host.mjs';
 import path from 'node:path';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, watch } from 'node:fs';
 import { projectConversationHistory } from '@peer-agent/runtime-core';
 import { createBotSqliteAdapter, createSessionService } from '@peer-agent/conversation-store';
 
@@ -28,12 +28,6 @@ import {
   createBotAccessPolicyAuthority,
   createInputQueue,
   createProjectInputDraftStore,
-  createMemoryStore,
-  createEpisodeLog,
-  createMemoryCurator,
-  createMemoryMaintenance,
-  createMemoryFileAnchors,
-  isEffectiveMemory,
   createDigestQueue,
   createProjectAgentRunner,
   inQuietHours,
@@ -54,13 +48,11 @@ import {
 import {
   resolveRoleRoute
 } from "@peer-agent/runtime-node/models";
-import { runMemoryCuratorTurn } from './memory-curator-turn.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 import { createDelegationFactsReader } from './delegation-facts-reader.mjs';
 import { createManagedFolder } from './managed-folder.mjs';
 import { createEvidenceReader } from './evidence-reader.mjs';
 import { createEvidenceDeliveryProjection, createScopedExternalEvidenceReader } from './evidence-deliveries.mjs';
-import { readProjectInstructionLines } from './project-instruction-lines.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
 import { createWorkPanelGitStatus } from './work-panel-git-status.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
@@ -70,8 +62,6 @@ import { createProjectMemoryIpcRegistrations } from '../ipc/register-project-mem
 import { installSessionVerification, createSessionVerification } from './session-verification.mjs';
 import { installProjectProactivity } from './proactivity-port.mjs';
 import { installDeliveryFacts } from './delivery-facts-port.mjs';
-import { installMemoryGate, memoryUseEnabled } from './memory-gate-port.mjs';
-import { liveMemoryIndex } from './memory-index-port.mjs';
 import { createProjectMemoryService } from './project-memory-service.mjs';
 import { resolveArtifactOpenPath } from '../task-overview-aggregator.mjs';
 import { installDelegation } from './delegation-port.mjs';
@@ -212,14 +202,29 @@ export function registerDesktopProjectAgent({
     }, holdsLease: ownsProject, enabled: interactiveEnabled,
     classifyContext: () => 'D3_private', getSession: (id, detail = 'report') => supervisor.get({ sessionId: id, ...(detail === 'report' ? { detail } : {}) }) });
   const uninstallInteractive = installDesktopInteractiveRuntime({ runtime: interactive, enabled: interactiveEnabled });
-  const memoryStore = createMemoryStore({ rootDir: dataHome });
   configurePermissions?.(approvalStore);
   const memoryChanged = workspaceId => {
-    liveMemoryIndex().rebuild();
     if (typeof broadcast === 'function') broadcast('project-agent:changed', { workspaceIds: [workspaceId] });
   };
-  const fileAnchors = createMemoryFileAnchors({ resolveWorkspacePath: workspaceId => registry.get(workspaceId)?.path });
-  const memoryMaintenance = createMemoryMaintenance({ rootDir: runtimeRoot, store: memoryStore, readAnchor: fileAnchors.read, onChanged: memoryChanged });
+  // Observe externally applied CLI/CAS updates, including standalone updates.
+  // Decisions and revisions still come from Native Core after invalidation.
+  const policyWatchers = [
+    [dataHome, false, name => name === 'settings.json'],
+    [path.join(dataHome, 'projects'), true, name => path.basename(name) === 'profile.json'],
+    [runtimeRoot, false, name => name === 'memory-format.json'],
+  ].flatMap(([directory, recursive, matches]) => {
+    try {
+      const watcher = watch(directory, { persistent: false, recursive }, (_event, filename) => {
+        if (typeof filename !== 'string' || !matches(filename)) return;
+        const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
+        if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
+      });
+      watcher.on('error', () => watcher.close());
+      return [watcher];
+    } catch {
+      return [];
+    }
+  });
   const inbox = createProjectInbox({ rootDir: runtimeRoot });
   inbox.append = createAgentEventPublisher({ inbox: { append: inbox.append }, conversationStore,
     findSession: (id, event) => goalPlanStore.getPlan(event.planId || supervisor.get({ sessionId: id })?.planId),
@@ -257,7 +262,7 @@ export function registerDesktopProjectAgent({
     projectReportEvidence: interactive.publications.projectReportEvidence,
     recoverStoppedPublications: interactive.recoverWorkspace,
     approvalStore,
-    memoryStore,
+    captureMemorySnapshot: false,
     resolveModel: (input) => agentTurnExecutor?.resolveGoalRole?.({
       ...input,
       workerModelProviderId: input.workerModel?.modelProviderId,
@@ -291,7 +296,7 @@ export function registerDesktopProjectAgent({
   });
   const uninstallDelegation = installDelegation({ supervisor, objectives:objectiveService, storeDir: runtimeRoot });
   const uninstallVerification = installSessionVerification(verification);
-  const projectFacts = createDesktopProjectFacts({ requirePreparedCoordination: true, supervisor, approvalStore, profileStore, conversationStore, runtimeRoot, memoryStore,objectiveProposals:workspaceId=>objectiveActions.pending(workspaceId).filter(row=>{const item=objectiveStore.get(workspaceId,row.objectiveId);return item?.status==='active'&&!item.pendingConfirmation&&item.autonomy!=='report_only'&&item.version===row.version;}) });
+  const projectFacts = createDesktopProjectFacts({ requirePreparedCoordination: true, supervisor, approvalStore, profileStore, conversationStore, runtimeRoot,objectiveProposals:workspaceId=>objectiveActions.pending(workspaceId).filter(row=>{const item=objectiveStore.get(workspaceId,row.objectiveId);return item?.status==='active'&&!item.pendingConfirmation&&item.autonomy!=='report_only'&&item.version===row.version;}) });
   const uninstallDelivery = installDeliveryFacts({
     readResultReferences: interactive.publications.replyReferences,
     read(view) {
@@ -314,50 +319,6 @@ export function registerDesktopProjectAgent({
       if (!saved?.ok) return { ok: false, error: saved?.code || 'save_failed' };
       return { ok: true, level };
     },
-  });
-  const uninstallMemory = installMemoryGate({
-    enabled(workspaceId) {
-      const settings = typeof readRuntimePolicy === 'function' ? readRuntimePolicy() : null;
-      const profile = workspaceId ? profileStore.read(workspaceId) : null;
-      return memoryUseEnabled({ settings, profile });
-    },
-  });
-  const memoryCurator = createMemoryCurator({
-    store: memoryStore,
-    episodes: createEpisodeLog({ rootDir: dataHome }),
-    learnPreferences: () => readRuntimePolicy()?.memory?.learnPreferences !== false,
-    memoryEnabled: (workspaceId) => {
-      const settings = typeof readRuntimePolicy === 'function' ? readRuntimePolicy() : null;
-      const profile = workspaceId ? profileStore.read(workspaceId) : null;
-      return memoryUseEnabled({ settings, profile });
-    },
-    resolveEvidence: ref => readEvidenceBody(ref)?.text || '',
-    contradicts(workspaceId) {
-      const folder = registry.get(workspaceId)?.path;
-      if (typeof folder !== 'string' || !folder) return [];
-      try {
-        return readProjectInstructionLines(folder);
-      } catch {
-        return [];
-      }
-    },
-    runTurn: (request) => runMemoryCuratorTurn({
-      request,
-      getSettings,
-      resolveRoute: (input) => (
-        typeof agentTurnExecutor?.resolveGoalRole === 'function'
-          ? agentTurnExecutor.resolveGoalRole({ role: 'memory_curator', ...input,
-            projectPolicy: profileStore.read(input.workspaceId)?.modelPolicy })
-          : null
-      ),
-      runTurn: (input) => (
-        typeof agentTurnExecutor?.runTurn === 'function'
-          ? agentTurnExecutor.runTurn(input)
-          : Promise.reject(new Error('peer_core_not_ready'))
-      ),
-    }),
-    resolveFileAnchors: fileAnchors.capture,
-    onWrote: memoryChanged,
   });
   const summaryHistory = createBotSummaryHistory(conversationStore);
   const botAdapter = createBotSqliteAdapter(conversationStore);
@@ -404,7 +365,6 @@ export function registerDesktopProjectAgent({
     enabled: runtimeEnabled,
     registry,
     conversationStore,
-    memoryStore,
     spawn: async (request) => {
       await host.sync([request.workspaceId]);
       if (!host.isReady(request.workspaceId)) return { error: 'recovery_pending' };
@@ -494,7 +454,7 @@ export function registerDesktopProjectAgent({
     readResourceClaims: workspaceId => executionScheduler.resourceSnapshot().filter(row => row.workspaceId === workspaceId),
     resourceWaits: supervisor.resourceWaits,
     ...createProjectLifecycleEffects({ objectiveService,profileStore, lifecycle, supervisor, conversationStore, resolveConversationId, broadcast,
-      memoryEnabled: workspaceId => memoryUseEnabled({ settings: readRuntimePolicy(), profile: profileStore.read(workspaceId) }),
+      memoryEnabled: () => false,
       resolveEvidence: ref => readEvidenceBody(ref)?.text || '' }),
     executeTurn: async (input) => {
       const history = typeof conversationStore.readInteractionContext === 'function'
@@ -511,10 +471,6 @@ export function registerDesktopProjectAgent({
         ...(input.plan?.reminder ? { runtimeReminders: [input.plan.reminder] } : {}),
         workspacePath: registry.get(input.workspaceId)?.path,
       });
-    },
-    onCurator: (info) => memoryCurator.consider(info),
-    onMaintenance: info => {
-      if (ownsProject(info.workspaceId) && memoryUseEnabled({ settings: readRuntimePolicy(), profile: profileStore.read(info.workspaceId) })) memoryMaintenance.runDue(info);
     },
     onRecoveryStatus: workspaceId => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }),
     onStatus: (workspaceId) => {
@@ -793,13 +749,7 @@ export function registerDesktopProjectAgent({
       } catch {
         // 计划读失败时搜索仍返回机器人和消息。
       }
-      let memories = [];
-      try {
-        memories = (memoryStore.list({ status: 'active' }) || []).filter(item => isEffectiveMemory(item));
-      } catch {
-        memories = [];
-      }
-      return { bots, messages, tasks, memories };
+      return { bots, messages, tasks, memories: [] };
     },
     corpusStamp(catalog) {
       const parts = [];
@@ -810,9 +760,7 @@ export function registerDesktopProjectAgent({
       for (const { workspaceId, conversationId } of sources) {
         if (conversationId) parts.push(fileStamp(path.join(dataHome, 'conversations', `${conversationId}.jsonl`)));
         parts.push(fileStamp(path.join(dataHome, 'projects', workspaceId, 'profile.json')));
-        if (typeof memoryStore.projectFile === 'function') parts.push(fileStamp(memoryStore.projectFile(workspaceId)));
       }
-      if (typeof memoryStore.userFile === 'function') parts.push(fileStamp(memoryStore.userFile()));
       parts.push(fileStamp(path.join(dataHome, 'goal-plans', 'index.jsonl')));
       parts.push(fileStamp(path.join(dataHome, 'goal-plans', '.changes.jsonl')));
       return parts.join('|');
@@ -930,16 +878,12 @@ export function registerDesktopProjectAgent({
       objectiveWatches,
       interactive,
       readInputDraft: projectAgent.readInputDraft,
-      dispose: () => { uninstallInteractive(); interactive.close(); accessAuthority.close(); projectAgent.dispose(); uninstallYield?.(); host.dispose();void objectiveWatches.dispose(); uninstallDelegation(); uninstallVerification(); uninstallDelivery(); uninstallProactivity(); uninstallMemory(); },
+      dispose: () => { for (const watcher of policyWatchers) watcher.close(); uninstallInteractive(); interactive.close(); accessAuthority.close(); projectAgent.dispose(); uninstallYield?.(); host.dispose();void objectiveWatches.dispose(); uninstallDelegation(); uninstallVerification(); uninstallDelivery(); uninstallProactivity(); },
     });
   }
   const memory = createProjectMemoryService({
-    store: memoryStore,
     classicCoreBridge,
     onChanged: memoryChanged,
-    profileStore,
-    getSettings: typeof getSettings === 'function' ? getSettings : () => ({}),
-    mergeSettings: typeof mergeSettings === 'function' ? mergeSettings : () => {},
     showSaveDialog: async (options) => {
       if (!dialog || typeof dialog.showSaveDialog !== 'function') return { canceled: true };
       const parent = typeof BrowserWindow?.getFocusedWindow === 'function'

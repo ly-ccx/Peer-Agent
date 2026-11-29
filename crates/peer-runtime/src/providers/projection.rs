@@ -65,6 +65,12 @@ fn available(manifest: &Value, mode: RuntimeMode) -> Result<bool, HostError> {
     Ok(scopes.iter().any(|s| s == mode.as_str()))
 }
 impl RuntimeProjection {
+    pub fn excluding(mut self, excludes: impl Fn(&str) -> bool) -> Result<Self, HostError> {
+        self.tools.retain(|tool| !excludes(&tool.capability));
+        self.refresh_id()?;
+        Ok(self)
+    }
+
     pub(super) fn restrict(
         mut self,
         mode: RuntimeMode,
@@ -84,11 +90,16 @@ impl RuntimeProjection {
             }
         }
         self.tools = selected;
+        self.refresh_id()?;
+        Ok(self)
+    }
+
+    fn refresh_id(&mut self) -> Result<(), HostError> {
         self.id = peer_protocol::javascript_json_digest(&json!(
             self.tools.iter().map(|t| &t.manifest).collect::<Vec<_>>()
         ))
         .map_err(|_| HostError("projection_limit"))?;
-        Ok(self)
+        Ok(())
     }
 }
 

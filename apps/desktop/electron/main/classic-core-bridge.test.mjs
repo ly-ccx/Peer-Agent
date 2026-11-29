@@ -1349,22 +1349,17 @@ test('E2E: project-memory, project-objectives, and unknown-outcome policy run th
     await client.start();
 
     // 1. project-memory service via Rust core RPC
-    let settings = { memory: { enabled: true, learnPreferences: true } };
     const memChanged = [];
     const exportPath = path.join(root, 'exported-memory.json');
     const memoryService = createProjectMemoryService({
       classicCoreBridge: bridge,
-      getSettings: () => settings,
-      mergeSettings(patch) {
-        settings.memory = { ...settings.memory, ...patch.memory };
-      },
       showSaveDialog: async () => ({ canceled: false, filePath: exportPath }),
       onChanged: (ws) => memChanged.push(ws),
     });
 
     const memList = await memoryService.list({ workspaceId });
     assert.equal(memList.ok, true);
-    assert.equal(memList.switches.memoryEnabled, true);
+    assert.equal(memList.policy.projectEnabled, true);
     assert.ok(memList.items.some((item) => item.id === stated.id));
 
     const pinned = await memoryService.pin({ workspaceId, id: stated.id, pinned: true });
@@ -1399,15 +1394,17 @@ test('E2E: project-memory, project-objectives, and unknown-outcome policy run th
 
     const sw = await memoryService.setSwitches({
       workspaceId,
-      memoryEnabled: false,
-      useMemory: false,
+      patch: { globalEnabled: false, projectEnabled: false },
+      expected: { settingsRevision: memList.policy.settingsRevision, profileRevision: memList.policy.profileRevision },
     });
     assert.equal(sw.ok, true);
-    assert.deepEqual(sw.switches, {
-      memoryEnabled: false,
-      useMemory: false,
-      learnPreferences: true,
-    });
+    assert.equal(sw.effective.useMemory, false);
+    assert.equal(sw.effective.projectEnabled, false);
+    assert.equal(sw.settingsCommit, 'applied');
+    assert.equal(sw.profileCommit, 'applied');
+    const closedList = await memoryService.list({ workspaceId });
+    assert.deepEqual(closedList.items, []);
+    assert.deepEqual(closedList.policy, sw.effective);
     assert.equal(profileStore.read(workspaceId).memoryEnabled, false);
     assert.ok(memChanged.length >= 5);
 

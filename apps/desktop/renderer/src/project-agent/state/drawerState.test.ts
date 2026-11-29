@@ -1,3 +1,4 @@
+import { createResourceReader } from '../../ui/resources/resourceState.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
@@ -21,7 +22,6 @@ import {
   filterMemoryRecords,
   readMemoryItems,
   readMemoryRecords,
-  readMemorySwitches,
   resizeDrawer,
   writeDrawerMemory,
   type DrawerMemory,
@@ -220,11 +220,6 @@ test('记忆只读投影和对话模型标签', () => {
   ]);
   assert.equal(records.length, 2);
   assert.deepEqual(filterMemoryRecords(records, { kind: 'fact', trust: 'verified', status: 'active' }).map((item) => item.id), ['m1']);
-  assert.deepEqual(readMemorySwitches({ memoryEnabled: false, useMemory: true }), {
-    memoryEnabled: false,
-    useMemory: true,
-    learnPreferences: true,
-  });
   assert.equal(conversationModelLabel({
     resolutions: [{ role: 'session_worker', label: '工人' }, { role: 'project_agent', label: '对话模型' }],
   }), '对话模型');
@@ -384,6 +379,18 @@ test('working plan drops the whole invalid payload while retaining the session',
     assert.equal(parsed?.workingPlan, undefined);
   }
   assert.equal(readDrawerSession({ sessionId: 'work' })?.workingPlan, undefined);
+});
+
+test('a delayed memory list cannot undo an applied hot-close receipt', async () => {
+  type Snapshot = { policyEpoch: number; useMemory: boolean; items: readonly string[] };
+  let reply: (value: Snapshot) => void = () => assert.fail('missing request');
+  const reader = createResourceReader(() => new Promise<Snapshot>(resolve => { reply = resolve; }));
+  const pending = reader.reload();
+  const applied = { policyEpoch: 12, useMemory: false, items: [] };
+  reader.accept(applied);
+  reply({ policyEpoch: 11, useMemory: true, items: ['stale memory'] });
+  assert.equal(await pending, false);
+  assert.deepEqual(reader.snapshot().value, applied);
 });
 
 test('frozen worker selection carries only the recorded and recognized effort', () => {
