@@ -402,8 +402,9 @@ impl PreparedRequest<'_> {
         retry_deadline: Option<tokio::time::Instant>,
         publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
     ) -> Result<ModelTurn, ModelError> {
-        self.send_with_admission(cancel, retry_deadline, || Ok(()), publish)
-            .await
+        // Keep transport state out of the ordinary cognition futures that embed
+        // this request while handling tool permissions and retries.
+        Box::pin(self.send_with_admission(cancel, retry_deadline, || Ok(()), publish)).await
     }
 
     /// The admission guard lives through the first transport poll. Credential
