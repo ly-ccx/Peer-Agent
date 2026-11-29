@@ -595,6 +595,23 @@ contextBridge.exposeInMainWorld('peerAgent', {
   llmSetDefault: (params) => ipcRenderer.invoke('llm:set-default', params),
   llmTestConnection: (params) => ipcRenderer.invoke('llm:test', params),
   llmComplete: (params) => ipcRenderer.invoke('llm:complete', params),
+  usageGetChannelBudget: (params) => ipcRenderer.invoke('usage:channel-budget', params),
+  llmSaveSpendBudget: (params) => ipcRenderer.invoke('llm:save-spend-budget', params),
+  onBillingSyncInvalidated: (callback) => {
+    const listener = (_event, notice) => callback(notice);
+    ipcRenderer.on('billing-sync:invalidated', listener);
+    return () => ipcRenderer.removeListener('billing-sync:invalidated', listener);
+  },
+  onBillingSyncClosed: (callback) => {
+    const listener = (_event, notice) => callback(notice);
+    ipcRenderer.on('billing-sync:closed', listener);
+    return () => ipcRenderer.removeListener('billing-sync:closed', listener);
+  },
+  llmOpenBillingSync: (params) => ipcRenderer.invoke('llm:open-billing-sync', params),
+  llmReadBillingSync: (params) => ipcRenderer.invoke('llm:read-billing-sync', params),
+  llmConfirmBillingSync: (params) => ipcRenderer.invoke('llm:confirm-billing-sync', params),
+  llmCloseBillingSync: (params) => ipcRenderer.invoke('llm:close-billing-sync', params),
+  llmClearBillingSyncSession: (params) => ipcRenderer.invoke('llm:clear-billing-sync-session', params),
   llmGetSubscriptionQuota: (params) => ipcRenderer.invoke('llm:quota', params),
   llmOAuthStart: (params) => ipcRenderer.invoke('llm:oauth:start', params),
   llmOAuthOpenPending: () => ipcRenderer.invoke('llm:oauth:open-pending'),

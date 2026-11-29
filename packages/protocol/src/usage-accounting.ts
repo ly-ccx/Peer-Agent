@@ -25,10 +25,23 @@ export interface ProviderRequestUsage extends UsageAmounts {
   readonly requestFingerprint?: string;
 }
 
+export interface RequestSpend {
+  readonly id: string;
+  readonly at: string;
+  readonly groupId: string;
+  readonly model: string;
+  readonly modelVersion?: string;
+  readonly rawPromptTokens?: number;
+  readonly usage: UsageAmounts | null;
+  readonly estimatedCostUsd: string | null;
+  readonly pricingSource?: 'manual' | 'provider' | 'gemini-official-reference' | 'models.dev-reference';
+}
+
 /** Billable sum of every provider request executed by one user/runtime turn. */
 export interface RuntimeTurnUsage extends UsageAmounts {
   readonly usageScope: 'runtime_turn';
   readonly providerRequestCount: number;
+  readonly requestBreakdown?: readonly RequestSpend[];
 }
 
 /** ADR131 canonical billing snapshot. It never seeds context or proves execution. */

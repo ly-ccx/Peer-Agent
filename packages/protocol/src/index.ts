@@ -500,6 +500,9 @@ export type LlmDiagnosticErrorCategory =
   | 'credential_invalid'
   | 'auth_expired'
   | 'endpoint_unreachable'
+  | 'gemini_rate_limited'
+  | 'gemini_spend_or_quota_exhausted'
+  | 'gemini_usage_limit_unknown'
   | 'rate_limited'
   | 'quota_exhausted'
   | 'permission_denied'
@@ -628,7 +631,11 @@ export interface LlmSubscriptionQuotaWindow {
 /**
  * success=false 时用 status/error 表达未登录、过期或拉取失败，UI 应降级展示。
  */
+export * from "./spend-budget.js";
+export { default as geminiStandardPricing } from "./gemini-standard-pricing.json" with { type: "json" };
+
 export interface LlmSubscriptionQuota {
+  readonly localBudget?: import("./spend-budget.js").ChannelLocalBudgetSnapshot;
   readonly accountUsageRevision?: string;
   /** Remote query outcome; localUsage can remain available on failure. */
   readonly success: boolean;
@@ -672,7 +679,7 @@ export interface LlmProviderConfig {
   // 模型元数据来源：渠道目录、models.dev 补全、本机/内置目录，或用户手动维护。
   readonly metadataSource?: 'remote' | 'models.dev' | 'builtin' | 'local' | 'manual';
   // models.dev-reference 表示参考模型价格，不代表代理渠道的实际结算价格。
-  readonly pricingSource?: 'provider' | 'models.dev-reference';
+  readonly pricingSource?: 'manual' | 'provider' | 'models.dev-reference' | 'gemini-official-reference';
   readonly metadataSyncedAt?: string;
   readonly enabled: boolean;
   readonly isDefault: boolean;
@@ -717,6 +724,7 @@ export interface LlmProviderConfig {
 }
 
 export interface LlmProviderConfigView extends LlmProviderConfig {
+  readonly spendBudget?: import("./spend-budget.js").ChannelSpendBudgetConfig;
   /** Ephemeral main-owned identity for account observations; contains no credential material. */
   readonly accountUsageRevision?: string;
   readonly apiKeyMasked: string;
@@ -771,6 +779,7 @@ export interface LlmModelConfig {
 
 // provider 组（父）：共享鉴权与接入信息，其下挂 models[]。
 export interface LlmProviderGroupConfig {
+  readonly spendBudget?: import("./spend-budget.js").ChannelSpendBudgetConfig;
   readonly id: string;
   readonly provider: LlmProviderType;
   readonly channelId?: LlmChannelId;
@@ -854,7 +863,7 @@ export interface LlmModelInfo {
   // 元数据可由渠道直返或 models.dev 精确模型 ID 补全；渠道字段始终优先。
   readonly metadataSource?: 'provider' | 'models.dev';
   // models.dev 价格是模型参考价，不代表当前代理渠道的实际结算价格。
-  readonly pricingSource?: 'provider' | 'models.dev-reference';
+  readonly pricingSource?: 'manual' | 'provider' | 'models.dev-reference' | 'gemini-official-reference';
   // USD per 1M tokens unless otherwise noted by the provider.
   readonly inputPrice?: number;
   readonly outputPrice?: number;
@@ -1201,7 +1210,7 @@ export * from './input-prediction.ts';
 export * from './interactive-result.ts';
 export * from './interactive-verification.ts';
 
-export { normalizeConversationExecution, conversationExecutionPermitsNewRun } from './conversation-execution.ts';
+export { normalizeConversationExecution, conversationExecutionPermitsNewRun, validConversationSpend } from './conversation-execution.ts';
 export type { ConversationExecutionIdentity, ConversationExecution } from './conversation-execution.ts';
 
 export * from './quiet-reply.js';

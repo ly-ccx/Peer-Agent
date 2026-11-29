@@ -5,6 +5,7 @@ pub(super) struct Gemini {
     pub(super) thought: String,
     calls: Vec<ModelToolCall>,
     pub(super) usage: Option<Value>,
+    pub(super) model_version: Option<String>,
     native: Vec<Value>,
     native_bytes: usize,
     pub done: bool,
@@ -26,7 +27,15 @@ impl Gemini {
 
     pub fn event(&mut self, event: &Value) -> Result<bool, ModelError> {
         let v = event.get("response").unwrap_or(event);
-        if let Some(usage) = v.get("usageMetadata") {
+        if let Some(version) = v["modelVersion"].as_str().filter(|v| {
+            !v.is_empty()
+                && v.len() <= 128
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        }) {
+            self.model_version = Some(version.to_owned());
+        }
+        if let Some(usage) = v.get("usageMetadata").filter(|usage| usage.is_object()) {
             self.usage = Some(usage.clone());
         }
         if event["type"] == "error" || event.get("error").is_some() {
@@ -37,6 +46,9 @@ impl Gemini {
         }
         if v["promptFeedback"].get("blockReason").is_some() {
             return Err(ModelError::provider_event("promptFeedback", v));
+        }
+        if self.done {
+            return Ok(self.terminal());
         }
         let candidates = match v.get("candidates").and_then(Value::as_array) {
             Some(c) => c.as_slice(),
@@ -97,7 +109,14 @@ impl Gemini {
                 self.done = true;
             }
         }
-        Ok(self.done)
+        Ok(self.terminal())
+    }
+    pub(super) fn terminal(&self) -> bool {
+        self.done
+            && self
+                .usage
+                .as_ref()
+                .is_some_and(|u| u["candidatesTokenCount"].is_number())
     }
     pub fn finish(self, fingerprint: String) -> Result<ModelTurn, ModelError> {
         if !self.done {

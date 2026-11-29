@@ -5,6 +5,7 @@ export interface ChatStreamFailure {
   readonly code: string;
   readonly causeCode?: string;
   readonly precedingCode?: string;
+  readonly retryAfterMs?: number;
 }
 
 export type AttachmentContextTransport =

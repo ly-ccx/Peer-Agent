@@ -1042,6 +1042,14 @@ export function createClassicCoreBridge({
     });
   }
 
+  async function getChannelBudget(params) {
+    return requireClient().request('classic.usage.channelBudget', params);
+  }
+
+  async function saveChannelBudget(params) {
+    return requireClient().request('classic.usage.saveChannelBudget', params);
+  }
+
   async function getUsageCacheHitRate() {
     return requireClient().request('classic.usage.cacheHitRate', {});
   }
@@ -1471,6 +1479,8 @@ export function createClassicCoreBridge({
     getUsageDaily,
     getUsageDay,
     getUsageCacheHitRate,
+    getChannelBudget,
+    saveChannelBudget,
     listSkills,
     getSkillDetail,
     enableSkill,

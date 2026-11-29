@@ -214,6 +214,7 @@ fn resume_claim_requires_the_same_stopped_execution_under_the_writer_lock() {
 fn usage(input: u64, output: u64, requests: u64) -> RuntimeTurnUsage {
     RuntimeTurnUsage {
         provider_request_count: requests,
+        request_breakdown: Vec::new(),
         amounts: UsageAmounts {
             input_tokens: input,
             output_tokens: output,

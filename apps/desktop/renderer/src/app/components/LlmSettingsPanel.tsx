@@ -53,8 +53,10 @@ import {
   supportsSubscriptionQuotaMethod,
 } from './llmSubscriptionQuota';
 import { AccountUsageDetails } from './AccountUsageDetails';
+import { ChannelSpendBudget } from './ChannelSpendBudget';
+import { useChannelSpendBudgets } from '../hooks/useChannelSpendBudgets';
 import { OverflowMenu } from './OverflowMenu';
-import { usageSummaryChip } from './accountUsagePresentation';
+import { budgetOrigin, budgetSummary, usageSummaryChip } from './accountUsagePresentation';
 import { accountUsageRefreshFailed } from './accountUsageRefresh';
 import { observeAccountUsageRequest } from './accountUsageRequest';
 import { createAccountUsageRequestOrder } from './accountUsageRequestOrder';
@@ -479,6 +481,7 @@ export function LlmSettingsPanel({
   const saveLock = useRef(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, LlmProviderTestResult>>({});
+  const channelBudgets = useChannelSpendBudgets(providers);
   const [quotaResults, setQuotaResults] = useState<Record<string, LlmSubscriptionQuota>>({});
   const [quotaLoadingId, setQuotaLoadingId] = useState<string | null>(null);
   const quotaRequestOrder = useRef(createAccountUsageRequestOrder());
@@ -493,6 +496,7 @@ export function LlmSettingsPanel({
   } | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [addModelGroupId, setAddModelGroupId] = useState<string | null>(null);
+  const [budgetGroup, setBudgetGroup] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(new Set());
   const [removingGroupId, setRemovingGroupId] = useState<string | null>(null);
   // 远程模型目录只作为候选，不直接替换已配置模型。
@@ -695,6 +699,7 @@ export function LlmSettingsPanel({
   };
 
   const toggleGroup = (groupId: string) => {
+    setBudgetGroup(groupId);
     setExpandedGroups((prev) => {
       const next = new Set(prev);
       if (next.has(groupId)) next.delete(groupId);
@@ -804,6 +809,7 @@ export function LlmSettingsPanel({
             outputPrice: outPrice,
             cacheWritePrice: cwPrice,
             cacheReadPrice: crPrice,
+            pricingSource: [inPrice, outPrice, cwPrice, crPrice].some(value => value !== undefined) ? 'manual' : undefined,
             supportsVision: form.supportsVision,
             supportsReasoning: form.supportsReasoning,
             supportsPromptCaching: form.supportsPromptCaching,
@@ -1271,6 +1277,9 @@ export function LlmSettingsPanel({
           const collapsed = !expandedGroups.has(g.groupId);
           const groupChannel = descriptorFor(head.channelId || (head.provider === 'anthropic' ? 'anthropic' : 'openai-compatible'), channels);
           const zh = i18n.locale === 'zh-CN';
+          const budgetView = channelBudgets.views[g.groupId];
+          const budget = budgetView?.localBudget;
+          const geminiBudget = head.channelId === 'google-ai' && head.authMethod === 'api_key';
           const quotaSummary = usageSummaryChip(currentAccountUsage(quotaResults[head.id], head), zh);
           const groupState = aggregateGroupConnectionState(g.models);
           const status = connectionStatusLabel(groupState ? { ...head, connectionState: groupState } : head, zh);
@@ -1284,6 +1293,9 @@ export function LlmSettingsPanel({
                 <span className="llm-service-copy">
                   <strong>{head.name || head.provider}</strong>
                   <span className="llm-group-count">{`${accessMethodLabel(head, zh)} · ${g.models.length} ${zh ? '个模型' : 'models'}${defaultModel ? ` · ${zh ? '默认' : 'default'} ${defaultModel.modelLabel || defaultModel.model}` : ''}`}</span>
+                  {budget && <span className="llm-group-budget" data-alert={budget.alertLevel}>
+                    {budgetSummary(budget, zh)} · {budgetOrigin(budget, zh)}{budget.coverage !== 'complete' ? (zh ? ' · 覆盖不完整' : ' · Incomplete coverage') : ''}
+                  </span>}
                 </span>
                 <PeerIcon name="chevronDown" size={14} className={`llm-group-caret ${collapsed ? 'is-collapsed' : ''}`} />
               </button>
@@ -1349,6 +1361,8 @@ export function LlmSettingsPanel({
                   loading={quotaLoadingId === head.id}
                   zh={i18n.locale === 'zh-CN'}
                   onRefresh={() => void handleRefreshQuota(head.id)}
+                  budget={!collapsed && (geminiBudget || head.spendBudget || budget) ? <ChannelSpendBudget
+                    groupId={g.groupId} selectedGroup={budgetGroup} onSelectGroup={setBudgetGroup} gemini={geminiBudget} view={budgetView} zh={zh} reload={channelBudgets.reload} /> : null}
                 />
               </div>
             </SettingsDisclosureContent>

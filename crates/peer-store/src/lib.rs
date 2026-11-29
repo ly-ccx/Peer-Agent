@@ -93,6 +93,7 @@ mod skill_manifest;
 pub use skill_manifest::SkillManifest;
 mod transcript;
 pub use transcript::{TranscriptError, TranscriptLimit, TranscriptLimits, TranscriptReader};
+pub mod channel_budget;
 pub mod usage_queries;
 
 pub use files::file_stat_token;

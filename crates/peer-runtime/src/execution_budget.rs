@@ -261,6 +261,10 @@ impl EpisodeBudget {
             || peer_protocol::approval_args_digest(&old.attribution).ok()
                 != peer_protocol::approval_args_digest(&next.attribution).ok()
             || old.usage.provider_request_count > next.usage.provider_request_count
+            || !next
+                .usage
+                .request_breakdown
+                .starts_with(&old.usage.request_breakdown)
             || [
                 old.usage.amounts.input_tokens,
                 old.usage.amounts.output_tokens,

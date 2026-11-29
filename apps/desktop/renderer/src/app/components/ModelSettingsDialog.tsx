@@ -94,15 +94,19 @@ export function ModelSettingsDialog({
       const reasoningEffortMap = form.supportsReasoning === 'yes'
         ? parseReasoningEffortMap(form.reasoningEffortMapText)
         : undefined;
+      const priceFields = ['inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice'] as const;
+      const prices = Object.fromEntries(priceFields.map(key => [key, asOptionalNumber(form[key])]));
+      const priceChanged = priceFields.some(key => (prices[key] ?? null) !== (model[key] ?? null));
       await onSave({
         model: modelId,
         modelLabel: form.nickname.trim() || null,
         contextWindow: asOptionalNumber(form.contextWindow),
         maxOutputTokens: asOptionalNumber(form.maxOutputTokens),
-        inputPrice: asOptionalNumber(form.inputPrice),
-        outputPrice: asOptionalNumber(form.outputPrice),
-        cacheWritePrice: asOptionalNumber(form.cacheWritePrice),
-        cacheReadPrice: asOptionalNumber(form.cacheReadPrice),
+        ...(priceChanged ? {
+          ...prices, pricingSource: 'manual',
+          longContextInputThreshold: null, longContextInputPrice: null,
+          longContextOutputPrice: null, longContextCacheReadPrice: null,
+        } : {}),
         supportsVision: capabilityValue(form.supportsVision),
         supportsReasoning: capabilityValue(form.supportsReasoning),
         supportsPromptCaching: capabilityValue(form.supportsPromptCaching),

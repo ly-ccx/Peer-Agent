@@ -1781,3 +1781,28 @@ test('refreshOAuthTokens syncs stale oauthExpires hints across the group without
   const [persistedChannel] = readPersistedChannels(configFile);
   assert.equal(persistedChannel.oauthExpires, freshAt);
 }));
+
+test('provider and model writes preserve the Core budget and explicit manual prices', () => withStore(async ({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const item = store.addProvider({
+    groupId: 'google', provider: 'google', channelId: 'google-ai', authMethod: 'api_key',
+    name: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-pro',
+    inputPrice: 9, outputPrice: 27, cacheReadPrice: 3, pricingSource: 'manual',
+  });
+  const budget = { enabled: true, monthlyLimitUsd: '200.00', policy: 'warn_only',
+    anchor: { source: 'manual', periodKey: '2026-11', capturedAtUtc: '2026-11-25T12:00:00Z', amountUsd: '102.58' } };
+  const document = JSON.parse(readFileSync(configFile, 'utf8'));
+  document.channels[0].spendBudget = budget;
+  writeFileSync(configFile, JSON.stringify(document));
+  store.updateProvider(item.id, { modelLabel: 'Official label', metadataSource: 'remote',
+    pricingSource: 'gemini-official-reference', inputPrice: 1.25, outputPrice: 10, cacheReadPrice: 0.125 });
+  store.addModel('google', { model: 'gemini-2.5-flash', pricingSource: 'gemini-official-reference', inputPrice: 0.3 });
+  store.updateProvider(item.id, { name: 'Google AI', modelLabel: 'Manual label', metadataSource: 'manual' });
+  const row = readPersistedModels(configFile).find(model => model.id === item.id);
+  assert.deepEqual(readPersistedChannels(configFile)[0].spendBudget, budget);
+  assert.equal(row.pricingSource, 'manual');
+  assert.equal(row.inputPrice, 9);
+  assert.equal(row.outputPrice, 27);
+  assert.equal(row.cacheReadPrice, 3);
+  assert.equal(row.modelLabel, 'Manual label');
+}));

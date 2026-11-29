@@ -120,6 +120,32 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
         "providerRequestCount":usage.provider_request_count,"inputTokens":usage.amounts.input_tokens,"outputTokens":usage.amounts.output_tokens,
         "cacheReadTokens":usage.amounts.cache_read_tokens,"cacheWriteTokens":usage.amounts.cache_write_tokens,
         "estimatedCostUsd":attribution.get("estimatedCostUsd").unwrap_or(&Value::Null),"pricingSource":text(&attribution["pricingSource"])});
+    if !usage.valid_breakdown() {
+        return Err(invalid());
+    }
+    if !usage.request_breakdown.is_empty() {
+        let mut total: Option<peer_protocol::Usd> = None;
+        let mut source = None;
+        for request in &usage.request_breakdown {
+            if let Some(cost) = request.estimated_cost_usd {
+                total = Some(
+                    total
+                        .unwrap_or_default()
+                        .checked_add(cost)
+                        .ok_or_else(invalid)?,
+                );
+                let new = request.pricing_source.as_deref();
+                source = if source.is_none() || source == new {
+                    new
+                } else {
+                    Some("mixed")
+                };
+            }
+        }
+        row["requestBreakdown"] = json!(usage.request_breakdown);
+        row["estimatedCostUsd"] = json!(total.map(peer_protocol::Usd::as_f64));
+        row["pricingSource"] = json!(source);
+    }
     if row["id"].is_null() {
         row["id"] = json!(format!("runtime_turn_{}", uuid::Uuid::new_v4()));
     }
@@ -522,6 +548,7 @@ impl ConversationStore {
                 "cacheReadTokens",
                 "cacheWriteTokens",
                 "totalTokens",
+                "requestBreakdown",
             ] {
                 if !equal(&old[key], &row[key])? {
                     return Err(StoreError::UsageConflict);

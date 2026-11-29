@@ -1,3 +1,4 @@
+import { classifyGemini429 } from './gemini-error.mjs';
 import electron from 'electron';
 import { createPredictionCredentialResolver } from './input-prediction/credential-resolver.mjs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -168,7 +169,13 @@ function isOAuthAuthMethod(value) {
   return value === 'oauth_chatgpt' || value === 'oauth_grok';
 }
 
+const MODEL_PRICE_FIELDS = [
+  'inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice',
+  'longContextInputThreshold', 'longContextInputPrice', 'longContextOutputPrice', 'longContextCacheReadPrice',
+];
+
 function applyExplicitModelMetadataPatch(item, patch) {
+  const keepManualPricing = item.pricingSource === 'manual' && patch.pricingSource !== 'manual';
   if (patch.modelLabel !== undefined) {
     const modelLabel = String(patch.modelLabel || '').trim();
     if (modelLabel) item.modelLabel = modelLabel;
@@ -179,9 +186,9 @@ function applyExplicitModelMetadataPatch(item, patch) {
     if (['remote', 'models.dev', 'builtin', 'local', 'manual'].includes(source)) item.metadataSource = source;
     else delete item.metadataSource;
   }
-  if (patch.pricingSource !== undefined) {
+  if (!keepManualPricing && patch.pricingSource !== undefined) {
     const source = String(patch.pricingSource || '').trim();
-    if (['provider', 'models.dev-reference'].includes(source)) item.pricingSource = source;
+    if (['manual', 'provider', 'models.dev-reference', 'gemini-official-reference'].includes(source)) item.pricingSource = source;
     else delete item.pricingSource;
   }
   if (patch.metadataSyncedAt !== undefined) {
@@ -205,10 +212,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
   const optionalFields = [
     'contextWindow',
     'maxOutputTokens',
-    'inputPrice',
-    'outputPrice',
-    'cacheWritePrice',
-    'cacheReadPrice',
+    ...MODEL_PRICE_FIELDS,
     'reasoningParamStyle',
     'reasoningEffortMap',
     'supportsPromptCaching',
@@ -216,7 +220,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
     'supportsReasoning',
   ];
   for (const field of optionalFields) {
-    if (patch[field] === undefined) continue;
+    if (patch[field] === undefined || (keepManualPricing && MODEL_PRICE_FIELDS.includes(field))) continue;
     if (patch[field] === null || patch[field] === '') delete item[field];
     else item[field] = patch[field];
   }
@@ -774,7 +778,7 @@ export function createLlmConfigStore({
       'reasoningEffortLevels', 'reasoningEffortValues', 'enabled', 'isDefault',
     ]) delete channel[field];
     for (const field of [
-      'apiKey', 'oauthTokens', 'oauthClientId', 'oauthClientSecret',
+      'spendBudget', 'apiKey', 'oauthTokens', 'oauthClientId', 'oauthClientSecret',
       'oauthClientSecretConfigured',
     ]) delete channel[field];
     channel.groupId = channel.id;
@@ -828,7 +832,7 @@ export function createLlmConfigStore({
       if (!channel) return model;
       // 模型条目值优先于渠道级残留值（thinking 档位等模型级字段是按模型声明的；
       // 渠道层若曾因 writeAll 白名单缺口沾上模型值，以模型值为准并忽略渠道残留）。
-      const merged = { ...channel, ...model, groupId: channel.id || channel.groupId };
+      const merged = { ...channel, ...model, groupId: channel.id || channel.groupId, spendBudget: channel.spendBudget };
       // 清洗历史脏数据：渠道层残留的 reasoningEffortValues 不参与合并后的模型值，
       // 仅当模型自身无声明时交由 backfill/静态表链路重新判定；模型有值时渠道残留
       // 已被合并值覆盖，同样视为需要清洗（写盘时 channelFromItem 白名单会拦截，
@@ -903,6 +907,7 @@ export function createLlmConfigStore({
       } else if (channel?.reasoningEffortValues !== undefined) {
         delete channel.reasoningEffortValues;
       }
+      delete model.spendBudget;
       model.id = item.id;
       model.groupId = groupKey(item);
       return model;
@@ -952,6 +957,7 @@ export function createLlmConfigStore({
       modelLabel: item.modelLabel || undefined,
       metadataSource: item.metadataSource || undefined,
       pricingSource: item.pricingSource || undefined,
+      spendBudget: item.spendBudget || undefined,
       metadataSyncedAt: item.metadataSyncedAt || undefined,
       enabled: item.enabled,
       isDefault: item.isDefault,
@@ -1159,10 +1165,10 @@ export function createLlmConfigStore({
       outputPrice: isSubscription ? subscriptionMetadata?.outputPrice : (outputPrice ?? undefined),
       cacheWritePrice: isSubscription ? undefined : (cacheWritePrice ?? undefined),
       cacheReadPrice: isSubscription ? subscriptionMetadata?.cacheReadPrice : (cacheReadPrice ?? undefined),
-      longContextInputThreshold: isSubscription ? subscriptionMetadata?.longContextInputThreshold : undefined,
-      longContextInputPrice: isSubscription ? subscriptionMetadata?.longContextInputPrice : undefined,
-      longContextCacheReadPrice: isSubscription ? subscriptionMetadata?.longContextCacheReadPrice : undefined,
-      longContextOutputPrice: isSubscription ? subscriptionMetadata?.longContextOutputPrice : undefined,
+      longContextInputThreshold: isSubscription ? subscriptionMetadata?.longContextInputThreshold : input.longContextInputThreshold,
+      longContextInputPrice: isSubscription ? subscriptionMetadata?.longContextInputPrice : input.longContextInputPrice,
+      longContextCacheReadPrice: isSubscription ? subscriptionMetadata?.longContextCacheReadPrice : input.longContextCacheReadPrice,
+      longContextOutputPrice: isSubscription ? subscriptionMetadata?.longContextOutputPrice : input.longContextOutputPrice,
       supportsVision: isSubscription
         ? subscriptionMetadata?.supportsVision
         : supportsVision,
@@ -1384,6 +1390,7 @@ export function createLlmConfigStore({
       ...source,
       id: copyId,
       groupId: copyId,
+      spendBudget: undefined,
       name: nextCopyName(source.name, items.map((i) => i.name)),
       oauthConfigured: false,
       oauthExpires: undefined,
@@ -1488,6 +1495,10 @@ export function createLlmConfigStore({
       maxOutputTokens: patch.maxOutputTokens,
       modelOptions: normalizeModelOptions(patch.modelOptions),
       modelOptionValues: normalizeModelOptionValues(patch.modelOptionValues),
+      longContextInputThreshold: patch.longContextInputThreshold,
+      longContextInputPrice: patch.longContextInputPrice,
+      longContextCacheReadPrice: patch.longContextCacheReadPrice,
+      longContextOutputPrice: patch.longContextOutputPrice,
       inputPrice: patch.inputPrice,
       outputPrice: patch.outputPrice,
       cacheWritePrice: patch.cacheWritePrice,
@@ -1926,6 +1937,11 @@ async function testGemini(resolved, model, start, fetchImpl) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
+    const origin = new URL(res.url || resolved.testEndpoint || resolved.endpoint).origin;
+    if (res.status === 429 && origin === 'https://generativelanguage.googleapis.com') {
+      const gemini = classifyGemini429(text);
+      return { success: false, error: gemini.errorCategory, ...gemini, latencyMs };
+    }
     return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}`, latencyMs };
   }
   await res.json().catch(() => ({}));

@@ -190,6 +190,7 @@ impl ChatStream {
                 .map(|u| super::usage::normalize(wire::Wire::Chat, u))
                 .transpose()?,
             request_fingerprint: fingerprint,
+            request_spend: None,
             continuation,
         })
     }

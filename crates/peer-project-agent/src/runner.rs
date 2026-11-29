@@ -35,9 +35,7 @@ use crate::{
         wake_event_session_id,
     },
 };
-use peer_protocol::{
-    UsageAmounts, UsagePurpose, build_compaction_marker, interactive_result::InteractiveOwner,
-};
+use peer_protocol::{UsagePurpose, build_compaction_marker, interactive_result::InteractiveOwner};
 use peer_runtime::{
     CancellationToken, build_compaction_summary_input, build_structural_compaction_summary,
     compaction_summary_prompts,
@@ -1261,24 +1259,26 @@ fn record_attempt_usage(
 ) {
     match result {
         Ok(turn) => {
-            let _ = accounting.observe(
+            let _ = accounting.observe_request(
                 turn.usage_amounts(),
                 RequestMetadata {
                     fingerprint: Some(&turn.request_fingerprint),
                     purpose: UsagePurpose::Agent,
                     capacity_bearing,
                 },
+                turn.request_spend.clone(),
             );
         }
         Err(err) => {
             if let Some(obs) = err.observation.as_deref() {
-                let _ = accounting.observe(
+                let _ = accounting.observe_request(
                     obs.usage.clone(),
                     RequestMetadata {
                         fingerprint: Some(&obs.request_fingerprint),
                         purpose: UsagePurpose::Agent,
                         capacity_bearing,
                     },
+                    obs.request_spend.clone(),
                 );
             }
         }
@@ -3732,7 +3732,7 @@ impl ProjectAgentRunner {
 
         // Persist canonical usage ledger record when provider tokens were observed.
         let turn_usage = accounting.snapshot().turn_total;
-        if turn_usage.provider_request_count > 0 && turn_usage.amounts != UsageAmounts::default() {
+        if turn_usage.billable_observation() {
             let model_provider_id =
                 if opts.worker_model_selection["modelId"].as_str() == Some(model.model_id()) {
                     opts.worker_model_selection["modelProviderId"]

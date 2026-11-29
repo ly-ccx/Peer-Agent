@@ -460,13 +460,14 @@ impl ConversationStore {
                     || usage.amounts.input_tokens < old.amounts.input_tokens
                     || usage.amounts.output_tokens < old.amounts.output_tokens
                     || usage.amounts.cache_read_tokens < old.amounts.cache_read_tokens
-                    || usage.amounts.cache_write_tokens < old.amounts.cache_write_tokens)
+                    || usage.amounts.cache_write_tokens < old.amounts.cache_write_tokens
+                    || !usage.request_breakdown.starts_with(&old.request_breakdown))
             {
                 return Err(StoreError::UsageConflict);
             }
             run.usage = Some(usage.clone());
             run.unknown_usage |= unknown;
-            run.usage_committed = usage.amounts.total_tokens == 0;
+            run.usage_committed = !usage.billable_observation();
             Ok(())
         })
     }
@@ -854,7 +855,11 @@ impl ConversationStore {
         {
             return Err(StoreError::ExecutionChanged);
         }
-        let receipt = match run.usage.clone().filter(|u| u.amounts.total_tokens > 0) {
+        let receipt = match run
+            .usage
+            .clone()
+            .filter(RuntimeTurnUsage::billable_observation)
+        {
             Some(usage) => Some(
                 self.record_runtime_turn_usage(
                     &run.identity.conversation_id,

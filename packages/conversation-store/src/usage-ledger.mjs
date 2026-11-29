@@ -3,6 +3,7 @@ import { constants as C, openSync, closeSync, readSync, writeSync, fsyncSync, fs
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
+import { validConversationSpend } from '@peer-agent/protocol';
 import { withFileLock } from './conversation-file-lock.mjs';
 
 import { USAGE_LEDGER_CONTRACT } from './usage-ledger-contract.generated.mjs';
@@ -157,6 +158,7 @@ function validateRow(row) {
   if (!row || row.usageScope !== 'runtime_turn' || !text(row.id) || !text(row.conversationId) || integer(row.providerRequestCount) < 1) fail('USAGE_LEDGER_INVALID');
   if (row.totalTokens !== sum(amounts.map(k => row[k]))) fail('USAGE_LEDGER_INVALID');
   if (row.estimatedCostUsd != null && (typeof row.estimatedCostUsd !== 'number' || !Number.isFinite(row.estimatedCostUsd) || row.estimatedCostUsd < 0)) fail('USAGE_LEDGER_INVALID');
+  if (row.requestBreakdown !== undefined && !validConversationSpend(row.requestBreakdown)) fail('USAGE_LEDGER_INVALID');
   encode(row, USAGE_LEDGER_LIMITS.rowBytes - 1);
 }
 function makeRow(id, usage, attribution) {
@@ -171,6 +173,7 @@ function makeRow(id, usage, attribution) {
     groupId: text(attribution.groupId) ?? (provider?.includes('::') ? text(provider.split('::')[0]) : null),
     model: text(attribution.model), providerName: text(attribution.providerName), usageScope: 'runtime_turn', providerRequestCount: usage.providerRequestCount,
     ...tokens, totalTokens: sum(Object.values(tokens)), estimatedCostUsd: cost ?? null, pricingSource: text(attribution.pricingSource),
+    ...(usage.requestBreakdown !== undefined ? { requestBreakdown: usage.requestBreakdown } : {}),
     ...(text(attribution.role) ? { role: text(attribution.role) } : {}), ...(text(attribution.workspaceId) ? { workspaceId: text(attribution.workspaceId) } : {}) };
 }
 function nextCounters(meta, row) {
@@ -240,7 +243,7 @@ export function recordRuntimeTurnUsage({ storeDir, usageLogFile, conversationId,
       for (const key of ['id', 'conversationId', 'usageScope', 'providerRequestCount', ...amounts, 'totalTokens']) {
         if (!isDeepStrictEqual(scan.found[key], row[key])) fail('USAGE_LEDGER_CONFLICT');
       }
-      for (const key of ['streamId', 'modelProviderId', 'groupId', 'model', 'providerName', 'estimatedCostUsd', 'pricingSource', 'role', 'workspaceId']) {
+      for (const key of ['streamId', 'modelProviderId', 'groupId', 'model', 'providerName', 'estimatedCostUsd', 'pricingSource', 'role', 'workspaceId', 'requestBreakdown']) {
         if (row[key] != null && !isDeepStrictEqual(scan.found[key], row[key])) fail('USAGE_LEDGER_CONFLICT');
       }
       return { lifetimeUsage: lifetime(meta), ledgerRow: scan.found };

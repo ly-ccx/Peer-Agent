@@ -82,3 +82,43 @@ pub fn handle_day(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcEr
 pub fn handle_cache_hit_rate(ctx: &ServerContext) -> Result<Value, RpcError> {
     Ok(collect_cache_hit_rate(&ctx.config.data_home))
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChannelBudgetQuery {
+    group_id: String,
+    now_utc: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChannelBudgetUpdate {
+    group_id: String,
+    revision: String,
+    config: peer_protocol::ChannelSpendBudgetConfig,
+}
+
+pub fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let query: ChannelBudgetQuery = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("Invalid channel budget query"))?;
+    let budget = peer_store::channel_budget::channel_budget(
+        &ctx.config.data_home,
+        &query.group_id,
+        query.now_utc.as_deref(),
+    )
+    .map_err(|err| RpcError::invalid_params(err.code()))?;
+    serde_json::to_value(budget).map_err(|_| RpcError::internal_error("channel_budget_unavailable"))
+}
+
+pub fn handle_save_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let update: ChannelBudgetUpdate = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("Invalid channel budget update"))?;
+    let revision = peer_store::channel_budget::save_channel_budget(
+        &ctx.config.data_home,
+        &update.group_id,
+        &update.revision,
+        update.config,
+    )
+    .map_err(|err| RpcError::invalid_params(err.code()))?;
+    Ok(serde_json::json!({ "revision": revision }))
+}

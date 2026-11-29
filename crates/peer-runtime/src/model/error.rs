@@ -6,6 +6,7 @@ use serde_json::Value;
 pub struct ModelRequestObservation {
     pub request_fingerprint: String,
     pub usage: Option<UsageAmounts>,
+    pub request_spend: Option<peer_protocol::RequestSpend>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +122,7 @@ impl ModelError {
 
     pub(super) fn response(mut self, status: u16, retry_after_ms: Option<u64>) -> Self {
         self.http_status = Some(status);
-        self.retry_after_ms = retry_after_ms;
+        self.retry_after_ms = self.retry_after_ms.or(retry_after_ms);
         self
     }
 
@@ -187,6 +188,14 @@ impl ModelError {
         })
     }
 
+    pub(super) fn gemini_429(body: &[u8]) -> Self {
+        let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let (code, delay) = super::gemini_error::classify(error_object(&parsed));
+        Self::new(code)
+            .response(429, delay)
+            .at(ModelFailurePhase::Terminal)
+    }
+
     pub(super) fn http(status: u16, body: &[u8]) -> Self {
         let parsed = serde_json::from_slice::<Value>(body).ok();
         let error = parsed.as_ref().map(error_object);
@@ -238,10 +247,16 @@ impl ModelError {
             .at(ModelFailurePhase::Terminal)
     }
 
-    pub(super) fn observed(mut self, fingerprint: String, usage: Option<UsageAmounts>) -> Self {
+    pub(super) fn observed(
+        mut self,
+        fingerprint: String,
+        usage: Option<UsageAmounts>,
+        request_spend: Option<peer_protocol::RequestSpend>,
+    ) -> Self {
         self.observation = Some(Box::new(ModelRequestObservation {
             request_fingerprint: fingerprint,
             usage,
+            request_spend,
         }));
         self
     }
@@ -292,7 +307,7 @@ impl ModelError {
         }
         if let Some(status) = self.http_status.filter(|status| *status >= 300) {
             return match status {
-                429 => self.code == "model_http_rejected", // The complete body can distinguish quota.
+                429 => matches!(self.code, "model_http_rejected" | super::gemini_error::RATE),
                 408 | 500 | 502 | 503 | 504 | 520..=524 => true,
                 _ => false,
             };

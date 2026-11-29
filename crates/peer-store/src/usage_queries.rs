@@ -96,11 +96,34 @@ fn parse_ymd(raw: &str) -> Option<Date> {
     Date::from_calendar_date(year, month, day).ok()
 }
 
+#[derive(Default)]
+pub(crate) struct UsageRequestCoverage {
+    pub(crate) rows: Vec<Value>,
+    pub(crate) truncated: bool,
+    pub(crate) damaged: bool,
+}
+
 pub fn read_usage_request_tail(data_home: &Path, max_rows: usize) -> Vec<Value> {
+    read_request_tail(data_home, max_rows).rows
+}
+
+pub(crate) fn read_usage_request_coverage(data_home: &Path) -> UsageRequestCoverage {
+    read_request_tail(data_home, MAX_READ_LIMIT)
+}
+
+fn read_request_tail(data_home: &Path, max_rows: usize) -> UsageRequestCoverage {
     let file_path = data_home.join("usage").join("requests.jsonl");
-    let Ok(Some((mut file, ident))) = files::open(&file_path, u64::MAX) else {
-        return Vec::new();
+    let (mut file, ident) = match files::open(&file_path, u64::MAX) {
+        Ok(Some(file)) => file,
+        Ok(None) => return UsageRequestCoverage::default(),
+        Err(_) => {
+            return UsageRequestCoverage {
+                damaged: true,
+                ..Default::default()
+            };
+        }
     };
+    let mut damaged = false;
     let limit = max_rows.clamp(1, MAX_READ_LIMIT);
     let mut position = ident.size;
     let mut bytes_read = 0usize;
@@ -116,13 +139,16 @@ pub fn read_usage_request_tail(data_home: &Path, max_rows: usize) -> Vec<Value> 
         }
         position -= size as u64;
         if file.seek(SeekFrom::Start(position)).is_err() {
+            damaged = true;
             break;
         }
         let mut buf = vec![0u8; size];
         let Ok(count) = file.read(&mut buf) else {
+            damaged = true;
             break;
         };
         if count == 0 {
+            damaged = true;
             break;
         }
         buf.truncate(count);
@@ -130,6 +156,7 @@ pub fn read_usage_request_tail(data_home: &Path, max_rows: usize) -> Vec<Value> 
         bytes_read += count;
         chunks.push(buf);
         if count < size {
+            damaged = true;
             break;
         }
     }
@@ -152,10 +179,16 @@ pub fn read_usage_request_tail(data_home: &Path, max_rows: usize) -> Vec<Value> 
     for slice in &lines[start..] {
         if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(slice) {
             rows.push(Value::Object(map));
+        } else {
+            damaged = true;
         }
     }
 
-    fold_prediction_usage(rows)
+    UsageRequestCoverage {
+        rows: fold_prediction_usage(rows),
+        truncated: position > 0 || start > 0,
+        damaged,
+    }
 }
 
 fn fold_prediction_usage(rows: Vec<Value>) -> Vec<Value> {

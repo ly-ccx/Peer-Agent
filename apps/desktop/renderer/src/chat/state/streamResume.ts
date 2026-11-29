@@ -130,9 +130,20 @@ const STREAM_ERROR_COPY: ReadonlyArray<{
   },
 ];
 
+const geminiErrors: Readonly<Record<string, readonly [string, string]>> = {
+  gemini_rate_limited: ['Gemini 请求速率受限。', 'Gemini rate limit reached.'],
+  gemini_spend_or_quota_exhausted: ['Gemini 支出上限或额度已用完。', 'Gemini spend cap or quota reached.'],
+  gemini_usage_limit_unknown: ['Gemini 上游用量限制（原因未确认）。', 'Gemini usage limit. The cause is unconfirmed.'],
+};
+
+export function isGeminiUsageLimit(error: string): boolean {
+  return Object.hasOwn(geminiErrors, error.trim());
+}
+
 export function formatStreamErrorLabel(error: string, isZh: boolean): string {
   const text = String(error || '').trim();
   if (!text) return text;
+  if (isGeminiUsageLimit(text)) return geminiErrors[text]![isZh ? 0 : 1];
   for (const entry of STREAM_ERROR_COPY) {
     if (entry.pattern.test(text)) return isZh ? entry.zh : entry.en;
   }

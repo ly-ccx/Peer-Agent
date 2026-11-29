@@ -165,7 +165,8 @@ impl ConversationExecution {
         }
         if let Some(usage) = &self.usage {
             let a = &usage.amounts;
-            if usage.provider_request_count > SAFE
+            if !usage.valid_breakdown()
+                || usage.provider_request_count > SAFE
                 || a.total_tokens > 0 && usage.provider_request_count == 0
                 || [
                     a.input_tokens,
@@ -300,7 +301,7 @@ pub fn normalize_conversation_execution(
             .is_some_and(|s| !s.is_null() && !recorder_shape(&s["owner"]))
         || raw["usage"].as_object().is_some_and(|m| {
             raw["usage"]["usageScope"] != "runtime_turn"
-                || m.len() != 7
+                || m.len() != 7 + usize::from(m.contains_key("requestBreakdown"))
                 || m.keys().any(|k| {
                     ![
                         "usageScope",
@@ -310,6 +311,7 @@ pub fn normalize_conversation_execution(
                         "cacheReadTokens",
                         "cacheWriteTokens",
                         "totalTokens",
+                        "requestBreakdown",
                     ]
                     .contains(&k.as_str())
                 })

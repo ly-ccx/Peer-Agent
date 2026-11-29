@@ -28,6 +28,7 @@ fn turn(text: &str, names: &[&str]) -> ModelTurn {
             .collect(),
         usage: None,
         request_fingerprint: "fixture".into(),
+        request_spend: None,
         continuation: None,
     }
 }

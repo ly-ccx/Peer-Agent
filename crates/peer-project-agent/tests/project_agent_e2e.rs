@@ -1357,8 +1357,20 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
             }),
         )
     })]);
-    let model = mock_model(&server.endpoint);
     let cancel = CancellationToken::new();
+    let base = server.endpoint.trim_end_matches("/chat/completions");
+    fs::write(
+        home.path().join("llm-providers.json"),
+        json!({"version":2,"channels":[{"id":"mock","provider":"openai",
+            "channelId":"openai-compatible","authMethod":"api_key","baseUrl":base,"apiKeyConfigured":false}],
+            "models":[{"id":"mock::usage","groupId":"mock","model":"usage","enabled":true,
+                "pricingSource":"manual","inputPrice":10,"outputPrice":20}]}).to_string(),
+    ).unwrap();
+    let model = peer_runtime::model_config::load_model(
+        home.path(),
+        &json!({"modelProviderId":"mock::usage","providerId":"mock","family":"openai","modelId":"usage"}),
+        &cancel,
+    ).await.unwrap();
     let mut perm = AutoAllowPermission;
     let tick = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
@@ -1385,6 +1397,10 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     assert_eq!(bot_row["inputTokens"], 20);
     assert_eq!(bot_row["outputTokens"], 5);
     assert_eq!(bot_row["totalTokens"], 25);
+    assert_eq!(bot_row["estimatedCostUsd"], 0.0003);
+    assert_eq!(bot_row["pricingSource"], "manual");
+    assert_eq!(bot_row["requestBreakdown"][0]["estimatedCostUsd"], "0.0003");
+    assert_eq!(bot_row["requestBreakdown"][0]["groupId"], "mock");
 
     let raw = host
         .conversations()

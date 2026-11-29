@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "snapshotBytes": 16384,
+  "snapshotBytes": 147456,
   "recoveryBatch": 64,
   "activeField": "nativeUsage",
   "pendingField": "nativeUsagePending",
@@ -65,7 +65,8 @@
     "outputTokens",
     "cacheReadTokens",
     "cacheWriteTokens",
-    "totalTokens"
+    "totalTokens",
+    "requestBreakdown"
   ],
   "closedField": "nativeLoopFinished"
 }

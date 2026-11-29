@@ -24,7 +24,7 @@ impl BillingScope<'_> {
         budget: &EpisodeBudget,
         usage: RuntimeTurnUsage,
     ) -> Result<Option<Value>, HostError> {
-        if usage.amounts.total_tokens == 0 {
+        if !usage.billable_observation() {
             return Ok(None);
         }
         let value = serde_json::json!({"schemaVersion":1,"workId":budget.work,"execution":budget.native_recorder["execution"],"conversationId":self.conversation,"attribution":self.attribution,"usage":usage,"knownAmountsOnly":true});
@@ -314,7 +314,9 @@ impl NativeSessionHost {
             purpose,
             capacity_bearing,
         };
-        if let Err(code) = accounting.observe(observed.usage.clone(), metadata) {
+        if let Err(code) =
+            accounting.observe_request(observed.usage.clone(), metadata, observed.request_spend)
+        {
             accounting
                 .observe(None, RequestMetadata::default())
                 .map_err(HostError)?;
@@ -371,7 +373,7 @@ impl NativeSessionHost {
         owned: &CancellationToken,
         external: &CancellationToken,
     ) -> Result<Option<Value>, HostError> {
-        if usage.amounts.total_tokens == 0 {
+        if !usage.billable_observation() {
             return Ok(None);
         }
         let home = self.home.clone();

@@ -1,3 +1,4 @@
+import { budgetOrigin, budgetSummary } from "../../../app/components/accountUsagePresentation";
 import type { LlmSubscriptionQuota, LlmSubscriptionQuotaWindow } from '@peer-agent/protocol';
 import { usageMoney, usageNumber, usageWindows } from '../../../app/components/accountUsagePresentation.ts';
 
@@ -51,6 +52,11 @@ export function contextAccountUsageSummary(quota: LlmSubscriptionQuota | undefin
     if (!window) continue;
     const value = remainingValue(window, zh);
     if (value) lines.push(`${period.label} ${value}${resetSuffix(window.resetsAt, zh, now)}`);
+  }
+  if (quota.localBudget) {
+    const budget = quota.localBudget;
+    lines.push(`${zh ? '本月预算' : 'Monthly budget'} ${budgetSummary(budget, zh)} · ${budgetOrigin(budget, zh)}`);
+    if (!quota.success) return lines;
   }
   if (!lines.length) lines.push(zh ? '账户额度暂不可用' : 'Account allowance unavailable');
   if (quota.stale || !quota.success) lines[0] += zh ? ' · 数据可能已过期' : ' · May be outdated';
