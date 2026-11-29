@@ -277,6 +277,52 @@ fn windows_quarantine_move_refuses_existing_targets_and_sharing_conflicts() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_concurrent_raw_quarantine_moves_preserve_the_directory() {
+    use std::collections::BTreeMap;
+
+    const ROUNDS: usize = 50;
+    let mut outcomes = BTreeMap::new();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    for round in 1..=ROUNDS {
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("body"), b"verify source identity").unwrap();
+        let ready = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let contender = || {
+                let id = directory_identity(&source).unwrap();
+                ready.wait();
+                (id, platform::move_lock_noreplace(&source, &target))
+            };
+            let first = scope.spawn(contender);
+            let second = scope.spawn(contender);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        // MoveFileEx may accept a same-object rename. Production must arbitrate
+        // before it calls this API, regardless of how many raw calls succeed.
+        assert!(
+            results.iter().any(|(_, result)| result.is_ok()),
+            "round {round}: {results:?}"
+        );
+        for (id, result) in results {
+            assert!(path_has_identity(&target, &id));
+            let code = result.err().map(|error| error.raw_os_error().unwrap());
+            *outcomes.entry(code).or_insert(0) += 1;
+        }
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(target.join("body")).unwrap(),
+            b"verify source identity"
+        );
+        fs::remove_file(target.join("body")).unwrap();
+        fs::remove_dir(&target).unwrap();
+    }
+    println!("{ROUNDS} rounds of unguarded Win32 moves (None is success): {outcomes:?}");
+}
+
 #[test]
 fn a_preexisting_generation_quarantine_is_preserved() {
     let root = tempfile::tempdir().unwrap();
