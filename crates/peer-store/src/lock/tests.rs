@@ -1,0 +1,320 @@
+use super::*;
+use std::{
+    io::Read,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Barrier},
+};
+
+#[test]
+#[ignore = "subprocess fixture"]
+fn wait_for_stdin_close() {
+    std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+}
+
+fn child() -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock::tests::wait_for_stdin_close", "--ignored"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn dead_child_pid() -> i32 {
+    let mut child = child();
+    let pid = child.id() as i32;
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    drop(child);
+    assert!(pid_is_dead(pid));
+    pid
+}
+
+fn assert_busy(file: &Path) {
+    assert!(matches!(
+        DirectoryLock::acquire_recoverable(file, Duration::from_millis(20), None),
+        Err(StoreError::LockBusy)
+    ));
+}
+
+fn write_owner(path: &Path, owner: &Owner) -> Vec<u8> {
+    let bytes = serde_json::to_vec(owner).unwrap();
+    fs::write(path.join(OWNER_FILE), &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn bare_acquisition_preserves_the_multi_file_crash_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("index.jsonl");
+    let path = lock_path(&file);
+    let held = DirectoryLock::acquire(&file, Duration::ZERO, None).unwrap();
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    held.release().unwrap();
+
+    fs::create_dir(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    let raw = write_owner(&path, &owner);
+    assert!(matches!(
+        DirectoryLock::acquire(&file, Duration::from_millis(20), None),
+        Err(StoreError::LockBusy)
+    ));
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), raw);
+}
+
+#[test]
+fn dead_local_owner_is_reclaimed_and_leaves_no_quarantine() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    write_owner(&path, &owner);
+
+    let lock = DirectoryLock::acquire_recoverable(&file, Duration::ZERO, None).unwrap();
+    lock.check_owned().unwrap();
+    let current = Owner::read(&path).unwrap();
+    assert_eq!(current.pid, std::process::id() as i32);
+    assert_ne!(current.nonce, owner.nonce);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(path.join(OWNER_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    lock.release().unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn live_foreign_and_unknown_owners_stay_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    let mut child = child();
+    let mut owner = Owner::local().unwrap();
+    let host = owner.host.clone();
+    owner.pid = child.id() as i32;
+    let live = write_owner(&path, &owner);
+    assert_busy(&file);
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), live);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+
+    owner.pid = std::process::id() as i32;
+    let own = write_owner(&path, &owner);
+    assert_busy(&file);
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), own);
+    owner.pid = child.id() as i32;
+    drop(child);
+    owner.host = "different-fixture-host.invalid".to_owned();
+    let foreign = write_owner(&path, &owner);
+    assert_busy(&file);
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), foreign);
+
+    owner.host = host;
+    let mut invalid = serde_json::to_value(&owner).unwrap();
+    invalid["unexpected"] = true.into();
+    let invalid = serde_json::to_vec(&invalid).unwrap();
+    fs::write(path.join(OWNER_FILE), &invalid).unwrap();
+    assert_busy(&file);
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), invalid);
+
+    let known = write_owner(&path, &owner);
+    fs::write(path.join("unknown"), b"preserve me").unwrap();
+    assert_busy(&file);
+    assert!(!DirectoryLock::reclaim_empty_legacy(&file).unwrap());
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), known);
+    assert_eq!(fs::read(path.join("unknown")).unwrap(), b"preserve me");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn system_process_remains_busy_even_when_the_probe_is_denied() {
+    // PID 1 on Unix and PID 4 on Windows are live system processes, and
+    // querying another user's system process can return a permission error.
+    #[cfg(unix)]
+    let system_pid = 1;
+    #[cfg(windows)]
+    let system_pid = 4;
+    assert!(!pid_is_dead(system_pid));
+}
+
+#[test]
+fn bare_legacy_lock_stays_busy_until_explicit_offline_reclaim() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    assert_busy(&file);
+    #[cfg(unix)]
+    {
+        let yesterday = SystemTime::now() - Duration::from_secs(86_400);
+        File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(yesterday))
+            .unwrap();
+        assert_busy(&file);
+    }
+    assert!(DirectoryLock::reclaim_empty_legacy(&file).unwrap());
+    assert!(!DirectoryLock::reclaim_empty_legacy(&file).unwrap());
+    DirectoryLock::acquire_recoverable(&file, Duration::ZERO, None)
+        .unwrap()
+        .release()
+        .unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn concurrent_reclaimers_retire_one_candidate() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    write_owner(&path, &owner);
+
+    let ready = Arc::new(Barrier::new(2));
+    let won = thread::scope(|scope| {
+        let contenders = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    let id = directory_identity(&path).unwrap();
+                    let observed = Owner::read(&path).unwrap();
+                    assert!(pid_is_dead(observed.pid));
+                    ready.wait();
+                    quarantine_lock(&path, &id, Some(&observed.nonce)).unwrap_or_else(|error| {
+                        let entries = fs::read_dir(root.path())
+                            .unwrap()
+                            .flatten()
+                            .map(|entry| {
+                                let children = fs::read_dir(entry.path()).map(|items| {
+                                    items
+                                        .flatten()
+                                        .map(|item| item.file_name())
+                                        .collect::<Vec<_>>()
+                                });
+                                (entry.file_name(), children)
+                            })
+                            .collect::<Vec<_>>();
+                        panic!(
+                            "concurrent recovery failed: {error:?}; fixture contents: {entries:?}"
+                        )
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        contenders
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|won| *won)
+            .count()
+    });
+    assert_eq!(won, 1);
+    let next = DirectoryLock::acquire_recoverable(&file, Duration::ZERO, None).unwrap();
+    assert_busy(&file);
+    next.check_owned().unwrap();
+    next.release().unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_preexisting_generation_quarantine_is_preserved() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    let raw = write_owner(&path, &owner);
+    let moved = root
+        .path()
+        .join(format!("llm-providers.json.lock.reclaim.{}", owner.nonce));
+    fs::create_dir(&moved).unwrap();
+
+    assert_busy(&file);
+    assert!(moved.is_dir());
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), raw);
+}
+
+#[cfg(windows)]
+#[test]
+fn quarantine_cleanup_waits_for_a_concurrent_owner_read_handle() {
+    let root = tempfile::tempdir().unwrap();
+    let path = lock_path(&root.path().join("llm-providers.json"));
+    fs::create_dir(&path).unwrap();
+    let id = directory_identity(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    write_owner(&path, &owner);
+    let moved = root.path().join("quarantine");
+    fs::rename(&path, &moved).unwrap();
+    let reader = platform::open_readonly_nofollow(&moved.join(OWNER_FILE)).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(reader);
+        });
+        assert!(finish_quarantine(&moved, &id, Some(&owner.nonce)).unwrap());
+    });
+    drop(id);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_quarantined_replacement_and_its_unknown_body_are_preserved() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    fs::create_dir(&path).unwrap();
+    let stale = directory_identity(&path).unwrap();
+    let stale_owner = Owner::local().unwrap();
+    write_owner(&path, &stale_owner);
+    let displaced = root.path().join("original");
+    fs::rename(&path, &displaced).unwrap();
+
+    let next = DirectoryLock::acquire_recoverable(&file, Duration::ZERO, None).unwrap();
+    let moved = root.path().join("quarantine");
+    fs::rename(&path, &moved).unwrap();
+    let owner = fs::read(moved.join(OWNER_FILE)).unwrap();
+    fs::write(moved.join("unknown"), b"preserve me").unwrap();
+
+    assert!(matches!(
+        finish_quarantine(&moved, &stale, Some(&stale_owner.nonce)),
+        Err(StoreError::LockOwnershipChanged)
+    ));
+    assert!(matches!(
+        next.check_owned(),
+        Err(StoreError::LockOwnershipChanged)
+    ));
+    assert_eq!(fs::read(moved.join(OWNER_FILE)).unwrap(), owner);
+    assert_eq!(fs::read(moved.join("unknown")).unwrap(), b"preserve me");
+}
+
+#[test]
+fn replacement_owner_record_fences_an_unchanged_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("llm-providers.json");
+    let path = lock_path(&file);
+    let lock = DirectoryLock::acquire_recoverable(&file, Duration::ZERO, None).unwrap();
+    let newer = write_owner(&path, &Owner::local().unwrap());
+    assert!(matches!(
+        lock.release(),
+        Err(StoreError::LockOwnershipChanged)
+    ));
+    assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), newer);
+}

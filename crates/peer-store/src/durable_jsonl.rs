@@ -116,6 +116,15 @@ pub(crate) fn replace(
     bytes: &[u8],
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StoreError> {
+    replace_checked(path, bytes, cancel, || Ok(()))
+}
+
+pub(crate) fn replace_checked(
+    path: &Path,
+    bytes: &[u8],
+    cancel: Option<&AtomicBool>,
+    check_before_publish: impl FnOnce() -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     check_cancel(cancel)?;
     let before = files::identity(path)?;
     let parent = path.parent().ok_or(StoreError::InvalidInput)?;
@@ -127,6 +136,7 @@ pub(crate) fn replace(
     if files::identity(path)? != before {
         return Err(StoreError::VersionChanged);
     }
+    check_before_publish()?;
     if before.is_none() {
         temp.persist_noclobber(path)
             .map_err(|_| StoreError::VersionChanged)?;
