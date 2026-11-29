@@ -60,7 +60,8 @@ impl RuntimeUsageAccounting {
         usage: Option<UsageAmounts>,
         metadata: RequestMetadata<'_>,
     ) -> Result<UsageSnapshot, &'static str> {
-        self.observe_request(usage, metadata, None)
+        self.observe_request(usage, metadata, None)?;
+        Ok(self.snapshot())
     }
 
     pub fn observe_request(
@@ -68,7 +69,7 @@ impl RuntimeUsageAccounting {
         usage: Option<UsageAmounts>,
         metadata: RequestMetadata<'_>,
         spend: Option<RequestSpend>,
-    ) -> Result<UsageSnapshot, &'static str> {
+    ) -> Result<(), &'static str> {
         if metadata.fingerprint.is_some_and(|s| s.len() > 1024) {
             return Err("native_usage_limit");
         }
@@ -120,7 +121,7 @@ impl RuntimeUsageAccounting {
         if metadata.capacity_bearing && request.is_some() {
             self.last = request;
         }
-        Ok(self.snapshot())
+        Ok(())
     }
     pub fn snapshot(&self) -> UsageSnapshot {
         UsageSnapshot {

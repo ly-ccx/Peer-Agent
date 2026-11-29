@@ -508,6 +508,15 @@ impl ConversationStore {
         }
         Ok(recovered)
     }
+    /// Project hosts may resume without sending a model request. Retry any
+    /// interrupted settlement even when no new usage row will be appended.
+    pub fn recover_pending_runtime_usage(&self) -> Result<()> {
+        if files::identity(&self.directory.join(INTENT_FILE))?.is_some() {
+            self.recover_runtime_usage(None)?;
+        }
+        Ok(())
+    }
+
     /// A completed/errored turn's known usage; duplicates return the original row.
     /// Before the intent, cancellation is safe. After it, finish or retain recovery.
     pub fn record_runtime_turn_usage(

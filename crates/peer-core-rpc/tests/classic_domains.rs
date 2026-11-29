@@ -749,7 +749,7 @@ async fn channel_budget_write_is_immediately_observable_and_revision_fenced() {
         "config":{"monthlyLimitUsd":"00200.000","policy":"warn_only"}});
     let receipt = client.call(save, update.clone()).await;
     assert!(receipt["error"].is_null(), "{receipt}");
-    let current = client.call(get, params).await;
+    let current = client.call(get, params.clone()).await;
     let current = &current["result"];
     assert_eq!(current["revision"], receipt["result"]["revision"]);
     assert_eq!(current["localBudget"]["effectiveLimitUsd"], "200");
@@ -772,6 +772,19 @@ async fn channel_budget_write_is_immediately_observable_and_revision_fenced() {
             .await;
         assert!(invalid["error"].is_object(), "{invalid}");
     }
+    let calibrated = client.call(save, json!({"groupId":"gemini","revision":current["revision"],
+        "config":{"monthlyLimitUsd":"200","anchor":{"periodKey":current["periodKey"],
+            "amountUsd":"102.58","capturedAtUtc":current["localBudget"]["windowStartUtc"],"source":"manual"}}})).await;
+    assert!(calibrated["error"].is_null(), "{calibrated}");
+    let anchored = client.call(get, params).await;
+    assert_eq!(
+        anchored["result"]["localBudget"]["estimatedSpendUsd"],
+        "102.58"
+    );
+    assert_eq!(
+        anchored["result"]["localBudget"]["sourceKind"],
+        "manual_anchor_plus_local"
+    );
     shutdown.cancel();
     handle.await.unwrap().unwrap();
 }

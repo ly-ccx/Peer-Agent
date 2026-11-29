@@ -8,6 +8,17 @@ const spendPage = 'https://aistudio.google.com/spend';
 type Draft = { limit: string; amount: string; project: string; anchorLimit: string; warning: string; critical: string; shared: string };
 const emptyDraft: Draft = { limit: '', amount: '', project: '', anchorLimit: '', warning: '80', critical: '95', shared: '' };
 
+function manualDraft(view: ChannelBudgetView): Draft {
+  return {
+    ...emptyDraft,
+    limit: view.config?.monthlyLimitUsd ?? '',
+    warning: String((view.config?.warnThresholds?.[0] ?? 0.8) * 100),
+    critical: String((view.config?.warnThresholds?.[1] ?? 0.95) * 100),
+    shared: view.config?.sharedProjectKey ?? '',
+    project: view.localBudget?.anchor?.projectLabel ?? '',
+  };
+}
+
 export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemini, view, zh, reload }: {
   groupId: string;
   selectedGroup: string | null;
@@ -22,6 +33,7 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
   const [preview, setPreview] = useState<{ previewId: string; anchor: ChannelSpendAnchor } | null>(null);
   const sync = useRef<string | null>(null);
   const openRevision = useRef<string | undefined>(undefined);
+  const manualBase = useRef<{ view: ChannelBudgetView; draft: Draft } | null>(null);
   const currentGroup = useRef(selectedGroup);
   currentGroup.current = selectedGroup;
   const mounted = useRef(true);
@@ -32,6 +44,8 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
   const [notice, setNotice] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
   const current = view?.localBudget;
+  const manualConflict = mode === 'manual' && manualBase.current && view &&
+    manualBase.current.view.revision !== view.revision;
 
   useEffect(() => {
     mounted.current = true;
@@ -90,25 +104,39 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
   const close = () => {
     const id = sync.current;
     sync.current = null;
+    manualBase.current = null;
     setPreview(null);
     setMode(null);
     setNotice('');
     if (id) void clientApi.llmCloseBillingSync({ syncId: id }).catch(() => {});
     (id ? start : manual).current?.focus();
   };
-  const openManual = () => {
+  const openManual = () => void run(async () => {
     onSelectGroup(groupId);
     close();
-    setDraft({
-      ...emptyDraft,
-      limit: view?.config?.monthlyLimitUsd ?? '',
-      warning: String((view?.config?.warnThresholds?.[0] ?? 0.8) * 100),
-      critical: String((view?.config?.warnThresholds?.[1] ?? 0.95) * 100),
-      shared: view?.config?.sharedProjectKey ?? '',
-      project: current?.anchor?.projectLabel ?? '',
-    });
+    const loaded = view ?? await reload(groupId);
+    if (!mounted.current) return;
+    const initial = manualDraft(loaded);
+    manualBase.current = { view: loaded, draft: initial };
+    setDraft(initial);
     setMode('manual');
-  };
+  });
+  const reviewManualChange = () => void run(async () => {
+    const base = manualBase.current;
+    const loaded = await reload(groupId);
+    if (!base || manualBase.current !== base) return;
+    const incoming = manualDraft(loaded);
+    setDraft(previous => {
+      const merged = { ...incoming };
+      for (const key of Object.keys(merged) as (keyof Draft)[]) {
+        if (previous[key] !== base.draft[key]) merged[key] = previous[key];
+      }
+      return merged;
+    });
+    manualBase.current = { view: loaded, draft: incoming };
+    setNotice(zh ? '已载入最新配置并保留你的输入，请核对后保存。'
+      : 'Latest settings loaded. Your edits are preserved for review.');
+  });
   const openBrowser = () => void run(async () => {
     onSelectGroup(groupId);
     currentGroup.current = groupId;
@@ -140,17 +168,18 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
         return;
       }
     } else {
-      const latest = view ?? await reload(groupId);
+      const base = manualBase.current?.view;
+      if (!base) return;
       const observed = new Date().toISOString();
       const anchor: ChannelSpendAnchor | undefined = draft.amount.trim() ? {
-        periodKey: latest.periodKey,
+        periodKey: base.periodKey,
         amountUsd: draft.amount.trim(),
         source: 'manual',
         capturedAtUtc: observed,
         projectLabel: draft.project.trim() || undefined,
-      } : latest.config?.anchor;
+      } : base.config?.anchor;
       const config: ChannelSpendBudgetConfig = {
-        ...latest.config,
+        ...base.config,
         enabled: Boolean(draft.limit.trim() || anchor),
         monthlyLimitUsd: draft.limit.trim() || undefined,
         policy: 'warn_only',
@@ -158,7 +187,7 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
         sharedProjectKey: draft.shared.trim() || undefined,
         anchor,
       };
-      await clientApi.llmSaveSpendBudget({ groupId, revision: latest.revision, config });
+      await clientApi.llmSaveSpendBudget({ groupId, revision: base.revision, config });
     }
     close();
     await reload(groupId);
@@ -221,6 +250,10 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
       {preview && <p>{zh ? '观察到' : 'Observed'} {preview.anchor.projectLabel} · {preview.anchor.periodKey} · {budgetMoney(preview.anchor.amountUsd, zh)}
         {preview.anchor.monthlyLimitUsd && ` / ${budgetMoney(preview.anchor.monthlyLimitUsd, zh)}`}
         {' · '}{budgetReset(preview.anchor.capturedAtUtc, current?.resetTimezone ?? 'America/Los_Angeles', zh)}</p>}
+      {preview && (draft.amount.trim() !== preview.anchor.amountUsd ||
+        draft.anchorLimit.trim() !== (preview.anchor.monthlyLimitUsd ?? '') ||
+        draft.project.trim() !== (preview.anchor.projectLabel ?? '')) &&
+        <p>{zh ? '已调整预览值，将按表单内容保存。' : 'This preview was edited. The form values will be saved.'}</p>}
       {(mode === 'manual' || preview) && <div className="channel-spend-fields">
         {mode === 'manual' ? field('limit', zh ? '每月上限（USD）' : 'Monthly limit (USD)', true)
           : field('anchorLimit', zh ? '观察到的上限（USD）' : 'Observed limit (USD)', true)}
@@ -235,12 +268,17 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
       <div className="channel-spend-actions">
         {mode === 'browser' && <button className="account-usage-refresh" type="button" disabled={busy} onClick={read}>
           {zh ? '读取当前页面数值' : 'Read current page'}</button>}
-        {(preview || mode === 'manual') && <button className="account-usage-refresh" type="button" disabled={busy} onClick={save}>
+        {manualConflict && <button className="account-usage-refresh" type="button" disabled={busy} onClick={reviewManualChange}>
+          {zh ? '载入最新配置' : 'Load latest settings'}</button>}
+        {(preview || mode === 'manual') && <button className="account-usage-refresh" type="button" disabled={busy || Boolean(manualConflict)} onClick={save}>
           {zh ? '确认保存' : 'Confirm and save'}</button>}
         <button className="account-usage-refresh" type="button" onClick={close}>{zh ? '取消' : 'Cancel'}</button>
       </div>
     </div>}
-    <p className="channel-spend-notice" role="status" aria-live="polite" aria-busy={busy}>{notice}</p>
+    <p className="channel-spend-notice" role="status" aria-live="polite" aria-busy={busy}>
+      {manualConflict ? (zh ? '配置已更新。载入最新配置以保留输入并核对改动。'
+        : 'Settings changed. Load the latest version to keep your edits and review the changes.') : notice}
+    </p>
   </section>;
 }
 

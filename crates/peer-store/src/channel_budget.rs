@@ -391,7 +391,13 @@ pub fn channel_budget(
     let fraction = estimate.zip(limit).map(|(n, l)| n.as_f64() / l.as_f64());
     let [warn, critical] = budget.warn_thresholds.unwrap_or([0.80, 0.95]);
     let alert = match fraction {
-        Some(p) if p >= 1.0 => BudgetAlert::Exceeded,
+        Some(_)
+            if estimate
+                .zip(limit)
+                .is_some_and(|(spend, limit)| spend >= limit) =>
+        {
+            BudgetAlert::Exceeded
+        }
         Some(p) if p >= critical => BudgetAlert::Critical,
         Some(p) if p >= warn => BudgetAlert::Warning,
         _ => BudgetAlert::Normal,
@@ -519,7 +525,7 @@ mod tests {
         assert_eq!(at["scopeLabel"], "shared_project");
         assert_eq!(at["coverage"], "partial");
         assert_eq!(at["unpricedRequestCount"], 1);
-        assert_eq!(at["percentUsed"], 100);
+        assert_eq!(at["percentUsed"].as_f64(), Some(100.0));
         assert_eq!(at["alertLevel"], "exceeded");
 
         let rolled = snapshot(home.path(), "2026-12-01T10:00:00Z");

@@ -64,6 +64,15 @@ pub struct RequestSpend {
 }
 
 impl RuntimeTurnUsage {
+    /// Public token summaries omit the Store's settlement detail.
+    pub fn counts_only(&self) -> Self {
+        Self {
+            provider_request_count: self.provider_request_count,
+            amounts: self.amounts.clone(),
+            request_breakdown: Vec::new(),
+        }
+    }
+
     pub fn billable_observation(&self) -> bool {
         self.amounts.total_tokens > 0 || !self.request_breakdown.is_empty()
     }

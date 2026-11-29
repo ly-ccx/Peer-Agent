@@ -210,7 +210,7 @@ jobs:
         run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib
 
       - name: Run Windows cross-platform integration tests
-        run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared
+        run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared --test classic_domains
 
       - name: Test Markdown memory transactions on Windows MSVC
         shell: pwsh
