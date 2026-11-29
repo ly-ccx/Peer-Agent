@@ -1655,6 +1655,47 @@ struct TurnCompactionOutcome {
 
 const MEMORY_ADMISSION_CHANGED: &str = "memory_policy_changed_before_send";
 
+#[derive(Clone, Copy)]
+enum ModelRequestShape {
+    Standard,
+    FinalToolRound,
+    Synthesis,
+    ProseSynthesisRetry,
+}
+
+impl ModelRequestShape {
+    fn system_prompt(self, base: &str) -> std::borrow::Cow<'_, str> {
+        let instruction = match self {
+            Self::Standard => return std::borrow::Cow::Borrowed(base),
+            Self::FinalToolRound => {
+                "FINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. If you need to delegate work, call `spawn_session` now. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
+            }
+            Self::Synthesis | Self::ProseSynthesisRetry => {
+                "FINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response because the per-turn tool-round limit has been reached. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
+            }
+        };
+        std::borrow::Cow::Owned(format!("{base}\n\n{instruction}"))
+    }
+
+    fn messages<'a>(
+        self,
+        messages: &'a [Value],
+        memory_free: Option<&MemorySendContext>,
+    ) -> std::borrow::Cow<'a, [Value]> {
+        let admitted = memory_free.map_or(std::borrow::Cow::Borrowed(messages), |memory| {
+            std::borrow::Cow::Owned(memory.safe_history(messages))
+        });
+        // Flatten only after admission so tool observations retain their source
+        // identity for filtering if a memory-bearing request must be rebuilt.
+        match self {
+            Self::ProseSynthesisRetry => {
+                std::borrow::Cow::Owned(flatten_history_for_prose_synthesis(&admitted))
+            }
+            _ => admitted,
+        }
+    }
+}
+
 struct MemorySendContext {
     epoch: u64,
     initially_allowed: bool,
@@ -1721,6 +1762,7 @@ impl ProjectAgentRunner {
         workspace_id: &str,
         conversation_id: &str,
         system_prompt: &str,
+        shape: ModelRequestShape,
         live_messages: &[Value],
         tools_json: &Value,
         live: &LiveHistory,
@@ -1751,21 +1793,18 @@ impl ProjectAgentRunner {
             }
             let active_tools = if use_memory { tools_json } else { &safe_tools };
             if prepared.is_none() {
-                let messages = if use_memory {
-                    std::borrow::Cow::Borrowed(live_messages)
+                let messages = shape.messages(live_messages, (!use_memory).then_some(memory));
+                let system_prompt = shape.system_prompt(if use_memory {
+                    system_prompt
                 } else {
-                    std::borrow::Cow::Owned(memory.safe_history(live_messages))
-                };
+                    &memory.safe_prompt
+                });
                 prepared = Some(
                     model
                         .prepare_materialized_request(
                             &self.data_home,
                             conversation_id,
-                            if use_memory {
-                                system_prompt
-                            } else {
-                                &memory.safe_prompt
-                            },
+                            &system_prompt,
                             &json!({"messages": messages}),
                             active_tools,
                             if use_memory { live } else { &safe_live },
@@ -3111,22 +3150,18 @@ impl ProjectAgentRunner {
             let near_cutoff = opts.kind == "user"
                 && can_deliver
                 && (round >= max_rounds || max_tool_calls.saturating_sub(total_tool_calls) <= 2);
-            fn round_prompt_for(base: &str, near_cutoff: bool) -> std::borrow::Cow<'_, str> {
-                if near_cutoff {
-                    std::borrow::Cow::Owned(format!(
-                        "{base}\n\nFINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. If you need to delegate work, call `spawn_session` now. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
-                    ))
-                } else {
-                    std::borrow::Cow::Borrowed(base)
-                }
-            }
-            let round_system_prompt = round_prompt_for(&system_prompt, near_cutoff);
+            let round_shape = if near_cutoff {
+                ModelRequestShape::FinalToolRound
+            } else {
+                ModelRequestShape::Standard
+            };
             let model_turn = match self
                 .call_model_with_retry(
                     model,
                     opts.workspace_id,
                     opts.conversation_id,
-                    &round_system_prompt,
+                    &system_prompt,
+                    round_shape,
                     &live_messages,
                     &tools_json,
                     &live,
@@ -3176,14 +3211,14 @@ impl ProjectAgentRunner {
                                 continuity_summary.as_deref(),
                                 compaction_epoch,
                             );
-                            let retry_system_prompt = round_prompt_for(&system_prompt, near_cutoff);
                             live = LiveHistory::default();
                             match self
                                 .call_model_with_retry(
                                     model,
                                     opts.workspace_id,
                                     opts.conversation_id,
-                                    &retry_system_prompt,
+                                    &system_prompt,
+                                    round_shape,
                                     &live_messages,
                                     &tools_json,
                                     &live,
@@ -3656,9 +3691,6 @@ impl ProjectAgentRunner {
                 .unwrap_or(false);
         if needs_synthesis {
             self.set_activity_phase(opts.workspace_id, "thinking", None, false);
-            let synthesis_system_prompt = format!(
-                "{system_prompt}\n\nFINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response because the per-turn tool-round limit has been reached. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
-            );
             let mut synthesis_messages = live_messages.clone();
             synthesis_messages.push(json!({
                 "role": "user",
@@ -3673,7 +3705,8 @@ impl ProjectAgentRunner {
                     model,
                     opts.workspace_id,
                     opts.conversation_id,
-                    &synthesis_system_prompt,
+                    &system_prompt,
+                    ModelRequestShape::Synthesis,
                     &synthesis_messages,
                     &json!([]),
                     &live,
@@ -3694,10 +3727,8 @@ impl ProjectAgentRunner {
                             "toolCalls": [],
                         }));
                         self.set_activity_phase(opts.workspace_id, "thinking", Some(""), false);
-                        let mut flattened = flatten_history_for_prose_synthesis(
-                            &memory_send.safe_history(&live_messages),
-                        );
-                        flattened.push(json!({
+                        let mut retry_messages = live_messages.clone();
+                        retry_messages.push(json!({
                             "role": "user",
                             "content": "Your previous synthesis response emitted raw tool-call markup (DSML/XML), which is invalid here because tools are disabled. Write your final answer to the user strictly in plain prose without any <｜DSML｜...>, <|DSML|...>, <tool_call>, <function_calls>, <invoke>, or <parameter> tags.",
                         }));
@@ -3706,8 +3737,9 @@ impl ProjectAgentRunner {
                             model,
                             opts.workspace_id,
                             opts.conversation_id,
-                            &synthesis_system_prompt,
-                            &flattened,
+                            &system_prompt,
+                            ModelRequestShape::ProseSynthesisRetry,
+                            &retry_messages,
                             &json!([]),
                             &no_live,
                             &mut accounting,
@@ -4597,6 +4629,38 @@ mod tests {
         let obs = flattened[1]["content"].as_str().unwrap();
         assert!(obs.contains("read_file"));
         assert!(!obs.contains("<｜DSML｜"));
+    }
+
+    #[test]
+    fn synthesis_retry_filters_tool_provenance_before_flattening() {
+        let memory = MemorySendContext {
+            epoch: 1,
+            initially_allowed: true,
+            lease_epoch: None,
+            safe_prompt: "Project instructions".into(),
+            memory_free_attempt: AtomicBool::new(true),
+            memory_free_calls: HashSet::from(["file".into()]),
+        };
+        let history = [
+            json!({ "role": "user", "content": "Inspect the repository" }),
+            json!({ "role": "assistant", "toolCalls": [
+                { "id": "memory", "name": "memory_search", "arguments": "{}" },
+                { "id": "file", "name": "read_file", "arguments": "{}" }
+            ] }),
+            json!({ "role": "tool", "toolCallId": "memory", "content": "memory canary" }),
+            json!({ "role": "tool", "toolCallId": "file", "content": "verified file" }),
+        ];
+        let shape = ModelRequestShape::ProseSynthesisRetry;
+        let admitted = json!(shape.messages(&history, None)).to_string();
+        let fallback = json!(shape.messages(&history, Some(&memory))).to_string();
+        assert!(admitted.contains("memory canary"));
+        assert!(!fallback.contains("memory canary"));
+        assert!(fallback.contains("verified file"));
+        assert!(
+            shape
+                .system_prompt(&memory.safe_prompt)
+                .contains("FINAL SYNTHESIS OVERRIDE")
+        );
     }
 
     #[test]
