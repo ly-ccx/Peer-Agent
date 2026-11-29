@@ -206,6 +206,32 @@ export function createExecutionResources({ rootDir, now = () => new Date().toISO
     return { allowed: true };
   }
   return {
+    /** A user checkout shares the admission ledger with both runner hosts. It has no GoalPlan.
+     * Hold the writer transaction only while the owned external command is running.
+     * WAL readers can keep observing existing claims. No synthetic claim survives a crash.
+     */
+    async withUserDirectoryMutation(paths, run) {
+      let connection;
+      try {
+        const targets = paths.map(directory => directoryResource(directory));
+        open(); // Check the ledger identity and initialize through the normal schema gate.
+        connection = rootDir ? new DatabaseSync(file) : open();
+        connection.exec('PRAGMA busy_timeout=100; BEGIN IMMEDIATE;');
+        try {
+          if (rows(connection).some(claim => targets.some(target => conflicts(claim.resourceRef, target.resourceRef)))) {
+            return { ok: false, code: 'repository_busy' };
+          }
+          return await run();
+        } finally {
+          connection.exec('ROLLBACK');
+        }
+      } catch (error) {
+        // The command supplies its own structured outcome. A failing ledger blocks writes.
+        return { ok: false, code: error?.errcode === 5 || error?.errcode === 6 ? 'repository_busy' : 'resource_unavailable' };
+      } finally {
+        if (rootDir) connection?.close();
+      }
+    },
     inspect: (plan, hostEpoch) => inspect(plan, open(), hostEpoch),
     reserve(plan, hostEpoch, scopes = [], { recordConflict = false } = {}) {
       if (plan.delegationOrigin?.readOnly === true) return { allowed: true };

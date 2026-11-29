@@ -36,7 +36,7 @@ import path from 'node:path';
 import { createExecutionScheduler } from './execution-scheduler.mjs';
 import { randomUUID } from 'node:crypto';
 
-import { encodeResourceFeedbackTransport, normalizeResourceFeedbackList, restoreResourceFeedbackTransport, projectWorkSession, resolveRoleModel } from '@peer-agent/protocol';
+import { encodeResourceFeedbackTransport, normalizeResourceFeedbackList, restoreResourceFeedbackTransport, projectWorkSession, projectWorkSessionDeliveryBinding, resolveRoleModel } from '@peer-agent/protocol';
 
 import { canConsumeRequestedUserInput } from '../goal-plan-store.mjs';
 import { normalizeInputAttachments } from './input-queue.mjs';
@@ -391,6 +391,7 @@ export function createSessionSupervisor({
     const conversation = readConversationFacts(plan.conversationId);
     const humanGate = humanGateOf(plan);
     const session = projectWorkSession(snapshotOf(plan), {
+      deliveryBinding: projectWorkSessionDeliveryBinding(plan.deliveryBinding),
       sessionId: origin.sessionId,
       workspaceId: origin.workspaceId || '',
       acceptance: 'confirm',
@@ -849,7 +850,7 @@ export function createSessionSupervisor({
     return delegatedPlansForWorkspace(input.workspaceId).filter(plan => plan.delegationOrigin.workspaceId === input.workspaceId && (related(plan) || userFollowUp(plan)))
       .map(plan => {
         const origin = { ...plan.delegationOrigin, executionControl: sessionControl.read(plan) };
-        const summary = { ...projectWorkSession(snapshotOf(plan), { sessionId: origin.sessionId, workspaceId: origin.workspaceId,
+        const summary = { ...projectWorkSession(snapshotOf(plan), { deliveryBinding: projectWorkSessionDeliveryBinding(plan.deliveryBinding), sessionId: origin.sessionId, workspaceId: origin.workspaceId,
           acceptance: 'confirm', accepted: Boolean(plan.resultAcceptance?.acceptedAt), resultConfirmationRequired: humanGateOf(plan), spawnedAt: plan.createdAt || '',
           startedAt: plan.sessionExecution?.startedAt, endedAt: plan.sessionExecution?.endedAt,
           conversationId: plan.conversationId, origin, ...(sessionFactsFromPlan(plan).verificationActive ? { verifying: true } : {}),

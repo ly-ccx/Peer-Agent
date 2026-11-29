@@ -106,6 +106,7 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../state/taskCancellationFocus': {},
   '../conversation/ComposerTouchBar': { ComposerTouchBar },
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
+  './TaskBranchLineage': { TaskBranchLineage: () => null },
   './TaskEvidenceInspector': { TaskEvidenceInspector: () => null },
   './TaskWorkingPlanStrip': workingPlanStrip,
   './frozenTaskModel': { frozenTaskModel: () => null },

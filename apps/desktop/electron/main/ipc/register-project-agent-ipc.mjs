@@ -7,7 +7,7 @@ function owner(ownerName, register) {
   return Object.freeze({ owner: ownerName, register });
 }
 
-export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus } = {}) {
+export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus, botGit } = {}) {
   const ports = {
     list: assertFunction(projectAgent?.list, 'projectAgent.list'),
     listAttention: assertFunction(projectAgent?.listAttention, 'projectAgent.listAttention'),
@@ -73,6 +73,12 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:stop-response', (_event, payload) => ports.stopResponse(payload));
       ipc.handle('project-agent:read-evidence', (_event, payload) => ports.readEvidence(payload));
       if (readGitStatus) ipc.handle('project-agent:read-git-status', (_event, payload) => readGitStatus(payload));
+      if (botGit) {
+        ipc.handle('project-agent:git-overview', (_event, payload) => botGit.overview(payload));
+        ipc.handle('project-agent:git-branches', (_event, payload) => botGit.branches(payload));
+        ipc.handle('project-agent:git-switch-branch', (_event, payload) => botGit.switchBranch(payload));
+        ipc.handle('project-agent:git-create-branch', (_event, payload) => botGit.createBranch(payload));
+      }
       ipc.handle('project-agent:list-sessions', (_event, payload) => ports.listSessions(payload));
       ipc.handle('project-agent:get-session', (_event, payload) => ports.getSession(payload));
       ipc.handle('project-agent:cancel-session', (_event, payload) => ports.cancelSession(payload));

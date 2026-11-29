@@ -10,6 +10,7 @@ import type { TaskConversationContext, TaskConversationRequest } from '../state/
 import { TaskVerification } from '../drawer/TaskVerification';
 import { CoordinationDetails } from '../drawer/CoordinationDetails';
 import { EvidencePreview } from '../drawer/EvidencePreview';
+import { TaskBranchLineageDetails } from './TaskBranchLineage';
 
 export type InspectorTab = 'brief' | 'verdict' | 'coordination';
 
@@ -201,6 +202,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
               onSelect={onSelectSession}
             />
             <dl className="bot-inspector-meta">
+              <TaskBranchLineageDetails binding={session.deliveryBinding} i18n={i18n} />
               <div>
                 <dt>{i18n.t('projectAgent.drawer.task.id')}</dt>
                 <dd><code>{session.sessionId}</code></dd>

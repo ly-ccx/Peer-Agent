@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { createI18n } from '@peer-agent/i18n';
+import { renderToStaticMarkup } from 'react-dom/server';
+import * as jsxRuntime from 'react/jsx-runtime';
+import ts from 'typescript';
+import { readDrawerSession } from '../state/drawerState.ts';
+import { mergeTaskDetail } from '../state/taskDetailState.ts';
+
+const exports = {} as typeof import('./TaskBranchLineage.tsx');
+const imports = {
+  'react/jsx-runtime': jsxRuntime,
+  '../../ui/icons': { PeerIcon: ({ name }: { name: string }) => jsxRuntime.jsx('svg', { 'data-icon': name }) },
+  '../styles/task-branch-lineage.css': {},
+};
+runInNewContext(ts.transpileModule(readFileSync(new URL('./TaskBranchLineage.tsx', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+}).outputText, { exports, require(id: keyof typeof imports) { assert.ok(Object.hasOwn(imports, id)); return imports[id]; } });
+const { TaskBranchLineage, TaskBranchLineageDetails } = exports;
+
+const i18n = createI18n('zh-CN');
+const sha = '15f4a144c2a2923997f1744f33629c61af2e8e05';
+const workspacePath = '/ws';
+const lineage = (deliveryBinding?: object) => readDrawerSession({ sessionId: 'task', deliveryBinding })!.deliveryBinding;
+const stage = (binding: ReturnType<typeof lineage>) => renderToStaticMarkup(
+  TaskBranchLineage({ binding, workspacePath, i18n, onOpen() {} }));
+const details = (binding: ReturnType<typeof lineage>) => renderToStaticMarkup(
+  TaskBranchLineageDetails({ binding, i18n }));
+
+test('worktree lineage renders the stored branch names, short SHA and full detail path', () => {
+  const stored = { targetBranch: 'PeerAgent/dev/0.1.0', baseCommit: sha, taskBranch: 'feat/scope',
+    executionIsolation: 'worktree', targetWorkspacePath: '/ws/Peer-Agent', worktreePath: '/tmp/task' };
+  assert.deepEqual(lineage({ ...stored, boundAt: 'ignored' }), stored);
+  const binding = lineage(stored);
+  const row = stage(binding);
+  assert.match(row, /Peer-Agent/);
+  assert.match(row, /PeerAgent\/dev\/0\.1\.0@15f4a144.*data-icon="arrowRight".*feat\/scope/);
+  assert.match(row, /独立 Worktree/);
+  const scope = details(binding);
+  assert.match(scope, new RegExp(`title="${sha}"`));
+  assert.match(scope, /切出基线.*开发分支.*工作树路径.*\/tmp\/task/);
+});
+
+test('legacy commit-only, direct execution and empty bindings do not invent facts', () => {
+  const commit = lineage({ baseCommit: sha, targetBranch: null, executionIsolation: 'invalid' });
+  assert.deepEqual(commit, { baseCommit: sha });
+  assert.match(stage(commit), /@15f4a144/);
+  assert.doesNotMatch(stage(commit), /arrowRight|Worktree|主工作区|main/);
+  const direct = lineage({ executionIsolation: 'none', targetWorkspacePath: '/ws', worktreePath: '/stale' });
+  assert.match(stage(direct), /主工作区/);
+  assert.match(details(direct), /无独立任务分支/);
+  assert.doesNotMatch(details(direct), /\/stale|工作树路径/);
+  assert.equal(stage(lineage()), '');
+  assert.equal(details(lineage({ targetBranch: '' })), '');
+});
+
+test('an old report cannot revive a removed delivery binding', () => {
+  const live = readDrawerSession({ sessionId: 'task', sourceRevision: 'new' });
+  const old = readDrawerSession({ sessionId: 'task', sourceRevision: 'old', deliveryBinding: { baseCommit: sha } });
+  assert.equal(mergeTaskDetail(live, old)?.deliveryBinding, undefined);
+});

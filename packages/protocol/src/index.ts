@@ -1172,6 +1172,7 @@ export * from './automation.ts';
 export * from './task-overview.ts';
 export * from './skill-marketplace.ts';
 export * from './delegation.ts';
+export * from './bot-git.ts';
 export * from './model-routing.ts';
 export * from './document-reference.ts';
 export * from './project.ts';

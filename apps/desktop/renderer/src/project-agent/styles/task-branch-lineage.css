@@ -1,0 +1,26 @@
+.task-branch-lineage {
+  min-width: 0;
+  padding-inline: 16px;
+}
+
+.task-branch-lineage-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-height: var(--ui-control-height-compact);
+  padding-inline: 6px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  color: var(--graphite-soft);
+  background: transparent;
+  font-size: var(--ui-font-control);
+  text-align: start;
+}
+
+.task-branch-lineage-trigger:hover { background: var(--control-fill); color: var(--graphite-base); }
+.task-branch-lineage-trigger svg { flex: none; }
+.task-branch-lineage-trigger bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-branch-lineage-ref { font-family: var(--font-mono); }
+.task-branch-lineage-isolation { flex: none; }
+.task-branch-lineage-isolation[data-separated='true']::before { content: '·'; margin-inline-end: 7px; }

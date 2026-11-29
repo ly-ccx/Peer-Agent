@@ -22,6 +22,9 @@ const react = await import('react');
 const jsx = await import('react/jsx-runtime');
 const icon = { PeerIcon: () => null };
 const nothing = () => null;
+const lineage = loadComponent('./TaskBranchLineage.tsx', {
+  'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-branch-lineage.css': {},
+});
 const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
   '../../app/hooks/useInteractionLayer': { useInteractionLayer: nothing },
@@ -29,6 +32,7 @@ const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
   '../drawer/EvidencePreview': { EvidencePreview: nothing },
   '../drawer/TaskVerification': { TaskVerification: nothing },
   './verdictStrip': { verdictStrip },
+  './TaskBranchLineage': lineage,
 });
 const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
@@ -44,6 +48,7 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
   '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
+  './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
   './frozenTaskModel': { frozenTaskModel },
   '../styles/bot-task-workspace.css': {}, '../styles/bot-touchbar.css': {},
@@ -54,13 +59,13 @@ const plan = {
   steps: [{ title: 'Verify', status: 'in_progress' }],
 };
 const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
-function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US') {
+function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object) {
   const session = readDrawerSession({
-    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: 'running', workingPlan: plan,
+    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: 'running', workingPlan: plan, deliveryBinding,
     origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release' },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
-    workspaceId: 'project', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
+    workspaceId: 'project', workspacePath: '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
     taskReport: { detail: session, state: 'ready' }, profile: { displayName: 'Bot' }, models,
     inspectorId: 'inspector', inspectorTab: 'coordination', i18n: createI18n(locale), isZh: locale === 'zh-CN',
   }));
@@ -93,4 +98,15 @@ test('history uses only the frozen model name even when the catalog has an effor
   assert.doesNotMatch(markup, /Thinking effort|bot-task-frozen-model-effort/);
   assert.match(render(1, { ...worker, modelId: 'historical-model' }), /bot-task-frozen-model-name">historical-model<\/span>/);
   assert.doesNotMatch(render(), /bot-task-frozen-model|<dt>Execution model<\/dt>/);
+});
+
+test('stored branch lineage appears in the unified stage and its scope tab', () => {
+  const markup = render(1, undefined, 'en-US', {
+    targetBranch: 'PeerAgent/dev/0.1.0', baseCommit: '1bf19de88496bddb5715286d98a8813964db8ff7',
+    taskBranch: 'feat/git-pill', executionIsolation: 'worktree', worktreePath: '/tmp/worker',
+    targetWorkspacePath: '/workspace/Peer-Agent',
+  });
+  assert.match(markup, /class="task-branch-lineage-trigger".*PeerAgent\/dev\/0\.1\.0@1bf19de8.*feat\/git-pill.*bot-task-conversation-stage/s);
+  assert.match(markup, /<dt>Branching baseline<\/dt>.*title="1bf19de88496bddb5715286d98a8813964db8ff7"/s);
+  assert.match(markup, /<dt>Worktree path<\/dt><dd><code title="\/tmp\/worker">\/tmp\/worker<\/code>/);
 });

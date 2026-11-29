@@ -111,8 +111,8 @@ test('hook reads only while open and discards old responses on workspace, sessio
   let timerId = 0;
   let cursor = 0;
   const state: unknown[] = [];
-  let previous: unknown[] | undefined;
-  let cleanup: (() => void) | undefined;
+  const effects: { deps: unknown[]; cleanup: (() => void) | undefined }[] = [];
+  let effectCursor = 0;
   const requests: { owner: string; resolve: (result: WorkPanelGitStatus) => void }[] = [];
   const { useBotWorkPanelGitStatus } = load<typeof import('../state/useBotWorkPanelGitStatus')>('../state/useBotWorkPanelGitStatus.ts', {
     react: {
@@ -122,13 +122,17 @@ test('hook reads only while open and discards old responses on workspace, sessio
         return [state[index], (next: unknown) => { state[index] = typeof next === 'function' ? next(state[index]) : next; }];
       },
       useEffect(effect: () => (() => void) | undefined, deps: unknown[]) {
-        if (previous && deps.every((value, index) => Object.is(value, previous?.[index]))) return;
-        cleanup?.(); previous = deps; cleanup = effect();
+        const index = effectCursor++;
+        const previous = effects[index];
+        if (previous && deps.every((value, index) => Object.is(value, previous.deps[index]))) return;
+        previous?.cleanup?.();
+        effects[index] = { deps, cleanup: effect() || undefined };
       },
     },
+    './botGitRefresh': { BOT_GIT_REFRESH: 'git-refresh' },
     '../../clientApi': { clientApi: { projectAgentReadGitStatus: ({ workspaceId }: { workspaceId: string }) => new Promise<WorkPanelGitStatus>(resolve => requests.push({ owner: workspaceId, resolve })) } },
-  }, { setTimeout: (callback: () => Promise<void>) => { timers.set(++timerId, callback); return timerId; }, clearTimeout: (id: number) => timers.delete(id) });
-  const render = (owner: string, open: boolean, revision = 'running') => { cursor = 0; return useBotWorkPanelGitStatus(owner, `/${owner}`, open, revision); };
+  }, { window: new EventTarget(), setTimeout: (callback: () => Promise<void>) => { timers.set(++timerId, callback); return timerId; }, clearTimeout: (id: number) => timers.delete(id) });
+  const render = (owner: string, open: boolean, revision = 'running') => { cursor = 0; effectCursor = 0; return useBotWorkPanelGitStatus(owner, `/${owner}`, open, revision); };
   const start = () => { const next = [...timers.values()]; assert.equal(next.length, 1); timers.clear(); return next[0]!(); };
   render('a', false); assert.equal(timers.size, 0);
   render('a', true); const a = start();

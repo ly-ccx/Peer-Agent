@@ -12,6 +12,7 @@ import type { SidebarTaskEntry } from '../state/botNavigationState';
 import { BotAccessControl } from '../BotAccessControl';
 import { BotModelControls } from '../BotModelControls';
 import { BotComposer } from './BotComposer';
+import { BotBranchPill } from './BotBranchPill';
 import { ComposerTouchBar } from './ComposerTouchBar';
 import { TouchBarTray, type TouchBarTrayMode } from './TouchBarTray';
 import { InputRecoveryNotice } from './InputRecoveryNotice';
@@ -104,6 +105,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       botName={label}
       resourceRecipientConversationId={agentConversationId}
       permissionControls={permissionControls}
+      branchPill={<BotBranchPill workspaceId={workspaceId} i18n={i18n} />}
       modelUpdating={modelUpdating}
       draftRequest={draftRequest}
       onDraftPrepared={onDraftPrepared}

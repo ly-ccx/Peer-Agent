@@ -28,6 +28,7 @@ export function mergeTaskDetail(selected: DrawerSession | null, detail: DrawerSe
     && (!selected.observationRevision || selected.observationRevision === detail.observationRevision);
   const model = selected.modelLabel ? selected : detail;
   return { ...detail, ...selected, summary: detail.summary,
+    deliveryBinding: selected.deliveryBinding ?? (current ? detail.deliveryBinding : undefined),
     modelLabel: model.modelLabel, modelProviderId: model.modelProviderId, modelId: model.modelId, modelEffort: model.modelEffort,
     verificationActive: selected.verificationActive,
     verificationProgress: selected.verificationProgress ?? (current && isActivelyVerifying(selected) ? detail.verificationProgress : undefined),

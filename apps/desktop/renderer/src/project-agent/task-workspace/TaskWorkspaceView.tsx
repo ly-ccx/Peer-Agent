@@ -12,6 +12,7 @@ import { taskCancellationFocus } from '../state/taskCancellationFocus';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
+import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
@@ -425,6 +426,9 @@ export function TaskWorkspaceView({
   return (
     <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
+        <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
+          i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />
+
         {pendingApproval ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
             <PeerIcon name="warning" size={14} />

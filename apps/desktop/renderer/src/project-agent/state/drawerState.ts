@@ -3,8 +3,8 @@
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from '@peer-agent/protocol';
-import { isModelReasoningEffort, normalizeExecutionResourceScope } from '@peer-agent/protocol';
+import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 
 export const DRAWER_WIDTH = 380;
@@ -40,6 +40,7 @@ export interface DrawerStore {
 }
 
 export interface DrawerSession {
+  readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
   readonly workingPlan?: WorkingPlanView;
   readonly parentSessionId?: string;
@@ -349,9 +350,11 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     && ['ready', 'requesting', 'tools', 'completed'].includes(progress.phase);
   const epoch = record.followUpEpoch;
   const workingPlan = readWorkingPlan(record.workingPlan);
+  const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
   return {
     sessionId,
     ...(workingPlan ? { workingPlan } : {}),
+    ...(deliveryBinding ? { deliveryBinding } : {}),
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),
     ...(readString(origin.parentSessionId) ? { parentSessionId: readString(origin.parentSessionId) } : {}),
     ...(readString(report.planId) || readString(record.planId) ? { planId: readString(report.planId) || readString(record.planId) } : {}),
