@@ -301,28 +301,53 @@ impl MemoryDirectory {
 
     /// An exchange preserves the actual target inode, including any writes to
     /// already open handles. The caller must validate the displaced entry.
+    #[cfg(unix)]
     pub(crate) fn exchange(&self, stage: &str, target: &str) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            use rustix::fs::{RenameFlags, renameat_with};
-            Ok(renameat_with(
-                &self.file,
-                stage,
-                &self.file,
-                target,
-                RenameFlags::EXCHANGE,
-            )?)
-        }
-        #[cfg(windows)]
-        {
-            let _ = (stage, target);
-            Err(io::Error::from(io::ErrorKind::Unsupported))
-        }
+        use rustix::fs::{RenameFlags, renameat_with};
+        Ok(renameat_with(
+            &self.file,
+            stage,
+            &self.file,
+            target,
+            RenameFlags::EXCHANGE,
+        )?)
     }
 
     #[cfg(windows)]
-    pub(crate) fn remove_new_stage(&self, stage: &str) -> io::Result<()> {
-        fs::remove_file(self.path.join(stage))
+    pub(crate) fn lock_update(
+        &self,
+        name: &str,
+        expected: &MemoryFileKey,
+    ) -> Result<WindowsMemoryUpdate> {
+        use std::os::windows::fs::OpenOptionsExt;
+        self.check_current()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1) // FILE_SHARE_READ only. Prevent competing writes and replacement.
+            .custom_flags(super::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.path.join(name))
+            .map_err(safe_io)?;
+        if !plain_file(&file.metadata().map_err(safe_io)?) {
+            return Err(Code::PathEscape);
+        }
+        if &MemoryFileKey::from_file(&file).map_err(safe_io)? != expected {
+            return Err(Code::RevisionConflict);
+        }
+        Ok(WindowsMemoryUpdate(file))
+    }
+
+    pub(crate) fn unlink_stage(&self, stage: &str, expected: &MemoryFileKey) -> Result<()> {
+        self.check_current()?;
+        if self.file_key(stage)?.as_ref() != Some(expected) {
+            return Err(Code::RevisionConflict);
+        }
+        #[cfg(unix)]
+        rustix::fs::unlinkat(&self.file, stage, rustix::fs::AtFlags::empty())
+            .map_err(|error| safe_io(error.into()))?;
+        #[cfg(windows)]
+        fs::remove_file(self.path.join(stage)).map_err(safe_io)?;
+        self.sync().map_err(safe_io)
     }
 
     pub(crate) fn check_anchors(self: &Arc<Self>, anchors: &[String]) -> Result<()> {
@@ -351,6 +376,48 @@ impl MemoryDirectory {
             }
         }
         Ok(())
+    }
+}
+
+/// A Windows update keeps this exact handle until the durable receipt.
+#[cfg(windows)]
+pub(crate) struct WindowsMemoryUpdate(File);
+
+#[cfg(windows)]
+impl WindowsMemoryUpdate {
+    pub(crate) fn read(&mut self, max: usize) -> Result<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
+        let size = self.0.metadata().map_err(safe_io)?.len();
+        if size > max as u64 {
+            return Err(Code::RevisionConflict);
+        }
+        self.0.seek(SeekFrom::Start(0)).map_err(safe_io)?;
+        let mut bytes = Vec::new();
+        (&mut self.0)
+            .take(max as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(safe_io)?;
+        if bytes.len() as u64 != size {
+            return Err(Code::RevisionConflict);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn rewrite(
+        &mut self,
+        bytes: &[u8],
+        truncated: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        self.0.set_len(0).map_err(safe_io)?;
+        truncated()?;
+        self.0.seek(SeekFrom::Start(0)).map_err(safe_io)?;
+        self.0.write_all(bytes).map_err(safe_io)?;
+        self.sync()
+    }
+
+    pub(crate) fn sync(&self) -> Result<()> {
+        self.0.sync_all().map_err(safe_io)
     }
 }
 

@@ -480,6 +480,31 @@ impl MemoryGovernance {
         })
     }
 
+    pub(crate) fn stage_cleanup_pending(
+        &self,
+        scope: &MemoryScopeKey,
+    ) -> Result<Vec<JournalEntry>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(&format!("{JOURNAL_SELECT} WHERE scope_key=?1 AND kind='markdown_write' AND state IN ('committed','conflict') AND COALESCE(json_extract(CAST(safe_receipt AS TEXT),'$.stage_cleaned'),0)=0 ORDER BY occurred_ms,operation_id,step"))?;
+            let rows = stmt.query_map([scope.as_str()], decode_journal)?;
+            rows.map(|row| convert_journal(row?)).collect()
+        })
+    }
+
+    pub(crate) fn mark_stage_cleaned(&self, entry: &JournalEntry) -> Result<()> {
+        let details = safe_json(&JournalDetails {
+            stage_cleaned: true,
+            ..entry.details.clone()
+        })?;
+        self.write(&|| false, |tx| {
+            tx.execute(
+                "UPDATE audit_log SET safe_receipt=?3 WHERE operation_id=?1 AND step=?2 AND state IN ('committed','conflict')",
+                params![entry.operation, entry.step, details],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn pending_draft(
         &self,
         scope: &MemoryScopeKey,
@@ -770,6 +795,10 @@ pub(crate) struct JournalDetails {
     pub stage: String,
     pub prior_identity: Option<String>,
     pub staged_identity: Option<String>,
+    #[serde(default)]
+    pub windows_write_started: bool,
+    #[serde(default)]
+    pub stage_cleaned: bool,
 }
 
 pub(crate) struct JournalEntry {

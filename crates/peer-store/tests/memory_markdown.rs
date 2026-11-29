@@ -60,6 +60,18 @@ fn topic(root: &Path, filename: &str) -> PathBuf {
     root.join("projects/workspace/memory/topics").join(filename)
 }
 
+fn stage_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(".peer-stage-")
+                || name.starts_with(".peer-memory-") && name.ends_with(".stage")
+        })
+        .collect()
+}
+
 fn markdown(body: &str) -> Vec<u8> {
     format!("{FORMAT}{body}").into_bytes()
 }
@@ -246,28 +258,13 @@ fn an_externally_created_topic_gets_an_id_only_through_file_cas() {
         .unwrap();
     assert_eq!(receipt, retry);
     let expected = bare.replacen("---\r\n", &format!("---\r\nid: {}\r\n", receipt.id), 1);
-    #[cfg(unix)]
-    {
-        assert_eq!(receipt.status, State::Committed);
-        assert_eq!(fs::read(fixture.topic(NAME)).unwrap(), expected.as_bytes());
-        assert_eq!(
-            store.admit(NAME, Some(&receipt.id), TS).unwrap().body(),
-            "\r\n# Need ID\r\n"
-        );
-    }
-    #[cfg(windows)]
-    {
-        assert_eq!(receipt.status, State::Conflict);
-        assert_eq!(fs::read(fixture.topic(NAME)).unwrap(), bare.as_bytes());
-        assert_eq!(
-            fixture
-                .governance
-                .pending_draft(&scope(), "assign-1", 0)
-                .unwrap()
-                .unwrap(),
-            expected.as_bytes()
-        );
-    }
+    assert_eq!(receipt.status, State::Committed);
+    assert_eq!(fs::read(fixture.topic(NAME)).unwrap(), expected.as_bytes());
+    assert_eq!(
+        store.admit(NAME, Some(&receipt.id), TS).unwrap().body(),
+        "\r\n# Need ID\r\n"
+    );
+    assert!(stage_files(fixture.topic(NAME).parent().unwrap()).is_empty());
 }
 
 #[test]
@@ -647,8 +644,7 @@ fn replacement_supports_an_open_reader_else_preserves_both_inputs() {
     {
         assert_eq!(receipt.status, State::Committed);
         assert_eq!(fs::read(&path).unwrap(), draft);
-        let retained = store.preserved_preimage("occupied", 0).unwrap().unwrap();
-        assert_eq!(fs::read(retained).unwrap(), first);
+        assert!(store.preserved_preimage("occupied", 0).unwrap().is_none());
         use std::io::Read;
         let mut old_contents = Vec::new();
         (&old).read_to_end(&mut old_contents).unwrap();
@@ -667,6 +663,96 @@ fn replacement_supports_an_open_reader_else_preserves_both_inputs() {
         );
     }
     drop(old);
+    assert!(stage_files(path.parent().unwrap()).is_empty());
+}
+
+#[test]
+fn existing_topic_and_handbook_updates_commit_and_remove_stage_files() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let memory_dir = fixture
+        .topic(NAME)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let database = Connection::open(fixture.governance.path()).unwrap();
+    for (filename, id, path) in [
+        (NAME, ID, fixture.topic(NAME)),
+        ("MEMORY.md", "handbook-id", memory_dir.join("MEMORY.md")),
+    ] {
+        let before = (FORMAT.replace(ID, id) + "old, longer Markdown paragraph").into_bytes();
+        let after = (FORMAT.replace(ID, id) + "new").into_bytes();
+        fs::write(&path, &before).unwrap();
+        let previous = MemoryRevision::from_bytes(&before);
+        let operation = format!("update-{id}");
+        let receipt = store
+            .write(
+                &MarkdownWrite {
+                    filename,
+                    id,
+                    ..request(&operation, Some(&previous), &after)
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(receipt.status, State::Committed);
+        assert_eq!(receipt.previous_revision, Some(previous));
+        assert_eq!(receipt.revision, Some(MemoryRevision::from_bytes(&after)));
+        assert_eq!(fs::read(&path).unwrap(), after);
+        assert_eq!(
+            store.inspect(filename, Some(id), TS).unwrap().edit_origin,
+            EditOrigin::Host
+        );
+        assert_eq!(store.admit(filename, Some(id), TS).unwrap().body(), "new");
+        assert!(store.preserved_preimage(&operation, 0).unwrap().is_none());
+        assert!(stage_files(path.parent().unwrap()).is_empty());
+        let audit_prior: Vec<u8> = database
+            .query_row(
+                "SELECT prior_image FROM audit_log WHERE operation_id=?1",
+                [&operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_prior, before);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_write_handle_causes_conflict_and_preserves_the_draft() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let path = fixture.topic(NAME);
+    let before = markdown("live editor owns a write handle");
+    fs::write(&path, &before).unwrap();
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0x7)
+        .open(&path)
+        .unwrap();
+    let expected = MemoryRevision::from_bytes(&before);
+    let draft = markdown("proposal");
+    let receipt = store
+        .write(
+            &request("writer-occupied", Some(&expected), &draft),
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(receipt.status, State::Conflict);
+    assert_eq!(receipt.code, Some(Code::RevisionConflict));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        fixture
+            .governance
+            .pending_draft(&scope(), "writer-occupied", 0)
+            .unwrap(),
+        Some(draft)
+    );
+    assert!(stage_files(path.parent().unwrap()).is_empty());
+    drop(writer);
 }
 
 #[test]
@@ -1164,6 +1250,228 @@ mod faults {
                 .unwrap(),
             Some(draft)
         );
+    }
+
+    #[test]
+    fn committed_read_and_recovery_do_not_depend_on_the_stage_file() {
+        for manually_remove in [false, true] {
+            let fixture = Fixture::new();
+            let store = fixture.store();
+            let path = fixture.topic(NAME);
+            let before = markdown("old bytes");
+            let draft = markdown("committed bytes");
+            fs::write(&path, &before).unwrap();
+            let expected = MemoryRevision::from_bytes(&before);
+            let result = store.write_with_fault(
+                &request("interrupted-cleanup", Some(&expected), &draft),
+                &|| false,
+                |point| {
+                    if point == WriteBoundary::Committed {
+                        Err(Code::StorageUnavailable)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result, Err(Code::StorageUnavailable));
+            assert_eq!(stage_files(path.parent().unwrap()).len(), 1);
+            if manually_remove {
+                fs::remove_file(&stage_files(path.parent().unwrap())[0]).unwrap();
+            }
+            assert_eq!(
+                store.inspect(NAME, Some(ID), TS).unwrap().edit_origin,
+                EditOrigin::Host
+            );
+            assert_eq!(store.admit(NAME, Some(ID), TS).unwrap().bytes(), draft);
+            assert!(store.recover().unwrap().is_empty());
+            assert!(stage_files(path.parent().unwrap()).is_empty());
+            assert!(store.recover().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_closes_the_write_and_rename_window() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let path = fixture.topic(NAME);
+        let before = markdown("original");
+        let draft = markdown("approved");
+        fs::write(&path, &before).unwrap();
+        let expected = MemoryRevision::from_bytes(&before);
+        let stage_for_editor = fixture.topic(".editor");
+        fs::write(&stage_for_editor, markdown("editor version")).unwrap();
+        let receipt = store
+            .write_with_fault(
+                &request("exclusive", Some(&expected), &draft),
+                &|| false,
+                |point| {
+                    if matches!(
+                        point,
+                        WriteBoundary::BeforePublication | WriteBoundary::BeforeReceipt
+                    ) {
+                        assert_eq!(
+                            fs::OpenOptions::new()
+                                .write(true)
+                                .open(&path)
+                                .unwrap_err()
+                                .raw_os_error(),
+                            Some(32)
+                        );
+                        assert!(fs::rename(&stage_for_editor, &path).is_err());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.status, State::Committed);
+        assert_eq!(fs::read(&path).unwrap(), draft);
+        assert!(stage_for_editor.is_file());
+        assert!(stage_files(path.parent().unwrap()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_replacement_before_exclusion_keeps_the_third_version() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let path = fixture.topic(NAME);
+        let before = markdown("original");
+        let editor = markdown("editor wins before the handle opens");
+        let draft = markdown("approved");
+        fs::write(&path, &before).unwrap();
+        let expected = MemoryRevision::from_bytes(&before);
+        let receipt = store
+            .write_with_fault(
+                &request("third-before-lock", Some(&expected), &draft),
+                &|| false,
+                |point| {
+                    if point == WriteBoundary::Staged {
+                        let temporary = fixture.topic(".editor");
+                        fs::write(&temporary, &editor).unwrap();
+                        fs::rename(temporary, &path).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.code, Some(Code::RevisionConflict));
+        assert_eq!(receipt.status, State::Conflict);
+        assert_eq!(fs::read(&path).unwrap(), editor);
+        assert_eq!(
+            fixture
+                .governance
+                .pending_draft(&scope(), "third-before-lock", 0)
+                .unwrap(),
+            Some(draft)
+        );
+        assert!(stage_files(path.parent().unwrap()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_crash_child() {
+        let Some(root) = std::env::var_os("PEER_ADR140_WINDOWS_CRASH_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let phase = std::env::var("PEER_ADR140_WINDOWS_CRASH_PHASE").unwrap();
+        let expected_point = match phase.as_str() {
+            "before" => WriteBoundary::BeforePublication,
+            "truncated" => WriteBoundary::Truncated,
+            "published" => WriteBoundary::Published,
+            _ => panic!("invalid crash phase"),
+        };
+        let db = MemoryGovernance::open(&root, KEY).unwrap();
+        let store = open(&root, &db);
+        let path = topic(&root, NAME);
+        let before = markdown("old bytes after crash");
+        fs::write(path, &before).unwrap();
+        let expected = MemoryRevision::from_bytes(&before);
+        let draft = markdown("new bytes after crash");
+        let result = store.write_with_fault(
+            &request("crash-update", Some(&expected), &draft),
+            &|| false,
+            |point| {
+                if point == expected_point {
+                    std::process::exit(74);
+                }
+                Ok(())
+            },
+        );
+        panic!("unexpected completion: {result:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restart_classifies_interrupted_existing_updates() {
+        for (phase, answer) in [
+            ("before", State::Conflict),
+            ("truncated", State::Blocked),
+            ("published", State::Committed),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("bound")).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "faults::windows_update_crash_child",
+                    "--nocapture",
+                ])
+                .env("PEER_ADR140_WINDOWS_CRASH_ROOT", root.path())
+                .env("PEER_ADR140_WINDOWS_CRASH_PHASE", phase)
+                .env("PEER_AGENT_HOME", root.path().join("unused-home"))
+                .status()
+                .unwrap();
+            assert_eq!(result.code(), Some(74), "{phase}");
+            let db = MemoryGovernance::open(root.path(), KEY).unwrap();
+            let store = open(root.path(), &db);
+            fail_read(&store, NAME, Code::CommitUnknown);
+            let receipts = store.recover().unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].status, answer);
+            let path = topic(root.path(), NAME);
+            let before = markdown("old bytes after crash");
+            let draft = markdown("new bytes after crash");
+            let con = Connection::open(db.path()).unwrap();
+            let audited: Vec<u8> = con
+                .query_row(
+                    "SELECT prior_image FROM audit_log WHERE operation_id='crash-update'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(audited, before);
+            match answer {
+                State::Blocked => {
+                    assert_eq!(fs::read(&path).unwrap(), b"");
+                    let stage = store
+                        .preserved_preimage("crash-update", 0)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(fs::read(stage).unwrap(), before);
+                    assert_eq!(
+                        db.pending_draft(&scope(), "crash-update", 0).unwrap(),
+                        Some(draft)
+                    );
+                    fail_read(&store, NAME, Code::CommitUnknown);
+                    assert_eq!(store.recover().unwrap()[0].status, State::Blocked);
+                }
+                State::Conflict => {
+                    assert_eq!(fs::read(&path).unwrap(), before);
+                    assert_eq!(
+                        db.pending_draft(&scope(), "crash-update", 0).unwrap(),
+                        Some(draft)
+                    );
+                    assert!(stage_files(path.parent().unwrap()).is_empty());
+                }
+                State::Committed => {
+                    assert_eq!(store.admit(NAME, Some(ID), TS).unwrap().bytes(), draft);
+                    assert!(stage_files(path.parent().unwrap()).is_empty());
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

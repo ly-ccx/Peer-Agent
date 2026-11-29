@@ -168,10 +168,6 @@ impl<'a> MemoryMarkdown<'a> {
                 .governance
                 .committed_write(&reference, filename)
                 .map_err(|code| self.health(code))?;
-            if let Some(entry) = &host_write {
-                self.check_preserved_preimage(dir, entry)
-                    .map_err(|code| self.health(code))?;
-            }
             let mut metadata = parsed.metadata;
             let origin = if host_write.is_some() {
                 EditOrigin::Host
@@ -400,6 +396,7 @@ impl<'a> MemoryMarkdown<'a> {
             {
                 return Err(Code::RevisionConflict);
             }
+            self.cleanup_stage(dir, &entry, entry.state);
             return Ok(entry.receipt());
         }
         self.governance.check_recovered(&self.scope)?;
@@ -453,6 +450,8 @@ impl<'a> MemoryMarkdown<'a> {
                 stage: stage_name(request.operation_id, request.step),
                 prior_identity: prior.and_then(|file| file.key.persistent_exchange_key()),
                 staged_identity: None,
+                windows_write_started: false,
+                stage_cleaned: false,
             },
             provenance,
             occurred_ms: request.occurred_ms,
@@ -465,44 +464,46 @@ impl<'a> MemoryMarkdown<'a> {
         )?;
         fault(WriteBoundary::Prepared)?;
         if conflict || cancelled() {
-            return self.governance.finish(
+            return self.finish_conflict(
+                dir,
                 &entry,
-                State::Conflict,
-                Some(if conflict {
+                if conflict {
                     Code::RevisionConflict
                 } else {
                     Code::Cancelled
-                }),
+                },
             );
         }
-        // Windows cannot prove a safe update with the available primitives.
-        // Keep the current file and retain the admitted draft in the journal.
-        if cfg!(windows) && prior.is_some() {
-            return self
-                .governance
-                .finish(&entry, State::Conflict, Some(Code::RevisionConflict));
-        }
-        let stage = entry.details.stage.clone();
-        if dir.stage(&stage, request.approved_draft).is_err() {
-            return self
-                .governance
-                .finish(&entry, State::Conflict, Some(Code::StorageUnavailable));
+        let stage = &entry.details.stage;
+        let staging_bytes = if cfg!(windows) {
+            prior.map_or(request.approved_draft, |file| file.bytes.as_slice())
+        } else {
+            request.approved_draft
+        };
+        if dir.stage(stage, staging_bytes).is_err() {
+            return self.finish_conflict(dir, &entry, Code::StorageUnavailable);
         }
         let staged = dir
-            .read(&stage, MAX_FILE_BYTES)?
+            .read(stage, MAX_FILE_BYTES)?
             .ok_or(Code::CommitUnknown)?;
-        if MemoryRevision::from_bytes(&staged.bytes) != entry.revision {
-            return self
-                .governance
-                .finish(&entry, State::Conflict, Some(Code::RevisionConflict));
+        if staged.bytes != staging_bytes {
+            return self.finish_conflict(dir, &entry, Code::RevisionConflict);
         }
         entry.details.staged_identity = staged.key.persistent_exchange_key();
         self.governance.record_stage(&entry)?;
         fault(WriteBoundary::Staged)?;
         if cancelled() {
-            return self
-                .governance
-                .finish(&entry, State::Conflict, Some(Code::Cancelled));
+            return self.finish_conflict(dir, &entry, Code::Cancelled);
+        }
+        #[cfg(windows)]
+        if let Some(prior) = prior {
+            return self.write_windows_update(
+                dir,
+                &mut entry,
+                prior,
+                request.approved_draft,
+                fault,
+            );
         }
         let current_matches = match prior {
             Some(prior) => self
@@ -511,17 +512,18 @@ impl<'a> MemoryMarkdown<'a> {
             None => matches!(self.read_file(dir, request.filename), Ok(None)),
         };
         if !current_matches {
-            return self
-                .governance
-                .finish(&entry, State::Conflict, Some(Code::RevisionConflict));
+            return self.finish_conflict(dir, &entry, Code::RevisionConflict);
         }
         dir.check_current()?;
         self.governance.check_admission(&entry.new_reference())?;
         fault(WriteBoundary::BeforePublication)?;
+        #[cfg(windows)]
+        let publication = dir.publish_absent(stage, request.filename);
+        #[cfg(unix)]
         let publication = if prior.is_some() {
-            dir.exchange(&stage, request.filename)
+            dir.exchange(stage, request.filename)
         } else {
-            dir.publish_absent(&stage, request.filename)
+            dir.publish_absent(stage, request.filename)
         };
         if let Err(error) = publication {
             let code = if matches!(
@@ -535,7 +537,7 @@ impl<'a> MemoryMarkdown<'a> {
             } else {
                 Code::StorageUnavailable
             };
-            return self.governance.finish(&entry, State::Conflict, Some(code));
+            return self.finish_conflict(dir, &entry, code);
         }
         fault(WriteBoundary::Published)?;
         fault(WriteBoundary::BeforeReceipt)?;
@@ -551,21 +553,121 @@ impl<'a> MemoryMarkdown<'a> {
                 .governance
                 .finish(&entry, State::Blocked, Some(Code::CommitUnknown));
         }
+        self.commit_write(dir, &entry, fault)
+    }
+
+    #[cfg(windows)]
+    fn write_windows_update(
+        &self,
+        dir: &MemoryDirectory,
+        entry: &mut JournalEntry,
+        prior: &MemoryFile,
+        draft: &[u8],
+        fault: &mut dyn FnMut(WriteBoundary) -> WriteResult<()>,
+    ) -> WriteResult<MemoryMutationReceipt> {
+        let name = &entry.details.name;
+        let mut locked = match dir.lock_update(name, &prior.key) {
+            Ok(file) => file,
+            Err(Code::RevisionConflict | Code::NotFound | Code::PathEscape) => {
+                return self.finish_conflict(dir, entry, Code::RevisionConflict);
+            }
+            Err(code) => return self.finish_conflict(dir, entry, code),
+        };
+        match locked.read(MAX_FILE_BYTES) {
+            Ok(bytes) if entry.previous.as_ref() == Some(&MemoryRevision::from_bytes(&bytes)) => (),
+            Ok(_) | Err(Code::RevisionConflict) => {
+                return self.finish_conflict(dir, entry, Code::RevisionConflict);
+            }
+            Err(code) => return self.finish_conflict(dir, entry, code),
+        }
+        if self.check_preserved_preimage(dir, entry).is_err() {
+            return self
+                .governance
+                .finish(entry, State::Blocked, Some(Code::CommitUnknown));
+        }
+        self.governance.check_admission(&entry.new_reference())?;
+        entry.details.windows_write_started = true;
+        self.governance.record_stage(entry)?;
+        fault(WriteBoundary::BeforePublication)?;
+        if locked
+            .rewrite(draft, || fault(WriteBoundary::Truncated))
+            .is_err()
+        {
+            return self
+                .governance
+                .finish(entry, State::Blocked, Some(Code::CommitUnknown));
+        }
+        fault(WriteBoundary::Published)?;
+        fault(WriteBoundary::BeforeReceipt)?;
+        let verified = locked
+            .read(MAX_FILE_BYTES)
+            .is_ok_and(|bytes| MemoryRevision::from_bytes(&bytes) == entry.revision)
+            && self.check_preserved_preimage(dir, entry).is_ok()
+            && self.check_unique(&entry.details.name, &entry.id).is_ok();
+        if !verified {
+            return self
+                .governance
+                .finish(entry, State::Blocked, Some(Code::CommitUnknown));
+        }
+        // Keep the protected target handle through the durable commit receipt.
+        let result = self.commit_write(dir, entry, fault);
+        drop(locked);
+        result
+    }
+
+    fn finish_conflict(
+        &self,
+        dir: &MemoryDirectory,
+        entry: &JournalEntry,
+        code: Code,
+    ) -> WriteResult<MemoryMutationReceipt> {
+        let receipt = self.governance.finish(entry, State::Conflict, Some(code))?;
+        self.cleanup_stage(dir, entry, receipt.status);
+        Ok(receipt)
+    }
+
+    fn commit_write(
+        &self,
+        dir: &MemoryDirectory,
+        entry: &JournalEntry,
+        fault: &mut dyn FnMut(WriteBoundary) -> WriteResult<()>,
+    ) -> WriteResult<MemoryMutationReceipt> {
         let receipt = self
             .governance
-            .finish(&entry, State::Committed, None)
+            .finish(entry, State::Committed, None)
             .map_err(|_| Code::CommitUnknown)?;
-        #[cfg(windows)]
-        {
-            // The name is a second link to the already published version.
-            if dir
-                .file_key(&stage)
-                .is_ok_and(|key| key.as_ref() == Some(&staged.key))
-            {
-                let _ = dir.remove_new_stage(&stage);
-            }
-        }
+        fault(WriteBoundary::Committed)?;
+        self.cleanup_stage(dir, entry, receipt.status);
         Ok(receipt)
+    }
+
+    fn cleanup_stage(&self, dir: &MemoryDirectory, entry: &JournalEntry, state: State) {
+        if !matches!(state, State::Committed | State::Conflict)
+            || entry.details.stage_cleaned
+            || entry.details.stage != stage_name(&entry.operation, entry.step)
+        {
+            return;
+        }
+        let stage = &entry.details.stage;
+        match dir.read(stage, MAX_FILE_BYTES) {
+            Ok(None) if dir.sync().is_ok() => (),
+            Ok(Some(file)) => {
+                let is_preimage = state == State::Committed || cfg!(windows);
+                let (revision, identity) = match (&entry.previous, is_preimage) {
+                    (Some(prior), true) => (prior, &entry.details.prior_identity),
+                    _ => (&entry.revision, &entry.details.staged_identity),
+                };
+                if file.key.persistent_exchange_key() != *identity
+                    || MemoryRevision::from_bytes(&file.bytes) != *revision
+                    || dir.unlink_stage(stage, &file.key).is_err()
+                {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        // Cleanup can be retried after an interruption without reapplying the write.
+        let _ = self.governance.mark_stage_cleaned(entry);
     }
 
     /// Locate a retained same-volume preimage for authorized recovery.
@@ -577,14 +679,23 @@ impl<'a> MemoryMarkdown<'a> {
         let Some(entry) = self.governance.audit_mutation(operation, step)? else {
             return Ok(None);
         };
-        if entry.scope != self.scope || entry.previous.is_none() {
+        if entry.scope != self.scope
+            || entry.previous.is_none()
+            || !matches!(entry.state, State::Prepared | State::Blocked)
+        {
             return Ok(None);
         }
         let directory = self.locate(&entry.details.name)?;
         let stage = stage_name(operation, step);
-        if directory.file_key(&stage)?.is_none() {
+        let Some(key) = directory.file_key(&stage)? else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        if key.persistent_exchange_key() == entry.details.staged_identity {
             return Ok(None);
         }
+        #[cfg(windows)]
+        drop(key);
         Ok(Some(directory.path().join(stage)))
     }
 
@@ -599,6 +710,28 @@ impl<'a> MemoryMarkdown<'a> {
             }
             let dir = self.locate(&entry.details.name)?;
             let target = self.read_file(dir, &entry.details.name);
+            #[cfg(windows)]
+            let protected = (|| -> WriteResult<_> {
+                if entry.previous.is_none() {
+                    return Ok(None);
+                }
+                let observed = target
+                    .as_ref()
+                    .map_err(|code| *code)?
+                    .as_ref()
+                    .ok_or(Code::NotFound)?;
+                let mut locked = dir.lock_update(&entry.details.name, &observed.key)?;
+                if locked.read(MAX_FILE_BYTES)? != observed.bytes {
+                    return Err(Code::RevisionConflict);
+                }
+                locked.sync()?;
+                Ok(Some(locked))
+            })();
+            #[cfg(windows)]
+            let target = match &protected {
+                Ok(_) => target,
+                Err(code) => Err(*code),
+            };
             let staged = dir.read(&entry.details.stage, MAX_FILE_BYTES);
             let (state, code) = match (target, staged) {
                 (Ok(Some(target)), Ok(staged)) => {
@@ -607,8 +740,11 @@ impl<'a> MemoryMarkdown<'a> {
                         entry.details.staged_identity.as_ref().is_some_and(|key| {
                             target.key.persistent_exchange_key().as_ref() == Some(key)
                         }) || cfg!(windows)
-                            && entry.previous.is_none()
-                            && staged.as_ref().is_some_and(|stage| stage.key == target.key);
+                            && (entry.details.windows_write_started
+                                || entry.previous.is_none()
+                                    && staged
+                                        .as_ref()
+                                        .is_some_and(|stage| stage.key == target.key));
                     if actual == entry.revision
                         && published_identity
                         && self.check_preserved_preimage(dir, &entry).is_ok()
@@ -636,16 +772,15 @@ impl<'a> MemoryMarkdown<'a> {
                 }
                 result => result?,
             };
+            self.cleanup_stage(dir, &entry, receipt.status);
             #[cfg(windows)]
-            if receipt.status == State::Committed
-                && let Ok(Some(key)) = dir.file_key(&entry.details.stage)
-                && dir
-                    .file_key(&entry.details.name)
-                    .is_ok_and(|target| target.as_ref() == Some(&key))
-            {
-                let _ = dir.remove_new_stage(&entry.details.stage);
-            }
+            drop(protected);
             receipts.push(receipt);
+        }
+        for entry in self.governance.stage_cleanup_pending(&self.scope)? {
+            if let Ok(dir) = self.locate(&entry.details.name) {
+                self.cleanup_stage(dir, &entry, entry.state);
+            }
         }
         Ok(receipts)
     }
@@ -851,6 +986,8 @@ pub enum WriteBoundary {
     Prepared,
     Staged,
     BeforePublication,
+    Truncated,
     Published,
     BeforeReceipt,
+    Committed,
 }
