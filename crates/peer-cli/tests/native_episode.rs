@@ -3634,6 +3634,7 @@ fn hard_exit_between_loop_finish_stop_and_billing_recovers_known_usage_once() {
             let retry = f.command("recover", "p").output().unwrap();
             assert_eq!(retry.status.code(), Some(0));
             assert_eq!(server.requests.lock().unwrap().len(), 1);
+            assert_eq!(ledger_rows(&f).len(), 1);
             f.seed("p2", "c2", "s2", "work2", "epoch2");
             let output = f.command("exec", "p2").output().unwrap();
             assert_eq!(
@@ -3642,7 +3643,7 @@ fn hard_exit_between_loop_finish_stop_and_billing_recovers_known_usage_once() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(ledger_rows(&f).len(), if known { 2 } else { 1 });
+            assert_eq!(ledger_rows(&f).len(), 2);
         }
     }
 }
