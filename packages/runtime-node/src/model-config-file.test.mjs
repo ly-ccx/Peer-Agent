@@ -167,6 +167,65 @@ test('a preexisting generation quarantine is preserved', () => fixture(file => {
   assert.equal(readFileSync(ownerFile, 'utf8'), raw);
 }));
 
+test('quarantine reservation elects one reclaimer before either can rename', t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const stale = ownerFor(exitedPid());
+  mkdirSync(lock);
+  writeFileSync(ownerFile, JSON.stringify(stale));
+
+  const rename = renameSync;
+  let moves = 0;
+  const intercepted = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(from) === 'llm-providers.json.lock') {
+      assert.equal(++moves, 1);
+      assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 0 }), /model_config_lock_busy/);
+      assert.equal(JSON.parse(readFileSync(ownerFile)).nonce, stale.nonce);
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    withModelConfigLock(file, () => assert.equal(JSON.parse(readFileSync(ownerFile)).pid, process.pid), { timeoutMs: 0 });
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(moves, 1);
+  assert.deepEqual(readdirSync(root), []);
+}));
+
+test('quarantine preserves a competing reservation created at mkdir', t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const stale = ownerFor(exitedPid());
+  const ownerFile = path.join(lock, 'owner.json');
+  const raw = JSON.stringify(stale);
+  const reservationName = `llm-providers.json.lock.reclaim.${stale.nonce}`;
+  const reservation = path.join(root, reservationName);
+  mkdirSync(lock);
+  writeFileSync(ownerFile, raw);
+
+  const mkdir = mkdirSync;
+  let intervened = false;
+  const intercepted = t.mock.method(fs, 'mkdirSync', (target, options) => {
+    if (path.basename(target) === reservationName && !intervened) {
+      intervened = true;
+      mkdir(target);
+    }
+    return mkdir(target, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 0 }), /model_config_lock_busy/);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(intervened, true);
+  assert.deepEqual(readdirSync(reservation), []);
+  assert.equal(readFileSync(ownerFile, 'utf8'), raw);
+}));
+
 test('owner symlinks are preserved and a changed nonce fences the holder', () => fixture((file, root) => {
   const lock = `${file}.lock`;
   const ownerFile = path.join(lock, 'owner.json');

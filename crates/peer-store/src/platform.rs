@@ -228,6 +228,20 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> Result<(), StoreError>
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn move_lock_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use winsafe::{MoveFileEx, co::MOVEFILE};
+
+    let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unicode in model lock path",
+        ));
+    };
+    MoveFileEx(from, Some(to), MOVEFILE::default())
+        .map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))
+}
+
 /// Exclusive non-blocking directory lock.
 /// On Unix, holds an `O_DIRECTORY | O_CLOEXEC` FD with `flock`.
 /// On Windows, holds an `fs2` exclusive lock on `<dir>/.peer-dir.lock` and
