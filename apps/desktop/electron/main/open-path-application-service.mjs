@@ -1,9 +1,14 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
   return value;
+}
+
+function isWithin(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 /**
@@ -37,13 +42,8 @@ export function createOpenPathApplicationService({
         if (!path.isAbsolute(normalized)) {
           return { ok: false, reason: 'not_absolute' };
         }
-        if (workspaceRoot && typeof workspaceRoot === 'string') {
-          const root = path.resolve(workspaceRoot);
-          const relative = path.relative(root, normalized);
-          if (relative.startsWith('..') || path.isAbsolute(relative)) {
-            return { ok: false, reason: 'out_of_workspace' };
-          }
-        }
+        const root = typeof workspaceRoot === 'string' && workspaceRoot ? path.resolve(workspaceRoot) : null;
+        if (root && !isWithin(root, normalized)) return { ok: false, reason: 'out_of_workspace' };
         if (!existsSync(normalized)) {
           return { ok: false, reason: 'not_found' };
         }
@@ -62,6 +62,12 @@ export function createOpenPathApplicationService({
           isDirectory = true;
         } else if (target !== 'self') {
           return { ok: false, reason: 'invalid_target' };
+        }
+
+        if (root) {
+          const physicalRoot = realpathSync(root);
+          if (!isWithin(physicalRoot, realpathSync(normalized)) || !isWithin(root, resolved)
+            || resolved !== normalized && !isWithin(physicalRoot, realpathSync(resolved))) return { ok: false, reason: 'out_of_workspace' };
         }
 
         const kind = isDirectory ? 'directory' : 'file';

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { findMarkdownLink, safeExternalHref } from './inlineMarkdownLinks.ts';
+import { documentReferenceLocation } from './documentReference.ts';
 
 describe('findMarkdownLink', () => {
   it('完整识别标签含行内代码、目标为工作区相对路径的链接', () => {
@@ -23,6 +24,14 @@ describe('findMarkdownLink', () => {
       label: '文档',
       destination: 'docs/feature_(draft).md',
     });
+  });
+
+  it('保留中文仓库相对路径和单独的行号', () => {
+    const file = './Peer-Knowledge/design/产品 说明.md';
+    for (const [suffix, line] of [[':12:4', 12], ['#L8-L11', 8]] as const) {
+      const token = findMarkdownLink(`[打开](<${file}${suffix}>)`);
+      assert.deepEqual(documentReferenceLocation(token!.destination), { path: file, line });
+    }
   });
 
   it('跳过图片和不完整链接', () => {

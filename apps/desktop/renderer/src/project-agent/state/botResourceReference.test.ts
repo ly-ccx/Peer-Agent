@@ -7,6 +7,8 @@ test('R2 shortened file display binds to a unique same-turn source, never a bran
   assert.equal(resolveBotResourceDisplay('host-lease.mjs', refs), refs[0].path);
   assert.equal(resolveBotResourceDisplay('scripts/host-lease.mjs', refs), refs[0].path);
   assert.equal(resolveBotResourceDisplay('host-lease.mjs', []), null);
+  assert.equal(resolveBotResourceDisplay('./README.md', []), './README.md');
+  assert.equal(resolveBotResourceDisplay('.\\README.md', []), '.\\README.md');
   assert.equal(resolveBotResourceDisplay('host-lease.mjs', [...refs, { ...refs[0], path: '/other/host-lease.mjs' }]), null);
   assert.equal(resolveBotResourceDisplay('docs/other.md', refs), 'docs/other.md');
   assert.equal(resolveBotResourceDisplay('/explicit/other.md', refs), '/explicit/other.md');
