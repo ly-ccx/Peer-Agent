@@ -1431,12 +1431,15 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 .bot-overview-identity h2 { margin: 2px 0 7px; font-size: 16px; color: var(--graphite-base); }
 .bot-overview-identity p { margin: 0; color: var(--graphite-soft); font-size: 12px; line-height: 1.75; }
 .bot-drawer-chrome .bot-inspect-back { align-self: flex-start; border: 0; background: transparent; font-size: 12px; color: var(--graphite-soft); padding: 4px 0; cursor: pointer; }
-.bot-inspect-back:focus-visible, .bot-memory-provenance > summary:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
-.bot-memory-provenance > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--graphite-soft); font-size: 12px; padding: 4px 0; }
-.bot-memory-provenance > summary::-webkit-details-marker { display: none; }
-.bot-memory-provenance > summary::marker { content: ''; }
-.bot-memory-provenance > summary > svg { flex-shrink: 0; transition: transform 160ms ease; }
-.bot-memory-provenance[open] > summary > svg { transform: rotate(90deg); }
+.bot-inspect-back:focus-visible, .bot-memory-controls > summary:focus-visible, .bot-memory-provenance > summary:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
+.bot-memory-controls { border-top: 1px solid var(--chrome-hairline); padding-top: var(--space-3); }
+.bot-memory-controls > summary, .bot-memory-provenance > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--graphite-soft); font-size: 12px; padding: 4px 0; }
+.bot-memory-controls > summary::-webkit-details-marker, .bot-memory-provenance > summary::-webkit-details-marker { display: none; }
+.bot-memory-controls > summary::marker, .bot-memory-provenance > summary::marker { content: ''; }
+.bot-memory-controls > summary > svg, .bot-memory-provenance > summary > svg { flex-shrink: 0; transition: transform 160ms ease; }
+.bot-memory-controls[open] > summary > svg, .bot-memory-provenance[open] > summary > svg { transform: rotate(90deg); }
+.bot-memory-controls > summary { min-height: 32px; font-size: var(--ui-font-control); }
+.bot-memory-controls .bot-memory-settings-card { margin-top: var(--space-2); }
 .bot-memory-provenance { color: var(--graphite-soft); font-size: 11px; }
 .bot-memory-provenance > summary { font-size: 11px; }
 .bot-memory-provenance p { margin: 6px 0; overflow-wrap: anywhere; }

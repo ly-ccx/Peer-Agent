@@ -10,9 +10,12 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     await page.locator(BOT_DETAIL_SURFACE).waitFor();
   }
   await page.getByRole('tab', { name: '记忆', exact: true }).click();
-  const panel = page.locator('.bot-memory-policy');
+  const controls = page.locator('.bot-memory-controls');
+  const panel = controls.locator('.bot-memory-policy');
   const global = panel.getByRole('switch', { name: '全局记忆', exact: true });
   const project = panel.getByRole('switch', { name: '当前项目记忆', exact: true });
+  await until(() => panel.locator('.peer-switch').count(), count => count === 4);
+  if (!await controls.evaluate(node => node.open)) await controls.locator(':scope > summary').press('Enter');
   await global.waitFor();
   assert.equal(await panel.getByRole('switch').count(), 4);
   const original = await global.getAttribute('aria-checked');
@@ -40,7 +43,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     const listed = await page.evaluate(workspaceId => window.peerAgent.projectMemoryList({ workspaceId }), bot.workspaceId);
     assert.equal(listed.items.length > 0, true);
     const openCapture = path.join(captureDirectory, 'adr140-memory-policy-enabled.png');
-    await panel.screenshot({ path: openCapture, animations: 'disabled' });
+    await controls.screenshot({ path: openCapture, animations: 'disabled' });
     snapshots.push(openCapture);
     await step(false, 'Enter');
     assert.equal(await page.locator('.bot-memory-list li').count(), 0);
@@ -60,7 +63,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
         document.documentElement.dataset.palette = 'frost';
       }, theme);
       const file = path.join(captureDirectory, `adr140-memory-policy-${theme}.png`);
-      await panel.screenshot({ path: file, animations: 'disabled' });
+      await controls.screenshot({ path: file, animations: 'disabled' });
       snapshots.push(file);
     }
     await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
@@ -80,7 +83,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     assert.notEqual(offThumb.color, 'rgba(0, 0, 0, 0)');
     assert.ok(onThumb.inset > offThumb.inset, 'forced-colors switch states retain distinct thumb positions');
     const forced = path.join(captureDirectory, 'adr140-memory-policy-forced-colors.png');
-    await panel.screenshot({ path: forced, animations: 'disabled' });
+    await controls.screenshot({ path: forced, animations: 'disabled' });
     snapshots.push(forced);
     await step(true, 'Space');
     await page.locator('.bot-memory-list li').first().waitFor();
@@ -98,7 +101,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
       assert.equal(await page.locator('.bot-memory-list li').count(), 0);
       assert.equal(readFileSync(settingsFile, 'utf8'), corrupt);
       const file = path.join(captureDirectory, 'adr140-memory-policy-invalid.png');
-      await panel.screenshot({ path: file, animations: 'disabled' });
+      await controls.screenshot({ path: file, animations: 'disabled' });
       snapshots.push(file);
     } finally {
       writeFileSync(settingsFile, stableSettings);
@@ -110,7 +113,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
       await until(() => panel.innerText(), text => text.includes('记忆档案需要更新版本'));
       assert.equal(await page.locator('.bot-memory-list li').count(), 0);
       const file = path.join(captureDirectory, 'adr140-memory-policy-read-only.png');
-      await panel.screenshot({ path: file, animations: 'disabled' });
+      await controls.screenshot({ path: file, animations: 'disabled' });
       snapshots.push(file);
     } finally {
       unlinkSync(marker);

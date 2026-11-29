@@ -92,6 +92,7 @@ function MemoryScope({
   }), [workspaceId, resource.reload]);
   const actions = useResourceActions(workspaceId);
   const [receipt, setReceipt] = useState<ProjectMemorySetSwitchesResult | null>(null);
+  const [controlsOpen, setControlsOpen] = useState<boolean>();
   const policy = resource.value?.policy;
   const canUse = !resource.error && policy?.useMemory === true && !policy.rootStatus.readOnly;
   const items = canUse ? resource.value?.items ?? [] : [];
@@ -163,42 +164,7 @@ function MemoryScope({
 
   return (
     <div ref={memoryRoot} tabIndex={-1} className="bot-drawer-tab bot-memory-tab">
-      <section className="bot-memory-section bot-memory-policy" aria-labelledby="bot-memory-policy-title">
-        <h2 id="bot-memory-policy-title">{i18n.t('projectAgent.drawer.memory.controls')}</h2>
-        <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={resource.error} onReload={reload} />
-        {policy && !resource.error ? <>
-          <div className="bot-memory-settings-card" aria-busy={policyBusy}>
-            {POLICY_CONTROLS.map(control => {
-              const label = i18n.t(`projectAgent.drawer.memory.${control.label}`);
-              const flag = policy[control.raw];
-              const descriptionId = `memory-policy-${control.key}`;
-              return <div className="bot-memory-setting-row" key={control.key}>
-                <div>
-                  <span>{label}</span>
-                  <p className="bot-drawer-note" id={descriptionId}>
-                    {i18n.t(`projectAgent.drawer.memory.${flag == null ? 'unknown' : effectiveLabel(policy, control)}`)}
-                  </p>
-                </div>
-                {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy}
-                  aria-label={label} aria-describedby={descriptionId}
-                  onCheckedChange={checked => updateSwitch({ [control.key]: checked })} />}
-              </div>;
-            })}
-          </div>
-          <div className="bot-memory-policy-status" role="status">
-            {policyBusy ? <p>{i18n.t('projectAgent.drawer.memory.applying')}</p>
-              : policy.policyEpoch > 0 ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
-            {receipt?.ok === false ? <p>{i18n.t(partial
-              ? 'projectAgent.drawer.memory.partial'
-              : conflict ? 'projectAgent.drawer.memory.conflict' : 'projectAgent.drawer.memory.commitFailed')}</p> : null}
-            {statusKeys.map(key => <p key={key}>{i18n.t(`projectAgent.drawer.memory.${key}`)}</p>)}
-            {!canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
-          </div>
-        </> : null}
-        {actions.get('switches').error && !receipt?.effective
-          ? <ResourceFeedback i18n={i18n} action={actions.get('switches')} onReload={reload} />
-          : null}
-      </section>
+      <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={resource.error} onReload={reload} />
       {canUse ? <section className="bot-memory-section">
         <h2>{i18n.t('projectAgent.drawer.memory.saved')}</h2>
         <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p>
@@ -347,6 +313,47 @@ function MemoryScope({
           </>
         ) : null}
       </section> : null}
+      <MotionDetails className="bot-memory-controls"
+        open={controlsOpen ?? Boolean(policy && !canUse)}
+        onToggle={event => {
+          if (event.target === event.currentTarget) setControlsOpen(event.currentTarget.open);
+        }}>
+        <summary id="bot-memory-policy-title"><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
+        <section className="bot-memory-policy" aria-labelledby="bot-memory-policy-title">
+          {policy && !resource.error ? <>
+            <div className="bot-memory-settings-card" aria-busy={policyBusy}>
+              {POLICY_CONTROLS.map(control => {
+                const label = i18n.t(`projectAgent.drawer.memory.${control.label}`);
+                const flag = policy[control.raw];
+                const descriptionId = `memory-policy-${control.key}`;
+                return <div className="bot-memory-setting-row" key={control.key}>
+                  <div>
+                    <span>{label}</span>
+                    <p className="bot-drawer-note" id={descriptionId}>
+                      {i18n.t(`projectAgent.drawer.memory.${flag == null ? 'unknown' : effectiveLabel(policy, control)}`)}
+                    </p>
+                  </div>
+                  {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy}
+                    aria-label={label} aria-describedby={descriptionId}
+                    onCheckedChange={checked => updateSwitch({ [control.key]: checked })} />}
+                </div>;
+              })}
+            </div>
+            <div className="bot-memory-policy-status" role="status">
+              {policyBusy ? <p>{i18n.t('projectAgent.drawer.memory.applying')}</p>
+                : policy.policyEpoch > 0 ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
+              {receipt?.ok === false ? <p>{i18n.t(partial
+                ? 'projectAgent.drawer.memory.partial'
+                : conflict ? 'projectAgent.drawer.memory.conflict' : 'projectAgent.drawer.memory.commitFailed')}</p> : null}
+              {statusKeys.map(key => <p key={key}>{i18n.t(`projectAgent.drawer.memory.${key}`)}</p>)}
+              {!canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
+            </div>
+          </> : null}
+          {actions.get('switches').error && !receipt?.effective
+            ? <ResourceFeedback i18n={i18n} action={actions.get('switches')} onReload={reload} />
+            : null}
+        </section>
+      </MotionDetails>
       <ResourceFeedback i18n={i18n} action={actions.get('export')} onReload={reload} />
       {exported ? <div><p>{i18n.t('resources.exported')}: <code>{exported}</code></p>
         <button type="button" className="ui-button" disabled={actions.get('openExport').pending} onClick={() => void actions.run('openExport', async () => {

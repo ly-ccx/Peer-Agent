@@ -216,7 +216,7 @@ const liveMessages = seededMessages.length > 4096 && !recoveryOnly
   ? [seededMessages[100], ...seededMessages.slice(-3800)] : seededMessages;
 writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
-settings.memory = { enabled: false };
+settings.memory = { enabled: !memoryPolicyOnly };
 if (classicUiFixture) settings.workspaces.push({ id: 'rc-ui-classic-workspace', path: classicUiFixture.workspacePath, name: 'UI 规范回归' });
 if (botModelFixtures.length) settings.fallbackVision = { providerId: botModelFixtures[0].id };
 const isolation = prepareLabIsolation({ sourceRoot: source, labHome: home });
@@ -896,6 +896,7 @@ try {
     await checkBotHistoryMotion({ page, until, report, captureDirectory: root, commandFile: workCommand,
       fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
   }
+  if (workSurfaces) await selectBotByName(page, path.basename(fixture.bots[0].path));
   await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
   assert.equal(await page.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true');
   await page.screenshot({ path: path.join(root, 'bot-profile.png') });
