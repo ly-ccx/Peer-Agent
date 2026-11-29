@@ -884,3 +884,39 @@ fn adr140_g08_detached_drift_stays_recoverable_without_publication() {
         MemoryRootStatus::MigrationIncomplete
     );
 }
+
+#[test]
+fn adr140_g08_revocation_before_compatibility_publication_leaves_no_export() {
+    let fixture = Fixture::new();
+    fixture.minimum();
+    fixture.migrate();
+    let governance = open_memory_governance(&fixture.root).unwrap();
+    let checked = std::cell::Cell::new(false);
+    let target = fixture._temp.path().join("rejected-export");
+    let error = export_rc46_compat(
+        &fixture.root,
+        &target,
+        &governance,
+        parse_iso_ms(AT).unwrap(),
+        &|reference| {
+            if checked.replace(true) {
+                governance
+                    .revoke(reference, MemoryErrorCode::Revoked, "export-race", &|| {
+                        false
+                    })
+                    .unwrap();
+            }
+            true
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "revoked");
+    assert!(!target.exists());
+    assert!(fs::read_dir(fixture._temp.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".peer-rc46-export-")
+    }));
+}

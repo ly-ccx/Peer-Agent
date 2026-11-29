@@ -595,7 +595,7 @@ impl<'a> Inventory<'a> {
                 let archive_path = source.archive_path(self.root)?;
                 source.verify(read_stable(&archive_path)?.as_ref(), false)?;
                 if metadata(&source.detached_path(self.root)?)?.is_some()
-                    || metadata(&archive_path)?.is_some_and(|meta| !meta.permissions().readonly())
+                    || metadata(&archive_path)?.is_some_and(|meta| !private_readonly(&meta))
                     || !has_fence(&source.path)?
                     || metadata(&source.path.join(FENCE_MARKER))?.is_none()
                 {
@@ -606,6 +606,18 @@ impl<'a> Inventory<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn private_readonly(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777 == 0o400
+    }
+    #[cfg(windows)]
+    {
+        metadata.permissions().readonly()
     }
 }
 

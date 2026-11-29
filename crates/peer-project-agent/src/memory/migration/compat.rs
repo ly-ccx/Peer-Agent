@@ -14,6 +14,7 @@ use peer_protocol::memory::{
 use peer_store::{
     memory_governance::{CandidateChannel, CandidateRecord, CandidateState, MemoryGovernance},
     memory_markdown::{MemoryDocument, MemoryMarkdown, credential_kind},
+    memory_migration_io::{detach_memory_source, sync_memory_directory},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -122,13 +123,11 @@ fn receipt(
 
 /// The old format does not carry an authoritative revision or alias mapping.
 /// Use only aliases previously observed in this device's trusted migration.
-fn blocked_identity(
-    governance: &MemoryGovernance,
-    scope: &MemoryScopeKey,
-    history: Option<&SourceReceipt>,
-    id: &str,
-    claimed_aliases: &[String],
-) -> Result<Option<&'static str>> {
+fn identities<'a>(
+    history: Option<&'a SourceReceipt>,
+    id: &'a str,
+    claimed_aliases: &'a [String],
+) -> BTreeSet<&'a str> {
     let mut identities = BTreeSet::from([id]);
     identities.extend(claimed_aliases.iter().map(String::as_str));
     if let Some(history) = history {
@@ -153,6 +152,14 @@ fn blocked_identity(
             }
         }
     }
+    identities
+}
+
+fn blocked_identity(
+    governance: &MemoryGovernance,
+    scope: &MemoryScopeKey,
+    identities: &BTreeSet<&str>,
+) -> Result<Option<&'static str>> {
     for identity in identities {
         if governance
             .is_purged(scope, identity)
@@ -200,6 +207,8 @@ pub fn export_rc46_compat(
     let target = independent_root(source_root, export_target_root, false)?;
     let mut report = CompatReport::default();
     let mut exported = BTreeMap::new();
+    let mut checked_files = Vec::new();
+    let mut admitted_identities = Vec::new();
     for scope in scopes(source_root)? {
         let history = receipt(governance, &scope.key, ITEMS)?;
         let mut source_differences = BTreeSet::new();
@@ -267,9 +276,8 @@ pub fn export_rc46_compat(
                 Err(health) => return Err(governance_error(health.code)),
             };
             let id = doc.reference.id.as_str();
-            if let Some(reason) =
-                blocked_identity(governance, &scope.key, history.as_ref(), id, &[])?
-            {
+            let identities = identities(history.as_ref(), id, &[]);
+            if let Some(reason) = blocked_identity(governance, &scope.key, &identities)? {
                 difference(&mut report, &scope.key, Some(id), reason);
             } else if !allowed(&doc.reference) {
                 difference(&mut report, &scope.key, Some(id), "policy");
@@ -286,6 +294,12 @@ pub fn export_rc46_compat(
                 if !doc.metadata.anchors.is_empty() {
                     difference(&mut report, &scope.key, Some(id), "anchors_omitted");
                 }
+                admitted_identities.extend(
+                    identities
+                        .iter()
+                        .map(|id| (scope.key.clone(), (*id).to_owned())),
+                );
+                checked_files.push((topics.join(&filename), doc.reference.revision.clone()));
                 report.exported.push(doc.reference);
             } else {
                 difference(&mut report, &scope.key, Some(id), "not_representable");
@@ -296,52 +310,51 @@ pub fn export_rc46_compat(
         }
     }
 
-    // Refuse before creating the root if the source became unsafe during export.
-    published(source_root, governance)?;
-    for reference in &report.exported {
-        let history = receipt(governance, &reference.scope_key, ITEMS)?;
-        if blocked_identity(
-            governance,
-            &reference.scope_key,
-            history.as_ref(),
-            &reference.id,
-            &[],
-        )?
-        .is_some()
-        {
-            return Err(failure("memory_compat_source_changed"));
-        }
-    }
-    if metadata(&target)?.is_some() {
-        return Err(failure("invalid_memory_compat_target"));
-    }
-    // A distinct root is never merged with existing files.
-    fs::create_dir(&target).map_err(io_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
-    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| failure("invalid_memory_compat_target"))?;
+    let staged = tempfile::Builder::new()
+        .prefix(".peer-rc46-export-")
+        .tempdir_in(parent)
+        .map_err(io_error)?;
+    let stage_root = staged.path();
     for (directory, bytes) in exported {
-        let directory = device_directory(&target, &directory)?;
+        let directory = device_directory(stage_root, &directory)?;
         write_new(&directory.join(ITEMS), &bytes, false)?;
     }
     if let Some(registry) = read_stable(&checked_path(source_root, "projects/registry.json")?)? {
         let value: Value = serde_json::from_slice(&registry.bytes).map_err(json_error)?;
         if !json_has_credential(&value) {
-            private_dir(&target.join("projects"))?;
+            private_dir(&stage_root.join("projects"))?;
             write_new(
-                &target.join("projects/registry.json"),
+                &stage_root.join("projects/registry.json"),
                 &registry.bytes,
                 false,
             )?;
         }
     }
     write_new(
-        &target.join(REPORT),
+        &stage_root.join(REPORT),
         &serde_json::to_vec_pretty(&report).map_err(json_error)?,
         false,
     )?;
+    published(source_root, governance)?;
+    if report.exported.iter().any(|reference| !allowed(reference)) {
+        return Err(failure("memory_compat_source_changed"));
+    }
+    let _publication = governance
+        .guard_compatibility_publication(&admitted_identities)
+        .map_err(governance_error)?;
+    for (file, revision) in checked_files {
+        if read_stable(&file)?
+            .is_none_or(|observed| MemoryRevision::from_bytes(&observed.bytes) != revision)
+        {
+            return Err(failure("memory_compat_source_changed"));
+        }
+    }
+    detach_memory_source(stage_root, &target)
+        .map_err(|_| failure("invalid_memory_compat_target"))?;
+    sync_memory_directory(parent).map_err(io_error)?;
     Ok(report)
 }
 
@@ -452,13 +465,8 @@ pub fn import_rc46_compat(
                 continue;
             }
             let claimed_aliases = aliases(&value);
-            if let Some(reason) = blocked_identity(
-                governance,
-                &scope.key,
-                history.as_ref(),
-                id,
-                &claimed_aliases,
-            )? {
+            let identities = identities(history.as_ref(), id, &claimed_aliases);
+            if let Some(reason) = blocked_identity(governance, &scope.key, &identities)? {
                 difference(&mut report, &scope.key, Some(id), reason);
                 continue;
             }
@@ -501,31 +509,47 @@ pub fn import_rc46_compat(
                 .map_err(governance_error)?
                 .is_none()
             {
-                governance
-                    .save_candidate(
-                        &CandidateRecord {
-                            scope: scope.key.clone(),
-                            id: review_id,
-                            revision: 1,
-                            user_key: "local".into(),
-                            preference_key: None,
-                            channel: CandidateChannel::Explicit,
-                            state: CandidateState::Pending,
-                            payload: Some(json!({
-                                "origin": "rc46_compat",
-                                "legacyId": id,
-                                "aliases": claimed_aliases,
-                                "kind": item.kind,
-                                "text": item.text,
-                                "workspaceId": scope.key.workspace_id(),
-                            })),
-                            refs: Vec::new(),
-                            created_ms: at_ms,
-                            updated_ms: at_ms,
-                        },
-                        &|| false,
-                    )
-                    .map_err(governance_error)?;
+                let identities: Vec<_> = identities.into_iter().map(str::to_owned).collect();
+                let saved = governance.save_compatibility_candidate(
+                    &CandidateRecord {
+                        scope: scope.key.clone(),
+                        id: review_id.clone(),
+                        revision: 1,
+                        user_key: "local".into(),
+                        preference_key: None,
+                        channel: CandidateChannel::Explicit,
+                        state: CandidateState::Pending,
+                        payload: Some(json!({
+                            "origin": "rc46_compat",
+                            "legacyId": id,
+                            "aliases": claimed_aliases,
+                            "kind": item.kind,
+                            "text": item.text,
+                            "workspaceId": scope.key.workspace_id(),
+                        })),
+                        refs: Vec::new(),
+                        created_ms: at_ms,
+                        updated_ms: at_ms,
+                    },
+                    &identities,
+                );
+                match saved {
+                    Ok(()) => (),
+                    Err(Code::Revoked) => {
+                        difference(&mut report, &scope.key, Some(id), "revoked");
+                        continue;
+                    }
+                    Err(Code::Purged) => {
+                        difference(&mut report, &scope.key, Some(id), "purged");
+                        continue;
+                    }
+                    Err(Code::RevisionConflict)
+                        if governance
+                            .candidate(&scope.key, &review_id)
+                            .map_err(governance_error)?
+                            .is_some() => {}
+                    Err(code) => return Err(governance_error(code)),
+                }
             }
             difference(&mut report, &scope.key, Some(id), "pending_review");
         }

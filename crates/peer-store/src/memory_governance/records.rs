@@ -100,6 +100,26 @@ impl MemoryGovernance {
         record: &CandidateRecord,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
+        self.save_candidate_with_identities(record, &[], cancelled)
+    }
+
+    pub fn save_compatibility_candidate(
+        &self,
+        record: &CandidateRecord,
+        identities: &[String],
+    ) -> Result<()> {
+        if record.state != CandidateState::Pending || identities.is_empty() {
+            return Err(Code::NotEligible);
+        }
+        self.save_candidate_with_identities(record, identities, &|| false)
+    }
+
+    fn save_candidate_with_identities(
+        &self,
+        record: &CandidateRecord,
+        identities: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         safe_id(&record.id)?;
         safe_identity(&record.user_key)?;
         if let Some(preference_key) = &record.preference_key {
@@ -115,6 +135,9 @@ impl MemoryGovernance {
         let refs = safe_json(&record.refs)?;
         let key = scope_owner_key(&record.scope, &record.id)?;
         self.write(cancelled, |tx| {
+            for identity in identities {
+                self.admit_compatibility_identity(tx, &record.scope, identity)?;
+            }
             self.check_sources(tx, &record.scope, &record.refs)?;
             let changes = tx.execute(
                 "INSERT INTO candidates VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)

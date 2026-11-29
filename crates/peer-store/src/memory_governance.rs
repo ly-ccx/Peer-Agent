@@ -301,13 +301,42 @@ impl MemoryGovernance {
     /// Compatibility import cannot prove a legacy row's canonical revision.
     pub fn is_identity_revoked(&self, scope: &MemoryScopeKey, id: &str) -> Result<bool> {
         safe_id(id)?;
-        self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM revoked_versions WHERE scope_key=?1 AND id=?2)",
-                params![scope.as_str(), id],
-                |row| row.get(0),
-            )?)
+        self.read(|conn| identity_revoked(conn, scope, id))
+    }
+
+    /// Pin the revocation and purge decision through compatibility publication.
+    /// The returned connection owns a read-only immediate transaction.
+    pub fn guard_compatibility_publication(
+        &self,
+        identities: &[(MemoryScopeKey, String)],
+    ) -> Result<CompatibilityPublication> {
+        let connection = self.retry(&|| false, || {
+            let connection = self.connect()?;
+            connection.execute_batch("BEGIN IMMEDIATE")?;
+            for (scope, id) in identities {
+                self.admit_compatibility_identity(&connection, scope, id)?;
+            }
+            Ok(connection)
+        })?;
+        Ok(CompatibilityPublication {
+            _connection: connection,
         })
+    }
+
+    fn admit_compatibility_identity(
+        &self,
+        connection: &Connection,
+        scope: &MemoryScopeKey,
+        id: &str,
+    ) -> DbResult<()> {
+        safe_id(id)?;
+        if purged(connection, scope, &self.purge_token(scope, id))? {
+            return Err(Code::Purged.into());
+        }
+        if identity_revoked(connection, scope, id)? {
+            return Err(Code::Revoked.into());
+        }
+        Ok(())
     }
 
     pub fn is_revoked(&self, reference: &MemoryRef) -> Result<bool> {
@@ -620,6 +649,20 @@ fn advance_epoch(tx: &Transaction<'_>, scope: &MemoryScopeKey) -> DbResult<u64> 
         [scope.as_str()],
         |row| row.get(0),
     )?)
+}
+
+fn identity_revoked(conn: &Connection, scope: &MemoryScopeKey, id: &str) -> DbResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM revoked_versions WHERE scope_key=?1 AND id=?2)",
+        params![scope.as_str(), id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Keeps compatibility publication linear with durable identity changes.
+#[must_use]
+pub struct CompatibilityPublication {
+    _connection: Connection,
 }
 
 fn revoked(conn: &Connection, reference: &MemoryRef) -> DbResult<bool> {
