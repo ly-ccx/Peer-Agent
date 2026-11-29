@@ -920,3 +920,30 @@ fn adr140_g08_revocation_before_compatibility_publication_leaves_no_export() {
             .starts_with(".peer-rc46-export-")
     }));
 }
+
+#[test]
+fn adr140_g08_archive_with_same_file_identity_cannot_publish() {
+    let fixture = Fixture::new();
+    fixture.minimum();
+    let source = fixture.project().join("items.jsonl");
+    let original = fs::read(&source).unwrap();
+    let archive = fixture.project().join("_legacy/rc46/items.jsonl");
+    let error = migrate_rc46_fixture(&fixture.root, &|_| Ok(()), &mut |phase| {
+        if phase == MigrationPhase::Checked {
+            fs::create_dir_all(archive.parent().unwrap()).unwrap();
+            fs::hard_link(&source, &archive).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    #[cfg(unix)]
+    assert_eq!(error.code, "memory_migration_io");
+    #[cfg(windows)]
+    assert_eq!(error.code, "legacy_archive_identity_conflict");
+    assert_eq!(
+        memory_root_status(&fixture.root),
+        MemoryRootStatus::MigrationIncomplete
+    );
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert_eq!(fs::read(archive).unwrap(), original);
+}

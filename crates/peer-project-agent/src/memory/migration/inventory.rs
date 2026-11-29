@@ -12,7 +12,7 @@ use peer_store::{
     file_stat_token,
     memory_governance::{MemoryGovernance, MigrationProgress},
     memory_markdown::{MarkdownWrite, MemoryFrontmatter, MemoryMarkdown, credential_kind},
-    memory_migration_io::detach_memory_source,
+    memory_migration_io::{detach_memory_source, memory_sources_distinct},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -561,6 +561,9 @@ impl<'a> Inventory<'a> {
                 write_new(&archive, &original.bytes, true)?;
                 source.verify(read_stable(&archive)?.as_ref(), false)?;
                 source.verify(read_stable(&source.path)?.as_ref(), true)?;
+                if !memory_sources_distinct(&source.path, &archive).map_err(io_error)? {
+                    return Err(failure("legacy_archive_identity_conflict"));
+                }
                 device_directory(
                     self.root,
                     &format!("{}/_legacy/.rc46-detached", memory_dir(&source.scope)),
@@ -578,6 +581,9 @@ impl<'a> Inventory<'a> {
             source.verify(read_stable(&archive)?.as_ref(), false)?;
             if let Some(original) = read_stable(&detached)? {
                 source.verify(Some(&original), false)?;
+                if !memory_sources_distinct(&detached, &archive).map_err(io_error)? {
+                    return Err(failure("legacy_archive_identity_conflict"));
+                }
                 // The verified archive is a new inode. A lingering handle can
                 // only write to the detached inode after this unlink.
                 fs::remove_file(&detached).map_err(io_error)?;

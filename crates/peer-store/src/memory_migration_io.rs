@@ -37,3 +37,19 @@ pub fn sync_memory_directory(path: &Path) -> io::Result<()> {
 pub fn detach_memory_source(path: &Path, pending: &Path) -> Result<(), StoreError> {
     platform::rename_noreplace(path, pending)
 }
+
+/// Compare opened file identities, including NTFS file IDs where metadata
+/// timestamps are insufficient to distinguish two names for the same inode.
+pub fn memory_sources_distinct(first: &Path, second: &Path) -> io::Result<bool> {
+    let first = open_memory_source(first)?;
+    let second = open_memory_source(second)?;
+    #[cfg(unix)]
+    {
+        Ok(platform::metadata_dev_ino(&first.metadata()?)
+            != platform::metadata_dev_ino(&second.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(first)? != same_file::Handle::from_file(second)?)
+    }
+}
