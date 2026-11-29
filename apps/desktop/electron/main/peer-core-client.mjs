@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { readMemoryWriterGuard } from '@peer-agent/runtime-node/data-store';
 
 export const PEER_CORE_PROTOCOL_VERSION = 1;
 export const PEER_CORE_MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -14,7 +15,8 @@ const DEFAULT_DAEMON_READY_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_CONNECT_TIMEOUT_MS = 1_500;
 const MAX_STDERR_LINE_BYTES = 16 * 1024;
 
-export function isPeerCoreClassicEnabled(env = process.env) {
+export function isPeerCoreClassicEnabled(env = process.env, dataHome = null) {
+  if (readMemoryWriterGuard(resolveEffectivePeerDataHome(dataHome, env)).readOnly) return true;
   const flag = env?.PEER_CORE_CLASSIC?.trim?.().toLowerCase?.();
   const engine = env?.PEER_CORE_ENGINE?.trim?.().toLowerCase?.();
   if (flag === '0' || flag === 'false' || flag === 'off') return false;
@@ -158,6 +160,7 @@ export function createPeerCoreClient(options = {}) {
     onUnexpectedExit = null,
     logger = console,
     spawnImpl = spawn,
+    spawnSyncImpl = spawnSync,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
     daemonReadyTimeoutMs = DEFAULT_DAEMON_READY_TIMEOUT_MS,
@@ -176,6 +179,7 @@ export function createPeerCoreClient(options = {}) {
   let disposePromise = null;
   let nextId = 1;
   let serverVersion = null;
+  let memoryWriterGuard = null;
   let registeredExternalCapabilities = [];
   let restartCount = 0;
   let exitWaiters = [];
@@ -198,6 +202,36 @@ export function createPeerCoreClient(options = {}) {
       return resolveBinaryPath();
     }
     return resolvePeerCoreBinaryPath(options);
+  }
+
+  function validateMemoryWriter(binary) {
+    memoryWriterGuard = readMemoryWriterGuard(resolveEffectivePeerDataHome(dataHome, env));
+    if (!memoryWriterGuard.readOnly) return;
+    const probe = mkdtempSync(path.join(os.tmpdir(), 'peer-core-writer-floor-'));
+    try {
+      const result = spawnSyncImpl(binary, ['core', 'memory-writer-floor'], {
+        env: { ...buildSpawnEnv(), PEER_AGENT_HOME: probe },
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+      });
+      const floor = result.stdout?.trim();
+      if (result.status !== 0 || !/^\d+$/.test(floor ?? '') || Number(floor) < 16) {
+        throw Object.assign(new Error('memory_writer_floor_unsupported'), { code: 'memory_writer_floor_unsupported', readOnly: true });
+      }
+    } finally {
+      rmSync(probe, { recursive: true, force: true });
+    }
+  }
+
+  function checkInitializedWriter(initResult) {
+    if (!memoryWriterGuard?.readOnly) return;
+    if (!(initResult?.memoryWriterGuard?.writerFloor >= 16) || initResult.memoryWriterGuard.readOnly !== true) {
+      throw Object.assign(new Error('memory_writer_floor_unsupported'), { code: 'memory_writer_floor_unsupported', readOnly: true });
+    }
+    if (memoryWriterGuard.code !== 'legacy_memory_writer_fenced') {
+      logger?.warn?.('[peer-core] read-only memory root', memoryWriterGuard);
+    }
   }
 
   function buildSpawnEnv() {
@@ -525,6 +559,7 @@ export function createPeerCoreClient(options = {}) {
 
   async function spawnStdioAndInitialize() {
     const resolvedBinary = resolveBinary();
+    validateMemoryWriter(resolvedBinary);
     const generation = ++childGeneration;
     const spawned = spawnImpl(resolvedBinary, ['core', '--stdio'], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -553,6 +588,7 @@ export function createPeerCoreClient(options = {}) {
       if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
         throw new Error('peer_core_disposed_during_startup');
       }
+      checkInitializedWriter(initResult);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? spawned.pid ?? null;
       registeredExternalCapabilities = Array.isArray(initResult?.capabilities?.registeredExternalCapabilities)
@@ -638,6 +674,7 @@ export function createPeerCoreClient(options = {}) {
       if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
         throw new Error('peer_core_disposed_during_startup');
       }
+      checkInitializedWriter(initResult);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? descriptor.pid ?? null;
       registeredExternalCapabilities = Array.isArray(initResult?.capabilities?.registeredExternalCapabilities)
@@ -782,20 +819,22 @@ export function createPeerCoreClient(options = {}) {
   async function spawnDaemonAndInitialize() {
     const generation = ++childGeneration;
     const effectiveDataHome = resolveEffectivePeerDataHome(dataHome, env);
+    const resolvedBinary = resolveBinary();
+    validateMemoryWriter(resolvedBinary);
     const existingDescriptor = readPeerCoreDaemonDescriptor(effectiveDataHome);
 
     if (existingDescriptor) {
       try {
         return await connectToDaemonDescriptor(existingDescriptor, generation, { owned: false });
       } catch (err) {
-        if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
+        if (err?.code === 'memory_writer_floor_unsupported'
+          || state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
           throw err;
         }
         logger?.info?.('[peer-core] stale daemon descriptor detected, spawning fresh daemon:', err?.message || err);
       }
     }
 
-    const resolvedBinary = resolveBinary();
     const { descriptor, spawnedPid } = await spawnDaemonAndWait(
       resolvedBinary,
       effectiveDataHome,
@@ -814,7 +853,8 @@ export function createPeerCoreClient(options = {}) {
       try {
         return await spawnDaemonAndInitialize();
       } catch (daemonErr) {
-        if (state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
+        if (daemonErr?.code === 'memory_writer_floor_unsupported'
+          || state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
           if (state !== 'disposing' && state !== 'disposed') {
             state = 'exited';
           }
@@ -836,6 +876,7 @@ export function createPeerCoreClient(options = {}) {
         protocolVersion: PEER_CORE_PROTOCOL_VERSION,
         server: { name: 'peer-core', version: serverVersion },
         pid: activePid,
+        memoryWriterGuard,
         capabilities: { registeredExternalCapabilities: [...registeredExternalCapabilities] },
       };
     }

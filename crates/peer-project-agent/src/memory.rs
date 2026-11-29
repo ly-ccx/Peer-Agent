@@ -12,6 +12,7 @@ pub mod episodes;
 pub mod file_anchors;
 pub mod index;
 pub mod maintenance;
+pub mod migration;
 pub mod snapshot;
 
 use crate::{ProjectError, is_valid_workspace_id, now_iso, parse_iso_ms};
@@ -321,6 +322,9 @@ impl MemoryStore {
     }
 
     fn fold_file(&self, file: &Path) -> Vec<MemoryItem> {
+        if !migration::legacy_read_allowed(&self.data_home) {
+            return Vec::new();
+        }
         let Ok(raw) = fs::read_to_string(file) else {
             return Vec::new();
         };
@@ -363,6 +367,7 @@ impl MemoryStore {
 
     /// Write a stated or verified memory item. Rejects secrets and `inferred` via tool path.
     pub fn write(&self, req: &WriteMemoryRequest<'_>) -> Result<MemoryItem, ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         if req.trust == "inferred" {
             return Err(ProjectError::code("INFERRED_NOT_ALLOWED"));
         }
@@ -492,6 +497,7 @@ impl MemoryStore {
         &self,
         req: &WriteCuratedMemoryRequest<'_>,
     ) -> Result<MemoryItem, ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         if memory_secret_reason(req.text).is_some() {
             return Err(ProjectError::code("sensitive"));
         }
@@ -553,6 +559,7 @@ impl MemoryStore {
         needs_reverify: Option<bool>,
         maintenance_reason: &str,
     ) -> Result<MemoryItem, ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let project_path = self.project_file(workspace_id)?;
         let user_path = self.user_file();
         let (file, mut current) = if let Some(item) = self
@@ -606,6 +613,7 @@ impl MemoryStore {
         id: &str,
         reason: Option<&str>,
     ) -> Result<MemoryItem, ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let file = match scope {
             "user" => self.user_file(),
             "project" => self.project_file(workspace_id.unwrap_or(""))?,
@@ -672,6 +680,9 @@ impl MemoryStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, ProjectError> {
+        if !migration::legacy_read_allowed(&self.data_home) {
+            return Ok(Vec::new());
+        }
         let items = self.list(&MemoryFilter {
             scope: None,
             workspace_id,
@@ -747,6 +758,7 @@ impl MemoryStore {
         id: &str,
         pinned: bool,
     ) -> Result<MemoryItem, ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let (file, mut current) = self.find_visible(workspace_id, id)?;
         if current.status != "active" {
             return Err(ProjectError::code("NOT_FOUND"));
@@ -768,6 +780,7 @@ impl MemoryStore {
         id: &str,
         reason: &str,
     ) -> Result<(MemoryItem, bool), ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let trimmed: String = reason.trim().chars().take(REASON_MAX).collect();
         if trimmed.is_empty() {
             return Err(ProjectError::code("INVALID_INPUT"));
@@ -794,6 +807,7 @@ impl MemoryStore {
         workspace_id: &str,
         id: &str,
     ) -> Result<(MemoryItem, bool), ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let (file, mut current) = self.find_visible(workspace_id, id)?;
         if current.status == "conflicted" {
             return Err(ProjectError::code("CONFLICT_CHOICE_REQUIRED"));
@@ -819,6 +833,7 @@ impl MemoryStore {
         workspace_id: &str,
         id: &str,
     ) -> Result<(MemoryItem, bool), ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let (file, mut current) = self.find_visible(workspace_id, id)?;
         if current.status == "active" {
             return Ok((current, true));
@@ -863,6 +878,7 @@ impl MemoryStore {
         id: &str,
         text: &str,
     ) -> Result<(MemoryItem, String), ProjectError> {
+        let _writer = migration::legacy_write_guard(&self.data_home)?;
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.chars().count() > TEXT_MAX {
             return Err(ProjectError::code("INVALID_INPUT"));

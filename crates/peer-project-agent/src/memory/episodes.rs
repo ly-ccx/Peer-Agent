@@ -147,6 +147,9 @@ impl EpisodeLog {
     }
 
     pub fn read_clock(&self, workspace_id: &str) -> CuratorClock {
+        if !super::migration::legacy_read_allowed(&self.data_home) {
+            return CuratorClock::default();
+        }
         let Ok(file) = self.clock_file(workspace_id) else {
             return CuratorClock::default();
         };
@@ -162,6 +165,7 @@ impl EpisodeLog {
     }
 
     fn write_clock(&self, workspace_id: &str, clock: &CuratorClock) -> Result<(), ProjectError> {
+        let _writer = super::migration::legacy_write_guard(&self.data_home)?;
         let file = self.clock_file(workspace_id)?;
         let mut body = serde_json::to_string(clock)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
@@ -251,6 +255,7 @@ impl EpisodeLog {
     }
 
     fn append_jsonl(&self, file: &Path, val: &impl Serialize) -> Result<(), ProjectError> {
+        let _writer = super::migration::legacy_write_guard(&self.data_home)?;
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         }
@@ -277,6 +282,9 @@ impl EpisodeLog {
     }
 
     pub fn list_episodes(&self, workspace_id: &str) -> Vec<MemoryEpisode> {
+        if !super::migration::legacy_read_allowed(&self.data_home) {
+            return Vec::new();
+        }
         let Ok(file) = self.episode_file(workspace_id) else {
             return Vec::new();
         };
@@ -325,6 +333,9 @@ impl EpisodeLog {
     }
 
     pub fn list_candidates(&self, workspace_id: &str) -> Vec<MemoryCandidateRecord> {
+        if !super::migration::legacy_read_allowed(&self.data_home) {
+            return Vec::new();
+        }
         let Ok(file) = self.candidate_file(workspace_id) else {
             return Vec::new();
         };

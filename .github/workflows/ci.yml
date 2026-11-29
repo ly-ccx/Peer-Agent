@@ -85,6 +85,11 @@ jobs:
       - name: Native CLI scoped validation
         run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
 
+      - name: Run ADR 140 G08 against the RC.46 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/adr140-rc46-fixture.mjs
+
       - name: Preserve native CLI terminal checks
         if: always()
         uses: actions/upload-artifact@v7
@@ -223,6 +228,9 @@ jobs:
           cargo test --locked -p peer-store --features test-fixtures --test memory_markdown
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p peer-protocol --test memory_wire
+
+      - name: Run ADR 140 G08 against RC.46 on Windows MSVC
+        run: node scripts/adr140-rc46-fixture.mjs
 
       - name: Smoke test peer-native.exe
         shell: pwsh
