@@ -159,7 +159,7 @@
   justify-content: center;
 }
 
-.bot-thread[data-single-system="true"] .bot-system:not(:has(.bot-reply-body)) {
+.bot-thread[data-single-system="true"] .bot-system:not(:has(> .bot-narration, > .bot-cards > .bot-card > .bot-reply-body)) {
   width: min(420px, 100%);
   margin-inline: auto;
 }
