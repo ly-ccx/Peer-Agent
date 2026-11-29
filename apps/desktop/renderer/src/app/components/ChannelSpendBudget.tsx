@@ -178,13 +178,14 @@ export function ChannelSpendBudget({ groupId, selectedGroup, onSelectGroup, gemi
         capturedAtUtc: observed,
         projectLabel: draft.project.trim() || undefined,
       } : base.config?.anchor;
+      const sharedProjectKey = draft.shared.trim() || undefined;
       const config: ChannelSpendBudgetConfig = {
         ...base.config,
-        enabled: Boolean(draft.limit.trim() || anchor),
+        enabled: Boolean(draft.limit.trim() || anchor || sharedProjectKey),
         monthlyLimitUsd: draft.limit.trim() || undefined,
         policy: 'warn_only',
         warnThresholds: [Number(draft.warning) / 100, Number(draft.critical) / 100],
-        sharedProjectKey: draft.shared.trim() || undefined,
+        sharedProjectKey,
         anchor,
       };
       await clientApi.llmSaveSpendBudget({ groupId, revision: base.revision, config });
