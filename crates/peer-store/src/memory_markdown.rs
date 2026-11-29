@@ -15,8 +15,8 @@ use crate::{
 use format::{FormatError, MAX_FILE_BYTES, parse, render};
 use peer_protocol::memory::{
     MemoryErrorCode as Code, MemoryHealth, MemoryKind, MemoryMutationReceipt,
-    MemoryMutationStatus as State, MemoryRef, MemoryRevision, MemoryScopeKey, MemoryStatus,
-    MemoryTrust,
+    MemoryMutationStatus as State, MemoryProvenance, MemoryRef, MemoryRevision, MemoryScopeKey,
+    MemoryStatus, MemoryTrust,
 };
 use std::{io, path::Path, sync::Arc, time::SystemTime};
 
@@ -64,6 +64,7 @@ pub struct MarkdownWrite<'a> {
     pub id: &'a str,
     pub expected_sha256: Option<&'a MemoryRevision>,
     pub approved_draft: &'a [u8],
+    pub provenance: Option<&'a MemoryProvenance>,
     pub occurred_ms: i64,
 }
 
@@ -115,6 +116,16 @@ impl<'a> MemoryMarkdown<'a> {
             return Err(Code::ParseWarning);
         }
         Ok(bytes)
+    }
+
+    /// A scheduling hint only. Inspect or admit must rehash the actual bytes
+    /// even when no mtime change was observed.
+    pub fn modification_time(&self, filename: &str) -> WriteResult<Option<SystemTime>> {
+        let directory = self.locate(filename)?;
+        if !directory.names()?.iter().any(|name| name == filename) {
+            return Ok(None);
+        }
+        directory.modification_time(filename)
     }
 
     /// Rehash actual bytes on every inspection, including when the mtime matches
@@ -319,6 +330,7 @@ impl<'a> MemoryMarkdown<'a> {
                 id: &id,
                 expected_sha256: Some(&expected),
                 approved_draft: &draft,
+                provenance: None,
                 occurred_ms,
             },
             true,
@@ -372,6 +384,7 @@ impl<'a> MemoryMarkdown<'a> {
         }
         self.check_anchors(&draft.metadata)?;
         let revision = MemoryRevision::from_bytes(request.approved_draft);
+        let provenance = request.provenance.cloned().unwrap_or_default();
         let _transaction = self.governance.lock_file_transaction()?;
         if let Some(entry) = self
             .governance
@@ -383,6 +396,7 @@ impl<'a> MemoryMarkdown<'a> {
                 || entry.details.name != request.filename
                 || entry.revision != revision
                 || entry.batch.as_deref() != request.batch_id
+                || entry.provenance != provenance
             {
                 return Err(Code::RevisionConflict);
             }
@@ -440,6 +454,7 @@ impl<'a> MemoryMarkdown<'a> {
                 prior_identity: prior.and_then(|file| file.key.persistent_exchange_key()),
                 staged_identity: None,
             },
+            provenance,
             occurred_ms: request.occurred_ms,
         };
         self.governance.prepare(
@@ -614,9 +629,15 @@ impl<'a> MemoryMarkdown<'a> {
                 }
                 _ => (State::Blocked, Some(Code::CommitUnknown)),
             };
-            let receipt = self.governance.finish(&entry, state, code)?;
+            let receipt = match self.governance.finish(&entry, state, code) {
+                Err(Code::Purged | Code::Revoked) => {
+                    self.governance
+                        .finish(&entry, State::Blocked, Some(Code::CommitUnknown))?
+                }
+                result => result?,
+            };
             #[cfg(windows)]
-            if state == State::Committed
+            if receipt.status == State::Committed
                 && let Ok(Some(key)) = dir.file_key(&entry.details.stage)
                 && dir
                     .file_key(&entry.details.name)

@@ -1,6 +1,6 @@
 use peer_protocol::memory::{
-    MemoryErrorCode as Code, MemoryKind, MemoryMutationStatus as State, MemoryRef, MemoryRevision,
-    MemoryScopeKey, MemoryStatus, MemoryTrust,
+    MemoryErrorCode as Code, MemoryKind, MemoryMutationStatus as State, MemoryProvenance,
+    MemoryRef, MemoryRevision, MemoryScopeKey, MemorySourceKind, MemoryStatus, MemoryTrust,
 };
 use peer_store::{
     memory_governance::{
@@ -91,6 +91,7 @@ fn request<'a>(
         id: ID,
         expected_sha256: expected,
         approved_draft: bytes,
+        provenance: None,
         occurred_ms: TS,
     }
 }
@@ -299,6 +300,7 @@ fn same_mtime_save_line_endings_and_real_changes_follow_verified_evidence() {
     );
 
     let original_time = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(store.modification_time(NAME).unwrap(), Some(original_time));
     let restamp = |data: &str| {
         let file = fs::OpenOptions::new()
             .write(true)
@@ -325,6 +327,7 @@ fn same_mtime_save_line_endings_and_real_changes_follow_verified_evidence() {
 
     let modified = crlf.replace("old", "new");
     restamp(&modified);
+    assert_eq!(store.modification_time(NAME).unwrap(), Some(original_time));
     let changed = store.inspect(NAME, Some(ID), TS).unwrap();
     assert_eq!(changed.modified, first.modified);
     assert_eq!(changed.metadata.trust, MemoryTrust::Stated);
@@ -850,6 +853,62 @@ fn sqlite_governance_uses_all_nine_tables_constraints_and_atomic_links() {
         store.write(&request("reimport", None, &bytes), &|| false),
         Err(Code::Purged)
     );
+}
+
+#[test]
+fn write_audit_keeps_provenance_and_reverse_links_with_the_published_ref() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let filename = "source.md";
+    fs::write(fixture.topic(filename), FORMAT.replace(ID, "source-id")).unwrap();
+    let source = store
+        .admit(filename, Some("source-id"), TS)
+        .unwrap()
+        .reference;
+    let draft = markdown("derived from a real source");
+    let mut provenance = MemoryProvenance::derived(MemorySourceKind::LocalUserEdit, &[]);
+    provenance.sources.insert("edit:test".into());
+    provenance.refs.insert(MemoryRef {
+        scope_key: MemoryScopeKey::global(),
+        ..source.clone()
+    });
+    assert_eq!(
+        store.write(
+            &MarkdownWrite {
+                provenance: Some(&provenance),
+                ..request("wrong-origin", None, &draft)
+            },
+            &|| false,
+        ),
+        Err(Code::InvalidScope)
+    );
+    assert!(!fixture.topic(NAME).exists());
+    provenance.refs = [source.clone()].into();
+    let receipt = store
+        .write(
+            &MarkdownWrite {
+                provenance: Some(&provenance),
+                ..request("save-origin", None, &draft)
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(receipt.status, State::Committed);
+    let sql = Connection::open(fixture.governance.path()).unwrap();
+    let bytes: Vec<u8> = sql
+        .query_row(
+            "SELECT source_refs FROM audit_log WHERE operation_id='save-origin'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<MemoryProvenance>(&bytes).unwrap(),
+        provenance
+    );
+    let owners = fixture.governance.linked_owners(&source).unwrap();
+    assert!(owners.contains(&("audit".into(), "memory-write:save-origin:0".into())));
+    assert!(!owners.iter().any(|(kind, _)| kind == "draft"));
 }
 
 #[test]

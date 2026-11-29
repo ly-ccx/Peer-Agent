@@ -367,11 +367,11 @@ impl MemoryGovernance {
         })
     }
 
-    fn check_sources(
+    pub(super) fn check_sources<'a>(
         &self,
         conn: &Connection,
         scope: &MemoryScopeKey,
-        refs: &[MemoryRef],
+        refs: impl IntoIterator<Item = &'a MemoryRef>,
     ) -> DbResult<()> {
         for reference in refs {
             if &reference.scope_key != scope {

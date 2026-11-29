@@ -190,6 +190,20 @@ impl MemoryDirectory {
             .transpose()
     }
 
+    pub(crate) fn modification_time(&self, name: &str) -> Result<Option<std::time::SystemTime>> {
+        self.check_current()?;
+        let Some(file) = self.open_file(name)? else {
+            return Ok(None);
+        };
+        let key = MemoryFileKey::from_file(&file).map_err(safe_io)?;
+        let modified = file.metadata().map_err(safe_io)?.modified().ok();
+        if self.file_key(name)?.as_ref() != Some(&key) {
+            return Err(Code::RevisionConflict);
+        }
+        self.check_current()?;
+        Ok(modified)
+    }
+
     pub(crate) fn read(&self, name: &str, max: usize) -> Result<Option<MemoryFile>> {
         self.check_current()?;
         let Some(mut file) = self.open_file(name)? else {

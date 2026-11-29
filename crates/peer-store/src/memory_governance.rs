@@ -2,8 +2,8 @@
 use crate::memory_markdown::credential_kind;
 use hmac::{Hmac, Mac};
 use peer_protocol::memory::{
-    MemoryErrorCode as Code, MemoryMutationReceipt, MemoryMutationStatus as State, MemoryRef,
-    MemoryRevision, MemoryScopeKey, valid_memory_id,
+    MemoryErrorCode as Code, MemoryMutationReceipt, MemoryMutationStatus as State,
+    MemoryProvenance, MemoryRef, MemoryRevision, MemoryScopeKey, valid_memory_id,
 };
 use rusqlite::{
     Connection, Error as SqlError, ErrorCode as SqlCode, OpenFlags, OptionalExtension, Transaction,
@@ -395,10 +395,13 @@ impl MemoryGovernance {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         let details = safe_json(&entry.details)?;
+        let sources = safe_json(&entry.provenance)?;
+        let source_refs = safe_json(&entry.provenance.refs)?;
         let reference = entry.new_reference();
         let token = self.purge_token(&entry.scope, &entry.id);
         self.write(cancelled, |tx| {
             admit_ref(tx, &reference, &token)?;
+            self.check_sources(tx, &entry.scope, &entry.provenance.refs)?;
             let unresolved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND kind='markdown_write' AND state IN ('prepared','blocked'))",
                 [entry.scope.as_str()], |row| row.get(0),
@@ -407,19 +410,23 @@ impl MemoryGovernance {
                 return Err(Code::CommitUnknown.into());
             }
             tx.execute(
-                "INSERT INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,prior_revision,new_revision,batch_id,state,prior_image,safe_receipt,occurred_ms)
-                VALUES (?1,?2,?3,'markdown_write',?4,?5,?6,?7,?8,'prepared',?9,?10,?11)",
+                "INSERT INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,prior_revision,new_revision,batch_id,state,prior_image,safe_receipt,source_refs,occurred_ms)
+                VALUES (?1,?2,?3,'markdown_write',?4,?5,?6,?7,?8,'prepared',?9,?10,?11,?12)",
                 params![entry.operation, entry.step, entry.scope.as_str(), entry.actor, entry.id,
                     entry.previous.as_ref().map(MemoryRevision::as_str), entry.revision.as_str(),
-                    entry.batch, prior, details, entry.occurred_ms],
+                    entry.batch, prior, details, sources, entry.occurred_ms],
             )?;
             let key = journal_key(&entry.operation, entry.step);
             tx.execute(
                 "INSERT INTO candidates VALUES (?1,?2,1,'host',NULL,'A','paused',?3,?4,?5,?5)",
-                params![entry.scope.as_str(), key, draft, b"[]" as &[u8], entry.occurred_ms],
+                params![entry.scope.as_str(), key, draft, source_refs, entry.occurred_ms],
             )?;
             insert_link(tx, "draft", &key, &reference)?;
             insert_link(tx, "audit", &key, &reference)?;
+            for source in &entry.provenance.refs {
+                insert_link(tx, "audit", &key, source)?;
+                insert_link(tx, "draft", &key, source)?;
+            }
             if let Some(previous) = &entry.previous {
                 insert_link(tx, "audit", &key, &MemoryRef { revision: previous.clone(), ..reference.clone() })?;
             }
@@ -448,6 +455,7 @@ impl MemoryGovernance {
             if state == State::Committed {
                 let reference = entry.new_reference();
                 admit_ref(tx, &reference, &self.purge_token(&entry.scope, &entry.id))?;
+                self.check_sources(tx, &entry.scope, &entry.provenance.refs)?;
                 if let Some(previous) = &entry.previous {
                     revoke(tx, &MemoryRef { revision: previous.clone(), ..entry.new_reference() }, "superseded", &entry.operation)?;
                 }
@@ -776,6 +784,7 @@ pub(crate) struct JournalEntry {
     pub state: State,
     pub code: Option<Code>,
     pub details: JournalDetails,
+    pub provenance: MemoryProvenance,
     pub occurred_ms: i64,
 }
 
@@ -802,7 +811,7 @@ impl JournalEntry {
     }
 }
 
-const JOURNAL_SELECT: &str = "SELECT operation_id,step,scope_key,actor_ref,target_id,batch_id,prior_revision,new_revision,state,reason_code,safe_receipt,occurred_ms FROM audit_log";
+const JOURNAL_SELECT: &str = "SELECT operation_id,step,scope_key,actor_ref,target_id,batch_id,prior_revision,new_revision,state,reason_code,safe_receipt,source_refs,occurred_ms FROM audit_log";
 type RawJournal = (
     String,
     u32,
@@ -814,6 +823,7 @@ type RawJournal = (
     String,
     String,
     Option<String>,
+    Vec<u8>,
     Vec<u8>,
     i64,
 );
@@ -832,6 +842,7 @@ fn decode_journal(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawJournal> {
         row.get(9)?,
         row.get(10)?,
         row.get(11)?,
+        row.get(12)?,
     ))
 }
 
@@ -848,6 +859,7 @@ fn convert_journal(row: RawJournal) -> DbResult<JournalEntry> {
         state,
         code,
         details,
+        provenance,
         occurred_ms,
     ) = row;
     let decode = |value| serde_json::Value::String(value);
@@ -871,6 +883,7 @@ fn convert_journal(row: RawJournal) -> DbResult<JournalEntry> {
             .transpose()
             .map_err(|_| Code::MemoryGovernanceUnavailable)?,
         details: from_json(&details)?,
+        provenance: from_json(&provenance)?,
         occurred_ms,
     })
 }
