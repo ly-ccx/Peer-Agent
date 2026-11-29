@@ -134,7 +134,7 @@ test('branch actions send scoped refs, surface conflicts and require an explicit
   view.renderActions().find(element => element.props.title === 'feat/target')!.props.onClick();
   await setImmediate();
   assert.deepEqual(JSON.parse(JSON.stringify(view.switches)), [{ workspaceId: 'bot', repoKey: '.', branch: 'refs/heads/feat/target' }]);
-  assert.match(view.renderActions().find(element => element.props.role === 'alert')!.props.children, /现有改动与目标分支冲突/);
+  assert.match(String(view.renderActions().find(element => element.props.role === 'alert')?.props.children), /现有改动与目标分支冲突/);
 
   view.renderActions().find(element => element.type === 'select')!.props.onChange({ target: { value: 'refs/remotes/origin/main' } });
   assert.equal(create().props.disabled, false);
