@@ -1334,6 +1334,18 @@ fn inspect_owned_internal(
         .map(|(st, _)| st.clone())
         .unwrap_or_else(|| inspection["state"].clone());
     let admitted = state["lastRecovery"]["executionBlocked"] == false;
+    let quarantined: HashSet<&str> = state["lastRecovery"]["quarantinedSessionIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let retained: HashSet<&str> = state["lastRecovery"]["retainedSessionIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
 
     let mut non_terminal_sessions = Vec::new();
     let mut safe_sessions = HashSet::new();
@@ -1341,12 +1353,14 @@ fn inspect_owned_internal(
         let Some(sid) = row["sessionId"].as_str() else {
             continue;
         };
-        if row["terminal"] != true {
+        // A plan write can succeed before its ledger append. Keep that child available to retry.
+        let pending_retention = row["retainedForRecovery"] == true
+            && quarantined.contains(sid)
+            && !retained.contains(sid);
+        if row["terminal"] != true || pending_retention {
             non_terminal_sessions.push(row.clone());
-        } else {
-            safe_sessions.insert(sid.to_owned());
         }
-        if row["safe"] == true {
+        if row["terminal"] == true || row["safe"] == true {
             safe_sessions.insert(sid.to_owned());
         }
     }
@@ -1405,18 +1419,6 @@ fn inspect_owned_internal(
                 "title": build_work_title(&dir, &state, wval, data_home, workspace_id),
             })
         })
-        .collect();
-    let quarantined: HashSet<&str> = state["lastRecovery"]["quarantinedSessionIds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let retained: HashSet<&str> = state["lastRecovery"]["retainedSessionIds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
         .collect();
     let sessions_view: Vec<Value> = non_terminal_sessions
         .iter()
@@ -1764,19 +1766,9 @@ pub fn execute_recovery_retain(
             }
         }
         for sid in to_cancel {
-            if host
-                .supervisor()
-                .find_plan_by_session(workspace_id, &sid)
-                .is_some()
-            {
-                let _ = host.supervisor().control_session(
-                    workspace_id,
-                    &sid,
-                    "cancel",
-                    "recovery_retain",
-                    true,
-                );
-            }
+            check_owner_epoch(host, workspace_id, expected_epoch)?;
+            host.supervisor()
+                .retain_session_for_recovery(workspace_id, &sid, true)?;
         }
         check_owner_epoch(host, workspace_id, expected_epoch)?;
         let mut snap = host.coordination().ensure_snapshot(workspace_id)?;
@@ -1822,19 +1814,8 @@ pub fn execute_recovery_retain(
         if !found {
             return Err(ProjectError::code("coordination_resume_plan_changed"));
         }
-        if host
-            .supervisor()
-            .find_plan_by_session(workspace_id, sid)
-            .is_some()
-        {
-            let _ = host.supervisor().control_session(
-                workspace_id,
-                sid,
-                "cancel",
-                "recovery_retain",
-                true,
-            );
-        }
+        host.supervisor()
+            .retain_session_for_recovery(workspace_id, sid, true)?;
         check_owner_epoch(host, workspace_id, expected_epoch)?;
         let snap = host.coordination().ensure_snapshot(workspace_id)?;
         let rev = snap.state["revision"].as_u64().unwrap_or(0);
@@ -1852,21 +1833,15 @@ pub fn execute_recovery_retain(
         if !history_work_held(work) {
             return Err(ProjectError::code("coordination_resume_plan_changed"));
         }
-        for sid in work["sessionIds"].as_array().into_iter().flatten() {
-            if let Some(s) = sid.as_str()
-                && host
-                    .supervisor()
-                    .find_plan_by_session(workspace_id, s)
-                    .is_some()
-            {
-                let _ = host.supervisor().control_session(
-                    workspace_id,
-                    s,
-                    "cancel",
-                    "recovery_retain",
-                    true,
-                );
-            }
+        for sid in work["sessionIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            check_owner_epoch(host, workspace_id, expected_epoch)?;
+            host.supervisor()
+                .retain_session_for_recovery(workspace_id, sid, true)?;
         }
         check_owner_epoch(host, workspace_id, expected_epoch)?;
         let snap = host.coordination().ensure_snapshot(workspace_id)?;
@@ -1900,7 +1875,11 @@ mod tests {
     use peer_protocol::javascript_json_string;
     use tempfile::tempdir;
 
-    fn seed_forked_workspace(home: &Path, ws_path: &Path) -> (NativeProjectHost, String) {
+    fn seed_forked_workspace(
+        home: &Path,
+        ws_path: &Path,
+        conflict_session_ids: &[&str],
+    ) -> (NativeProjectHost, String) {
         let host = NativeProjectHost::new(home, "0.1.0-test", None).unwrap();
         let (entry, _) = host.bind_workspace(ws_path, Some("Fork")).unwrap();
         let ws_id = entry.workspace_id.clone();
@@ -1975,7 +1954,8 @@ mod tests {
 
         let ws_dir = home.join("project-runtime").join(&ws_id);
         let legacy_file = ws_dir.join("coordination.jsonl");
-        let conflict = make_work("conflict", None, json!(["conflict"]));
+        let mut conflict = make_work("conflict", None, json!(["conflict"]));
+        conflict["sessionIds"] = json!(conflict_session_ids);
         let safe = make_work("safe", None, json!(["safe"]));
         let events = [
             json!({
@@ -2063,18 +2043,56 @@ mod tests {
         (host, ws_id)
     }
 
+    fn seed_child(
+        host: &NativeProjectHost,
+        workspace_id: &str,
+        plan_id: &str,
+        session_id: &str,
+        interruption: &Value,
+    ) -> Value {
+        host.supervisor()
+            .save_plan_json(&json!({
+                "planId": plan_id,
+                "conversationId": session_id,
+                "title": "Historical child",
+                "status": "interrupted",
+                "updatedAt": now_iso(),
+                "delegationOrigin": { "workspaceId": workspace_id, "sessionId": session_id, "phase": "paused" },
+                "runner": { "enabled": true, "status": "paused", "interruption": interruption },
+            }))
+            .unwrap();
+        json!({ "sessionId": session_id, "title": "Historical child", "terminal": false })
+    }
+
+    fn restore_fork(host: &NativeProjectHost, workspace_id: &str, sessions: &[Value]) -> String {
+        let view = inspect_recovery(host, workspace_id, sessions, true).unwrap();
+        let token = view["view"]["planToken"].as_str().unwrap();
+        let epoch = host.lease_epoch(workspace_id).unwrap();
+        let restored =
+            execute_recovery_restore(host, workspace_id, token, &epoch, sessions, true).unwrap();
+        assert_eq!(restored["view"]["canContinue"], true);
+        epoch
+    }
+
     #[test]
     fn inspect_restore_and_retain_coordination_fork_end_to_end() {
         let home = tempdir().unwrap();
         let ws_path = tempdir().unwrap();
-        let (host, ws_id) = seed_forked_workspace(home.path(), ws_path.path());
+        let (host, ws_id) = seed_forked_workspace(home.path(), ws_path.path(), &[]);
 
         assert!(!needs_recovery_attention(home.path(), &ws_id));
-        let sessions = vec![json!({
-            "sessionId": "orphan-child",
-            "title": "Historical child",
-            "terminal": false,
-        })];
+        let interruption = json!({
+            "source": "stream_error",
+            "origin": "provider",
+            "reason": "work_budget_limited",
+            "interruptedAt": "2026-10-18T04:10:11.123Z",
+            "recoverable": false,
+            "attempt": 1,
+        });
+        let mut sessions = Vec::new();
+        for sid in ["historical-child", "ledger-retry-child"] {
+            sessions.push(seed_child(&host, &ws_id, sid, sid, &interruption));
+        }
         let before = inspect_recovery(&host, &ws_id, &sessions, true).unwrap();
         assert_eq!(before["ok"], true);
         let token = before["view"]["planToken"].as_str().unwrap().to_owned();
@@ -2102,7 +2120,18 @@ mod tests {
         assert_eq!(snap.state["works"]["safe"]["state"], "runnable");
         assert_eq!(snap.state["works"]["conflict"]["state"], "blocked_system");
 
+        // Simulate a stop after the child plan was saved and before its ledger append.
+        host.supervisor()
+            .retain_session_for_recovery(&ws_id, "ledger-retry-child", true)
+            .unwrap();
+        let prior_cancellation = host.supervisor().read_plan("ledger-retry-child").unwrap()
+            ["delegationOrigin"]["cancellation"]
+            .clone();
+        sessions[1]["terminal"] = json!(true);
+        sessions[1]["retainedForRecovery"] = json!(true);
+
         let next_view = inspect_recovery(&host, &ws_id, &sessions, true).unwrap();
+        assert_eq!(next_view["view"]["sessions"].as_array().unwrap().len(), 2);
         let next_token = next_view["view"]["planToken"].as_str().unwrap().to_owned();
         let retained = execute_recovery_retain(
             &host,
@@ -2120,5 +2149,187 @@ mod tests {
         assert_eq!(retained["view"]["works"], json!([]));
         assert_eq!(retained["view"]["sessions"], json!([]));
         assert!(!needs_recovery_attention(home.path(), &ws_id));
+        let snap = host.coordination().ensure_snapshot(&ws_id).unwrap();
+        for sid in ["historical-child", "ledger-retry-child"] {
+            let child = host.supervisor().read_plan(sid).unwrap();
+            assert_eq!(child["status"], "cancelled");
+            assert_eq!(child["runner"]["interruption"], interruption);
+            let origin = &child["delegationOrigin"];
+            assert_eq!(origin["retainedForRecovery"], true);
+            assert_eq!(origin["cancellation"]["preserveArtifacts"], true);
+            assert!(origin.get("terminalEvent").is_none());
+            assert!(
+                snap.state["lastRecovery"]["retainedSessionIds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(sid))
+            );
+            if sid == "ledger-retry-child" {
+                assert_eq!(origin["cancellation"], prior_cancellation);
+            }
+        }
+        assert!(host.inbox().list_recent(&ws_id, 50).is_empty());
+    }
+
+    #[test]
+    fn retain_work_and_retain_all_settle_history_with_a_deleted_plan() {
+        let child_ids = ["missing-child", "existing-child"];
+        for action in ["retain", "retain_all"] {
+            let home = tempdir().unwrap();
+            let ws_path = tempdir().unwrap();
+            let (host, ws_id) = seed_forked_workspace(home.path(), ws_path.path(), &child_ids);
+            let missing = seed_child(&host, &ws_id, "missing-plan", child_ids[0], &Value::Null);
+            let existing = seed_child(&host, &ws_id, "existing-plan", child_ids[1], &Value::Null);
+            let epoch = restore_fork(&host, &ws_id, &[missing, existing.clone()]);
+            let missing_file = home.path().join("goal-plans/missing-plan.json");
+            fs::remove_file(&missing_file).unwrap();
+
+            let sessions = [existing];
+            let view = inspect_recovery(&host, &ws_id, &sessions, true).unwrap();
+            assert_eq!(view["view"]["works"][0]["disposition"], "held");
+            let settled = execute_recovery_retain(
+                &host,
+                &ws_id,
+                action,
+                view["view"]["planToken"].as_str().unwrap(),
+                (action == "retain").then_some("conflict"),
+                None,
+                &epoch,
+                &sessions,
+                true,
+            )
+            .unwrap();
+            assert_eq!(settled["view"]["works"], json!([]));
+            assert_eq!(settled["view"]["sessions"], json!([]));
+            assert!(!needs_recovery_attention(home.path(), &ws_id));
+            assert!(!missing_file.exists());
+            let snapshot = host.coordination().ensure_snapshot(&ws_id).unwrap();
+            assert_eq!(snapshot.state["works"]["conflict"]["state"], "cancelled");
+            for sid in child_ids {
+                assert!(
+                    snapshot.state["lastRecovery"]["retainedSessionIds"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(sid))
+                );
+            }
+            let child = host.supervisor().read_plan("existing-plan").unwrap();
+            assert_eq!(child["status"], "cancelled");
+            assert_eq!(child["delegationOrigin"]["retainedForRecovery"], true);
+            assert_eq!(
+                child["delegationOrigin"]["cancellation"]["preserveArtifacts"],
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn retain_session_settles_a_quarantined_plan_deleted_after_inspection() {
+        let home = tempdir().unwrap();
+        let ws_path = tempdir().unwrap();
+        let (host, ws_id) = seed_forked_workspace(home.path(), ws_path.path(), &[]);
+        let sessions = [seed_child(
+            &host,
+            &ws_id,
+            "missing-plan",
+            "missing-child",
+            &Value::Null,
+        )];
+        let epoch = restore_fork(&host, &ws_id, &sessions);
+        let view = inspect_recovery(&host, &ws_id, &sessions, true).unwrap();
+        fs::remove_file(home.path().join("goal-plans/missing-plan.json")).unwrap();
+
+        let settled = execute_recovery_retain(
+            &host,
+            &ws_id,
+            "retain",
+            view["view"]["planToken"].as_str().unwrap(),
+            None,
+            Some("missing-child"),
+            &epoch,
+            &sessions,
+            true,
+        )
+        .unwrap();
+        assert_eq!(settled["view"]["sessions"], json!([]));
+        let snapshot = host.coordination().ensure_snapshot(&ws_id).unwrap();
+        assert_eq!(
+            snapshot.state["lastRecovery"]["retainedSessionIds"],
+            json!(["missing-child"])
+        );
+    }
+
+    #[test]
+    fn retain_work_propagates_plan_read_parse_and_write_errors_before_appending_the_ledger() {
+        let home = tempdir().unwrap();
+        let ws_path = tempdir().unwrap();
+        let (host, ws_id) = seed_forked_workspace(home.path(), ws_path.path(), &["existing-child"]);
+        let sessions = [seed_child(
+            &host,
+            &ws_id,
+            "existing-plan",
+            "existing-child",
+            &Value::Null,
+        )];
+        let epoch = restore_fork(&host, &ws_id, &sessions);
+        let view = inspect_recovery(&host, &ws_id, &sessions, true).unwrap();
+        let before = host.coordination().ensure_snapshot(&ws_id).unwrap().state;
+        let retain = || {
+            execute_recovery_retain(
+                &host,
+                &ws_id,
+                "retain",
+                view["view"]["planToken"].as_str().unwrap(),
+                Some("conflict"),
+                None,
+                &epoch,
+                &sessions,
+                true,
+            )
+            .unwrap_err()
+        };
+
+        let plans = home.path().join("goal-plans");
+        let file = plans.join("existing-plan.json");
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, "{broken").unwrap();
+        assert_eq!(retain().code, "GOAL_SOURCE_INVALID");
+        assert_eq!(
+            host.coordination().ensure_snapshot(&ws_id).unwrap().state,
+            before
+        );
+
+        let mut invalid_plan: Value = serde_json::from_slice(&original).unwrap();
+        invalid_plan["status"] = json!(42);
+        fs::write(&file, serde_json::to_vec(&invalid_plan).unwrap()).unwrap();
+        assert_eq!(retain().code, "GOAL_SOURCE_INVALID");
+        assert_eq!(
+            host.coordination().ensure_snapshot(&ws_id).unwrap().state,
+            before
+        );
+
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(retain().code, "IO_ERROR");
+        assert_eq!(
+            host.coordination().ensure_snapshot(&ws_id).unwrap().state,
+            before
+        );
+
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, original).unwrap();
+        // A directory at the index destination makes plan persistence fail during
+        // the atomic rename on all platforms, even under a privileged test user.
+        let index = plans.join("index.jsonl");
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        let error = retain();
+        assert_eq!(error.code, "IO_ERROR");
+        assert!(error.detail.contains("rename") && error.detail.contains("index.jsonl"));
+        assert_eq!(
+            host.coordination().ensure_snapshot(&ws_id).unwrap().state,
+            before
+        );
+        assert!(needs_recovery_attention(home.path(), &ws_id));
     }
 }
