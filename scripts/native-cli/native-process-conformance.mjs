@@ -181,9 +181,43 @@ for (const [mode, interrupted] of [["foreground", false], ["foreground", true], 
   assert.deepEqual(read.state.works[work.workId].budget, work.budget);
   cases += 6;
 }
+// ADR 143 is native-only and must fence every existing TS writer.
+{
+  const f = fixture('native-parent-coordination');
+  const initial = await store(f); initial.close();
+  const at = '2026-11-30T04:00:00Z';
+  const write = native(f, { event: {
+    kind: 'worker_parent_coordination', version: 1,
+    transaction: {
+      binding: {
+        workspaceId: 'w', parentConversationId: 'parent', sessionId: 'session',
+        followUpEpoch: 0, executionEpoch: 'execution', goalRevision: 1,
+        planId: 'plan', workerConversationId: 'worker',
+      },
+      at, nowMs: Date.parse(at),
+      command: {
+        op: 'notice', callId: 'notice-call', payload: { kind: 'progress', summary: 'Read-only fixture' },
+      },
+    },
+  } });
+  assert.equal(write.ok, true, JSON.stringify(write));
+  floor(f, 16);
+  const old = createCoordinationStorageV2({
+    directory: f.directory, legacyFile: join(f.directory, 'coordination.jsonl'), assertOwner() {},
+  });
+  const before = segments(f);
+  assert.throws(() => old.readSnapshot(), /coordination_schema_unsupported/);
+  assert.throws(() => old.commitEntry({ kind: 'work', work: { workId: 'old', state: 'queued' } }), /coordination_schema_unsupported/);
+  old.close();
+  assert.deepEqual(segments(f), before);
+  const reopened = native(f);
+  assert.equal(reopened.ok, true, JSON.stringify(reopened));
+  assert.equal(reopened.state.parentCoordination.highWatermark, '1');
+  cases += 6;
+}
 // An unknown future floor must still refuse access.
 const bad = fixture('future-floor'); const s = await store(bad); s.close();
-put(bad.manifest, { ...json(bad.manifest), minimumReaderVersion: 16, minimumWriterVersion: 16 });
+put(bad.manifest, { ...json(bad.manifest), minimumReaderVersion: 17, minimumWriterVersion: 17 });
 const unchanged = readFileSync(bad.manifest);
 assert.equal(native(bad).code, 'coordination_schema_unsupported');
 assert.throws(() => createCoordinationStorageV2({ directory: bad.directory, legacyFile: join(bad.directory, 'coordination.jsonl'), assertOwner() {} }).readSnapshot(), /coordination_schema_unsupported/);
