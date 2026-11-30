@@ -14,7 +14,8 @@ export function BotWorkSessionRow({ session, question, lane, now, i18n, onOpen }
   readonly i18n: I18nRuntime;
   readonly onOpen: (sessionId: string) => void;
 }) {
-  const tone = workPanelRowTone(session, lane, question !== undefined);
+  const decisionQuestion = session.coordinationDecision?.question ?? question;
+  const tone = workPanelRowTone(session, lane, decisionQuestion !== undefined);
   const knownStatus = WORK_SESSION_STATUSES.find(value => value === session.status);
   const statusLabel = knownStatus ? i18n.t(`projectAgent.chat.sessionState.${knownStatus}`) : i18n.t('projectAgent.chat.work.unavailable');
   const decisionLabel = lane === 'needsYou' && workPanelNeedsUser(session) ? session.statusLabel : '';
@@ -27,7 +28,7 @@ export function BotWorkSessionRow({ session, question, lane, now, i18n, onOpen }
   const spin = tone === 'running' && isTaskStatusSpinning(session) && session.coordination?.phase !== 'stopping';
   return <button type="button" className="bot-work-panel-session" data-tone={tone} data-session-id={session.sessionId}
     aria-label={`${title} · ${status}${relativeTime ? ` · ${relativeTime}` : ''}`}
-    title={[title, status, question].filter(Boolean).join('\n')} onClick={() => onOpen(session.sessionId)}>
+    title={[title, status, decisionQuestion].filter(Boolean).join('\n')} onClick={() => onOpen(session.sessionId)}>
     <PeerIcon name={icons[tone]} size={14} className={spin ? 'motion-spin' : undefined} />
     <span className="bot-work-panel-row-title">{title}</span>
     {tone === 'attention' || tone === 'running' || tone === 'failed' ? <span className="bot-work-panel-row-dot" aria-hidden="true" /> : null}

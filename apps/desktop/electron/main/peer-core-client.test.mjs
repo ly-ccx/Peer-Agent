@@ -81,6 +81,8 @@ test('connects to real peer core --stdio, registers external capabilities, and l
     const init = await client.start();
     assert.equal(init.protocolVersion, PEER_CORE_PROTOCOL_VERSION);
     assert.equal(init.server.name, 'peer-core');
+    assert.equal(init.capabilities.projectSessionCoordinationVersion, 1);
+    assert.equal(client.status().projectSessionCoordinationVersion, 1);
     assert.deepEqual(
       init.capabilities.registeredExternalCapabilities,
       ['browser_open', 'desktop_preview'],

@@ -457,6 +457,7 @@ export function BotProfileDrawer({
           reportState={reportRead.state}
           hasReadReport={Boolean(reportRead.detail)}
           onRetryReport={reportRead.refresh}
+          onRefreshSessions={onRefreshSessions}
           i18n={i18n}
           isZh={isZh}
           botName={profile.displayName}

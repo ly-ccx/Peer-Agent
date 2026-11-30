@@ -48,6 +48,8 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
   '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
+  '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
+  '../coordination/CoordinationLog': { CoordinationLog: () => null },
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
   './frozenTaskModel': { frozenTaskModel },

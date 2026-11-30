@@ -145,6 +145,8 @@ const unavailableApi: ClientApi = {
   projectAgentGitCreateBranch: unavailableMethod('projectAgentGitCreateBranch'),
   projectAgentListSessions: unavailableMethod('projectAgentListSessions'),
   projectAgentGetSession: unavailableMethod('projectAgentGetSession'),
+  projectAgentReadCoordinationLog: unavailableMethod('projectAgentReadCoordinationLog'),
+  projectAgentSubmitCoordinationDecision: unavailableMethod('projectAgentSubmitCoordinationDecision'),
   projectAgentCancelSession: unavailableMethod('projectAgentCancelSession'),
   projectAgentListObligationGrants: unavailableMethod('projectAgentListObligationGrants'),
   projectAgentDecideObligation: unavailableMethod('projectAgentDecideObligation'),

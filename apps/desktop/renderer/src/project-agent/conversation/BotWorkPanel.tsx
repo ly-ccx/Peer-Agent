@@ -248,7 +248,9 @@ function MatterTree({ nodes, lane, i18n, now, actions }: {
   return <ul className="bot-work-panel-tree">{nodes.map(node => <li key={node.id}>
     {node.kind === 'session' ? <>
       <BotWorkSessionRow session={node.session} lane={lane} now={now} question={node.cards[0]?.content} i18n={i18n}
-        onOpen={node.cards[0] ? () => actions.onOpenCard(node.cards[0]) : lane === 'needsYou' ? actions.onOpenBlocker : actions.onOpenTask} />
+        onOpen={node.session.coordinationDecision ? actions.onOpenTask
+          : node.cards[0] ? () => actions.onOpenCard(node.cards[0])
+            : lane === 'needsYou' ? actions.onOpenBlocker : actions.onOpenTask} />
       {node.cards.slice(1).map(card => <CardLink key={card.id} card={card} i18n={i18n} onOpen={actions.onOpenCard} />)}
     </> : node.kind === 'card' ? <CardLink card={node.card} i18n={i18n} onOpen={actions.onOpenCard} />
       : node.kind === 'grant' ? <button type="button" className="bot-work-panel-link" onClick={() => actions.onOpenGrant(node.grant.grantId)}>

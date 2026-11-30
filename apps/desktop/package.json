@@ -33,6 +33,7 @@
     "publish:stable": "bash scripts/publish.sh stable",
     "publish:beta": "bash scripts/publish.sh beta",
     "dev:lab": "node ../../scripts/build-credential-helper.mjs --profile debug && node ../../scripts/build-peer-core.mjs --profile debug && concurrently -k \"cross-env PEER_DEV_PORT=5273 vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5273 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5273 PEER_AGENT_HOME=$HOME/.peer-agent-lab electron .\"",
+    "smoke:coordination": "node scripts/adr-143-coordination-electron.mjs",
     "smoke:bots": "node scripts/bot-shell-electron-smoke.mjs",
     "perf:bots": "node scripts/perf-project-agent.mjs",
     "perf:bots:live": "node scripts/perf-project-agent-real-model.mjs",

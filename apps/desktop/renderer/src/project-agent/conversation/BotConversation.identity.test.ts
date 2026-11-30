@@ -42,14 +42,16 @@ test('conversation siblings keep distinct identities while loading, recovering a
     },
   });
 
-  const render = (workspaceId: string) => {
-    const tree = exports.BotConversation({ workspaceId, profile: {}, modelControls: { views: {} },
+  const render = (workspaceId: string, taskWorkspace?: ReactElement) => {
+    const tree = exports.BotConversation({ workspaceId, taskWorkspace, profile: {}, modelControls: { views: {} },
       avatar: { kind: 'generated', color: 'lake' }, i18n: { t: (key: string) => key } });
     const panel = tree.props.children;
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
-    const convo = panel.props.children;
+    const [convo, task] = panel.props.children;
+    assert.equal(task, taskWorkspace);
     assert.equal(convo.type, 'div', 'one stable conversation container owns the thread and composer');
     assert.equal(convo.props.className, 'bot-convo');
+    assert.equal(convo.props.hidden, Boolean(taskWorkspace));
     const children = convo.props.children.filter((child: unknown) =>
       child !== null && typeof child === 'object') as ReactElement[];
     const keys = children.flatMap(child => child.key === null ? [] : [child.key]);
@@ -68,6 +70,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
   assert.equal(render('first-bot').composer, loading.composer, 'read failure preserves the draft surface');
   conversation.status = 'ready';
   assert.deepEqual(render('first-bot'), loading, 'retry restores one thread with its original identity');
+  assert.deepEqual(render('first-bot', jsxRuntime.jsx('article', {})), loading, 'task workspace keeps the same hidden thread and composer');
   const next = render('second-bot');
   assert.notEqual(next.thread, loading.thread);
   assert.notEqual(next.composer, loading.composer, 'draft identity remains scoped to its bot');

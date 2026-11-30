@@ -36,6 +36,7 @@ import { obligationDisplayTitle, selectPendingGrants } from '@peer-agent/runtime
 import { settleActivePermissionRequest, sharedOneTimeApprovals } from '../runtime-gateway/local-permission-gate.mjs';
 import { projectBotModelViews } from './model-controls.mjs';
 import { profilePolicyPatch } from './profile-policy.mjs';
+import { parseCoordinationDecision, parseCoordinationLogQuery } from './coordination-requests.mjs';
 import { evidenceRefAllowed, presentEvidence } from './evidence-presenter.mjs';
 
 function defaultRememberGrant(input) {
@@ -845,6 +846,25 @@ export function createProjectAgentApplicationService({
     return { ok: true, session };
   }
 
+  async function readCoordinationLog(payload) {
+    if (!open()) return disabled();
+    const query = parseCoordinationLogQuery(payload);
+    if (!query) return { ok: false, code: 'coordination_query_invalid' };
+    return classicCoreBridge?.isAvailable?.()
+      ? classicCoreBridge.projectSessionCoordinationLog(query)
+      : { ok: false, code: 'coordination_unavailable' };
+  }
+
+  async function submitCoordinationDecision(payload) {
+    if (!open()) return disabled();
+    const input = parseCoordinationDecision(payload);
+    if (!input) return { ok: false, code: 'coordination_decision_invalid' };
+    if (!classicCoreBridge?.isAvailable?.()) return { ok: false, code: 'coordination_unavailable' };
+    const result = await classicCoreBridge.projectSessionSubmitCoordinationDecision(input);
+    if (result?.ok === true) queueChanged(input.workspaceId);
+    return result;
+  }
+
   function parentHash(value) {
     return typeof value === 'string' && value ? createHash('sha256').update(value).digest('hex').slice(0, 12) : null;
   }
@@ -1589,6 +1609,8 @@ export function createProjectAgentApplicationService({
     stopResponse,
     listSessions,
     getSession,
+    readCoordinationLog,
+    submitCoordinationDecision,
     cancelSession,
     listObligationGrants,
     decideObligation,

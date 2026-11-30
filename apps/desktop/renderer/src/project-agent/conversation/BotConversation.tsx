@@ -1,6 +1,6 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { generateAvatar, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue } from '@peer-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { BotInspect } from '../drawer/agentProcess';
 import type { BotAvatarMood } from '../state/botAvatarState';
@@ -50,6 +50,7 @@ export function BotConversation({
   replyDetailsId = null,
   replyDetailsTarget = null,
   workPanelTarget = null,
+  taskWorkspace,
   activeTasks = [],
   historyTotal = 0,
   citeRequest = null,
@@ -79,6 +80,7 @@ export function BotConversation({
   readonly replyDetailsId?: string | null;
   readonly replyDetailsTarget?: HTMLElement | null;
   readonly workPanelTarget?: HTMLElement | null;
+  readonly taskWorkspace?: ReactNode;
   readonly activeTasks?: readonly SidebarTaskEntry[];
   readonly historyTotal?: number;
   readonly citeRequest?: CiteTaskRequest | null;
@@ -170,7 +172,7 @@ export function BotConversation({
         grant?.scrollIntoView({ block: 'nearest' });
         grant?.focus({ preventScroll: true });
       }}>
-    <div ref={thread} className="bot-convo" style={{
+    <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace)} style={{
       '--bot-message-accent': botAvatarDisplayColor(avatar.kind === 'generated' ? avatar.color : generateAvatar(workspaceId).color),
     } as CSSProperties}>
       {replyDetailsId && replyDetailsTarget ? createPortal(<ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
@@ -244,6 +246,7 @@ export function BotConversation({
         activeTasks={activeTasks} historyTotal={historyTotal} citeRequest={citeRequest} onOpenTask={onLocateSession}
         onJump={messageId => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }} />
     </div>
+    {taskWorkspace}
     </BotWorkPanel>
     </BotInputContext.Provider>
   );
