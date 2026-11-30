@@ -931,6 +931,107 @@ async fn multi_round_bot_tool_loop_encodes_valid_wire_tool_calls_for_chat_and_re
 }
 
 #[tokio::test]
+async fn restart_reconciles_terminal_input_before_dispatching_durable_followups() {
+    for stopped in [false, true] {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Recovery"))
+            .unwrap();
+        let ws = &entry.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(ws).unwrap();
+        for (id, text) in [
+            ("old", "Previous input"),
+            ("next", "?"),
+            ("later", "What happened?"),
+        ] {
+            host.submit_user_input(ws, id, text, None).unwrap();
+        }
+        host.inputs()
+            .consume(ws, &conversation, host.conversations(), true)
+            .unwrap();
+        let at = peer_project_agent::now_iso();
+        let card = if stopped {
+            "agent_stopped"
+        } else {
+            "agent_unavailable"
+        };
+        host.conversations().append_message_idempotent(&conversation, &json!({
+            "id": "old-card", "kind": "system_card", "role": "assistant", "card": card,
+            "turnId": "old-turn", "replyTo": if stopped { json!(["input-old"]) } else { json!([]) },
+            "content": "Interrupted",
+        }), &at, None).unwrap();
+        // The old failure card omitted anchors. The terminal turn carried them.
+        // The stopped case models a crash after the card but before writing the turn.
+        if !stopped {
+            host.conversations().append_message_idempotent(&conversation, &json!({
+                "id": "old-turn", "kind": "agent_turn", "role": "assistant", "turnKind": "user",
+                "turnId": "old-turn", "replyTo": ["input-old"],
+                "meta": {"diagnosticTiming": {"outcome": "error"}},
+            }), &at, None).unwrap();
+        }
+        assert_eq!(
+            host.inputs()
+                .diagnostic_snapshot(ws)
+                .unwrap()
+                .execution_depth,
+            3
+        );
+        host.close();
+
+        let fresh = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let breaker = peer_project_agent::CircuitBreakerStore::new(home.path());
+        let now_ms = peer_project_agent::parse_iso_ms(&at).unwrap();
+        for sequence in 0..peer_project_agent::circuit_breaker::CIRCUIT_FAILURE_LIMIT {
+            breaker
+                .record_failure(
+                    ws,
+                    &format!("previous-{sequence}"),
+                    "Previous provider failure",
+                    Some("provider:openai"),
+                    None,
+                    now_ms,
+                )
+                .unwrap();
+        }
+        let replies = start_mock_server(vec![
+            Box::new(|_| sse_text("First follow-up answered")),
+            Box::new(|_| sse_text("Second follow-up answered")),
+        ]);
+        let cancel = CancellationToken::new();
+        let report = fresh
+            .tick_foreground(ws, &mock_model(&replies.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(report.bot_turns_run, 2);
+        assert!(!fresh.inputs().has_pending(ws));
+        assert!(fresh.find_reply_for_input(ws, "old").unwrap().is_none());
+        for (id, text) in [
+            ("next", "First follow-up answered"),
+            ("later", "Second follow-up answered"),
+        ] {
+            let reply = fresh.find_reply_for_input(ws, id).unwrap().unwrap();
+            assert_eq!(reply["content"], text);
+            assert_eq!(reply["replyTo"], json!([format!("input-{id}")]));
+        }
+        assert_eq!(fresh.retry_turn(ws, "old-turn").unwrap()["requeued"], 1);
+        let retry = start_mock_server(vec![Box::new(|_| sse_text("Explicit retry answered"))]);
+        fresh
+            .tick_foreground(ws, &mock_model(&retry.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.find_reply_for_input(ws, "old").unwrap().unwrap()["content"],
+            "Explicit retry answered"
+        );
+        assert!(!fresh.inputs().has_pending(ws));
+        fresh.close();
+    }
+}
+
+#[tokio::test]
 async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -9745,28 +9846,18 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         "blocked tick must not append duplicate error cards"
     );
 
-    // Submitting a brand-new user message while an older failed input is still pending must
-    // admit a manual half-open trial instead of silently stopping on CircuitOpen.
+    // A fresh user input owns the manual half-open trial. The earlier rejection
+    // retains its explicit retry action without taking the follow-up's turn.
     host.submit_user_input(&entry.workspace_id, "in-400-2", "?", None)
         .unwrap();
-    let anchor_1 = input_message_id("in-400-1").unwrap();
     let anchor_2 = input_message_id("in-400-2").unwrap();
-    let recovery_server = start_mock_server(vec![
-        Box::new(move |_req| {
-            sse_tool_call(
-                "rec-call-1",
-                "post_reply",
-                &json!({"replyTo": [anchor_1], "text": "Recovered first pending input."}),
-            )
-        }),
-        Box::new(move |_req| {
-            sse_tool_call(
-                "rec-call-2",
-                "post_reply",
-                &json!({"replyTo": [anchor_2], "text": "Answered follow-up question."}),
-            )
-        }),
-    ]);
+    let recovery_server = start_mock_server(vec![Box::new(move |_req| {
+        sse_tool_call(
+            "rec-call-2",
+            "post_reply",
+            &json!({"replyTo": [anchor_2], "text": "Answered follow-up question."}),
+        )
+    })]);
     let recovery_model = mock_model(&recovery_server.endpoint);
     let recovery_tick = host
         .tick(
@@ -9786,7 +9877,12 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         "fresh user input must trigger manual half-open trial and recover, got {:?}",
         recovery_tick.last_turn.as_ref().map(|t| &t.end)
     );
-    assert_eq!(recovery_tick.bot_turns_run, 2);
+    assert_eq!(recovery_tick.bot_turns_run, 1);
+    assert!(
+        host.find_reply_for_input(&entry.workspace_id, "in-400-1")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

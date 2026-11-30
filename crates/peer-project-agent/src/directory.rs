@@ -238,6 +238,15 @@ pub fn is_visible_bot_message(message: &Value) -> bool {
         return false;
     }
     let kind = message_kind(message);
+    if kind == "agent_reply"
+        && let Some(text) = message["content"]
+            .as_str()
+            .or_else(|| message["text"].as_str())
+        && text.contains(crate::quiet_reply::QUIET_REPLY_MARKER)
+        && crate::quiet_reply::parse_quiet_reply(text).is_pure_quiet
+    {
+        return false;
+    }
     if kind == "agent_activity"
         && matches!(
             message["agentActivity"]["state"].as_str(),
@@ -1173,7 +1182,21 @@ impl BotDirectory {
         let mut page = Vec::with_capacity(selected.len() + turns.len());
         let mut included = HashSet::new();
         for message in selected {
-            page.push((*message).clone());
+            let mut presentation = (*message).clone();
+            let turn = message["turnId"].as_str().and_then(|id| turns.get(id));
+            if let Some(turn) = turn {
+                if let Some(kind) = turn["turnKind"].as_str() {
+                    presentation["turnKind"] = json!(kind);
+                }
+                if let Some(started_at) = turn["meta"]["diagnosticTiming"]["startedAt"].as_str()
+                    && (presentation["meta"].is_null() || presentation["meta"].is_object())
+                    && (presentation["meta"]["diagnosticTiming"].is_null()
+                        || presentation["meta"]["diagnosticTiming"].is_object())
+                {
+                    presentation["meta"]["diagnosticTiming"]["startedAt"] = json!(started_at);
+                }
+            }
+            page.push(presentation);
             let Some(turn_id) = message["turnId"].as_str().filter(|id| included.insert(*id)) else {
                 continue;
             };
@@ -1911,10 +1934,12 @@ mod tests {
         let at = "2026-11-19T01:00:00.000Z";
         for row in [
             json!({ "id": "input-1", "role": "user", "kind": "user_input", "content": "Check the result", "createdAt": at }),
-            json!({ "id": "turn-1", "role": "assistant", "kind": "agent_turn", "content": "", "createdAt": at,
+            json!({ "id": "turn-1", "role": "assistant", "kind": "agent_turn", "turnKind": "user", "content": "", "createdAt": at,
                 "publicUpdates": [{ "id": "progress", "text": "Checking the repository" }],
+                "meta": { "diagnosticTiming": { "startedAt": "2026-11-19T00:59:58.000Z", "outcome": "error" } },
                 "rounds": [{ "text": "internal tool diagnostic" }] }),
             json!({ "id": "failed-1", "role": "assistant", "kind": "system_card", "turnId": "turn-1", "content": "Disconnected", "createdAt": at }),
+            json!({ "id": "quiet-1", "role": "assistant", "kind": "agent_reply", "content": "**NO_REPLY**.", "createdAt": at }),
         ] {
             host.conversations()
                 .append_message_idempotent(&conversation, &row, at, None)
@@ -1926,6 +1951,13 @@ mod tests {
             .unwrap();
         assert_eq!(page.next_cursor.as_deref(), Some("failed-1"));
         assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[0]["turnKind"], "user");
+        assert_eq!(
+            page.messages[0]["meta"]["diagnosticTiming"],
+            json!({
+                "startedAt": "2026-11-19T00:59:58.000Z"
+            })
+        );
         assert_eq!(
             page.messages[1]["publicUpdates"][0]["text"],
             "Checking the repository"

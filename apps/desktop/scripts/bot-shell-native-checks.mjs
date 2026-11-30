@@ -186,6 +186,63 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   report.checks.push('keyboard stop cancels the physical SSE request, preserves the draft and requires explicit retry of the original input');
 }
 
+export async function checkNativeBotInterruptedQueue({ page, model, until, report, bots, home, captureDirectory }) {
+  await checkNativeBotWork({ page, model, until, report, bot: bots[2], home, captureDirectory });
+  const delivery = '项目说明已核对，找到 RC_FIXTURE_OK。';
+  const assertThreadOrder = async texts => {
+    const lines = await thread(page).locator('.bot-thread-row').allTextContents();
+    const positions = texts.map(text => lines.findLastIndex(line => line.includes(text)));
+    assert.ok(positions.every((position, index) => position >= 0
+      && (index === 0 || position > positions[index - 1])), JSON.stringify({texts, positions}));
+    assert.equal(await thread(page).locator('.bot-thread-row').last().locator('.bot-separator').count(), 0);
+  };
+  await selectBotByName(page, 'project-001');
+  await thread(page).getByText('后台任务已交付，结论在这里。', { exact: true }).waitFor();
+  await assertThreadOrder(['重试顺序验证', '正在重新核对。', '后台任务已交付，结论在这里。']);
+  const preview = page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-001' }) });
+  assert.match(await preview.innerText(), /后台任务已交付/);
+  assert.doesNotMatch(await preview.innerText(), /NO_REPLY/);
+  assert.equal(await thread(page).locator('.bot-separator').count(), 1);
+  await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'ordered-delivery-timestamp.png') });
+  await selectBotByName(page, 'project-002');
+  await thread(page).getByText(delivery, { exact: true }).waitFor();
+  await assertThreadOrder([WORK_INPUT, '正在核对项目说明。', delivery]);
+  await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'background-delivery-after-reopen.png') });
+
+  const bot = bots[0];
+  await selectBotByName(page, 'project-000');
+  await submit(page, STOP_INPUT);
+  await until(() => model.streaming(STOP_INPUT), Boolean);
+  model.send(STOP_INPUT, FIRST_PARAGRAPH);
+  await liveReply(page).getByText(FIRST_PARAGRAPH, { exact: true }).waitFor();
+  for (const input of ['?', '啥情况?']) await submit(page, input);
+  await thread(page).getByText('已收到 · 等待处理', { exact: true }).last().waitFor();
+  await assertThreadOrder([STOP_INPUT, FIRST_PARAGRAPH, '啥情况?']);
+  await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'queued-followups-during-reply.png') });
+
+  await page.getByRole('button', { name: '停止生成', exact: true }).click();
+  for (const text of ['RC scripted reply: ?', 'RC scripted reply: 啥情况?']) {
+    await thread(page).getByText(text, { exact: true }).waitFor();
+  }
+  const rows = history(home, bot);
+  const stopped = rows.findLast(row => row.card === 'agent_stopped');
+  assert.ok(stopped);
+  for (const text of ['?', '啥情况?']) {
+    const input = rows.findLast(row => row.kind === 'user_input' && row.content === text);
+    assert.ok(input);
+    assert.deepEqual(rows.filter(row => row.kind === 'agent_reply' && row.replyTo?.includes(input.id))
+      .map(row => row.content), ['RC scripted reply: ' + text]);
+    assert.equal(wireRequests(model, text).length, 1);
+  }
+  assert.equal(wireRequests(model, STOP_INPUT).length, 1);
+  await selectBotByName(page, 'project-001');
+  await selectBotByName(page, 'project-000');
+  await thread(page).getByText('RC scripted reply: 啥情况?', { exact: true }).waitFor();
+  await assertThreadOrder([STOP_INPUT, '生成已停止，以上内容未完成', 'RC scripted reply: ?', 'RC scripted reply: 啥情况?']);
+  await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'followups-answered-after-stop.png') });
+  report.checks.push('Native background delivery stays in timeline order on reopen and two queued receipts each receive one reply after stopping the preceding stream.');
+}
+
 export async function checkNativeBotWork({ page, model, until, report, bot, home, captureDirectory }) {
   await selectBotByName(page, 'project-002');
   const composer = tray(page);

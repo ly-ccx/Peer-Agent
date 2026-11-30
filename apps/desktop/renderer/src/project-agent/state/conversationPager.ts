@@ -37,7 +37,9 @@ export function createConversationPager({ read, publish }: {
     // Resume bounded catch-up without publishing a false gap or restarting from the tail.
     const resumed = !before && bridge !== null;
     const work = !before ? bridge : null;
-    const known = work?.known ?? new Set(messages.filter(message => message.createdAt).map(message => message.id));
+    // The Host attaches process records to their public messages. They can
+    // recur on different pages, so only public rows prove cursor overlap.
+    const known = work?.known ?? new Set(messages.filter(message => message.createdAt && message.kind !== 'agent_turn').map(message => message.id));
     const previousById = new Map(messages.map(message => [message.id, message]));
     let fetched: BotChatMessage[] = work?.fetched ?? [];
     let next = work?.next ?? before;

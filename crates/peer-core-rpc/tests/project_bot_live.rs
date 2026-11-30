@@ -840,6 +840,157 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
 }
 
 #[tokio::test]
+async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
+    for stop in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (requested, first_request) = tokio::sync::oneshot::channel();
+        let mock = tokio::spawn(async move {
+            let user_messages = |request: String| {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .filter_map(|message| message["content"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            let (mut first, _) = listener.accept().await.unwrap();
+            let head = user_messages(read_http_request(&mut first).await);
+            assert_eq!(head.last().map(String::as_str), Some("Start a task"));
+            assert!(
+                !head
+                    .iter()
+                    .any(|message| message == "?" || message == "啥情况?")
+            );
+            requested.send(()).unwrap();
+            if stop {
+                let _ = first.read(&mut [0_u8; 1]).await;
+            } else {
+                let body = r#"{"error":{"message":"Rejected only the first input"}}"#;
+                first.write_all(format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+            drop(first);
+            for (input, reply) in [
+                ("?", "First follow-up answered"),
+                ("啥情况?", "Second follow-up answered"),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let history = user_messages(read_http_request(&mut stream).await);
+                assert_eq!(history.last().map(String::as_str), Some(input));
+                if input == "?" {
+                    assert!(!history.iter().any(|message| message == "啥情况?"));
+                }
+                write_sse_reply(&mut stream, &sse_text_response(reply)).await;
+            }
+        });
+        let home = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let (mut client, server) =
+            spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+        client
+            .call("project.bot.hostConfigure", json!({"enabled": false}))
+            .await;
+        let created = client
+            .call(
+                "project.bot.create",
+                json!({
+                    "path": workspace.path(), "name": "Queue Bot", "startFamiliarize": false
+                }),
+            )
+            .await;
+        let ws = created["profile"]["workspaceId"].as_str().unwrap();
+        for (id, text) in [
+            ("head", "Start a task"),
+            ("first-followup", "?"),
+            ("second-followup", "啥情况?"),
+        ] {
+            let result = client
+                .call(
+                    "project.bot.submitInput",
+                    json!({
+                        "workspaceId": ws, "inputId": id, "text": text
+                    }),
+                )
+                .await;
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        client
+            .call(
+                "project.bot.hostConfigure",
+                json!({
+                    "enabled": true, "heartbeatIntervalMs": 60_000
+                }),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), first_request)
+            .await
+            .unwrap()
+            .unwrap();
+        if stop {
+            let activity = client
+                .wait_for_notification(Duration::from_secs(5), "active head", |n| {
+                    n["method"] == "project.bot.activity"
+                        && n["params"]["activity"]["replyTo"] == json!(["input-head"])
+                })
+                .await;
+            let result = client
+                .call(
+                    "project.bot.stopResponse",
+                    json!({
+                        "workspaceId": ws, "turnId": activity["params"]["activity"]["turnId"]
+                    }),
+                )
+                .await;
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        let messages = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let page = client
+                    .call("project.bot.readConversation", json!({"workspaceId": ws}))
+                    .await;
+                // A read can see a transient conversation commit in progress.
+                // The regression requires two durable replies within one wake.
+                if let Some(messages) = page["messages"].as_array()
+                    && messages
+                        .iter()
+                        .filter(|m| m["kind"] == "agent_reply")
+                        .count()
+                        >= 2
+                {
+                    break messages.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("settling the head must immediately dispatch already-delivered follow-ups");
+        let replies: Vec<_> = messages
+            .iter()
+            .filter(|m| m["kind"] == "agent_reply")
+            .collect();
+        assert_eq!(replies[0]["replyTo"], json!(["input-first-followup"]));
+        assert_eq!(replies[1]["replyTo"], json!(["input-second-followup"]));
+        let card = if stop {
+            "agent_stopped"
+        } else {
+            "agent_unavailable"
+        };
+        assert_eq!(messages.iter().filter(|m| m["card"] == card).count(), 1);
+        mock.await.unwrap();
+        client.shutdown(server).await;
+    }
+}
+
+#[tokio::test]
 async fn stop_response_aborts_slow_turn_and_retry_completes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

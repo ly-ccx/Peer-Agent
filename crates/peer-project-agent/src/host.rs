@@ -17,7 +17,7 @@ use crate::{
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
     get_session_projected, handoff_question_id, is_handoff_conflict, now_iso, parse_iso_ms,
     project_completion_review_for_plan,
-    runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnEndKind},
+    runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnAdmission, TurnEndKind},
     task_result_references,
 };
 use peer_protocol::interactive_result::{
@@ -110,6 +110,8 @@ pub struct ForegroundTickReport {
     pub promoted_session_ids: Vec<String>,
     pub wake_turns_run: usize,
     pub last_turn: Option<AgentTurnOutcome>,
+    /// The foreground slice settled its interrupted input and needs a fresh stop token.
+    pub continue_user_inputs: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,6 +599,7 @@ impl NativeProjectHost {
             promoted_session_ids: Vec::new(),
             wake_turns_run: 0,
             last_turn: None,
+            continue_user_inputs: false,
         };
         let profile = self
             .profiles
@@ -650,15 +653,30 @@ impl NativeProjectHost {
 
         // Step 2: Run main Bot turn for each pending user input (user input priority).
         let has_newly_consumed = !consumed.consumed.is_empty();
-        if has_newly_consumed {
+        let mut pending = consumed.pending_execution;
+        // Closing a turn and advancing the execution cursor are separate durable writes.
+        // On restart, or on a new send after a failed turn, reconcile already-delivered
+        // inputs against their terminal records before any provider or tool can run.
+        let mut recovered = false;
+        if pending.len() > consumed.consumed.len() {
+            let settled =
+                self.settled_user_inputs(workspace_id, &conv_id, &pending, None, false)?;
+            if !settled.is_empty() {
+                pending = self
+                    .inputs
+                    .mark_executed(workspace_id, &settled, &[], true)?;
+                recovered = true;
+            }
+        }
+        if has_newly_consumed || recovered {
             self.clear_failure_hold(workspace_id);
         }
         if self.is_wake_held(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
-            && !consumed.pending_execution.is_empty()
+            && !pending.is_empty()
         {
             return Ok(Some((conv_id, ws_path, report, true)));
         }
-        for (idx, input) in consumed.pending_execution.iter().enumerate() {
+        for (idx, input) in pending.iter().enumerate() {
             if cancel.is_cancelled()
                 && !self
                     .runner
@@ -688,11 +706,18 @@ impl NativeProjectHost {
                     wake_events: &[],
                     worker_model_selection: worker_model_selection.clone(),
                     holds_lease: true,
-                    manual_trial: is_newly_consumed || (has_newly_consumed && idx == 0),
+                    manual_trial: is_newly_consumed
+                        || retry_turn.is_some()
+                        || recovered && idx == 0
+                        || report.continue_user_inputs,
                 },
                 model,
                 verifier_model,
-                retry_turn.as_deref(),
+                TurnAdmission {
+                    retry_turn: retry_turn.as_deref(),
+                    deferred_user_inputs: &pending[idx + 1..],
+                    ..Default::default()
+                },
                 cancel,
             ))
             .await?;
@@ -715,7 +740,21 @@ impl NativeProjectHost {
                     | crate::runner::TurnEndKind::UserStopped
                     | crate::runner::TurnEndKind::Yielded
             );
-            if should_mark_executed {
+            let failed_with_followup = !should_mark_executed
+                && !matches!(outcome.end, crate::runner::TurnEndKind::Yielded)
+                && (idx + 1 < pending.len()
+                    || !self.inputs.list_unconsumed_meta(workspace_id)?.is_empty());
+            let settled_failure = failed_with_followup
+                && !self
+                    .settled_user_inputs(
+                        workspace_id,
+                        &conv_id,
+                        std::slice::from_ref(input),
+                        Some(&outcome.turn_id),
+                        true,
+                    )?
+                    .is_empty();
+            if should_mark_executed || settled_failure {
                 self.inputs.mark_executed(
                     workspace_id,
                     std::slice::from_ref(&input.input_id),
@@ -723,8 +762,18 @@ impl NativeProjectHost {
                     true,
                 )?;
             }
+            report.continue_user_inputs = false;
+            if (settled_failure || matches!(outcome.end, crate::runner::TurnEndKind::UserStopped))
+                && self.inputs.has_pending(workspace_id)
+            {
+                // Hold protects background wakes and repeated attempts. The successor
+                // is a separate user input and can make its own trial.
+                self.clear_failure_hold(workspace_id);
+                report.continue_user_inputs = true;
+            }
             report.last_turn = Some(outcome);
-            if stop_tick {
+            if stop_tick && !(settled_failure && idx + 1 < pending.len() && !cancel.is_cancelled())
+            {
                 return Ok(Some((conv_id, ws_path, report, true)));
             }
         }
@@ -736,6 +785,80 @@ impl NativeProjectHost {
         }
 
         Ok(Some((conv_id, ws_path, report, false)))
+    }
+
+    /// Use records scoped to user attempts. A stopped input is terminal even when
+    /// alone; a failed input remains retryable, and only yields its queue slot
+    /// when another input follows it. Explicit retries keep their own admission.
+    fn settled_user_inputs(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+        pending: &[ProjectInput],
+        current_turn: Option<&str>,
+        has_unconsumed_successor: bool,
+    ) -> Result<Vec<String>, ProjectError> {
+        let messages =
+            crate::read_full_conversation_messages(&self.conversations, conversation_id)?;
+        let failures: HashSet<_> = messages
+            .iter()
+            .filter(|msg| msg["kind"] == "system_card" && msg["card"] == "agent_unavailable")
+            .filter_map(|msg| msg["turnId"].as_str())
+            .collect();
+        let mut latest = HashMap::new();
+        for message in messages.iter().rev() {
+            let Some(turn) = message["turnId"]
+                .as_str()
+                .or_else(|| message["id"].as_str())
+            else {
+                continue;
+            };
+            if current_turn.is_some_and(|id| id != turn) {
+                continue;
+            }
+            let status = if message["kind"] == "agent_turn" && message["turnKind"] == "user" {
+                message["meta"]["diagnosticTiming"]["outcome"].as_str()
+            } else if message["kind"] == "system_card" && message["card"] == "agent_stopped" {
+                Some("stopped")
+            } else if message["kind"] == "system_card"
+                && message["turnKind"] == "user"
+                && message["card"] == "agent_unavailable"
+            {
+                Some("error")
+            } else {
+                continue;
+            };
+            // A host-level setup failure may be reported against an entire batch.
+            // It is not evidence that any one input ran to completion.
+            if let Some(anchors) = message["replyTo"].as_array()
+                && let [anchor] = anchors.as_slice()
+                && let Some(anchor) = anchor.as_str()
+            {
+                latest.entry(anchor).or_insert((turn, status));
+            }
+        }
+        let mut settled = Vec::new();
+        for (idx, item) in pending.iter().enumerate() {
+            let anchor = format!("input-{}", item.input_id);
+            let Some((turn, status)) = latest.get(anchor.as_str()) else {
+                continue;
+            };
+            let has_successor = idx + 1 < pending.len() || has_unconsumed_successor;
+            if current_turn.is_none()
+                && self
+                    .inputs
+                    .explicit_retry_turn(workspace_id, &item.input_id)?
+                    .is_some()
+            {
+                continue;
+            }
+            if *status == Some("stopped")
+                || (*status == Some("error") && has_successor && failures.contains(turn))
+            {
+                settled.push(item.input_id.clone());
+            }
+        }
+        Ok(settled)
     }
 
     /// Preempt any in-flight background `wake` turn for `workspace_id` so fresh user input
@@ -1090,7 +1213,7 @@ impl NativeProjectHost {
         if self.inputs.has_pending(workspace_id) || cancel.is_cancelled() {
             return Ok(None);
         }
-        let outcome = Box::pin(self.runner.run_turn_with_preempt(
+        let outcome = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -1104,9 +1227,12 @@ impl NativeProjectHost {
             },
             model,
             verifier_model,
-            retry_turn,
+            TurnAdmission {
+                retry_turn,
+                preempted: Some(&preempted),
+                ..Default::default()
+            },
             &wake_cancel,
-            Some(&preempted),
         ))
         .await?;
         if !self.holds_lease_generation(workspace_id, &epoch) {
@@ -1198,6 +1324,7 @@ impl NativeProjectHost {
                 promoted_session_ids: Vec::new(),
                 wake_turns_run: 0,
                 last_turn: None,
+                continue_user_inputs: false,
             });
         };
         if stopped {
@@ -1828,7 +1955,33 @@ impl NativeProjectHost {
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
                             "inputs" => {
-                                let _ = self.inputs.has_pending(workspace_id);
+                                if let Some(conv_id) = conv_id_opt
+                                    .as_deref()
+                                    .filter(|_| self.inputs.has_pending(workspace_id))
+                                {
+                                    let pending =
+                                        self.inputs.mark_executed(workspace_id, &[], &[], true)?;
+                                    // A standalone stopped input settles even when no
+                                    // model can load. The foreground phase reconciles a
+                                    // backlog and grants its next input a fresh trial.
+                                    if pending.len() == 1 {
+                                        let settled = self.settled_user_inputs(
+                                            workspace_id,
+                                            conv_id,
+                                            &pending,
+                                            None,
+                                            false,
+                                        )?;
+                                        if !settled.is_empty() {
+                                            self.inputs.mark_executed(
+                                                workspace_id,
+                                                &settled,
+                                                &[],
+                                                true,
+                                            )?;
+                                        }
+                                    }
+                                }
                             }
                             "inbox" => {
                                 let _ = self.inbox.read_cursor(workspace_id);

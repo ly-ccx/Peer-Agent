@@ -882,27 +882,16 @@ impl ProjectHostRuntime {
 
     async fn pump_workspace(self: &Arc<Self>, workspace_id: &str) {
         loop {
-            let take_next = self
-                .pending_wakes
-                .lock()
-                .map(|mut g| g.remove(workspace_id))
-                .unwrap_or(false);
-            if !take_next || !self.is_enabled() {
-                break;
+            {
+                let mut pending = self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner());
+                if !pending.remove(workspace_id) || !self.is_enabled() {
+                    // Relinquish ownership atomically with observing the empty mailbox.
+                    let mut active = self.active_wakes.lock().unwrap_or_else(|e| e.into_inner());
+                    active.remove(workspace_id);
+                    return;
+                }
             }
             self.run_single_tick(workspace_id).await;
-        }
-        if let Ok(mut active) = self.active_wakes.lock() {
-            active.remove(workspace_id);
-        }
-        // Check if another wake arrived right between loop exit and removal
-        let missed = self
-            .pending_wakes
-            .lock()
-            .map(|g| g.contains(workspace_id))
-            .unwrap_or(false);
-        if missed && self.is_enabled() && !self.is_paused_after_failure(workspace_id) {
-            self.wake_workspace(workspace_id);
         }
     }
 
@@ -1089,7 +1078,7 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
-                if ended_in_failure && !delivery_retry_scheduled {
+                if ended_in_failure && !delivery_retry_scheduled && !report.continue_user_inputs {
                     let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
                         paused.insert(workspace_id.to_owned(), cursor);
@@ -1102,6 +1091,9 @@ impl ProjectHostRuntime {
                     && report.last_turn.is_some()
                     && self.host.failure_hold(workspace_id).is_none()
                 {
+                    self.wake_workspace(workspace_id);
+                }
+                if report.continue_user_inputs {
                     self.wake_workspace(workspace_id);
                 }
                 if !report.promoted_session_ids.is_empty() {
