@@ -26,10 +26,15 @@ test('production panel: theme matrix and modal/non-modal keyboard boundaries', {
     await page.waitForTimeout(250);
     const m = await panel.evaluate((el) => {
       const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-      return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, radius: s.borderRadius,
+      const probe = document.createElement('span');
+      probe.style.borderRadius = 'var(--ui-radius-modal)';
+      el.append(probe);
+      const expectedRadius = getComputedStyle(probe).borderRadius;
+      probe.remove();
+      return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, radius: s.borderRadius, expectedRadius,
         overflow: el.scrollWidth - el.clientWidth, modal: el.getAttribute('aria-modal'), background: s.backgroundColor };
     });
-    assert.equal(m.radius, '16px');
+    assert.equal(m.radius, m.expectedRadius);
     assert.equal(m.modal, null);
     assert.ok(m.x >= 11 && m.y >= 11 && m.right <= (await page.evaluate(() => innerWidth)) - 11, JSON.stringify(m));
     assert.ok(m.overflow <= 1, JSON.stringify(m));
@@ -43,7 +48,7 @@ test('production panel: theme matrix and modal/non-modal keyboard boundaries', {
     await page.locator('.background-run-row').click();
     assert.equal(await panel.locator('details[open]').count(), 0);
     await capture(`${theme}-details`);
-    await panel.getByRole('button', { name: '‹ 后台运行', exact: true }).click();
+    await panel.getByRole('button', { name: '后台运行', exact: true }).click();
     assert.equal(await page.evaluate(() => document.activeElement.dataset.runId), 'visual-only', 'return restores row focus');
     await page.keyboard.press('Enter');
     await panel.locator('.background-run-detail').waitFor();
@@ -64,7 +69,7 @@ test('production panel: theme matrix and modal/non-modal keyboard boundaries', {
   assert.ok(previousScroll > 0, 'fixture exercises a nonzero list offset');
   await deepRow.click();
   await panel.getByRole('button', { name: '停止…', exact: true }).click();
-  await panel.getByRole('button', { name: '‹ 后台运行', exact: true }).click();
+  await panel.getByRole('button', { name: '后台运行', exact: true }).click();
   assert.equal(await panel.locator('.background-run-confirm').count(), 0, 'return dismisses only local confirmation');
   assert.equal(await panel.evaluate((el) => el.scrollTop), previousScroll);
   assert.equal(await page.evaluate(() => document.activeElement.dataset.runId), 'run-25');
