@@ -28,6 +28,7 @@ export interface SidebarTaskEntry {
   readonly endedAt?: string;
   readonly followUp?: FollowUpProjection;
   readonly verificationActive?: boolean;
+  readonly blockedReason?: DrawerSession['blockedReason'];
   readonly phaseLabel?: string;
   readonly anchorMessageId?: string;
   readonly planId?: string;
@@ -206,6 +207,7 @@ function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
     followUp: session.followUp,
     verificationActive: session.verificationActive,
+    blockedReason: session.blockedReason,
     phaseLabel: session.statusLabel,
     anchorMessageId: session.anchorMessageId || undefined,
     planId: session.planId,

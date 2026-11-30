@@ -3,9 +3,11 @@
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
+import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
+import { readCoordinationDecision, readParentCoordinationWait, type ParentCoordinationWait } from '../coordination/coordinationProjection.ts';
 
 export const DRAWER_WIDTH = 380;
 export const DRAWER_PUSH_MIN_WIDTH = 960;
@@ -52,6 +54,8 @@ export interface DrawerSession {
   readonly verificationActive?: boolean;
   readonly verificationProgress?: VerificationProgress;
   readonly coordination?: CoordinationSessionFacts;
+  readonly coordinationDecision?: CoordinationDecisionCard;
+  readonly blockedReason?: ParentCoordinationWait;
   readonly withdrawalUnknownCallIds?: readonly string[];
   readonly sessionId: string;
   readonly title: string;
@@ -227,12 +231,12 @@ export function groupDrawerSessions(sessions: readonly DrawerSession[]): Record<
   for (const session of sessions) {
     // The audit index is not a user-facing list. Retired follow-up simply leaves the drawer.
     if (session.followUp?.reason === 'obligation_indexed') continue;
-    groups[taskGroup(session.status, session.followUp)].push(session);
+    groups[session.coordinationDecision ? 'needsYou' : session.blockedReason ? 'running' : taskGroup(session.status, session.followUp)].push(session);
   }
   return groups;
 }
 
-export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive'> & { readonly status: string | null };
+export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason'> & { readonly status: string | null };
 
 export function isVerificationFailed(session: TaskStatusFacts): boolean {
   return session.status === 'result_ready' && session.followUp?.reason === 'verification_failed';
@@ -253,8 +257,10 @@ export function isTaskStatusSpinning(session: TaskStatusFacts): boolean {
   return isActivelyVerifying(session) || session.status === 'starting' || session.status === 'running' || session.status === 'queued';
 }
 
-export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't'>,
+export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
   fallback = session.statusLabel || session.status): string {
+  if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
+  if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
   if (isVerificationFailed(session)) return i18n.t('projectAgent.chat.work.verificationFailed');
   if (isAwaitingBotReport(session)) return i18n.t('projectAgent.chat.work.awaitingReport');
@@ -358,6 +364,8 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ...(typeof record.verificationActive === 'boolean' ? { verificationActive: record.verificationActive } : {}),
     ...(validProgress ? { verificationProgress: progress } : {}),
     ...(readFollowUpProjection(record.followUp) ? { followUp: readFollowUpProjection(record.followUp) } : {}),
+    ...(record.status === 'waiting_user' ? { coordinationDecision: readCoordinationDecision(record.coordinationDecision) } : {}),
+    ...(record.status === 'waiting_agent' ? { blockedReason: readParentCoordinationWait(record.blockedReason) } : {}),
     ...(readCoordination(record.coordination) ? {coordination:readCoordination(record.coordination)} : {}),
     ...(withdrawalUnknownCallIds.length ? { withdrawalUnknownCallIds } : {}),
     title: readString(record.title) || sessionId,

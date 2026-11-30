@@ -29,6 +29,8 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
     readEvidence: assertFunction(projectAgent?.readEvidence, 'projectAgent.readEvidence'),
     listSessions: assertFunction(projectAgent?.listSessions, 'projectAgent.listSessions'),
     getSession: assertFunction(projectAgent?.getSession, 'projectAgent.getSession'),
+    readCoordinationLog: assertFunction(projectAgent?.readCoordinationLog, 'projectAgent.readCoordinationLog'),
+    submitCoordinationDecision: assertFunction(projectAgent?.submitCoordinationDecision, 'projectAgent.submitCoordinationDecision'),
     cancelSession: assertFunction(projectAgent?.cancelSession, 'projectAgent.cancelSession'),
     listObligationGrants: assertFunction(projectAgent?.listObligationGrants, 'projectAgent.listObligationGrants'),
     decideObligation: assertFunction(projectAgent?.decideObligation, 'projectAgent.decideObligation'),
@@ -81,6 +83,8 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       }
       ipc.handle('project-agent:list-sessions', (_event, payload) => ports.listSessions(payload));
       ipc.handle('project-agent:get-session', (_event, payload) => ports.getSession(payload));
+      ipc.handle('project-agent:read-coordination-log', (_event, payload) => ports.readCoordinationLog(payload));
+      ipc.handle('project-agent:submit-coordination-decision', (_event, payload) => ports.submitCoordinationDecision(payload));
       ipc.handle('project-agent:cancel-session', (_event, payload) => ports.cancelSession(payload));
       ipc.handle('project-agent:list-obligation-grants', (_event, payload) => ports.listObligationGrants(payload));
       ipc.handle('project-agent:decide-obligation', (_event, payload) => ports.decideObligation(payload));

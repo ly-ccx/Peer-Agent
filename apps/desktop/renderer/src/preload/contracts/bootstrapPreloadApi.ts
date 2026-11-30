@@ -1,6 +1,10 @@
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
 import type {
   CapabilityManifest,
+  CoordinationLogPage,
+  CoordinationLogQuery,
+  SubmitCoordinationDecision,
+  UserDecisionReceipt,
   ProjectAgentActivity,
   ProjectAgentEvidenceReadRequest,
   ProjectAgentEvidenceReadResult,
@@ -471,6 +475,11 @@ export interface DeveloperDiagnosticsView {
   readonly dataHome?: string;
   readonly isDev?: boolean;
 }
+
+// Actor attribution is supplied by the desktop host, after crossing the trusted IPC boundary.
+type WithoutActor<T> = T extends unknown ? Omit<T, 'actorRef'> : never;
+export type DesktopCoordinationDecision = WithoutActor<SubmitCoordinationDecision>;
+type CoordinationFailure = { ok: false; code: string };
 
 export interface BootstrapPreloadApi {
   readonly interactiveResults?: import('@peer-agent/protocol').InteractiveResultsApi;
@@ -1113,6 +1122,8 @@ export interface BootstrapPreloadApi {
   readonly projectAgentReadEvidence: (params: ProjectAgentEvidenceReadRequest) => Promise<ProjectAgentEvidenceReadResult>;
   readonly projectAgentListSessions: (params?: { workspaceId?: string; status?: string; scope?: 'all' | 'active' | 'history'; category?: 'all' | 'settled' | 'canceled' | 'failed'; query?: string; cursor?: string; limit?: number }) => Promise<{ ok: boolean; code?: string; sessions?: readonly unknown[]; totalCount?: number; nextCursor?: string | null }>;
   readonly projectAgentGetSession: (params: { sessionId: string; detail?: 'report' }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
+  readonly projectAgentReadCoordinationLog: (params: CoordinationLogQuery) => Promise<CoordinationLogPage | CoordinationFailure>;
+  readonly projectAgentSubmitCoordinationDecision: (params: DesktopCoordinationDecision) => Promise<{ ok: true; receipt: UserDecisionReceipt } | CoordinationFailure>;
   readonly projectAgentCancelSession: (params: { sessionId: string; workspaceId?: string; reason?: string }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
   readonly projectAgentListObligationGrants: (params: { workspaceId: string; parentConversationId?: string }) => Promise<{ ok: boolean; code?: string; grants?: readonly { grantId: string; status: string; items: readonly { sessionId: string; title?: string; displayTitle?: string | null; shortId?: string | null; gaps?: readonly string[]; actions?: readonly string[] }[] }[]; writer?: { ok: boolean; code?: string | null; check?: string | null; seal?: string | null; change?: string | null; file?: string | null } }>;
   readonly projectAgentDecideObligation: (params: { workspaceId: string; grantId: string; decision: 'confirm' | 'revoke'; parentConversationId?: string }) => Promise<{ ok: boolean; code?: string; error?: string; legacy?: { check?: string | null; seal?: string | null; change?: string | null; file?: string | null } }>;

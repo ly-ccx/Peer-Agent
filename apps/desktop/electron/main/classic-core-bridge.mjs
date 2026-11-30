@@ -1,3 +1,4 @@
+import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
 import { runInteractiveValidation } from '@peer-agent/runtime-node/interactive-results';
 import {
@@ -1292,6 +1293,22 @@ export function createClassicCoreBridge({
     return requireClient().request('project.bot.getSession', params || {});
   }
 
+  function coordinationRequest(method, params) {
+    const client = activeClient();
+    if (client?.status?.().projectSessionCoordinationVersion !== PARENT_COORDINATION_VERSION) {
+      return { ok: false, code: 'coordination_unavailable' };
+    }
+    return client.request(method, params).catch(() => ({ ok: false, code: 'coordination_unavailable' }));
+  }
+
+  function projectSessionCoordinationLog(params) {
+    return coordinationRequest('project.session.coordination_log', params);
+  }
+
+  function projectSessionSubmitCoordinationDecision(params) {
+    return coordinationRequest('project.session.submit_coordination_decision', params);
+  }
+
   function configureProjectBotHost(params = {}) {
     const mySeq = ++botHostConfigureSeq;
     projectBotHostDesiredEnabled = params?.enabled === true;
@@ -1538,6 +1555,8 @@ export function createClassicCoreBridge({
     projectBotReadConversation,
     projectBotListSessions,
     projectBotGetSession,
+    projectSessionCoordinationLog,
+    projectSessionSubmitCoordinationDecision,
     configureProjectBotHost,
     projectBotHostStatus,
     projectBotCreate,

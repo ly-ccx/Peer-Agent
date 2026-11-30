@@ -181,6 +181,7 @@ export function createPeerCoreClient(options = {}) {
   let serverVersion = null;
   let memoryWriterGuard = null;
   let registeredExternalCapabilities = [];
+  let projectSessionCoordinationVersion;
   let restartCount = 0;
   let exitWaiters = [];
   let healthProbeGeneration = null;
@@ -591,6 +592,7 @@ export function createPeerCoreClient(options = {}) {
       checkInitializedWriter(initResult);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? spawned.pid ?? null;
+      projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;
       registeredExternalCapabilities = Array.isArray(initResult?.capabilities?.registeredExternalCapabilities)
         ? [...initResult.capabilities.registeredExternalCapabilities]
         : [];
@@ -677,6 +679,7 @@ export function createPeerCoreClient(options = {}) {
       checkInitializedWriter(initResult);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? descriptor.pid ?? null;
+      projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;
       registeredExternalCapabilities = Array.isArray(initResult?.capabilities?.registeredExternalCapabilities)
         ? [...initResult.capabilities.registeredExternalCapabilities]
         : [];
@@ -877,7 +880,10 @@ export function createPeerCoreClient(options = {}) {
         server: { name: 'peer-core', version: serverVersion },
         pid: activePid,
         memoryWriterGuard,
-        capabilities: { registeredExternalCapabilities: [...registeredExternalCapabilities] },
+        capabilities: {
+          registeredExternalCapabilities: [...registeredExternalCapabilities],
+          ...(projectSessionCoordinationVersion === undefined ? {} : { projectSessionCoordinationVersion }),
+        },
       };
     }
     if (startPromise) return startPromise;
@@ -959,6 +965,7 @@ export function createPeerCoreClient(options = {}) {
       serverVersion,
       restartCount,
       registeredExternalCapabilities: [...registeredExternalCapabilities],
+      projectSessionCoordinationVersion: state === 'ready' ? projectSessionCoordinationVersion : undefined,
     };
   }
 

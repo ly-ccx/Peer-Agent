@@ -27,6 +27,8 @@ const CHANNELS = [
   'project-agent:read-evidence',
   'project-agent:list-sessions',
   'project-agent:get-session',
+  'project-agent:read-coordination-log',
+  'project-agent:submit-coordination-decision',
   'project-agent:cancel-session',
   'project-agent:list-obligation-grants',
   'project-agent:decide-obligation',
@@ -77,6 +79,8 @@ function harness() {
       readEvidence: port('read-evidence'),
       listSessions: port('list-sessions'),
       getSession: port('get-session'),
+      readCoordinationLog: port('read-coordination-log'),
+      submitCoordinationDecision: port('submit-coordination-decision'),
       cancelSession: port('cancel-session'),
       listObligationGrants: port('list-obligation-grants'),
       decideObligation: port('decide-obligation'),
@@ -195,4 +199,65 @@ test('证据正文只经 read-evidence 通道从 main 读出', async () => {
   const stdout = await handlers.get('project-agent:read-evidence')({}, { evidenceRef: 'local-shell-artifact://task/stdout' });
   assert.equal(stdout.ok, true);
   assert.equal(stdout.evidenceRef, 'local-shell-artifact://task/stdout');
+});
+
+test('coordination IPC validates scope, pagination and action unions before forwarding to Core', async () => {
+  const calls = [];
+  const changed = [];
+  const scheduled = [];
+  let answer = { ok: false, code: 'coordination_sensitive_payload' };
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      projectSessionCoordinationLog: query => {
+        calls.push(query);
+        return query.beforeCursor ? { ok: false, code: 'coordination_cursor_invalid' }
+          : { items: [], highWatermark: '18446744073709551615' };
+      },
+      projectSessionSubmitCoordinationDecision: input => {
+        calls.push(input);
+        return answer;
+      },
+    },
+    schedule: (callback) => scheduled.push(callback),
+    broadcast: (channel, event) => changed.push([channel, event]),
+  });
+  const handles = new Map();
+  const [reg] = createProjectAgentIpcRegistrations({ projectAgent: service });
+  reg.register({ handle: (channel, handler) => handles.set(channel, handler) });
+  const log = (payload) => handles.get('project-agent:read-coordination-log')({}, payload);
+  const submit = (payload) => handles.get('project-agent:submit-coordination-decision')({}, payload);
+
+  const workspaceId = 'workspace';
+  const query = { workspaceId, sessionId: 'sid', followUpEpoch: 0 };
+  const base = { workspaceId, requestId: 'request', inputId: 'new-input', expectedRevision: 2 };
+  for (const invalid of [null, [], { workspaceId }, { ...query, matterId: 'matter' },
+    { workspaceId, matterId: 'matter', followUpEpoch: 0 }, { ...query, limit: 0 }, { ...query, limit: 51 },
+    { ...query, followUpEpoch: -1 }, { ...query, workspaceId: '../escape' }, { ...query, cursor: 'bad' }]) {
+    assert.deepEqual(await log(invalid), { ok: false, code: 'coordination_query_invalid' });
+  }
+  for (const invalid of [null, { ...base, actionKind: 'free_text', freeText: 'text' },
+    { ...base, actionKind: 'cancel', chosenOptionId: 'one' },
+    { ...base, actionKind: 'answer', chosenOptionId: 'one', freeText: 'text' },
+    { ...base, actionKind: 'answer' }, { ...base, actionKind: 'cancel', actorRef: 'forged-actor' },
+    { ...base, actionKind: 'cancel', expectedRevision: Number.MAX_SAFE_INTEGER + 1 }]) {
+    assert.deepEqual(await submit(invalid), { ok: false, code: 'coordination_decision_invalid' });
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await log(query), { items: [], highWatermark: '18446744073709551615' });
+  assert.deepEqual(await log({ workspaceId, matterId: 'matter', beforeCursor: 'expired', limit: 20 }),
+    { ok: false, code: 'coordination_cursor_invalid' });
+
+  const freeText = { ...base, actionKind: 'answer', freeText: 'Synthetic sensitive reply' };
+  assert.deepEqual(await submit(freeText), answer);
+  assert.deepEqual(calls.at(-1), { ...freeText, actorRef: 'user:desktop' });
+  assert.deepEqual(scheduled, []);
+  answer = { ok: false, code: 'coordination_request_stale' };
+  assert.deepEqual(await submit({ ...base, actionKind: 'answer', chosenOptionId: 'one' }), answer);
+  answer = { ok: true, receipt: { requestId: base.requestId, inputId: base.inputId, actionKind: 'cancel' } };
+  assert.deepEqual(await submit({ ...base, actionKind: 'cancel' }), answer);
+  assert.deepEqual(calls.at(-1), { ...base, actionKind: 'cancel', actorRef: 'user:desktop' });
+  scheduled.shift()();
+  assert.deepEqual(changed, [['project-agent:changed', { workspaceIds: [workspaceId] }]]);
 });

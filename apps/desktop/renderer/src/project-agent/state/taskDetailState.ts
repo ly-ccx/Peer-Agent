@@ -30,6 +30,8 @@ export function mergeTaskDetail(selected: DrawerSession | null, detail: DrawerSe
   return { ...detail, ...selected, summary: detail.summary,
     deliveryBinding: selected.deliveryBinding ?? (current ? detail.deliveryBinding : undefined),
     modelLabel: model.modelLabel, modelProviderId: model.modelProviderId, modelId: model.modelId, modelEffort: model.modelEffort,
+    coordinationDecision: selected.coordinationDecision,
+    blockedReason: selected.blockedReason,
     verificationActive: selected.verificationActive,
     verificationProgress: selected.verificationProgress ?? (current && isActivelyVerifying(selected) ? detail.verificationProgress : undefined),
     workerOutput: detail.workerOutput ?? selected.workerOutput,
@@ -45,13 +47,16 @@ export function taskWorkspaceSession(live: DrawerSession | null, report: TaskRep
   if (!merged) return null;
   if (live && !sessionsAvailable) return {
     ...merged, status: 'unavailable', statusLabel: i18n.t('projectAgent.chat.work.unavailable'), cancelable: false, verification: undefined,
+    coordinationDecision: undefined, blockedReason: undefined,
   };
   const verification = report.state === 'ready' && !['queued', 'starting', 'running', 'verifying', 'awaiting_approval'].includes(merged.status)
     ? merged.verification : undefined;
   const status = WORK_SESSION_STATUSES.find(value => value === merged.status);
   const statusLabel = merged.statusLabel || (status ? i18n.t(status === 'waiting_user' ? 'projectAgent.chat.work.waiting'
     : status === 'result_ready' ? 'projectAgent.chat.work.resultReady' : `projectAgent.chat.sessionState.${status}`) : merged.status);
-  return { ...merged, statusLabel, verification };
+  return { ...merged, statusLabel, verification,
+    coordinationDecision: live || report.state === 'ready' ? merged.coordinationDecision : undefined,
+  };
 }
 
 /** Current host blockers outrank a historical bot note; task instructions are never progress. */

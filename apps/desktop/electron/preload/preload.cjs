@@ -288,6 +288,8 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGitCreateBranch: (params) => ipcRenderer.invoke('project-agent:git-create-branch', params),
   projectAgentListSessions: (params) => ipcRenderer.invoke('project-agent:list-sessions', params),
   projectAgentGetSession: (params) => ipcRenderer.invoke('project-agent:get-session', params),
+  projectAgentReadCoordinationLog: (params) => ipcRenderer.invoke('project-agent:read-coordination-log', params),
+  projectAgentSubmitCoordinationDecision: (params) => ipcRenderer.invoke('project-agent:submit-coordination-decision', params),
   projectAgentCancelSession: (params) => ipcRenderer.invoke('project-agent:cancel-session', params),
   projectAgentListObligationGrants: (params) => ipcRenderer.invoke('project-agent:list-obligation-grants', params),
   projectAgentDecideObligation: (params) => ipcRenderer.invoke('project-agent:decide-obligation', params),

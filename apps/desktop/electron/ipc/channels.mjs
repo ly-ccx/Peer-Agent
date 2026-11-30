@@ -312,6 +312,8 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:diagnostics',
   'project-agent:get',
   'project-agent:get-session',
+  'project-agent:read-coordination-log',
+  'project-agent:submit-coordination-decision',
   'project-agent:list',
   'project-agent:list-attention',
   'project-agent:list-approvals',

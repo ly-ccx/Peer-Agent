@@ -890,12 +890,12 @@ export function BotListShell({
                     <PeerIcon name="settings" size={16} strokeWidth={1.75} />
                   </button>
                   <BotResourceButton isZh={isZh} />
-                  <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
                 </>
               )}
+              <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
             </header>
             <BotDocumentPreview key={opened.workspaceId} workspaceId={opened.workspaceId} i18n={i18n}>
-              <div className="bot-main-stage-convo" hidden={Boolean(activeTaskSessionId)}>
+              <div className="bot-main-stage-convo">
                 <BotConversation
                   workIndex={work.index}
                   onRefreshWork={work.reload}
@@ -936,35 +936,35 @@ export function BotListShell({
                   }}
                   focusMessageId={focusTarget?.workspaceId === opened.workspaceId ? focusTarget.messageId : null}
                   focusRequestId={focusTarget?.workspaceId === opened.workspaceId ? focusTarget.requestId : 0}
+                  taskWorkspace={activeTaskSessionId ? (
+                    <TaskWorkspaceView
+                      key={`${opened.workspaceId}:${activeTaskSessionId}`}
+                      workspaceId={opened.workspaceId}
+                      workspacePath={openedWorkspacePath}
+                      profile={opened.profile}
+                      sessionId={activeTaskSessionId}
+                      session={activeTaskSession}
+                      title={activeTaskTitle}
+                      titleId={taskTitleId}
+                      taskReport={taskReport}
+                      context={taskContext?.sessionId === activeTaskSessionId ? taskContext : null}
+                      models={modelControls.models}
+                      inspectorId={taskInspectorId}
+                      inspectorTab={inspectorTab}
+                      inspectorTriggerRef={inspectorButtonRef}
+                      i18n={i18n}
+                      isZh={isZh}
+                      onOpenInspectorTab={openInspectorTab}
+                      onCloseInspector={closeInspector}
+                      onBackToBot={handleBackToBotFromTask}
+                      onTaskConversation={openTaskConversation}
+                      onOpenTask={(nextSessionId) => openTaskView(opened.workspaceId, nextSessionId)}
+                      onCiteToBot={handleCiteToBot}
+                      onRefreshSessions={work.reload}
+                    />
+                  ) : null}
                 />
               </div>
-              {activeTaskSessionId ? (
-                <TaskWorkspaceView
-                  key={`${opened.workspaceId}:${activeTaskSessionId}`}
-                  workspaceId={opened.workspaceId}
-                  workspacePath={openedWorkspacePath}
-                  profile={opened.profile}
-                  sessionId={activeTaskSessionId}
-                  session={activeTaskSession}
-                  title={activeTaskTitle}
-                  titleId={taskTitleId}
-                  taskReport={taskReport}
-                  context={taskContext?.sessionId === activeTaskSessionId ? taskContext : null}
-                  models={modelControls.models}
-                  inspectorId={taskInspectorId}
-                  inspectorTab={inspectorTab}
-                  inspectorTriggerRef={inspectorButtonRef}
-                  i18n={i18n}
-                  isZh={isZh}
-                  onOpenInspectorTab={openInspectorTab}
-                  onCloseInspector={closeInspector}
-                  onBackToBot={handleBackToBotFromTask}
-                  onTaskConversation={openTaskConversation}
-                  onOpenTask={(nextSessionId) => openTaskView(opened.workspaceId, nextSessionId)}
-                  onCiteToBot={handleCiteToBot}
-                  onRefreshSessions={work.reload}
-                />
-              ) : null}
             </BotDocumentPreview>
           </div>
         ) : onboarding ? (

@@ -10,6 +10,8 @@ import { PeerIcon } from '../../ui/icons';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { taskProgressPreview, type TaskReportState } from '../state/taskDetailState';
 import { TaskCancelButton } from '../state/TaskCancellation';
+import { CoordinationDecision } from '../coordination/CoordinationDecision';
+import { workPanelNeedsUser } from '../state/botWorkPanelState';
 import { CoordinationDetails } from './CoordinationDetails';
 import { EvidencePreview } from './EvidencePreview';
 import { TaskVerification } from './TaskVerification';
@@ -28,6 +30,7 @@ export function SessionDetail({
   reportState,
   hasReadReport,
   onRetryReport,
+  onRefreshSessions,
   onSelect,
   embedded = false,
 }: {
@@ -44,6 +47,7 @@ export function SessionDetail({
   readonly reportState: TaskReportState;
   readonly hasReadReport: boolean;
   readonly onRetryReport: () => void;
+  readonly onRefreshSessions?: () => Promise<void>;
   readonly onSelect?: (sessionId:string)=>void;
 }) {
   const [sceneOpen, setSceneOpen] = useState(false);
@@ -51,7 +55,7 @@ export function SessionDetail({
   const detailsId = useId();
   const status = WORK_SESSION_STATUSES.find(value => value === session.status);
   const followUp = session.followUp;
-  const needsYou = followUp ? followUp.owner === 'user' : session.status === 'waiting_user' || session.status === 'result_ready';
+  const needsYou = workPanelNeedsUser(session);
   const label = formatDrawerSessionStatus(session, i18n,
     status === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting')
       : status === 'result_ready' && needsYou ? i18n.t('projectAgent.chat.work.resultReady')
@@ -65,7 +69,7 @@ export function SessionDetail({
   const hint = needsYou ? 'confirm'
     : session.status === 'failed' || session.status === 'unavailable' || verifyFailed ? 'failed'
     : session.status === 'accepted' || session.status === 'cancelled' ? 'ended' : 'working';
-  const question = needsYou ? context?.question : null;
+  const question = needsYou && !session.coordinationDecision ? context?.question : null;
   const ended = followUp ? followUp.owner === 'none' : session.status === 'accepted' || session.status === 'cancelled';
   const title = session.title && session.title !== session.sessionId ? session.title : i18n.t('projectAgent.chat.work.related');
   const messageId = context?.messageId || session.anchorMessageId || undefined;
@@ -85,6 +89,9 @@ export function SessionDetail({
       <section className="bot-task-progress" aria-label={i18n.t('projectAgent.drawer.progress')}>
         <p className="bot-task-progress-text">{progress && progress !== session.status ? progress : label}</p>
       </section>
+      <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
+        card={session.coordinationDecision} blockedReason={session.blockedReason}
+        refresh={() => { void onRefreshSessions?.(); onRetryReport(); }} />
       <div className="bot-task-actions">
         <button type="button" className="ui-button bot-task-full-toggle" aria-expanded={detailsOpen} aria-controls={detailsId}
           onClick={() => setDetailsOpen(open => !open)}>

@@ -1159,10 +1159,6 @@
   min-height: 0;
 }
 
-.bot-main-stage-convo[hidden] {
-  display: none;
-}
-
 .bot-main-crumbs {
   display: flex;
   align-items: center;
@@ -1306,6 +1302,7 @@
 }
 
 @container task-header (max-width: 335px) {
+  .bot-main-head .bot-work-panel-header-slot { display: none; }
   .bot-main-crumbs { gap: var(--space-1); }
   .bot-crumb-parent { padding: var(--space-1); }
   .bot-crumb-parent > span:not(.bot-avatar) { display: none; }

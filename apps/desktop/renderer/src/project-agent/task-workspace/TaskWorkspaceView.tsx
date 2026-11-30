@@ -12,6 +12,8 @@ import { taskCancellationFocus } from '../state/taskCancellationFocus';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
+import { CoordinationDecision } from '../coordination/CoordinationDecision';
+import { CoordinationLog } from '../coordination/CoordinationLog';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
@@ -341,6 +343,11 @@ export function TaskWorkspaceView({
     }
   }, [pendingApproval, approvalBusy, workspaceId, isZh, onRefreshSessions, loadApprovals, taskReport]);
 
+  const refreshCoordination = () => {
+    void onRefreshSessions();
+    taskReport.refresh();
+  };
+
   const handleReverify = useCallback(async () => {
     if (verifyBusy) return;
     setVerifyBusy(true);
@@ -441,7 +448,13 @@ export function TaskWorkspaceView({
           </div>
         ) : null}
 
-        {context?.question ? (
+        <div className="bot-task-coordination-facts">
+          <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
+            card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
+          <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} i18n={i18n} />
+        </div>
+
+        {context?.question && !session.coordinationDecision ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
             <PeerIcon name="info" size={14} />
             <span className="bot-task-notice-text">

@@ -111,6 +111,8 @@ export interface WorkPanelGroup {
 }
 
 export function workPanelNeedsUser(session: DrawerSession): boolean {
+  if (session.coordinationDecision) return true;
+  if (session.blockedReason) return false;
   return session.followUp ? session.followUp.owner === 'user' : session.status === 'waiting_user' || session.status === 'result_ready';
 }
 
@@ -118,6 +120,8 @@ function sessionLane(session: DrawerSession): WorkPanelLane | undefined {
   const { status, followUp } = session;
   if (followUp?.reason === 'obligation_indexed' || status === 'superseded') return;
   if (status === 'cancelled') return 'delivered';
+  if (session.coordinationDecision) return 'needsYou';
+  if (session.blockedReason) return 'doing';
   if (followUp?.inCurrentList !== false && (workPanelNeedsUser(session)
     || ['verification_failed', 'technical_block', 'local_persistence_failed', 'execution_failed'].some(reason => reason === followUp?.reason)
     || status === 'failed')) return 'needsYou';
@@ -142,7 +146,7 @@ export function workPanelGroups(index: BotWorkIndex, objectives: readonly Projec
   const linkedObjectives = new Set<string>();
   const sessions = index.available ? [...index.byId.values()] : [];
   for (const session of sessions) {
-    const sessionCards = cardsBySession.get(session.sessionId) ?? [];
+    const sessionCards = session.blockedReason ? [] : cardsBySession.get(session.sessionId) ?? [];
     const lane = sessionCards.length ? 'needsYou' : sessionLane(session);
     if (!lane || covered.has(session.sessionId)) continue;
     for (const card of sessionCards) embeddedCards.add(card.id);

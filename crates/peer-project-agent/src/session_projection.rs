@@ -1781,6 +1781,14 @@ fn project_session_value(
     session.insert("statusLabel".into(), json!(lc.status_label));
     session.insert("cancelable".into(), json!(lc.cancelable));
     session.insert("followUp".into(), json!(lc.follow_up));
+    if lc.status == "waiting_agent"
+        && lc.follow_up.owner == "bot"
+        && let Some(reason @ ("waiting_parent_agent" | "parent_decision_pending_delivery")) =
+            opt_str(&plan["runner"]["blockedReason"])
+        && lc.blocked_reason.as_deref() == Some(reason)
+    {
+        session.insert("blockedReason".into(), json!(reason));
+    }
     session.insert(
         "executionOwnership".into(),
         json!(execution_ownership_of(plan, verification_active)),
@@ -2840,6 +2848,64 @@ mod tests {
         assert_eq!(attempts[1]["verifierRunId"], "vrun-2");
         assert_eq!(attempts[1]["failureReason"], "Missing test evidence");
         assert_eq!(attempts[1]["failedCriteria"][0]["reason"], "No test log");
+    }
+
+    #[test]
+    fn parent_coordination_wait_reasons_are_shared_by_list_and_detail() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let repo = home.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let workspace = ProjectRegistry::new(home)
+            .register(&repo.to_string_lossy(), None)
+            .unwrap();
+        let plan_dir = home.join("goal-plans");
+        fs::create_dir_all(&plan_dir).unwrap();
+        let reasons = [
+            ("waiting_parent_agent", Some("waiting_parent_agent")),
+            (
+                "parent_decision_pending_delivery",
+                Some("parent_decision_pending_delivery"),
+            ),
+            ("unrelated_technical_block", None),
+        ];
+        let mut index = String::new();
+        for (reason, _) in reasons {
+            let plan = json!({
+                "planId": reason,
+                "title": reason,
+                "status": "in_progress",
+                "createdAt": "2026-11-25T02:01:00.000Z",
+                "tasks": [],
+                "runner": { "status": "blocked", "blockedReason": reason },
+                "delegationOrigin": {
+                    "workspaceId": workspace.workspace_id,
+                    "sessionId": reason,
+                    "parentConversationId": "parent",
+                    "phase": "running"
+                }
+            });
+            fs::write(plan_dir.join(format!("{reason}.json")), plan.to_string()).unwrap();
+            index.push_str(&format!("{}\n", json!({ "planId": reason })));
+        }
+        fs::write(plan_dir.join("index.jsonl"), index).unwrap();
+        let sessions =
+            list_sessions_projected(home, Some(&workspace.workspace_id), None, None, None, None);
+        assert_eq!(sessions.len(), reasons.len());
+        for (reason, blocked_reason) in reasons {
+            let listed = sessions
+                .iter()
+                .find(|row| row["sessionId"] == reason)
+                .unwrap();
+            let detail = get_session_projected(home, reason, Some("report")).unwrap();
+            for row in [listed, &detail] {
+                assert_eq!(row["status"], "waiting_agent");
+                assert_eq!(row["followUp"]["owner"], "bot");
+                assert_eq!(row["followUp"]["reason"], "technical_block");
+                assert_eq!(row["blockedReason"].as_str(), blocked_reason);
+                assert!(row.get("coordinationDecision").is_none());
+            }
+        }
     }
 
     #[test]

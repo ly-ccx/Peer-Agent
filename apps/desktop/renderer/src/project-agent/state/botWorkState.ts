@@ -108,7 +108,7 @@ export function canCancelTask(status: string | null, cancelable?: boolean): bool
   return ['starting', 'queued', 'running', 'waiting_user', 'waiting_agent', 'verifying', 'paused'].includes(status ?? '');
 }
 /** A worker's report summary is not the current verification phase. */
-export function workProgress(row: BotWorkRow, i18n: Pick<I18nRuntime, 't'>): string {
+export function workProgress(row: BotWorkRow, i18n: Pick<I18nRuntime, 't' | 'locale'>): string {
   if (!row.status || !row.session) return i18n.t('projectAgent.chat.work.unavailableHint');
   if (row.status === 'cancelled') return i18n.t('projectAgent.chat.sessionState.cancelled');
   if (['stopping','awaiting_outcome'].includes(row.status) || row.session.coordination?.phase === 'stopping') return formatDrawerSessionStatus(row.session,i18n);

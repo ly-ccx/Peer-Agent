@@ -7,7 +7,9 @@ export function checkProjectTranslations(source) {
   const tree = ts.createSourceFile('i18n.ts', source, ts.ScriptTarget.Latest, true);
   let resources;
   const visit = node => {
-    if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'resources') resources = node.initializer;
+    if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'resources') {
+      resources = ts.isAsExpression(node.initializer) ? node.initializer.expression : node.initializer;
+    }
     ts.forEachChild(node, visit);
   };
   visit(tree);
@@ -26,5 +28,7 @@ export function checkProjectTranslations(source) {
   return { keys: zh.size, namespaces: Object.fromEntries(PREFIXES.map(prefix => [prefix, [...zh.keys()].filter(key => key.startsWith(prefix)).length])) };
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  console.log(JSON.stringify(checkProjectTranslations(readFileSync(new URL('../../../packages/i18n/src/index.ts', import.meta.url), 'utf8'))));
+  for (const resource of ['../../../packages/i18n/src/index.ts', '../renderer/src/project-agent/coordination/coordinationI18n.ts']) {
+    console.log(JSON.stringify(checkProjectTranslations(readFileSync(new URL(resource, import.meta.url), 'utf8'))));
+  }
 }

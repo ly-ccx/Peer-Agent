@@ -17,6 +17,8 @@ const modules: Record<string, unknown> = {
   '@peer-agent/protocol': { WORK_SESSION_STATUSES },
   '../state/drawerState': drawerState,
   '../state/taskDetailState': { taskProgressPreview },
+  '../coordination/CoordinationDecision': { CoordinationDecision: 'coordination-decision' },
+  '../state/botWorkPanelState': await import('../state/botWorkPanelState.ts'),
   './TaskConversationButton': { TaskConversationButton: 'task-conversation-entry' },
   './ConversationScene': { ConversationSceneDrawer: 'scene' },
   '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => resourcePane },
