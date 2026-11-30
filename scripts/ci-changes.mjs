@@ -16,13 +16,19 @@ export function classifyChanges({ event, ref, headRef, mode, files }) {
     || files.some(file => !isDocs(file) && isCi(file));
   const docsOnly = files?.length > 0 && files.every(isDocs);
   const manual = event === 'workflow_dispatch';
-  const affected = matcher => manual || Boolean(files?.some(file => !isDocs(file) && matcher.test(file)));
+  const affected = (...matchers) => manual || Boolean(files?.some(file =>
+    !isDocs(file) && matchers.some(matcher => matcher.test(file))));
 
   return {
     l2_full: l2,
     docs_only: docsOnly,
     rust: affected(/^(crates\/|Cargo\.(toml|lock)$|\.cargo\/|scripts\/native-cli\/|packages\/protocol\/)/),
-    desktop: affected(/^(apps\/desktop\/|packages\/|crates\/peer-(core-rpc|project-agent|protocol|runtime|store|credential-helper)\/|capabilities\/|Cargo\.(toml|lock)$|\.cargo\/)/),
+    desktop: affected(
+      /^(apps\/desktop\/|packages\/|crates\/peer-(core-rpc|project-agent|protocol|runtime|store|credential-helper)\/|capabilities\/|Cargo\.(toml|lock)$|\.cargo\/)/,
+      // Desktop launches this binary with "core --stdio". Its argument
+      // dispatch, startup, shutdown and crate manifest are shared with CLI.
+      /^crates\/peer-cli\/(?:Cargo\.toml|src\/(?:main|lib|core_rpc|cancellation|text)\.rs)$/,
+    ),
     ts: affected(/^(apps\/|packages\/|scripts\/|marketplace\/|capabilities\/|package\.json$|pnpm-(lock\.yaml|workspace\.yaml)$|tsconfig.*\.json$|\.npmrc$)/),
   };
 }

@@ -925,7 +925,7 @@ try {
   if (!memoryPolicyOnly && fixture.scale.memories > 0) {
     // Keep bootstrap isolated from the seeded memory corpus. Existing ordinary
     // memory projections use an applied Core receipt before their first read.
-    report.memoryFixturePolicy = await page.evaluate(async workspaceId => {
+    const applyMemoryFixture = () => page.evaluate(async workspaceId => {
       const result = await window.peerAgent.projectMemoryPolicy({ workspaceId });
       const { settingsRevision, profileRevision } = result.policy;
       return window.peerAgent.projectMemorySetSwitches({
@@ -934,7 +934,17 @@ try {
         patch: { globalEnabled: true },
       });
     }, fixture.bots[0].workspaceId);
+    report.memoryFixturePolicyAttempts = [];
+    // First-run settings normalization may commit between the fixture's read
+    // and write. Re-read the revisions on conflict and require an applied receipt.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const receipt = await applyMemoryFixture();
+      report.memoryFixturePolicyAttempts.push(receipt.settingsCommit);
+      report.memoryFixturePolicy = receipt;
+      if (receipt.ok || receipt.settingsCommit !== 'conflict' && receipt.profileCommit !== 'conflict') break;
+    }
     assert.equal(report.memoryFixturePolicy.ok, true);
+    assert.equal(report.memoryFixturePolicy.effective.globalEnabled, true);
   }
   if (l1Smoke) {
     await runL1Smoke();

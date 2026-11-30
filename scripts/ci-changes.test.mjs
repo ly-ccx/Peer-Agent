@@ -9,11 +9,14 @@ test('documentation takes precedence in application and crate directories', () =
   assert.deepEqual(pr(['README.md', 'apps/desktop/README.md', 'crates/peer-cli/notes.md', 'docs/site.html', 'skills/foo/info.json', 'release-notes/v1.md', '.github/actions/ci-node/README.md']), {
     ...none, docs_only: true,
   });
-  assert.deepEqual(pr(['docs/site.html', 'crates/peer-cli/src/main.rs']), { ...none, rust: true });
+  assert.deepEqual(pr(['docs/site.html', 'crates/peer-cli/src/terminal/bot_shell.rs']), { ...none, rust: true });
 });
 
 test('Rust CLI/TUI stay out of Desktop while shared crates and contracts route to their consumers', () => {
-  assert.deepEqual(pr(['crates/peer-cli/src/main.rs', 'crates/peer-tui/src/lib.rs']), { ...none, rust: true });
+  assert.deepEqual(pr(['crates/peer-cli/src/terminal/bot_shell.rs', 'crates/peer-tui/src/lib.rs']), { ...none, rust: true });
+  for (const file of ['Cargo.toml', 'src/main.rs', 'src/lib.rs', 'src/core_rpc.rs', 'src/cancellation.rs', 'src/text.rs']) {
+    assert.deepEqual(pr([`crates/peer-cli/${file}`]), { ...none, rust: true, desktop: true });
+  }
   assert.deepEqual(pr(['crates/peer-core-rpc/src/lib.rs']), { ...none, rust: true, desktop: true });
   assert.deepEqual(pr(['packages/protocol/src/index.ts']), { ...none, rust: true, desktop: true, ts: true });
   assert.deepEqual(pr(['apps/tui/src/index.tsx']), { ...none, ts: true });
