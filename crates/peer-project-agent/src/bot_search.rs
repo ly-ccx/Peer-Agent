@@ -15,40 +15,45 @@ use peer_store::SourceRevision;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 type PlanRows = Vec<(String, Value)>;
 
-fn goal_plan_index(directory: &Path) -> PlanRows {
-    let Ok(raw) = fs::read_to_string(directory.join("index.jsonl")) else {
-        return Vec::new();
-    };
+fn goal_plan_index(directory: &Path) -> io::Result<PlanRows> {
+    let raw = fs::read_to_string(directory.join("index.jsonl"))?;
     let mut seen = HashSet::new();
-    raw.lines()
+    Ok(raw
+        .lines()
         .filter_map(|line| {
             let row: Value = serde_json::from_str(line.trim()).ok()?;
             let id = row["planId"].as_str().filter(|s| !s.is_empty())?.to_owned();
             seen.insert(id.clone()).then_some((id, row))
         })
-        .collect()
+        .collect())
 }
 
-fn hydrate_plan(path: &Path) -> Option<Value> {
-    fs::read_to_string(path)
+fn hydrate_plan(path: &Path) -> io::Result<Option<Value>> {
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str::<Value>(&raw)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
+        .filter(Value::is_object))
 }
 
 /// Load goal plans in index order, with their index rows as a recovery fallback.
 pub fn read_all_goal_plans(data_home: &Path) -> Vec<Value> {
     let dir = data_home.join("goal-plans");
     goal_plan_index(&dir)
+        .unwrap_or_default()
         .into_iter()
-        .map(|(id, row)| hydrate_plan(&dir.join(format!("{id}.json"))).unwrap_or(row))
+        .map(|(id, row)| {
+            hydrate_plan(&dir.join(format!("{id}.json")))
+                .ok()
+                .flatten()
+                .unwrap_or(row)
+        })
         .collect()
 }
 
@@ -80,8 +85,12 @@ impl GoalSearch {
             .as_ref()
             .and_then(|stamp| self.index.get(&(), stamp, |_| true))
             .unwrap_or_else(|| {
-                let rows = Arc::new(goal_plan_index(&directory));
+                let loaded = goal_plan_index(&directory);
+                let complete =
+                    loaded.is_ok() || revision.as_ref().is_some_and(SourceRevision::is_missing);
+                let rows = Arc::new(loaded.unwrap_or_default());
                 if let Some(stamp) = revision
+                    && complete
                     && SourceRevision::read(&path).as_ref() == Ok(&stamp)
                 {
                     let bytes = (stamp.size() as usize).saturating_mul(12);
@@ -100,8 +109,14 @@ impl GoalSearch {
                 .and_then(|stamp| self.plans.get(id, stamp, |_| true))
                 .unwrap_or_else(|| {
                     let plan = hydrate_plan(&path);
+                    let complete = plan.is_ok()
+                        || observed
+                            .as_ref()
+                            .is_some_and(|(stamp, _)| stamp.is_missing());
+                    let plan = plan.ok().flatten();
                     let partition = task_partition(plan.as_ref().unwrap_or(row));
                     if let Some(stamp) = observed
+                        && complete
                         && SourceRevision::read(&path).as_ref() == Ok(&stamp.0)
                     {
                         let bytes = partition
