@@ -54,3 +54,107 @@ fn explicit_data_home_is_resolved_without_home_and_discovery_never_writes() {
         assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }
+
+#[test]
+fn bot_session_help_and_usage_cover_coordination_and_decisions() {
+    let root = run(&["--help"]);
+    assert!(String::from_utf8_lossy(&root.stdout).contains("peer bots session <show|decide>"));
+    for (action, fragments) in [
+        (
+            "show",
+            &[
+                "--coordination",
+                "--before-cursor",
+                "--limit <1-50>",
+                "--follow-up-epoch",
+                "latest 20",
+            ][..],
+        ),
+        (
+            "decide",
+            &[
+                "--request-id",
+                "--revision",
+                "--option",
+                "--text",
+                "--cancel",
+            ][..],
+        ),
+    ] {
+        let help = run(&["bots", "session", action, "--help"]);
+        assert!(help.status.success());
+        assert!(help.stderr.is_empty());
+        assert!(!help.stdout.contains(&0x1b));
+        let help = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            fragments.iter().all(|fragment| help.contains(fragment)),
+            "{help}"
+        );
+    }
+    for (args, expected) in [
+        (
+            &["show", "id", "--limit", "2"][..],
+            "require --coordination",
+        ),
+        (
+            &["show", "id", "--before-cursor", "opaque"][..],
+            "require --coordination",
+        ),
+        (
+            &["show", "id", "--follow-up-epoch", "3"][..],
+            "require --coordination",
+        ),
+        (
+            &["show", "id", "--coordination", "--limit", "0"][..],
+            "from 1 to 50",
+        ),
+        (
+            &["show", "id", "--coordination", "--limit", "51"][..],
+            "from 1 to 50",
+        ),
+        (
+            &["show", "id", "--coordination", "--limit", "not-a-number"][..],
+            "from 1 to 50",
+        ),
+        (
+            &["show", "id", "--coordination", "--limit"][..],
+            "requires a value",
+        ),
+        (
+            &[
+                "show",
+                "id",
+                "--coordination",
+                "--follow-up-epoch",
+                "18446744073709551616",
+            ][..],
+            "unsigned 64-bit",
+        ),
+        (
+            &["decide", "id", "--revision", "2", "--cancel"][..],
+            "--request-id is required",
+        ),
+        (
+            &[
+                "decide",
+                "id",
+                "--request-id",
+                "request",
+                "--revision",
+                "2",
+                "--option",
+                "yes",
+                "--cancel",
+            ][..],
+            "choose exactly one",
+        ),
+    ] {
+        let mut argv = vec!["bots", "session"];
+        argv.extend_from_slice(args);
+        let error = run(&argv);
+        assert_eq!(error.status.code(), Some(2), "{argv:?}");
+        assert!(error.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&error.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}

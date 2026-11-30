@@ -6,6 +6,7 @@ pub mod bounded_cache;
 pub mod classic_view;
 pub mod commands;
 mod composer;
+pub mod coordination;
 pub mod goal_panel;
 pub mod leader_key;
 pub mod markdown;
