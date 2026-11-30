@@ -223,6 +223,15 @@ jobs:
       - name: Run Windows cross-platform integration tests
         run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared --test classic_domains
 
+      - name: Run ADR 143 coordination integration on Windows MSVC
+        shell: pwsh
+        run: |
+          cargo test --locked -p peer-project-agent --test project_agent_e2e adr143_ -- --test-threads=2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-project-agent --test project_agent_e2e autonomy_worker_technical_question_wakes_parent_and_continues_same_conversation -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-core-rpc --test project_bot_live adr143_coordination_rpc_paginates_and_commits_the_user_receipt -- --exact
+
       - name: Test Markdown memory transactions on Windows MSVC
         shell: pwsh
         run: |
