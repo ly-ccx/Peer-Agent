@@ -108,6 +108,9 @@ function readFileBounded(fd, bytes) {
 const OWNER_FILE = 'owner.json';
 const MAX_OWNER_BYTES = 1024;
 const NOFOLLOW_READ = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const WINDOWS_LOCK_RETRIES = 20;
+const WINDOWS_MKDIR_RETRIES = 8;
+const LOCK_RETRY_MS = 5;
 // Directory times can change on publication or rename. Some filesystems also
 // report birthtime as ctime, so pair the stable file ID with the owner's nonce.
 const objectId = stat => `${stat.dev}:${stat.ino}`;
@@ -161,11 +164,14 @@ function validHost(host) {
 
 function hasLockBody(lock, nonce) {
   const dir = opendirSync(lock);
+  let onlyOwner;
   try {
     const first = dir.readSync();
-    return nonce === null ? first === null
-      : first?.name === OWNER_FILE && dir.readSync() === null && readLockOwner(lock)?.nonce === nonce;
+    if (nonce === null) return first === null;
+    onlyOwner = first?.name === OWNER_FILE && dir.readSync() === null;
   } finally { dir.closeSync(); }
+  // An NTFS directory enumeration can block a concurrent rename.
+  return onlyOwner && readLockOwner(lock)?.nonce === nonce;
 }
 
 function lockMatches(lock, id, nonce) {
@@ -173,18 +179,35 @@ function lockMatches(lock, id, nonce) {
   catch { return false; }
 }
 
+function windowsLockConflict(error) {
+  return process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code);
+}
+
 function removeLockDirectory(lock, id) {
   for (let attempt = 0; ; attempt++) {
     if (lockIdentity(lock) !== id) fail('model_config_lock_changed');
     try { rmdirSync(lock); return; }
     catch (error) {
-      // A Windows probe can keep an already unlinked owner entry pending until
-      // its handle closes. Retry only rmdir so unknown contents stay untouched.
-      if (process.platform !== 'win32' || attempt === 8
-        || !['ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
-      Atomics.wait(pause, 0, 0, 5);
+      // A Windows probe can keep an already unlinked entry pending until its
+      // handle closes. Retry rmdir so unknown contents stay untouched.
+      if (attempt === WINDOWS_LOCK_RETRIES || !(windowsLockConflict(error)
+        || (process.platform === 'win32' && error.code === 'ENOTEMPTY'))) throw error;
+      Atomics.wait(pause, 0, 0, LOCK_RETRY_MS);
     }
   }
+}
+
+function removeOwnedLock(lock, id, nonce) {
+  for (let attempt = 0; ; attempt++) {
+    if (!lockMatches(lock, id, nonce)) fail('model_config_lock_changed');
+    if (nonce === null) break;
+    try { unlinkSync(path.join(lock, OWNER_FILE)); break; }
+    catch (error) {
+      if (attempt === WINDOWS_LOCK_RETRIES || !windowsLockConflict(error)) throw error;
+      Atomics.wait(pause, 0, 0, LOCK_RETRY_MS);
+    }
+  }
+  removeLockDirectory(lock, id);
 }
 
 function quarantineMissing(path) {
@@ -197,16 +220,20 @@ function quarantineLock(lock, id, nonce) {
   const reservation = `${lock}.reclaim.${nonce ?? randomUUID()}`;
   // Node and Rust elect a single reclaimer with mkdir before any move.
   // An existing quarantine belongs to another attempt or has unknown contents.
-  try { mkdirSync(reservation, { mode: 0o700 }); }
-  catch (error) {
-    if (error.code === 'EEXIST' || !lockMatches(lock, id, nonce)) return false;
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    try { mkdirSync(reservation, { mode: 0o700 }); break; }
+    catch (error) {
+      if (error.code === 'EEXIST' || !lockMatches(lock, id, nonce)) return false;
+      if (attempt === WINDOWS_MKDIR_RETRIES || !windowsLockConflict(error)) throw error;
+      Atomics.wait(pause, 0, 0, LOCK_RETRY_MS);
+      if (!lockMatches(lock, id, nonce)) return false;
+    }
   }
   const reservationId = lockIdentity(reservation);
   if (reservationId === null) fail('model_config_lock_changed');
   let won;
   try {
-    won = lockMatches(lock, id, nonce) && moveToQuarantine(lock, path.join(reservation, 'lock'), id, nonce);
+    won = moveToQuarantine(lock, path.join(reservation, 'lock'), id, nonce);
   } catch (error) {
     // rmdir preserves a quarantine that contains a displaced or unknown body.
     try { removeLockDirectory(reservation, reservationId); } catch { /* Keep the original failure. */ }
@@ -217,19 +244,20 @@ function quarantineLock(lock, id, nonce) {
 }
 
 function moveToQuarantine(lock, moved, id, nonce) {
-  if (!quarantineMissing(moved)) fail('model_config_lock_changed');
-  try { renameSync(lock, moved); }
-  catch (error) {
-    if (['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(error.code) || !lockMatches(lock, id, nonce)) return false;
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    if (!lockMatches(lock, id, nonce)) return false;
+    if (!quarantineMissing(moved)) fail('model_config_lock_changed');
+    try { renameSync(lock, moved); break; }
+    catch (error) {
+      if (['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(error.code) || !lockMatches(lock, id, nonce)) return false;
+      if (attempt === WINDOWS_LOCK_RETRIES || !windowsLockConflict(error)) throw error;
+      Atomics.wait(pause, 0, 0, LOCK_RETRY_MS);
+    }
   }
   // rename cannot compare the source identity atomically. Preserve the whole
   // quarantine if a replacement was moved. Its holder's path check fences it.
-  if (!lockMatches(moved, id, nonce)) fail('model_config_lock_changed');
-  try {
-    if (nonce !== null) unlinkSync(path.join(moved, OWNER_FILE));
-    removeLockDirectory(moved, id);
-  } catch {
+  try { removeOwnedLock(moved, id, nonce); }
+  catch {
     fail('model_config_lock_changed');
   }
   return true;
@@ -298,10 +326,17 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
   if (!validHost(host) || metadata.createdAtMs <= 0) fail('model_config_lock_invalid');
   const deadline = performance.now() + timeoutMs;
   let firstContention = true;
+  let mkdirRetries = 0;
   for (;;) {
     try { mkdirSync(lock, { mode: 0o700 }); break; }
     catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      if (error.code !== 'EEXIST') {
+        // Delete-pending and persistent permission errors can look the same.
+        if (mkdirRetries === WINDOWS_MKDIR_RETRIES || !windowsLockConflict(error)) throw error;
+        mkdirRetries++;
+        Atomics.wait(pause, 0, 0, LOCK_RETRY_MS);
+        continue;
+      }
       // A zero-wait attempt can perform one recovery probe without waiting for a holder.
       if (performance.now() >= deadline && !(timeoutMs === 0 && firstContention)) fail('model_config_lock_busy');
       firstContention = false;
@@ -313,7 +348,7 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
       }
       const remaining = deadline - performance.now();
       if (remaining <= 0) fail('model_config_lock_busy');
-      if (id !== null) Atomics.wait(pause, 0, 0, Math.min(5, remaining));
+      if (id !== null) Atomics.wait(pause, 0, 0, Math.min(LOCK_RETRY_MS, remaining));
     }
   }
   const owner = { id: lockIdentity(lock), nonce: metadata.nonce, committed: false };
@@ -328,11 +363,8 @@ export function withModelConfigLock(file, action, { timeoutMs = 1000 } = {}) {
     return result;
   } finally {
     owners.delete(canonical);
-    if (!lockMatches(lock, owner.id, owner.nonce)) ownershipError(owner);
-    try {
-      unlinkSync(path.join(lock, OWNER_FILE));
-      removeLockDirectory(lock, owner.id);
-    } catch { ownershipError(owner); }
+    try { removeOwnedLock(lock, owner.id, owner.nonce); }
+    catch { ownershipError(owner); }
   }
 }
 export function replaceModelConfigFile(file, expected, value) {

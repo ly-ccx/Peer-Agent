@@ -91,6 +91,8 @@ pub(crate) fn open_directory_identity(path: &Path) -> io::Result<same_file::Hand
     use std::os::windows::fs::OpenOptionsExt;
     // Hold the actual NTFS file identity with the handle open. Creation time
     // can be reused when another directory replaces this path immediately.
+    // OpenOptions shares delete access by default, allowing the directory
+    // itself to be renamed while this identity is held.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -226,6 +228,12 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> Result<(), StoreError>
             }
         })
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn move_lock_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
 #[cfg(windows)]
