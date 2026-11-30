@@ -253,6 +253,7 @@ impl SessionSupervisor {
             old["delegationOrigin"]["phase"] = json!("paused");
         }
         old["updatedAt"] = json!(at);
+        self.close_coordination_for_plan_locked(old, "session_superseded")?;
         self.write_plan(old)
     }
 

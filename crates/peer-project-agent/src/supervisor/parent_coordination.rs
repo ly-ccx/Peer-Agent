@@ -334,9 +334,44 @@ impl SessionSupervisor {
                 return Ok(false);
             }
         }
-        let current = self.session_changed_files(plan);
         Ok(after_answer
-            && plan["delegationOrigin"]["coordinationAnswerChangedFiles"] == json!(current))
+            && plan["delegationOrigin"]["coordinationAnswerProgress"]
+                == self.parent_progress_stamp(plan, bound))
+    }
+
+    fn parent_progress_stamp(&self, plan: &Value, bound: &Binding) -> Value {
+        let workspace = plan["deliveryBinding"]["worktreePath"]
+            .as_str()
+            .or_else(|| plan["targetWorkspacePath"].as_str())
+            .and_then(|path| fs::canonicalize(path).ok());
+        let mut changed: Vec<_> = self
+            .session_changed_files(plan)
+            .into_iter()
+            .filter(|path| crate::memory_secret_reason(path).is_none())
+            .map(|path| {
+                let metadata = workspace.as_ref().and_then(|root| {
+                    let target = fs::canonicalize(root.join(&path)).ok()?;
+                    target
+                        .starts_with(root)
+                        .then(|| fs::metadata(target).ok())
+                        .flatten()
+                });
+                let modified = metadata
+                    .as_ref()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|age| age.as_nanos().to_string());
+                (path, metadata.map(|m| m.len()), modified)
+            })
+            .collect();
+        changed.sort_unstable();
+        let working_plan = peer_store::WorkingPlanStore::new(&self.data_home)
+            .read(&bound.worker_conversation_id)
+            .ok()
+            .flatten()
+            .map(|plan| plan.revision);
+        json!({"files":peer_runtime::parent_coordination::journal::digest(&json!(changed)),
+            "workingPlanRevision":working_plan, "goalRevision":bound.goal_revision})
     }
 
     fn checked_plan_for_row(
@@ -365,11 +400,7 @@ impl SessionSupervisor {
             .read(workspace)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("out_of_scope"))?;
-        if profile.agent_conversation_id.as_deref() != Some(&stored.parent_conversation_id)
-            || peer_store::PolicyStore::new(&self.data_home)
-                .read_existing(workspace)
-                .is_err()
-        {
+        if profile.agent_conversation_id.as_deref() != Some(&stored.parent_conversation_id) {
             return Err(ProjectError::code("out_of_scope"));
         }
         if stored.matter_id.is_some() {
@@ -517,7 +548,11 @@ impl SessionSupervisor {
             self.materialize_coordination(plan, row)?;
         }
         self.check_recovery_gates(plan)?;
-        if row["checkpointRef"].is_string() && self.load_worker_checkpoint(plan)?.is_none() {
+        if let Some(expected) = row["checkpointRef"].as_str()
+            && self
+                .load_worker_checkpoint(plan)?
+                .is_none_or(|checkpoint| checkpoint.identity.stream_id != expected)
+        {
             return Err(ProjectError::code("worker_checkpoint_unavailable"));
         }
         let expected = identity
@@ -633,7 +668,13 @@ impl SessionSupervisor {
                     plan["delegationOrigin"]["pendingSteerEpoch"] = json!(bound.follow_up_epoch);
                     plan["runner"]["status"] = json!("running");
                 } else {
-                    if self.load_worker_checkpoint(plan)?.is_none() {
+                    let checkpoint = self
+                        .load_worker_checkpoint(plan)?
+                        .ok_or_else(|| ProjectError::code("worker_checkpoint_unavailable"))?;
+                    if row["checkpointRef"]
+                        .as_str()
+                        .is_some_and(|expected| checkpoint.identity.stream_id != expected)
+                    {
                         return Err(ProjectError::code("worker_checkpoint_unavailable"));
                     }
                     self.conversations.append_message_idempotent(&bound.worker_conversation_id,&json!({
@@ -649,8 +690,8 @@ impl SessionSupervisor {
                 plan["delegationOrigin"]["agentWaitMessageId"] = Value::Null;
                 plan["delegationOrigin"]["agentWaitQuestion"] = Value::Null;
                 plan["delegationOrigin"]["lastAnsweredAgentWaitMessageId"] = json!(id);
-                plan["delegationOrigin"]["coordinationAnswerChangedFiles"] =
-                    json!(self.session_changed_files(plan));
+                plan["delegationOrigin"]["coordinationAnswerProgress"] =
+                    self.parent_progress_stamp(plan, &bound);
                 plan["runner"]["waitingOnUser"] = json!(false);
                 plan["runner"]["blockedReason"] = Value::Null;
             }
@@ -1023,5 +1064,87 @@ impl SessionSupervisor {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competing_parent_escalations_publish_one_card_revision() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace_path = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace_path.path(), Some("Decision Race"))
+            .unwrap();
+        let workspace = entry.workspace_id;
+        let parent = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(&workspace).unwrap();
+        let supervisor = host.supervisor();
+        let plan = json!({
+            "planId":"race-plan","conversationId":"race-worker","title":"Race test","status":"accepted","updatedAt":now_iso(),
+            "delegationOrigin":{"workspaceId":workspace,"parentConversationId":parent,
+                "workerConversationId":"race-worker","sessionId":"race-session","executionGeneration":"race-execution",
+                "depth":1,"phase":"running","readOnly":true},
+            "runner":{"status":"blocked","blockedReason":"waiting_parent_agent"},
+        });
+        supervisor.save_plan_json(&plan).unwrap();
+        let bound = binding(&plan, None).unwrap();
+        let row = host
+            .coordination()
+            .commit_parent_coordination(transaction(
+                bound,
+                Command::Question {
+                    call_id: "question".into(),
+                    legacy_request_id: None,
+                    checkpoint_ref: "checkpoint".into(),
+                    payload: validate_parent_question(
+                        json!({"question":"Which user preference applies?"}),
+                    )
+                    .unwrap(),
+                    max_rounds: MAX_PARENT_QA_ROUNDS,
+                    answer_observed_without_progress: false,
+                },
+            ))
+            .unwrap();
+        let input = EscalateWorkerQuestion {
+            request_id: row["requestId"].as_str().map(str::to_owned),
+            source_notice_id: None,
+            expected_revision: 1,
+            reason: CoordinationEscalationReason::ProductAmbiguity,
+            parent_rationale: "The input has no preference.".into(),
+            recommended_option_id: None,
+            question: None,
+            options: None,
+        };
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let run = || {
+                barrier.wait();
+                supervisor.escalate_worker_question(&workspace, &parent, input.clone())
+            };
+            let first = scope.spawn(run);
+            let second = scope.spawn(run);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(
+            results.into_iter().find_map(Result::err).unwrap().code,
+            "coordination_request_stale"
+        );
+        let state = host.coordination().read_state(&workspace).unwrap();
+        let rows = state["agentRequests"].as_object().unwrap();
+        assert_eq!(rows.len(), 1);
+        let persisted = rows.values().next().unwrap();
+        assert_eq!(persisted["responder"], "user");
+        assert_eq!(persisted["revision"], 2);
+        assert!(persisted["decisionCard"].is_object());
+        host.close();
     }
 }

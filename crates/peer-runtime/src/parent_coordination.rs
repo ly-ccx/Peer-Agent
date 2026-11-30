@@ -33,15 +33,14 @@ pub fn coordination_text(
     if legacy_memory_secret_reason(text).is_some() {
         return Err(SENSITIVE);
     }
-    let allowed = |c: char| {
-        if single_line {
-            !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
-        } else {
-            !c.is_control() || matches!(c, '\n' | '\r' | '\t')
-        }
-    };
     let trimmed = text.trim();
-    if !text.chars().all(allowed) || trimmed.is_empty() || trimmed.chars().count() > max {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max
+        || single_line
+            && text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(INVALID);
     }
     Ok(trimmed.to_owned())
