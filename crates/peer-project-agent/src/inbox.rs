@@ -669,24 +669,24 @@ impl ProjectInbox {
         let cursor = self.read_cursor(workspace_id).seq;
         let path = self.inbox_file(workspace_id);
         let stamp = SourceRevision::read(&path).ok();
-        let known_utf8 = {
+        let verified_cursor = {
             let mut idle = self
                 .idle_inboxes
                 .lock()
                 .unwrap_or_else(|lock| lock.into_inner());
-            if let Some(stamp) = &stamp
-                && let Some((old, seq)) = idle.get(&path)
-                && old == stamp
-            {
-                if *seq == cursor {
-                    return false;
-                }
-                true
-            } else {
+            let cached = idle
+                .get(&path)
+                .filter(|(previous, _)| stamp.as_ref() == Some(previous))
+                .map(|(_, seq)| *seq);
+            if cached.is_none() {
                 idle.remove(&path);
-                false
             }
+            cached
         };
+        if verified_cursor == Some(cursor) {
+            return false;
+        }
+        let known_utf8 = verified_cursor.is_some();
         if stamp.as_ref().is_some_and(SourceRevision::is_missing) {
             return false;
         }
