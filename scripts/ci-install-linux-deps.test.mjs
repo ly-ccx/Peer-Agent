@@ -125,7 +125,11 @@ test('cancellation exits immediately without retrying', t => {
 });
 
 test('workflow runs bootstrap tests before dependency acquisition and bounds the Linux step', () => {
-  const yaml = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  assert.match(yaml, /run: node --test scripts\/ci-install-linux-deps\.test\.mjs/);
-  assert.match(yaml, /Install Linux credential-helper build deps\n\s+if: runner.os == 'Linux'\n\s+timeout-minutes: 12\n\s+run: bash scripts\/ci-install-linux-deps\.sh/);
+  const entry = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const platform = readFileSync(new URL('../.github/workflows/ci-platform.yml', import.meta.url), 'utf8');
+  assert.match(entry, /docs-check:[\s\S]*?run: node --test [^\n]*scripts\/ci-install-linux-deps\.test\.mjs/);
+  for (const job of ['macos', 'ubuntu']) {
+    assert.ok(entry.includes(`${job}:\n    needs: [changes, docs-check]`), `${job} must wait for bootstrap tests`);
+  }
+  assert.equal([...platform.matchAll(/Install Linux build dependencies\n\s+if: runner.os == 'Linux'\n\s+timeout-minutes: 12\n\s+run: bash scripts\/ci-install-linux-deps\.sh/g)].length, 3);
 });

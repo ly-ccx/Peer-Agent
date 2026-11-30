@@ -1,0 +1,242 @@
+name: Platform CI
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
+      ts:
+        type: boolean
+        required: true
+      rust:
+        type: boolean
+        required: true
+      desktop:
+        type: boolean
+        required: true
+      l2:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  ts-static:
+    if: inputs.ts || inputs.l2
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: ./.github/actions/ci-node
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.17
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ inputs.os }}-ts-build
+          cache-on-failure: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 12
+        run: bash scripts/ci-install-linux-deps.sh
+      - run: pnpm build
+      - run: |
+          node --test scripts/check-packaged-main-imports.test.mjs
+          pnpm check:packaged-main
+      - run: pnpm typecheck
+      - run: pnpm architecture:check
+      - run: pnpm ui:check
+      - run: pnpm --filter @peer-agent/desktop ipc:check
+      - name: Save workspace build for parallel tests
+        run: tar -cf "$RUNNER_TEMP/ts-build.tar" apps/*/dist packages/*/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-ts-build-${{ inputs.os }}
+          path: ${{ runner.temp }}/ts-build.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  desktop-binaries:
+    if: inputs.ts || inputs.desktop || inputs.l2
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ inputs.os }}-desktop-binaries
+          key: ${{ hashFiles('crates/**', 'capabilities/**', 'packages/protocol/**') }}
+          cache-workspace-crates: true
+          cache-on-failure: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 12
+        run: bash scripts/ci-install-linux-deps.sh
+      - name: Build release Peer Core and credential fixtures
+        run: |
+          cargo build --locked --release -p peer-cli --bin peer-native -p peer-credential-helper --bin peer-credential-helper
+          cargo build --locked -p peer-credential-helper --example vault-fixture --features test-fixtures
+          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper} target/debug/examples/vault-fixture
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-desktop-binaries-${{ inputs.os }}
+          path: ${{ runner.temp }}/desktop-binaries.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  native-verify:
+    if: inputs.rust || inputs.l2
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - uses: ./.github/actions/ci-node
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.17
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ inputs.os }}-native-verify
+          cache-on-failure: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 12
+        run: bash scripts/ci-install-linux-deps.sh
+      - name: Build JavaScript reference packages
+        run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+      - name: Native CLI scoped validation
+        run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
+      - name: Run ADR 140 G08 against the RC.46 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/adr140-rc46-fixture.mjs
+      - name: Preserve native CLI terminal checks
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-cli-${{ inputs.os }}
+          path: ${{ runner.temp }}/native-cli
+          if-no-files-found: ignore
+          overwrite: true
+
+  js-tests:
+    if: inputs.ts || inputs.l2
+    needs: [ts-static, desktop-binaries]
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: ./.github/actions/ci-node
+        with:
+          platform-build: ${{ inputs.os }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.17
+      - name: Test
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -o pipefail
+          # Desktop tests and retries include real Electron windows.
+          display=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            display=(xvfb-run -a)
+          fi
+          log="${RUNNER_TEMP}/peer-test.log"
+          set +e
+          "${display[@]}" pnpm test 2>&1 | tee "$log"
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -eq 0 ]; then
+            exit 0
+          fi
+          echo "::warning::Full test run failed. Retrying each failed file once."
+          files=$(grep -oE '(apps|packages|scripts|marketplace)/[A-Za-z0-9_./-]+\.test\.(mjs|ts|tsx)' "$log" | sort -u)
+          if [ -z "$files" ]; then
+            echo "::error::Could not identify a failed test file to retry."
+            exit "$code"
+          fi
+          retry_failed=0
+          printf '%s\n' "$files" > "$RUNNER_TEMP/retry-files.txt"
+          # macOS runners ship Bash 3.2, which has no mapfile.
+          while IFS= read -r file; do
+            [ -n "$file" ] && [ -f "$file" ] || continue
+            echo "::group::retry $file"
+            if [[ "$file" == apps/tui/* ]]; then
+              bun test "$file" || retry_failed=1
+            else
+              "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
+            fi
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/retry-files.txt"
+          exit "$retry_failed"
+
+      - name: Preserve JavaScript test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-tests-${{ inputs.os }}
+          path: |
+            ${{ runner.temp }}/peer-test.log
+            ${{ runner.temp }}/retry-files.txt
+          if-no-files-found: ignore
+          overwrite: true
+
+  desktop-smoke-l1:
+    if: inputs.desktop && !inputs.l2
+    needs: [ts-static, desktop-binaries]
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: ./.github/actions/ci-node
+        with:
+          platform-build: ${{ inputs.os }}
+      - uses: ./.github/actions/ci-bot-smoke
+        with:
+          label: l1-${{ inputs.os }}
+
+  desktop-e2e-l2:
+    if: inputs.l2
+    needs: [ts-static, desktop-binaries]
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: ./.github/actions/ci-node
+        with:
+          platform-build: ${{ inputs.os }}
+      - uses: ./.github/actions/ci-bot-smoke
+        with:
+          shard: ${{ matrix.shard }}/4
+          label: l2-${{ inputs.os }}-${{ matrix.shard }}

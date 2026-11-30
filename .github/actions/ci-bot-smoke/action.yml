@@ -1,0 +1,36 @@
+name: Run isolated Bot shell smoke
+description: Run one Bot smoke mode and preserve its evidence
+inputs:
+  shard:
+    description: L2 shard as index/total, or empty for L1
+    default: ''
+  label:
+    description: Unique label for the result artifact
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Run Electron with the built Rust Core
+      shell: bash
+      env:
+        SHARD: ${{ inputs.shard }}
+      run: |
+        display=()
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          display=(xvfb-run -a)
+        fi
+        mode=(--l1-smoke)
+        if [[ -n "$SHARD" ]]; then
+          mode=(--l2-shard "$SHARD")
+        fi
+        export TMPDIR="$RUNNER_TEMP/bot-shell-tmp"
+        mkdir -p "$TMPDIR"
+        "${display[@]}" pnpm --filter @peer-agent/desktop smoke:bots "${mode[@]}" --output "$RUNNER_TEMP/bot-shell/bot-shell-report.json"
+    - name: Preserve Bot shell reports
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: bot-shell-${{ inputs.label }}
+        path: ${{ runner.temp }}/bot-shell
+        if-no-files-found: ignore
+        overwrite: true

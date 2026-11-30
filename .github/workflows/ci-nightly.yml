@@ -1,0 +1,14 @@
+name: CI Nightly
+
+on:
+  schedule:
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  # The scheduler lives on the default branch; the development line owns
+  # the reusable CI definition and the source under test.
+  development-l2:
+    uses: ly-ccx/Peer-Agent/.github/workflows/ci.yml@PeerAgent/dev/0.1.0
