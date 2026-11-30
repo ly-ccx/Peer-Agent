@@ -404,7 +404,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#git-branch"></use></svg><span data-i18n="bento.wt.kicker">Parallelism · ADR 80</span></div>
             <h3 data-i18n="bento.wt.title">Isolated Git worktrees per write task.</h3>
-            <p data-i18n="bento.wt.body">Independent engineering tasks run on their own worktrees while read-only explorers inspect in parallel. Git integration stays a separate explicit handoff.</p>
+            <p data-i18n="bento.wt.body">Independent write tasks can run in separate worktrees. In RC47, the Bot shows the active branch and task details show where each branch started. Git integration has its own explicit handoff.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><code>main</code><span class="mini-tag">protected base</span></div>
@@ -444,7 +444,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#target"></use></svg><span data-i18n="bento.mem.kicker">Memory &amp; Objectives · ADR 81/82</span></div>
             <h3 data-i18n="bento.mem.title">Context that compounds across days.</h3>
-            <p data-i18n="bento.mem.body">Project memory records verified facts and explicit preferences with source links—never elevating guesses into instructions. Objectives watch schedules, git or CI and speak only when facts change.</p>
+            <p data-i18n="bento.mem.body">Project memory keeps verified facts and preferences with their sources. In RC47, manage memory and preference learning from the Bot drawer. Objectives can track changes on a schedule, in Git or in CI.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><code>memory/verified</code><span class="mini-tag good">sourced</span></div>
@@ -572,7 +572,7 @@
             <span class="badge" data-i18n="release.preview">Project Bot preview · Recommended</span>
           </div>
           <p class="version" data-i18n="release.preview.ver">0.1.0-rc.40 line</p>
-          <p data-i18n="release.preview.body">Includes Project Bots, the Attention Radar, Work Panel, isolated worktrees, role-based model routing, project memory, objectives and the fourth-pane Workspace.</p>
+          <p data-i18n="release.preview.body">Includes Project Bots, the Attention Radar, Work Panel, delegated-task coordination, isolated worktrees, role-based model routing, project memory, objectives and the fourth-pane Workspace.</p>
           <div class="platform-tags">
             <span>macOS (.dmg)</span>
             <span>Windows (.exe)</span>

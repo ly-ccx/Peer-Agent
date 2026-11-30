@@ -175,35 +175,29 @@ Once a change is committed locally, push it to the tracked remote branch in the 
 
 ## Release Pull Request Gate
 
-User preference (2026-10-22): a new version or RC must include all open pull requests in this repository, not only the releasing agent's own changes.
+The 2026-11-30 Fixed Release Train rule supersedes the 2026-10-22 repository-wide merge requirement for releases and RCs.
 
-- Inventory every open PR, including drafts and PRs targeting other branches, before freezing a release. Review each PR, resolve conflicts, complete its required checks, and merge it; never silently omit another task's PR.
-- An unmerged or blocked PR blocks the release. Do not force through conflicts, bypass failing checks, or treat an excluded PR as merged. Report the concrete blocker if it cannot be resolved.
-- Freeze the candidate only after all PRs are merged, then run the release-wide build, tests, contract/type/architecture/IPC checks and complete product regression on that combined source. Earlier checks on a smaller candidate do not validate newly merged changes.
-- Check the open PR inventory again immediately before pushing the release tag; it must be empty. Include the merged PR list and final candidate identity in the release receipt.
-- Preserve uncommitted work and current runtime instances. The merge-all rule applies to submitted PRs; it does not authorize sweeping unrelated dirty files into a release or installing/restarting the app.
+- Freeze the train by naming its target branch and the ready PRs included in this release. Confirm each included PR is merged into the target branch before validating the combined candidate.
+- Move unfinished features and unrelated draft PRs to a later train. Record deferred work and why it was deferred in the release receipt. An unresolved conflict or required check on an included PR blocks that train.
+- Run the L2 release gate once on the final combined source. If source changes after validation, bind the required checks to the new candidate. Before tagging, verify the planned PRs, exact target-branch commit, and matching validation evidence.
+- Record the merged PR list, deferred work, final candidate identity, and L2 results. Preserve uncommitted work and current runtime instances.
 
 ## Validation Scope
 
-User consensus (2026-11-03) supersedes the 2026-10-22 blanket deferral of daily validation. Every code change requires validation proportionate to its behavior and boundaries; a full release campaign is not required after every edit.
+The 2026-11-30 Plan A adds tiered validation and feature integration branches. Every change still needs evidence proportionate to the behavior and boundaries it touches.
 
-- During ordinary code development and fixes, review the diff and run the relevant focused tests or isolated interaction/visual checks. Select build, type, contract, architecture or IPC checks when needed for the touched seam. This standing instruction authorizes scoped validation without asking again.
-- Cover the reported failure and affected normal/recovery paths. For persistent execution, verify existing-state recovery and later task admission as applicable, using isolated fixtures or data copies rather than experimenting on personal tasks.
-- Check available automatic CI results for the candidate and investigate relevant failures. Do not claim completion with known relevant failures. Do not trigger or wait for unrelated suites as a daily prerequisite; pending or unavailable results remain explicitly unverified.
-- Before a version or RC release, run the full build, test suite, typecheck, architecture/IPC checks and complete product regression on the final combined candidate. The merge-all PR and release gates remain mandatory.
-- Documentation-only and instruction-only edits require content/diff and consistency review only; do not run code tests for prose changes. Code changes lacking executable validation remain unverified candidates with concrete blockers, not completed fixes.
+- **L0 · local work on a single PR.** Review the diff. Run affected crate or package tests, applicable static checks such as `fmt`, `clippy`, `typecheck`, `ui:check`, `ipc:check`, or `check:packaged-main`, and focused interaction or screenshot checks. Cover reported failures, recovery and subsequent admission using isolated data. Ordinary PR work must skip local full `pnpm test`, full `scripts/native-cli/verify.mjs`, and the 200-Bot `smoke:bots` run. For documentation and instructions, check the content, references, and diff.
+- **L1 · routine PR CI.** Use the required checks wired to the PR and investigate failures that affect its scope. Workflow cache reuse, parallel job separation, and path-based routing are follow-up work in `.github/workflows/ci.yml`. The current workflow still runs its existing checks until that change lands.
+- **Feature integration branch.** For a multi-phase feature, batch changes on an integration branch with L0 and L1 checks. Open one combined PR against the target branch for integrated validation.
+- **L2 · release candidate and Nightly.** Run the full build and test suites, contract/type/architecture/IPC checks, full cross-language interop, RC upgrade compatibility, 200-Bot `smoke:bots`, and the standard `qa:product:capture` packet as release-wide validation. Concentrate this work in one cycle on the final combined candidate and in Nightly when configured. For the release PR, use its three-platform CI for the heavy checks it runs. Keep local release checks focused on source and version alignment, packaging, and targeted recovery. Record coverage that the current workflow does not produce, along with any failure or pending check.
 
 ## Product Regression
 
-During ordinary UI development, run the interaction or screenshot checks needed for the changed behavior; do not automatically run the complete product packet. Use `peer-knowledge/playbook/product-regression.md` for scoped checks and the full release gate.
+Use `peer-knowledge/playbook/product-regression.md` for scoped interaction and screenshot checks during L0 work and for the complete L2 packet.
 
-Before a version release or RC release, perform the complete product regression:
-
-- Run `pnpm qa:product:capture --output <temporary-directory-outside-repo>` for the standard isolated desktop interaction and screenshot packet.
-- The AI doing the work must inspect every required screenshot against the user goal and product north star, then write the packet's `review.json` with concrete observations. Machine success alone is not product acceptance.
-- Run `pnpm qa:product:verify --output <same-directory>`. Missing review, changed source/screenshots, incomplete cases, or unresolved blocking findings prevent acceptance.
-- State whether review was independent; implementer self-review is never called independent. State real-model, installed-build and accessibility coverage limits.
-- Existing CI runs the deterministic scenarios. The AI review is agent-driven; do not claim a scheduled or unattended model reviewer exists.
+- Collect the isolated desktop interaction and screenshot packet in L2 with `pnpm qa:product:capture --output <temporary-directory-outside-repo>`. Reuse the 200-Bot evidence from that capture within the same cycle when the workflow supports it.
+- Review every required screenshot against the user goal and product north star, and write concrete observations in the packet's `review.json`. Run `pnpm qa:product:verify --output <same-directory>` to confirm that the review matches the source and screenshots. Missing review, changed evidence, incomplete cases and unresolved blocking findings prevent packet acceptance.
+- The current CI runs deterministic checks and uploads Electron smoke evidence. Review collected artifacts and report any standard packet or review still pending. The visual review is agent-driven. State whether it was independent, plus the real-model, installed-build and accessibility coverage limits.
 
 ## Implementation Expectations
 
