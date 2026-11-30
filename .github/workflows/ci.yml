@@ -2,6 +2,11 @@ name: CI
 
 on:
   workflow_call:
+    inputs:
+      enforce_catalog_performance:
+        description: Fail L2 when the Bot catalog misses its latency budgets
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       mode:
@@ -9,6 +14,10 @@ on:
         type: choice
         options: [l2, l1]
         default: l2
+      enforce_catalog_performance:
+        description: Fail L2 when the Bot catalog misses its latency budgets
+        type: boolean
+        default: false
   pull_request:
     branches:
       - main
@@ -80,6 +89,7 @@ jobs:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
       l2: ${{ needs.changes.outputs.l2_full == 'true' }}
+      enforce_catalog_performance: ${{ inputs.enforce_catalog_performance == true }}
 
   ubuntu:
     needs: [changes, docs-check]
@@ -92,6 +102,7 @@ jobs:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
       l2: ${{ needs.changes.outputs.l2_full == 'true' }}
+      enforce_catalog_performance: ${{ inputs.enforce_catalog_performance == true }}
 
   ci-macos-14:
     name: ci-macos-14

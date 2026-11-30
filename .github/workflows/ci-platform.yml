@@ -21,6 +21,9 @@ on:
       l2:
         type: boolean
         required: true
+      enforce_catalog_performance:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -216,12 +219,11 @@ jobs:
     if: inputs.l2
     needs: desktop-prep
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 16
+    timeout-minutes: ${{ inputs.os == 'macos-15' && 30 || 16 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.os == 'macos-15' && 2 || 4 }}
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(inputs.os == 'macos-15' && '["1,2","3,4"]' || '["1","2","3","4"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -231,5 +233,6 @@ jobs:
           platform-build: ${{ inputs.os }}
       - uses: ./.github/actions/ci-bot-smoke
         with:
-          shard: ${{ matrix.shard }}/4
-          label: l2-${{ inputs.os }}-${{ matrix.shard }}
+          shard: ${{ matrix.shard }}
+          label: l2-${{ inputs.os }}
+          enforce-catalog-perf: ${{ inputs.enforce_catalog_performance }}

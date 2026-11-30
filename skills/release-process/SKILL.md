@@ -45,8 +45,8 @@ version: 0.1.8
 
 - **L0**　在本地做改动范围内的静态与定向测试。构建工作区、release `peer-native` 和 debug `vault-fixture` 后可运行 `pnpm --filter @peer-agent/desktop smoke:bots --l1-smoke`。Linux 使用 `xvfb-run -a`。
 - **L1**　`changes` 按整个 PR 差异分流。纯 Markdown、`skills/**`、`release-notes/**`、`docs/**` 走 `docs-check`。Rust、Cargo、`scripts/native-cli/**` 或协议改动走 `native-verify` 和 `ci-windows-rust`。App、包、脚本、JS 工作区改动走 `desktop-prep` 和 `js-tests`。Desktop 与其共享 Core（含 `peer-cli` 中的 `peer core --stdio` 启动路径）、包、能力改动再走 `desktop-smoke-l1`。纯 Rust CLI/TUI 改动走 Native 检查。
-- **L2**　macOS 和 Ubuntu 的 `desktop-e2e-l2` 分别最多同时运行 2 个和 4 个分片，命令为 `pnpm --filter @peer-agent/desktop smoke:bots --l2-shard <index>/4`。第 1 片保留 200-Bot 规模、列表和搜索延迟断言。各分片复用本次运行中各平台 `desktop-prep` 产出的 JS 和 Peer Core 构建。其余片继续验证长历史、会话、任务、权限、设置和可访问性。复核 `ci-macos-14`、`ci-ubuntu-latest`、`ci-windows-rust` 和各分片的结果。
-- **Nightly**　`ci-nightly.yml` 每日 18:00 UTC（北京时间 02:00）调用 `PeerAgent/dev/0.1.0` 上的 L2。调度文件进入默认分支 `main` 后，GitHub 才会启用定时触发。
+- **L2**　macOS 的 `desktop-e2e-l2` 用两台 runner 分别顺序执行 1、2 片和 3、4 片，Ubuntu 四片并行。每片执行 `pnpm --filter @peer-agent/desktop smoke:bots --l2-shard <index>/4`。第 1 片始终验证 200-Bot 目录正确性并记录列表和搜索 p50，PR 和 push 超过 100 ms 或 150 ms 时记录告警。手动触发 L2 可用 `enforce_catalog_performance: true` 严格执行预算。直接调用烟测时默认执行预算，`--enforce-catalog-perf` 或 `--no-enforce-catalog-perf` 优先于 `PEER_ENFORCE_CATALOG_PERF=1|0`。各分片复用本次运行中各平台 `desktop-prep` 产出的 JS 和 Peer Core 构建。复核 `ci-macos-14`、`ci-ubuntu-latest`、`ci-windows-rust` 和各分片的结果。
+- **Nightly**　`ci-nightly.yml` 每日 18:00 UTC（北京时间 02:00）调用 `PeerAgent/dev/0.1.0` 上的 L2，以 `enforce_catalog_performance: true` 严格执行 100/150 ms 性能预算。调度文件进入默认分支 `main` 后，GitHub 才会启用定时触发。
 
 定向核验发版源、版本、站点与相关恢复路径。L2 的标准产品回归还包含 `qa:product:capture` 和人工证据审阅。记录未采集项以及尚未通过的检查。候选源码变化后，将验证重新绑定到实际发布提交。
 

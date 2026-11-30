@@ -19,22 +19,28 @@ export const L2_SHARD_COUNT = L2_SHARDS.length;
 
 const l2Flags = ['--accessibility', '--diagnostics', '--streaming', '--effort-stability', '--work-surfaces'];
 
-export function parseSmokeMode(argv) {
-  const modes = argv.filter(arg => arg === '--l1-smoke' || arg === '--l2-shard');
-  if (modes.length === 0) return { kind: 'legacy', args: argv };
+export function parseSmokeMode(argv, enforceCatalogPerfEnv) {
+  const perfFlags = argv.filter(arg => arg === '--enforce-catalog-perf' || arg === '--no-enforce-catalog-perf');
+  if (perfFlags.length > 1) throw Error('Specify only one catalog performance flag');
+  if (!perfFlags.length && enforceCatalogPerfEnv !== undefined && !['0', '1'].includes(enforceCatalogPerfEnv)) {
+    throw Error('PEER_ENFORCE_CATALOG_PERF expects 0 or 1');
+  }
+  const catalogPerfEnforced = perfFlags.length ? perfFlags[0] === '--enforce-catalog-perf' : enforceCatalogPerfEnv !== '0';
+  const args = perfFlags.length ? argv.filter(arg => arg !== perfFlags[0]) : [...argv];
+  const modes = args.filter(arg => arg === '--l1-smoke' || arg === '--l2-shard');
+  if (modes.length === 0) return { kind: 'legacy', args, catalogPerfEnforced };
   if (modes.length > 1) throw Error('Choose exactly one of --l1-smoke or --l2-shard');
   const mode = modes[0];
-  const modeIndex = argv.indexOf(mode);
-  const args = [...argv];
+  const modeIndex = args.indexOf(mode);
   const [, value] = args.splice(modeIndex, mode === '--l1-smoke' ? 1 : 2);
   if (!(args.length === 0 || args.length === 2 && args[0] === '--output' && args[1] && !args[1].startsWith('--'))) {
-    throw Error(`${mode} only accepts --output <path> alongside the mode`);
+    throw Error(`${mode} only accepts --output <path> and an optional catalog performance flag`);
   }
-  if (mode === '--l1-smoke') return { kind: 'l1', args };
+  if (mode === '--l1-smoke') return { kind: 'l1', args, catalogPerfEnforced };
   const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value ?? '');
   if (!match || Number(match[2]) !== L2_SHARD_COUNT || Number(match[1]) > L2_SHARD_COUNT) {
     throw Error(`--l2-shard expects <index>/${L2_SHARD_COUNT}, with index between 1 and ${L2_SHARD_COUNT}`);
   }
   const index = Number(match[1]);
-  return { kind: 'l2', index, suites: L2_SHARDS[index - 1], focused: L2_FOCUSED_SCENARIOS[index - 1], args: [...args, ...l2Flags] };
+  return { kind: 'l2', index, suites: L2_SHARDS[index - 1], focused: L2_FOCUSED_SCENARIOS[index - 1], args: [...args, ...l2Flags], catalogPerfEnforced };
 }

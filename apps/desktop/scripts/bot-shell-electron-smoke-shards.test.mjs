@@ -15,6 +15,19 @@ test('shards cover the whole default smoke registry once and preserve dependenci
   assert.equal(L2_SHARDS[0][0], 'catalog-scale');
 });
 
+test('CI runs all four L2 shards once per platform with two macOS runners', () => {
+  const workflow = readFileSync(new URL('../../../.github/workflows/ci-platform.yml', import.meta.url), 'utf8');
+  const [, macosMatrix, ubuntuMatrix] = workflow.match(/fromJSON\(inputs\.os == 'macos-15' && '(\[.*?\])' \|\| '(\[.*?\])'\)/);
+  const macos = JSON.parse(macosMatrix);
+  const ubuntu = JSON.parse(ubuntuMatrix);
+  assert.deepEqual(macos, ['1,2', '3,4']);
+  assert.deepEqual(ubuntu, ['1', '2', '3', '4']);
+  const indices = Array.from({ length: L2_SHARD_COUNT }, (_, i) => String(i + 1));
+  for (const groups of [macos, ubuntu]) {
+    assert.deepEqual(groups.flatMap(group => group.split(',')), indices);
+  }
+});
+
 // Snapshot of calls in the RC.47 all-flags CI path. The remaining inline
 // assertions cover the list/search budgets, composer, sends, paging and shells.
 test('full registry retains the RC.47 CI check calls and inline assertions', () => {
@@ -56,9 +69,10 @@ test('L2 also executes each original focus-only suite once', () => {
 
 test('new modes validate boundaries without changing legacy arguments', () => {
   const flags = ['--accessibility', '--diagnostics', '--streaming', '--effort-stability', '--work-surfaces', '--recovery-only'];
-  assert.deepEqual(parseSmokeMode(flags), { kind: 'legacy', args: flags });
-  assert.deepEqual(parseSmokeMode([]), { kind: 'legacy', args: [] });
-  assert.deepEqual(parseSmokeMode(['--output', 'l1.json', '--l1-smoke']), { kind: 'l1', args: ['--output', 'l1.json'] });
+  assert.deepEqual(parseSmokeMode(flags), { kind: 'legacy', args: flags, catalogPerfEnforced: true });
+  assert.deepEqual(parseSmokeMode([]), { kind: 'legacy', args: [], catalogPerfEnforced: true });
+  assert.deepEqual(parseSmokeMode(['--output', 'l1.json', '--l1-smoke']),
+    { kind: 'l1', args: ['--output', 'l1.json'], catalogPerfEnforced: true });
   for (const index of [1, L2_SHARD_COUNT]) {
     const mode = parseSmokeMode(['--l2-shard', `${index}/${L2_SHARD_COUNT}`, '--output', 'l2.json']);
     assert.equal(mode.index, index);
@@ -70,4 +84,16 @@ test('new modes validate boundaries without changing legacy arguments', () => {
     ['--l2-shard', '1/3'], ['--l2-shard', '1.5/4'], ['--l2-shard', '1/4', '--l1-smoke'],
     ['--l1-smoke', '--recovery-only'], ['--l1-smoke', '--l1-smoke'], ['--l1-smoke', '--output'],
   ]) assert.throws(() => parseSmokeMode(args));
+});
+
+test('explicit catalog performance flags override the environment in every mode', () => {
+  for (const args of [[], ['--l1-smoke'], ['--l2-shard', '1/4']]) {
+    assert.equal(parseSmokeMode(args, '0').catalogPerfEnforced, false);
+    assert.equal(parseSmokeMode(args, '1').catalogPerfEnforced, true);
+    assert.equal(parseSmokeMode([...args, '--enforce-catalog-perf'], '0').catalogPerfEnforced, true);
+    assert.equal(parseSmokeMode([...args, '--no-enforce-catalog-perf'], '1').catalogPerfEnforced, false);
+    assert.throws(() => parseSmokeMode([...args, '--enforce-catalog-perf', '--no-enforce-catalog-perf']));
+    assert.throws(() => parseSmokeMode(args, 'false'), /PEER_ENFORCE_CATALOG_PERF expects 0 or 1/);
+  }
+  assert.deepEqual(parseSmokeMode(['--no-enforce-catalog-perf', '--output', 'report.json']).args, ['--output', 'report.json']);
 });
