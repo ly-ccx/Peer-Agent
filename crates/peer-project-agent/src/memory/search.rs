@@ -9,7 +9,7 @@ use crate::{
 };
 use peer_protocol::memory::MemoryScopeKey;
 use peer_store::{SourceRevision, memory_governance::MemoryGovernance};
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
 #[derive(PartialEq)]
 struct MemoryStamp {
@@ -38,6 +38,7 @@ impl MemorySearch {
         &mut self,
         store: &MemoryStore,
         workspace: Option<&str>,
+        active_bots: &HashSet<&str>,
         now_ms: i64,
         search: impl FnOnce(Vec<(String, Arc<SearchPartition>)>) -> T,
     ) -> T {
@@ -57,10 +58,13 @@ impl MemorySearch {
                 parts.push(user);
             }
             if let Some(ws) = workspace {
-                parts.extend(self.project(store, ws, &policy, now_ms));
+                if active_bots.contains(ws) {
+                    parts.extend(self.project(store, ws, &policy, now_ms));
+                }
             } else if let Ok(entries) = fs::read_dir(store.data_home.join("projects")) {
                 for entry in entries.flatten() {
                     if let Some(ws) = entry.file_name().to_str()
+                        && active_bots.contains(ws)
                         && entry.file_type().is_ok_and(|ty| ty.is_dir())
                         && let Ok(file) = store.project_file(ws)
                         && file.is_file()

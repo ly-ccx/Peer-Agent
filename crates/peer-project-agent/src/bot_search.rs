@@ -197,6 +197,7 @@ impl BotSearch {
         let hits = self.memories.with_partitions(
             &MemoryStore::new(data_home),
             workspace_id,
+            &active_bots,
             parse_iso_ms(&now_iso()).unwrap_or(0),
             |memory| {
                 parts.extend(memory);
@@ -422,9 +423,10 @@ mod tests {
 
         let mut cache = MemorySearch::default();
         let mut index = PartitionedSearchIndex::default();
+        let active_bots = HashSet::from([WS]);
         let at = parse_iso_ms(AT).unwrap();
         let mut search = |workspace, now, query| {
-            cache.with_partitions(&store, workspace, now, |parts| {
+            cache.with_partitions(&store, workspace, &active_bots, now, |parts| {
                 index
                     .search(parts, query, workspace, 50)
                     .unwrap()
@@ -492,6 +494,21 @@ mod tests {
         assert!(search(None, at, "hidden").is_empty());
         fs::remove_file(format).unwrap();
         assert_eq!(search(None, at, "hidden update"), ["edit"]);
+
+        let mut bot_search = BotSearch::new(home);
+        for workspace in [None, Some(WS)] {
+            assert_eq!(bot_search.search("hidden update", workspace, 50).1.len(), 1);
+        }
+        BotProfileStore::new(home).archive(WS).unwrap();
+        assert!(file.is_file());
+        for workspace in [None, Some(WS)] {
+            assert!(
+                bot_search
+                    .search("hidden update", workspace, 50)
+                    .1
+                    .is_empty()
+            );
+        }
         fs::remove_dir_all(home.join("projects").join(WS)).unwrap();
         assert!(search(None, at, "hidden").is_empty());
     }
