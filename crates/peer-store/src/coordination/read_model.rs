@@ -17,6 +17,7 @@ const BUCKETS: &[&str] = &[
     "transitions",
     "inputBindings",
     "intentDecisions",
+    "parentCoordination",
     "agentMessages",
     "agentRequests",
     "agentCommands",

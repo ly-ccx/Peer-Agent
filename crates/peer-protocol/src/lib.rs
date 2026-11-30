@@ -39,6 +39,8 @@ pub use compaction::{
 };
 
 mod coordination;
+mod parent_coordination;
+pub use parent_coordination::*;
 mod spend_budget;
 mod usage;
 pub use spend_budget::*;

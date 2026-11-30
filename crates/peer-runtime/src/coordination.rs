@@ -182,6 +182,9 @@ fn reduce_owned(mut next: Value, entry: &Value) -> Result<Value, &'static str> {
         bucket(&mut next, name)?;
     }
     match kind {
+        "worker_parent_coordination" => {
+            return crate::parent_coordination::journal::reduce(next, entry);
+        }
         "session_control" => {
             return crate::session_control::reduce_session_control(&next, entry)
                 .map_err(|e| e.code());

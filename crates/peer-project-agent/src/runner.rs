@@ -109,6 +109,7 @@ pub struct AgentTurnOutcome {
     pub turn_id: String,
     pub end: TurnEndKind,
     pub spawned_session_ids: Vec<String>,
+    pub(crate) messaged_session_ids: Vec<String>,
     pub tool_calls: usize,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
 }
@@ -2249,6 +2250,7 @@ impl ProjectAgentRunner {
                         turn_id,
                         end: TurnEndKind::CircuitOpen,
                         spawned_session_ids: vec![],
+                        messaged_session_ids: vec![],
                         tool_calls: 0,
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
@@ -2965,6 +2967,15 @@ impl ProjectAgentRunner {
             spawned_session_ids: vec![],
             messaged_session_ids: vec![],
             cancelled_session_ids: vec![],
+            coordination_notice_sessions: opts
+                .wake_events
+                .iter()
+                .filter(|event| {
+                    event["kind"] == "worker_notice" && event["coordinationWakeId"].is_string()
+                })
+                .filter_map(wake_event_session_id)
+                .map(str::to_owned)
+                .collect(),
             wake_reports: Arc::new(wake_reports),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
@@ -3408,7 +3419,7 @@ impl ProjectAgentRunner {
 
             let calls = std::mem::take(&mut model_turn.calls);
             let had_reply_draft = calls.iter().any(|call| call.name == "post_reply");
-            for call in calls {
+            for mut call in calls {
                 if cancel.is_cancelled() {
                     final_end = if is_preempted() {
                         TurnEndKind::Preempted
@@ -3426,6 +3437,17 @@ impl ProjectAgentRunner {
                 }
                 total_tool_calls += 1;
                 let call_id = format!("tc-{}", uuid::Uuid::new_v4());
+                let rejected_coordination = matches!(
+                    call.name.as_str(),
+                    "escalate_worker_question" | "message_session" | "cancel_session"
+                )
+                    && peer_runtime::parent_coordination::coordination_payload_sensitive(
+                        &call.arguments,
+                    );
+                if rejected_coordination {
+                    call.arguments = json!({});
+                    call.native_chat = None;
+                }
                 let (native_id, native_args) = call.native_chat.unwrap_or_else(|| {
                     (
                         call_id.clone(),
@@ -3473,24 +3495,28 @@ impl ProjectAgentRunner {
                     .capability(&call.name)
                     .unwrap_or("unknown")
                     .to_owned();
-                let outcome = match registry.prepare(
-                    &projection,
-                    &call.name,
-                    call.arguments.clone(),
-                    opts.workspace_path,
-                    &self.data_home,
-                ) {
-                    Ok(mut prepared) => {
-                        prepared.admission(admission.clone());
-                        match prepared.start(
-                            ProviderCall::for_host(opts.conversation_id, &call_id, &started_at),
-                            cancel.clone(),
-                        ) {
-                            Ok(fut) => fut.await,
-                            Err(e) => EffectOutcome::failed(e.0),
+                let outcome = if rejected_coordination {
+                    EffectOutcome::not_dispatched(peer_runtime::parent_coordination::SENSITIVE)
+                } else {
+                    match registry.prepare(
+                        &projection,
+                        &call.name,
+                        call.arguments.clone(),
+                        opts.workspace_path,
+                        &self.data_home,
+                    ) {
+                        Ok(mut prepared) => {
+                            prepared.admission(admission.clone());
+                            match prepared.start(
+                                ProviderCall::for_host(opts.conversation_id, &call_id, &started_at),
+                                cancel.clone(),
+                            ) {
+                                Ok(fut) => fut.await,
+                                Err(e) => EffectOutcome::failed(e.0),
+                            }
                         }
+                        Err(e) => EffectOutcome::failed(e.0),
                     }
-                    Err(e) => EffectOutcome::failed(e.0),
                 };
 
                 if call.name != ACTIVATE_SKILL_PACK_TOOL || outcome.status != "success" {
@@ -4280,6 +4306,7 @@ impl ProjectAgentRunner {
             turn_id,
             end: final_end,
             spawned_session_ids: snapshot.spawned_session_ids,
+            messaged_session_ids: snapshot.messaged_session_ids,
             tool_calls: total_tool_calls,
             failure_hold,
         })

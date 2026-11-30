@@ -1,0 +1,963 @@
+//! Supervisor bindings, effect materialization, and delivery for ADR 143.
+use super::*;
+use crate::{BotProfile, CoordinationHub, parse_iso_ms};
+use peer_protocol::{
+    CoordinationEscalationReason, EscalateWorkerQuestion, MAX_PARENT_QA_ROUNDS,
+    ParentNoticePayload, ParentNoticeReceipt, SubmitCoordinationDecision, UserDecisionReceipt,
+};
+use peer_runtime::{
+    capability::CapabilityError,
+    parent_coordination::{
+        coordination_text,
+        journal::{Binding, Command, Transaction},
+        validate_coordination_artifact, validate_parent_question,
+    },
+    providers::ProviderCall,
+};
+
+pub(super) struct WorkerCoordination {
+    hub: Arc<CoordinationHub>,
+    transitions: Arc<Mutex<()>>,
+    lease_epoch: String,
+    binding: Binding,
+    plan_path: PathBuf,
+    home: PathBuf,
+    workspace: PathBuf,
+}
+
+fn binding(plan: &Value, worker: Option<&str>) -> Result<Binding, ProjectError> {
+    let origin = &plan["delegationOrigin"];
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ProjectError::code("coordination_binding_invalid"))
+    };
+    if origin["depth"] != 1 || origin["coordinationBinding"].is_object() {
+        return Err(ProjectError::code("coordination_binding_invalid"));
+    }
+    Ok(Binding {
+        workspace_id: text(&origin["workspaceId"])?,
+        parent_conversation_id: text(&origin["parentConversationId"])?,
+        session_id: text(&origin["sessionId"])?,
+        follow_up_epoch: origin["followUpEpoch"].as_u64().unwrap_or(0),
+        execution_epoch: text(&origin["executionGeneration"])?,
+        goal_revision: origin["goalRevision"].as_u64().unwrap_or(0),
+        plan_id: text(&plan["planId"])?,
+        worker_conversation_id: worker
+            .map(str::to_owned)
+            .map(Ok)
+            .unwrap_or_else(|| text(&origin["workerConversationId"]))?,
+        matter_id: origin["matterId"].as_str().map(str::to_owned),
+    })
+}
+
+fn stopped(plan: &Value) -> bool {
+    let origin = &plan["delegationOrigin"];
+    origin["cancellation"].is_object()
+        || origin["takeover"].is_object()
+        || origin["supersededBy"].is_string()
+        || matches!(
+            derive_session_status(plan).as_str(),
+            "accepted"
+                | "cancelled"
+                | "superseded"
+                | "stopping"
+                | "paused"
+                | "result_ready"
+                | "failed"
+        )
+}
+
+fn transaction(binding: Binding, command: Command) -> Transaction {
+    let at = now_iso();
+    let now_ms = parse_iso_ms(&at).unwrap_or(0);
+    Transaction {
+        binding,
+        at,
+        now_ms,
+        command,
+    }
+}
+
+fn stored_binding(row: &Value) -> Result<Binding, ProjectError> {
+    serde_json::from_value(row["binding"].clone()).map_err(|_| ProjectError::code("out_of_scope"))
+}
+
+impl WorkerCoordination {
+    pub(super) fn check_action(&self) -> Result<(), CapabilityError> {
+        let _lock = self
+            .transitions
+            .lock()
+            .map_err(|_| CapabilityError("STATE_LOCK_POISONED"))?;
+        if !self
+            .hub
+            .holds_generation(&self.binding.workspace_id, &self.lease_epoch)
+        {
+            return Err(CapabilityError("LEASE_REQUIRED"));
+        }
+        let plan: Value = fs::read(&self.plan_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .ok_or(CapabilityError("coordination_binding_invalid"))?;
+        if binding(&plan, None).ok().as_ref() != Some(&self.binding) || stopped(&plan) {
+            return Err(CapabilityError("coordination_binding_invalid"));
+        }
+        if plan["delegationOrigin"]["readOnly"] == true {
+            return Ok(());
+        }
+        if matches!(
+            plan["runner"]["blockedReason"].as_str(),
+            Some("parent_escalated_decision" | "parent_decision_pending_delivery")
+        ) {
+            return Err(CapabilityError("parent_escalated_decision"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn notify(
+        &self,
+        call: &ProviderCall,
+        payload: ParentNoticePayload,
+    ) -> Result<ParentNoticeReceipt, CapabilityError> {
+        let read = || -> Result<ParentNoticeReceipt, ProjectError> {
+            let _lock = self
+                .transitions
+                .lock()
+                .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+            if !self
+                .hub
+                .holds_generation(&self.binding.workspace_id, &self.lease_epoch)
+                || call.conversation_id() != self.binding.worker_conversation_id
+            {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            let plan: Value = fs::read(&self.plan_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .ok_or_else(|| ProjectError::code("coordination_binding_invalid"))?;
+            if binding(&plan, None)? != self.binding || stopped(&plan) {
+                return Err(ProjectError::code("coordination_binding_invalid"));
+            }
+            for reference in &payload.artifact_refs {
+                validate_coordination_artifact(
+                    reference,
+                    &self.workspace,
+                    &self.home,
+                    &self.binding.worker_conversation_id,
+                    "local.interaction.notify_parent",
+                )
+                .map_err(|error| ProjectError::code(error.0))?;
+            }
+            let receipt = self.hub.commit_parent_coordination(transaction(
+                self.binding.clone(),
+                Command::Notice {
+                    call_id: call.tool_call_id().to_owned(),
+                    payload,
+                },
+            ))?;
+            serde_json::from_value(receipt)
+                .map_err(|_| ProjectError::code("coordination_receipt_invalid"))
+        };
+        read().map_err(|error| CapabilityError(error.code))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AnswerIdentity<'a> {
+    pub request_id: Option<&'a str>,
+    pub expected_revision: Option<u64>,
+    pub receipt_id: Option<&'a str>,
+    pub chosen_option_id: Option<&'a str>,
+    pub wake_amend: bool,
+}
+
+impl AnswerIdentity<'_> {
+    pub(crate) fn explicit(&self) -> bool {
+        self.request_id.is_some()
+            || self.expected_revision.is_some()
+            || self.receipt_id.is_some()
+            || self.chosen_option_id.is_some()
+    }
+}
+
+impl SessionSupervisor {
+    pub(super) fn parent_question_round_limit(&self, workspace: &str) -> u64 {
+        self.profiles
+            .read(workspace)
+            .and_then(|profile| {
+                profile
+                    .extra
+                    .get("maxParentQaRounds")
+                    .and_then(Value::as_u64)
+            })
+            .or_else(|| {
+                let raw = fs::read(self.data_home.join("settings.json")).ok()?;
+                let settings: Value = serde_json::from_slice(&raw).ok()?;
+                settings["projectAgent"]["maxParentQaRounds"].as_u64()
+            })
+            .filter(|limit| (1..=MAX_PARENT_QA_ROUNDS).contains(limit))
+            .unwrap_or(MAX_PARENT_QA_ROUNDS)
+    }
+
+    pub(crate) fn with_parent_coordination(mut self, hub: Arc<CoordinationHub>) -> Self {
+        self.parent_coordination = Some(hub);
+        self
+    }
+
+    fn coordination_hub(&self) -> Result<&CoordinationHub, ProjectError> {
+        self.parent_coordination
+            .as_deref()
+            .ok_or_else(|| ProjectError::code("coordination_unavailable"))
+    }
+
+    pub(super) fn parent_coordination_worker(
+        &self,
+        plan: &Value,
+        conversation: Option<&str>,
+        workspace: &Path,
+    ) -> Option<WorkerCoordination> {
+        let bound = binding(plan, conversation).ok()?;
+        let hub = self.parent_coordination.as_ref()?;
+        let lease_epoch = hub.lease_epoch(&bound.workspace_id)?;
+        if !hub.holds_generation(&bound.workspace_id, &lease_epoch) {
+            return None;
+        }
+        Some(WorkerCoordination {
+            hub: Arc::clone(hub),
+            transitions: Arc::clone(&self.transitions),
+            lease_epoch,
+            plan_path: self.plan_file(&bound.plan_id),
+            binding: bound,
+            home: self.data_home.clone(),
+            workspace: workspace.to_owned(),
+        })
+    }
+
+    pub(super) fn coordination_stopped_episode(&self, plan: &Value) -> Option<&'static str> {
+        let reason = plan["runner"]["blockedReason"].as_str();
+        if !matches!(
+            reason,
+            Some("parent_escalated_decision" | "parent_decision_pending_delivery")
+        ) {
+            return None;
+        }
+        Some(if reason == Some("parent_escalated_decision") {
+            "waiting_user"
+        } else {
+            "waiting_agent"
+        })
+    }
+
+    pub(super) fn commit_worker_question(
+        &self,
+        plan: &mut Value,
+        question: &Value,
+    ) -> Result<(), ProjectError> {
+        let bound = binding(plan, None)?;
+        let checkpoint = self
+            .load_worker_checkpoint(plan)?
+            .ok_or_else(|| ProjectError::code("worker_checkpoint_unavailable"))?;
+        let payload =
+            validate_parent_question(question["payload"].clone()).map_err(ProjectError::code)?;
+        let call_id = question["id"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("coordination_binding_invalid"))?;
+        let max_rounds = plan["delegationOrigin"]["parentCoordinationMaxRounds"]
+            .as_u64()
+            .unwrap_or_else(|| self.parent_question_round_limit(&bound.workspace_id));
+        let no_progress = self.answer_observed_without_progress(plan, &bound)?;
+        let row = self
+            .coordination_hub()?
+            .commit_parent_coordination(transaction(
+                bound,
+                Command::Question {
+                    payload,
+                    call_id: call_id.to_owned(),
+                    legacy_request_id: None,
+                    checkpoint_ref: checkpoint.identity.stream_id,
+                    max_rounds,
+                    answer_observed_without_progress: no_progress,
+                },
+            ))?;
+        self.materialize_coordination(plan, &row)
+    }
+
+    fn answer_observed_without_progress(
+        &self,
+        plan: &Value,
+        bound: &Binding,
+    ) -> Result<bool, ProjectError> {
+        let Some(previous) = plan["delegationOrigin"]["lastAnsweredAgentWaitMessageId"].as_str()
+        else {
+            return Ok(false);
+        };
+        let history = crate::read_full_conversation_messages(
+            &self.conversations,
+            &bound.worker_conversation_id,
+        )?;
+        let mut after_answer = false;
+        for message in history {
+            if message["kind"] == "agent_answer" && message["replyTo"] == json!([previous]) {
+                after_answer = true;
+                continue;
+            }
+            if after_answer
+                && message["segments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|segment| {
+                        let result = &segment["result"];
+                        segment["type"] == "tool-call"
+                            && result.is_object()
+                            && result["evidence"]["dispatchOutcome"] != "not_dispatched"
+                            && result["status"] != "denied"
+                            && result["capabilityId"].as_str().is_some_and(|capability| {
+                                !matches!(
+                                    capability,
+                                    "local.interaction.request_parent_input"
+                                        | "local.interaction.notify_parent"
+                                )
+                            })
+                    })
+            {
+                return Ok(false);
+            }
+        }
+        let current = self.session_changed_files(plan);
+        Ok(after_answer
+            && plan["delegationOrigin"]["coordinationAnswerChangedFiles"] == json!(current))
+    }
+
+    fn checked_plan_for_row(
+        &self,
+        workspace: &str,
+        parent: Option<&str>,
+        row: &Value,
+    ) -> Result<(Binding, Value), ProjectError> {
+        let stored = stored_binding(row)?;
+        if stored.workspace_id != workspace
+            || parent.is_some_and(|parent| parent != stored.parent_conversation_id)
+        {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        let plan = self.plan_for_bot(
+            workspace,
+            &stored.parent_conversation_id,
+            &stored.session_id,
+        )?;
+        if binding(&plan, None)? != stored || stopped(&plan) {
+            return Err(ProjectError::code("coordination_request_stale"));
+        }
+        let profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("out_of_scope"))?;
+        if profile.agent_conversation_id.as_deref() != Some(&stored.parent_conversation_id) {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        Ok((stored, plan))
+    }
+
+    pub(crate) fn escalate_worker_question(
+        &self,
+        workspace: &str,
+        parent: &str,
+        input: EscalateWorkerQuestion,
+    ) -> Result<Value, ProjectError> {
+        let _transition = self.transition_lock()?;
+        self.escalate_worker_question_locked(workspace, parent, input)
+    }
+
+    fn escalate_worker_question_locked(
+        &self,
+        workspace: &str,
+        parent: &str,
+        input: EscalateWorkerQuestion,
+    ) -> Result<Value, ProjectError> {
+        let hub = self.coordination_hub()?;
+        let state = hub.read_state(workspace)?;
+        let target = match (&input.request_id, &input.source_notice_id) {
+            (Some(id), None) => &state["agentRequests"][id],
+            (None, Some(id)) => &state["agentMessages"][id],
+            _ => return Err(ProjectError::code("tool_arguments_invalid")),
+        };
+        let (bound, mut plan) = self.checked_plan_for_row(workspace, Some(parent), target)?;
+        if target["revision"].as_u64() != Some(input.expected_revision)
+            || input.request_id.is_some()
+                && (target["status"] != "open" || target["responder"] != "parent")
+        {
+            return Err(ProjectError::code("coordination_request_stale"));
+        }
+
+        self.check_recovery_gates(&plan)?;
+        let row =
+            hub.commit_parent_coordination(transaction(bound, Command::Escalate { input }))?;
+        self.materialize_coordination(&mut plan, &row)?;
+        Ok(
+            json!({"ok":true,"requestId":row["requestId"],"revision":row["revision"],"decisionCard":row["decisionCard"]}),
+        )
+    }
+
+    pub fn submit_coordination_decision(
+        &self,
+        input: SubmitCoordinationDecision,
+    ) -> Result<UserDecisionReceipt, ProjectError> {
+        if peer_runtime::parent_coordination::coordination_payload_sensitive(&json!(input)) {
+            return Err(ProjectError::code(
+                peer_runtime::parent_coordination::SENSITIVE,
+            ));
+        }
+        let _transition = self.transition_lock()?;
+        let hub = self.coordination_hub()?;
+        let workspace = input.workspace_id.clone();
+        let id = input.request_id.clone();
+        let state = hub.read_state(&workspace)?;
+        let (bound, mut plan) =
+            self.checked_plan_for_row(&workspace, None, &state["agentRequests"][&id])?;
+        let receipt =
+            hub.commit_parent_coordination(transaction(bound, Command::UserDecision { input }))?;
+        let state = hub.read_state(&workspace)?;
+        self.materialize_coordination(&mut plan, &state["agentRequests"][&id])?;
+        serde_json::from_value(receipt)
+            .map_err(|_| ProjectError::code("coordination_receipt_invalid"))
+    }
+
+    pub(super) fn answer_coordination_locked(
+        &self,
+        plan: &mut Value,
+        text: &str,
+        attachments: &[Value],
+        identity: &AnswerIdentity<'_>,
+    ) -> Result<Option<WorkSessionSummary>, ProjectError> {
+        let Some(hub) = self.parent_coordination.as_deref() else {
+            return if identity.explicit() {
+                Err(ProjectError::code("coordination_unavailable"))
+            } else {
+                Ok(None)
+            };
+        };
+        let Some(workspace) = plan["delegationOrigin"]["workspaceId"].as_str() else {
+            return Err(ProjectError::code("out_of_scope"));
+        };
+        if !hub.holds(workspace) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let state = hub.read_state(workspace)?;
+        let candidate = identity
+            .request_id
+            .or_else(|| plan["delegationOrigin"]["agentWaitMessageId"].as_str());
+        let Some(id) = candidate else {
+            return if identity.explicit() {
+                Err(ProjectError::code("coordination_request_stale"))
+            } else {
+                Ok(None)
+            };
+        };
+        let row = &state["agentRequests"][id];
+        if row["binding"].is_null() {
+            return if identity.explicit() {
+                Err(ProjectError::code("coordination_request_stale"))
+            } else {
+                Ok(None)
+            };
+        }
+        let bound = binding(plan, None)?;
+        if json!(bound) != row["binding"] {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        if row["status"] == "answered_by_user"
+            && (identity.request_id.is_none() || identity.expected_revision.is_none())
+        {
+            return Err(ProjectError::code("coordination_request_stale"));
+        }
+        self.check_recovery_gates(plan)?;
+        if row["checkpointRef"].is_string() && self.load_worker_checkpoint(plan)?.is_none() {
+            return Err(ProjectError::code("worker_checkpoint_unavailable"));
+        }
+        let expected = identity
+            .expected_revision
+            .or_else(|| row["revision"].as_u64())
+            .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
+        let row = hub.commit_parent_coordination(transaction(
+            bound,
+            Command::Answer {
+                request_id: id.to_owned(),
+                expected_revision: expected,
+                receipt_id: identity.receipt_id.map(str::to_owned),
+                chosen_option_id: identity.chosen_option_id.map(str::to_owned),
+                text: coordination_text(text, 8000, false).map_err(ProjectError::code)?,
+                attachments: attachments.to_vec(),
+            },
+        ))?;
+        self.materialize_coordination(plan, &row)?;
+        Ok(Some(self.summarize(plan)))
+    }
+
+    pub(crate) fn consume_coordination_cancel(
+        &self,
+        workspace: &str,
+        parent: &str,
+        session: &str,
+        receipt_id: &str,
+        request_id: &str,
+        expected_revision: u64,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let hub = self.coordination_hub()?;
+        let state = hub.read_state(workspace)?;
+        let (bound, mut plan) = self.checked_plan_for_row(
+            workspace,
+            Some(parent),
+            &state["agentRequests"][request_id],
+        )?;
+        if bound.session_id != session {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        let row = hub.commit_parent_coordination(transaction(
+            bound,
+            Command::Cancel {
+                request_id: request_id.to_owned(),
+                expected_revision,
+                receipt_id: receipt_id.to_owned(),
+            },
+        ))?;
+        self.materialize_coordination(&mut plan, &row)?;
+        let cancelled = self.read_plan(plan["planId"].as_str().unwrap_or_default())?;
+        Ok(self.summarize(&cancelled))
+    }
+
+    fn materialize_coordination(&self, plan: &mut Value, row: &Value) -> Result<(), ProjectError> {
+        let id = row["requestId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
+        let revision = row["revision"]
+            .as_u64()
+            .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
+        if plan["delegationOrigin"]["coordinationRequestId"] == id
+            && plan["delegationOrigin"]["coordinationRequestRevision"].as_u64() == Some(revision)
+        {
+            return Ok(());
+        }
+        let at = now_iso();
+        match row["workerDisposition"].as_str() {
+            Some("waiting_agent" | "waiting_user" | "parent_decision_pending_delivery") => {
+                let waiting_user = row["workerDisposition"] == "waiting_user";
+                plan["delegationOrigin"]["agentWaitMessageId"] = json!(id);
+                plan["delegationOrigin"]["agentWaitQuestion"] = row["payload"]["question"].clone();
+                plan["runner"]["status"] = json!(if waiting_user {
+                    "waiting_user"
+                } else {
+                    "blocked"
+                });
+                plan["runner"]["waitingOnUser"] = json!(waiting_user);
+                plan["runner"]["blockedReason"] = json!(match row["workerDisposition"].as_str() {
+                    Some("waiting_user") => "parent_escalated_decision",
+                    Some("parent_decision_pending_delivery") => "parent_decision_pending_delivery",
+                    _ => "waiting_parent_agent",
+                });
+            }
+            Some("answer_pending") => {
+                let bound = stored_binding(row)?;
+                let answer = &row["parentAnswer"];
+                let mut content = answer["text"].as_str().unwrap_or("").to_owned();
+                if let Some(option) = row["userDecisionReceipt"]["chosenOption"]["label"]
+                    .as_str()
+                    .or_else(|| row["userDecisionReceipt"]["freeText"].as_str())
+                {
+                    content =
+                        format!("Recorded user decision:\n{option}\n\nParent handoff:\n{content}");
+                }
+                let running_notification =
+                    row["checkpointRef"].is_null() && self.load_worker_checkpoint(plan)?.is_none();
+                if running_notification {
+                    let seq = plan["delegationOrigin"]["pendingSteerSeq"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or_else(|| ProjectError::code("session_message_limit"))?;
+                    let mailbox = plan["conversationId"]
+                        .as_str()
+                        .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+                    self.conversations.append_message_idempotent(mailbox,&json!({
+                        "id":answer["id"],"role":"user","kind":"agent_answer","replyTo":[id],"content":content,
+                        "attachments":answer["attachments"],"createdAt":answer["createdAt"],
+                        "followUpEpoch":bound.follow_up_epoch,"steerSeq":seq,"receiptId":row["userDecisionReceipt"]["receiptId"],
+                    }),&at,None)?;
+                    plan["delegationOrigin"]["pendingSteerSeq"] = json!(seq);
+                    plan["delegationOrigin"]["pendingSteerEpoch"] = json!(bound.follow_up_epoch);
+                    plan["runner"]["status"] = json!("running");
+                } else {
+                    if self.load_worker_checkpoint(plan)?.is_none() {
+                        return Err(ProjectError::code("worker_checkpoint_unavailable"));
+                    }
+                    self.conversations.append_message_idempotent(&bound.worker_conversation_id,&json!({
+                        "id":answer["id"],"role":"user","kind":"agent_answer","replyTo":[id],"content":content,
+                        "attachments":answer["attachments"],"createdAt":answer["createdAt"],
+                        "receiptId":row["userDecisionReceipt"]["receiptId"],
+                    }),&at,None)?;
+                    plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);
+                    plan["delegationOrigin"]["phase"] = json!("queued");
+                    plan["status"] = json!("accepted");
+                    plan["runner"]["status"] = json!("running");
+                }
+                plan["delegationOrigin"]["agentWaitMessageId"] = Value::Null;
+                plan["delegationOrigin"]["agentWaitQuestion"] = Value::Null;
+                plan["delegationOrigin"]["lastAnsweredAgentWaitMessageId"] = json!(id);
+                plan["delegationOrigin"]["coordinationAnswerChangedFiles"] =
+                    json!(self.session_changed_files(plan));
+                plan["runner"]["waitingOnUser"] = json!(false);
+                plan["runner"]["blockedReason"] = Value::Null;
+            }
+            Some("cancel_pending") => {
+                return self
+                    .apply_session_control(
+                        plan.clone(),
+                        &bound.session_id,
+                        "cancel",
+                        "user_decision_cancel",
+                        SessionControlOrigin::User,
+                    )
+                    .map(|_| ());
+            }
+            _ => return Ok(()),
+        }
+        plan["delegationOrigin"]["coordinationRequestId"] = json!(id);
+        plan["delegationOrigin"]["coordinationRequestRevision"] = json!(revision);
+        plan["updatedAt"] = json!(at);
+        self.write_plan(plan)
+    }
+
+    fn adopt_legacy_parent_questions_locked(
+        &self,
+        workspace: &str,
+        hub: &CoordinationHub,
+    ) -> Result<(), ProjectError> {
+        let ledger = hub.read_state(workspace)?;
+        for mut plan in self.list_workspace_plans(workspace) {
+            if plan["runner"]["blockedReason"] != "waiting_parent_agent"
+                || plan["delegationOrigin"]["coordinationRequestId"].is_string()
+                || stopped(&plan)
+            {
+                continue;
+            }
+            let origin = &plan["delegationOrigin"];
+            let (Some(id), Some(question)) = (
+                origin["agentWaitMessageId"].as_str(),
+                origin["agentWaitQuestion"].as_str(),
+            ) else {
+                continue;
+            };
+            if ledger["agentRequests"][id]["binding"].is_null()
+                && !ledger["agentRequests"][id].is_null()
+            {
+                continue;
+            }
+            let (Ok(bound), Ok(Some(checkpoint))) =
+                (binding(&plan, None), self.load_worker_checkpoint(&plan))
+            else {
+                continue;
+            };
+            let Ok(payload) = validate_parent_question(json!({"question":question})) else {
+                continue;
+            };
+            let max_rounds = self.parent_question_round_limit(workspace);
+            let row = hub.commit_parent_coordination(transaction(
+                bound,
+                Command::Question {
+                    call_id: id.to_owned(),
+                    legacy_request_id: Some(id.to_owned()),
+                    payload,
+                    checkpoint_ref: checkpoint.identity.stream_id,
+                    max_rounds,
+                    answer_observed_without_progress: false,
+                },
+            ))?;
+            self.materialize_coordination(&mut plan, &row)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_parent_steer_locked(
+        &self,
+        plan: &Value,
+        steer_seq: u64,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), ProjectError> {
+        let Ok(bound) = binding(plan, None) else {
+            return Ok(());
+        };
+        let Some(hub) = self
+            .parent_coordination
+            .as_deref()
+            .filter(|hub| hub.has_parent_protocol(&bound.workspace_id))
+        else {
+            return Ok(());
+        };
+        hub.commit_parent_coordination(transaction(
+            bound,
+            Command::RecordSteer {
+                steer_seq,
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+            },
+        ))?;
+        Ok(())
+    }
+
+    pub(super) fn close_coordination_for_plan_locked(
+        &self,
+        plan: &Value,
+        reason: &str,
+    ) -> Result<(), ProjectError> {
+        let Ok(bound) = binding(plan, None) else {
+            return Ok(());
+        };
+        let Some(hub) = self
+            .parent_coordination
+            .as_deref()
+            .filter(|hub| hub.has_parent_protocol(&bound.workspace_id))
+        else {
+            return Ok(());
+        };
+        let state = hub.read_state(&bound.workspace_id)?;
+        for row in state["agentRequests"]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.values())
+        {
+            if row["binding"] != json!(bound)
+                || row["closeReason"].is_string()
+                || row["status"] != "open"
+                    && !(row["status"] == "answered_by_user" && row["consumedAt"].is_null())
+            {
+                continue;
+            }
+            let Some(id) = row["requestId"].as_str() else {
+                continue;
+            };
+            let Some(revision) = row["revision"].as_u64() else {
+                continue;
+            };
+            hub.commit_parent_coordination(transaction(
+                bound.clone(),
+                Command::Close {
+                    request_id: id.to_owned(),
+                    expected_revision: revision,
+                    reason: reason.to_owned(),
+                },
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recover_parent_coordination(&self, workspace: &str) -> Result<(), ProjectError> {
+        let _transition = self.transition_lock()?;
+        let hub = self.coordination_hub()?;
+        self.adopt_legacy_parent_questions_locked(workspace, hub)?;
+        let state = hub.read_state(workspace)?;
+        let mut rows: Vec<_> = state["agentRequests"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|row| row["binding"].is_object())
+            .collect();
+        rows.sort_unstable_by_key(|row| {
+            row["seq"]
+                .as_str()
+                .and_then(|seq| seq.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        let mut seen = HashSet::new();
+        for row in rows.into_iter().rev() {
+            if let Ok((bound, mut plan)) = self.checked_plan_for_row(workspace, None, row)
+                && seen.insert(bound.session_id.clone())
+            {
+                self.materialize_coordination(&mut plan, row)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_due_coordination_wakes(&self, workspace: &str, now_ms: i64) -> bool {
+        self.coordination_wakes(workspace, None, now_ms)
+            .is_ok_and(|events| !events.is_empty())
+    }
+
+    pub(crate) fn coordination_wakes(
+        &self,
+        workspace: &str,
+        parent: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Vec<Value>, ProjectError> {
+        let hub = self.coordination_hub()?;
+        if !hub.has_parent_protocol(workspace) || !hub.holds(workspace) {
+            return Ok(vec![]);
+        }
+        let state = hub.read_state(workspace)?;
+        let mut ready = Vec::new();
+        for wake in state["parentCoordination"]["wakes"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            let kind = wake["kind"].as_str().unwrap_or("");
+            if !matches!(
+                kind,
+                "worker_notice" | "worker_question" | "user_decision_receipt"
+            ) || wake["dueMs"].as_i64().is_none_or(|due| due > now_ms)
+                || wake["seq"] == wake["observedSeq"]
+            {
+                continue;
+            }
+            let Ok((bound, plan)) = self.checked_plan_for_row(workspace, parent, wake) else {
+                continue;
+            };
+            let id = wake["id"].as_str().unwrap_or("");
+            let seq = wake["seq"].as_str().unwrap_or("");
+            let row = if kind == "worker_notice" {
+                &state["agentMessages"][wake["noticeId"].as_str().unwrap_or("")]
+            } else {
+                &state["agentRequests"][wake["requestId"].as_str().unwrap_or("")]
+            };
+            let safe = crate::coordination_log::safe_coordination_row(&self.data_home, &plan, row);
+            let payload = match kind {
+                "worker_notice" => {
+                    json!({"noticeId":row["noticeId"],"notice":safe["payload"],"coalescedCount":wake["coalescedCount"]})
+                }
+                "worker_question" => {
+                    json!({"requestId":row["requestId"],"revision":row["revision"],
+                    "responder":row["responder"],"question":safe["payload"]["question"],"questionPayload":safe["payload"],
+                    "loopGuardTriggered":row["loopGuardTriggered"],"recentQuestions":safe["recentQuestions"]})
+                }
+                _ => {
+                    json!({"requestId":row["requestId"],"revision":row["revision"],"receipt":safe["userDecisionReceipt"]})
+                }
+            };
+            ready.push(json!({
+                "eventId":format!("adr143-{id}-{seq}"),"kind":kind,"workspaceId":workspace,"sessionId":bound.session_id,
+                "at":wake["at"],"payload":payload,
+                "coordinationWakeId":id,"coordinationSeq":seq,"priority":wake["priority"],"binding":bound,
+            }));
+        }
+        ready.sort_by_key(|event| {
+            (
+                event["priority"].as_u64().unwrap_or(4),
+                event["coordinationSeq"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0),
+            )
+        });
+        ready.truncate(32);
+        Ok(ready)
+    }
+
+    pub(crate) fn admit_coordination_wakes(&self, events: &[Value]) -> Result<(), ProjectError> {
+        if !events.iter().any(|event| {
+            event["kind"] == "worker_notice" && event["coordinationWakeId"].is_string()
+        }) {
+            return Ok(());
+        }
+        let _transition = self.transition_lock()?;
+        let hub = self.coordination_hub()?;
+        for event in events.iter().filter(|event| {
+            event["kind"] == "worker_notice" && event["coordinationWakeId"].is_string()
+        }) {
+            let bound = stored_binding(event)?;
+            let id = event["coordinationWakeId"].as_str().unwrap_or("");
+            let seq = event["coordinationSeq"].as_str().unwrap_or("");
+            let result = hub.commit_parent_coordination(transaction(
+                bound,
+                Command::AdmitNotice {
+                    group_id: id.to_owned(),
+                    seq: seq.to_owned(),
+                },
+            ));
+            if let Err(error) = result
+                && error.code != "coordination_request_stale"
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn settle_coordination_wakes(
+        &self,
+        workspace: &str,
+        parent: &str,
+        events: &[Value],
+        observe: bool,
+        acknowledge: bool,
+    ) -> Result<(), ProjectError> {
+        if !events
+            .iter()
+            .any(|event| event["coordinationWakeId"].is_string())
+        {
+            return Ok(());
+        }
+        let _transition = self.transition_lock()?;
+        let hub = self.coordination_hub()?;
+        for event in events
+            .iter()
+            .filter(|event| event["coordinationWakeId"].is_string())
+        {
+            if event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
+            {
+                let id = event["payload"]["requestId"].as_str().unwrap_or("");
+                let state = hub.read_state(workspace)?;
+                let row = &state["agentRequests"][id];
+                if row["status"] == "open"
+                    && row["responder"] == "parent"
+                    && let Some(revision) = row["revision"].as_u64()
+                {
+                    let result = self.escalate_worker_question_locked(workspace,parent,EscalateWorkerQuestion {
+                        request_id:Some(id.to_owned()),source_notice_id:None,expected_revision:revision,
+                        reason:CoordinationEscalationReason::CoordinationLoopGuard,
+                        parent_rationale:"The Worker is blocked by the coordination loop guard. A decision is required to continue.".into(),
+                        recommended_option_id:None,question:None,options:None,
+                    });
+                    if let Err(error) = result
+                        && !matches!(
+                            error.code,
+                            "current_user_required"
+                                | "worker_budget_exhausted"
+                                | "coordination_request_stale"
+                                | "out_of_scope"
+                        )
+                    {
+                        return Err(error);
+                    }
+                }
+                continue;
+            }
+            // Questions and receipts retain the wake obligation until resolved.
+            if !observe || event["kind"] != "worker_notice" {
+                continue;
+            }
+            let bound = stored_binding(event)?;
+            let result = hub.commit_parent_coordination(transaction(
+                bound,
+                Command::Observe {
+                    id: event["coordinationWakeId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    observed_seq: event["coordinationSeq"].as_str().unwrap_or("").to_owned(),
+                    acknowledge,
+                },
+            ));
+            if let Err(error) = result
+                && !matches!(error.code, "coordination_request_stale" | "out_of_scope")
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}

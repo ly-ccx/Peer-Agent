@@ -1,0 +1,393 @@
+//! Bounded ADR 143 projection for the Bot tool and local RPC clients.
+use crate::{BotProfile, BotProfileStore, ProjectError, SessionSupervisor, is_valid_workspace_id};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use peer_protocol::{
+    CoordinationArtifactRef, CoordinationExchangeItem, CoordinationLogPage, CoordinationLogQuery,
+};
+use peer_runtime::parent_coordination::{
+    coordination_payload_sensitive, journal::digest, validate_coordination_artifact,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::Path};
+
+const OUT_OF_SCOPE: &str = "out_of_scope";
+const CURSOR: &str = "coordination_cursor_invalid";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Cursor {
+    version: u32,
+    scope: String,
+    through: u64,
+    before: u64,
+}
+
+fn ordinal(value: &Value) -> u64 {
+    value
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn authorized_profile(home: &Path, workspace: &str) -> Result<BotProfile, ProjectError> {
+    if !is_valid_workspace_id(workspace) {
+        return Err(ProjectError::code(OUT_OF_SCOPE));
+    }
+    BotProfileStore::new(home)
+        .read(workspace)
+        .filter(BotProfile::is_active)
+        .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))
+}
+
+fn workspace(plan: &Value) -> Option<&Path> {
+    plan["deliveryBinding"]["worktreePath"]
+        .as_str()
+        .or_else(|| plan["targetWorkspacePath"].as_str())
+        .or_else(|| plan["originWorkspacePath"].as_str())
+        .map(Path::new)
+}
+
+fn retain_refs(home: &Path, plan: &Value, refs: &mut Vec<CoordinationArtifactRef>) {
+    refs.retain(|reference| {
+        let Some(path) = workspace(plan) else {
+            return false;
+        };
+        let Some(conversation) = plan["delegationOrigin"]["workerConversationId"].as_str() else {
+            return false;
+        };
+        validate_coordination_artifact(
+            reference,
+            path,
+            home,
+            conversation,
+            "local.delegation.get_session",
+        )
+        .is_ok()
+    });
+}
+
+pub(crate) fn safe_coordination_row(home: &Path, plan: &Value, row: &Value) -> Value {
+    let mut row = row.clone();
+    for field in [
+        "payload",
+        "recentQuestions",
+        "userDecisionReceipt",
+        "parentAnswer",
+        "parentRationale",
+        "decisionCard",
+    ] {
+        if coordination_payload_sensitive(&row[field]) {
+            row[field] = json!({"unavailable":true});
+        }
+    }
+    if let Some(refs) = row["payload"].get_mut("artifactRefs") {
+        let mut parsed: Vec<CoordinationArtifactRef> =
+            serde_json::from_value(refs.clone()).unwrap_or_default();
+        retain_refs(home, plan, &mut parsed);
+        *refs = json!(parsed);
+    }
+    row
+}
+
+fn parse_cursor(value: &str, scope: &str, latest: u64) -> Result<Cursor, ProjectError> {
+    let invalid = || ProjectError::code(CURSOR);
+    if value.len() > 400 {
+        return Err(invalid());
+    }
+    let (raw, hash) = value.rsplit_once('.').ok_or_else(invalid)?;
+    if digest(&json!([scope, raw])) != hash {
+        return Err(invalid());
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| invalid())?;
+    let cursor: Cursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if cursor.version != peer_protocol::PARENT_COORDINATION_VERSION
+        || cursor.scope != scope
+        || cursor.before == 0
+        || cursor.before > cursor.through
+        || cursor.through > latest
+    {
+        return Err(invalid());
+    }
+    Ok(cursor)
+}
+
+fn encode_cursor(scope: String, through: u64, before: u64) -> String {
+    let cursor = Cursor {
+        version: peer_protocol::PARENT_COORDINATION_VERSION,
+        scope,
+        through,
+        before,
+    };
+    let raw = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("cursor serialization"));
+    let checksum = digest(&json!([cursor.scope, raw]));
+    format!("{raw}.{checksum}")
+}
+
+pub(crate) fn canonical_projection(
+    home: &Path,
+    ws: &str,
+    buckets: &[&str],
+) -> Result<crate::obligation::CoordinationBuckets, ProjectError> {
+    let path = home
+        .join("project-runtime")
+        .join(ws)
+        .join("coordination-v2/head.json");
+    let first = std::fs::read(&path).ok();
+    let snapshot = crate::read_coordination_snapshot_readonly(home, ws, buckets)?;
+    let second = std::fs::read(&path).ok();
+    if first != second {
+        return Err(ProjectError::code("coordination_read_recovering"));
+    }
+    if let Some(head) = second {
+        let head: Value = serde_json::from_slice(&head)
+            .map_err(|_| ProjectError::code("coordination_read_recovering"))?;
+        if head["minimumWriterVersion"].as_u64().unwrap_or(0)
+            >= peer_protocol::PARENT_COORDINATION_WRITER_FLOOR
+            && !crate::coordination_bridge::read_model_matches_head(home, ws, &head)
+        {
+            return Err(ProjectError::code("coordination_read_recovering"));
+        }
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn current_request<'a>(
+    plan: &Value,
+    buckets: Option<&'a crate::obligation::CoordinationBuckets>,
+) -> Option<&'a Value> {
+    let origin = &plan["delegationOrigin"];
+    if matches!(
+        plan["status"].as_str(),
+        Some("cancelled" | "completed" | "failed")
+    ) || origin["supersededBy"].is_string()
+        || origin["cancellation"].is_object()
+        || origin["takeover"].is_object()
+        || matches!(
+            plan["runner"]["blockedReason"].as_str(),
+            Some(
+                "execution_outcome_unknown"
+                    | "cancelled_outcome_unknown"
+                    | "coordination_reconciliation_required"
+            )
+        )
+    {
+        return None;
+    }
+    buckets?
+        .get("agentRequests")?
+        .values()
+        .filter(|row| {
+            row["binding"].is_object()
+                && row["planId"] == plan["planId"]
+                && row["workspaceId"] == origin["workspaceId"]
+                && row["sessionId"] == origin["sessionId"]
+                && row["parentConversationId"] == origin["parentConversationId"]
+                && row["workerConversationId"] == origin["workerConversationId"]
+                && row["executionEpoch"] == origin["executionGeneration"]
+                && row["followUpEpoch"].as_u64()
+                    == Some(origin["followUpEpoch"].as_u64().unwrap_or(0))
+                && row["matterId"] == origin["matterId"]
+        })
+        .max_by_key(|row| ordinal(&row["seq"]))
+}
+
+pub(crate) fn project_parent_wait<'a>(
+    plan: &'a Value,
+    row: Option<&Value>,
+) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    let Some(row) = row else {
+        return Cow::Borrowed(plan);
+    };
+    let reason = match row["workerDisposition"].as_str() {
+        Some("waiting_agent") => "waiting_parent_agent",
+        Some("waiting_user") => "parent_escalated_decision",
+        Some("parent_decision_pending_delivery") => "parent_decision_pending_delivery",
+        Some("answer_pending")
+            if plan["delegationOrigin"]["coordinationRequestRevision"] != row["revision"] =>
+        {
+            "parent_decision_pending_delivery"
+        }
+        _ => return Cow::Borrowed(plan),
+    };
+    let user = reason == "parent_escalated_decision";
+    let mut projected = plan.clone();
+    projected["runner"]["status"] = json!(if user { "waiting_user" } else { "blocked" });
+    projected["runner"]["blockedReason"] = json!(reason);
+    projected["runner"]["waitingOnUser"] = json!(user);
+    projected["delegationOrigin"]["agentWaitMessageId"] = row["requestId"].clone();
+    Cow::Owned(projected)
+}
+
+pub fn coordination_log(
+    home: &Path,
+    query: &CoordinationLogQuery,
+) -> Result<CoordinationLogPage, ProjectError> {
+    let profile = authorized_profile(home, &query.workspace_id)?;
+    let parent = profile
+        .agent_conversation_id
+        .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))?;
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=50).contains(&limit)
+        || query.session_id.is_some() == query.matter_id.is_some()
+        || (query.matter_id.is_some() && query.follow_up_epoch.is_some())
+    {
+        return Err(ProjectError::code("coordination_query_invalid"));
+    }
+    let supervisor = SessionSupervisor::new(home, None);
+    let mut plans: HashMap<String, Value> = HashMap::new();
+    for plan in supervisor.list_workspace_plans(&query.workspace_id) {
+        let origin = &plan["delegationOrigin"];
+        let Some(id) = origin["sessionId"].as_str() else {
+            continue;
+        };
+        if origin["parentConversationId"] == parent
+            && query
+                .session_id
+                .as_deref()
+                .is_none_or(|session| session == id)
+            && query
+                .matter_id
+                .as_deref()
+                .is_none_or(|matter| origin["matterId"] == matter)
+        {
+            plans.insert(id.to_owned(), plan);
+        }
+    }
+    if plans.is_empty() {
+        return Err(ProjectError::code(OUT_OF_SCOPE));
+    }
+    let state = canonical_projection(home, &query.workspace_id, &["parentCoordination"])?;
+    let bucket = state
+        .get("parentCoordination")
+        .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;
+    let latest = bucket.get("highWatermark").map_or(0, ordinal);
+    let policy = peer_store::PolicyStore::new(home)
+        .read_existing(&query.workspace_id)
+        .ok();
+    let generation = std::fs::read(
+        home.join("project-runtime")
+            .join(&query.workspace_id)
+            .join("coordination-v2/head.json"),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    .and_then(|head| head["generation"].as_str().map(str::to_owned));
+    let scope = digest(&json!([
+        query.workspace_id,
+        parent,
+        query.session_id,
+        query.matter_id,
+        query.follow_up_epoch,
+        generation,
+        policy.map(|p| p.revision),
+    ]));
+    let cursor = query
+        .before_cursor
+        .as_deref()
+        .map(|value| parse_cursor(value, &scope, latest))
+        .transpose()?;
+    let watermark = cursor.as_ref().map_or(latest, |c| c.through);
+    let mut candidates: Vec<_> = bucket
+        .get("items")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|value| {
+            let seq = ordinal(&value["seq"]);
+            let plan = plans.get(value["sessionId"].as_str()?)?;
+            if seq == 0
+                || seq > watermark
+                || cursor.as_ref().is_some_and(|c| seq >= c.before)
+                || query
+                    .follow_up_epoch
+                    .is_some_and(|epoch| value["followUpEpoch"] != epoch)
+                || query
+                    .matter_id
+                    .as_deref()
+                    .is_some_and(|matter| value["matterId"] != matter)
+            {
+                return None;
+            }
+            Some((seq, value, plan))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
+    let more = candidates.len() > usize::from(limit);
+    candidates.truncate(usize::from(limit));
+    let next_cursor = if more {
+        candidates
+            .last()
+            .map(|(seq, _, _)| encode_cursor(scope, watermark, *seq))
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(candidates.len());
+    for (_, value, plan) in candidates.into_iter().rev() {
+        let mut item: CoordinationExchangeItem = serde_json::from_value(value.clone())
+            .map_err(|_| ProjectError::code("coordination_read_recovering"))?;
+        if coordination_payload_sensitive(value) {
+            item.summary = "[Content unavailable]".into();
+            item.detail = None;
+            item.options.clear();
+            item.artifact_refs.clear();
+        } else {
+            retain_refs(home, plan, &mut item.artifact_refs);
+        }
+        items.push(item);
+    }
+    Ok(CoordinationLogPage {
+        items,
+        next_cursor,
+        high_watermark: watermark.to_string(),
+    })
+}
+
+pub(crate) fn coordination_item(
+    home: &Path,
+    workspace: &str,
+    parent: &str,
+    plan: &Value,
+    request_id: Option<&str>,
+    notice_id: Option<&str>,
+) -> Result<Value, ProjectError> {
+    let profile = authorized_profile(home, workspace)?;
+    if profile.agent_conversation_id.as_deref() != Some(parent) {
+        return Err(ProjectError::code(OUT_OF_SCOPE));
+    }
+    let (bucket, id) = match (request_id, notice_id) {
+        (Some(id), None) => ("agentRequests", id),
+        (None, Some(id)) => ("agentMessages", id),
+        _ => return Err(ProjectError::code("coordination_query_invalid")),
+    };
+    let state = canonical_projection(home, workspace, &[bucket])?;
+    let row = state
+        .get(bucket)
+        .and_then(|m| m.get(id))
+        .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))?;
+    let origin = &plan["delegationOrigin"];
+    if row["binding"].is_null()
+        || row["parentConversationId"] != parent
+        || row["sessionId"] != origin["sessionId"]
+        || row["workspaceId"] != workspace
+        || row["matterId"] != origin["matterId"]
+    {
+        return Err(ProjectError::code(OUT_OF_SCOPE));
+    }
+    Ok(safe_coordination_row(home, plan, row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cursor_is_scoped_and_preserves_unsigned_watermarks() {
+        let cursor = encode_cursor("scope".into(), u64::MAX, u64::MAX - 1);
+        let decoded = parse_cursor(&cursor, "scope", u64::MAX).unwrap();
+        assert_eq!(decoded.through, u64::MAX);
+        assert_eq!(decoded.before, u64::MAX - 1);
+        assert!(parse_cursor(&cursor, "other", u64::MAX).is_err());
+        assert!(parse_cursor(&cursor, "scope", u64::MAX - 1).is_err());
+    }
+}

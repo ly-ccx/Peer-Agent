@@ -125,7 +125,7 @@ impl SessionSupervisor {
         &self,
         req: MessageSessionRequest<'_>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message(req, None, &[])
+        self.deliver_session_message(req, None, &[], &Default::default())
     }
 
     pub(crate) fn deliver_session_message(
@@ -133,6 +133,7 @@ impl SessionSupervisor {
         req: MessageSessionRequest<'_>,
         parent: Option<(&str, bool)>,
         attachments: &[Value],
+        answer: &super::parent_coordination::AnswerIdentity<'_>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         if !req.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -143,6 +144,9 @@ impl SessionSupervisor {
             || text.chars().count() > 8_000
         {
             return Err(ProjectError::code("invalid_input"));
+        }
+        if matches!(req.intent, "amend" | "answer") && crate::memory_secret_reason(text).is_some() {
+            return Err(ProjectError::code("coordination_sensitive_payload"));
         }
         let _transition = self.transition_lock()?;
         let mut plan = if let Some((parent_id, _)) = parent {
@@ -188,13 +192,31 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_busy_settling"));
         }
+        if req.intent == "answer" {
+            if let Some(summary) =
+                self.answer_coordination_locked(&mut plan, text, attachments, answer)?
+            {
+                return Ok(outcome(summary, "answered", None));
+            }
+        } else if answer.explicit() {
+            return Err(ProjectError::code("invalid_input"));
+        }
         let autonomous = parent.is_some_and(|(_, wake)| wake);
         let is_terminal = matches!(
             status.as_str(),
             "result_ready" | "accepted" | "failed" | "interrupted"
         ) || (status == "paused"
             && plan["runner"]["interruption"]["recoverable"] == true);
-        if autonomous && req.intent != "answer" && (!is_terminal || status == "accepted") {
+        let wake_amend =
+            autonomous && req.intent == "amend" && answer.wake_amend && status == "running";
+        if wake_amend {
+            self.check_recovery_gates(&plan)?;
+        }
+        if autonomous
+            && !wake_amend
+            && req.intent != "answer"
+            && (!is_terminal || status == "accepted")
+        {
             return Err(ProjectError::code("current_user_required"));
         }
         if is_terminal {
@@ -218,7 +240,7 @@ impl SessionSupervisor {
             let summary = self.answer_worker_locked(&mut plan, text, attachments)?;
             return Ok(outcome(summary, "answered", None));
         }
-        if autonomous {
+        if autonomous && !wake_amend {
             return Err(ProjectError::code("current_user_required"));
         }
         if status == "waiting_user" && plan["runner"]["status"] != "waiting_user" {
@@ -242,10 +264,11 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("session_message_limit"))?;
         let at = now_iso();
         let answered = req.intent == "answer";
+        let message_id = format!("worker-input-{conv_id}-{seq}");
         self.append_session_input(
             &conv_id,
             json!({
-                "id": format!("worker-input-{conv_id}-{seq}"), "role": "user",
+                "id": message_id, "role": "user",
                 "kind": if answered { "user_input" } else { "user_correction" },
                 "content": text, "followUpEpoch": epoch, "steerSeq": seq,
                 "attachments": attachments, "createdAt": at,
@@ -261,6 +284,10 @@ impl SessionSupervisor {
         plan["delegationOrigin"]["pendingSteerEpoch"] = json!(epoch);
         plan["updatedAt"] = json!(at);
         self.write_plan(&plan)?;
+        if req.intent == "amend" {
+            self.record_parent_steer_locked(&plan, seq, &message_id, text)?;
+        }
+
         Ok(outcome(
             self.summarize(&plan),
             if answered { "answered" } else { "steered" },
@@ -322,6 +349,8 @@ impl SessionSupervisor {
             history.drain(..history.len().saturating_sub(16));
             origin["followUpHistory"] = json!(history);
             origin["followUpEpoch"] = json!(next_epoch);
+            origin["parentCoordinationMaxRounds"] =
+                json!(self.parent_question_round_limit(req.workspace_id));
             origin["continueWorkerConversation"] = json!(true);
             origin["followUpPrompt"] = json!(text);
             origin["anchorMessageIds"] = json!(anchors);

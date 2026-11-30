@@ -888,6 +888,7 @@ impl ServerContext {
                 read_only: self.engine.memory_root_at_startup != MemoryRootStatus::Legacy,
             }),
             capabilities: CoreCapabilitiesSummary {
+                project_session_coordination_version: peer_protocol::PARENT_COORDINATION_VERSION,
                 domains: classic_domains(),
                 planned_domains: vec!["bot".into()],
                 bidirectional_host_calls: true,
@@ -1188,6 +1189,13 @@ impl ServerContext {
                     .await
             }
             "project.bot.listSessions" => project_bot_read::handle_bot_list_sessions(self, params),
+            "project.session.coordination_log" => {
+                self.run_bot_projection(params, project_bot_read::handle_coordination_log)
+                    .await
+            }
+            "project.session.submit_coordination_decision" => {
+                project_bot_live::handle_submit_coordination_decision(self, params)
+            }
             "project.bot.getSession" => project_bot_read::handle_bot_get_session(self, params),
             "project.bot.markRead" => {
                 self.run_bot_projection(params, project_bot::handle_bot_mark_read)

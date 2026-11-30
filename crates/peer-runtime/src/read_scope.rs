@@ -14,42 +14,48 @@ impl ResolvedReadScope {
         capability: String,
         workspace: PathBuf,
     ) -> Result<Self, HostError> {
+        tokio::task::spawn_blocking(move || Self::observe_sync(path, capability, workspace))
+            .await
+            .map_err(|_| HostError("read_scope_unavailable"))?
+    }
+
+    pub(crate) fn observe_sync(
+        path: PathBuf,
+        capability: String,
+        workspace: PathBuf,
+    ) -> Result<Self, HostError> {
         if !path.is_absolute() || path.as_os_str().len() > 8192 {
             return Err(HostError("read_scope_invalid"));
         }
-        tokio::task::spawn_blocking(move || {
-            let path = std::fs::canonicalize(path).map_err(|_| HostError("git_path_not_found"))?;
-            let meta = std::fs::metadata(&path).map_err(|_| HostError("git_path_not_found"))?;
-            if !meta.is_dir() && !meta.is_file() {
-                return Err(HostError("read_scope_invalid"));
-            }
-            let path = path
-                .to_str()
-                .filter(|s| s.len() <= 8192)
-                .ok_or(HostError("read_scope_invalid"))?
-                .to_owned();
-            let workspace =
-                std::fs::canonicalize(workspace).map_err(|_| HostError("read_scope_invalid"))?;
-            if !std::fs::metadata(&workspace).is_ok_and(|m| m.is_dir()) {
-                return Err(HostError("read_scope_invalid"));
-            }
-            let workspace = workspace
-                .to_str()
-                .filter(|s| s.len() <= 8192)
-                .ok_or(HostError("read_scope_invalid"))?
-                .to_owned();
-            Ok(Self {
-                facts: LocalReadPermissionScope {
-                    kind: LocalReadScopeKind::FileRead,
-                    capability_id: capability,
-                    path,
-                    workspace_path: Some(workspace),
-                },
-                directory: meta.is_dir(),
-            })
+        let path = std::fs::canonicalize(path).map_err(|_| HostError("git_path_not_found"))?;
+        let meta = std::fs::metadata(&path).map_err(|_| HostError("git_path_not_found"))?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(HostError("read_scope_invalid"));
+        }
+        let path = path
+            .to_str()
+            .filter(|s| s.len() <= 8192)
+            .ok_or(HostError("read_scope_invalid"))?
+            .to_owned();
+        let workspace =
+            std::fs::canonicalize(workspace).map_err(|_| HostError("read_scope_invalid"))?;
+        if !std::fs::metadata(&workspace).is_ok_and(|m| m.is_dir()) {
+            return Err(HostError("read_scope_invalid"));
+        }
+        let workspace = workspace
+            .to_str()
+            .filter(|s| s.len() <= 8192)
+            .ok_or(HostError("read_scope_invalid"))?
+            .to_owned();
+        Ok(Self {
+            facts: LocalReadPermissionScope {
+                kind: LocalReadScopeKind::FileRead,
+                capability_id: capability,
+                path,
+                workspace_path: Some(workspace),
+            },
+            directory: meta.is_dir(),
         })
-        .await
-        .map_err(|_| HostError("read_scope_unavailable"))?
     }
     pub(crate) fn validate(&self) -> Result<(), HostError> {
         let path = Path::new(&self.facts.path);

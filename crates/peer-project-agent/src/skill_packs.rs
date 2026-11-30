@@ -68,6 +68,7 @@ pub const SKILL_PACKS: [SkillPackSpec; 7] = [
             "local.delegation.cancel_session",
             "local.delegation.resume_session",
             "local.delegation.message_session",
+            "local.delegation.escalate_worker_question",
         ],
         guide: "# Session Operations Guide\n\
                 - Use `get_verification_detail` to inspect verdict checks, evidence refs, and changed files before claiming verification passed.\n\

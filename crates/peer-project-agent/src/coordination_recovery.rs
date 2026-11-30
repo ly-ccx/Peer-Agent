@@ -5,7 +5,7 @@
 
 use crate::{NativeProjectHost, ProjectError, is_valid_workspace_id, now_iso, sha256_hex};
 use peer_protocol::{
-    CoordinationReducer, WORK_HOOK_SEMANTIC_FLOOR, WORK_SHELL_SEMANTIC_FLOOR,
+    CoordinationReducer, PARENT_COORDINATION_WRITER_FLOOR, WORK_HOOK_SEMANTIC_FLOOR,
     javascript_json_digest, javascript_json_string, native_processes_in_work,
     native_work_has_hook_facts,
 };
@@ -25,7 +25,8 @@ use tempfile::NamedTempFile;
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-const BUCKETS: [&str; 17] = [
+const BUCKETS: [&str; 18] = [
+    "parentCoordination",
     "sessionControls",
     "sessionControlHeads",
     "works",
@@ -715,7 +716,7 @@ fn read_recovered_coordination(
         .map_err(|_| ProjectError::code("coordination_repair_plan_changed"))?;
     let reader_ver = manifest["minimumReaderVersion"].as_u64().unwrap_or(0);
     if manifest["schemaVersion"].as_u64() != Some(2)
-        || !(3..=WORK_SHELL_SEMANTIC_FLOOR).contains(&reader_ver)
+        || !(3..=PARENT_COORDINATION_WRITER_FLOOR).contains(&reader_ver)
         || manifest["minimumWriterVersion"].as_u64() != Some(reader_ver)
         || manifest["frozenLegacyFile"].as_str() != Some("baseline.jsonl")
         || manifest["generation"].as_str() != Some(generation)
@@ -983,7 +984,9 @@ fn recover_fork_backup(
         ]
         .into_iter()
         .any(|b| st[b].as_object().is_some_and(|m| !m.is_empty()));
-        let semantic_floor = if has_hooks {
+        let semantic_floor = if st["parentCoordination"].is_object() {
+            PARENT_COORDINATION_WRITER_FLOOR
+        } else if has_hooks {
             WORK_HOOK_SEMANTIC_FLOOR
         } else if has_procs {
             13

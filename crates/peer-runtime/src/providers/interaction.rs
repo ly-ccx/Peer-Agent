@@ -144,53 +144,137 @@ impl PreparedEffect for UserInput {
 }
 
 pub(crate) const PARENT_QUESTION_CAPABILITY: &str = "local.interaction.request_parent_input";
+pub(crate) const PARENT_NOTICE_CAPABILITY: &str = "local.interaction.notify_parent";
 
-pub(crate) struct ParentInputProvider;
+pub(crate) fn is_parent_coordination(capability: &str) -> bool {
+    matches!(
+        capability,
+        PARENT_QUESTION_CAPABILITY | PARENT_NOTICE_CAPABILITY
+    )
+}
+
+pub(crate) type ParentNoticeHandler = Arc<
+    dyn Fn(
+            &ProviderCall,
+            peer_protocol::ParentNoticePayload,
+        ) -> Result<peer_protocol::ParentNoticeReceipt, HostError>
+        + Send
+        + Sync,
+>;
+
+pub(crate) struct ParentInputProvider {
+    pub notice: Option<ParentNoticeHandler>,
+    pub worker_conversation: String,
+}
+
+fn parent_manifest(notice: bool) -> (String, Value) {
+    let mut properties = json!({
+        "options": {"type":"array","maxItems":5,"items":{
+            "type":"object","required":["id","label","summary"],"additionalProperties":false,
+            "properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                "label":{"type":"string","minLength":1,"maxLength":80},
+                "summary":{"type":"string","minLength":1,"maxLength":300},
+                "recommended":{"type":"boolean"}}
+        }},
+        "artifactRefs":{"type":"array","maxItems":8,"items":{"oneOf":[
+            {"type":"object","required":["kind","path"],"additionalProperties":false,
+                "properties":{"kind":{"const":"workspace_path"},"path":{"type":"string","maxLength":1024}}},
+            {"type":"object","required":["kind","ref"],"additionalProperties":false,
+                "properties":{"kind":{"const":"evidence"},"ref":{"type":"string","maxLength":1024}}}
+        ]}}
+    });
+    let (alias, capability, description, required, input) = if notice {
+        (
+            "notify_parent",
+            PARENT_NOTICE_CAPABILITY,
+            "Report progress or a blocker to the parent while continuing your episode. Use request_parent_input if you have to stop until the parent answers.",
+            json!(["kind", "summary"]),
+            json!({
+                "kind":{"type":"string","enum":["progress","advisory_blocker","escalation_notice"]},
+                "summary":{"type":"string","minLength":1,"maxLength":300},
+                "detail":{"type":"string","maxLength":2000}, "needsParentAction":{"type":"boolean"}
+            }),
+        )
+    } else {
+        (
+            "request_parent_input",
+            PARENT_QUESTION_CAPABILITY,
+            "Ask the parent project Agent an in-scope question. A successful request stops this episode until the parent answers.",
+            json!(["question"]),
+            json!({
+                "question":{"type":"string","minLength":1,"maxLength":1000},
+                "kind":{"type":"string","enum":["clarification","decision","blocker"]},
+                "context":{"type":"string","maxLength":2000},
+                "blockingImpact":{"type":"string","maxLength":300}
+            }),
+        )
+    };
+    properties
+        .as_object_mut()
+        .unwrap()
+        .extend(input.as_object().unwrap().clone());
+    (
+        alias.into(),
+        json!({
+            "capabilityId": capability, "displayName": alias, "description": description,
+            "riskLevel": "L0_inert", "modeScopes": ["chat"],
+            "inputSchema": {"type":"object","properties":properties,"required":required,"additionalProperties":false}
+        }),
+    )
+}
 
 impl CapabilityProvider for ParentInputProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
-        vec![(
-            "request_parent_input".into(),
-            json!({
-                "capabilityId": PARENT_QUESTION_CAPABILITY,
-                "displayName": "Ask parent Agent",
-                "description": "Ask the parent project Agent a technical question about the existing scope. Stops this episode until the parent answers. Use the existing approval flow for permission or user decisions.",
-                "riskLevel": "L0_inert",
-                "modeScopes": ["chat"],
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["question"],
-                    "properties": { "question": {"type": "string", "maxLength": 1000} },
-                    "additionalProperties": false
-                }
-            }),
-        )]
+        let mut manifests = vec![parent_manifest(false)];
+        if self.notice.is_some() {
+            manifests.push(parent_manifest(true));
+        }
+        manifests
     }
 
     fn prepare(
         &mut self,
         capability: &str,
         args: Value,
-        _: &Path,
-        _: &Path,
+        workspace: &Path,
+        home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
-        if capability != PARENT_QUESTION_CAPABILITY {
-            return Err(HostError("tool_not_projected"));
+        use crate::parent_coordination::{
+            validate_coordination_artifact, validate_parent_notice, validate_parent_question,
+        };
+        let (args, notice, refs) = match capability {
+            PARENT_QUESTION_CAPABILITY => {
+                let input = validate_parent_question(args).map_err(HostError)?;
+                let args = json!(input);
+                (args, None, input.artifact_refs)
+            }
+            PARENT_NOTICE_CAPABILITY if self.notice.is_some() => {
+                let input = validate_parent_notice(args).map_err(HostError)?;
+                let refs = input.artifact_refs.clone();
+                (
+                    json!({}),
+                    self.notice.clone().map(|handler| (handler, input)),
+                    refs,
+                )
+            }
+            _ => return Err(HostError("tool_not_projected")),
+        };
+        for reference in refs {
+            validate_coordination_artifact(
+                &reference,
+                workspace,
+                home,
+                &self.worker_conversation,
+                capability,
+            )?;
         }
-        validate_shape(&args, &["question"])?;
-        if !args["question"]
-            .as_str()
-            .map(str::trim)
-            .is_some_and(|question| !question.is_empty() && question.chars().count() <= 1000)
-        {
-            return Err(HostError("tool_arguments_invalid"));
-        }
-        Ok(Box::new(ParentInput { args }))
+        Ok(Box::new(ParentInput { args, notice }))
     }
 }
 
 struct ParentInput {
     args: Value,
+    notice: Option<(ParentNoticeHandler, peer_protocol::ParentNoticePayload)>,
 }
 
 impl PreparedEffect for ParentInput {
@@ -208,15 +292,44 @@ impl PreparedEffect for ParentInput {
 
     fn start(
         self: Box<Self>,
-        _: ProviderCall,
-        _: CancellationToken,
+        call: ProviderCall,
+        cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
+            let output = if let Some((handler, input)) = self.notice {
+                let result = tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return Err(HostError("CANCELLED"));
+                    }
+                    handler(&call, input)
+                })
+                .await
+                .map_err(|_| HostError("coordination_commit_uncertain"))
+                .and_then(|result| result);
+                match result {
+                    Ok(receipt) => {
+                        let mut output = json!(receipt);
+                        output["ok"] = json!(true);
+                        output["ended"] = json!(false);
+                        output
+                    }
+                    Err(error) => json!({"ok":false,"code":error.0,"ended":false}),
+                }
+            } else {
+                json!({"ok":true,"question":self.args["question"],"payload":self.args,"ended":true})
+            };
             EffectOutcome {
-                status: "success",
-                output: json!({"ok": true, "question": self.args["question"]}),
-                error: None,
+                status: if output["ok"] == true {
+                    "success"
+                } else {
+                    "failed"
+                },
+                error: output["code"]
+                    .as_str()
+                    .map(|_| "coordination_notice_rejected"),
+                output,
                 artifacts: vec![],
+                // The local effect has settled. Episode termination is independent.
                 ended: true,
                 materialization: None,
                 not_dispatched: false,

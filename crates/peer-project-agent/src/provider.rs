@@ -61,6 +61,7 @@ pub struct TurnExecutionState {
     pub spawned_session_ids: Vec<String>,
     pub messaged_session_ids: Vec<String>,
     pub cancelled_session_ids: Vec<String>,
+    pub coordination_notice_sessions: HashSet<String>,
     pub wake_reports: Arc<HashMap<String, crate::WorkSessionReport>>,
     pub published_interactive_refs: Vec<String>,
     pub activated_packs: Vec<String>,
@@ -234,7 +235,12 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                     "required": ["sessionId"],
                     "properties": {
                         "sessionId": {"type": "string"},
-                        "detail": {"type": "string", "enum": ["summary", "report"]}
+                        "detail": {"type": "string", "enum": ["summary", "report", "coordination"]},
+                        "followUpEpoch": {"type":"integer","minimum":0},
+                        "beforeCursor": {"type":"string"},
+                        "limit": {"type":"integer","minimum":1,"maximum":50},
+                        "requestId": {"type":"string"},
+                        "noticeId": {"type":"string"}
                     },
                     "additionalProperties": false
                 }),
@@ -248,7 +254,10 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                     "required": ["sessionId", "reason"],
                     "properties": {
                         "sessionId": {"type": "string"},
-                        "reason": {"type": "string"}
+                        "reason": {"type": "string"},
+                        "requestId": {"type":"string"},
+                        "expectedRequestRevision": {"type":"integer","minimum":1},
+                        "receiptId": {"type":"string"}
                     },
                     "additionalProperties": false
                 }),
@@ -295,9 +304,34 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "text": {"type": "string", "maxLength": 8000},
                         "intent": {"type": "string", "enum": ["answer", "amend", "followup"]},
                         "expectedEpoch": {"type": "integer", "minimum": 0},
+                        "requestId": {"type":"string"},
+                        "expectedRequestRevision": {"type":"integer","minimum":1},
+                        "receiptId": {"type":"string"},
+                        "chosenOptionId": {"type":"string"},
                         "attachments": {"type": "array", "items": {"type": "string"}, "maxItems": 100}
                     },
                     "additionalProperties": false
+                }),
+            ),
+            Self::manifest(
+                "escalate_worker_question",
+                "local.delegation.escalate_worker_question",
+                "Raise an in-scope Worker question to the user only when trusted evidence cannot resolve a product, scope, or priority decision, or when the host records the coordination loop guard.",
+                json!({
+                    "type":"object","required":["expectedRevision","reason","parentRationale"],
+                    "properties":{
+                        "requestId":{"type":"string"}, "sourceNoticeId":{"type":"string"},
+                        "expectedRevision":{"type":"integer","minimum":1},
+                        "reason":{"type":"string","enum":["product_ambiguity","scope_or_gate_change","priority_conflict","coordination_loop_guard"]},
+                        "parentRationale":{"type":"string","minLength":1,"maxLength":1000},
+                        "recommendedOptionId":{"type":"string"},
+                        "question":{"type":"string","minLength":1,"maxLength":1000},
+                        "options":{"type":"array","maxItems":5,"items":{"type":"object",
+                            "required":["id","label","summary"],"additionalProperties":false,
+                            "properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                            "label":{"type":"string","minLength":1,"maxLength":80},"summary":{"type":"string","minLength":1,"maxLength":300},
+                            "recommended":{"type":"boolean"}}}}
+                    },"additionalProperties":false
                 }),
             ),
             Self::manifest(
@@ -2648,6 +2682,36 @@ fn execute_coordinate_work(
     }))
 }
 
+fn coordination_answer_identity(
+    args: &Value,
+) -> Result<crate::supervisor::parent_coordination::AnswerIdentity<'_>, ProjectError> {
+    let text = |field| {
+        args.get(field)
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ProjectError::code("invalid_input"))
+            })
+            .transpose()
+    };
+    Ok(crate::supervisor::parent_coordination::AnswerIdentity {
+        request_id: text("requestId")?,
+        expected_revision: args
+            .get("expectedRequestRevision")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|revision| *revision > 0)
+                    .ok_or_else(|| ProjectError::code("invalid_input"))
+            })
+            .transpose()?,
+        receipt_id: text("receiptId")?,
+        chosen_option_id: text("chosenOptionId")?,
+        wake_amend: false,
+    })
+}
+
 fn execute_project_capability(
     capability: &str,
     args: &Value,
@@ -2711,6 +2775,29 @@ fn execute_project_capability(
             let sid = args["sessionId"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
+            if args["detail"] == "coordination" {
+                check_quote_scope(&state, sid)?;
+                let plan =
+                    supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
+                if args.get("requestId").is_some() || args.get("noticeId").is_some() {
+                    let item = crate::coordination_log::coordination_item(
+                        data_home,
+                        &state.workspace_id,
+                        &state.conversation_id,
+                        &plan,
+                        args["requestId"].as_str(),
+                        args["noticeId"].as_str(),
+                    )?;
+                    return Ok(json!({"ok":true,"item":item}));
+                }
+                let query:peer_protocol::CoordinationLogQuery = serde_json::from_value(json!({
+                    "workspaceId":state.workspace_id,"sessionId":plan["delegationOrigin"]["sessionId"],
+                    "followUpEpoch":args["followUpEpoch"],"beforeCursor":args["beforeCursor"],"limit":args["limit"],
+                })).map_err(|_| ProjectError::code("coordination_query_invalid"))?;
+                let mut page = json!(crate::coordination_log(data_home, &query)?);
+                page["ok"] = json!(true);
+                return Ok(page);
+            }
             let report = supervisor.read_report(&state.workspace_id, sid)?;
             if args["detail"].as_str() == Some("summary") {
                 Ok(json!({ "ok": true, "session": report.summary }))
@@ -2763,10 +2850,56 @@ fn execute_project_capability(
                 Ok(json!({ "ok": true, "session": report.summary, "report": compact_report }))
             }
         }
+        "local.delegation.escalate_worker_question" => {
+            let input: peer_protocol::EscalateWorkerQuestion = serde_json::from_value(args.clone())
+                .map_err(|_| ProjectError::code("tool_arguments_invalid"))?;
+            if !state.quote_session_ids.is_empty() {
+                let ledger = coordination.read_state(&state.workspace_id)?;
+                let sid = input
+                    .request_id
+                    .as_ref()
+                    .and_then(|id| ledger["agentRequests"][id]["sessionId"].as_str())
+                    .or_else(|| {
+                        input
+                            .source_notice_id
+                            .as_ref()
+                            .and_then(|id| ledger["agentMessages"][id]["sessionId"].as_str())
+                    })
+                    .ok_or_else(|| ProjectError::code("out_of_scope"))?;
+                check_quote_scope(&state, sid)?;
+            }
+            Ok(supervisor.escalate_worker_question(
+                &state.workspace_id,
+                &state.conversation_id,
+                input,
+            )?)
+        }
         "local.delegation.cancel_session" => {
             let sid = args["sessionId"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
+            if let Some(receipt_id) = args["receiptId"].as_str() {
+                let identity = coordination_answer_identity(args)?;
+                let request_id = identity
+                    .request_id
+                    .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
+                let revision = identity
+                    .expected_revision
+                    .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
+                check_quote_scope(&state, sid)?;
+                let summary = supervisor.consume_coordination_cancel(
+                    &state.workspace_id,
+                    &state.conversation_id,
+                    sid,
+                    receipt_id,
+                    request_id,
+                    revision,
+                )?;
+                state.cancelled_session_ids.push(summary.session_id.clone());
+                return Ok(
+                    json!({"ok":true,"sessionId":summary.session_id,"status":summary.status}),
+                );
+            }
             let autonomous_cleanup =
                 supervisor.is_dead_or_invalid_session(&state.workspace_id, sid);
             if !autonomous_cleanup && state.current_input_anchors.is_empty() {
@@ -2893,6 +3026,8 @@ fn execute_project_capability(
                     }
                 }
             }
+            let mut answer = coordination_answer_identity(args)?;
+            answer.wake_amend = state.coordination_notice_sessions.contains(sid);
             let updated = supervisor.deliver_session_message(
                 MessageSessionRequest {
                     workspace_id: &state.workspace_id,
@@ -2906,6 +3041,7 @@ fn execute_project_capability(
                 },
                 Some((&state.conversation_id, autonomous)),
                 &attachments,
+                &answer,
             )?;
             state.messaged_session_ids.push(updated.session_id.clone());
             let mut result = json!(updated);

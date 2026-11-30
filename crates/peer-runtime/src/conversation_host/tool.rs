@@ -13,6 +13,7 @@ use peer_store::{EvidenceIndexStore, HostToolEvidence};
 use sha2::{Digest, Sha256};
 impl Host<'_> {
     pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
+        self.check_delegated_action_gate()?;
         self.source_current()?;
         if let Some(worker) = &mut self.worker {
             worker.admit_tool()?;
@@ -49,6 +50,24 @@ impl Host<'_> {
                 )
             }
         });
+        let coordination = projection
+            .capability(&call.name)
+            .filter(|capability| interaction::is_parent_coordination(capability))
+            .map(str::to_owned);
+        if matches!(call.name.as_str(), "notify_parent" | "request_parent_input")
+            && crate::parent_coordination::coordination_payload_sensitive(&call.arguments)
+        {
+            return self
+                .deny_unprepared_tool(
+                    &call.name,
+                    coordination.as_deref().unwrap_or("local.unprojected"),
+                    json!({}),
+                    crate::parent_coordination::SENSITIVE,
+                    None,
+                    None,
+                )
+                .await;
+        }
         let effect = match self.providers.prepare(
             projection,
             &call.name,
@@ -80,6 +99,18 @@ impl Host<'_> {
                         raw_args_for_automation.expect("checked raw_args_for_automation"),
                         "automation_high_risk_blocked",
                         Some(risk_error),
+                        None,
+                    )
+                    .await;
+            }
+            Err(HostError(reason)) if coordination.is_some() => {
+                return self
+                    .deny_unprepared_tool(
+                        &call.name,
+                        coordination.as_deref().unwrap(),
+                        json!({}),
+                        reason,
+                        None,
                         None,
                     )
                     .await;
@@ -245,11 +276,15 @@ impl Host<'_> {
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_grant");
         let (outcome, interrupted, background) = if grant.facts["granted"] == true {
-            let receipt =
-                self.store
-                    .dispatch_conversation_tool(&mut self.run, &call_id, &now(), None)?;
-            self.publication(receipt)?;
-            self.launch(effect, &mut grant, &dispatch).await?
+            if let Err(error) = self.check_delegated_action_gate() {
+                (EffectOutcome::not_dispatched(error.0), Some(error), false)
+            } else {
+                let receipt =
+                    self.store
+                        .dispatch_conversation_tool(&mut self.run, &call_id, &now(), None)?;
+                self.publication(receipt)?;
+                self.launch(effect, &mut grant, &dispatch).await?
+            }
         } else {
             (
                 EffectOutcome {
@@ -497,11 +532,8 @@ impl Host<'_> {
         {
             return Ok(ToolStep::RequestedParentInput {
                 call_id,
-                question: args["question"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
+                payload: serde_json::from_value(args)
+                    .map_err(|_| HostError("coordination_question_invalid"))?,
             });
         }
         if outcome.status == "denied" && (self.is_delegated_verification() || self.repairing_goal())
@@ -737,7 +769,9 @@ impl Host<'_> {
             "toolCallId": call_id,
             "capabilityId": capability,
             "status": "denied",
-            "output": {},
+            "output": if interaction::is_parent_coordination(capability) {
+                json!({"ok":false,"code":reason,"ended":false})
+            } else { json!({}) },
             "outputPreview": { "kind": "json" },
             "completedAt": now(),
             "error": {

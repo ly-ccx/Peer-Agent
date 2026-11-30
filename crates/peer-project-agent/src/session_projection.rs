@@ -8,7 +8,6 @@
 
 use crate::{
     acceptance::{HostAuthorityFacts, compute_verification_verdict, verdict_ref_for},
-    obligation::read_coordination_read_model_buckets,
     parse_iso_ms, sha256_json,
     supervisor::{
         SessionSupervisor, WorkSessionSummary, completed_leaf_results, visible_worker_result,
@@ -617,7 +616,10 @@ pub fn decide_lifecycle(
 
     let blocked_reason: Option<String> = if is_local_persistence_failure(last_error) {
         Some("conversation_persistence_failed".to_owned())
-    } else if agent_wait_msg && persisted_runner != Some("waiting_user") {
+    } else if agent_wait_msg
+        && persisted_runner != Some("waiting_user")
+        && raw_blocked_reason != Some("parent_decision_pending_delivery")
+    {
         Some("waiting_parent_agent".to_owned())
     } else {
         raw_blocked_reason.map(str::to_owned)
@@ -1720,6 +1722,9 @@ fn project_session_value(
     child_messages: &[Value],
     parent_anchors: &mut HashMap<String, HashMap<String, String>>,
 ) -> Value {
+    let coordination_request = crate::coordination_log::current_request(plan, buckets);
+    let projected = crate::coordination_log::project_parent_wait(plan, coordination_request);
+    let plan = projected.as_ref();
     let origin = &plan["delegationOrigin"];
     let session_id = summary.session_id.as_str();
     let workspace_id = summary.workspace_id.as_str();
@@ -1782,6 +1787,17 @@ fn project_session_value(
     );
     if let Some(ref r) = lc.needs_you_reason {
         session.insert("needsYouReason".into(), json!(r));
+    }
+    if lc.status == "waiting_user"
+        && plan["runner"]["blockedReason"] == "parent_escalated_decision"
+        && let Some(row) = coordination_request
+        && row["status"] == "open"
+        && row["responder"] == "user"
+        && !peer_runtime::parent_coordination::coordination_payload_sensitive(&row["decisionCard"])
+    {
+        session.insert("coordinationDecision".into(), row["decisionCard"].clone());
+        session.insert("needsYouReason".into(), json!("coordination_decision"));
+        session.insert("nextAction".into(), json!("submit_coordination_decision"));
     }
     if let Some(cf) = coord_facts {
         session.insert("coordination".into(), cf);
@@ -1894,7 +1910,7 @@ fn load_workspace_coordination(
     if workspace_id.is_empty() {
         return None;
     }
-    read_coordination_read_model_buckets(data_home, workspace_id, buckets).ok()
+    crate::coordination_log::canonical_projection(data_home, workspace_id, buckets).ok()
 }
 
 pub(crate) fn load_workspace_session_coordination(
@@ -1911,6 +1927,9 @@ pub(crate) fn compute_bot_list_session_lifecycle(
     buckets: Option<&HashMap<String, HashMap<String, Value>>>,
     parent_anchors: &mut HashMap<String, HashMap<String, String>>,
 ) -> (LifecycleDecision, bool) {
+    let request = crate::coordination_log::current_request(plan, buckets);
+    let projected = crate::coordination_log::project_parent_wait(plan, request);
+    let plan = projected.as_ref();
     let origin = &plan["delegationOrigin"];
     let session_id = summary.session_id.as_str();
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
@@ -2273,7 +2292,13 @@ pub fn get_session_projected(
                 &related_works,
             );
             report["agentSupervision"] = json!({
-                "requests": requests,
+                "requests": requests.into_iter().map(|row| {
+                    if row["binding"].is_object() {
+                        crate::coordination_log::safe_coordination_row(data_home,&plan,row)
+                    } else if peer_runtime::parent_coordination::coordination_payload_sensitive(row) {
+                        json!({"requestId":row["requestId"],"status":row["status"],"unavailable":true})
+                    } else { row.clone() }
+                }).collect::<Vec<_>>(),
                 "receipts": receipts,
                 "recovery": recovery,
             });

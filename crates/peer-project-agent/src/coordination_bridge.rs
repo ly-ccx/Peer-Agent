@@ -32,6 +32,7 @@ const READ_MODEL_BUCKETS: &[&str] = &[
     "transitions",
     "inputBindings",
     "intentDecisions",
+    "parentCoordination",
     "agentMessages",
     "agentRequests",
     "agentCommands",
@@ -54,6 +55,47 @@ fn is_valid_read_model_filename(name: &str) -> bool {
         && name[13..49]
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f' | b'-'))
+}
+
+pub(crate) fn read_model_matches_head(
+    home: &std::path::Path,
+    workspace: &str,
+    head: &Value,
+) -> bool {
+    let dir = home
+        .join("project-runtime")
+        .join(workspace)
+        .join(".read-models");
+    let Ok(raw) = fs::read_to_string(dir.join("coordination-current.json")) else {
+        return false;
+    };
+    let Ok(pointer) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(file) = pointer["file"]
+        .as_str()
+        .filter(|file| is_valid_read_model_filename(file))
+    else {
+        return false;
+    };
+    let Ok(conn) = Connection::open_with_flags(
+        dir.join(file),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let Ok(rev) = conn.query_row("SELECT value FROM meta WHERE id='revision'", [], |r| {
+        r.get::<_, String>(0)
+    }) else {
+        return false;
+    };
+    let Ok(hash) = conn.query_row("SELECT value FROM meta WHERE id='eventHash'", [], |r| {
+        r.get::<_, String>(0)
+    }) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&rev).ok().as_ref() == head.get("revision")
+        && serde_json::from_str::<Value>(&hash).ok().as_ref() == head.get("hash")
 }
 
 fn read_model_already_current(pointer_file: &std::path::Path, snap: &CoordinationSnapshot) -> bool {
@@ -388,6 +430,7 @@ pub struct CommitAgentMessageRequest<'a> {
 pub struct CoordinationHub {
     stores: Mutex<HashMap<String, CoordinationStore>>,
     owned: Mutex<HashSet<String>>,
+    parent_protocol: Mutex<HashSet<String>>,
     lease_epochs: Mutex<HashMap<String, String>>,
 }
 
@@ -397,6 +440,18 @@ impl CoordinationHub {
     }
 
     pub fn insert_lease(&self, workspace_id: &str, token: LeaseToken) {
+        if token
+            .workspace_dir()
+            .and_then(|dir| fs::read(dir.join("coordination-v2/head.json")).ok())
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .is_some_and(|head| {
+                head["minimumWriterVersion"].as_u64().unwrap_or(0)
+                    >= peer_protocol::PARENT_COORDINATION_WRITER_FLOOR
+            })
+            && let Ok(mut protocol) = self.parent_protocol.lock()
+        {
+            protocol.insert(workspace_id.to_owned());
+        }
         let rec = token.record();
         let epoch = format!("{}:{}:{}", rec.host_id, rec.pid, rec.acquired_at);
         if let Ok(mut guard) = self.stores.lock() {
@@ -556,7 +611,44 @@ impl CoordinationHub {
             .get_mut(workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
         let snap = Self::ensure_prepared_locked(store)?;
+        if event["kind"] == "worker_parent_coordination"
+            && let Ok(mut protocol) = self.parent_protocol.lock()
+        {
+            protocol.insert(workspace_id.to_owned());
+        }
         append_and_sync(store, &snap, &event, now_ms)
+    }
+
+    pub(crate) fn commit_parent_coordination(
+        &self,
+        transaction: peer_runtime::parent_coordination::journal::Transaction,
+    ) -> Result<Value, ProjectError> {
+        let mut guard = self
+            .stores
+            .lock()
+            .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+        let store = guard
+            .get_mut(&transaction.binding.workspace_id)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        let snapshot = Self::ensure_prepared_locked(store)?;
+        let mut preview = snapshot.state.clone();
+        let result = transaction
+            .apply(&mut preview)
+            .map_err(ProjectError::code)?;
+        if preview != snapshot.state {
+            self.parent_protocol
+                .lock()
+                .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?
+                .insert(transaction.binding.workspace_id.clone());
+            append_and_sync(store, &snapshot, &transaction.event(), transaction.now_ms)?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn has_parent_protocol(&self, workspace: &str) -> bool {
+        self.parent_protocol
+            .lock()
+            .is_ok_and(|active| active.contains(workspace))
     }
 
     pub fn read_state(&self, workspace_id: &str) -> Result<Value, ProjectError> {

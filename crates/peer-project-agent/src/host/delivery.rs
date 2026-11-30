@@ -338,6 +338,7 @@ mod tests {
             turn_id: "wake-placeholder".into(),
             end: TurnEndKind::Yielded,
             spawned_session_ids: Vec::new(),
+            messaged_session_ids: Vec::new(),
             tool_calls: 16,
             failure_hold: None,
         };

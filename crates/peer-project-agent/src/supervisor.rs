@@ -60,6 +60,7 @@ use std::{
 mod approval_recovery;
 pub(crate) mod autonomy;
 mod followup;
+pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod verification;
 
@@ -580,7 +581,8 @@ pub struct SessionSupervisor {
     scheduler: ExecutionScheduler,
     worktrees: GoalWorktreeAdapter,
     plan_cache: Mutex<PlanIndexCache>,
-    transitions: Mutex<()>,
+    transitions: Arc<Mutex<()>>,
+    parent_coordination: Option<Arc<crate::CoordinationHub>>,
     verifying_sessions: Mutex<HashMap<String, verification::ActiveVerification>>,
     interactive_bridge: RwLock<Option<Arc<dyn InteractiveContentBridge>>>,
     interactive_enabled_override: RwLock<Option<bool>>,
@@ -1398,7 +1400,8 @@ impl SessionSupervisor {
             worktrees: GoalWorktreeAdapter::new(&home, None),
             data_home: home,
             plan_cache: Mutex::new(PlanIndexCache::default()),
-            transitions: Mutex::new(()),
+            transitions: Arc::new(Mutex::new(())),
+            parent_coordination: None,
             verifying_sessions: Mutex::new(HashMap::new()),
             interactive_bridge: RwLock::new(None),
             interactive_enabled_override: RwLock::new(None),
@@ -2325,6 +2328,7 @@ impl SessionSupervisor {
             "phase": initial_phase,
             "executionGeneration": execution_generation,
             "depth": 1,
+            "parentCoordinationMaxRounds": self.parent_question_round_limit(&req.workspace_id),
             "modelSelection": model_selection,
         });
         let snapshot_admission = snapshot.and_then(|snapshot| {
@@ -2954,7 +2958,7 @@ impl SessionSupervisor {
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
-            let runtime = NativeConversationRuntime::new(&self.data_home, access)
+            let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
                 .with_delegated_attachments(input_attachments, move |attachment| {
@@ -2991,6 +2995,20 @@ impl SessionSupervisor {
                     pending.sort_by_key(|message| message["steerSeq"].as_u64());
                     Ok(pending)
                 });
+            if let Some(worker) = self.parent_coordination_worker(
+                &plan,
+                continuation
+                    .as_ref()
+                    .map(|run| run.identity.conversation_id.as_str())
+                    .or(precreated_worker_cid.as_deref()),
+                &target_ws,
+            ) {
+                let worker = Arc::new(worker);
+                let gate = Arc::clone(&worker);
+                runtime = runtime
+                    .with_delegated_action_gate(move || gate.check_action())
+                    .with_parent_notice_handler(move |call, payload| worker.notify(call, payload));
+            }
             let conv_res = Box::pin(
                 runtime.execute_delegated_with_extensions(
                     &ConversationOptions {
@@ -3083,7 +3101,7 @@ impl SessionSupervisor {
                     content: conv_out.content,
                     tool_calls: conv_out.turns,
                     stop: json!({"status": status, "error": conv_out.error, "parentQuestion": question.map(|q| {
-                        json!({"id": q.call_id, "text": q.question})
+                        json!({"id": q.call_id, "text": q.question, "payload":q.payload})
                     })}),
                     usage: conv_out.usage,
                     lifetime_usage: conv_out.lifetime_usage,
@@ -3099,6 +3117,14 @@ impl SessionSupervisor {
         let verification;
         let mut transition = Some(self.transition_lock()?);
         if let Ok(mut updated) = self.read_plan(&plan_id) {
+            if let Some(waiting) = self.coordination_stopped_episode(&updated) {
+                return Ok(EpisodeOutcome {
+                    status: waiting,
+                    stop: json!({"status":waiting}),
+                    ..outcome
+                });
+            }
+
             if matches!(
                 derive_session_status(&updated).as_str(),
                 "accepted" | "cancelled" | "paused" | "superseded"
@@ -3152,6 +3178,10 @@ impl SessionSupervisor {
                     updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
                 }
                 let question = &outcome.stop["parentQuestion"];
+                if self.parent_coordination.is_some() {
+                    self.commit_worker_question(&mut updated, question)?;
+                    return Ok(outcome);
+                }
                 updated["delegationOrigin"]["agentWaitMessageId"] = question["id"].clone();
                 updated["delegationOrigin"]["agentWaitQuestion"] = question["text"].clone();
                 updated["runner"]["status"] = json!("blocked");
@@ -4191,6 +4221,18 @@ impl SessionSupervisor {
                 plan["updatedAt"] = json!(at);
             }
             "resume" => {
+                if matches!(
+                    plan["runner"]["blockedReason"].as_str(),
+                    Some(
+                        "waiting_parent_agent"
+                            | "parent_escalated_decision"
+                            | "parent_decision_pending_delivery"
+                    )
+                ) && plan["delegationOrigin"]["coordinationRequestId"].is_string()
+                {
+                    return Err(ProjectError::code("current_user_required"));
+                }
+
                 plan["delegationOrigin"]["phase"] = json!("queued");
                 if plan["status"] == "paused" {
                     plan["status"] = json!("accepted");
@@ -4233,6 +4275,10 @@ impl SessionSupervisor {
             _ => return Err(ProjectError::code("invalid_action")),
         }
         if action == "cancel" {
+            if !recovery_retain {
+                self.close_coordination_for_plan_locked(&plan, "session_cancelled")?;
+            }
+
             let canonical_session_id = plan["delegationOrigin"]["sessionId"]
                 .as_str()
                 .unwrap_or(session_id);
