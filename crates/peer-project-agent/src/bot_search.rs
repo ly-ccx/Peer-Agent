@@ -336,6 +336,7 @@ mod tests {
 
         let mut body = fs::OpenOptions::new().append(true).open(&chat).unwrap();
         writeln!(body, "{}", message("added", "brand new row")).unwrap();
+        drop(body);
         assert_eq!(
             changed(&mut search, "brand new")[0].message_id.as_deref(),
             Some("added")
@@ -458,6 +459,7 @@ mod tests {
         for row in [&edit, &inactive, &deleted, &memory("new", "hidden append")] {
             writeln!(appending, "{row}").unwrap();
         }
+        drop(appending);
         assert!(search(None, at, "hidden before").is_empty());
         assert!(search(None, at, "hidden inactive").is_empty());
         assert!(search(None, at, "hidden expiry").is_empty());

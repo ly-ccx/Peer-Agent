@@ -881,6 +881,7 @@ mod tests {
         writeln!(append, r#"{{"eventId":"", "seq":100100}}"#).unwrap();
         writeln!(append, r#"{{"eventId":"old", "seq":999999, "seq":1}}"#).unwrap();
         writeln!(append, r#"{{"eventId":"r\u006fw", "seq":100001}}"#).unwrap();
+        drop(append);
         assert!(assert_matches(cursor));
 
         cursor += 1;
