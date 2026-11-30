@@ -206,7 +206,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   if (await quoteRemove.count()) await quoteRemove.click();
   conversationMessages = [note, question]; change('waiting_user');
   const boardQuestion = await taskEntry(page, task);
-  await until(() => boardQuestion.innerText(), text => text.includes(question.cards[0].content));
+  await until(() => boardQuestion.getAttribute('title'), text => text?.includes(question.cards[0].content));
   await boardQuestion.focus(); await page.keyboard.press('Enter');
   const answer = page.locator('#bot-msg-rc-task-question .bot-question button').first();
   await until(() => answer.evaluate(node => document.activeElement === node), Boolean);

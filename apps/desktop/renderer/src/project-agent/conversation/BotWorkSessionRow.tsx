@@ -2,7 +2,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 import { PeerIcon } from '../../ui/icons';
 import { formatDrawerSessionStatus, isTaskStatusSpinning, type DrawerSession } from '../state/drawerState';
-import { workPanelRelativeTime, workPanelRowTone, workPanelSessionTime, type WorkPanelLane } from '../state/botWorkPanelState';
+import { workPanelNeedsUser, workPanelRelativeTime, workPanelRowTone, workPanelSessionTime, type WorkPanelLane } from '../state/botWorkPanelState';
 
 const icons = { attention: 'info', queued: 'circle', running: 'loader', delivered: 'check', failed: 'close', cancelled: 'minus' } as const;
 
@@ -16,9 +16,11 @@ export function BotWorkSessionRow({ session, question, lane, now, i18n, onOpen }
 }) {
   const tone = workPanelRowTone(session, lane, question !== undefined);
   const knownStatus = WORK_SESSION_STATUSES.find(value => value === session.status);
+  const statusLabel = knownStatus ? i18n.t(`projectAgent.chat.sessionState.${knownStatus}`) : i18n.t('projectAgent.chat.work.unavailable');
+  const decisionLabel = lane === 'needsYou' && workPanelNeedsUser(session) ? session.statusLabel : '';
   const status = formatDrawerSessionStatus(session, i18n,
     session.status === 'waiting_user' && session.followUp?.owner === 'bot' ? i18n.t('projectAgent.chat.work.waiting')
-      : knownStatus ? i18n.t(`projectAgent.chat.sessionState.${knownStatus}`) : i18n.t('projectAgent.chat.work.unavailable'));
+      : decisionLabel || statusLabel);
   const title = session.title && session.title !== session.sessionId ? session.title : i18n.t('projectAgent.chat.work.related');
   const timestamp = workPanelSessionTime(session);
   const relativeTime = workPanelRelativeTime(timestamp, now, Boolean(i18n.locale?.startsWith('zh')));

@@ -306,6 +306,18 @@ test('compact work rows use status icons while agent activity retains the Peer e
   assert.match(activityMarkup, /bot-agent-marker[^>]*data-agent-icon="[^"]+".*data-executor-kind="peer"/);
 });
 
+test('a compact row preserves the host reason for a human decision gate', () => {
+  for (const [reason, statusLabel] of [['awaiting_human_gate', '预算已耗尽'], ['human_request', '等待你的选择']]) {
+    const session = readDrawerSession({ sessionId: 'decision', title: '待处理', status: 'waiting_user', statusLabel,
+      followUp: { owner: 'user', inCurrentList: true, reason } })!;
+    const markup = renderToStaticMarkup(createElement(BotWorkSessionRow, {
+      session, lane: 'needsYou', now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
+    }));
+    assert.ok(markup.includes(`aria-label="待处理 · ${statusLabel}"`));
+    assert.ok(markup.includes(`title="待处理\n${statusLabel}"`));
+  }
+});
+
 test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
   const followUp = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
   const renderWorkspace = (facts: Record<string, unknown>, locale: 'zh-CN' | 'en-US' = 'zh-CN') => {
