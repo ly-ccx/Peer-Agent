@@ -38,6 +38,7 @@ export function BotConversation({
   onReplyPresenceChange,
   onLocateSession,
   onOpenHistory,
+  onOpenAutomations,
   onOpenManagement,
   onInspect,
   focusMessageId = null,
@@ -66,6 +67,7 @@ export function BotConversation({
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
   readonly onOpenHistory: () => void;
+  readonly onOpenAutomations: () => void;
   readonly onOpenManagement: (objectiveId?: string) => void;
   readonly onInspect?: (inspect: BotInspect) => void;
   readonly focusMessageId?: string | null;
@@ -154,7 +156,7 @@ export function BotConversation({
     <BotWorkPanel workspaceId={workspaceId} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n} botName={label}
       avatar={<BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} interactive={false} />}
-      obligationGrants={obligations.grants} onOpenHistory={onOpenHistory} onOpenSettings={() => onOpenManagement()}
+      obligationGrants={obligations.grants} onOpenHistory={onOpenHistory} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {

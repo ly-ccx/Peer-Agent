@@ -127,7 +127,7 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
     open: requestedOpen,
     width,
     maximized,
-    activeTab,
+    activeTab: selectedTab,
     setActiveTab,
     setWidth,
     setMaximized,
@@ -148,10 +148,11 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
     requestedBrowserConversations,
   } = useWorkbench();
   const workspace = useResourceWorkspace();
+  const activeTab = resourceMode ? workspace?.effectiveTab ?? (selectedTab === 'details' ? 'launcher' : selectedTab) : selectedTab;
   const auxiliaryMotion = useMotionAllowed();
   const navigation = useResourceNavigation(resourceMode ? botWorkspaceId : undefined, activeTab, setActiveTab);
   const filesVisible = activeTab === 'files' || navigation.mode === 'files';
-  const showingDetails = resourceMode && activeTab === 'details';
+  const showingDetails = resourceMode && !!workspace?.detailActive && !!workspace.detail;
   const interactiveOpen = requestedOpen && resourceVisible;
   const open = (requestedOpen || resourceExiting) && resourceVisible;
   const presentation = useResourcePresentation(resourceMode, isZh, resourceMode ? workspace : null);
@@ -321,9 +322,9 @@ export function WorkbenchPanel({ isZh, workspacePath, resourceMode = false, reso
       <div className="workbench-view-slot" data-resource-auxiliary={resourceMode ? navigation.mode ?? undefined : undefined} id={resourceMode ? `${tabsId}-content` : undefined}
         role={resourceMode ? (!showingDetails && presentation.active ? 'tabpanel' : 'region') : undefined}
         aria-labelledby={resourceMode && !showingDetails && presentation.active ? resourceTabIds(tabsId, presentation.active).tab : undefined}>
-        {resourceMode ? <div ref={workspace?.bindDetailTarget} className="workbench-view resource-details-slot"
+        {resourceMode && workspace?.detail ? <div ref={workspace.bindDetailTarget} className="workbench-view resource-details-slot"
           data-active={showingDetails} inert={!showingDetails} aria-hidden={!showingDetails}
-          role="region" aria-label={workspace?.detail?.title || (isZh ? '详情' : 'Details')} /> : null}
+          role="region" aria-label={workspace.detail.title} /> : null}
         {resourceMode ? <ResourceConversationViews isZh={isZh} visible={activeTab === 'conversations'} active={interactiveOpen} /> : null}
         {resourceMode ? <ResourceInteractiveViews isZh={isZh} visible={activeTab === 'interactive'} active={interactiveOpen} /> : null}
         {resourceMode ? <div className="workbench-view" data-active={activeTab === 'launcher'} inert={activeTab !== 'launcher'} aria-hidden={activeTab !== 'launcher'}>

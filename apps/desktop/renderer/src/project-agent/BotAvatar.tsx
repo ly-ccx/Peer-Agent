@@ -344,7 +344,7 @@ export function BotAvatar({
         <defs>
           <clipPath id={clipId}><path d={CAT_HEAD_PATH} /></clipPath>
         </defs>
-        {backdrop ? <circle className="bot-avatar-backdrop" cx="32" cy="33" r="29" strokeWidth="1.2" /> : null}
+        {backdrop ? <rect className="bot-avatar-backdrop" x="3" y="3" width="58" height="58" rx="16.24" strokeWidth="1.2" /> : null}
         {renderHeadBehind(head, palette)}
         {renderNeckwear(neck, palette)}
         <ellipse cx="32.0" cy="49.4" rx="8.8" ry="2.2" fill="#1A1512" opacity="0.10" />

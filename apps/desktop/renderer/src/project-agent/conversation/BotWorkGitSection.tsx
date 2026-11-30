@@ -28,21 +28,22 @@ export function BotWorkGitSection({ status, repos, loading, error, reload, i18n,
   const refreshLabel = i18n.t('projectAgent.workPanel.gitRefresh');
   if (!status) return repos?.length ? <div className="bot-work-panel-git" aria-busy={loading}>
     <details>
-      <summary><PeerIcon name="chevronRight" size={12} />{i18n.t('projectAgent.workPanel.git')}
-        <span>{i18n.t('projectAgent.git.repos', { count: repos.length })}</span></summary>
+      <summary><PeerIcon name="chevronDown" size={12} /><span className="bot-work-panel-git-summary">
+        {i18n.t('projectAgent.workPanel.git')}<span>{i18n.t('projectAgent.git.repos', { count: repos.length })}</span>
+      </span></summary>
       <div className="bot-work-panel-git-body">
         {error ? <p role="status">{i18n.t('projectAgent.workPanel.gitUnavailable')}</p> : null}
-        {repos.map(repo => <p key={repo.repoKey}><bdi>{repo.name}</bdi> · <bdi>{gitBranchLabel(repo, i18n)}</bdi> · {gitChangeLabel(repo, i18n)}
+        {repos.map(repo => <p key={repo.repoKey} className="bot-work-panel-git-repository"><bdi>{repo.name}</bdi> · <bdi>{gitBranchLabel(repo, i18n)}</bdi> · {gitChangeLabel(repo, i18n)}
           {repo.behind ? ` · ${i18n.t('projectAgent.git.behind', { count: repo.behind })}` : null}</p>)}
       </div>
     </details>
     <button type="button" className="ui-button is-icon bot-work-panel-git-refresh" title={refreshLabel}
-      aria-label={refreshLabel} disabled={loading} onClick={reload}><PeerIcon name="repeat" size={14} /></button>
+      aria-label={refreshLabel} disabled={loading} onClick={event => { event.stopPropagation(); reload(); }}><PeerIcon name="repeat" size={14} /></button>
   </div> : null;
   const branch = gitBranchLabel(status, i18n);
   return <div className="bot-work-panel-git" aria-busy={loading}>
     <details>
-      <summary><PeerIcon name="chevronRight" size={12} /><span className="bot-work-panel-git-summary">
+      <summary><PeerIcon name="chevronDown" size={12} /><span className="bot-work-panel-git-summary">
         {i18n.t('projectAgent.workPanel.git')}<bdi title={branch}>{branch}</bdi>
         <span>{error ? i18n.t('projectAgent.workPanel.gitUnknown') : gitChangeLabel(status, i18n)}</span>
       </span></summary>

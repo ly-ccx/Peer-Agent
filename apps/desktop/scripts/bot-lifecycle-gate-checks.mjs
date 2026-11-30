@@ -37,13 +37,13 @@ export async function checkBotLifecycleGates({page, until, report, captureDirect
       const command = {...initial,seq:++seq,sessions:[session],detailReports:{},reportReadMode:'ready',conversationMessages:[sourceReply]};
       writeFileSync(commandFile+'.next',JSON.stringify(command));renameSync(commandFile+'.next',commandFile);
       const row = await taskEntry(page, session);
-      await until(() => row.innerText(), text => text.includes(expected));
-      assert.equal(await row.getAttribute('data-needs-user'), 'true');
-      assert.doesNotMatch(await row.innerText(), /已完成|已读/);
-      const readableStatus = await row.evaluate(node =>
-        getComputedStyle(node.querySelector('.bot-work-panel-session-detail')).color ===
-        getComputedStyle(node.querySelector('.bot-work-panel-session-heading strong')).color);
-      assert.ok(readableStatus, 'human gate status uses the primary text color');
+      await until(() => row.getAttribute('aria-label'), text => text?.includes(expected));
+      assert.equal(await row.getAttribute('data-tone'), 'attention');
+      assert.equal(await row.locator('xpath=ancestor::details[1]').getAttribute('data-lane'), 'needsYou');
+      assert.doesNotMatch(await row.getAttribute('aria-label'), /已完成|已读/);
+      const title = row.locator('.bot-work-panel-row-title');
+      const readableTitle = await title.evaluate(node => getComputedStyle(node).color === getComputedStyle(node.closest('button')).color);
+      assert.ok(readableTitle, 'human gate title uses the primary row text color');
       await page.screenshot({ path: path.join(captureDirectory, `lifecycle-${key}-list-${width}-${appearance}.png`), animations: 'disabled' });
       await row.focus(); await page.keyboard.press('Enter');
       const source = page.locator(`#bot-msg-${sourceReply.id}`);

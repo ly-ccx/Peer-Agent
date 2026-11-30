@@ -92,7 +92,7 @@ test('isolated Electron: current production background panel via test entry stop
   await detail.locator('summary').getByText('日志', { exact: true }).click();
   await detail.locator('.background-run-output').getByText(/request:\/ui-proof/).waitFor();
   await detail.locator('summary').getByText('技术信息', { exact: true }).click();
-  assert.match(await detail.innerText(), new RegExp(row.toolCallId));
+  await detail.getByText(row.toolCallId, { exact: true }).waitFor();
   assert.equal(row.conversationId, 'source-A');
   for (const [width, height] of [[1120, 850], [760, 640]]) {
     await page.setViewportSize({ width, height });

@@ -16,7 +16,7 @@ app.setPath('userData', home);
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
 const { build } = createRequire(require.resolve('vite'))('esbuild');
-const host = createLocalToolHost({ workspaceRoot: home, userDataPath: home, sessionStore: { getSession: () => null } });
+const host = createLocalToolHost({ workspaceRoot: home, userDataPath: home, sessionStore: { getSession: () => ({ locale: 'en-US' }) } });
 const manager = getApplicationShellTasks(home);
 let denyNextStop = false;
 let deferredStopMode = null;
@@ -56,6 +56,7 @@ async function exec(command, source, runInBackground = false) {
   };
   const execution = await host.execute(
     {
+      conversationId: source,
       call: {
         id: toolCallId,
         toolCallId,
@@ -112,6 +113,10 @@ app.whenReady().then(async () => {
         : "import '../../scripts/background-tasks-ui-fixture';",
       loader: 'tsx', resolveDir: path.join(desktop, 'renderer/src'),
     }, bundle: true, write: false, format: 'iife', jsx: 'automatic', define: { 'process.env.NODE_ENV': '"production"' },
+    plugins: [{ name: 'raw-imports', setup(builder) {
+      builder.onResolve({ filter: /\?raw$/ }, args => ({ path: path.resolve(args.resolveDir, args.path.slice(0, -4)), namespace: 'raw' }));
+      builder.onLoad({ filter: /.*/, namespace: 'raw' }, args => ({ contents: readFileSync(args.path, 'utf8'), loader: 'text' }));
+    } }],
   });
   const assets = path.join(desktop, 'dist/assets');
   const css = readdirSync(assets).filter((name) => name.endsWith('.css')).map((name) => readFileSync(path.join(assets, name), 'utf8')).join('\n');

@@ -76,18 +76,20 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     const historical = ['paused', 'cancelled'].includes(status);
     const needsUser = ['waiting_user', 'result_ready'].includes(status);
     const lane = ({ running: 'doing', waiting_user: 'needsYou', result_ready: 'needsYou', accepted: 'delivered',
-      failed: 'needsYou', queued: 'todo' })[status];
+      failed: 'needsYou', queued: 'todo', cancelled: 'delivered' })[status];
+    const tone = ({ running: 'running', waiting_user: 'attention', result_ready: 'attention', accepted: 'delivered',
+      failed: 'failed', queued: 'queued', cancelled: 'cancelled' })[status];
     change(status);
     await until(() => detail.getAttribute('data-status'), value => value === status);
     await parent.click();
     await detail.waitFor({ state: 'hidden' });
     const boardRow = await taskEntry(page, task);
-    if (historical) {
+    if (!lane) {
       await boardRow.waitFor({ state: 'detached' });
     } else {
       await boardRow.waitFor();
       assert.equal(await boardRow.evaluate(node => node.closest('[data-lane]').dataset.lane), lane);
-      assert.equal(await boardRow.getAttribute('data-needs-user'), String(needsUser));
+      assert.equal(await boardRow.getAttribute('data-tone'), tone);
     }
     const source = historical || status === 'failed' ? 'history' : needsUser ? 'active' : 'board';
     const row = source === 'board' ? boardRow : await taskEntry(page, task, { source });
@@ -204,7 +206,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   if (await quoteRemove.count()) await quoteRemove.click();
   conversationMessages = [note, question]; change('waiting_user');
   const boardQuestion = await taskEntry(page, task);
-  await until(() => boardQuestion.innerText(), text => text.includes(question.cards[0].content));
+  await until(() => boardQuestion.getAttribute('title'), text => text?.includes(question.cards[0].content));
   await boardQuestion.focus(); await page.keyboard.press('Enter');
   const answer = page.locator('#bot-msg-rc-task-question .bot-question button').first();
   await until(() => answer.evaluate(node => document.activeElement === node), Boolean);

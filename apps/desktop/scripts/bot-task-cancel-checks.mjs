@@ -26,8 +26,8 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
     update({ [key]: [...(current[key] ?? []), sequence] }, false);
   };
   update({ sessions: [first, other], cancelMode: 'fail', cancelCalls: [], cancelHandshake: true, cancelRelease: [], cancelFinalize: [] });
-  const panelTasks = page.locator('.bot-work-panel .bot-work-panel-session.is-task');
-  await until(() => panelTasks.locator('strong').allTextContents(), titles => titles.includes(first.title) && titles.includes(other.title));
+  const panelTasks = page.locator('.bot-work-panel [data-lane]:not([data-lane="delivered"]) .bot-work-panel-session[data-session-id]');
+  await until(() => panelTasks.locator('.bot-work-panel-row-title').allTextContents(), titles => titles.includes(first.title) && titles.includes(other.title));
   await (await taskEntry(page, first, { source: 'active' })).click();
   const workspace = page.locator('.bot-task-workspace');
   const parent = page.locator('.bot-crumb-parent');

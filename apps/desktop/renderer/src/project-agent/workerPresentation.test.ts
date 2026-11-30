@@ -276,7 +276,7 @@ test('delegated work keeps the task title when live facts are unavailable', () =
   assert.doesNotMatch(unavailable, /is-running|正在核对结果|data-cancel-task/);
 });
 
-test('work panel rows and agent activity rows unify on Peer ExecutorIcon matching sidebar tasks', () => {
+test('compact work rows use status icons while agent activity retains the Peer executor icon', () => {
   const taskSession = readDrawerSession({
     sessionId: 'acp-research',
     status: 'running',
@@ -284,24 +284,17 @@ test('work panel rows and agent activity rows unify on Peer ExecutorIcon matchin
     followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
   })!;
   const taskMarkup = renderToStaticMarkup(createElement(BotWorkSessionRow, {
-    session: taskSession,
+    session: { ...taskSession, startedAt: '2026-11-26T01:00:00Z' },
     lane: 'doing',
-    variant: 'task',
+    now: Date.parse('2026-11-26T01:05:00Z'),
     i18n,
     onOpen() {},
   }));
-  assert.match(taskMarkup, /bot-work-panel-agent-icon.*data-executor-kind="peer"/);
-  assert.match(taskMarkup, /width="16" height="16"/);
-
-  const subagentMarkup = renderToStaticMarkup(createElement(BotWorkSessionRow, {
-    session: taskSession,
-    lane: 'doing',
-    variant: 'agent',
-    i18n,
-    onOpen() {},
-  }));
-  assert.match(subagentMarkup, /bot-work-panel-agent-icon.*data-executor-kind="peer"/);
-  assert.match(subagentMarkup, /width="14" height="14"/);
+  assert.match(taskMarkup, /data-tone="running"/);
+  assert.match(taskMarkup, /data-icon="loader" class="motion-spin"/);
+  assert.match(taskMarkup, /class="bot-work-panel-row-title">调研主流 Agent 的 ACP 支持<\/span>/);
+  assert.match(taskMarkup, /<time dateTime="2026-11-26T01:00:00Z">5 分钟<\/time>/);
+  assert.doesNotMatch(taskMarkup, /data-executor-kind/);
 
   const activityMarkup = renderToStaticMarkup(createElement(AgentActivityRow, {
     messageId: 'm-1',
@@ -311,6 +304,18 @@ test('work panel rows and agent activity rows unify on Peer ExecutorIcon matchin
     onOpen() {},
   }));
   assert.match(activityMarkup, /bot-agent-marker[^>]*data-agent-icon="[^"]+".*data-executor-kind="peer"/);
+});
+
+test('a compact row preserves the host reason for a human decision gate', () => {
+  for (const [reason, statusLabel] of [['awaiting_human_gate', '预算已耗尽'], ['human_request', '等待你的选择']]) {
+    const session = readDrawerSession({ sessionId: 'decision', title: '待处理', status: 'waiting_user', statusLabel,
+      followUp: { owner: 'user', inCurrentList: true, reason } })!;
+    const markup = renderToStaticMarkup(createElement(BotWorkSessionRow, {
+      session, lane: 'needsYou', now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
+    }));
+    assert.ok(markup.includes(`aria-label="待处理 · ${statusLabel}"`));
+    assert.ok(markup.includes(`title="待处理\n${statusLabel}"`));
+  }
 });
 
 test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
@@ -364,13 +369,13 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
     verificationProgress: { continuationId: 'verify', startedAt: '2026-11-26T01:00:00Z', lastProgressAt: '2026-11-26T01:01:00Z',
       observationCount: 3, phase: 'tools' }, followUp })!;
   const row = (session: drawerState.DrawerSession) => renderToStaticMarkup(createElement(BotWorkSessionRow, {
-    session, lane: session.status === 'result_ready' ? 'delivered' : 'doing', variant: 'task', i18n, onOpen() {},
+    session, lane: 'doing', now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
   }));
-  assert.match(row(awaiting), /data-icon="circle"><\/svg>等待主 Bot 汇报结果/);
-  assert.match(row(awaiting), /已生成结果/);
-  assert.doesNotMatch(row(awaiting), /motion-spin|正在核对结果/);
-  assert.match(row(verifying), /data-icon="loader" class="motion-spin"><\/svg>正在核对结果/);
-  assert.match(row(verifying), /已检查 3 项事实/);
+  assert.match(row(awaiting), /aria-label="[^"]*等待主 Bot 汇报结果/);
+  assert.doesNotMatch(row(awaiting), /已生成结果|motion-spin|正在核对结果/);
+  assert.match(row(verifying), /aria-label="[^"]*正在核对结果/);
+  assert.match(row(verifying), /data-icon="loader" class="motion-spin"/);
+  assert.doesNotMatch(row(verifying), /已检查 3 项事实/);
 
   const projection = sidebarActiveSessionsOf({} as BotListItem, [awaiting, verifying]);
   const markup = renderToStaticMarkup(createElement(BotSidebarTasks, {

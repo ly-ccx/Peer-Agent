@@ -89,12 +89,13 @@ test('Bot management never reveals resources; explicit reply inspection reveals 
   let pane = { ready: true, owner: { workspaceId: 'A' }, open: false, detailActive: false,
     registerDetail() {}, showDetails() { reveals++; pane.open = true; pane.detailActive = true; } };
   const effects: (() => void)[] = [];
+  function enqueueEffect(effect: () => void, deps: readonly unknown[]) {
+    const slot = index++, previous = slots[slot];
+    if (!previous || deps.some((value, i) => !Object.is(value, previous[i]))) effects.push(effect);
+    slots[slot] = deps;
+  }
   const hooks = moduleFrom('./useBotDetailWorkspace.ts', {
-    react: { useEffect(effect: () => void, deps: readonly unknown[]) {
-      const slot = index++, previous = slots[slot];
-      if (!previous || deps.some((value, i) => !Object.is(value, previous[i]))) effects.push(effect);
-      slots[slot] = deps;
-    } },
+    react: { useEffect: enqueueEffect, useLayoutEffect: enqueueEffect },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => pane },
     './botDetailReference': { botDetailReference: (workspaceId: string, _memory: unknown, inspect: unknown) => ({ workspaceId, inspect }) },
     '../../workbench/resourceDetailState': { resourceDetailKey: JSON.stringify },
@@ -108,8 +109,10 @@ test('Bot management never reveals resources; explicit reply inspection reveals 
   assert.equal(render(true, null), null); assert.equal(reveals, 0, 'opening settings does not open resources');
   render(true, { replyId: 'r' }); assert.equal(reveals, 1);
   render(true, { replyId: 'r', evidence: 'e' });
-  render(true, { replyId: 'r' }); assert.equal(reveals, 1, 'the reply owns its local return focus');
-  pane.open = false; render(true, { replyId: 'r' }); assert.equal(reveals, 1, 'closing is not a new navigation intent');
-  render(true, { sessionId: 'new-task' }); assert.equal(reveals, 2);
-  pane.detailActive = false; render(true, { replyId: 'new-reply' }); assert.equal(reveals, 3);
+  const sameReply = { replyId: 'r' };
+  render(true, sameReply); assert.equal(reveals, 1, 'the reply owns its local return focus');
+  pane.open = false; render(true, sameReply); assert.equal(reveals, 1, 'closing is not a new navigation intent');
+  render(true, { ...sameReply }); assert.equal(reveals, 2, 'a fresh click can reopen the same reply');
+  pane.open = false; render(true, { sessionId: 'new-task' }); assert.equal(reveals, 3);
+  pane.detailActive = false; render(true, { replyId: 'new-reply' }); assert.equal(reveals, 4);
 });

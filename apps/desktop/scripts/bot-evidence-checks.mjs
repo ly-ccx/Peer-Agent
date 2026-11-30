@@ -6,13 +6,23 @@ export async function checkBotEvidence({ page, until, report, captureDirectory, 
   const viewport = page.viewportSize() ?? await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
   const theme = await page.locator('html').getAttribute('data-theme');
   const list = context.locator('.bot-evidence-list');
+  const resizeEvidence = async (size, appearance) => {
+    await page.setViewportSize(size);
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
+    await page.waitForFunction(() => {
+      const layout = document.querySelector('.bot-resource-layout');
+      return layout?.dataset.resourceMeasuredWidth === String(layout?.clientWidth);
+    });
+    const returnToResource = page.getByRole('button', { name: '返回资源', exact: true }).and(page.locator('.resource-switcher'));
+    if (await returnToResource.isVisible()) await returnToResource.click();
+  };
   await until(() => list.locator('strong').nth(1).textContent(), value => value === '查看工作会话');
   assert.equal(await list.locator('li').count(),20);
   assert.match(await list.innerText(), /读取文件[\s\S]*10月7日/);
   const layouts = [];
   for (const width of [1280, 760]) for (const appearance of ['dark', 'light']) {
-    await page.setViewportSize({ width, height: 820 });
-    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
+    await resizeEvidence({ width, height: 820 }, appearance);
+    await list.waitFor();
     const layout = await list.evaluate(node => {
       const rows = [...node.querySelectorAll('button')].slice(0, 2);
       const [first, second] = rows.map(row => row.getBoundingClientRect());
@@ -23,13 +33,12 @@ export async function checkBotEvidence({ page, until, report, captureDirectory, 
           && Math.abs(arrow.top + arrow.height / 2 - first.top - first.height / 2) < 1,
         fits: node.scrollWidth <= node.clientWidth + 1, scrollable: node.scrollHeight > node.clientHeight };
     });
-    assert.ok(layout.height >= 48 && layout.height <= 56, 'evidence rows stay compact');
+    assert.ok(layout.height >= 48 && layout.height <= 56, `evidence rows stay compact at ${width}px (${appearance}): ${JSON.stringify(layout)}`);
     assert.ok(layout.gap >= 8, 'evidence cards have visible separation');
     assert.ok(layout.horizontal && layout.centered && layout.fits && layout.scrollable, 'evidence row geometry');
     layouts.push({ width, appearance, ...layout });
   }
-  await page.setViewportSize(viewport);
-  await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+  await resizeEvidence(viewport, theme);
   await page.locator('.bot-drawer-body').screenshot({animations:'disabled',path:path.join(captureDirectory,'evidence-list-dark.png')});
   const view = page.locator('.bot-evidence-view');
   const back = page.getByRole('button',{name:'返回回复详情',exact:true});
@@ -57,14 +66,13 @@ export async function checkBotEvidence({ page, until, report, captureDirectory, 
   assert.equal(await view.getAttribute('data-availability'),'metadata_only');
   assert.match(await view.innerText(), /保留了来源，未保存详细内容[\s\S]*无法用于核对结论[\s\S]*返回回复详情/);
   await page.locator('.bot-drawer-body').screenshot({animations:'disabled',path:path.join(captureDirectory,'evidence-missing-dark.png')});
-  await page.setViewportSize({width:760,height:820});
-  await page.evaluate(()=>{document.documentElement.dataset.theme='light';});
+  await resizeEvidence({ width: 760, height: 820 }, 'light');
+  await view.waitFor();
   await until(()=>page.locator('html').getAttribute('data-theme'),value=>value==='light');
   const fits=await view.evaluate(node=>node.scrollWidth<=node.clientWidth+1);
   assert.equal(fits,true);
   await page.screenshot({animations:'disabled',path:path.join(captureDirectory,'evidence-missing-760-light.png')});
-  await page.setViewportSize(viewport);
-  await page.evaluate(value=>{document.documentElement.dataset.theme=value;},theme);
+  await resizeEvidence(viewport, theme);
   await until(()=>page.locator('html').getAttribute('data-theme'),value=>value===theme);
   await restore(); await open(3);
   assert.equal(await view.getAttribute('data-availability'),'not_found');

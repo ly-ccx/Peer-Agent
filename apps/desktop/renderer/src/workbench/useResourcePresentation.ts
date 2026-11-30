@@ -27,9 +27,10 @@ function directoryRecentDescriptor(reference: BotDirectoryReference): string {
     ...(reference.relativeTo ? { relativeTo: reference.relativeTo } : {}), ...(reference.task ? { task: reference.task } : {}) });
 }
 
-export function useResourcePresentation(enabled = true, isZh = false, scenes?: (ReturnType<typeof useResourceConversations> & Partial<ReturnType<typeof useInteractiveResources>>) | null) {
+export function useResourcePresentation(enabled = true, isZh = false, scenes?: (ReturnType<typeof useResourceConversations> & Partial<ReturnType<typeof useInteractiveResources>> & { effectiveTab?: ReturnType<typeof useWorkbench>['activeTab'] }) | null) {
   const workbench = useWorkbench();
-  const { conversationId: owner, browserSession, documentSession, directoryTabs, activeTab } = workbench;
+  const { conversationId: owner, browserSession, documentSession, directoryTabs } = workbench;
+  const activeTab = scenes?.effectiveTab ?? workbench.activeTab;
   const [stored, setStored] = useState(() => ({ owner, value: read(enabled ? owner : null) }));
   let preferences = stored.value;
   if (stored.owner !== owner) {

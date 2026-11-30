@@ -132,7 +132,6 @@ export function BotListShell({
   const list = useBotList(activePage !== 'settings');
   const appearance = useOptionalAppearance();
   const resources = useResourceWorkspace();
-  const showDetails = resources?.showDetails;
   const revealPrimary = resources?.revealPrimary;
   const resizeGesture = usePointerResize();
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -914,8 +913,8 @@ export function BotListShell({
                   onLocateSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
                   onOpenHistory={() => setMeHistoryOpen(true)}
+                  onOpenAutomations={onOpenAutomations}
                   onOpenManagement={(objectiveId) => {
-                    showDetails?.();
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement) drawerTriggerRef.current = trigger;
                     setInspect(null);
@@ -930,7 +929,6 @@ export function BotListShell({
                   replyDetailsId={inspect?.replyId ?? null}
                   replyDetailsTarget={replyDetailsTarget}
                   onInspect={(next) => {
-                    showDetails?.();
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;
                     setInspect(next);
