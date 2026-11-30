@@ -197,6 +197,7 @@ fn build_recovery_session_inventory(ctx: &ServerContext, workspace_id: &str) -> 
                 "title": title,
                 "terminal": terminal,
                 "safe": safe,
+                "retainedForRecovery": plan["delegationOrigin"]["retainedForRecovery"] == true,
             }))
         })
         .collect()

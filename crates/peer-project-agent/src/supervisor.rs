@@ -561,6 +561,14 @@ pub struct WorkSessionReport {
     pub working_plan: Option<WorkingPlanSnapshot>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionControlOrigin {
+    User,
+    ProjectAgent,
+    ProjectAgentCleanup,
+    HistoryRecovery,
+}
+
 pub struct SessionSupervisor {
     data_home: PathBuf,
     surface: HostSurface,
@@ -1912,12 +1920,108 @@ impl SessionSupervisor {
     pub fn find_plan_by_session(&self, workspace_id: &str, session_id: &str) -> Option<Value> {
         self.list_workspace_plans(workspace_id)
             .into_iter()
-            .find(|p| {
-                p["delegationOrigin"]["sessionId"].as_str() == Some(session_id)
-                    || p["delegationOrigin"]["workerConversationId"].as_str() == Some(session_id)
-                    || p["conversationId"].as_str() == Some(session_id)
-                    || p["planId"].as_str() == Some(session_id)
+            .find(|plan| {
+                Self::matches_session(
+                    session_id,
+                    [
+                        plan["delegationOrigin"]["sessionId"].as_str(),
+                        plan["delegationOrigin"]["workerConversationId"].as_str(),
+                        plan["conversationId"].as_str(),
+                        plan["planId"].as_str(),
+                    ],
+                )
             })
+    }
+
+    fn matches_session(session_id: &str, ids: [Option<&str>; 4]) -> bool {
+        ids.contains(&Some(session_id))
+    }
+
+    fn find_plan_for_recovery(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<Value>, ProjectError> {
+        if let Some(plan) = self.find_plan_by_session(workspace_id, session_id)
+            && plan["delegationOrigin"]["workspaceId"] == workspace_id
+        {
+            PlanSummaryDoc::deserialize(&plan)
+                .map_err(|error| ProjectError::new("GOAL_SOURCE_INVALID", error.to_string()))?;
+            return Ok(Some(plan));
+        }
+        // The list projection skips unreadable plans and depends on a derived index.
+        // Only the plan files themselves can establish that a historical child is gone.
+        let entries = match fs::read_dir(&self.goal_plans_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ProjectError::new("IO_ERROR", error.to_string())),
+        };
+        let mut source_error = None;
+        for entry in entries {
+            let entry = entry.map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            match Self::read_recovery_plan_candidate(&path, workspace_id, session_id) {
+                Ok(Some(plan)) => return Ok(Some(plan)),
+                Ok(None) => {}
+                Err(error) => {
+                    source_error.get_or_insert(error);
+                }
+            }
+        }
+        // An unreadable source may be the missing child's plan, even if its filename
+        // differs from the session ID.
+        source_error.map_or(Ok(None), Err)
+    }
+
+    fn read_recovery_plan_candidate(
+        path: &Path,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<Value>, ProjectError> {
+        let io_error =
+            |error| ProjectError::new("IO_ERROR", format!("read {}: {error}", path.display()));
+        let invalid = || ProjectError::new("GOAL_SOURCE_INVALID", path.display().to_string());
+        let raw = match (|| {
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "not a plan file",
+                ));
+            }
+            fs::read_to_string(path)
+        })() {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        let summary: PlanSummaryDoc = serde_json::from_str(&raw).map_err(|_| invalid())?;
+        if summary
+            .plan_id
+            .as_deref()
+            .is_none_or(|id| path.file_stem().is_none_or(|stem| stem != id))
+        {
+            return Err(invalid());
+        }
+        let Some(origin) = summary.delegation_origin else {
+            return Ok(None);
+        };
+        if origin.workspace_id.as_deref() != Some(workspace_id)
+            || !Self::matches_session(
+                session_id,
+                [
+                    origin.session_id.as_deref(),
+                    origin.worker_conversation_id.as_deref(),
+                    summary.conversation_id.as_deref(),
+                    summary.plan_id.as_deref(),
+                ],
+            )
+        {
+            return Ok(None);
+        }
+        serde_json::from_str(&raw).map(Some).map_err(|_| invalid())
     }
 
     fn emit_event(&self, workspace_id: &str, kind: &str, session_id: &str, payload: Value) {
@@ -3959,8 +4063,7 @@ impl SessionSupervisor {
             action,
             reason,
             holds_lease,
-            false,
-            false,
+            SessionControlOrigin::User,
         )
     }
 
@@ -3977,8 +4080,7 @@ impl SessionSupervisor {
             "cancel",
             reason,
             holds_lease,
-            false,
-            true,
+            SessionControlOrigin::ProjectAgent,
         )
     }
 
@@ -3995,12 +4097,33 @@ impl SessionSupervisor {
             "cancel",
             reason,
             holds_lease,
-            true,
-            true,
+            SessionControlOrigin::ProjectAgentCleanup,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retain_session_for_recovery(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        holds_lease: bool,
+    ) -> Result<(), ProjectError> {
+        if !holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let _transition = self.transition_lock()?;
+        let Some(plan) = self.find_plan_for_recovery(workspace_id, session_id)? else {
+            return Ok(());
+        };
+        self.apply_session_control(
+            plan,
+            session_id,
+            "cancel",
+            "recovery_retain",
+            SessionControlOrigin::HistoryRecovery,
+        )?;
+        Ok(())
+    }
+
     fn control_session_with_origin(
         &self,
         workspace_id: &str,
@@ -4008,17 +4131,28 @@ impl SessionSupervisor {
         action: &str,
         reason: &str,
         holds_lease: bool,
-        bot_cleanup: bool,
-        initiated_by_agent: bool,
+        origin: SessionControlOrigin,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        let mut plan = self
+        let plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        if bot_cleanup {
+        self.apply_session_control(plan, session_id, action, reason, origin)
+    }
+
+    /// Callers hold the transition lock through the plan write.
+    fn apply_session_control(
+        &self,
+        mut plan: Value,
+        session_id: &str,
+        action: &str,
+        reason: &str,
+        origin: SessionControlOrigin,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        if origin == SessionControlOrigin::ProjectAgentCleanup {
             if plan["delegationOrigin"]["supersededBy"].is_string() {
                 return Ok(self.summarize(&plan));
             }
@@ -4027,15 +4161,27 @@ impl SessionSupervisor {
             }
         }
         let current = derive_session_status(&plan);
+        let recovery_retain = origin == SessionControlOrigin::HistoryRecovery;
+        let cancellation_completed = current == "cancelled"
+            && plan["delegationOrigin"]["cancellation"]["phase"] == "completed";
+        if recovery_retain {
+            plan["delegationOrigin"]["retainedForRecovery"] = json!(true);
+            if current == "accepted" || cancellation_completed {
+                // Preserve the original acceptance or cancellation receipt on a repeated retain.
+                if cancellation_completed {
+                    plan["delegationOrigin"]["cancellation"]["preserveArtifacts"] = json!(true);
+                }
+                self.write_plan(&plan)?;
+                return Ok(self.summarize(&plan));
+            }
+        }
         if current == "verifying" && action != "cancel" {
             return Err(ProjectError::code("verifier_in_progress"));
         }
         if current == "accepted" || (action != "cancel" && current == "result_ready") {
             return Err(ProjectError::code("session_already_completed"));
         }
-        if current == "cancelled"
-            && plan["delegationOrigin"]["cancellation"]["phase"] == "completed"
-        {
+        if cancellation_completed {
             return Ok(self.summarize(&plan));
         }
         let at = now_iso();
@@ -4070,7 +4216,10 @@ impl SessionSupervisor {
                     "requestedAt": at,
                     "completedAt": at,
                 });
-                if bot_cleanup {
+                if recovery_retain {
+                    plan["delegationOrigin"]["cancellation"]["preserveArtifacts"] = json!(true);
+                }
+                if origin == SessionControlOrigin::ProjectAgentCleanup {
                     plan["delegationOrigin"]["cancellation"]["initiator"] = json!("project_agent");
                 } else {
                     plan["delegationOrigin"]["cancellation"]["disposition"] =
@@ -4088,14 +4237,19 @@ impl SessionSupervisor {
                 .as_str()
                 .unwrap_or(session_id);
             self.cancel_live_verification(canonical_session_id);
-            self.persist_terminal_transition(
-                &mut plan,
-                if initiated_by_agent {
-                    "project_agent"
-                } else {
-                    "user"
-                },
-            )?;
+            if recovery_retain {
+                // Historical maintenance settles locally and creates no new Bot wake obligation.
+                self.write_plan(&plan)?;
+            } else {
+                self.persist_terminal_transition(
+                    &mut plan,
+                    if origin == SessionControlOrigin::User {
+                        "user"
+                    } else {
+                        "project_agent"
+                    },
+                )?;
+            }
         } else {
             self.write_plan(&plan)?;
         }
@@ -4332,6 +4486,18 @@ mod tests {
             .control_session("ws-1", &spawned.session_id, "cancel", "user_stop", true)
             .unwrap();
         assert_eq!(cancelled.status, "cancelled");
+        let saved = sup.read_plan(&spawned.plan_id).unwrap();
+        let origin = &saved["delegationOrigin"];
+        assert!(origin.get("retainedForRecovery").is_none());
+        assert!(origin["cancellation"].get("preserveArtifacts").is_none());
+        assert_eq!(origin["terminalEvent"]["kind"], "session_ended");
+        assert_eq!(origin["terminalEvent"]["payload"]["initiatedBy"], "user");
+        assert!(
+            sup.inbox
+                .list_recent("ws-1", 50)
+                .iter()
+                .any(|event| event["eventId"] == origin["terminalEvent"]["eventId"])
+        );
         let ended = project();
         assert_eq!(ended["startedAt"], started_at);
         let ended_at = ended["endedAt"].as_str().unwrap();
