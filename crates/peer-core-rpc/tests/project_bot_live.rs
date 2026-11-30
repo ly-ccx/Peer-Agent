@@ -3498,6 +3498,7 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
         plan_id: plan.into(),
         worker_conversation_id: worker.into(),
         matter_id: None,
+        target_conversation_id: None,
     };
     let transaction = |command| Transaction {
         binding: binding.clone(),

@@ -37,7 +37,7 @@ fn binding(plan: &Value, worker: Option<&str>) -> Result<Binding, ProjectError> 
     if origin["depth"] != 1 || origin["coordinationBinding"].is_object() {
         return Err(ProjectError::code("coordination_binding_invalid"));
     }
-    Ok(Binding {
+    let binding = Binding {
         workspace_id: text(&origin["workspaceId"])?,
         parent_conversation_id: text(&origin["parentConversationId"])?,
         session_id: text(&origin["sessionId"])?,
@@ -49,8 +49,15 @@ fn binding(plan: &Value, worker: Option<&str>) -> Result<Binding, ProjectError> 
             .map(str::to_owned)
             .map(Ok)
             .unwrap_or_else(|| text(&origin["workerConversationId"]))?,
+        target_conversation_id: origin["matterThreadConversationId"]
+            .as_str()
+            .map(str::to_owned),
         matter_id: origin["matterId"].as_str().map(str::to_owned),
-    })
+    };
+    if binding.target_conversation().is_none() {
+        return Err(ProjectError::code("coordination_binding_invalid"));
+    }
+    Ok(binding)
 }
 
 fn stopped(plan: &Value) -> bool {
@@ -282,6 +289,7 @@ impl SessionSupervisor {
                 },
             ))?;
         self.materialize_coordination(plan, &row)
+            .map_err(|error| ProjectError::new("coordination_projection_pending", error.code))
     }
 
     fn answer_observed_without_progress(
@@ -339,7 +347,8 @@ impl SessionSupervisor {
     ) -> Result<(Binding, Value), ProjectError> {
         let stored = stored_binding(row)?;
         if stored.workspace_id != workspace
-            || parent.is_some_and(|parent| parent != stored.parent_conversation_id)
+            || stored.target_conversation().is_none()
+            || parent.is_some_and(|parent| Some(parent) != stored.target_conversation())
         {
             return Err(ProjectError::code("out_of_scope"));
         }
@@ -356,8 +365,21 @@ impl SessionSupervisor {
             .read(workspace)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("out_of_scope"))?;
-        if profile.agent_conversation_id.as_deref() != Some(&stored.parent_conversation_id) {
+        if profile.agent_conversation_id.as_deref() != Some(&stored.parent_conversation_id)
+            || peer_store::PolicyStore::new(&self.data_home)
+                .read_existing(workspace)
+                .is_err()
+        {
             return Err(ProjectError::code("out_of_scope"));
+        }
+        if stored.matter_id.is_some() {
+            let target = stored
+                .target_conversation()
+                .ok_or_else(|| ProjectError::code("out_of_scope"))?;
+            let exists = self.conversations.read_metadata(target)?.metadata.is_some();
+            if !exists {
+                return Err(ProjectError::code("out_of_scope"));
+            }
         }
         Ok((stored, plan))
     }
@@ -431,6 +453,7 @@ impl SessionSupervisor {
         plan: &mut Value,
         text: &str,
         attachments: &[Value],
+        parent_thread: Option<&str>,
         identity: &AnswerIdentity<'_>,
     ) -> Result<Option<WorkSessionSummary>, ProjectError> {
         let Some(hub) = self.parent_coordination.as_deref() else {
@@ -449,15 +472,29 @@ impl SessionSupervisor {
         let state = hub.read_state(workspace)?;
         let candidate = identity
             .request_id
-            .or_else(|| plan["delegationOrigin"]["agentWaitMessageId"].as_str());
-        let Some(id) = candidate else {
+            .or_else(|| plan["delegationOrigin"]["agentWaitMessageId"].as_str())
+            .or_else(|| {
+                let bound = binding(plan, None).ok()?;
+                let mut requests = state["agentRequests"].as_object()?.values().filter(|row| {
+                    row["binding"] == json!(bound)
+                        && row["status"] == "open"
+                        && row["responder"] == "parent"
+                });
+                let first = requests.next()?;
+                requests
+                    .next()
+                    .is_none()
+                    .then_some(first["requestId"].as_str())
+                    .flatten()
+            });
+        let Some(id) = candidate.map(str::to_owned) else {
             return if identity.explicit() {
                 Err(ProjectError::code("coordination_request_stale"))
             } else {
                 Ok(None)
             };
         };
-        let row = &state["agentRequests"][id];
+        let row = &state["agentRequests"][&id];
         if row["binding"].is_null() {
             return if identity.explicit() {
                 Err(ProjectError::code("coordination_request_stale"))
@@ -466,13 +503,18 @@ impl SessionSupervisor {
             };
         }
         let bound = binding(plan, None)?;
-        if json!(bound) != row["binding"] {
+        if json!(bound) != row["binding"]
+            || parent_thread.is_some_and(|thread| Some(thread) != bound.target_conversation())
+        {
             return Err(ProjectError::code("out_of_scope"));
         }
         if row["status"] == "answered_by_user"
             && (identity.request_id.is_none() || identity.expected_revision.is_none())
         {
             return Err(ProjectError::code("coordination_request_stale"));
+        }
+        if row["status"] == "answered_by_user" && row["consumedAt"].is_null() {
+            self.materialize_coordination(plan, row)?;
         }
         self.check_recovery_gates(plan)?;
         if row["checkpointRef"].is_string() && self.load_worker_checkpoint(plan)?.is_none() {
@@ -485,7 +527,7 @@ impl SessionSupervisor {
         let row = hub.commit_parent_coordination(transaction(
             bound,
             Command::Answer {
-                request_id: id.to_owned(),
+                request_id: id,
                 expected_revision: expected,
                 receipt_id: identity.receipt_id.map(str::to_owned),
                 chosen_option_id: identity.chosen_option_id.map(str::to_owned),
@@ -616,7 +658,9 @@ impl SessionSupervisor {
                 return self
                     .apply_session_control(
                         plan.clone(),
-                        &bound.session_id,
+                        row["sessionId"]
+                            .as_str()
+                            .ok_or_else(|| ProjectError::code("coordination_request_stale"))?,
                         "cancel",
                         "user_decision_cancel",
                         SessionControlOrigin::User,
@@ -778,6 +822,18 @@ impl SessionSupervisor {
                 && seen.insert(bound.session_id.clone())
             {
                 self.materialize_coordination(&mut plan, row)?;
+                if matches!(row["status"].as_str(), Some("open" | "answered_by_user"))
+                    && let (Some(id), Some(revision)) =
+                        (row["requestId"].as_str(), row["revision"].as_u64())
+                {
+                    hub.commit_parent_coordination(transaction(
+                        bound,
+                        Command::RecoverWake {
+                            request_id: id.to_owned(),
+                            expected_revision: revision,
+                        },
+                    ))?;
+                }
             }
         }
         Ok(())
@@ -841,6 +897,7 @@ impl SessionSupervisor {
             ready.push(json!({
                 "eventId":format!("adr143-{id}-{seq}"),"kind":kind,"workspaceId":workspace,"sessionId":bound.session_id,
                 "at":wake["at"],"payload":payload,
+                "targetConversationId":bound.target_conversation(),
                 "coordinationWakeId":id,"coordinationSeq":seq,"priority":wake["priority"],"binding":bound,
             }));
         }
@@ -857,7 +914,10 @@ impl SessionSupervisor {
         Ok(ready)
     }
 
-    pub(crate) fn admit_coordination_wakes(&self, events: &[Value]) -> Result<(), ProjectError> {
+    pub(crate) fn admit_coordination_wakes(
+        &self,
+        events: &mut Vec<Value>,
+    ) -> Result<(), ProjectError> {
         if !events.iter().any(|event| {
             event["kind"] == "worker_notice" && event["coordinationWakeId"].is_string()
         }) {
@@ -865,6 +925,7 @@ impl SessionSupervisor {
         }
         let _transition = self.transition_lock()?;
         let hub = self.coordination_hub()?;
+        let mut stale = HashSet::new();
         for event in events.iter().filter(|event| {
             event["kind"] == "worker_notice" && event["coordinationWakeId"].is_string()
         }) {
@@ -878,12 +939,14 @@ impl SessionSupervisor {
                     seq: seq.to_owned(),
                 },
             ));
-            if let Err(error) = result
-                && error.code != "coordination_request_stale"
-            {
-                return Err(error);
+            if let Err(error) = result {
+                if error.code != "coordination_request_stale" {
+                    return Err(error);
+                }
+                stale.insert(event["eventId"].as_str().unwrap_or_default().to_owned());
             }
         }
+        events.retain(|event| !stale.contains(event["eventId"].as_str().unwrap_or_default()));
         Ok(())
     }
 
@@ -936,8 +999,9 @@ impl SessionSupervisor {
                 }
                 continue;
             }
-            // Questions and receipts retain the wake obligation until resolved.
-            if !observe || event["kind"] != "worker_notice" {
+            // A successful turn observes a question even when it defers the answer.
+            // User receipts retain their delivery obligation until consumed.
+            if !observe || event["kind"] == "user_decision_receipt" {
                 continue;
             }
             let bound = stored_binding(event)?;

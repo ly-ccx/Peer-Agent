@@ -193,9 +193,13 @@ impl SessionSupervisor {
             return Err(ProjectError::code("session_busy_settling"));
         }
         if req.intent == "answer" {
-            if let Some(summary) =
-                self.answer_coordination_locked(&mut plan, text, attachments, answer)?
-            {
+            if let Some(summary) = self.answer_coordination_locked(
+                &mut plan,
+                text,
+                attachments,
+                parent.map(|(id, _)| id),
+                answer,
+            )? {
                 return Ok(outcome(summary, "answered", None));
             }
         } else if answer.explicit() {

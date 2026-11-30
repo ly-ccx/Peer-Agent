@@ -14,6 +14,7 @@ fn txn(command: Command, now_ms: i64) -> Transaction {
             plan_id: "plan".into(),
             worker_conversation_id: "worker".into(),
             matter_id: None,
+            target_conversation_id: None,
         },
         at: format!("{now_ms}"),
         now_ms,

@@ -31,7 +31,7 @@ use crate::{
     },
     system_context::{ProjectAgentContextInput, assemble_project_agent_context_with_delta},
     wake_envelope::{
-        WAKE_REPORT_READ_TIMEOUT_MS, build_event_only_wake_message, read_wake_envelope,
+        WAKE_REPORT_READ_TIMEOUT_MS, event_only_wake_envelope, read_wake_envelope,
         wake_event_session_id,
     },
 };
@@ -110,6 +110,7 @@ pub struct AgentTurnOutcome {
     pub end: TurnEndKind,
     pub spawned_session_ids: Vec<String>,
     pub(crate) messaged_session_ids: Vec<String>,
+    pub(crate) coordination_event_ids: Vec<String>,
     pub tool_calls: usize,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
 }
@@ -2251,6 +2252,7 @@ impl ProjectAgentRunner {
                         end: TurnEndKind::CircuitOpen,
                         spawned_session_ids: vec![],
                         messaged_session_ids: vec![],
+                        coordination_event_ids: vec![],
                         tool_calls: 0,
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
@@ -2837,6 +2839,7 @@ impl ProjectAgentRunner {
 
         let mut wake_report_read_degraded = false;
         let mut wake_reports = HashMap::new();
+        let mut coordination_event_ids = Vec::new();
         if opts.kind == "wake" || (live_messages.is_empty() && opts.user_inputs.is_empty()) {
             let wake_text = if opts.wake_events.is_empty() {
                 "Review current project status. Reply naturally if the user needs an update, or output NO_REPLY for a quiet wake."
@@ -2856,11 +2859,14 @@ impl ProjectAgentRunner {
                 {
                     Ok(Ok(envelope)) => {
                         wake_reports = envelope.reports;
+                        coordination_event_ids = envelope.coordination_event_ids;
                         envelope.message
                     }
                     _ => {
                         wake_report_read_degraded = true;
-                        build_event_only_wake_message(opts.wake_events)
+                        let envelope = event_only_wake_envelope(opts.wake_events);
+                        coordination_event_ids = envelope.coordination_event_ids;
+                        envelope.message
                     }
                 }
             };
@@ -4307,6 +4313,7 @@ impl ProjectAgentRunner {
             end: final_end,
             spawned_session_ids: snapshot.spawned_session_ids,
             messaged_session_ids: snapshot.messaged_session_ids,
+            coordination_event_ids,
             tool_calls: total_tool_calls,
             failure_hold,
         })

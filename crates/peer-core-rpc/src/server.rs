@@ -888,7 +888,9 @@ impl ServerContext {
                 read_only: self.engine.memory_root_at_startup != MemoryRootStatus::Legacy,
             }),
             capabilities: CoreCapabilitiesSummary {
-                project_session_coordination_version: peer_protocol::PARENT_COORDINATION_VERSION,
+                project_session_coordination_version: Some(
+                    peer_protocol::PARENT_COORDINATION_VERSION,
+                ),
                 domains: classic_domains(),
                 planned_domains: vec!["bot".into()],
                 bidirectional_host_calls: true,

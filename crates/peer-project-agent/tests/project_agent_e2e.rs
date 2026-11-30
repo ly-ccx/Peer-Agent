@@ -8652,12 +8652,17 @@ async fn autonomy_worker_technical_question_wakes_parent_and_continues_same_conv
     assert_eq!(episode.status, "waiting_agent");
     let waiting = host.supervisor().read_plan(&child.plan_id).unwrap();
     let worker_conv = waiting["delegationOrigin"]["workerConversationId"].clone();
-    let baseline = host
-        .conversations()
-        .read_committed(&parent_id, None, 8 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    let chat_messages = || {
+        host.conversations()
+            .read_committed(&parent_id, None, 8 * 1024 * 1024)
+            .unwrap()
+            .history
+            .messages
+            .into_iter()
+            .filter(peer_project_agent::is_visible_bot_message)
+            .collect::<Vec<_>>()
+    };
+    let baseline = chat_messages();
     let sid_to_answer = sid.clone();
     let wake = start_mock_server(vec![
         Box::new(|req| {
@@ -8696,13 +8701,7 @@ async fn autonomy_worker_technical_question_wakes_parent_and_continues_same_conv
         tick.last_turn.unwrap().end,
         TurnEndKind::QuietSettled { .. }
     ));
-    let parent_after = host
-        .conversations()
-        .read_committed(&parent_id, None, 8 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
-    assert_eq!(parent_after, baseline);
+    assert_eq!(chat_messages(), baseline);
     let projected = peer_project_agent::get_session_projected(home.path(), sid, None).unwrap();
     assert_eq!(projected["followUp"]["owner"], "bot");
 
@@ -11126,9 +11125,17 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
     assert_eq!(episode.status, "waiting_agent");
     let page = adr143_page(home.path(), &workspace, &session.session_id);
     let request = page.items[0].request_id.clone().unwrap();
-    let original_conv = host.supervisor().read_plan(&session.plan_id).unwrap()["delegationOrigin"]
-        ["workerConversationId"]
-        .clone();
+    let parent_projection = host.supervisor().read_plan(&session.plan_id).unwrap();
+    let original_conv = parent_projection["delegationOrigin"]["workerConversationId"].clone();
+    // Rewind only the derived GoalPlan. The fenced request and outbox remain authentic.
+    let mut before_question = parent_projection.clone();
+    before_question["runner"]["status"] = json!("running");
+    before_question["runner"]["blockedReason"] = Value::Null;
+    before_question["delegationOrigin"]["agentWaitMessageId"] = Value::Null;
+    before_question["delegationOrigin"]["agentWaitQuestion"] = Value::Null;
+    before_question["delegationOrigin"]["coordinationRequestId"] = Value::Null;
+    before_question["delegationOrigin"]["coordinationRequestRevision"] = Value::Null;
+    host.supervisor().save_plan_json(&before_question).unwrap();
     host.close();
 
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
@@ -11182,6 +11189,10 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
             .len(),
         2
     );
+    let user_projection = host.supervisor().read_plan(&session.plan_id).unwrap();
+    host.supervisor()
+        .save_plan_json(&parent_projection)
+        .unwrap();
     host.close();
 
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
@@ -11220,6 +11231,7 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
         peer_project_agent::get_session_projected(home.path(), &session.session_id, None).unwrap();
     assert_eq!(projected["followUp"]["owner"], "bot");
     assert!(projected["coordinationDecision"].is_null());
+    host.supervisor().save_plan_json(&user_projection).unwrap();
     host.close();
 
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
@@ -11557,6 +11569,129 @@ async fn adr143_three_questions_with_progress_and_guard_fallback_leave_technical
             .filter(|i| i.kind == peer_protocol::CoordinationExchangeKind::Escalated)
             .count(),
         1
+    );
+    host.close();
+}
+
+#[tokio::test]
+async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
+    let (registry, profile) = host.bind_workspace(ws.path(), Some("MatterBot")).unwrap();
+    let workspace = registry.workspace_id;
+    let parent = profile.agent_conversation_id.unwrap();
+    host.ensure_lease(&workspace).unwrap();
+    let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
+    let at = peer_project_agent::now_iso();
+    let thread = host
+        .conversations()
+        .create(
+            &peer_store::NewConversation {
+                title: "Matter thread",
+                workspace_path: ws.path().to_str(),
+                mode: "chat",
+                created_at: &at,
+            },
+            None,
+        )
+        .unwrap();
+    let thread = thread["id"].as_str().unwrap();
+    host.conversations()
+        .append_message_idempotent(
+            thread,
+            &json!({
+                "id":"matter-thread-anchor","role":"user","kind":"user_input",
+                "content":"Matter thread context only","createdAt":at,
+            }),
+            &at,
+            None,
+        )
+        .unwrap();
+    let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
+    plan["delegationOrigin"]["matterId"] = json!("matter-example");
+    plan["delegationOrigin"]["matterThreadConversationId"] = json!(thread);
+    host.supervisor().save_plan_json(&plan).unwrap();
+    host.supervisor().promote_queued(&workspace, true).unwrap();
+    let cancel = CancellationToken::new();
+    let mut permission = AutoAllowPermission;
+    let worker = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "matter-question",
+            "request_parent_input",
+            &json!({
+                "question":"Which path is in this Matter?"
+            }),
+        )
+    })]);
+    let episode = host
+        .run_promoted_session(
+            &workspace,
+            &session.session_id,
+            &mock_model(&worker.endpoint),
+            None,
+            &mut permission,
+            8,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(episode.status, "waiting_agent");
+    let page = peer_project_agent::coordination_log(
+        home.path(),
+        &peer_protocol::CoordinationLogQuery {
+            workspace_id: workspace.clone(),
+            session_id: None,
+            follow_up_epoch: None,
+            matter_id: Some("matter-example".into()),
+            before_cursor: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(page.items[0].matter_id.as_deref(), Some("matter-example"));
+    let target = session.session_id.clone();
+    let bot = start_mock_server(vec![
+        Box::new(|req| {
+            let prompt = req["messages"].to_string();
+            assert!(prompt.contains("<worker_question>{"));
+            assert!(prompt.contains("Matter thread context only"));
+            assert!(!prompt.contains("Check the project readme."));
+            sse_tool_call("ops", "activate_skill_pack", &json!({"pack":"session_ops"}))
+        }),
+        Box::new(move |_| {
+            sse_tool_call(
+                "answer-matter",
+                "message_session",
+                &json!({
+                    "sessionId":target,"intent":"answer","text":"Use the root readme for this Matter."
+                }),
+            )
+        }),
+        Box::new(|req| {
+            assert!(latest_autonomy_tool_result(req).contains(r#""ok":true"#));
+            sse_text("NO_REPLY")
+        }),
+    ]);
+    let model = mock_model(&bot.endpoint);
+    for _ in 0..3 {
+        let tick = host
+            .tick_foreground(&workspace, &model, json!({}), &cancel)
+            .await
+            .unwrap();
+        if !tick.promoted_session_ids.is_empty() {
+            assert_eq!(tick.promoted_session_ids, vec![session.session_id.clone()]);
+            break;
+        }
+    }
+    let after = adr143_page(home.path(), &workspace, &session.session_id);
+    assert_eq!(
+        after.items.iter().map(|item| item.kind).collect::<Vec<_>>(),
+        [
+            peer_protocol::CoordinationExchangeKind::Question,
+            peer_protocol::CoordinationExchangeKind::ParentAnswer,
+        ]
     );
     host.close();
 }

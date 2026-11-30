@@ -2779,6 +2779,14 @@ fn execute_project_capability(
                 check_quote_scope(&state, sid)?;
                 let plan =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
+                let origin = &plan["delegationOrigin"];
+                if origin["matterThreadConversationId"]
+                    .as_str()
+                    .or_else(|| origin["parentConversationId"].as_str())
+                    != Some(state.conversation_id.as_str())
+                {
+                    return Err(ProjectError::code("out_of_scope").into());
+                }
                 if args.get("requestId").is_some() || args.get("noticeId").is_some() {
                     let item = crate::coordination_log::coordination_item(
                         data_home,

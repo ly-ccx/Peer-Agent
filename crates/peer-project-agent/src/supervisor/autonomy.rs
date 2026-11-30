@@ -37,7 +37,12 @@ impl SessionSupervisor {
         session_id: &str,
     ) -> Result<Value, ProjectError> {
         self.find_plan_by_session(workspace_id, session_id)
-            .filter(|p| p["delegationOrigin"]["parentConversationId"] == parent_id)
+            .filter(|p| {
+                let origin = &p["delegationOrigin"];
+                origin["parentConversationId"] == parent_id
+                    || origin["matterId"].is_string()
+                        && origin["matterThreadConversationId"] == parent_id
+            })
             .ok_or_else(|| ProjectError::code("out_of_scope"))
     }
 

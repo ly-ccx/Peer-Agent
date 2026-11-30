@@ -346,6 +346,7 @@ fn render_item(mut item: InlineWakeItem, event: &Value, index: usize, budget: us
 pub(crate) struct WakeEnvelope {
     pub message: String,
     pub reports: HashMap<String, WorkSessionReport>,
+    pub coordination_event_ids: Vec<String>,
 }
 
 fn build_with_reports(
@@ -358,11 +359,17 @@ fn build_with_reports(
     let mut message = String::from(HEADER);
     let mut omitted = events.len() > count;
     let mut reports = HashMap::new();
+    let mut coordination_event_ids = Vec::new();
     for (index, event) in events.into_iter().take(count).enumerate() {
         let budget = MAX_WAKE_ENVELOPE_BYTES - message.len() - FOOTER.len() - OMITTED.len();
         if let Some(row) = render_coordination(event, budget) {
             if row.len() <= budget {
                 message.push_str(&row);
+                if event["coordinationWakeId"].is_string()
+                    && let Some(id) = event["eventId"].as_str()
+                {
+                    coordination_event_ids.push(id.to_owned());
+                }
             } else {
                 omitted = true;
             }
@@ -388,7 +395,11 @@ fn build_with_reports(
         message.push_str(OMITTED);
     }
     message.push_str(FOOTER);
-    WakeEnvelope { message, reports }
+    WakeEnvelope {
+        message,
+        reports,
+        coordination_event_ids,
+    }
 }
 
 pub fn build_inline_wake_message(
@@ -409,8 +420,8 @@ pub(crate) fn read_wake_envelope(
     })
 }
 
-pub(crate) fn build_event_only_wake_message(wake_events: &[Value]) -> String {
-    build_with_reports(wake_events, |_| None).message
+pub(crate) fn event_only_wake_envelope(wake_events: &[Value]) -> WakeEnvelope {
+    build_with_reports(wake_events, |_| None)
 }
 
 #[cfg(test)]

@@ -188,6 +188,7 @@ pub(crate) fn current_request<'a>(
                 && row["followUpEpoch"].as_u64()
                     == Some(origin["followUpEpoch"].as_u64().unwrap_or(0))
                 && row["matterId"] == origin["matterId"]
+                && row["binding"]["targetConversationId"] == origin["matterThreadConversationId"]
         })
         .max_by_key(|row| ordinal(&row["seq"]))
 }
@@ -353,7 +354,13 @@ pub(crate) fn coordination_item(
     notice_id: Option<&str>,
 ) -> Result<Value, ProjectError> {
     let profile = authorized_profile(home, workspace)?;
-    if profile.agent_conversation_id.as_deref() != Some(parent) {
+    let origin = &plan["delegationOrigin"];
+    if profile.agent_conversation_id.as_deref() != origin["parentConversationId"].as_str()
+        || origin["matterThreadConversationId"]
+            .as_str()
+            .or_else(|| origin["parentConversationId"].as_str())
+            != Some(parent)
+    {
         return Err(ProjectError::code(OUT_OF_SCOPE));
     }
     let (bucket, id) = match (request_id, notice_id) {
@@ -366,9 +373,9 @@ pub(crate) fn coordination_item(
         .get(bucket)
         .and_then(|m| m.get(id))
         .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))?;
-    let origin = &plan["delegationOrigin"];
     if row["binding"].is_null()
-        || row["parentConversationId"] != parent
+        || row["parentConversationId"] != origin["parentConversationId"]
+        || row["binding"]["targetConversationId"] != origin["matterThreadConversationId"]
         || row["sessionId"] != origin["sessionId"]
         || row["workspaceId"] != workspace
         || row["matterId"] != origin["matterId"]

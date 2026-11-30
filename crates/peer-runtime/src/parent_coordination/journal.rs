@@ -16,10 +16,23 @@ pub struct Binding {
     pub plan_id: String,
     pub worker_conversation_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub matter_id: Option<String>,
 }
 
 impl Binding {
+    pub fn target_conversation(&self) -> Option<&str> {
+        match (
+            self.matter_id.as_deref(),
+            self.target_conversation_id.as_deref(),
+        ) {
+            (None, None) => Some(&self.parent_conversation_id),
+            (Some(_), Some(target)) if target != self.parent_conversation_id => Some(target),
+            _ => None,
+        }
+    }
+
     fn epoch(&self) -> String {
         digest(&json!([self.session_id, self.follow_up_epoch]))
     }
@@ -64,6 +77,10 @@ pub enum Command {
         steer_seq: u64,
         message_id: String,
         text: String,
+    },
+    RecoverWake {
+        request_id: String,
+        expected_revision: u64,
     },
     AdmitNotice {
         group_id: String,
@@ -413,6 +430,42 @@ impl Transaction {
                     json!({"relatedItemIds":[message_id], "summary":text, "disposition":"queued"}),
                 )?;
                 Ok(state["parentCoordination"]["items"][&seq].clone())
+            }
+            Command::RecoverWake {
+                request_id,
+                expected_revision,
+            } => {
+                let row = self.exact_request(state, request_id, *expected_revision)?;
+                let (id, kind, seq) = if row["status"] == "open" && row["responder"] == "parent" {
+                    (
+                        request_id.as_str(),
+                        "worker_question",
+                        row["seq"].as_str().ok_or(STALE)?.to_owned(),
+                    )
+                } else if row["status"] == "answered_by_user"
+                    && row["consumedAt"].is_null()
+                    && row["closeReason"].is_null()
+                {
+                    let id = row["userDecisionReceipt"]["receiptId"]
+                        .as_str()
+                        .ok_or(STALE)?;
+                    let seq = object_members(&state["parentCoordination"]["items"])
+                        .find(|item| item["itemId"] == id)
+                        .and_then(|item| item["seq"].as_str())
+                        .ok_or(STALE)?
+                        .to_owned();
+                    (id, "user_decision_receipt", seq)
+                } else {
+                    return Ok(Value::Null);
+                };
+                let existing = &mut state["parentCoordination"]["wakes"][id];
+                if existing.is_null() || existing["observedSeq"].is_string() {
+                    let mut wake = self.wake(id, kind, &seq, self.now_ms);
+                    wake["requestId"] = json!(request_id);
+                    wake["priority"] = json!(1);
+                    *existing = wake;
+                }
+                Ok(Value::Null)
             }
             Command::AdmitNotice { group_id, seq } => {
                 let wake = &mut state["parentCoordination"]["wakes"][group_id];

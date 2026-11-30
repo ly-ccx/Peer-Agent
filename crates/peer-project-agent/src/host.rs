@@ -1052,6 +1052,33 @@ impl NativeProjectHost {
         );
     }
 
+    /// A forced coordination escalation can settle even while model admission
+    /// is held. Fresh user input retains the ordinary preemption priority.
+    pub fn settle_held_coordination(
+        &self,
+        workspace: &str,
+        parent: &str,
+    ) -> Result<bool, ProjectError> {
+        if self.inputs.has_pending(workspace) || !self.holds_lease(workspace) {
+            return Ok(false);
+        }
+        let at = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let events: Vec<_> = self
+            .supervisor
+            .coordination_wakes(workspace, Some(parent), at)?
+            .into_iter()
+            .filter(|event| {
+                event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
+            })
+            .collect();
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.supervisor
+            .settle_coordination_wakes(workspace, parent, &events, false, false)?;
+        Ok(true)
+    }
+
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
@@ -1075,9 +1102,49 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let coordination_events =
+        let pending = self
+            .supervisor
+            .coordination_wakes(workspace_id, None, now_ms)?;
+        // The compatibility inbox predates Matter. Its per-session hints must
+        // never carry a Matter Worker report into the parent Bot's main chat.
+        let mut root_batch = self.inbox.take_batch(workspace_id, now_ms, true);
+        let matter_sessions: HashSet<_> = if self.coordination.has_parent_protocol(workspace_id) {
             self.supervisor
-                .coordination_wakes(workspace_id, Some(conv_id), now_ms)?;
+                .list_workspace_plans(workspace_id)
+                .into_iter()
+                .filter_map(|plan| {
+                    let origin = &plan["delegationOrigin"];
+                    origin["matterId"].as_str()?;
+                    origin["sessionId"].as_str().map(str::to_owned)
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let original_events = root_batch.events.len();
+        root_batch.events.retain(|event| {
+            crate::wake_envelope::wake_event_session_id(event)
+                .is_none_or(|id| !matter_sessions.contains(id))
+        });
+        let filtered_matter_hints = root_batch.events.len() < original_events;
+        let mut target = conv_id.to_owned();
+        if !pending
+            .iter()
+            .any(|event| event["targetConversationId"] == conv_id)
+            && root_batch.events.is_empty()
+            && !self.has_due_delivery(workspace_id, now_ms)
+            && let Some(thread) = pending
+                .iter()
+                .find_map(|event| event["targetConversationId"].as_str())
+        {
+            target = thread.to_owned();
+        }
+        let matter_thread = target != conv_id;
+        let conv_id = target.as_str();
+        let coordination_events: Vec<_> = pending
+            .into_iter()
+            .filter(|event| event["targetConversationId"] == conv_id)
+            .collect();
         if self.is_wake_held(workspace_id, now_ms) {
             self.supervisor.settle_coordination_wakes(
                 workspace_id,
@@ -1099,20 +1166,40 @@ impl NativeProjectHost {
             active: &self.active_wake_trials,
             workspace_id,
         };
-        let mut batch = self.inbox.take_batch(workspace_id, now_ms, true);
-        let failed = self
-            .inbox
-            .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
+        let (batch, failed) = if matter_thread {
+            (
+                crate::inbox::InboxBatch {
+                    events: vec![],
+                    through_seq: self.inbox.read_cursor(workspace_id).seq,
+                    wait_ms: 0,
+                },
+                None,
+            )
+        } else {
+            let mut batch = root_batch;
+            let failed = self
+                .inbox
+                .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
+            (batch, failed)
+        };
         if batch.events.is_empty()
             && coordination_events.is_empty()
             && !self.has_due_delivery(workspace_id, now_ms)
         {
+            if !matter_thread && filtered_matter_hints {
+                self.inbox
+                    .commit_batch(workspace_id, batch.through_seq, true)?;
+            }
             return Ok(None);
         }
         let sessions = self.supervisor.list_sessions(workspace_id);
-        let mut ready = self
-            .reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
-            .due;
+        let mut ready = if matter_thread {
+            vec![]
+        } else {
+            self.reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
+                .due
+        };
+        ready.retain(|session| !matter_sessions.contains(&session.session_id));
         if let Some(failed) = failed.as_ref().filter(|failed| failed.retry_requested) {
             let pending = self
                 .inbox
@@ -1242,7 +1329,10 @@ impl NativeProjectHost {
         if self.inputs.has_pending(workspace_id) || cancel.is_cancelled() {
             return Ok(None);
         }
-        self.supervisor.admit_coordination_wakes(&events)?;
+        self.supervisor.admit_coordination_wakes(&mut events)?;
+        if events.is_empty() {
+            return Ok(None);
+        }
         let outcome = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id,
@@ -1295,15 +1385,30 @@ impl NativeProjectHost {
                 outcome.end,
                 TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen | TurnEndKind::UserStopped
             );
+        let rendered: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["eventId"].as_str().is_some_and(|id| {
+                    outcome
+                        .coordination_event_ids
+                        .iter()
+                        .any(|rendered| rendered == id)
+                })
+            })
+            .cloned()
+            .collect();
         self.supervisor.settle_coordination_wakes(
             workspace_id,
             conv_id,
-            &events,
+            &rendered,
             observed,
             quiet
                 && outcome.messaged_session_ids.is_empty()
                 && outcome.spawned_session_ids.is_empty(),
         )?;
+        if matter_thread {
+            return Ok(Some(outcome));
+        }
         let finished_ms = parse_iso_ms(&now_iso()).unwrap_or(now_ms);
         self.reconcile_deliveries(workspace_id, conv_id, finished_ms, false, &[])?;
         let can_advance = outcome.failure_hold.is_none()

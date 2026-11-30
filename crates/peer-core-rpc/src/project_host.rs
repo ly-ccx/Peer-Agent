@@ -923,6 +923,14 @@ impl ProjectHostRuntime {
         }
         // A wake queued while the current turn was running can outlive its failure.
         if self.is_paused_after_failure(workspace_id) {
+            if let Some(parent) = conv_id.as_deref()
+                && self
+                    .host
+                    .settle_held_coordination(workspace_id, parent)
+                    .unwrap_or(false)
+            {
+                self.emit_changed(vec![workspace_id.to_owned()]);
+            }
             return;
         }
         if !self
@@ -949,6 +957,15 @@ impl ProjectHostRuntime {
         {
             Ok((model, _)) => model,
             Err(_) => {
+                if let Some(parent) = conv_id.as_deref()
+                    && self
+                        .host
+                        .settle_held_coordination(workspace_id, parent)
+                        .unwrap_or(false)
+                {
+                    self.emit_changed(vec![workspace_id.to_owned()]);
+                }
+
                 // Even without a configured model, still promote any queued sessions if possible.
                 if let Ok(promoted) = self.host.supervisor().promote_queued(workspace_id, true)
                     && !promoted.start.is_empty()
@@ -1329,7 +1346,10 @@ impl ProjectHostRuntime {
                     && !cancel.is_cancelled()
                     && !matches!(
                         err.code,
-                        "LEASE_HELD_BY_OTHER" | "LEASE_REQUIRED" | "session_state_changed"
+                        "LEASE_HELD_BY_OTHER"
+                            | "LEASE_REQUIRED"
+                            | "session_state_changed"
+                            | "coordination_projection_pending"
                     )
                 {
                     let _ = self.host.supervisor().fail_session(
