@@ -13,6 +13,9 @@ use uuid::Uuid;
 const OWNER_FILE: &str = "owner.json";
 const OWNER_LIMIT: usize = 1024;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+const WINDOWS_LOCK_RETRIES: usize = 20;
+const WINDOWS_MKDIR_RETRIES: usize = 8;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -133,9 +136,13 @@ fn has_lock_body(lock: &Path, nonce: Option<&str>) -> io::Result<bool> {
     let first = entries.next().transpose()?;
     match nonce {
         None => Ok(first.is_none()),
-        Some(nonce) => Ok(first.is_some_and(|entry| entry.file_name() == OWNER_FILE)
-            && entries.next().is_none()
-            && Owner::read(lock).is_some_and(|owner| owner.nonce == nonce)),
+        Some(nonce) => {
+            let only_owner = first.is_some_and(|entry| entry.file_name() == OWNER_FILE)
+                && entries.next().is_none();
+            // An NTFS directory enumeration can block a concurrent rename.
+            drop(entries);
+            Ok(only_owner && Owner::read(lock).is_some_and(|owner| owner.nonce == nonce))
+        }
     }
 }
 
@@ -145,8 +152,13 @@ fn lock_matches(lock: &Path, id: &DirectoryIdentity, nonce: Option<&str>) -> boo
         && path_has_identity(lock, id)
 }
 
+fn windows_lock_conflict(error: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
 fn remove_lock_directory(path: &Path, id: &DirectoryIdentity) -> Result<(), StoreError> {
-    let mut attempts = 0;
+    let mut attempt = 0;
     loop {
         if !path_has_identity(path, id) {
             return Err(StoreError::LockOwnershipChanged);
@@ -155,21 +167,46 @@ fn remove_lock_directory(path: &Path, id: &DirectoryIdentity) -> Result<(), Stor
             Ok(()) => return Ok(()),
             Err(error)
                 if cfg!(windows)
-                    && attempts < 8
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::PermissionDenied
-                    ) =>
+                    && attempt < WINDOWS_LOCK_RETRIES
+                    && (error.kind() == io::ErrorKind::DirectoryNotEmpty
+                        || windows_lock_conflict(&error)) =>
             {
                 // Windows can keep a previously unlinked owner file directory
                 // entry until a concurrent probe closes its handle. Retry only
                 // rmdir, which still refuses any unknown contents.
-                attempts += 1;
-                thread::sleep(Duration::from_millis(5));
+                attempt += 1;
+                thread::sleep(LOCK_RETRY_DELAY);
             }
             Err(_) => return Err(StoreError::LockOwnershipChanged),
         }
     }
+}
+
+fn remove_owned_lock(
+    lock: &Path,
+    id: &DirectoryIdentity,
+    nonce: Option<&str>,
+) -> Result<(), StoreError> {
+    let mut attempt = 0;
+    loop {
+        // A replacement or unknown body must survive both the first removal
+        // attempt and any retry after a concurrent owner reader closes.
+        if !lock_matches(lock, id, nonce) {
+            return Err(StoreError::LockOwnershipChanged);
+        }
+        if nonce.is_none() {
+            break;
+        }
+        match fs::remove_file(lock.join(OWNER_FILE)) {
+            Ok(()) => break,
+            Err(error) if windows_lock_conflict(&error) && attempt < WINDOWS_LOCK_RETRIES => {
+                attempt += 1;
+                thread::sleep(LOCK_RETRY_DELAY);
+            }
+            Err(_) => return Err(StoreError::LockOwnershipChanged),
+        }
+    }
+    remove_lock_directory(lock, id)
 }
 
 fn finish_quarantine(
@@ -179,14 +216,7 @@ fn finish_quarantine(
 ) -> Result<bool, StoreError> {
     // rename cannot compare the source identity atomically. Preserve the
     // entire quarantine if a replacement was moved; path checks fence its holder.
-    if !lock_matches(moved, id, nonce) {
-        return Err(StoreError::LockOwnershipChanged);
-    }
-    if nonce.is_some() && fs::remove_file(moved.join(OWNER_FILE)).is_err() {
-        return Err(StoreError::LockOwnershipChanged);
-    }
-    remove_lock_directory(moved, id)?;
-    Ok(true)
+    remove_owned_lock(moved, id, nonce).map(|()| true)
 }
 
 fn quarantine_lock(
@@ -204,22 +234,29 @@ fn quarantine_lock(
 
     // Node and Rust elect a single reclaimer with mkdir before any move.
     // An existing quarantine belongs to another attempt or has unknown contents.
-    match create_private_directory(&reservation) {
-        Ok(()) => (),
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists || !lock_matches(lock, &id, nonce) =>
-        {
-            return Ok(false);
+    let mut attempt = 0;
+    loop {
+        match create_private_directory(&reservation) {
+            Ok(()) => break,
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    || !lock_matches(lock, &id, nonce) =>
+            {
+                return Ok(false);
+            }
+            Err(error) if windows_lock_conflict(&error) && attempt < WINDOWS_MKDIR_RETRIES => {
+                attempt += 1;
+                thread::sleep(LOCK_RETRY_DELAY);
+                if !lock_matches(lock, &id, nonce) {
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Err(StoreError::ReadFailed),
         }
-        Err(_) => return Err(StoreError::ReadFailed),
     }
     let reservation_id = directory_identity(&reservation).map_err(|_| StoreError::ReadFailed)?;
     let moved = reservation.join("lock");
-    let result = if lock_matches(lock, &id, nonce) {
-        move_to_quarantine(lock, &moved, &id, nonce)
-    } else {
-        Ok(false)
-    };
+    let result = move_to_quarantine(lock, &moved, &id, nonce, platform::move_lock_noreplace);
     // On Windows our identity handle can keep the retired child name pending.
     #[cfg(windows)]
     drop(id);
@@ -233,27 +270,31 @@ fn move_to_quarantine(
     moved: &Path,
     id: &DirectoryIdentity,
     nonce: Option<&str>,
+    mut move_once: impl FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<bool, StoreError> {
-    #[cfg(windows)]
-    let moved_result = platform::move_lock_noreplace(lock, moved);
-    #[cfg(unix)]
-    let moved_result = {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, lock, CWD, moved, RenameFlags::NOREPLACE).map_err(io::Error::from)
-    };
-    match moved_result {
-        Ok(()) => finish_quarantine(moved, id, nonce),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::AlreadyExists
-                    | io::ErrorKind::DirectoryNotEmpty
-            ) || !lock_matches(lock, id, nonce) =>
-        {
-            Ok(false)
+    let mut attempt = 0;
+    loop {
+        if !lock_matches(lock, id, nonce) {
+            return Ok(false);
         }
-        Err(_) => Err(StoreError::ReadFailed),
+        match move_once(lock, moved) {
+            Ok(()) => return finish_quarantine(moved, id, nonce),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::DirectoryNotEmpty
+                ) || !lock_matches(lock, id, nonce) =>
+            {
+                return Ok(false);
+            }
+            Err(error) if windows_lock_conflict(&error) && attempt < WINDOWS_LOCK_RETRIES => {
+                attempt += 1;
+                thread::sleep(LOCK_RETRY_DELAY);
+            }
+            Err(_) => return Err(StoreError::ReadFailed),
+        }
     }
 }
 
@@ -384,6 +425,7 @@ impl DirectoryLock {
         let path = lock_path(file);
         let began = Instant::now();
         let mut first_contention = true;
+        let mut mkdir_retries = 0;
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(StoreError::Cancelled);
@@ -445,9 +487,18 @@ impl DirectoryLock {
                     if began.elapsed() >= timeout {
                         return Err(StoreError::LockBusy);
                     }
-                    thread::sleep(
-                        Duration::from_millis(5).min(timeout.saturating_sub(began.elapsed())),
-                    );
+                    thread::sleep(LOCK_RETRY_DELAY.min(timeout.saturating_sub(began.elapsed())));
+                }
+                Err(error)
+                    if recoverable.is_some()
+                        && windows_lock_conflict(&error)
+                        && mkdir_retries < WINDOWS_MKDIR_RETRIES =>
+                {
+                    // A retired name can still be delete-pending after successful
+                    // recovery. Bound this even when the caller allows a long wait:
+                    // mkdir reports the same error for a real permission failure.
+                    mkdir_retries += 1;
+                    thread::sleep(LOCK_RETRY_DELAY);
                 }
                 Err(_) => return Err(StoreError::ReadFailed),
             }
@@ -470,12 +521,7 @@ impl DirectoryLock {
         self.owned = false;
         checked?;
         if let LockIdentity::Recoverable { directory, nonce } = &self.identity {
-            if !lock_matches(&self.path, directory, Some(nonce)) {
-                return Err(StoreError::LockOwnershipChanged);
-            }
-            fs::remove_file(self.path.join(OWNER_FILE))
-                .map_err(|_| StoreError::LockOwnershipChanged)?;
-            return remove_lock_directory(&self.path, directory);
+            return remove_owned_lock(&self.path, directory, Some(nonce));
         }
         fs::remove_dir(&self.path).map_err(|_| StoreError::LockOwnershipChanged)
     }

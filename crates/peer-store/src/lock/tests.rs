@@ -180,7 +180,7 @@ fn bare_legacy_lock_stays_busy_until_explicit_offline_reclaim() {
 
 #[test]
 fn concurrent_reclaimers_retire_one_candidate() {
-    const ROUNDS: usize = 50;
+    const ROUNDS: usize = if cfg!(windows) { 200 } else { 50 };
     const CONTENDERS: usize = 4;
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("llm-providers.json");
@@ -344,6 +344,60 @@ fn a_preexisting_generation_quarantine_is_preserved() {
 
 #[cfg(windows)]
 #[test]
+fn quarantine_move_waits_for_a_concurrent_owner_read_handle() {
+    let root = tempfile::tempdir().unwrap();
+    let path = lock_path(&root.path().join("llm-providers.json"));
+    fs::create_dir(&path).unwrap();
+    let id = directory_identity(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    write_owner(&path, &owner);
+
+    let reader = platform::open_readonly_nofollow(&path.join(OWNER_FILE)).unwrap();
+    let conflict = platform::move_lock_noreplace(&path, &root.path().join("probe")).unwrap_err();
+    assert!(windows_lock_conflict(&conflict), "{conflict:?}");
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            drop(reader);
+        });
+        assert!(quarantine_lock(&path, id, Some(&owner.nonce)).unwrap());
+    });
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn quarantine_move_preserves_a_replacement_after_a_sharing_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let path = lock_path(&root.path().join("llm-providers.json"));
+    fs::create_dir(&path).unwrap();
+    let id = directory_identity(&path).unwrap();
+    let mut owner = Owner::local().unwrap();
+    owner.pid = dead_child_pid();
+    let original = write_owner(&path, &owner);
+    let moved = root.path().join("quarantine");
+    let displaced = root.path().join("original");
+    let reader = platform::open_readonly_nofollow(&path.join(OWNER_FILE)).unwrap();
+    let mut reader = Some(reader);
+    let replacement = Owner::local().unwrap();
+    let retired = move_to_quarantine(&path, &moved, &id, Some(&owner.nonce), |from, to| {
+        let conflict = platform::move_lock_noreplace(from, to).unwrap_err();
+        assert!(windows_lock_conflict(&conflict), "{conflict:?}");
+        drop(reader.take().expect("a replacement must prevent a retry"));
+        fs::rename(from, &displaced).unwrap();
+        fs::create_dir(from).unwrap();
+        write_owner(from, &replacement);
+        Err(conflict)
+    });
+    assert!(!retired.unwrap());
+    assert!(!moved.exists());
+    assert_eq!(Owner::read(&path).unwrap().nonce, replacement.nonce);
+    assert_eq!(fs::read(displaced.join(OWNER_FILE)).unwrap(), original);
+}
+
+#[cfg(windows)]
+#[test]
 fn quarantine_cleanup_waits_for_a_concurrent_owner_read_handle() {
     let root = tempfile::tempdir().unwrap();
     let path = lock_path(&root.path().join("llm-providers.json"));
@@ -354,7 +408,15 @@ fn quarantine_cleanup_waits_for_a_concurrent_owner_read_handle() {
     write_owner(&path, &owner);
     let moved = root.path().join("quarantine");
     fs::rename(&path, &moved).unwrap();
-    let reader = platform::open_readonly_nofollow(&moved.join(OWNER_FILE)).unwrap();
+    // Allow other readers to verify the owner while denying owner deletion.
+    use std::os::windows::fs::OpenOptionsExt;
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(0x0000_0003) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .open(moved.join(OWNER_FILE))
+        .unwrap();
+    let conflict = fs::remove_file(moved.join(OWNER_FILE)).unwrap_err();
+    assert!(windows_lock_conflict(&conflict), "{conflict:?}");
     thread::scope(|scope| {
         scope.spawn(move || {
             thread::sleep(Duration::from_millis(20));

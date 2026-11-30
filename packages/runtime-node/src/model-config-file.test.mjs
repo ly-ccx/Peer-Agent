@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, mkdirSync, renameSync, existsSync,
-  symlinkSync, statSync, rmdirSync, unlinkSync, utimesSync } from 'node:fs';
+  closeSync, openSync, symlinkSync, statSync, rmdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
@@ -224,6 +224,159 @@ test('quarantine preserves a competing reservation created at mkdir', t => fixtu
   assert.equal(intervened, true);
   assert.deepEqual(readdirSync(reservation), []);
   assert.equal(readFileSync(ownerFile, 'utf8'), raw);
+}));
+
+const windowsOnly = { skip: process.platform !== 'win32' };
+const isWindowsSharingError = error => ['EBUSY', 'EPERM', 'EACCES'].includes(error.code);
+
+test('quarantine move retries a real Windows owner read handle conflict', windowsOnly, t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  mkdirSync(lock);
+  writeFileSync(ownerFile, JSON.stringify(ownerFor(exitedPid())));
+
+  const rename = renameSync;
+  const reader = openSync(ownerFile, 'r');
+  let moves = 0;
+  const intercepted = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (++moves === 2) closeSync(reader);
+    try { return rename(from, to); }
+    catch (error) {
+      assert.ok(isWindowsSharingError(error), String(error));
+      throw error;
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    withModelConfigLock(file, () => assert.equal(JSON.parse(readFileSync(ownerFile)).pid, process.pid), { timeoutMs: 0 });
+    assert.equal(moves, 2);
+  } finally {
+    if (moves < 2) closeSync(reader);
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(root), []);
+}));
+
+test('quarantine move preserves a new lock installed during Windows sharing backoff', windowsOnly, t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const displaced = path.join(root, 'original');
+  const original = JSON.stringify(ownerFor(exitedPid()));
+  const replacement = JSON.stringify(ownerFor(process.pid));
+  mkdirSync(lock);
+  writeFileSync(ownerFile, original);
+
+  const rename = renameSync;
+  const reader = openSync(ownerFile, 'r');
+  let released = false;
+  const intercepted = t.mock.method(fs, 'renameSync', (from, to) => {
+    assert.equal(released, false, 'the new lock must never be moved');
+    try { return rename(from, to); }
+    catch (error) {
+      assert.ok(isWindowsSharingError(error), String(error));
+      throw error;
+    }
+  });
+  const wait = t.mock.method(Atomics, 'wait', () => {
+    closeSync(reader);
+    released = true;
+    rename(lock, displaced);
+    mkdirSync(lock);
+    writeFileSync(ownerFile, replacement);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => withModelConfigLock(file, assert.fail, { timeoutMs: 0 }), /model_config_lock_busy/);
+    assert.equal(intercepted.mock.callCount(), 1);
+    assert.equal(wait.mock.callCount(), 1);
+  } finally {
+    if (!released) closeSync(reader);
+    wait.mock.restore();
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(ownerFile, 'utf8'), replacement);
+  assert.equal(readFileSync(path.join(displaced, 'owner.json'), 'utf8'), original);
+  assert.deepEqual(readdirSync(root).sort(), ['llm-providers.json.lock', 'original']);
+}));
+
+test('quarantine move reports persistent Windows denial and removes the empty reservation', windowsOnly, t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const original = JSON.stringify(ownerFor(exitedPid()));
+  mkdirSync(lock);
+  writeFileSync(ownerFile, original);
+  const denied = Object.assign(new Error('persistent rename denial'), { code: 'EACCES' });
+  const intercepted = t.mock.method(fs, 'renameSync', () => { throw denied; });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => withModelConfigLock(file, assert.fail), denied);
+    assert.equal(intercepted.mock.callCount(), 21);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(ownerFile, 'utf8'), original);
+  assert.deepEqual(readdirSync(root), ['llm-providers.json.lock']);
+}));
+
+test('quarantine owner removal retries a Windows sharing conflict', windowsOnly, t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const stale = ownerFor(exitedPid());
+  mkdirSync(lock);
+  writeFileSync(path.join(lock, 'owner.json'), JSON.stringify(stale));
+  const unlink = unlinkSync;
+  let attempts = 0;
+  const intercepted = t.mock.method(fs, 'unlinkSync', file => {
+    if (file.includes(`.reclaim.${stale.nonce}`) && ++attempts === 1) {
+      throw Object.assign(new Error('owner file still open'), { code: 'EBUSY' });
+    }
+    return unlink(file);
+  });
+  syncBuiltinESMExports();
+  try {
+    withModelConfigLock(file, () => {}, { timeoutMs: 0 });
+    assert.equal(attempts, 2);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(root), []);
+}));
+
+test('quarantine mkdir retries Windows delete-pending and reports persistent denial', windowsOnly, t => fixture((file, root) => {
+  const lock = `${file}.lock`;
+  const ownerFile = path.join(lock, 'owner.json');
+  const stale = ownerFor(exitedPid());
+  const reservationName = `llm-providers.json.lock.reclaim.${stale.nonce}`;
+  mkdirSync(lock);
+  writeFileSync(ownerFile, JSON.stringify(stale));
+
+  const mkdir = mkdirSync;
+  const denied = Object.assign(new Error('mkdir access denied'), { code: 'EPERM' });
+  let lockAttempts = 0;
+  let reservationAttempts = 0;
+  let persistent = false;
+  const intercepted = t.mock.method(fs, 'mkdirSync', (target, options) => {
+    const name = path.basename(target);
+    if (name === reservationName && ++reservationAttempts === 1) throw denied;
+    if (name === path.basename(lock) && (++lockAttempts === 2 || persistent)) throw denied;
+    return mkdir(target, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    withModelConfigLock(file, () => {}, { timeoutMs: 0 });
+    assert.equal(reservationAttempts, 2);
+    assert.equal(lockAttempts, 3);
+    persistent = true;
+    assert.throws(() => withModelConfigLock(file, assert.fail), denied);
+    assert.equal(lockAttempts, 12);
+  } finally {
+    intercepted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(root), []);
 }));
 
 test('owner symlinks are preserved and a changed nonce fences the holder', () => fixture((file, root) => {
