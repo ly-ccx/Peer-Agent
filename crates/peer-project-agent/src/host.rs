@@ -1954,17 +1954,16 @@ impl NativeProjectHost {
                                 {
                                     let pending =
                                         self.inputs.mark_executed(workspace_id, &[], &[], true)?;
-                                    if !pending.is_empty() {
-                                        let has_unconsumed = !self
-                                            .inputs
-                                            .list_unconsumed_meta(workspace_id)?
-                                            .is_empty();
+                                    // A standalone stopped input settles even when no
+                                    // model can load. The foreground phase reconciles a
+                                    // backlog and grants its next input a fresh trial.
+                                    if pending.len() == 1 {
                                         let settled = self.settled_user_inputs(
                                             workspace_id,
                                             conv_id,
                                             &pending,
                                             None,
-                                            has_unconsumed,
+                                            false,
                                         )?;
                                         if !settled.is_empty() {
                                             self.inputs.mark_executed(

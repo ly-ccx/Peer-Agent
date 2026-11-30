@@ -982,6 +982,20 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
         host.close();
 
         let fresh = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let breaker = peer_project_agent::CircuitBreakerStore::new(home.path());
+        let now_ms = peer_project_agent::parse_iso_ms(&at).unwrap();
+        for sequence in 0..peer_project_agent::circuit_breaker::CIRCUIT_FAILURE_LIMIT {
+            breaker
+                .record_failure(
+                    ws,
+                    &format!("previous-{sequence}"),
+                    "Previous provider failure",
+                    Some("provider:openai"),
+                    None,
+                    now_ms,
+                )
+                .unwrap();
+        }
         let replies = start_mock_server(vec![
             Box::new(|_| sse_text("First follow-up answered")),
             Box::new(|_| sse_text("Second follow-up answered")),
