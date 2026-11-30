@@ -10,6 +10,9 @@
 //!   `/answer N ...`, `/memory`, `/objectives`, `/model`, `/takeover`, `/older`, `/latest`,
 //!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Classic switch + `F3` ModelPicker.
 
+mod coordination;
+
+use self::coordination::TaskCoordination;
 use super::{
     ShellOutcome, TerminalGuard,
     model_picker_adapter::load_picker_groups,
@@ -269,6 +272,7 @@ struct BotShellState<'a> {
     last_maintenance: Instant,
     interaction_limit: usize,
     active_task_results: Vec<(String, String)>,
+    coordination: TaskCoordination,
     work_panel_open: bool,
     work_panel: BotWorkPanelView,
 }
@@ -389,6 +393,7 @@ impl<'a> BotShellState<'a> {
             last_maintenance: Instant::now(),
             interaction_limit: 40,
             active_task_results: Vec::new(),
+            coordination: TaskCoordination::default(),
             work_panel_open: true,
             work_panel: BotWorkPanelView::default(),
         };
@@ -1645,6 +1650,7 @@ impl<'a> BotShellState<'a> {
                             rep.changed_files.join(", "),
                             rep.worker_output
                         );
+                        self.coordination.select(&self.home, ws_id, &row.session_id);
                         self.screen = BotScreen::TaskDetail {
                             title: rep.summary.title,
                             body,
@@ -1720,6 +1726,7 @@ impl<'a> BotShellState<'a> {
                             summary.data_level.as_deref().unwrap_or("unknown"),
                             summary.text_fallback.text,
                         );
+                        self.coordination.leave();
                         self.screen = BotScreen::TaskDetail {
                             title: summary.title,
                             body,
@@ -2204,6 +2211,7 @@ impl<'a> BotShellState<'a> {
             && live_activity.is_none())
         .then(|| self.wordmark_started_at.elapsed().as_millis() as u64);
         let approval_view = self.approval.as_ref().map(|a| (&a.card, a.selected));
+        let coordination = self.coordination.view(locale.is_zh());
         let mut shown_size = None;
         terminal.draw_frame_with_links(&self.workspace, |frame, links| {
             shown_size = Some((frame.area().width, frame.area().height));
@@ -2211,6 +2219,7 @@ impl<'a> BotShellState<'a> {
                 frame,
                 BotShellView {
                     screen: &self.screen,
+                    coordination: coordination.as_ref(),
                     palette,
                     scheme_id,
                     current_theme: self.prefs.mode,
@@ -2379,7 +2388,10 @@ impl<'a> BotShellState<'a> {
                 return Ok(ShellOutcome::Quit);
             }
 
-            let mut dirty = false;
+            if !matches!(self.screen, BotScreen::TaskDetail { .. }) {
+                self.coordination.leave();
+            }
+            let mut dirty = self.coordination.receive(&self.home).await;
 
             if self.worker_display_rx.has_changed().unwrap_or(false)
                 && let Some(n) = self.worker_display_rx.borrow_and_update().notice
@@ -2556,6 +2568,7 @@ impl<'a> BotShellState<'a> {
                     self.refresh_snapshot(false);
                     dirty = true;
                 } else {
+                    self.coordination.refresh(&self.home);
                     self.last_refresh = Instant::now();
                 }
             }
@@ -2681,6 +2694,14 @@ impl<'a> BotShellState<'a> {
                             self.shutdown_background_tasks().await;
                             self.host.close();
                             return Ok(ShellOutcome::Quit);
+                        } else if matches!(self.screen, BotScreen::TaskDetail { .. })
+                            && self.coordination.handle_key(
+                                &self.home,
+                                key,
+                                self.composer.draft().is_empty(),
+                            )
+                        {
+                            dirty = true;
                         } else {
                             match &mut self.screen {
                                 BotScreen::BindWorkspace { confirm_yes, .. } => match key.code {

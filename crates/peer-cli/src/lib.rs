@@ -48,6 +48,8 @@ pub enum Command {
         standalone: bool,
     },
     BotsMemoryPolicy(bots::MemoryPolicyCommand),
+    BotsSession(bots::session::SessionCommand),
+    BotsSessionHelp(&'static str),
     Interactive(terminal::InteractiveMode),
     Models,
     SessionsList,
@@ -107,6 +109,11 @@ pub fn command(argv: &[String]) -> Command {
         .any(|arg| matches!(arg.as_str(), "--version" | "-v"))
     {
         return Command::Version;
+    }
+    if argv.first().is_some_and(|arg| arg == "bots")
+        && argv.get(1).is_some_and(|arg| arg == "session")
+    {
+        return bots::session::parse(&argv[2..]);
     }
     if argv.first().is_some_and(|s| s == "exec") && argv.get(1).is_none_or(|s| s != "--plan") {
         return ordinary_exec::parse(&argv[1..]);

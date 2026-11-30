@@ -105,6 +105,7 @@ pub enum BotScreen {
 
 pub struct BotShellView<'a> {
     pub screen: &'a BotScreen,
+    pub coordination: Option<&'a crate::coordination::CoordinationView>,
     pub palette: &'static TuiPalette,
     pub scheme_id: u8,
     pub current_theme: ThemeMode,
@@ -2308,29 +2309,55 @@ pub fn render_bot_shell_with_links(
             frame.render_widget(Paragraph::new(lines), body_area);
         }
         BotScreen::TaskDetail { title, body } => {
-            let full = format!("# {}\n\n{}", terminal_text(title), terminal_text(body));
-            let rendered = render_markdown_themed(
-                &full,
-                usize::from(body_area.width).max(1),
-                Style::new().fg(palette.text).bg(palette.background),
-                usize::from(body_area.height).max(1),
-                palette,
-            );
-            let mut lines: Vec<Line<'static>> = Vec::with_capacity(rendered.lines.len());
-            for (vis_row, styled) in rendered.lines.iter().enumerate() {
-                let stamped: Vec<LineLink> = styled
-                    .links
-                    .iter()
-                    .cloned()
-                    .map(|mut link| {
-                        link.id = stamp_screen_link_id(0x000f_fffc, link.id);
-                        link
-                    })
-                    .collect();
-                project_line_links(&stamped, body_area, vis_row, out_links);
-                lines.push(styled.to_ratatui_line());
+            let mut body_area = body_area;
+            if let Some(coordination) = view.coordination {
+                use crate::coordination::render_coordination;
+                if coordination.is_expanded() && body_area.height > 2 {
+                    frame.render_widget(
+                        Paragraph::new(clip_bot_line(title, usize::from(body_area.width)))
+                            .style(Style::new().fg(palette.text).add_modifier(Modifier::BOLD)),
+                        Rect {
+                            height: 1,
+                            ..body_area
+                        },
+                    );
+                    body_area.y += 1;
+                    body_area.height -= 1;
+                }
+                let used =
+                    render_coordination(frame, body_area, coordination, view.locale, palette);
+                body_area.y += used;
+                body_area.height = if coordination.is_expanded() {
+                    0
+                } else {
+                    body_area.height - used
+                };
             }
-            frame.render_widget(Paragraph::new(lines), body_area);
+            if !body_area.is_empty() {
+                let full = format!("# {}\n\n{}", terminal_text(title), terminal_text(body));
+                let rendered = render_markdown_themed(
+                    &full,
+                    usize::from(body_area.width).max(1),
+                    Style::new().fg(palette.text).bg(palette.background),
+                    usize::from(body_area.height).max(1),
+                    palette,
+                );
+                let mut lines: Vec<Line<'static>> = Vec::with_capacity(rendered.lines.len());
+                for (vis_row, styled) in rendered.lines.iter().enumerate() {
+                    let stamped: Vec<LineLink> = styled
+                        .links
+                        .iter()
+                        .cloned()
+                        .map(|mut link| {
+                            link.id = stamp_screen_link_id(0x000f_fffc, link.id);
+                            link
+                        })
+                        .collect();
+                    project_line_links(&stamped, body_area, vis_row, out_links);
+                    lines.push(styled.to_ratatui_line());
+                }
+                frame.render_widget(Paragraph::new(lines), body_area);
+            }
         }
         BotScreen::Memory => {
             let zh = view.locale.is_zh();
@@ -2715,6 +2742,7 @@ mod tests {
                 f,
                 BotShellView {
                     screen: &BotScreen::BotList,
+                    coordination: None,
                     palette: &DARK_PALETTE,
                     scheme_id: 0,
                     current_theme: ThemeMode::Dark,
@@ -2795,6 +2823,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -2877,6 +2906,7 @@ mod tests {
                         f,
                         BotShellView {
                             screen: &screen,
+                            coordination: None,
                             palette: &DARK_PALETTE,
                             scheme_id: 0,
                             current_theme: ThemeMode::Dark,
@@ -3008,6 +3038,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3108,6 +3139,7 @@ mod tests {
                         f,
                         BotShellView {
                             screen: &BotScreen::Conversation,
+                            coordination: None,
                             palette: &DARK_PALETTE,
                             scheme_id: 0,
                             current_theme: ThemeMode::Dark,
@@ -3202,6 +3234,7 @@ mod tests {
                 f,
                 BotShellView {
                     screen: &BotScreen::Conversation,
+                    coordination: None,
                     palette: &DARK_PALETTE,
                     scheme_id: 0,
                     current_theme: ThemeMode::Dark,
@@ -3256,6 +3289,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Tasks,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3319,6 +3353,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3371,6 +3406,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3420,6 +3456,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3477,6 +3514,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Cards,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3548,6 +3586,7 @@ mod tests {
                 f,
                 BotShellView {
                     screen: &BotScreen::Conversation,
+                    coordination: None,
                     palette: &DARK_PALETTE,
                     scheme_id: 0,
                     current_theme: ThemeMode::Dark,
@@ -3617,6 +3656,7 @@ mod tests {
                 f,
                 BotShellView {
                     screen: &detail,
+                    coordination: None,
                     palette: &DARK_PALETTE,
                     scheme_id: 0,
                     current_theme: ThemeMode::Dark,
@@ -3682,6 +3722,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3812,6 +3853,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
@@ -3876,6 +3918,7 @@ mod tests {
                     f,
                     BotShellView {
                         screen: &BotScreen::Conversation,
+                        coordination: None,
                         palette: &DARK_PALETTE,
                         scheme_id: 0,
                         current_theme: ThemeMode::Dark,
