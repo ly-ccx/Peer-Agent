@@ -202,8 +202,12 @@ export async function recordDisclosure(locator, open, reverse = false, observed,
   if (await locator.evaluate(node => node.open) === open) await summary.click({ force: true });
   await locator.evaluate(async node => {
     const deadline = performance.now() + 5000;
-    while (node.getAnimations({ subtree: true }).some(animation => animation instanceof CSSTransition
-      && ['height', 'opacity', 'content-visibility'].includes(animation.transitionProperty) && animation.playState === 'running')) {
+    // The content pseudo-element may still be closing before Chromium exposes
+    // its transition through getAnimations. Start at a fully hidden endpoint.
+    const settling = () => !node.open && getComputedStyle(node, '::details-content').contentVisibility !== 'hidden'
+      || node.getAnimations({ subtree: true }).some(animation => animation instanceof CSSTransition
+        && ['height', 'opacity', 'content-visibility'].includes(animation.transitionProperty) && animation.playState === 'running');
+    while (settling()) {
       if (performance.now() >= deadline) throw new Error('disclosure transition did not settle');
       await new Promise(resolve => requestAnimationFrame(resolve));
     }

@@ -17,13 +17,35 @@ async function evaluateElectronMain(app, pageFunction, arg) {
   }
 }
 
+// Model wire latency cannot control Rust's local tool clocks. Apply the original
+// deterministic display samples to the persisted rounds when the fixture reads
+// details. The calls, outcomes, conversation and answer receipts stay native.
+export function withChatDetailClocks(messages) {
+  const elapsed = { list_sessions: 240, read_file: 2250, get_session: null };
+  return messages.map(message => {
+    if (!message.rounds?.some(round => round.toolCalls?.some(call =>
+      call.name === 'post_reply' && call.input?.text === '你希望统计哪类记录？'))) return message;
+    return { ...message, rounds: message.rounds.map(round => ({
+      ...round,
+      toolCalls: round.toolCalls.map(call => {
+        if (!Object.hasOwn(elapsed, call.name)) return call;
+        const { startedAtMs, endedAtMs, ...fields } = call;
+        assert.equal(typeof startedAtMs, 'number');
+        assert.ok(endedAtMs >= startedAtMs);
+        return elapsed[call.name] === null ? fields : { ...fields, startedAtMs, endedAtMs: startedAtMs + elapsed[call.name] };
+      }),
+    })) };
+  });
+}
+
 /** Uses the isolated fixture's actual input queue and the production question projection. */
 export async function checkBotChatDetails({ page, app, until, report, captureDirectory, conversationFile }) {
   const checks = report.chatDetails = [];
   const canonical = () => readFileSync(conversationFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   const composer = page.locator('.bot-composer textarea');
+  let questionCount = 0;
   const ask = async () => {
-    await composer.fill('RC_DETAIL_QUESTION'); await composer.press('Enter');
+    await composer.fill(`RC_DETAIL_QUESTION_${++questionCount}`); await composer.press('Enter');
     const card = page.locator('.bot-reply .bot-question');
     await card.waitFor();
     assert.equal(await page.locator('.bot-system .bot-question').count(), 0);
@@ -160,7 +182,9 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
     return dock.getBoundingClientRect().width >= parseFloat(getComputedStyle(dock).getPropertyValue('--pa-drawer-width'));
   }), Boolean);
   const states = await process.locator('.bot-process-status').allTextContents();
-  assert.deepEqual(states, ['已发送', '已结束', '已结束', '已结束']);
+  // The native tool facts include a missing session, a read result with no
+  // status field, and a successful list. None may be rendered as success by default.
+  assert.deepEqual(states, ['已发送', '未完成', '状态未记录', '已结束']);
   assert.equal(await process.locator('.bot-process-status').last().evaluate(node => node.getBoundingClientRect().right <= innerWidth), true);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'chat-process-summary.png') });
   await closeReplyDetails(page);
@@ -226,6 +250,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   }
   // Quoting an older reply must not bind the new topic as an answer to the latest question.
   const oldReply = page.locator(`[id="bot-msg-${third.replyId}"] .bot-reply-text`);
+  await page.locator('.bot-thread').focus();
   await wheelBotConversation(page, -300);
   await oldReply.scrollIntoViewIfNeeded();
   await oldReply.evaluate(node => {

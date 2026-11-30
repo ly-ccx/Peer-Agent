@@ -48,6 +48,26 @@ export async function startBotShellModelFixture() {
       send({}, finishReason, { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 });
       res.end('data: [DONE]\n\n');
     }
+    if (/^RC_DETAIL_QUESTION_\d+$/.test(scenario)) {
+      const tools = [
+        ['list_sessions', {}],
+        ['read_file', { path: 'README.md' }],
+        ['get_session', { sessionId: 'rc-no-such-session' }],
+        ['post_reply', { text: '你希望统计哪类记录？', question: {
+          options: ['这个应用里的历史聊天', '其它工具里的工作记录'],
+        } }],
+      ];
+      if (round <= tools.length) {
+        const [name, args] = tools[round - 1];
+        assert.ok(body.tools.some(tool => tool.function?.name === name), `missing real Bot tool ${name}`);
+        send({ role: 'assistant', tool_calls: [{
+          index: 0, id: `${scenario}-${round}`, type: 'function',
+          function: { name, arguments: JSON.stringify(args) },
+        }] }, null);
+        finish('tool_calls');
+        return;
+      }
+    }
     if (scenario === CLASSIC_IMAGE_INPUT && messages.at(-1)?.role !== 'tool') {
       assert.ok(classicImagePath, 'Classic image path must belong to the isolated fixture');
       assert.ok(body.tools.some(tool => tool.function?.name === 'view_image'), 'the real Classic runtime must project view_image');

@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { L2_FOCUSED_SCENARIOS, L2_SHARD_COUNT, L2_SHARDS, parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
+
+const source = readFileSync(new URL('./bot-shell-electron-smoke.mjs', import.meta.url), 'utf8');
+const registry = source.split('const fullSuites = [\n')[1].split('\n];')[0];
+
+test('shards cover the whole default smoke registry once and preserve dependencies in execution order', () => {
+  const registered = [...registry.matchAll(/^  \{ id: '([^']+)'/gm)].map(([, id]) => id);
+  const assigned = L2_SHARDS.flat();
+  assert.equal(new Set(assigned).size, assigned.length);
+  assert.deepEqual([...assigned].sort(), [...registered].sort());
+  for (const shard of L2_SHARDS) assert.deepEqual(shard, registered.filter(id => shard.includes(id)));
+  assert.equal(L2_SHARDS[0][0], 'catalog-scale');
+});
+
+test('CI runs all four L2 shards once per platform with two macOS runners', () => {
+  const workflow = readFileSync(new URL('../../../.github/workflows/ci-platform.yml', import.meta.url), 'utf8');
+  const [, macosMatrix, ubuntuMatrix] = workflow.match(/fromJSON\(inputs\.os == 'macos-15' && '(\[.*?\])' \|\| '(\[.*?\])'\)/);
+  const macos = JSON.parse(macosMatrix);
+  const ubuntu = JSON.parse(ubuntuMatrix);
+  assert.deepEqual(macos, ['1,2', '3,4']);
+  assert.deepEqual(ubuntu, ['1', '2', '3', '4']);
+  const indices = Array.from({ length: L2_SHARD_COUNT }, (_, i) => String(i + 1));
+  for (const groups of [macos, ubuntu]) {
+    assert.deepEqual(groups.flatMap(group => group.split(',')), indices);
+  }
+});
+
+// Snapshot of calls in the RC.47 all-flags CI path. The remaining inline
+// assertions cover the list/search budgets, composer, sends, paging and shells.
+test('full registry retains the RC.47 CI check calls and inline assertions', () => {
+  const baseline = [
+    'BotShellUpdater', 'BotProgressiveLoading', 'BotMessageLayout', 'BotMessageColors',
+    'QuickChatBots', 'QuickChatModel', 'BotShellReply', 'NativeBotStreaming', 'NativeBotRetry',
+    'NativeBotStop', 'NativeBotWork', 'BotWorkSurfaces', 'BotWindowMaterial', 'BotTaskCancellation',
+    'BotTaskWorkspace', 'BotTaskDetails', 'BotLifecycleGates', 'BotCoordination', 'BotComposerLayout',
+    'BotAccessPolicy', 'BotCompletionReview', 'Typography', 'BotHistoryMotion', 'BotMemoryPolicy',
+    'FallbackVisionLayout', 'NativeClassicImage', 'BotShellAccessibility', 'BotUserReceipt',
+    'BotAttention', 'BotShellDiagnostics',
+  ];
+  assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
+  assert.equal([...registry.matchAll(/\bassert\./g)].length, 18);
+});
+
+test('L2 also executes each original focus-only suite once', () => {
+  const baseline = {
+    '--startup-only': 'StartupSurface',
+    '--recovery-only': 'HistoryRecovery',
+    '--surface-motion-only': 'SurfaceMotion',
+    '--shared-ui-only': 'SharedUiConventions',
+    '--interrupted-queue-only': 'NativeBotInterruptedQueue',
+    '--long-history-render-only': 'LongHistoryRender',
+    '--chat-details-only': 'BotChatDetails',
+    '--verification-only': 'BotVerification',
+    '--agent-activity-only': 'BotAgentActivity',
+    '--selection-quote-only': 'BotSelectionQuote',
+    '--model-switch-only': 'ModelSwitchOnly',
+  };
+  const flags = L2_FOCUSED_SCENARIOS.flat().map(([flag]) => flag);
+  assert.equal(L2_FOCUSED_SCENARIOS.length, L2_SHARD_COUNT);
+  assert.deepEqual(flags.sort(), Object.keys(baseline).sort());
+  const focused = source.slice(source.indexOf('if (startupOnly) {\n    await checkStartupSurface'), source.indexOf('    await runFullSuites();'));
+  const calls = [...focused.matchAll(/await check(\w+)\(/g)].map(([, name]) => name);
+  assert.deepEqual([...new Set(calls.filter(name => !registry.includes('check' + name + '(')))].sort(),
+    Object.values(baseline).sort());
+});
+
+test('new modes validate boundaries without changing legacy arguments', () => {
+  const flags = ['--accessibility', '--diagnostics', '--streaming', '--effort-stability', '--work-surfaces', '--recovery-only'];
+  assert.deepEqual(parseSmokeMode(flags), { kind: 'legacy', args: flags, catalogPerfEnforced: true });
+  assert.deepEqual(parseSmokeMode([]), { kind: 'legacy', args: [], catalogPerfEnforced: true });
+  assert.deepEqual(parseSmokeMode(['--output', 'l1.json', '--l1-smoke']),
+    { kind: 'l1', args: ['--output', 'l1.json'], catalogPerfEnforced: true });
+  for (const index of [1, L2_SHARD_COUNT]) {
+    const mode = parseSmokeMode(['--l2-shard', `${index}/${L2_SHARD_COUNT}`, '--output', 'l2.json']);
+    assert.equal(mode.index, index);
+    assert.deepEqual(mode.suites, L2_SHARDS[index - 1]);
+    assert.deepEqual(mode.args, ['--output', 'l2.json', ...flags.slice(0, 5)]);
+  }
+  for (const args of [
+    ['--l2-shard'], ['--l2-shard', '0/4'], ['--l2-shard', '05/4'], ['--l2-shard', '5/4'],
+    ['--l2-shard', '1/3'], ['--l2-shard', '1.5/4'], ['--l2-shard', '1/4', '--l1-smoke'],
+    ['--l1-smoke', '--recovery-only'], ['--l1-smoke', '--l1-smoke'], ['--l1-smoke', '--output'],
+  ]) assert.throws(() => parseSmokeMode(args));
+});
+
+test('explicit catalog performance flags override the environment in every mode', () => {
+  for (const args of [[], ['--l1-smoke'], ['--l2-shard', '1/4']]) {
+    assert.equal(parseSmokeMode(args, '0').catalogPerfEnforced, false);
+    assert.equal(parseSmokeMode(args, '1').catalogPerfEnforced, true);
+    assert.equal(parseSmokeMode([...args, '--enforce-catalog-perf'], '0').catalogPerfEnforced, true);
+    assert.equal(parseSmokeMode([...args, '--no-enforce-catalog-perf'], '1').catalogPerfEnforced, false);
+    assert.throws(() => parseSmokeMode([...args, '--enforce-catalog-perf', '--no-enforce-catalog-perf']));
+    assert.throws(() => parseSmokeMode(args, 'false'), /PEER_ENFORCE_CATALOG_PERF expects 0 or 1/);
+  }
+  assert.deepEqual(parseSmokeMode(['--no-enforce-catalog-perf', '--output', 'report.json']).args, ['--output', 'report.json']);
+});

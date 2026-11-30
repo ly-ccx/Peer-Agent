@@ -1,4 +1,3 @@
-import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {readFileSync, writeFileSync, renameSync} from 'node:fs';
@@ -40,20 +39,24 @@ export async function checkBotAgentActivity({page, until, report, captureDirecto
     assert.equal(motion.transform,'none');
     assert.equal(await row.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.screenshot({path: path.join(captureDirectory, `agent-activity-${width}-${appearance}.png`), animations: 'disabled'});
+    const workspace = page.locator('.bot-task-workspace');
+    const header = page.locator('.bot-main-head');
+    const parent = header.locator('.bot-crumb-parent');
     await row.focus(); await page.keyboard.press('Enter');
-    const detail = page.locator(BOT_DETAIL_SURFACE).locator('.bot-task-detail'); await detail.waitFor();
-    await until(() => detail.innerText(), text => text.includes('实现检查') && text.includes('由主 Bot 跟进'));
-    assert.doesNotMatch(await detail.innerText(), /需要你的选择/);
-    await page.locator(BOT_DETAIL_CLOSE).click();
-    await detail.waitFor({state: 'hidden'});
+    await header.getByRole('heading', { name: '实现检查', exact: true }).waitFor();
+    const status = workspace.locator('.bot-tb-status-text');
+    await until(() => status.textContent(), text => text === '由主 Bot 跟进');
+    assert.doesNotMatch(await workspace.innerText(), /需要你的选择/);
+    await parent.click();
+    await workspace.waitFor({ state: 'hidden' });
     await scrollToBotMessage(page, otherRow);
+    await until(() => otherRow.innerText(), text => text.includes('已检查 7 项事实'));
     await otherRow.focus(); await page.keyboard.press('Enter');
-    await until(() => detail.innerText(), text => text.includes('独立核验') && text.includes('已检查 7 项事实'));
+    await header.getByRole('heading', { name: '独立核验', exact: true }).waitFor();
+    await until(() => status.textContent(), text => text === '正在核对结果');
     await page.screenshot({path: path.join(captureDirectory, `agent-activity-detail-${width}-${appearance}.png`), animations: 'disabled'});
-    await page.locator(BOT_DETAIL_CLOSE).click();
-    await detail.waitFor({state: 'hidden'});
-    await page.locator(BOT_DETAIL_SURFACE).waitFor({ state: 'hidden' });
-    await page.locator('.pa-overlay-backdrop--drawer').waitFor({state: 'hidden'});
+    await parent.click();
+    await workspace.waitFor({ state: 'hidden' });
     cases.push({width, appearance, named: true, svg: true, stableIdentity: true, distinctShapes: true, legacyReportDeduped: true, singleAgentRow: true, stationaryMarker: true,
       taskDestination: true, humanWaitDistinct: true, verificationProgress: true, fits: true});
   }

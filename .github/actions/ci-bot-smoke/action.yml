@@ -1,0 +1,64 @@
+name: Run isolated Bot shell smoke
+description: Run isolated Bot smoke checks and preserve their evidence
+inputs:
+  shard:
+    description: L2 shard index or a comma-separated group, or empty for L1
+    default: ''
+  label:
+    description: Result artifact label before the shard suffix
+    required: true
+  enforce-catalog-perf:
+    description: Fail when the Bot catalog misses its latency budgets
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Run Electron with the built Rust Core
+      id: smoke
+      shell: bash
+      env:
+        SHARDS: ${{ inputs.shard }}
+        ENFORCE_CATALOG_PERF: ${{ inputs.enforce-catalog-perf }}
+      run: |
+        display=()
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          display=(xvfb-run -a)
+        fi
+
+        case "$ENFORCE_CATALOG_PERF" in
+          true) perf_flag=--enforce-catalog-perf ;;
+          false) perf_flag=--no-enforce-catalog-perf ;;
+          *) echo "enforce-catalog-perf must be true or false" >&2; exit 2 ;;
+        esac
+
+        run_smoke() (
+          report_dir=$1
+          shift
+          TMPDIR=$(mktemp -d "$RUNNER_TEMP/bot-shell-tmp.XXXXXX")
+          export TMPDIR
+          trap 'rm -rf -- "$TMPDIR"' EXIT
+          "${display[@]}" pnpm --filter @peer-agent/desktop smoke:bots "$@" "$perf_flag" --output "$report_dir/bot-shell-report.json"
+        )
+
+        report_root="$RUNNER_TEMP/bot-shell"
+        if [[ -z "$SHARDS" ]]; then
+          run_smoke "$report_root" --l1-smoke
+          exit
+        fi
+        if [[ ! "$SHARDS" =~ ^[1-4](,[1-4])*$ ]]; then
+          echo "shard must be a comma-separated list of indices from 1 to 4" >&2
+          exit 2
+        fi
+        echo "shard-suffix=-${SHARDS//,/-}" >> "$GITHUB_OUTPUT"
+        IFS=, read -r -a shard_indices <<< "$SHARDS"
+        for shard in "${shard_indices[@]}"; do
+          run_smoke "$report_root/shard-$shard" --l2-shard "$shard/4"
+        done
+    - name: Preserve Bot shell reports
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: bot-shell-${{ inputs.label }}${{ steps.smoke.outputs.shard-suffix }}
+        path: ${{ runner.temp }}/bot-shell
+        if-no-files-found: ignore
+        overwrite: true

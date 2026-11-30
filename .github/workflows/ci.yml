@@ -1,10 +1,23 @@
-# Pull request CI for the 0.1.0 line and main.
-# No release secrets. A timing flake may fail one file under full parallel
-# load; that file is retried once before the job fails.
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      enforce_catalog_performance:
+        description: Fail L2 when the Bot catalog misses its latency budgets
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Validation level
+        type: choice
+        options: [l2, l1]
+        default: l2
+      enforce_catalog_performance:
+        description: Fail L2 when the Bot catalog misses its latency budgets
+        type: boolean
+        default: false
   pull_request:
     branches:
       - main
@@ -18,164 +31,114 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.check_name }}
-    runs-on: ${{ matrix.os }}
-    # Native conformance now shares this job with the full JS and Electron gates.
-    # Keep their assertions and per-step/action limits; budget for all gates.
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        # Required-check IDs are a branch-protection contract, independent of
-        # the runner image. Keep the legacy macOS ID while retiring macos-14.
-        include:
-          - os: macos-15
-            check_name: ci-macos-14
-          - os: ubuntu-latest
-            check_name: ci-ubuntu-latest
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      l2_full: ${{ steps.paths.outputs.l2_full }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      rust: ${{ steps.paths.outputs.rust }}
+      desktop: ${{ steps.paths.outputs.desktop }}
+      ts: ${{ steps.paths.outputs.ts }}
+      sha: ${{ steps.paths.outputs.sha }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+          ref: ${{ github.event_name == 'schedule' && 'PeerAgent/dev/0.1.0' || github.sha }}
+      - uses: actions/setup-node@v6
         with:
-          version: 10.22.0
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          # Node 22's test runner cancels an async test whose only timer is
-          # unref'd. The suite was verified on Node 25.
           node-version: 25
-          cache: pnpm
-
-      - name: Require Node >= 24
-        run: node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node ' + process.versions.node + ' is below 24'); process.exit(1); }"
-
-      - name: Test Linux dependency bootstrap
-        run: node --test scripts/ci-install-linux-deps.test.mjs
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.17
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux credential-helper build deps
-        if: runner.os == 'Linux'
-        timeout-minutes: 12
-        run: bash scripts/ci-install-linux-deps.sh
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build
-        run: pnpm build
-
-      - name: Native CLI scoped validation
-        run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
-
-      - name: Run ADR 140 G08 against the RC.46 release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/adr140-rc46-fixture.mjs
-
-      - name: Preserve native CLI terminal checks
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-cli-${{ matrix.os }}
-          path: ${{ runner.temp }}/native-cli
-          if-no-files-found: ignore
-
-      - name: Check packaged main-process imports
-        run: |
-          node --test scripts/check-packaged-main-imports.test.mjs
-          node scripts/check-packaged-main-imports.mjs
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Architecture check
-        run: pnpm architecture:check
-
-      - name: Test
-        timeout-minutes: 15
+          package-manager-cache: false
+      - id: paths
+        run: node scripts/ci-changes.mjs | tee -a "$GITHUB_OUTPUT"
         shell: bash
-        run: |
-          set -o pipefail
-          # Desktop tests and retries include real Electron windows.
-          display=()
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            display=(xvfb-run -a)
-          fi
-          log="${RUNNER_TEMP}/peer-test.log"
-          set +e
-          "${display[@]}" pnpm test 2>&1 | tee "$log"
-          code=${PIPESTATUS[0]}
-          set -e
-          if [ "$code" -eq 0 ]; then
-            exit 0
-          fi
-          echo "::warning::Full test run failed. Retrying each failed file once."
-          files=$(grep -oE '(apps|packages|scripts|marketplace)/[A-Za-z0-9_./-]+\.test\.(mjs|ts|tsx)' "$log" | sort -u)
-          if [ -z "$files" ]; then
-            echo "::error::Could not identify a failed test file to retry."
-            exit "$code"
-          fi
-          retry_failed=0
-          printf '%s\n' "$files" > "$RUNNER_TEMP/retry-files.txt"
-          # macOS runners ship Bash 3.2, which has no mapfile.
-          while IFS= read -r file; do
-            [ -n "$file" ] && [ -f "$file" ] || continue
-            echo "::group::retry $file"
-            if [[ "$file" == apps/tui/* ]]; then
-              bun test "$file" || retry_failed=1
-            else
-              "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
-            fi
-            echo "::endgroup::"
-          done < "$RUNNER_TEMP/retry-files.txt"
-          exit "$retry_failed"
 
-      - name: Bot shell Electron smoke (macOS)
-        if: runner.os == 'macOS'
-        run: pnpm --filter @peer-agent/desktop smoke:bots --accessibility --diagnostics --streaming --effort-stability --work-surfaces --output "$RUNNER_TEMP/bot-shell-report.json"
-
-      - name: Bot shell Electron smoke (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a pnpm --filter @peer-agent/desktop smoke:bots --accessibility --diagnostics --streaming --effort-stability --work-surfaces --output "$RUNNER_TEMP/bot-shell-report.json"
-
-      - name: Preserve bot shell report
-        if: always()
-        uses: actions/upload-artifact@v7
+  docs-check:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v7
         with:
-          name: bot-shell-${{ matrix.os }}
-          path: |
-            ${{ runner.temp }}/bot-shell-report.json
-            ${{ runner.temp }}/bot-shell-failure.png
-            ${{ runner.temp }}/bot-shell-trace.zip
-            ${{ runner.temp }}/bot-shell-protocol.log
-            ${{ runner.temp }}/bot-shell-main-*
-          if-no-files-found: ignore
+          ref: ${{ needs.changes.outputs.sha }}
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 25
+          package-manager-cache: false
+      - run: pnpm check:changelog
+      - run: node scripts/ci-changes.mjs --check-docs
+      - name: Test routing, smoke coverage, and Linux bootstrap
+        if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
+        run: node --test scripts/ci-changes.test.mjs scripts/ci-install-linux-deps.test.mjs apps/desktop/scripts/bot-shell-electron-smoke-shards.test.mjs
+
+  macos:
+    needs: [changes, docs-check]
+    if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
+    uses: ./.github/workflows/ci-platform.yml
+    with:
+      os: macos-15
+      sha: ${{ needs.changes.outputs.sha }}
+      ts: ${{ needs.changes.outputs.ts == 'true' || needs.changes.outputs.desktop == 'true' }}
+      rust: ${{ needs.changes.outputs.rust == 'true' }}
+      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
+      l2: ${{ needs.changes.outputs.l2_full == 'true' }}
+      enforce_catalog_performance: ${{ inputs.enforce_catalog_performance == true }}
+
+  ubuntu:
+    needs: [changes, docs-check]
+    if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
+    uses: ./.github/workflows/ci-platform.yml
+    with:
+      os: ubuntu-latest
+      sha: ${{ needs.changes.outputs.sha }}
+      ts: ${{ needs.changes.outputs.ts == 'true' || needs.changes.outputs.desktop == 'true' }}
+      rust: ${{ needs.changes.outputs.rust == 'true' }}
+      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
+      l2: ${{ needs.changes.outputs.l2_full == 'true' }}
+      enforce_catalog_performance: ${{ inputs.enforce_catalog_performance == true }}
+
+  ci-macos-14:
+    name: ci-macos-14
+    if: always()
+    needs: [changes, docs-check, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required macOS jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
+
+  ci-ubuntu-latest:
+    name: ci-ubuntu-latest
+    if: always()
+    needs: [changes, docs-check, ubuntu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required Ubuntu jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
 
   windows-rust:
     name: ci-windows-rust
+    needs: changes
+    if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -185,14 +148,11 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo
-        uses: actions/cache@v5
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: windows-rust-cargo-${{ hashFiles('Cargo.lock') }}
+          shared-key: ci-windows-native-verify
+          cache-on-failure: false
 
       - name: Check native crate boundaries
         run: node scripts/native-cli/check-boundaries.mjs
@@ -251,6 +211,8 @@ jobs:
           cargo test --locked -p peer-core-rpc --test adr140_policy adr140_g02
 
       - name: Run ADR 140 G08 against RC.46 on Windows MSVC
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/adr140-rc46-fixture.mjs
 
       - name: Smoke test peer-native.exe

@@ -2,7 +2,7 @@
 name: release-process
 description: Peer Agent 发版流程（版本戳、release notes、CHANGELOG、根 README 漂移检查、CLI 平台矩阵核对、GitHub Pages 文档站、打 tag 触发 CI）。
 whenToUse: 用户要求发版、打 beta/RC/正式 tag、写 release notes、更新 CHANGELOG、检查/更新根 README、同步 docs 站点/Pages，或询问如何发布 Desktop/CLI。
-version: 0.1.7
+version: 0.1.8
 ---
 
 # Peer Agent 发布流程 Skill
@@ -41,7 +41,14 @@ version: 0.1.7
 
 按 2026-11-30 的固定发版列车制，锁定本班目标分支及已就绪的 PR 清单，并核对清单中每项已合入目标分支。查阅 open PR 以核对范围和顺延事项。未完成的大需求与无关 Draft 进入后续列车。列车内合流冲突或必过检查失败时暂停。
 
-用最终组合候选完成一次 L2 发版门禁。将重型验证交给发版 PR 的一轮三端 CI，辅以发版源、版本、站点或特定恢复路径的必要定向检查。发版 PR 的工作流与分层规划之间若有覆盖差异，按实际 CI 结果记录。标准产品回归归口 L2，审阅现有证据并明确未采集项。避免在本地另跑全量 `pnpm test`、完整 Native 互通或 200-Bot 烟测。候选源码变化时，应将验证重新绑定到实际发布的源码。
+让最终组合候选完成一次 L2 发版门禁。使用 `release/**` 源分支的 PR 触发三端验证。CI/烟测基础设施改动、推送到 `PeerAgent/dev/0.1.0`、手动触发的默认 `mode=l2` 和 Nightly 也会启用完整门禁。
+
+- **L0**　在本地做改动范围内的静态与定向测试。构建工作区、release `peer-native` 和 debug `vault-fixture` 后可运行 `pnpm --filter @peer-agent/desktop smoke:bots --l1-smoke`。Linux 使用 `xvfb-run -a`。
+- **L1**　`changes` 按整个 PR 差异分流。纯 Markdown、`skills/**`、`release-notes/**`、`docs/**` 走 `docs-check`。Rust、Cargo、`scripts/native-cli/**` 或协议改动走 `native-verify` 和 `ci-windows-rust`。App、包、脚本、JS 工作区改动走 `desktop-prep` 和 `js-tests`。Desktop 与其共享 Core（含 `peer-cli` 中的 `peer core --stdio` 启动路径）、包、能力改动再走 `desktop-smoke-l1`。纯 Rust CLI/TUI 改动走 Native 检查。
+- **L2**　macOS 的 `desktop-e2e-l2` 用两台 runner 分别顺序执行 1、2 片和 3、4 片，Ubuntu 四片并行。每片执行 `pnpm --filter @peer-agent/desktop smoke:bots --l2-shard <index>/4`。第 1 片始终验证 200-Bot 目录正确性并记录列表和搜索 p50，PR 和 push 超过 100 ms 或 150 ms 时记录告警。手动触发 L2 可用 `enforce_catalog_performance: true` 严格执行预算。直接调用烟测时默认执行预算，`--enforce-catalog-perf` 或 `--no-enforce-catalog-perf` 优先于 `PEER_ENFORCE_CATALOG_PERF=1|0`。各分片复用本次运行中各平台 `desktop-prep` 产出的 JS 和 Peer Core 构建。复核 `ci-macos-14`、`ci-ubuntu-latest`、`ci-windows-rust` 和各分片的结果。
+- **Nightly**　`ci-nightly.yml` 每日 18:00 UTC（北京时间 02:00）调用 `PeerAgent/dev/0.1.0` 上的 L2，以 `enforce_catalog_performance: true` 严格执行 100/150 ms 性能预算。调度文件进入默认分支 `main` 后，GitHub 才会启用定时触发。
+
+定向核验发版源、版本、站点与相关恢复路径。L2 的标准产品回归还包含 `qa:product:capture` 和人工证据审阅。记录未采集项以及尚未通过的检查。候选源码变化后，将验证重新绑定到实际发布提交。
 
 打 tag 前复核本班 PR 清单及目标分支的已验证提交。交付回执列出本班实际合入 PR、顺延项及原因、最终候选和 L2 回执。若 tag 已推送但尚未发布，先停掉旧流水线、保留证据并核对 Release/npm 是否存在。已有正式产物或 npm 版本不得覆盖重发。
 
