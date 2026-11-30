@@ -167,8 +167,8 @@ impl<T, D> CoordinationState<T, D> {
         self.line_offset = 0;
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> CoordinationInput {
-        if self.scope.is_none() {
+    pub fn handle_key(&mut self, key: KeyEvent, draft_empty: bool) -> CoordinationInput {
+        if self.scope.is_none() || (!draft_empty && key.code != KeyCode::F(5)) {
             return CoordinationInput::Ignored;
         }
         let load = match (key.code, key.modifiers) {
@@ -193,7 +193,7 @@ impl<T, D> CoordinationState<T, D> {
                 }
                 CoordinationLoad::Older
             }
-            (KeyCode::Char('r'), KeyModifiers::NONE) if self.expanded => {
+            (KeyCode::Char('r'), KeyModifiers::CONTROL) if self.expanded => {
                 self.clear_page();
                 CoordinationLoad::Latest
             }
@@ -236,16 +236,17 @@ impl<T, D> CoordinationState<T, D> {
             return false;
         }
         self.pending = None;
-        self.decision = match response.decision {
-            Ok(decision) => decision,
+        match response.decision {
+            Ok(decision) => self.decision = decision,
             Err(error) => {
+                self.decision = None;
                 if self.expanded {
                     self.clear_page();
                     self.error = Some(error);
                 }
                 return true;
             }
-        };
+        }
         let Some(page) = response.page else {
             return true;
         };
@@ -421,6 +422,7 @@ pub(crate) fn render_coordination(
     )];
 
     if view.expanded {
+        let mut keys = Vec::new();
         if view.loading {
             lines.push(Line::from(label(
                 "Loading coordination records…",
@@ -435,20 +437,16 @@ pub(crate) fn render_coordination(
                 _ => label("Unable to read coordination records.", "无法读取协同记录。"),
             };
             lines.push(Line::styled(
-                format!(
-                    "{message} ({})  {}",
-                    terminal_text(error),
-                    label("[r] Retry", "[r] 重试")
-                ),
+                format!("{message} ({})", terminal_text(error)),
                 Style::new().fg(palette.warning),
             ));
+            keys.push(label("[Ctrl+R] Retry", "[Ctrl+R] 重试"));
         } else if view.records.is_empty() {
             lines.push(Line::from(label(
                 "No coordination records.",
                 "暂无协同记录。",
             )));
         }
-        let mut keys = Vec::new();
         if view.has_earlier || view.has_later {
             keys.push(label("[↑↓] Records", "[↑↓] 记录"));
         }
@@ -462,13 +460,24 @@ pub(crate) fn render_coordination(
             ));
         }
         if view.newer {
-            keys.push(label("[r] Load latest", "[r] 加载最新记录"));
+            keys.push(label("[Ctrl+R] Load latest", "[Ctrl+R] 加载最新记录"));
         }
-        if !keys.is_empty() {
-            lines.push(Line::styled(
-                keys.join("  "),
-                Style::new().fg(palette.muted),
-            ));
+        let key_style = Style::new().fg(palette.muted);
+        let mut key_row = String::new();
+        for key in keys {
+            if !key_row.is_empty() {
+                if crate::display_width(&key_row) + 2 + crate::display_width(key)
+                    > usize::from(area.width)
+                {
+                    lines.push(Line::styled(std::mem::take(&mut key_row), key_style));
+                } else {
+                    key_row.push_str("  ");
+                }
+            }
+            key_row.push_str(key);
+        }
+        if !key_row.is_empty() {
+            lines.push(Line::styled(key_row, key_style));
         }
     }
 

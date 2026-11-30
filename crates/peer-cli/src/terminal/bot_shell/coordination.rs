@@ -60,8 +60,8 @@ impl TaskCoordination {
         }
     }
 
-    pub(super) fn handle_key(&mut self, home: &Path, key: KeyEvent) -> bool {
-        match self.state.handle_key(key) {
+    pub(super) fn handle_key(&mut self, home: &Path, key: KeyEvent, draft_empty: bool) -> bool {
+        match self.state.handle_key(key, draft_empty) {
             CoordinationInput::Ignored => false,
             CoordinationInput::Redraw => {
                 if !self.state.is_expanded() {

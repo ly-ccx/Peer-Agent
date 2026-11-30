@@ -436,7 +436,7 @@ async fn g08_desktop_rpc_native_cli_and_tui_use_the_same_frozen_snapshot() {
     ));
     assert!(!tui.is_expanded());
     assert_eq!(tui.items().count(), 0);
-    let expand = load(tui.handle_key(key(KeyCode::F(5))));
+    let expand = load(tui.handle_key(key(KeyCode::F(5)), true));
     assert!(expand.before_cursor.is_none());
     let apply_page = |tui: &mut CoordinationState<_, _>, request, wire: Value| {
         let page = serde_json::from_value::<CoordinationLogPage>(wire).unwrap();
@@ -453,7 +453,7 @@ async fn g08_desktop_rpc_native_cli_and_tui_use_the_same_frozen_snapshot() {
     assert_eq!(tui.high_watermark(), newest["highWatermark"].as_str());
     assert_eq!(json!(tui.items().collect::<Vec<_>>()), newest["items"]);
     assert_eq!(tui.items().count(), 20);
-    let older_request = load(tui.handle_key(key(KeyCode::PageUp)));
+    let older_request = load(tui.handle_key(key(KeyCode::PageUp), true));
     assert_eq!(older_request.before_cursor.as_deref(), Some(cursor));
     apply_page(&mut tui, &older_request, older.clone());
     assert_eq!(tui.next_cursor(), None);

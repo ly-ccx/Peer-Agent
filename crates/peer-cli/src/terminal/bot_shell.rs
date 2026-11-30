@@ -2695,7 +2695,11 @@ impl<'a> BotShellState<'a> {
                             self.host.close();
                             return Ok(ShellOutcome::Quit);
                         } else if matches!(self.screen, BotScreen::TaskDetail { .. })
-                            && self.coordination.handle_key(&self.home, key)
+                            && self.coordination.handle_key(
+                                &self.home,
+                                key,
+                                self.composer.draft().is_empty(),
+                            )
                         {
                             dirty = true;
                         } else {

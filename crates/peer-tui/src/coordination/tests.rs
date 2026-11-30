@@ -5,7 +5,7 @@ use std::fmt::Write;
 type State = CoordinationState<&'static str, &'static str>;
 
 fn key(state: &mut State, key: KeyCode) -> CoordinationInput {
-    state.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+    state.handle_key(KeyEvent::new(key, KeyModifiers::NONE), true)
 }
 
 fn load(input: CoordinationInput) -> CoordinationRequest {
@@ -186,7 +186,7 @@ fn latest_updates_keep_the_loaded_watermark_and_the_reading_position() {
         state.items().copied().collect::<Vec<_>>(),
         ["second", "[Content unavailable]"]
     );
-    assert!(render(&state).contains("[r] Load latest"));
+    assert!(render(&state).contains("[Ctrl+R] Load latest"));
 }
 
 #[test]
@@ -252,11 +252,84 @@ fn invalid_cursor_clears_cached_content_and_retries_latest() {
     ));
     let error = render(&state);
     assert!(error.contains("Cursor expired."));
-    assert!(error.contains("[r] Retry"));
+    assert!(error.contains("[Ctrl+R] Retry"));
     assert!(!error.contains("formerly visible"));
-    let retry = load(key(&mut state, KeyCode::Char('r')));
+    let retry = load(state.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        true,
+    ));
     assert_eq!(retry.load, CoordinationLoad::Latest);
     assert!(retry.before_cursor.is_none());
     respond(&mut state, &retry, &[(2, "[Content erased]")], 2, None);
     assert!(render(&state).contains("[Content erased]"));
+}
+
+#[test]
+fn coordination_shortcuts_leave_typed_text_and_draft_navigation_to_the_composer() {
+    let mut state = State::default();
+    state.select("workspace", "a");
+    let latest = load(key(&mut state, KeyCode::F(5)));
+    respond(&mut state, &latest, &[(2, "second")], 2, Some("older"));
+    let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+    let reload = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(state.handle_key(r, true), CoordinationInput::Ignored);
+    assert_eq!(state.handle_key(r, false), CoordinationInput::Ignored);
+    assert_eq!(state.handle_key(reload, false), CoordinationInput::Ignored);
+    for code in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Home,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+    ] {
+        assert_eq!(
+            state.handle_key(KeyEvent::new(code, KeyModifiers::NONE), false),
+            CoordinationInput::Ignored
+        );
+    }
+    assert_eq!(
+        load(state.handle_key(reload, true)).load,
+        CoordinationLoad::Latest
+    );
+}
+
+#[test]
+fn failed_scope_validation_clears_decisions_in_both_disclosure_states() {
+    for expanded in [false, true] {
+        let mut state = State::default();
+        let mut request = state.select("workspace", "a").unwrap();
+        if expanded {
+            request = load(key(&mut state, KeyCode::F(5)));
+        }
+        let page = expanded.then(|| {
+            Ok(CoordinationPage {
+                items: vec![("1".into(), "prior record")],
+                next_cursor: None,
+                high_watermark: "1".into(),
+            })
+        });
+        assert!(state.apply(
+            &request,
+            CoordinationResponse {
+                page,
+                decision: Ok(Some("formerly open decision")),
+            }
+        ));
+        assert!(render(&state).contains("formerly open decision"));
+        let refresh = state.refresh().unwrap();
+        assert!(state.apply(
+            &refresh,
+            CoordinationResponse {
+                page: None,
+                decision: Err("out_of_scope".into()),
+            }
+        ));
+        assert!(state.decision().is_none());
+        assert_eq!(state.items().count(), 0);
+        let screen = render(&state);
+        assert!(!screen.contains("formerly open decision"));
+        assert!(!screen.contains("prior record"));
+        assert_eq!(screen.contains("[Ctrl+R] Retry"), expanded);
+        assert_eq!(state.is_expanded(), expanded);
+    }
 }
