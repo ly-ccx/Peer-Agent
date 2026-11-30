@@ -188,6 +188,10 @@ pub struct CoordinationExchangeItem {
     pub artifact_refs: Vec<CoordinationArtifactRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure_generation: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

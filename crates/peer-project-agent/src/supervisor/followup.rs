@@ -443,6 +443,7 @@ impl SessionSupervisor {
             },
             None,
             Some(attachments),
+            None,
         )?;
         self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
         Ok(outcome(

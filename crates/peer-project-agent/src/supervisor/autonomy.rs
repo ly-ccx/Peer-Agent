@@ -237,7 +237,7 @@ impl SessionSupervisor {
             isolation: origin["isolation"].as_str().unwrap_or(isolation).to_owned(),
             worker_model_selection: origin["modelSelection"]["worker"].clone(),
         };
-        let summary = self.spawn_session_impl(req, Some((count, &old)), None)?;
+        let summary = self.spawn_session_impl(req, Some((count, &old)), None, None)?;
         Ok((summary, count))
     }
 

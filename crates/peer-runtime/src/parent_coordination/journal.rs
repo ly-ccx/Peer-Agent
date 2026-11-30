@@ -38,6 +38,38 @@ impl Binding {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum DispatchSource {
+    Notice(String),
+    Request(String),
+}
+
+impl DispatchSource {
+    pub fn identity(&self) -> (&str, &str, &str) {
+        match self {
+            Self::Notice(id) => ("agentMessages", "noticeId", id),
+            Self::Request(id) => ("agentRequests", "requestId", id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeGate {
+    pub gate_id: String,
+    pub gate_kind: NativeGateKind,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeGateKind {
+    Approval,
+    WaitingUser,
+    UnknownOutcome,
+    BudgetExhausted,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Command {
@@ -56,6 +88,10 @@ pub enum Command {
     },
     Escalate {
         input: EscalateWorkerQuestion,
+    },
+    LinkNativeGate {
+        input: EscalateWorkerQuestion,
+        gate: NativeGate,
     },
     UserDecision {
         input: SubmitCoordinationDecision,
@@ -77,6 +113,11 @@ pub enum Command {
         steer_seq: u64,
         message_id: String,
         text: String,
+    },
+    RecordDispatch {
+        source: DispatchSource,
+        helper_session_id: String,
+        summary: String,
     },
     RecoverWake {
         request_id: String,
@@ -207,6 +248,8 @@ impl Transaction {
             options: vec![],
             artifact_refs: vec![],
             disposition: None,
+            erased: None,
+            erasure_generation: None,
         };
         let mut item = json!(item);
         item.as_object_mut()
@@ -284,6 +327,14 @@ impl Transaction {
         if super::coordination_payload_sensitive(&json!(self)) {
             return Err(super::SENSITIVE);
         }
+        if state["parentCoordination"]["erasedSessions"][&self.binding.session_id].is_string() {
+            if matches!(self.command, Command::RecoverWake { .. }) {
+                return Ok(Value::Null);
+            }
+            if !matches!(self.command, Command::Close { .. } | Command::Cancel { .. }) {
+                return Err("coordination_payload_erased");
+            }
+        }
         match &self.command {
             Command::Notice { call_id, payload } => self.notice(state, call_id, payload),
             Command::Question {
@@ -302,7 +353,8 @@ impl Transaction {
                 *max_rounds,
                 *answer_observed_without_progress,
             ),
-            Command::Escalate { input } => self.escalate(state, input),
+            Command::Escalate { input } => self.escalate(state, input, None),
+            Command::LinkNativeGate { input, gate } => self.escalate(state, input, Some(gate)),
             Command::UserDecision { input } => self.decision(state, input),
             Command::Answer {
                 request_id,
@@ -428,6 +480,42 @@ impl Transaction {
                     CoordinationActorRole::Parent,
                     &item_id,
                     json!({"relatedItemIds":[message_id], "summary":text, "disposition":"queued"}),
+                )?;
+                Ok(state["parentCoordination"]["items"][&seq].clone())
+            }
+            Command::RecordDispatch {
+                source,
+                helper_session_id,
+                summary,
+            } => {
+                let (bucket, field, source_id) = source.identity();
+                let row = &state[bucket][source_id];
+                if row["binding"] != json!(self.binding) || row[field] != source_id {
+                    return Err("out_of_scope");
+                }
+                let helper_session_id = super::coordination_text(helper_session_id, 160, true)?;
+                if helper_session_id == self.binding.session_id {
+                    return Err("tool_arguments_invalid");
+                }
+                let summary = super::coordination_text(summary, 300, true)?;
+                let item_id = format!("dispatch-{}", digest(&json!([source, helper_session_id])));
+                if let Some(existing) = object_members(&state["parentCoordination"]["items"])
+                    .find(|item| item["itemId"] == item_id)
+                {
+                    return if existing["summary"] == summary {
+                        Ok(existing.clone())
+                    } else {
+                        Err(CONFLICT)
+                    };
+                }
+                let mut fields = json!({"relatedItemIds":[source_id,helper_session_id],"summary":summary,"disposition":"admitted"});
+                fields[field] = json!(source_id);
+                let seq = self.append_log(
+                    state,
+                    CoordinationExchangeKind::ParentDispatch,
+                    CoordinationActorRole::Parent,
+                    &item_id,
+                    fields,
                 )?;
                 Ok(state["parentCoordination"]["items"][&seq].clone())
             }
@@ -686,6 +774,7 @@ impl Transaction {
         &self,
         state: &mut Value,
         input: &EscalateWorkerQuestion,
+        gate: Option<&NativeGate>,
     ) -> Result<Value, &'static str> {
         let rationale = super::coordination_text(&input.parent_rationale, 1000, false)?;
         let (id, mut row, source) = match (&input.request_id, &input.source_notice_id) {
@@ -758,6 +847,31 @@ impl Transaction {
             .as_u64()
             .and_then(|r| r.checked_add(1))
             .ok_or(STALE)?;
+        if let Some(gate) = gate {
+            let gate_id = super::coordination_text(&gate.gate_id, 200, true)?;
+            if row["linkedNativeGate"] == json!(gate) {
+                return Ok(row);
+            }
+            row["linkedNativeGate"] = json!(gate);
+            row["revision"] = json!(revision);
+            row["decisionCard"] = Value::Null;
+            row["workerDisposition"] = Value::Null;
+            if let Some(source) = source {
+                row["sourceNoticeId"] = json!(source);
+            }
+            let seq = self.append_log(state, CoordinationExchangeKind::Escalated, CoordinationActorRole::Parent,
+                &format!("{id}-native-gate-{revision}"), json!({"requestId":id,"noticeId":row["sourceNoticeId"],
+                  "relatedItemIds":[id,gate_id],"summary":"This decision is covered by an open native gate.","disposition":"covered_by_native_gate"}))?;
+            if row["seq"].is_null() {
+                row["seq"] = json!(seq);
+            }
+            state["agentRequests"][&id] = row.clone();
+            clear_request_wakes(state, &id);
+            return Ok(row);
+        }
+        if let Some(row) = row.as_object_mut() {
+            row.remove("linkedNativeGate");
+        }
         row["responder"] = json!("user");
         row["revision"] = json!(revision);
         row["escalatedAt"] = json!(self.at);

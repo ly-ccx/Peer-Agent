@@ -2182,6 +2182,9 @@ impl ProjectAgentRunner {
         }
         let is_preempted = || preempted.is_some_and(|flag| flag.load(Ordering::SeqCst));
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+        let trace_generation = self
+            .supervisor
+            .coordination_trace_generation(opts.workspace_id);
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let provider_scope = format!("provider:{}", model.provider());
@@ -4141,17 +4144,39 @@ impl ProjectAgentRunner {
             "wakeBudgetExhausted": opts.kind == "wake" && budget_exhausted,
             "wakeWrapUpAttempted": wake_synthesis && needs_synthesis,
         });
-        let trace_offloaded = write_agent_turn_trace(
-            &self.data_home,
-            opts.workspace_id,
-            &turn_id,
-            &rounds_record,
-            &public_updates,
-            &diagnostic_timing,
-            provider_checkpoint
-                .as_ref()
-                .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
-        );
+        let coordination_sources: Vec<_> = opts
+            .wake_events
+            .iter()
+            .filter(|event| event["coordinationWakeId"].is_string())
+            .filter_map(wake_event_session_id)
+            .collect();
+        if !coordination_sources.is_empty() {
+            diagnostic_timing["coordinationSessionIds"] = json!(coordination_sources);
+        }
+        let trace_offloaded = self
+            .supervisor
+            .persist_coordination_trace(opts.workspace_id, trace_generation.as_deref(), || {
+                write_agent_turn_trace(
+                    &self.data_home,
+                    opts.workspace_id,
+                    &turn_id,
+                    &rounds_record,
+                    &public_updates,
+                    &diagnostic_timing,
+                    provider_checkpoint
+                        .as_ref()
+                        .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
+                )
+            })
+            .unwrap_or_else(|| {
+                rounds_record.clear();
+                public_updates.clear();
+                false
+            });
+        if !trace_offloaded && !coordination_sources.is_empty() {
+            rounds_record.clear();
+            public_updates.clear();
+        }
         if outcome_label == "yielded" && !trace_offloaded {
             final_end =
                 self.record_turn_failure(&failure_ctx, "yield_checkpoint_write_failed", cancel);

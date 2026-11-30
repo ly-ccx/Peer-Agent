@@ -371,6 +371,35 @@ fn sync_read_model_index(
     Ok(())
 }
 
+fn clear_retired_coordination_models(dir: &std::path::Path) -> Result<(), ProjectError> {
+    let error = |err: std::io::Error| {
+        ProjectError::new("coordination_erasure_cleanup_failed", err.to_string())
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            return Err(ProjectError::code("coordination_erasure_path_invalid"));
+        }
+        Ok(_) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(error(err)),
+    }
+    for entry in fs::read_dir(dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("coordination-")
+            && (name.contains(".sqlite") || name.starts_with("coordination-current.json"))
+        {
+            fs::remove_file(entry.path()).map_err(error)?;
+        }
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(error)?;
+    Ok(())
+}
+
 fn append_and_sync(
     store: &mut CoordinationStore,
     snap: &CoordinationSnapshot,
@@ -595,6 +624,100 @@ impl CoordinationHub {
             .get_mut(workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
         Self::ensure_prepared_locked(store)
+    }
+
+    pub(crate) fn erase_parent_coordination(
+        &self,
+        workspace: &str,
+        selected: Option<(&[String], bool)>,
+        cleanup: impl FnOnce(
+            &std::path::Path,
+            &[String],
+            &CoordinationSnapshot,
+        ) -> Result<(), ProjectError>,
+    ) -> Result<Option<String>, ProjectError> {
+        use peer_runtime::parent_coordination::erasure::redact_coordination_state;
+        let mut guard = self
+            .stores
+            .lock()
+            .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+        let store = guard
+            .get_mut(workspace)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        if store.pending_erasure().map_err(map_coord_err)?.is_none() {
+            let Some((plan_sessions, all_sessions)) = selected else {
+                return Ok(None);
+            };
+            let previous = Self::ensure_prepared_locked(store)?;
+            let mut sessions: Vec<_> = plan_sessions.to_vec();
+            if all_sessions {
+                for bucket in ["agentMessages", "agentRequests"] {
+                    sessions.extend(
+                        previous.state[bucket]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|rows| rows.values())
+                            .filter_map(|row| {
+                                row["sessionId"]
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned)
+                            }),
+                    );
+                }
+                sessions.sort_unstable();
+                sessions.dedup();
+            }
+            if sessions.is_empty() {
+                return Ok(None);
+            }
+            if sessions
+                .iter()
+                .all(|id| previous.state["parentCoordination"]["erasedSessions"][id].is_string())
+            {
+                return Ok(Some(previous.generation));
+            }
+            store
+                .stage_erasure(
+                    &sessions,
+                    &NativeCoordinationReducer,
+                    |state, generation| redact_coordination_state(state, &sessions, generation),
+                )
+                .map_err(map_coord_err)?;
+        }
+        let intent = store
+            .pending_erasure()
+            .map_err(map_coord_err)?
+            .ok_or_else(|| ProjectError::code("coordination_erasure_intent_missing"))?;
+        let sessions: Vec<String> = serde_json::from_value(intent["sessionIds"].clone())
+            .map_err(|_| ProjectError::code("coordination_erasure_intent_invalid"))?;
+        let snapshot = store
+            .publish_erasure(&NativeCoordinationReducer)
+            .map_err(map_coord_err)?;
+        let directory = store
+            .lease()
+            .workspace_dir()
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        let check_lease = || {
+            if store.lease().holds()? {
+                Ok(())
+            } else {
+                Err(ProjectError::code("LEASE_REQUIRED"))
+            }
+        };
+        check_lease()?;
+        cleanup(directory, &sessions, &snapshot)?;
+        check_lease()?;
+        clear_retired_coordination_models(&directory.join(".read-models"))?;
+        sync_read_model_index(store, &snapshot)?;
+        store
+            .finish_erasure(&snapshot.generation)
+            .map_err(map_coord_err)?;
+        self.parent_protocol
+            .lock()
+            .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?
+            .insert(workspace.to_owned());
+        Ok(Some(snapshot.generation))
     }
 
     pub fn append_event(

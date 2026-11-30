@@ -10971,7 +10971,7 @@ fn adr143_page(
 }
 
 #[tokio::test]
-async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer() {
+async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
@@ -10981,6 +10981,17 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer() {
     let parent = profile.agent_conversation_id.unwrap();
     host.ensure_lease(&workspace).unwrap();
     let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
+    let visible_messages = || {
+        host.conversations()
+            .read_committed(&parent, None, 8 * 1024 * 1024)
+            .unwrap()
+            .history
+            .messages
+            .into_iter()
+            .filter(peer_project_agent::is_visible_bot_message)
+            .collect::<Vec<_>>()
+    };
+    let before = visible_messages();
     host.supervisor().promote_queued(&workspace, true).unwrap();
 
     let reached_boundary = Arc::new(tokio::sync::Notify::new());
@@ -11017,6 +11028,8 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer() {
         }),
     ]);
     let target = session.session_id.clone();
+    let notice_id = Arc::new(Mutex::new(String::new()));
+    let dispatch_source = Arc::clone(&notice_id);
     let bot = start_mock_server(vec![
         Box::new(|req| {
             assert!(req["messages"].to_string().contains("<worker_notice>"));
@@ -11031,8 +11044,29 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer() {
                 }),
             )
         }),
-        Box::new(|req| {
+        Box::new(move |req| {
             assert!(latest_autonomy_tool_result(req).contains(r#""ok":true"#));
+            assert!(tool_names_from_request(req).contains(&"spawn_session".to_owned()));
+            sse_tool_call(
+                "forged-helper",
+                "spawn_session",
+                &json!({"relatedNoticeId":"forged", "title":"Do not spawn", "brief":"Do not run", "kind":"research", "readOnly":true,"successCriteria":[{"kind":"file-exists","description":"Readme exists","path":"readme.md"}]}),
+            )
+        }),
+        Box::new(move |req| {
+            assert!(latest_autonomy_tool_result(req).contains("out_of_scope"));
+            sse_tool_call(
+                "helper",
+                "spawn_session",
+                &json!({"relatedNoticeId":dispatch_source.lock().unwrap().as_str(), "title":"Confirm alternate readme", "brief":"Look for a second readme.", "kind":"research", "readOnly":true,"successCriteria":[{"kind":"file-exists","description":"Readme exists","path":"readme.md"}]}),
+            )
+        }),
+        Box::new(|req| {
+            assert!(
+                latest_autonomy_tool_result(req).contains(r#""ok":true"#),
+                "{}",
+                latest_autonomy_tool_result(req)
+            );
             sse_text("NO_REPLY")
         }),
     ]);
@@ -11053,6 +11087,11 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer() {
         tokio::time::timeout(Duration::from_secs(15), reached_boundary.notified())
             .await
             .unwrap();
+        *notice_id.lock().unwrap() = adr143_page(home.path(), &workspace, &session.session_id)
+            .items[0]
+            .notice_id
+            .clone()
+            .unwrap();
         let report = host
             .tick_foreground(&workspace, &bot_model, json!({}), &cancel)
             .await;
@@ -11071,6 +11110,132 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer() {
     assert_eq!(
         page.items[0].kind,
         peer_protocol::CoordinationExchangeKind::Notice
+    );
+    let dispatch = page
+        .items
+        .iter()
+        .find(|item| item.kind == peer_protocol::CoordinationExchangeKind::ParentDispatch)
+        .unwrap();
+    let source = page.items[0].notice_id.as_ref().unwrap();
+    assert_eq!(dispatch.notice_id.as_ref(), Some(source));
+    assert_eq!(dispatch.related_item_ids[0], *source);
+    assert_ne!(dispatch.related_item_ids[1], session.session_id);
+    assert_eq!(dispatch.disposition.as_deref(), Some("admitted"));
+    assert_eq!(visible_messages(), before);
+    host.close();
+}
+
+#[tokio::test]
+async fn adr143_live_permission_gate_covers_the_existing_decision_without_a_second_card() {
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
+    let (entry, profile) = host.bind_workspace(root.path(), Some("GateBot")).unwrap();
+    let workspace = entry.workspace_id;
+    let parent = profile.agent_conversation_id.unwrap();
+    host.ensure_lease(&workspace).unwrap();
+    let cancel = CancellationToken::new();
+    host.recover_workspace_barrier(&workspace, &cancel)
+        .await
+        .unwrap();
+    let source = spawn_autonomy_fixture(&host, &workspace, &parent, root.path());
+    host.supervisor().promote_queued(&workspace, true).unwrap();
+    let worker = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "permission-question",
+            "request_parent_input",
+            &json!({"question":"Can the work continue after the pending read approval?"}),
+        )
+    })]);
+    let episode = host
+        .run_promoted_session(
+            &workspace,
+            &source.session_id,
+            &mock_model(&worker.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            8,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(episode.status, "waiting_agent");
+    let request_id = adr143_page(home.path(), &workspace, &source.session_id).items[0]
+        .request_id
+        .clone()
+        .unwrap();
+    let plan = host.supervisor().read_plan(&source.plan_id).unwrap();
+    let stream = plan["delegationOrigin"]["executionGeneration"]
+        .as_str()
+        .unwrap();
+    let worker_conversation = plan["delegationOrigin"]["workerConversationId"]
+        .as_str()
+        .unwrap();
+    let approval_id = "permission-for-source";
+    host.approvals()
+        .open(
+            &peer_store::HostApproval {
+                approval_id,
+                workspace_id: Some(&workspace),
+                conversation_id: worker_conversation,
+                stream_id: stream,
+                plan_id: Some(&source.plan_id),
+                session_id: Some(&source.session_id),
+                capability_id: "local.file.read",
+                args_digest: &"a".repeat(64),
+                policy_revision: "1",
+                created_at: &peer_project_agent::now_iso(),
+                deadline_at: None,
+            },
+            None,
+        )
+        .unwrap();
+    let request = request_id.clone();
+    let bot = start_mock_server(vec![
+        Box::new(|_| {
+            sse_tool_call(
+                "open-ops",
+                "activate_skill_pack",
+                &json!({"pack":"session_ops"}),
+            )
+        }),
+        Box::new(move |_| {
+            sse_tool_call(
+                "link-permission",
+                "escalate_worker_question",
+                &json!({"requestId":request,"expectedRevision":1,"reason":"scope_or_gate_change","parentRationale":"The pending native read approval already covers this decision."}),
+            )
+        }),
+        Box::new(move |req| {
+            let output: Value = serde_json::from_str(latest_autonomy_tool_result(req)).unwrap();
+            assert_eq!(
+                output["linkedNativeGate"],
+                json!({"gateId":approval_id,"gateKind":"approval"})
+            );
+            assert!(output["decisionCard"].is_null());
+            sse_text("NO_REPLY")
+        }),
+    ]);
+    host.tick_foreground(&workspace, &mock_model(&bot.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    let state = host.coordination().read_state(&workspace).unwrap();
+    let row = &state["agentRequests"][&request_id];
+    assert_eq!(row["linkedNativeGate"]["gateId"], approval_id);
+    assert!(row["decisionCard"].is_null());
+    let projected =
+        peer_project_agent::get_session_projected(home.path(), &source.session_id, None).unwrap();
+    assert!(projected.get("coordinationDecision").is_none());
+    let page = adr143_page(home.path(), &workspace, &source.session_id);
+    assert!(page.items.iter().any(|item| item.disposition.as_deref()
+        == Some("covered_by_native_gate")
+        && item.related_item_ids == [request_id.clone(), approval_id.to_owned()]));
+    assert!(
+        host.approvals()
+            .list(Some(&workspace), None)
+            .unwrap()
+            .iter()
+            .any(|row| row["state"] == "open" && row["approvalId"] == approval_id)
     );
     host.close();
 }
@@ -11210,8 +11375,8 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
         workspace_id: workspace.clone(),
         request_id: request.clone(),
         expected_revision: 2,
-        chosen_option_id: Some("brief".into()),
-        free_text: None,
+        chosen_option_id: None,
+        free_text: Some("Recorded decision free text for erasure.".into()),
         action_kind: peer_protocol::CoordinationDecisionAction::Answer,
         actor_ref: "user:local".into(),
         input_id: "choice-1".into(),
@@ -11300,6 +11465,165 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
             peer_protocol::CoordinationExchangeKind::ParentAnswer,
         ]
     );
+    assert_adr143_erasure_and_restart(host, home.path(), &workspace, &session, &cancel).await;
+}
+
+async fn assert_adr143_erasure_and_restart(
+    host: NativeProjectHost,
+    home: &std::path::Path,
+    workspace: &str,
+    session: &peer_project_agent::WorkSessionSummary,
+    cancel: &CancellationToken,
+) {
+    use peer_runtime::parent_coordination::journal::{Binding, Command, Transaction};
+    let mut state = host.coordination().read_state(workspace).unwrap();
+    let request = adr143_page(home, workspace, &session.session_id).items[0]
+        .request_id
+        .clone()
+        .unwrap();
+    let binding: Binding =
+        serde_json::from_value(state["agentRequests"][&request]["binding"].clone()).unwrap();
+    let notice = Transaction {
+        binding,
+        at: peer_project_agent::now_iso(),
+        now_ms: 0,
+        command: Command::Notice {
+            call_id: "archived-notice".into(),
+            payload: peer_protocol::ParentNoticePayload {
+                kind: peer_protocol::ParentNoticeKind::AdvisoryBlocker,
+                summary: "Managed notice body to erase.".into(),
+                detail: Some("Managed notice details to erase.".into()),
+                needs_parent_action: false,
+                options: vec![],
+                artifact_refs: vec![],
+            },
+        },
+    };
+    state = host
+        .coordination()
+        .append_event(workspace, notice.event())
+        .unwrap()
+        .state;
+    let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
+    plan["delegationOrigin"]["agentWaitQuestion"] = json!("Which output style should I use?");
+    host.supervisor().save_plan_json(&plan).unwrap();
+    let wsdir = home.join("project-runtime").join(workspace);
+    let ledger = wsdir.join("coordination-v2");
+    let segments = ledger.join("segments");
+    let first = segments.join("000000000001.jsonl");
+    let original = fs::read(&first).unwrap();
+    let boundary = original.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    assert!(boundary < original.len());
+    fs::write(&first, &original[..boundary]).unwrap();
+    fs::write(segments.join("000000000002.jsonl"), &original[boundary..]).unwrap();
+    fs::create_dir_all(ledger.join("snapshots")).unwrap();
+    fs::write(ledger.join("snapshots/previous.json"), state.to_string()).unwrap();
+    fs::create_dir_all(ledger.join("backups")).unwrap();
+    fs::write(ledger.join("backups/previous.jsonl"), &original).unwrap();
+    let archive = wsdir.join(".coordination-recovery/fixture");
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(archive.join("moved-v2.jsonl"), &original).unwrap();
+    fs::write(archive.join("snapshot.json"), state.to_string()).unwrap();
+    let temporary_failure = archive.join("interrupted.json");
+    fs::write(&temporary_failure, "{").unwrap();
+    let mut query = peer_protocol::CoordinationLogQuery {
+        workspace_id: workspace.to_owned(),
+        session_id: Some(session.session_id.clone()),
+        follow_up_epoch: None,
+        matter_id: None,
+        before_cursor: None,
+        limit: Some(1),
+    };
+    query.before_cursor = peer_project_agent::coordination_log(home, &query)
+        .unwrap()
+        .next_cursor;
+    assert!(query.before_cursor.is_some());
+    assert_eq!(
+        host.supervisor()
+            .erase_parent_coordination(workspace, Some(&session.session_id))
+            .unwrap_err()
+            .code,
+        "coordination_erasure_archive_invalid"
+    );
+    assert_eq!(
+        peer_project_agent::coordination_log(home, &query)
+            .unwrap_err()
+            .code,
+        "coordination_read_recovering"
+    );
+    assert!(
+        wsdir
+            .join(peer_store::CoordinationStore::ERASURE_INTENT)
+            .is_file()
+    );
+    fs::remove_file(temporary_failure).unwrap();
+    host.close();
+    let host = NativeProjectHost::new(home, "test", Some(2)).unwrap();
+    host.ensure_lease(workspace).unwrap();
+    host.recover_workspace_barrier(workspace, cancel)
+        .await
+        .unwrap();
+    assert!(
+        !wsdir
+            .join(peer_store::CoordinationStore::ERASURE_INTENT)
+            .exists()
+    );
+    assert_eq!(
+        peer_project_agent::coordination_log(home, &query)
+            .unwrap_err()
+            .code,
+        "coordination_cursor_invalid"
+    );
+    let page = adr143_page(home, workspace, &session.session_id);
+    assert!(
+        page.items
+            .iter()
+            .all(|item| item.summary == "[Content erased]" && item.erased == Some(true))
+    );
+    assert!(
+        page.items
+            .iter()
+            .any(|item| item.request_id.as_deref() == Some(&request))
+    );
+    let state = host.coordination().read_state(workspace).unwrap();
+    assert_eq!(
+        state["agentRequests"][&request]["status"],
+        "answered_by_user"
+    );
+    assert!(state["agentRequests"][&request]["consumedAt"].is_string());
+    assert!(
+        peer_project_agent::get_session_projected(home, &session.session_id, None)
+            .unwrap()
+            .get("coordinationDecision")
+            .is_none()
+    );
+    fn scan(path: &std::path::Path, needles: &[&str]) {
+        if path.is_dir() {
+            for file in fs::read_dir(path).unwrap() {
+                scan(&file.unwrap().path(), needles);
+            }
+        } else {
+            let bytes = fs::read(path).unwrap();
+            for needle in needles {
+                assert!(
+                    !bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes()),
+                    "{needle:?} persisted in {path:?}"
+                );
+            }
+        }
+    }
+    let needles = [
+        "Managed notice body to erase.",
+        "Managed notice details to erase.",
+        "Which output style should I use?",
+        "The input leaves output style open.",
+        "Use the brief output.",
+        "Recorded decision free text for erasure.",
+    ];
+    scan(&wsdir, &needles);
+    scan(&home.join("goal-plans"), &needles);
     host.close();
 }
 

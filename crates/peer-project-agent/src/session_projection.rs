@@ -1793,6 +1793,8 @@ fn project_session_value(
         && let Some(row) = coordination_request
         && row["status"] == "open"
         && row["responder"] == "user"
+        && row["decisionCard"].is_object()
+        && row["linkedNativeGate"].is_null()
         && !peer_runtime::parent_coordination::coordination_payload_sensitive(&row["decisionCard"])
     {
         session.insert("coordinationDecision".into(), row["decisionCard"].clone());
@@ -2029,6 +2031,9 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
 
     let mut matched = Vec::new();
     for (summary, plan) in pairs {
+        if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id) {
+            continue;
+        }
         if query.work_id.is_some() || sid_set.is_some() {
             let wid_match = query
                 .work_id
@@ -2160,7 +2165,12 @@ pub fn get_session_projected(
     let supervisor = SessionSupervisor::new(data_home, None);
     let all_summaries = supervisor.all_delegated_summaries();
     let pairs = supervisor.list_delegated_plans(None);
-    let (summary, plan) = pairs.into_iter().find(|(s, _)| s.session_id == trimmed)?;
+    let (summary, _) = pairs.into_iter().find(|(s, _)| s.session_id == trimmed)?;
+    if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id) {
+        return None;
+    }
+    let generation = supervisor.coordination_trace_generation(&summary.workspace_id);
+    let plan = supervisor.read_plan(&summary.plan_id).ok()?;
 
     let bucket_list: &[&str] = if detail == Some("report") {
         &REPORT_EXTRA_BUCKETS
@@ -2179,6 +2189,11 @@ pub fn get_session_projected(
         &child_msgs,
         &mut parent_anchors,
     );
+    if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id)
+        || generation != supervisor.coordination_trace_generation(&summary.workspace_id)
+    {
+        return None;
+    }
 
     if let Some(worker_cid) = opt_str(&plan["delegationOrigin"]["workerConversationId"])
         && let Ok(Some(working_plan)) =

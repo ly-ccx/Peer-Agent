@@ -40,6 +40,8 @@ export interface CoordinationExchangeItem {
   options?: CoordinationOption[]
   artifactRefs?: CoordinationArtifactRef[]
   disposition?: string
+  erased?: boolean
+  erasureGeneration?: string
 }
 
 export type CoordinationLogQuery = {

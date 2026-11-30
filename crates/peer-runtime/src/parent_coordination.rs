@@ -7,6 +7,7 @@ use peer_store::{EvidenceIndexStore, memory_markdown::legacy_memory_secret_reaso
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
+pub mod erasure;
 pub mod journal;
 
 pub const SENSITIVE: &str = "coordination_sensitive_payload";

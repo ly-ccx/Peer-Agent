@@ -3447,9 +3447,12 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
 #[tokio::test]
 async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
     use peer_protocol::{
-        CoordinationEscalationReason, EscalateWorkerQuestion, ParentQuestionPayload,
+        CoordinationEscalationReason, EscalateWorkerQuestion, ParentNoticeKind,
+        ParentNoticePayload, ParentQuestionPayload,
     };
-    use peer_runtime::parent_coordination::journal::{Binding, Command, Transaction};
+    use peer_runtime::parent_coordination::journal::{
+        Binding, Command, DispatchSource, Transaction,
+    };
 
     let fixture = TempDir::new().unwrap();
     let home = fixture.path().join("home");
@@ -3506,6 +3509,42 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
         now_ms: now_ms(),
         command,
     };
+    let admitted = host
+        .coordination()
+        .append_event(
+            &workspace,
+            transaction(Command::Notice {
+                call_id: "notice-for-rpc".into(),
+                payload: ParentNoticePayload {
+                    kind: ParentNoticeKind::AdvisoryBlocker,
+                    summary: "Check a second source.".into(),
+                    detail: None,
+                    needs_parent_action: true,
+                    options: vec![],
+                    artifact_refs: vec![],
+                },
+            })
+            .event(),
+        )
+        .unwrap();
+    let notice_id = admitted.state["agentMessages"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    host.coordination()
+        .append_event(
+            &workspace,
+            transaction(Command::RecordDispatch {
+                source: DispatchSource::Notice(notice_id.clone()),
+                helper_session_id: "helper-rpc".into(),
+                summary: "Confirm source".into(),
+            })
+            .event(),
+        )
+        .unwrap();
     let question:ParentQuestionPayload = serde_json::from_value(json!({
         "question":"Output format?","options":[{"id":"brief","label":"Brief","summary":"One paragraph"}]
     })).unwrap();
@@ -3560,8 +3599,8 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
             }),
         )
         .await;
-    assert_eq!(latest["highWatermark"], "2");
-    assert_eq!(latest["items"][0]["seq"], "2");
+    assert_eq!(latest["highWatermark"], "4");
+    assert_eq!(latest["items"][0]["seq"], "4");
     let cursor = latest["nextCursor"].as_str().unwrap();
     let older = client
         .call(
@@ -3571,9 +3610,18 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
             }),
         )
         .await;
-    assert_eq!(older["highWatermark"], "2");
-    assert_eq!(older["items"][0]["seq"], "1");
-    assert!(older["nextCursor"].is_null());
+    assert_eq!(older["highWatermark"], "4");
+    assert_eq!(older["items"][0]["seq"], "3");
+    let dispatch_page = client.call("project.session.coordination_log", json!({
+        "workspaceId":workspace,"sessionId":session,"limit":2,"beforeCursor":older["nextCursor"]
+    })).await;
+    assert!(dispatch_page["nextCursor"].is_null());
+    assert_eq!(dispatch_page["items"][0]["kind"], "notice");
+    assert_eq!(dispatch_page["items"][1]["kind"], "parent_dispatch");
+    assert_eq!(
+        dispatch_page["items"][1]["relatedItemIds"],
+        json!([notice_id, "helper-rpc"])
+    );
     for (params, code) in [
         (
             json!({"workspaceId":workspace,"sessionId":session,"beforeCursor":format!("{cursor}broken")}),
@@ -3623,7 +3671,7 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
             json!({"workspaceId":workspace,"sessionId":session}),
         )
         .await;
-    assert_eq!(latest["highWatermark"], "3");
-    assert_eq!(latest["items"][2]["kind"], "user_decision");
+    assert_eq!(latest["highWatermark"], "5");
+    assert_eq!(latest["items"][4]["kind"], "user_decision");
     client.shutdown(handle).await;
 }

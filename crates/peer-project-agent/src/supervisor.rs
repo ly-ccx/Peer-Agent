@@ -59,6 +59,7 @@ use std::{
 
 mod approval_recovery;
 pub(crate) mod autonomy;
+mod coordination_erasure;
 mod followup;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
@@ -1566,9 +1567,23 @@ impl SessionSupervisor {
         let plan = if plan["delegationOrigin"].is_object() {
             let previous = self.read_plan(plan_id).unwrap_or(Value::Null);
             let times = session_execution_times(plan, &previous, &now_iso());
-            if times.as_object().is_some_and(|fields| !fields.is_empty()) {
+            let has_times = times.as_object().is_some_and(|fields| !fields.is_empty());
+            let erased = &previous["delegationOrigin"]["coordinationErasureGeneration"];
+            if has_times || erased.is_string() {
                 timed_plan = plan.clone();
-                timed_plan["sessionExecution"] = times;
+                if has_times {
+                    timed_plan["sessionExecution"] = times;
+                }
+                if erased.is_string() {
+                    let origin = &mut timed_plan["delegationOrigin"];
+                    if !origin["coordinationErasureGeneration"].is_string() {
+                        origin["coordinationErasureGeneration"] = erased.clone();
+                    }
+                    if origin["agentWaitQuestion"].is_string() {
+                        origin["agentWaitQuestion"] =
+                            json!(peer_runtime::parent_coordination::erasure::ERASED_BODY);
+                    }
+                }
                 &timed_plan
             } else {
                 plan
@@ -2118,7 +2133,7 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None)
+        self.spawn_session_impl(req, None, None, None)
     }
 
     fn spawn_session_impl(
@@ -2126,6 +2141,7 @@ impl SessionSupervisor {
         req: SpawnSessionRequest,
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
+        dispatch: Option<parent_coordination::ParentDispatch>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
             return Err(ProjectError::new(
@@ -2331,6 +2347,16 @@ impl SessionSupervisor {
             "parentCoordinationMaxRounds": self.parent_question_round_limit(&req.workspace_id),
             "modelSelection": model_selection,
         });
+        if let Some(dispatch) = dispatch.as_ref() {
+            origin["phase"] = json!("coordination_dispatch_pending");
+            origin["parentDispatch"] = json!(dispatch);
+            origin["parentConversationId"] = json!(dispatch.binding.parent_conversation_id);
+            if let Some(matter_id) = &dispatch.binding.matter_id {
+                origin["matterId"] = json!(matter_id);
+                origin["matterThreadConversationId"] =
+                    json!(dispatch.binding.target_conversation_id);
+            }
+        }
         let snapshot_admission = snapshot.and_then(|snapshot| {
             let (gate, policy) =
                 crate::memory::policy::PolicyGate::open(&self.data_home, &req.workspace_id).ok()?;
@@ -2363,7 +2389,7 @@ impl SessionSupervisor {
             origin["planApprovalId"] = json!(aid);
         }
 
-        let plan = json!({
+        let mut plan = json!({
             "planId": plan_id,
             "conversationId": session_id,
             "originWorkspacePath": req.workspace_path,
@@ -2425,6 +2451,7 @@ impl SessionSupervisor {
                 None,
             )?;
         }
+        self.finish_parent_dispatch(&mut plan)?;
 
         // A predecessor only leaves the current list after its successor is durable.
         if let Some(ref old_sid) = req.supersedes

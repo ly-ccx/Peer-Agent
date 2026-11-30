@@ -11,7 +11,11 @@ use std::{
 };
 pub(super) fn semantic_floor(entry: &Value, state: &Value) -> u64 {
     let kind = entry["kind"].as_str().unwrap_or("");
-    if kind == "worker_parent_coordination" || state.get("parentCoordination").is_some() {
+    if matches!(
+        kind,
+        "worker_parent_coordination" | "coordination_erased_checkpoint"
+    ) || state.get("parentCoordination").is_some()
+    {
         return peer_protocol::PARENT_COORDINATION_WRITER_FLOOR;
     }
     let has_shell =

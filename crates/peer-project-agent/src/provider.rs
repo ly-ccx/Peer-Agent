@@ -185,6 +185,8 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "priority": {"type": "string", "enum": ["high", "normal", "low"]},
                         "dependsOn": {"type": "array", "items": {"type": "string"}},
                         "supersedes": {"type": "string"},
+                        "relatedNoticeId": {"type": "string", "description":"Delegate a helper for this Worker notice under its original user authorization. Supply at most one coordination source."},
+                        "relatedRequestId": {"type": "string", "description":"Delegate a helper for this open Worker question under its original user authorization."},
                         "objectiveId": {"type": "string"},
                         "isolation": {"type": "string", "enum": ["auto", "none", "worktree"]},
                         "successCriteria": {
@@ -1929,6 +1931,22 @@ fn spawn_from_args(
     supervisor: &SessionSupervisor,
     coordination: &CoordinationHub,
 ) -> Result<crate::WorkSessionSummary, CapFailure> {
+    use peer_runtime::parent_coordination::journal::DispatchSource;
+    let dispatch_source = match (args.get("relatedNoticeId"), args.get("relatedRequestId")) {
+        (None, None) => None,
+        (Some(Value::String(id)), None) if !id.is_empty() => {
+            Some(DispatchSource::Notice(id.clone()))
+        }
+        (None, Some(Value::String(id))) if !id.is_empty() => {
+            Some(DispatchSource::Request(id.clone()))
+        }
+        _ => return Err(ProjectError::code("invalid_input").into()),
+    };
+    let dispatch = dispatch_source
+        .map(|source| {
+            supervisor.prepare_parent_dispatch(&state.workspace_id, &state.conversation_id, source)
+        })
+        .transpose()?;
     let mut raw_anchors: Vec<String> = match args.get("anchorMessageIds") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr
@@ -1947,10 +1965,15 @@ fn spawn_from_args(
     {
         raw_anchors = state.current_input_anchors.clone();
     }
-    if raw_anchors.is_empty() {
+    if raw_anchors.is_empty() && dispatch.is_none() {
         return Err(ProjectError::code("invalid_anchor").into());
     }
-    let anchors = resolve_anchors_for_state(&raw_anchors, state)?;
+    let anchors = if let Some(dispatch) = dispatch.as_ref() {
+        check_quote_scope(state, &dispatch.binding.session_id)?;
+        dispatch.anchors.clone()
+    } else {
+        resolve_anchors_for_state(&raw_anchors, state)?
+    };
     let superseded_id = args["supersedes"]
         .as_str()
         .map(str::trim)
@@ -2175,29 +2198,30 @@ fn spawn_from_args(
         })
         .unwrap_or("auto")
         .to_owned();
-    let spawned = supervisor.spawn_session(
-        SpawnSessionRequest {
-            workspace_id: state.workspace_id.clone(),
-            workspace_path: state.workspace_path.clone(),
-            parent_conversation_id: state.conversation_id.clone(),
-            anchor_message_ids: anchors,
-            input_id: state.current_input_id.clone(),
-            surface: supervisor.surface_str().to_owned(),
-            title,
-            brief,
-            kind,
-            read_only,
-            required_capabilities: required_caps,
-            success_criteria: criteria,
-            priority,
-            depends_on,
-            supersedes: superseded_id.map(str::to_owned),
-            objective_id,
-            isolation,
-            worker_model_selection: state.worker_model_selection.clone(),
-        },
-        state.holds_lease,
-    )?;
+    let request = SpawnSessionRequest {
+        workspace_id: state.workspace_id.clone(),
+        workspace_path: state.workspace_path.clone(),
+        parent_conversation_id: state.conversation_id.clone(),
+        anchor_message_ids: anchors,
+        input_id: state.current_input_id.clone(),
+        surface: supervisor.surface_str().to_owned(),
+        title,
+        brief,
+        kind,
+        read_only,
+        required_capabilities: required_caps,
+        success_criteria: criteria,
+        priority,
+        depends_on,
+        supersedes: superseded_id.map(str::to_owned),
+        objective_id,
+        isolation,
+        worker_model_selection: state.worker_model_selection.clone(),
+    };
+    let spawned = match dispatch {
+        Some(dispatch) => supervisor.spawn_parent_dispatch(request, dispatch.source)?,
+        None => supervisor.spawn_session(request, state.holds_lease)?,
+    };
     state.spawned_session_ids.push(spawned.session_id.clone());
     if !state.work_id.is_empty() && coordination.holds(&state.workspace_id) {
         let _ = coordination.ensure_work(
@@ -2729,7 +2753,9 @@ fn execute_project_capability(
     }
     match capability {
         "local.delegation.spawn_session" => {
-            let (spawned, retry_count) = if state.current_input_anchors.is_empty() {
+            let related =
+                args.get("relatedNoticeId").is_some() || args.get("relatedRequestId").is_some();
+            let (spawned, retry_count) = if state.current_input_anchors.is_empty() && !related {
                 let predecessor = args["supersedes"]
                     .as_str()
                     .filter(|_| state.kind == "wake")

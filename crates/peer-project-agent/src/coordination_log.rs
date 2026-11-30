@@ -14,6 +14,22 @@ use std::{collections::HashMap, path::Path};
 const OUT_OF_SCOPE: &str = "out_of_scope";
 const CURSOR: &str = "coordination_cursor_invalid";
 
+pub(crate) fn coordination_head(home: &Path, workspace: &str) -> Option<Value> {
+    let path = home
+        .join("project-runtime")
+        .join(workspace)
+        .join("coordination-v2/head.json");
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub(crate) fn coordination_erasure_pending(home: &Path, workspace: &str) -> bool {
+    let path = home
+        .join("project-runtime")
+        .join(workspace)
+        .join(peer_store::CoordinationStore::ERASURE_INTENT);
+    !matches!(std::fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Cursor {
@@ -129,6 +145,17 @@ pub(crate) fn canonical_projection(
     ws: &str,
     buckets: &[&str],
 ) -> Result<crate::obligation::CoordinationBuckets, ProjectError> {
+    Ok(canonical_projection_with_generation(home, ws, buckets)?.0)
+}
+
+fn canonical_projection_with_generation(
+    home: &Path,
+    ws: &str,
+    buckets: &[&str],
+) -> Result<(crate::obligation::CoordinationBuckets, Option<String>), ProjectError> {
+    if coordination_erasure_pending(home, ws) {
+        return Err(ProjectError::code("coordination_read_recovering"));
+    }
     let path = home
         .join("project-runtime")
         .join(ws)
@@ -136,9 +163,10 @@ pub(crate) fn canonical_projection(
     let first = std::fs::read(&path).ok();
     let snapshot = crate::read_coordination_snapshot_readonly(home, ws, buckets)?;
     let second = std::fs::read(&path).ok();
-    if first != second {
+    if first != second || coordination_erasure_pending(home, ws) {
         return Err(ProjectError::code("coordination_read_recovering"));
     }
+    let mut generation = None;
     if let Some(head) = second {
         let head: Value = serde_json::from_slice(&head)
             .map_err(|_| ProjectError::code("coordination_read_recovering"))?;
@@ -148,8 +176,9 @@ pub(crate) fn canonical_projection(
         {
             return Err(ProjectError::code("coordination_read_recovering"));
         }
+        generation = head["generation"].as_str().map(str::to_owned);
     }
-    Ok(snapshot)
+    Ok((snapshot, generation))
 }
 
 pub(crate) fn current_request<'a>(
@@ -259,7 +288,18 @@ pub fn coordination_log(
     if plans.is_empty() {
         return Err(ProjectError::code(OUT_OF_SCOPE));
     }
-    let state = canonical_projection(home, &query.workspace_id, &["parentCoordination"])?;
+    let memory_scope = peer_protocol::memory::MemoryScopeKey::project(&query.workspace_id)
+        .map_err(|_| ProjectError::code(OUT_OF_SCOPE))?;
+    let memory_epoch = || {
+        peer_store::memory_governance::MemoryGovernance::existing_revocation_epoch(
+            home,
+            &memory_scope,
+        )
+        .map_err(|_| ProjectError::code("coordination_read_recovering"))
+    };
+    let revocation = memory_epoch()?;
+    let (state, generation) =
+        canonical_projection_with_generation(home, &query.workspace_id, &["parentCoordination"])?;
     let bucket = state
         .get("parentCoordination")
         .ok_or_else(|| ProjectError::code("coordination_read_recovering"))?;
@@ -267,14 +307,6 @@ pub fn coordination_log(
     let policy = peer_store::PolicyStore::new(home)
         .read_existing(&query.workspace_id)
         .ok();
-    let generation = std::fs::read(
-        home.join("project-runtime")
-            .join(&query.workspace_id)
-            .join("coordination-v2/head.json"),
-    )
-    .ok()
-    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-    .and_then(|head| head["generation"].as_str().map(str::to_owned));
     let scope = digest(&json!([
         query.workspace_id,
         parent,
@@ -282,6 +314,7 @@ pub fn coordination_log(
         query.matter_id,
         query.follow_up_epoch,
         generation,
+        revocation,
         policy.map(|p| p.revision),
     ]));
     let cursor = query
@@ -337,6 +370,14 @@ pub fn coordination_log(
             retain_refs(home, plan, &mut item.artifact_refs);
         }
         items.push(item);
+    }
+    if revocation != memory_epoch()?
+        || coordination_erasure_pending(home, &query.workspace_id)
+        || generation
+            != coordination_head(home, &query.workspace_id)
+                .and_then(|head| head["generation"].as_str().map(str::to_owned))
+    {
+        return Err(ProjectError::code("coordination_read_recovering"));
     }
     Ok(CoordinationLogPage {
         items,

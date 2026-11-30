@@ -2122,6 +2122,7 @@ impl NativeProjectHost {
                     Box::pin(async move {
                         match phase {
                             "lease" => {
+                                self.supervisor.resume_parent_erasure(workspace_id)?;
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
                             "inputs" => {

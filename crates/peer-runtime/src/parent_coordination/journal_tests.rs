@@ -89,6 +89,89 @@ fn group(state: &Value) -> (&str, &Value) {
     (key, value)
 }
 
+#[test]
+fn auxiliary_dispatch_replays_and_is_bound_to_the_source() {
+    let mut state = json!({});
+    let source = notice("for-helper", ParentNoticeKind::AdvisoryBlocker, 0)
+        .apply(&mut state)
+        .unwrap()["noticeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dispatch = |summary: &str| {
+        txn(
+            Command::RecordDispatch {
+                source: DispatchSource::Notice(source.clone()),
+                helper_session_id: "helper".into(),
+                summary: summary.into(),
+            },
+            1,
+        )
+    };
+    let first = dispatch("A focused helper").apply(&mut state).unwrap();
+    assert_eq!(first["relatedItemIds"], json!([source, "helper"]));
+    assert_eq!(first["disposition"], "admitted");
+    let saved = state.clone();
+    assert_eq!(
+        dispatch("A focused helper").apply(&mut state).unwrap(),
+        first
+    );
+    assert_eq!(
+        dispatch("Different helper title").apply(&mut state),
+        Err("coordination_operation_conflict")
+    );
+    let mut unrelated = dispatch("A focused helper");
+    unrelated.binding.parent_conversation_id = "other-parent".into();
+    assert_eq!(unrelated.apply(&mut state), Err("out_of_scope"));
+    assert_eq!(state, saved);
+}
+
+#[test]
+fn covering_native_gate_preserves_request_identity_without_a_card() {
+    let mut state = json!({});
+    let row = question("ask", "A decision", 6, false)
+        .apply(&mut state)
+        .unwrap();
+    let mut input = match escalation(&row, CoordinationEscalationReason::ProductAmbiguity) {
+        Command::Escalate { input } => input,
+        _ => unreachable!(),
+    };
+    let gate = NativeGate {
+        gate_id: "approval-1".into(),
+        gate_kind: NativeGateKind::Approval,
+    };
+    let linked = txn(
+        Command::LinkNativeGate {
+            input: input.clone(),
+            gate: gate.clone(),
+        },
+        2,
+    )
+    .apply(&mut state)
+    .unwrap();
+    assert_eq!(linked["linkedNativeGate"], json!(gate));
+    assert_eq!(linked["requestId"], row["requestId"]);
+    assert_eq!(linked["responder"], "parent");
+    assert!(linked["decisionCard"].is_null());
+    assert_eq!(
+        state["parentCoordination"]["items"]["2"]["relatedItemIds"],
+        json!([row["requestId"], "approval-1"])
+    );
+    assert_eq!(
+        state["parentCoordination"]["items"]["2"]["disposition"],
+        "covered_by_native_gate"
+    );
+    input.expected_revision = 2;
+    let saved = state.clone();
+    assert_eq!(
+        txn(Command::LinkNativeGate { input, gate }, 3)
+            .apply(&mut state)
+            .unwrap(),
+        linked
+    );
+    assert_eq!(state, saved);
+}
+
 fn admit(state: &mut Value, at: i64) -> Result<Value, &'static str> {
     let (id, wake) = group(state);
     txn(

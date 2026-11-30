@@ -9,11 +9,21 @@ use peer_runtime::{
     capability::CapabilityError,
     parent_coordination::{
         coordination_text,
-        journal::{Binding, Command, Transaction},
+        journal::{Binding, Command, DispatchSource, NativeGate, NativeGateKind, Transaction},
         validate_coordination_artifact, validate_parent_question,
     },
     providers::ProviderCall,
 };
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct ParentDispatch {
+    pub(crate) source: DispatchSource,
+    pub(crate) binding: Binding,
+    #[serde(skip)]
+    pub(crate) anchors: Vec<String>,
+    #[serde(skip)]
+    pub(crate) input_id: String,
+}
 
 pub(super) struct WorkerCoordination {
     hub: Arc<CoordinationHub>,
@@ -190,6 +200,120 @@ impl AnswerIdentity<'_> {
 }
 
 impl SessionSupervisor {
+    pub(crate) fn prepare_parent_dispatch(
+        &self,
+        workspace: &str,
+        parent: &str,
+        source: DispatchSource,
+    ) -> Result<ParentDispatch, ProjectError> {
+        let hub = self.coordination_hub()?;
+        if !hub.holds(workspace) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let state = hub.read_state(workspace)?;
+        let (bucket, id_field, id) = source.identity();
+        let row = &state[bucket][id];
+        if row[id_field] != id {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        let (binding, plan) = self.checked_plan_for_row(workspace, Some(parent), row)?;
+        if state["parentCoordination"]["erasedSessions"][&binding.session_id].is_string() {
+            return Err(ProjectError::code("coordination_payload_erased"));
+        }
+        if id_field == "requestId" && (row["status"] != "open" || row["responder"] != "parent") {
+            return Err(ProjectError::code("coordination_request_stale"));
+        }
+        if state["agentRequests"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, row)| {
+                row["binding"] == json!(binding)
+                    && row["status"] == "open"
+                    && row["loopGuardTriggered"] == true
+            })
+        {
+            return Err(ProjectError::code("coordination_loop_guard"));
+        }
+        self.check_recovery_gates(&plan)?;
+        let origin = &plan["delegationOrigin"];
+        let anchors = serde_json::from_value(origin["anchorMessageIds"].clone())
+            .map_err(|_| ProjectError::code("invalid_anchor"))?;
+        Ok(ParentDispatch {
+            source,
+            binding,
+            anchors,
+            input_id: origin["inputId"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
+    pub(crate) fn spawn_parent_dispatch(
+        &self,
+        mut req: SpawnSessionRequest,
+        source: DispatchSource,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let dispatch =
+            self.prepare_parent_dispatch(&req.workspace_id, &req.parent_conversation_id, source)?;
+        let previous = self.plan_for_bot(
+            &req.workspace_id,
+            &req.parent_conversation_id,
+            &dispatch.binding.session_id,
+        )?;
+        if req.supersedes.is_some()
+            || (previous["delegationOrigin"]["readOnly"] == true && !req.read_only)
+        {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        coordination_text(&req.title, 60, true).map_err(ProjectError::code)?;
+        if peer_runtime::parent_coordination::coordination_payload_sensitive(&json!(req.title)) {
+            return Err(ProjectError::code(
+                peer_runtime::parent_coordination::SENSITIVE,
+            ));
+        }
+        req.anchor_message_ids = dispatch.anchors.clone();
+        req.input_id = dispatch.input_id.clone();
+        self.spawn_session_impl(req, None, None, Some(dispatch))
+    }
+
+    pub(super) fn finish_parent_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        if origin["phase"] != "coordination_dispatch_pending" {
+            return Ok(());
+        }
+        let dispatch: ParentDispatch = serde_json::from_value(origin["parentDispatch"].clone())
+            .map_err(|_| ProjectError::code("coordination_dispatch_invalid"))?;
+        let session = origin["sessionId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let title = plan["title"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let recorded = self
+            .coordination_hub()?
+            .commit_parent_coordination(transaction(
+                dispatch.binding,
+                Command::RecordDispatch {
+                    source: dispatch.source,
+                    helper_session_id: session.to_owned(),
+                    summary: title.to_owned(),
+                },
+            ));
+        if let Err(error) = recorded {
+            if error.code != "coordination_payload_erased" {
+                return Err(error);
+            }
+            plan["delegationOrigin"]["phase"] = json!("paused");
+            plan["runner"]["blockedReason"] = json!("coordination_payload_erased");
+            return self.write_plan(plan);
+        }
+        plan["delegationOrigin"]["phase"] = if plan["status"] == "awaiting_approval" {
+            json!("awaiting_approval")
+        } else {
+            json!("queued")
+        };
+        self.write_plan(plan)
+    }
     pub(super) fn parent_question_round_limit(&self, workspace: &str) -> u64 {
         self.profiles
             .read(workspace)
@@ -425,6 +549,79 @@ impl SessionSupervisor {
         self.escalate_worker_question_locked(workspace, parent, input)
     }
 
+    fn covering_native_gate(&self, plan: &Value) -> Result<Option<NativeGate>, ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        let workspace = origin["workspaceId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let plan_id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let approval = self
+            .approvals
+            .list(Some(workspace), None)?
+            .into_iter()
+            .filter(|row| {
+                row["state"] == "open"
+                    && (row["sessionId"] == origin["sessionId"] || row["planId"] == plan_id)
+                    && (row["sessionId"].is_null() || row["sessionId"] == origin["sessionId"])
+                    && (row["planId"].is_null() || row["planId"] == plan_id)
+            })
+            .filter_map(|row| row["approvalId"].as_str().map(str::to_owned))
+            .min();
+        if let Some(gate_id) = approval {
+            return Ok(Some(NativeGate {
+                gate_id,
+                gate_kind: NativeGateKind::Approval,
+            }));
+        }
+        let runner = &plan["runner"];
+        let kind = if matches!(
+            runner["blockedReason"].as_str(),
+            Some("execution_outcome_unknown" | "cancelled_outcome_unknown")
+        ) {
+            Some(NativeGateKind::UnknownOutcome)
+        } else if runner["status"] == "budget_exhausted"
+            || origin["workerTurnLimit"]
+                .as_u64()
+                .is_some_and(|limit| origin["workerTurnsUsed"].as_u64().unwrap_or(0) >= limit)
+        {
+            Some(NativeGateKind::BudgetExhausted)
+        } else if runner["blockedReason"] != "parent_escalated_decision"
+            && (runner["waitingOnUser"] == true
+                || runner["status"] == "waiting_user"
+                || runner["blockedReason"] == "manual_dod_confirmation_required")
+        {
+            Some(NativeGateKind::WaitingUser)
+        } else {
+            None
+        };
+        let claim = if kind == Some(NativeGateKind::UnknownOutcome) {
+            crate::obligation::host_resource_plan_from_plan(plan)
+                .and_then(|p| {
+                    peer_store::ExecutionResourceStore::open_existing(&self.data_home)
+                        .ok()?
+                        .claims_for(&p)
+                        .ok()
+                })
+                .and_then(|claims| {
+                    claims
+                        .into_iter()
+                        .filter(|claim| {
+                            matches!(claim["state"].as_str(), Some("draining" | "reconciling"))
+                        })
+                        .filter_map(|claim| claim["claimId"].as_str().map(str::to_owned))
+                        .min()
+                })
+        } else {
+            None
+        };
+        Ok(kind.map(|gate_kind| NativeGate {
+            gate_id: claim.unwrap_or_else(|| plan_id.to_owned()),
+            gate_kind,
+        }))
+    }
+
     fn escalate_worker_question_locked(
         &self,
         workspace: &str,
@@ -446,13 +643,21 @@ impl SessionSupervisor {
             return Err(ProjectError::code("coordination_request_stale"));
         }
 
-        self.check_recovery_gates(&plan)?;
-        let row =
-            hub.commit_parent_coordination(transaction(bound, Command::Escalate { input }))?;
+        let command = match self.covering_native_gate(&plan)? {
+            Some(gate) => Command::LinkNativeGate { input, gate },
+            None => {
+                self.check_recovery_gates(&plan)?;
+                Command::Escalate { input }
+            }
+        };
+        let row = hub.commit_parent_coordination(transaction(bound, command))?;
         self.materialize_coordination(&mut plan, &row)?;
-        Ok(
-            json!({"ok":true,"requestId":row["requestId"],"revision":row["revision"],"decisionCard":row["decisionCard"]}),
-        )
+        let mut result = json!({"ok":true,"requestId":row["requestId"],"revision":row["revision"],"decisionCard":row["decisionCard"]});
+        if row["linkedNativeGate"].is_object() {
+            result["linkedNativeGate"] = row["linkedNativeGate"].clone();
+            result["disposition"] = json!("covered_by_native_gate");
+        }
+        Ok(result)
     }
 
     pub fn submit_coordination_decision(
@@ -608,6 +813,9 @@ impl SessionSupervisor {
     }
 
     fn materialize_coordination(&self, plan: &mut Value, row: &Value) -> Result<(), ProjectError> {
+        if row["erased"] == true && row["workerDisposition"] != "cancel_pending" {
+            return Ok(());
+        }
         let id = row["requestId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
@@ -843,6 +1051,9 @@ impl SessionSupervisor {
     pub(crate) fn recover_parent_coordination(&self, workspace: &str) -> Result<(), ProjectError> {
         let _transition = self.transition_lock()?;
         let hub = self.coordination_hub()?;
+        for mut plan in self.list_workspace_plans(workspace) {
+            self.finish_parent_dispatch(&mut plan)?;
+        }
         self.adopt_legacy_parent_questions_locked(workspace, hub)?;
         let state = hub.read_state(workspace)?;
         let mut rows: Vec<_> = state["agentRequests"]
@@ -863,6 +1074,11 @@ impl SessionSupervisor {
                 && seen.insert(bound.session_id.clone())
             {
                 self.materialize_coordination(&mut plan, row)?;
+                if row["linkedNativeGate"].is_object()
+                    && self.covering_native_gate(&plan)?.is_some()
+                {
+                    continue;
+                }
                 if matches!(row["status"].as_str(), Some("open" | "answered_by_user"))
                     && let (Some(id), Some(revision)) =
                         (row["requestId"].as_str(), row["revision"].as_u64())
@@ -981,7 +1197,10 @@ impl SessionSupervisor {
                 },
             ));
             if let Err(error) = result {
-                if error.code != "coordination_request_stale" {
+                if !matches!(
+                    error.code,
+                    "coordination_request_stale" | "coordination_payload_erased"
+                ) {
                     return Err(error);
                 }
                 stale.insert(event["eventId"].as_str().unwrap_or_default().to_owned());
@@ -1032,6 +1251,7 @@ impl SessionSupervisor {
                             "current_user_required"
                                 | "worker_budget_exhausted"
                                 | "coordination_request_stale"
+                                | "coordination_payload_erased"
                                 | "out_of_scope"
                         )
                     {
@@ -1058,7 +1278,10 @@ impl SessionSupervisor {
                 },
             ));
             if let Err(error) = result
-                && !matches!(error.code, "coordination_request_stale" | "out_of_scope")
+                && !matches!(
+                    error.code,
+                    "coordination_request_stale" | "coordination_payload_erased" | "out_of_scope"
+                )
             {
                 return Err(error);
             }

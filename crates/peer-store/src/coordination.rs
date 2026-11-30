@@ -7,6 +7,7 @@ use crate::{
 use peer_protocol::CoordinationReducer;
 use serde_json::{Value, json};
 use std::{fmt, sync::atomic::AtomicBool};
+mod erasure;
 mod initialize;
 mod read_model;
 mod replay;
@@ -146,9 +147,23 @@ impl CoordinationStore {
         reducer: &impl CoordinationReducer,
         cancel: Option<&AtomicBool>,
     ) -> Result<CoordinationSnapshot, CoordinationError> {
+        self.read_inner(reducer, cancel, false, true)
+    }
+
+    fn read_inner(
+        &self,
+        reducer: &impl CoordinationReducer,
+        cancel: Option<&AtomicBool>,
+        erasure_recovery: bool,
+        project: bool,
+    ) -> Result<CoordinationSnapshot, CoordinationError> {
         let storage = Storage::new(&self.lease, cancel)?;
         storage.guard()?;
+        if !erasure_recovery && storage.exists(Self::ERASURE_INTENT)? {
+            return Err(CoordinationError::HeadPending);
+        }
         let metadata_paths = [
+            Self::ERASURE_INTENT,
             "coordination-v2/manifest.json",
             "coordination-v2/head.json",
             "coordination-v2/legacy-seal.json",
@@ -290,11 +305,18 @@ impl CoordinationStore {
         if before != after {
             return Err(CoordinationError::Changed);
         }
+        if !erasure_recovery && storage.exists(Self::ERASURE_INTENT)? {
+            return Err(CoordinationError::HeadPending);
+        }
         storage.guard()?;
         let source_revision = peer_protocol::javascript_json_digest(&json!(before))
             .map_err(|_| CoordinationError::Limit)?;
         Ok(CoordinationSnapshot {
-            state: read_model::project(&replay.state)?,
+            state: if project {
+                read_model::project(&replay.state)?
+            } else {
+                replay.state
+            },
             source_revision,
             generation: manifest["generation"].as_str().unwrap().to_owned(),
             hash: replay.hash,
