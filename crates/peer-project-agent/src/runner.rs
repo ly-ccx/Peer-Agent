@@ -31,7 +31,7 @@ use crate::{
     },
     system_context::{ProjectAgentContextInput, assemble_project_agent_context_with_delta},
     wake_envelope::{
-        WAKE_REPORT_READ_TIMEOUT_MS, build_event_only_wake_message, read_wake_envelope,
+        WAKE_REPORT_READ_TIMEOUT_MS, event_only_wake_envelope, read_wake_envelope,
         wake_event_session_id,
     },
 };
@@ -109,6 +109,8 @@ pub struct AgentTurnOutcome {
     pub turn_id: String,
     pub end: TurnEndKind,
     pub spawned_session_ids: Vec<String>,
+    pub(crate) messaged_session_ids: Vec<String>,
+    pub(crate) coordination_event_ids: Vec<String>,
     pub tool_calls: usize,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
 }
@@ -2180,6 +2182,9 @@ impl ProjectAgentRunner {
         }
         let is_preempted = || preempted.is_some_and(|flag| flag.load(Ordering::SeqCst));
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+        let trace_generation = self
+            .supervisor
+            .coordination_trace_generation(opts.workspace_id);
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let provider_scope = format!("provider:{}", model.provider());
@@ -2249,6 +2254,8 @@ impl ProjectAgentRunner {
                         turn_id,
                         end: TurnEndKind::CircuitOpen,
                         spawned_session_ids: vec![],
+                        messaged_session_ids: vec![],
+                        coordination_event_ids: vec![],
                         tool_calls: 0,
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
@@ -2835,6 +2842,7 @@ impl ProjectAgentRunner {
 
         let mut wake_report_read_degraded = false;
         let mut wake_reports = HashMap::new();
+        let mut coordination_event_ids = Vec::new();
         if opts.kind == "wake" || (live_messages.is_empty() && opts.user_inputs.is_empty()) {
             let wake_text = if opts.wake_events.is_empty() {
                 "Review current project status. Reply naturally if the user needs an update, or output NO_REPLY for a quiet wake."
@@ -2854,11 +2862,14 @@ impl ProjectAgentRunner {
                 {
                     Ok(Ok(envelope)) => {
                         wake_reports = envelope.reports;
+                        coordination_event_ids = envelope.coordination_event_ids;
                         envelope.message
                     }
                     _ => {
                         wake_report_read_degraded = true;
-                        build_event_only_wake_message(opts.wake_events)
+                        let envelope = event_only_wake_envelope(opts.wake_events);
+                        coordination_event_ids = envelope.coordination_event_ids;
+                        envelope.message
                     }
                 }
             };
@@ -2965,6 +2976,15 @@ impl ProjectAgentRunner {
             spawned_session_ids: vec![],
             messaged_session_ids: vec![],
             cancelled_session_ids: vec![],
+            coordination_notice_sessions: opts
+                .wake_events
+                .iter()
+                .filter(|event| {
+                    event["kind"] == "worker_notice" && event["coordinationWakeId"].is_string()
+                })
+                .filter_map(wake_event_session_id)
+                .map(str::to_owned)
+                .collect(),
             wake_reports: Arc::new(wake_reports),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
@@ -3408,7 +3428,7 @@ impl ProjectAgentRunner {
 
             let calls = std::mem::take(&mut model_turn.calls);
             let had_reply_draft = calls.iter().any(|call| call.name == "post_reply");
-            for call in calls {
+            for mut call in calls {
                 if cancel.is_cancelled() {
                     final_end = if is_preempted() {
                         TurnEndKind::Preempted
@@ -3426,6 +3446,17 @@ impl ProjectAgentRunner {
                 }
                 total_tool_calls += 1;
                 let call_id = format!("tc-{}", uuid::Uuid::new_v4());
+                let rejected_coordination = matches!(
+                    call.name.as_str(),
+                    "escalate_worker_question" | "message_session" | "cancel_session"
+                )
+                    && peer_runtime::parent_coordination::coordination_payload_sensitive(
+                        &call.arguments,
+                    );
+                if rejected_coordination {
+                    call.arguments = json!({});
+                    call.native_chat = None;
+                }
                 let (native_id, native_args) = call.native_chat.unwrap_or_else(|| {
                     (
                         call_id.clone(),
@@ -3473,24 +3504,28 @@ impl ProjectAgentRunner {
                     .capability(&call.name)
                     .unwrap_or("unknown")
                     .to_owned();
-                let outcome = match registry.prepare(
-                    &projection,
-                    &call.name,
-                    call.arguments.clone(),
-                    opts.workspace_path,
-                    &self.data_home,
-                ) {
-                    Ok(mut prepared) => {
-                        prepared.admission(admission.clone());
-                        match prepared.start(
-                            ProviderCall::for_host(opts.conversation_id, &call_id, &started_at),
-                            cancel.clone(),
-                        ) {
-                            Ok(fut) => fut.await,
-                            Err(e) => EffectOutcome::failed(e.0),
+                let outcome = if rejected_coordination {
+                    EffectOutcome::not_dispatched(peer_runtime::parent_coordination::SENSITIVE)
+                } else {
+                    match registry.prepare(
+                        &projection,
+                        &call.name,
+                        call.arguments.clone(),
+                        opts.workspace_path,
+                        &self.data_home,
+                    ) {
+                        Ok(mut prepared) => {
+                            prepared.admission(admission.clone());
+                            match prepared.start(
+                                ProviderCall::for_host(opts.conversation_id, &call_id, &started_at),
+                                cancel.clone(),
+                            ) {
+                                Ok(fut) => fut.await,
+                                Err(e) => EffectOutcome::failed(e.0),
+                            }
                         }
+                        Err(e) => EffectOutcome::failed(e.0),
                     }
-                    Err(e) => EffectOutcome::failed(e.0),
                 };
 
                 if call.name != ACTIVATE_SKILL_PACK_TOOL || outcome.status != "success" {
@@ -4109,17 +4144,39 @@ impl ProjectAgentRunner {
             "wakeBudgetExhausted": opts.kind == "wake" && budget_exhausted,
             "wakeWrapUpAttempted": wake_synthesis && needs_synthesis,
         });
-        let trace_offloaded = write_agent_turn_trace(
-            &self.data_home,
-            opts.workspace_id,
-            &turn_id,
-            &rounds_record,
-            &public_updates,
-            &diagnostic_timing,
-            provider_checkpoint
-                .as_ref()
-                .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
-        );
+        let coordination_sources: Vec<_> = opts
+            .wake_events
+            .iter()
+            .filter(|event| event["coordinationWakeId"].is_string())
+            .filter_map(wake_event_session_id)
+            .collect();
+        if !coordination_sources.is_empty() {
+            diagnostic_timing["coordinationSessionIds"] = json!(coordination_sources);
+        }
+        let trace_offloaded = self
+            .supervisor
+            .persist_coordination_trace(opts.workspace_id, trace_generation.as_deref(), || {
+                write_agent_turn_trace(
+                    &self.data_home,
+                    opts.workspace_id,
+                    &turn_id,
+                    &rounds_record,
+                    &public_updates,
+                    &diagnostic_timing,
+                    provider_checkpoint
+                        .as_ref()
+                        .filter(|_| matches!(outcome_label, "stopped" | "error" | "yielded")),
+                )
+            })
+            .unwrap_or_else(|| {
+                rounds_record.clear();
+                public_updates.clear();
+                false
+            });
+        if !trace_offloaded && !coordination_sources.is_empty() {
+            rounds_record.clear();
+            public_updates.clear();
+        }
         if outcome_label == "yielded" && !trace_offloaded {
             final_end =
                 self.record_turn_failure(&failure_ctx, "yield_checkpoint_write_failed", cancel);
@@ -4280,6 +4337,8 @@ impl ProjectAgentRunner {
             turn_id,
             end: final_end,
             spawned_session_ids: snapshot.spawned_session_ids,
+            messaged_session_ids: snapshot.messaged_session_ids,
+            coordination_event_ids,
             tool_calls: total_tool_calls,
             failure_hold,
         })

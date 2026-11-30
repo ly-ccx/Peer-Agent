@@ -37,7 +37,12 @@ impl SessionSupervisor {
         session_id: &str,
     ) -> Result<Value, ProjectError> {
         self.find_plan_by_session(workspace_id, session_id)
-            .filter(|p| p["delegationOrigin"]["parentConversationId"] == parent_id)
+            .filter(|p| {
+                let origin = &p["delegationOrigin"];
+                origin["parentConversationId"] == parent_id
+                    || origin["matterId"].is_string()
+                        && origin["matterThreadConversationId"] == parent_id
+            })
             .ok_or_else(|| ProjectError::code("out_of_scope"))
     }
 
@@ -232,7 +237,7 @@ impl SessionSupervisor {
             isolation: origin["isolation"].as_str().unwrap_or(isolation).to_owned(),
             worker_model_selection: origin["modelSelection"]["worker"].clone(),
         };
-        let summary = self.spawn_session_impl(req, Some((count, &old)), None)?;
+        let summary = self.spawn_session_impl(req, Some((count, &old)), None, None)?;
         Ok((summary, count))
     }
 
@@ -248,6 +253,7 @@ impl SessionSupervisor {
             old["delegationOrigin"]["phase"] = json!("paused");
         }
         old["updatedAt"] = json!(at);
+        self.close_coordination_for_plan_locked(old, "session_superseded")?;
         self.write_plan(old)
     }
 

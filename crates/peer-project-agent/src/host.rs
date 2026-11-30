@@ -226,12 +226,11 @@ impl NativeProjectHost {
             std::process::id(),
             app_version,
         )?;
-        let supervisor = Arc::new(SessionSupervisor::new_for_surface(
-            &home,
-            surface,
-            concurrency,
-        ));
         let coordination = Arc::new(CoordinationHub::new());
+        let supervisor = Arc::new(
+            SessionSupervisor::new_for_surface(&home, surface, concurrency)
+                .with_parent_coordination(Arc::clone(&coordination)),
+        );
         let runner = ProjectAgentRunner::with_coordination(
             &home,
             Arc::clone(&supervisor),
@@ -475,6 +474,9 @@ impl NativeProjectHost {
                 .iter()
                 .any(|s| s.status == "queued")
             || self.inbox.has_pending(workspace_id)
+            || self
+                .supervisor
+                .has_due_coordination_wakes(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
             || self.has_due_delivery(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
     }
 
@@ -1050,6 +1052,33 @@ impl NativeProjectHost {
         );
     }
 
+    /// A forced coordination escalation can settle even while model admission
+    /// is held. Fresh user input retains the ordinary preemption priority.
+    pub fn settle_held_coordination(
+        &self,
+        workspace: &str,
+        parent: &str,
+    ) -> Result<bool, ProjectError> {
+        if self.inputs.has_pending(workspace) || !self.holds_lease(workspace) {
+            return Ok(false);
+        }
+        let at = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let events: Vec<_> = self
+            .supervisor
+            .coordination_wakes(workspace, Some(parent), at)?
+            .into_iter()
+            .filter(|event| {
+                event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
+            })
+            .collect();
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.supervisor
+            .settle_coordination_wakes(workspace, parent, &events, false, false)?;
+        Ok(true)
+    }
+
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
@@ -1073,11 +1102,63 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        if self.is_wake_held(workspace_id, now_ms)
-            || !self
-                .active_wake_trials
-                .lock()
-                .is_ok_and(|mut active| active.insert(workspace_id.to_owned()))
+        let pending = self
+            .supervisor
+            .coordination_wakes(workspace_id, None, now_ms)?;
+        // The compatibility inbox predates Matter. Its per-session hints must
+        // never carry a Matter Worker report into the parent Bot's main chat.
+        let mut root_batch = self.inbox.take_batch(workspace_id, now_ms, true);
+        let matter_sessions: HashSet<_> = if self.coordination.has_parent_protocol(workspace_id) {
+            self.supervisor
+                .list_workspace_plans(workspace_id)
+                .into_iter()
+                .filter_map(|plan| {
+                    let origin = &plan["delegationOrigin"];
+                    origin["matterId"].as_str()?;
+                    origin["sessionId"].as_str().map(str::to_owned)
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let original_events = root_batch.events.len();
+        root_batch.events.retain(|event| {
+            crate::wake_envelope::wake_event_session_id(event)
+                .is_none_or(|id| !matter_sessions.contains(id))
+        });
+        let filtered_matter_hints = root_batch.events.len() < original_events;
+        let mut target = conv_id.to_owned();
+        if !pending
+            .iter()
+            .any(|event| event["targetConversationId"] == conv_id)
+            && root_batch.events.is_empty()
+            && !self.has_due_delivery(workspace_id, now_ms)
+            && let Some(thread) = pending
+                .iter()
+                .find_map(|event| event["targetConversationId"].as_str())
+        {
+            target = thread.to_owned();
+        }
+        let matter_thread = target != conv_id;
+        let conv_id = target.as_str();
+        let coordination_events: Vec<_> = pending
+            .into_iter()
+            .filter(|event| event["targetConversationId"] == conv_id)
+            .collect();
+        if self.is_wake_held(workspace_id, now_ms) {
+            self.supervisor.settle_coordination_wakes(
+                workspace_id,
+                conv_id,
+                &coordination_events,
+                false,
+                false,
+            )?;
+            return Ok(None);
+        }
+        if !self
+            .active_wake_trials
+            .lock()
+            .is_ok_and(|mut active| active.insert(workspace_id.to_owned()))
         {
             return Ok(None);
         }
@@ -1085,17 +1166,40 @@ impl NativeProjectHost {
             active: &self.active_wake_trials,
             workspace_id,
         };
-        let mut batch = self.inbox.take_batch(workspace_id, now_ms, true);
-        let failed = self
-            .inbox
-            .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
-        if batch.events.is_empty() && !self.has_due_delivery(workspace_id, now_ms) {
+        let (batch, failed) = if matter_thread {
+            (
+                crate::inbox::InboxBatch {
+                    events: vec![],
+                    through_seq: self.inbox.read_cursor(workspace_id).seq,
+                    wait_ms: 0,
+                },
+                None,
+            )
+        } else {
+            let mut batch = root_batch;
+            let failed = self
+                .inbox
+                .restore_failed_wake(workspace_id, conv_id, &mut batch)?;
+            (batch, failed)
+        };
+        if batch.events.is_empty()
+            && coordination_events.is_empty()
+            && !self.has_due_delivery(workspace_id, now_ms)
+        {
+            if !matter_thread && filtered_matter_hints {
+                self.inbox
+                    .commit_batch(workspace_id, batch.through_seq, true)?;
+            }
             return Ok(None);
         }
         let sessions = self.supervisor.list_sessions(workspace_id);
-        let mut ready = self
-            .reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
-            .due;
+        let mut ready = if matter_thread {
+            vec![]
+        } else {
+            self.reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
+                .due
+        };
+        ready.retain(|session| !matter_sessions.contains(&session.session_id));
         if let Some(failed) = failed.as_ref().filter(|failed| failed.retry_requested) {
             let pending = self
                 .inbox
@@ -1118,6 +1222,15 @@ impl NativeProjectHost {
         }
         let mut unrelated_events = Vec::new();
         for event in &batch.events {
+            if event["kind"] == "worker_question"
+                && coordination_events.iter().any(|wake| {
+                    wake["kind"] == "worker_question"
+                        && wake["payload"]["requestId"] == event["payload"]["requestId"]
+                })
+            {
+                continue;
+            }
+
             if event["kind"] == "session_verified" && event["payload"]["acceptedBy"] == "policy" {
                 continue;
             }
@@ -1184,6 +1297,9 @@ impl NativeProjectHost {
                     .any(|id| event["eventId"] == id.as_str())
             });
         }
+        if failed.is_none() {
+            events.extend(coordination_events);
+        }
         if events.is_empty() || (failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
         {
             self.inbox
@@ -1213,6 +1329,10 @@ impl NativeProjectHost {
         if self.inputs.has_pending(workspace_id) || cancel.is_cancelled() {
             return Ok(None);
         }
+        self.supervisor.admit_coordination_wakes(&mut events)?;
+        if events.is_empty() {
+            return Ok(None);
+        }
         let outcome = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id,
@@ -1234,7 +1354,20 @@ impl NativeProjectHost {
             },
             &wake_cancel,
         ))
-        .await?;
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.supervisor.settle_coordination_wakes(
+                    workspace_id,
+                    conv_id,
+                    &events,
+                    false,
+                    false,
+                )?;
+                return Err(error);
+            }
+        };
         if !self.holds_lease_generation(workspace_id, &epoch) {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -1244,6 +1377,36 @@ impl NativeProjectHost {
             parse_iso_ms(&now_iso()).unwrap_or(now_ms),
         );
         if matches!(outcome.end, TurnEndKind::Preempted) {
+            return Ok(Some(outcome));
+        }
+        let quiet = matches!(outcome.end, TurnEndKind::QuietSettled { .. });
+        let observed = outcome.failure_hold.is_none()
+            && !matches!(
+                outcome.end,
+                TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen | TurnEndKind::UserStopped
+            );
+        let rendered: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["eventId"].as_str().is_some_and(|id| {
+                    outcome
+                        .coordination_event_ids
+                        .iter()
+                        .any(|rendered| rendered == id)
+                })
+            })
+            .cloned()
+            .collect();
+        self.supervisor.settle_coordination_wakes(
+            workspace_id,
+            conv_id,
+            &rendered,
+            observed,
+            quiet
+                && outcome.messaged_session_ids.is_empty()
+                && outcome.spawned_session_ids.is_empty(),
+        )?;
+        if matter_thread {
             return Ok(Some(outcome));
         }
         let finished_ms = parse_iso_ms(&now_iso()).unwrap_or(now_ms);
@@ -1261,13 +1424,20 @@ impl NativeProjectHost {
                 TurnEndKind::Failed { .. } | TurnEndKind::UserStopped
             )
         {
-            self.inbox.record_failed_wake(
-                workspace_id,
-                conv_id,
-                &outcome.turn_id,
-                batch.through_seq,
-                &events,
-            )?;
+            let inbox_events = events
+                .iter()
+                .filter(|event| event["coordinationWakeId"].is_null())
+                .cloned()
+                .collect::<Vec<_>>();
+            if !inbox_events.is_empty() && !batch.events.is_empty() {
+                self.inbox.record_failed_wake(
+                    workspace_id,
+                    conv_id,
+                    &outcome.turn_id,
+                    batch.through_seq,
+                    &inbox_events,
+                )?;
+            }
         }
         self.finish_delivery_attempt(
             workspace_id,
@@ -1952,6 +2122,7 @@ impl NativeProjectHost {
                     Box::pin(async move {
                         match phase {
                             "lease" => {
+                                self.supervisor.resume_parent_erasure(workspace_id)?;
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
                             "inputs" => {
@@ -1987,6 +2158,7 @@ impl NativeProjectHost {
                                 let _ = self.inbox.read_cursor(workspace_id);
                             }
                             "tasks" => {
+                                self.supervisor.recover_parent_coordination(workspace_id)?;
                                 counts.recovered_sessions = Box::pin(
                                     self.supervisor
                                         .recover_workspace(workspace_id, cancel, true),

@@ -272,6 +272,7 @@ pub struct ConversationOutcome {
 pub struct ParentAgentQuestion {
     pub call_id: String,
     pub question: String,
+    pub payload: peer_protocol::ParentQuestionPayload,
 }
 pub struct CompactOutcome {
     pub method: String,
@@ -424,6 +425,8 @@ struct DelegatedMaterials {
     resolve_image: crate::canonical_history::WorkspaceImageResolver,
 }
 
+type DelegatedActionGate = Arc<dyn Fn() -> Result<(), HostError> + Send + Sync>;
+
 type DelegatedInputReader = Arc<dyn Fn(u64) -> Result<Vec<Value>, HostError> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,8 +456,10 @@ pub struct NativeConversationRuntime {
     access: ConversationAccess,
     capability_overrides: CapabilityOverrides,
     delegated_inputs: Option<DelegatedInputReader>,
+    delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecutionSurface {
@@ -488,8 +493,10 @@ impl NativeConversationRuntime {
             access,
             capability_overrides: CapabilityOverrides::default(),
             delegated_inputs: None,
+            delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            parent_notice: None,
         }
     }
     pub fn with_capability_overrides(mut self, overrides: CapabilityOverrides) -> Self {
@@ -500,6 +507,28 @@ impl NativeConversationRuntime {
         self.delegated_contract = Some(contract);
         self
     }
+    pub fn with_parent_notice_handler(
+        mut self,
+        notify: impl Fn(
+            &crate::providers::ProviderCall,
+            peer_protocol::ParentNoticePayload,
+        ) -> Result<peer_protocol::ParentNoticeReceipt, HostError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.parent_notice = Some(Arc::new(notify));
+        self
+    }
+
+    pub fn with_delegated_action_gate(
+        mut self,
+        gate: impl Fn() -> Result<(), HostError> + Send + Sync + 'static,
+    ) -> Self {
+        self.delegated_action_gate = Some(Arc::new(gate));
+        self
+    }
+
     /// Read durable work-session input between delegated model requests. The
     /// active conversation owner validates and commits messages to its own history.
     pub fn with_delegated_inputs(
@@ -791,6 +820,7 @@ impl NativeConversationRuntime {
             completion_guard_used: false,
             pending_guard_input: None,
             delegated_inputs: None,
+            delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
             worker: None,
@@ -1194,8 +1224,21 @@ impl NativeConversationRuntime {
                 .allowlist
                 .ok_or(HostError("delegated_allowlist_required"))?
                 .to_vec();
-            if !allowlist.is_empty() {
-                providers.register(Box::new(crate::providers::interaction::ParentInputProvider));
+            if !allowlist.is_empty()
+                && self.access.follows_bot()
+                && self.delegated_contract.is_some()
+            {
+                let notice = self.parent_notice.clone();
+                if notice.is_some() {
+                    allowlist
+                        .push(crate::providers::interaction::PARENT_NOTICE_CAPABILITY.to_owned());
+                }
+                providers.register(Box::new(
+                    crate::providers::interaction::ParentInputProvider {
+                        notice,
+                        worker_conversation: conversation.to_string(),
+                    },
+                ));
                 allowlist
                     .push(crate::providers::interaction::PARENT_QUESTION_CAPABILITY.to_owned());
             }
@@ -1325,6 +1368,7 @@ impl NativeConversationRuntime {
             working_plan_prefix: read_working_plan_prefix(&self.home, &conversation, surface),
             completion_guard_used: false,
             pending_guard_input: None,
+            delegated_action_gate: self.delegated_action_gate.clone().filter(|_| delegated),
             delegated_inputs: if delegated {
                 self.delegated_inputs.clone()
             } else {
@@ -1405,10 +1449,14 @@ impl NativeConversationRuntime {
         let (parent_question, model_error) = match result {
             Ok(out) => (
                 match out.stop {
-                    crate::turn_loop::LoopStop::RequestedParentInput { call_id, question }
+                    crate::turn_loop::LoopStop::RequestedParentInput { call_id, payload }
                         if error.is_none() =>
                     {
-                        Some(ParentAgentQuestion { call_id, question })
+                        Some(ParentAgentQuestion {
+                            call_id,
+                            question: payload.question.clone(),
+                            payload,
+                        })
                     }
                     _ => None,
                 },
@@ -1772,6 +1820,7 @@ impl NativeConversationRuntime {
             completion_guard_used: false,
             pending_guard_input: None,
             delegated_inputs: None,
+            delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
             worker: None,
@@ -2069,6 +2118,7 @@ impl NativeConversationRuntime {
             completion_guard_used: false,
             pending_guard_input: None,
             delegated_inputs: None,
+            delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
             worker: None,
@@ -2257,6 +2307,7 @@ struct Host<'a> {
     completion_guard_used: bool,
     pending_guard_input: Option<String>,
     delegated_inputs: Option<DelegatedInputReader>,
+    delegated_action_gate: Option<DelegatedActionGate>,
     delegated_input_seq: u64,
     workspace_image_resolver: Option<crate::canonical_history::WorkspaceImageResolver>,
     worker: Option<readonly_worker::Worker>,
@@ -2885,6 +2936,14 @@ impl CognitionHost for Host<'_> {
         result
     }
 }
+impl Host<'_> {
+    fn check_delegated_action_gate(&self) -> Result<(), HostError> {
+        self.delegated_action_gate
+            .as_ref()
+            .map_or(Ok(()), |gate| gate())
+    }
+}
+
 impl crate::turn_loop::TurnHost for Host<'_> {
     fn is_delegated_verification(&self) -> bool {
         matches!(self.surface, ExecutionSurface::DelegatedVerification)
@@ -2954,6 +3013,7 @@ impl crate::turn_loop::TurnHost for Host<'_> {
     }
 
     async fn request(&mut self) -> Result<ModelTurn, TurnError> {
+        self.check_delegated_action_gate()?;
         self.source_current()?;
         self.ingest_pending_user_input()?;
         self.prepare_runner_frame()?;
@@ -3009,7 +3069,14 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         }
         self.pipeline = Some(pipeline);
         self.usage = usage;
-        let response = response?;
+        let mut response = response?;
+        if response.turn.calls.iter().any(|call| {
+            call.name == "notify_parent"
+                || call.name == "request_parent_input"
+                    && crate::parent_coordination::coordination_payload_sensitive(&call.arguments)
+        }) {
+            response.turn.continuation = None;
+        }
         self.retry_preview_dirty = false;
         self.expected = response.history;
         self.system = Some(response.system);

@@ -11,6 +11,13 @@ use std::{
 };
 pub(super) fn semantic_floor(entry: &Value, state: &Value) -> u64 {
     let kind = entry["kind"].as_str().unwrap_or("");
+    if matches!(
+        kind,
+        "worker_parent_coordination" | "coordination_erased_checkpoint"
+    ) || state.get("parentCoordination").is_some()
+    {
+        return peer_protocol::PARENT_COORDINATION_WRITER_FLOOR;
+    }
     let has_shell =
         |work: &Value| peer_protocol::native_work_has_shell_facts(work).is_ok_and(|has| has);
     if match kind {
@@ -183,6 +190,7 @@ impl CoordinationStore {
                 13,
                 peer_protocol::WORK_HOOK_SEMANTIC_FLOOR,
                 peer_protocol::WORK_SHELL_SEMANTIC_FLOOR,
+                peer_protocol::PARENT_COORDINATION_WRITER_FLOOR,
             ]
             .contains(&head_floor)
             {

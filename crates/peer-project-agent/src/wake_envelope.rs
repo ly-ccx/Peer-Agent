@@ -68,6 +68,9 @@ pub(crate) fn is_result_delivery_event(event: &Value) -> bool {
 
 fn priority(event: &Value) -> u8 {
     let kind = event["kind"].as_str().unwrap_or_default();
+    if event["coordinationWakeId"].is_string() {
+        return event["priority"].as_u64().unwrap_or(1).min(4) as u8;
+    }
     let status = event["payload"]["status"].as_str().unwrap_or_default();
     if matches!(status, "failed" | "interrupted")
         || matches!(kind, "failed" | "session_failed" | "interrupted")
@@ -94,7 +97,14 @@ fn prioritized_events(events: &[Value]) -> Vec<&Value> {
     let mut events: Vec<_> = events.iter().rev().collect();
     events.sort_by_key(|event| priority(event));
     let mut seen = HashSet::new();
-    events.retain(|event| wake_event_session_id(event).is_none_or(|sid| seen.insert(sid)));
+    let mut coordination = HashSet::new();
+    events.retain(|event| {
+        if let Some(id) = event["coordinationWakeId"].as_str() {
+            coordination.insert(id)
+        } else {
+            wake_event_session_id(event).is_none_or(|sid| seen.insert(sid))
+        }
+    });
     events
 }
 
@@ -241,6 +251,60 @@ fn quoted(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn render_coordination(event: &Value, budget: usize) -> Option<String> {
+    let tag = match event["kind"].as_str()? {
+        kind @ ("worker_notice" | "worker_question" | "user_decision_receipt") => kind,
+        _ => return None,
+    };
+    let payload = &event["payload"];
+    let mut full = payload.clone();
+    full["sessionId"] = event["sessionId"].clone();
+    let render = |value: &Value| {
+        let json = serde_json::to_string(value).unwrap_or_default();
+        let sanitized: String = json
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                    format!("\\u{:04x}", c as u32).chars().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        format!("\n<{tag}>{}</{tag}>\n", quoted(&sanitized))
+    };
+    let full = render(&full);
+    if full.len() <= budget.min(4_000) {
+        return Some(full);
+    }
+    let mut compact = json!({"truncated":true,"sessionId":event["sessionId"]});
+    for field in [
+        "noticeId",
+        "requestId",
+        "revision",
+        "responder",
+        "loopGuardTriggered",
+        "coalescedCount",
+    ] {
+        if let Some(value) = payload.get(field) {
+            compact[field] = value.clone();
+        }
+    }
+    if tag == "worker_notice" {
+        compact["kind"] = payload["notice"]["kind"].clone();
+        compact["summary"] = json!(clipped(
+            payload["notice"]["summary"].as_str().unwrap_or(""),
+            225
+        ));
+    } else if tag == "worker_question" {
+        compact["question"] = json!(clipped(payload["question"].as_str().unwrap_or(""), 250));
+    } else {
+        compact["receiptId"] = payload["receipt"]["receiptId"].clone();
+        compact["actionKind"] = payload["receipt"]["actionKind"].clone();
+    }
+    Some(render(&compact))
+}
+
 fn render_item(mut item: InlineWakeItem, event: &Value, index: usize, budget: usize) -> String {
     let output = item.worker_output_preview.take();
     let question = item.pending_agent_question.take();
@@ -282,6 +346,7 @@ fn render_item(mut item: InlineWakeItem, event: &Value, index: usize, budget: us
 pub(crate) struct WakeEnvelope {
     pub message: String,
     pub reports: HashMap<String, WorkSessionReport>,
+    pub coordination_event_ids: Vec<String>,
 }
 
 fn build_with_reports(
@@ -294,8 +359,22 @@ fn build_with_reports(
     let mut message = String::from(HEADER);
     let mut omitted = events.len() > count;
     let mut reports = HashMap::new();
+    let mut coordination_event_ids = Vec::new();
     for (index, event) in events.into_iter().take(count).enumerate() {
         let budget = MAX_WAKE_ENVELOPE_BYTES - message.len() - FOOTER.len() - OMITTED.len();
+        if let Some(row) = render_coordination(event, budget) {
+            if row.len() <= budget {
+                message.push_str(&row);
+                if event["coordinationWakeId"].is_string()
+                    && let Some(id) = event["eventId"].as_str()
+                {
+                    coordination_event_ids.push(id.to_owned());
+                }
+            } else {
+                omitted = true;
+            }
+            continue;
+        }
         let report = wake_event_session_id(event).and_then(&mut read);
         let row = render_item(
             inline_item(event, report.as_ref(), chars),
@@ -316,7 +395,11 @@ fn build_with_reports(
         message.push_str(OMITTED);
     }
     message.push_str(FOOTER);
-    WakeEnvelope { message, reports }
+    WakeEnvelope {
+        message,
+        reports,
+        coordination_event_ids,
+    }
 }
 
 pub fn build_inline_wake_message(
@@ -337,8 +420,8 @@ pub(crate) fn read_wake_envelope(
     })
 }
 
-pub(crate) fn build_event_only_wake_message(wake_events: &[Value]) -> String {
-    build_with_reports(wake_events, |_| None).message
+pub(crate) fn event_only_wake_envelope(wake_events: &[Value]) -> WakeEnvelope {
+    build_with_reports(wake_events, |_| None)
 }
 
 #[cfg(test)]

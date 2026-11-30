@@ -123,6 +123,46 @@ impl From<Code> for OperationError {
 type DbResult<T> = std::result::Result<T, OperationError>;
 
 impl MemoryGovernance {
+    /// Read the existing workspace fence without provisioning a database or purge key.
+    pub fn existing_revocation_epoch(
+        data_root: &Path,
+        scope: &MemoryScopeKey,
+    ) -> Result<Option<u64>> {
+        let unavailable = Code::MemoryGovernanceUnavailable;
+        match std::fs::symlink_metadata(data_root.join("project-runtime")) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(unavailable),
+            Ok(_) => (),
+        }
+        let dir =
+            crate::platform::MemoryDirectory::root(data_root)?.child("project-runtime", false)?;
+        let Some(identity) = dir.file_key(DB_NAME).map_err(|_| unavailable)? else {
+            return Ok(None);
+        };
+        for sidecar in [
+            "memory-governance.sqlite-wal",
+            "memory-governance.sqlite-shm",
+        ] {
+            dir.file_key(sidecar).map_err(|_| unavailable)?;
+        }
+        let conn = Connection::open_with_flags(
+            dir.path().join(DB_NAME),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| unavailable)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(|_| unavailable)?;
+        conn.execute_batch("PRAGMA trusted_schema=OFF;")
+            .map_err(|_| unavailable)?;
+        let output = epoch(&conn, scope).map_err(|_| unavailable)?;
+        dir.check_current().map_err(|_| unavailable)?;
+        if dir.file_key(DB_NAME).map_err(|_| unavailable)? != Some(identity) {
+            return Err(unavailable);
+        }
+        Ok(Some(output))
+    }
+
     /// Open or initialize the device database under the explicitly selected data root.
     pub fn open(data_root: &Path, purge_key: [u8; 32]) -> Result<Self> {
         if purge_key == [0; 32] {

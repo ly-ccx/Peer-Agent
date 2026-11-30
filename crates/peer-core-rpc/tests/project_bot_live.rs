@@ -3443,3 +3443,235 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
     sse_stop.cancel();
     client.shutdown(handle).await;
 }
+
+#[tokio::test]
+async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
+    use peer_protocol::{
+        CoordinationEscalationReason, EscalateWorkerQuestion, ParentNoticeKind,
+        ParentNoticePayload, ParentQuestionPayload,
+    };
+    use peer_runtime::parent_coordination::journal::{
+        Binding, Command, DispatchSource, Transaction,
+    };
+
+    let fixture = TempDir::new().unwrap();
+    let home = fixture.path().join("home");
+    let workspace_path = fixture.path().join("workspace");
+    let other_path = fixture.path().join("other");
+    fs::create_dir_all(&workspace_path).unwrap();
+    fs::create_dir_all(&other_path).unwrap();
+    let host = NativeProjectHost::new(&home, "0.1.0-test", Some(2)).unwrap();
+    let (registry, profile) = host
+        .bind_workspace(&workspace_path, Some("Coordination RPC"))
+        .unwrap();
+    let (other, _) = host.bind_workspace(&other_path, Some("Other Bot")).unwrap();
+    let workspace = registry.workspace_id;
+    let parent = profile.agent_conversation_id.unwrap();
+    host.ensure_lease(&workspace).unwrap();
+    let at = peer_project_agent::now_iso();
+    let conversation = host
+        .conversations()
+        .create(
+            &peer_store::NewConversation {
+                title: "Worker",
+                workspace_path: workspace_path.to_str(),
+                mode: "chat",
+                created_at: &at,
+            },
+            None,
+        )
+        .unwrap();
+    let worker = conversation["id"].as_str().unwrap();
+    let session = "session-coordination-rpc";
+    let plan = "plan-coordination-rpc";
+    host.supervisor().save_plan_json(&json!({
+        "planId":plan,"conversationId":worker,"title":"Choose format",
+        "targetWorkspacePath":workspace_path,"status":"accepted","updatedAt":at,
+        "delegationOrigin":{"phase":"running","workspaceId":workspace,"parentConversationId":parent,"sessionId":session,
+            "workerConversationId":worker,"followUpEpoch":0,"executionGeneration":"epoch-0","depth":1,"readOnly":true},
+        "runner":{"status":"blocked","blockedReason":"waiting_parent_agent"},
+    })).unwrap();
+    let binding = Binding {
+        workspace_id: workspace.clone(),
+        parent_conversation_id: parent,
+        session_id: session.into(),
+        follow_up_epoch: 0,
+        execution_epoch: "epoch-0".into(),
+        goal_revision: 0,
+        plan_id: plan.into(),
+        worker_conversation_id: worker.into(),
+        matter_id: None,
+        target_conversation_id: None,
+    };
+    let transaction = |command| Transaction {
+        binding: binding.clone(),
+        at: at.clone(),
+        now_ms: now_ms(),
+        command,
+    };
+    let admitted = host
+        .coordination()
+        .append_event(
+            &workspace,
+            transaction(Command::Notice {
+                call_id: "notice-for-rpc".into(),
+                payload: ParentNoticePayload {
+                    kind: ParentNoticeKind::AdvisoryBlocker,
+                    summary: "Check a second source.".into(),
+                    detail: None,
+                    needs_parent_action: true,
+                    options: vec![],
+                    artifact_refs: vec![],
+                },
+            })
+            .event(),
+        )
+        .unwrap();
+    let notice_id = admitted.state["agentMessages"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    host.coordination()
+        .append_event(
+            &workspace,
+            transaction(Command::RecordDispatch {
+                source: DispatchSource::Notice(notice_id.clone()),
+                helper_session_id: "helper-rpc".into(),
+                summary: "Confirm source".into(),
+            })
+            .event(),
+        )
+        .unwrap();
+    let question:ParentQuestionPayload = serde_json::from_value(json!({
+        "question":"Output format?","options":[{"id":"brief","label":"Brief","summary":"One paragraph"}]
+    })).unwrap();
+    let state = host
+        .coordination()
+        .append_event(
+            &workspace,
+            transaction(Command::Question {
+                call_id: "question".into(),
+                legacy_request_id: None,
+                payload: question,
+                checkpoint_ref: "mock-checkpoint".into(),
+                max_rounds: 6,
+                answer_observed_without_progress: false,
+            })
+            .event(),
+        )
+        .unwrap();
+    let request = state.state["agentRequests"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    host.coordination()
+        .append_event(
+            &workspace,
+            transaction(Command::Escalate {
+                input: EscalateWorkerQuestion {
+                    request_id: Some(request.clone()),
+                    source_notice_id: None,
+                    expected_revision: 1,
+                    reason: CoordinationEscalationReason::ProductAmbiguity,
+                    parent_rationale: "The output contract is open.".into(),
+                    recommended_option_id: None,
+                    question: None,
+                    options: None,
+                },
+            })
+            .event(),
+        )
+        .unwrap();
+    host.close();
+
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    let latest = client
+        .call(
+            "project.session.coordination_log",
+            json!({
+                "workspaceId":workspace,"sessionId":session,"limit":1
+            }),
+        )
+        .await;
+    assert_eq!(latest["highWatermark"], "4");
+    assert_eq!(latest["items"][0]["seq"], "4");
+    let cursor = latest["nextCursor"].as_str().unwrap();
+    let older = client
+        .call(
+            "project.session.coordination_log",
+            json!({
+                "workspaceId":workspace,"sessionId":session,"limit":1,"beforeCursor":cursor
+            }),
+        )
+        .await;
+    assert_eq!(older["highWatermark"], "4");
+    assert_eq!(older["items"][0]["seq"], "3");
+    let dispatch_page = client.call("project.session.coordination_log", json!({
+        "workspaceId":workspace,"sessionId":session,"limit":2,"beforeCursor":older["nextCursor"]
+    })).await;
+    assert!(dispatch_page["nextCursor"].is_null());
+    assert_eq!(dispatch_page["items"][0]["kind"], "notice");
+    assert_eq!(dispatch_page["items"][1]["kind"], "parent_dispatch");
+    assert_eq!(
+        dispatch_page["items"][1]["relatedItemIds"],
+        json!([notice_id, "helper-rpc"])
+    );
+    for (params, code) in [
+        (
+            json!({"workspaceId":workspace,"sessionId":session,"beforeCursor":format!("{cursor}broken")}),
+            "coordination_cursor_invalid",
+        ),
+        (
+            json!({"workspaceId":other.workspace_id,"sessionId":session}),
+            "out_of_scope",
+        ),
+        (
+            json!({"workspaceId":workspace,"sessionId":session,"matterId":"matter"}),
+            "coordination_query_invalid",
+        ),
+    ] {
+        let result = client
+            .call("project.session.coordination_log", params)
+            .await;
+        assert_eq!(result["code"], code);
+    }
+    let enabled = client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60_000}),
+        )
+        .await;
+    assert_eq!(enabled["ok"], true);
+    let answer = json!({
+        "workspaceId":workspace,"requestId":request,"expectedRevision":2,"chosenOptionId":"brief",
+        "actionKind":"answer","actorRef":"user:local","inputId":"rpc-choice"
+    });
+    let response = client
+        .call(
+            "project.session.submit_coordination_decision",
+            answer.clone(),
+        )
+        .await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["receipt"]["chosenOption"]["id"], "brief");
+    let retry = client
+        .call("project.session.submit_coordination_decision", answer)
+        .await;
+    assert_eq!(retry["code"], "coordination_request_stale");
+
+    let latest = client
+        .call(
+            "project.session.coordination_log",
+            json!({"workspaceId":workspace,"sessionId":session}),
+        )
+        .await;
+    assert_eq!(latest["highWatermark"], "5");
+    assert_eq!(latest["items"][4]["kind"], "user_decision");
+    client.shutdown(handle).await;
+}

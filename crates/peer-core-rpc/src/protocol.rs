@@ -238,6 +238,8 @@ pub struct ServerInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreCapabilitiesSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_session_coordination_version: Option<u32>,
     pub domains: Vec<String>,
     pub planned_domains: Vec<String>,
     pub bidirectional_host_calls: bool,

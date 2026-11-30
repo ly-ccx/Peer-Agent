@@ -165,12 +165,15 @@ impl<R: CoordinationReducer> Replay<'_, R> {
             entry["revision"] = envelope_revision.into();
             entry["schemaVersion"] = 1.into();
         }
-        if envelope_revision
-            != self.state["revision"]
-                .as_u64()
-                .ok_or(Error::Corrupt)?
-                .checked_add(1)
-                .ok_or(Error::Corrupt)?
+        let erased_baseline =
+            !v2 && self.records == 1 && entry["kind"] == "coordination_erased_checkpoint";
+        if !erased_baseline
+            && envelope_revision
+                != self.state["revision"]
+                    .as_u64()
+                    .ok_or(Error::Corrupt)?
+                    .checked_add(1)
+                    .ok_or(Error::Corrupt)?
         {
             return Err(Error::Revision);
         }

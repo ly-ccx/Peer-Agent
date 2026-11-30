@@ -13,6 +13,8 @@ pub mod cards;
 pub mod circuit_breaker;
 pub mod context_delta;
 pub mod coordination_bridge;
+mod coordination_log;
+pub use coordination_log::coordination_log;
 pub mod coordination_recovery;
 pub mod digest;
 pub mod directory;

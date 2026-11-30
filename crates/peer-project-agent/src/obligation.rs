@@ -1830,6 +1830,12 @@ pub fn read_coordination_read_model_buckets(
     if workspace_id.is_empty() || !is_valid_workspace_id(workspace_id) {
         return Err(("obligation_store_unreadable", "obligation_store_unreadable"));
     }
+    if crate::coordination_log::coordination_erasure_pending(data_home, workspace_id) {
+        return Err((
+            "obligation_store_unreadable",
+            "coordination_erasure_pending",
+        ));
+    }
     let dir = data_home.join("project-runtime").join(workspace_id);
     let mut out: HashMap<String, HashMap<String, Value>> = buckets
         .iter()

@@ -45,3 +45,5 @@ pub use cognition::{
     build_compaction_summary_input, build_structural_compaction_summary, compaction_summary_prompts,
 };
 pub use tokio_util::sync::CancellationToken;
+
+pub mod parent_coordination;

@@ -198,3 +198,15 @@ pub fn handle_bot_get_session(ctx: &ServerContext, params: Value) -> Result<Valu
         None => Ok(json!({ "ok": false, "code": "NOT_FOUND" })),
     }
 }
+
+pub fn handle_coordination_log(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let Ok(query) = serde_json::from_value::<peer_protocol::CoordinationLogQuery>(params) else {
+        return Ok(json!({"ok":false,"code":"coordination_query_invalid"}));
+    };
+    Ok(
+        match peer_project_agent::coordination_log(&ctx.config.data_home, &query) {
+            Ok(page) => json!(page),
+            Err(error) => json!({"ok":false,"code":error.code}),
+        },
+    )
+}

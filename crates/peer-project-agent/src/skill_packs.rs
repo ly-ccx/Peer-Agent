@@ -68,6 +68,7 @@ pub const SKILL_PACKS: [SkillPackSpec; 7] = [
             "local.delegation.cancel_session",
             "local.delegation.resume_session",
             "local.delegation.message_session",
+            "local.delegation.escalate_worker_question",
         ],
         guide: "# Session Operations Guide\n\
                 - Use `get_verification_detail` to inspect verdict checks, evidence refs, and changed files before claiming verification passed.\n\
@@ -337,7 +338,11 @@ mod tests {
             ..Default::default()
         });
         let base = build_allowlist(&initial, &[]);
-        assert_eq!(base.len(), CORE_CAPABILITIES.len() + 5);
+        assert_eq!(base.len(), CORE_CAPABILITIES.len() + 6);
+        assert!(
+            base.iter()
+                .any(|capability| capability == "local.delegation.escalate_worker_question")
+        );
 
         let expanded = build_allowlist(&initial, &["objectives".to_owned(), "memory".to_owned()]);
         assert_eq!(

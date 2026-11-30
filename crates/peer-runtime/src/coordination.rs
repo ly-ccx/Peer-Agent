@@ -170,6 +170,24 @@ fn reduce_owned(mut next: Value, entry: &Value) -> Result<Value, &'static str> {
         return Err("coordination_schema_unsupported");
     }
     let revision = next["revision"].as_u64().ok_or_else(error)?;
+    if entry["kind"] == "coordination_erased_checkpoint" {
+        let checkpoint_revision = entry["revision"]
+            .as_u64()
+            .filter(|next| (1..=9_007_199_254_740_991).contains(next))
+            .ok_or("coordination_revision_gap")?;
+        if revision != 0
+            || entry["state"]["revision"] != checkpoint_revision
+            || !["events", "works", "deliveries", "parentCoordination"]
+                .iter()
+                .all(|key| entry["state"][key].is_object())
+            || entry["state"]["parentCoordination"]["erasureGeneration"]
+                .as_str()
+                .is_none()
+        {
+            return Err("coordination_erasure_checkpoint_invalid");
+        }
+        return Ok(entry["state"].clone());
+    }
     if revision >= 9_007_199_254_740_991 || entry["revision"].as_u64() != Some(revision + 1) {
         return Err("coordination_revision_gap");
     }
@@ -182,6 +200,9 @@ fn reduce_owned(mut next: Value, entry: &Value) -> Result<Value, &'static str> {
         bucket(&mut next, name)?;
     }
     match kind {
+        "worker_parent_coordination" => {
+            return crate::parent_coordination::journal::reduce(next, entry);
+        }
         "session_control" => {
             return crate::session_control::reduce_session_control(&next, entry)
                 .map_err(|e| e.code());

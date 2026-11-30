@@ -80,7 +80,10 @@ pub(crate) enum ToolStep {
     Continue(String),
     UserInputUnavailable,
     RequestedUserInput,
-    RequestedParentInput { call_id: String, question: String },
+    RequestedParentInput {
+        call_id: String,
+        payload: peer_protocol::ParentQuestionPayload,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,7 +91,10 @@ pub(crate) enum LoopStop {
     Replied,
     UserInputUnavailable,
     RequestedUserInput,
-    RequestedParentInput { call_id: String, question: String },
+    RequestedParentInput {
+        call_id: String,
+        payload: peer_protocol::ParentQuestionPayload,
+    },
     MaxTurns,
 }
 impl LoopStop {
@@ -172,9 +178,9 @@ pub(crate) async fn run(
                         tool_calls,
                     });
                 }
-                ToolStep::RequestedParentInput { call_id, question } => {
+                ToolStep::RequestedParentInput { call_id, payload } => {
                     return Ok(LoopOutcome {
-                        stop: LoopStop::RequestedParentInput { call_id, question },
+                        stop: LoopStop::RequestedParentInput { call_id, payload },
                         content,
                         tool_calls,
                     });

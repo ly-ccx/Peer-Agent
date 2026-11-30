@@ -1823,3 +1823,32 @@ pub fn handle_wake(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
         "workspaceId": workspace_id,
     }))
 }
+
+pub fn handle_submit_coordination_decision(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let Ok(input) = serde_json::from_value::<peer_protocol::SubmitCoordinationDecision>(params)
+    else {
+        return Ok(ok_fail("coordination_decision_invalid"));
+    };
+    if !is_valid_workspace_id(&input.workspace_id) {
+        return Ok(ok_fail("out_of_scope"));
+    }
+    let workspace = input.workspace_id.clone();
+    if let Err(error) = ensure_lease_for_mutation(ctx, &workspace) {
+        return Ok(error);
+    }
+    match ctx
+        .project_host
+        .host()
+        .supervisor()
+        .submit_coordination_decision(input)
+    {
+        Ok(receipt) => {
+            ctx.project_host.wake_workspace(&workspace);
+            Ok(json!({"ok":true,"receipt":receipt}))
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
