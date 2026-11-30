@@ -549,7 +549,10 @@ impl SessionSupervisor {
         self.escalate_worker_question_locked(workspace, parent, input)
     }
 
-    fn covering_native_gate(&self, plan: &Value) -> Result<Option<NativeGate>, ProjectError> {
+    pub(crate) fn covering_native_gate(
+        &self,
+        plan: &Value,
+    ) -> Result<Option<NativeGate>, ProjectError> {
         let origin = &plan["delegationOrigin"];
         let workspace = origin["workspaceId"]
             .as_str()
@@ -676,6 +679,9 @@ impl SessionSupervisor {
         let state = hub.read_state(&workspace)?;
         let (bound, mut plan) =
             self.checked_plan_for_row(&workspace, None, &state["agentRequests"][&id])?;
+        if self.covering_native_gate(&plan)?.is_some() {
+            return Err(ProjectError::code("current_user_required"));
+        }
         let receipt =
             hub.commit_parent_coordination(transaction(bound, Command::UserDecision { input }))?;
         let state = hub.read_state(&workspace)?;

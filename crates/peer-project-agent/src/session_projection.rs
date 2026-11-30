@@ -1795,6 +1795,9 @@ fn project_session_value(
         && row["responder"] == "user"
         && row["decisionCard"].is_object()
         && row["linkedNativeGate"].is_null()
+        && supervisor
+            .covering_native_gate(plan)
+            .is_ok_and(|gate| gate.is_none())
         && !peer_runtime::parent_coordination::coordination_payload_sensitive(&row["decisionCard"])
     {
         session.insert("coordinationDecision".into(), row["decisionCard"].clone());

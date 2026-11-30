@@ -11164,32 +11164,8 @@ async fn adr143_live_permission_gate_covers_the_existing_decision_without_a_seco
         .request_id
         .clone()
         .unwrap();
-    let plan = host.supervisor().read_plan(&source.plan_id).unwrap();
-    let stream = plan["delegationOrigin"]["executionGeneration"]
-        .as_str()
-        .unwrap();
-    let worker_conversation = plan["delegationOrigin"]["workerConversationId"]
-        .as_str()
-        .unwrap();
     let approval_id = "permission-for-source";
-    host.approvals()
-        .open(
-            &peer_store::HostApproval {
-                approval_id,
-                workspace_id: Some(&workspace),
-                conversation_id: worker_conversation,
-                stream_id: stream,
-                plan_id: Some(&source.plan_id),
-                session_id: Some(&source.session_id),
-                capability_id: "local.file.read",
-                args_digest: &"a".repeat(64),
-                policy_revision: "1",
-                created_at: &peer_project_agent::now_iso(),
-                deadline_at: None,
-            },
-            None,
-        )
-        .unwrap();
+    adr143_open_approval(&host, &workspace, &source, approval_id);
     let request = request_id.clone();
     let bot = start_mock_server(vec![
         Box::new(|_| {
@@ -11238,6 +11214,34 @@ async fn adr143_live_permission_gate_covers_the_existing_decision_without_a_seco
             .any(|row| row["state"] == "open" && row["approvalId"] == approval_id)
     );
     host.close();
+}
+
+fn adr143_open_approval(
+    host: &NativeProjectHost,
+    workspace: &str,
+    source: &peer_project_agent::WorkSessionSummary,
+    approval_id: &str,
+) -> Value {
+    let plan = host.supervisor().read_plan(&source.plan_id).unwrap();
+    let origin = &plan["delegationOrigin"];
+    host.approvals()
+        .open(
+            &peer_store::HostApproval {
+                approval_id,
+                workspace_id: Some(workspace),
+                conversation_id: origin["workerConversationId"].as_str().unwrap(),
+                stream_id: origin["executionGeneration"].as_str().unwrap(),
+                plan_id: Some(&source.plan_id),
+                session_id: Some(&source.session_id),
+                capability_id: "local.file.read",
+                args_digest: &"a".repeat(64),
+                policy_revision: "1",
+                created_at: &peer_project_agent::now_iso(),
+                deadline_at: None,
+            },
+            None,
+        )
+        .unwrap()
 }
 
 #[tokio::test]
@@ -11354,6 +11358,44 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
             .len(),
         2
     );
+    let approval = adr143_open_approval(
+        &host,
+        &workspace,
+        &session,
+        "opened-after-coordination-card",
+    );
+    assert!(
+        peer_project_agent::get_session_projected(home.path(), &session.session_id, None)
+            .unwrap()
+            .get("coordinationDecision")
+            .is_none()
+    );
+    assert_eq!(
+        host.supervisor()
+            .submit_coordination_decision(peer_protocol::SubmitCoordinationDecision {
+                workspace_id: workspace.clone(),
+                request_id: request.clone(),
+                expected_revision: 2,
+                chosen_option_id: None,
+                free_text: Some("A hidden card must not accept a late submission.".into()),
+                action_kind: peer_protocol::CoordinationDecisionAction::Answer,
+                actor_ref: "user:local".into(),
+                input_id: "covered-card".into(),
+            })
+            .unwrap_err()
+            .code,
+        "current_user_required"
+    );
+    host.approvals()
+        .decide(
+            &approval,
+            peer_store::ApprovalState::Approved,
+            peer_store::ApprovalDecision::LocalUser,
+            &peer_project_agent::now_iso(),
+            None,
+            None,
+        )
+        .unwrap();
     let user_projection = host.supervisor().read_plan(&session.plan_id).unwrap();
     host.supervisor()
         .save_plan_json(&parent_projection)
