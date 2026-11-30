@@ -4,9 +4,9 @@
 //! - `project_agent` (when enabled on Desktop host): projects ONLY `publish_interactive_result`
 //!   (`inspect_interactive_result` is already registered on `ProjectCapabilityProvider`), writing
 //!   only to the Bot's internal result space with canonical `bot-reply:<turnId>` source identity.
-//! - `session_worker` (when enabled on Desktop host): projects both `publish_interactive_result`
-//!   and `inspect_interactive_result`, even on `readOnly: true` tasks (internal publication
-//!   exception per ADR 118 §9.1).
+//! - `session_worker` (on an enabled Desktop host): projects explicitly requested tools.
+//!   Publishing includes inspection for receipt reconciliation and can be admitted
+//!   on `readOnly: true` tasks (internal publication exception per ADR 118 §9.1).
 //! - `verifier` / `visual_verifier`: projects ONLY `inspect_interactive_result`, never publish.
 //! - OpenUI DSL validation and pure evaluation delegate to `InteractiveContentBridge`
 //!   (mounted by Desktop over reverse RPC), keeping CLI/TUI free of JS/OpenUI dependencies.
@@ -43,6 +43,8 @@ use std::{
 };
 
 pub const INTERACTIVE_READ_RULES: &str = "Peer interactive result inspection. Use only projected inspect_interactive_result and an admitted fixed result/publication reference. Main Bot reads metadata/text only; worker/Verifier may read fixed program/data and bounded pure evaluation. User conditions must be explicitly admitted frozen followups, never latest UI state. Keep source classification, version, redaction and truncation. Pending/unknown publication requires original-call reconciliation, never reexecution or new publication. Read/compute Evidence is not source business truth, task verification or acceptance. Interactive controls do not grant execution, permission or canonical user input. Existing report, verification and post_reply paths retain authority.";
+
+const WORKER_INTERACTIVE_DELIVERY_RULES: &str = "Call publish_interactive_result only when the delegated task calls for an interactive deliverable. After confirmed publication, cite the fixed artifactRef in your factual report. The result is available in task Evidence and can be delivered by the parent Bot. Do not end the report with \"view the interactive card\", \"see the card below\", or any instruction to click or expand a card in the Worker conversation.";
 
 const MAX_REPAIR_FAILURES: usize = 3; // initial attempt + at most 2 repairs
 const MAX_INPUT_BINDINGS: usize = 16;
@@ -242,16 +244,17 @@ fn inspect_schema() -> Value {
     })
 }
 
-/// Builds the `L5_TOOL_RULES` context extension JSON for `peer-runtime` ordinary context assembly.
+/// Builds the `L5_TOOL_RULES` context extension for delegated work and verification.
 pub fn interactive_context_extension(
     bridge: Option<&dyn InteractiveContentBridge>,
     can_publish: bool,
 ) -> Value {
     let content = if can_publish {
-        bridge
+        let catalog = bridge
             .and_then(|b| b.catalog_prompt())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| INTERACTIVE_READ_RULES.to_owned())
+            .unwrap_or_else(|| INTERACTIVE_READ_RULES.to_owned());
+        format!("{catalog}\n\n{WORKER_INTERACTIVE_DELIVERY_RULES}")
     } else {
         INTERACTIVE_READ_RULES.to_owned()
     };
@@ -302,12 +305,17 @@ impl CapabilityProvider for WorkSessionInteractiveProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
         let mut out = Vec::new();
         if self.allows_publish() {
+            let delivery_rules = if self.ctx.role == "project_agent" {
+                "Default to Markdown. Publish only for an explicit request for a view, dashboard, calculator, filter, or chart, or when controls or a structured visual comparison add value Markdown cannot express clearly. Never wrap or repeat a plain-text report in a static card. Desktop can show confirmed results below your main Bot reply and expand them into the side panel."
+            } else {
+                WORKER_INTERACTIVE_DELIVERY_RULES
+            };
             out.push((
                 INTERACTIVE_PUBLISH_TOOL.to_owned(),
                 json!({
                     "capabilityId": INTERACTIVE_PUBLISH_CAPABILITY,
                     "name": INTERACTIVE_PUBLISH_TOOL,
-                    "description": "Publish a bounded Peer interactive result (OpenUI card, filterable table, chart, or calculator) as an internal user artifact of this project Bot. Use only the current admitted catalog, fixed materials or model-data, and an explicit create or revise base. In Desktop, published cards render inline inside your reply bubble and can expand into the side panel. This does not write project files, run commands, refresh external data, approve actions, or complete a task. Model data stays labelled as assumptions.",
+                    "description": format!("Publish a bounded Peer interactive result as an internal user artifact of this project Bot. {delivery_rules} Use only the admitted catalog, fixed materials or model-data, and an explicit create or revise base. Model data stays labelled as assumptions. This tool does not write project files, run commands, refresh external data, approve actions, or complete a task."),
                     "source": "native",
                     "riskLevel": "L2_local_write",
                     "dataLevel": "D2_sensitive",
@@ -1450,6 +1458,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_projection_and_context_follow_explicit_interactive_requirements() {
+        use crate::test_model::{AutoAllowPermission, mock_model, sse_text, start_mock_server};
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("README.md"), "# Fixture").unwrap();
+        let host = crate::NativeProjectHost::new_for_surface(
+            home.path(),
+            HostSurface::Desktop,
+            "test",
+            Some(1),
+        )
+        .unwrap();
+        host.set_interactive_bridge(Some(Arc::new(FakeOpenUiBridge {
+            fail_first: AtomicUsize::new(0),
+        })));
+        host.set_interactive_enabled_override(Some(true));
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Test Bot"))
+            .unwrap();
+        let workspace_id = &entry.workspace_id;
+        let supervisor = host.supervisor();
+
+        for (read_only, required, publish, inspect) in [
+            (false, vec![], false, false),
+            (true, vec![INTERACTIVE_INSPECT_CAPABILITY], false, true),
+            (true, vec![INTERACTIVE_PUBLISH_CAPABILITY], true, true),
+            (false, vec![INTERACTIVE_PUBLISH_TOOL], true, true),
+        ] {
+            let mut request = spawn_req(workspace_id, workspace.path(), read_only, required);
+            request.parent_conversation_id = profile.agent_conversation_id.clone().unwrap();
+            request.title = format!("Inspect fixture {read_only} {publish} {inspect}");
+            request.brief = "Read the fixture and report the result.".into();
+            request.success_criteria = vec![SpawnCriterion {
+                id: None,
+                kind: "file-exists".into(),
+                description: "README.md exists".into(),
+                command: None,
+                path: Some("README.md".into()),
+                expect: None,
+            }];
+            let session = supervisor.spawn_session(request, true).unwrap();
+            supervisor.promote_queued(workspace_id, true).unwrap();
+            let server = start_mock_server(vec![Box::new(|_| sse_text("Checked the fixture."))]);
+            let outcome = supervisor
+                .run_session_episode(
+                    workspace_id,
+                    &session.session_id,
+                    &mock_model(&server.endpoint),
+                    &mut AutoAllowPermission,
+                    4,
+                    &CancellationToken::new(),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.status, "completed");
+            let requests = server.requests.lock().unwrap();
+            let request = &requests[0];
+            let messages = request["messages"].as_array().unwrap();
+            let system = messages[0]["content"].as_str().unwrap();
+            let tools = request["tools"].as_array().unwrap();
+            let find_tool = |name| tools.iter().find(|tool| tool["function"]["name"] == name);
+            assert_eq!(find_tool(INTERACTIVE_PUBLISH_TOOL).is_some(), publish);
+            assert_eq!(find_tool(INTERACTIVE_INSPECT_TOOL).is_some(), inspect);
+            assert_eq!(system.contains("peer-basic-1"), publish);
+            assert_eq!(system.contains(WORKER_INTERACTIVE_DELIVERY_RULES), publish);
+            for message in messages.iter().filter(|message| message["role"] == "user") {
+                assert!(
+                    !message["content"]
+                        .to_string()
+                        .contains(INTERACTIVE_PUBLISH_TOOL),
+                    "publication guidance belongs in System Context"
+                );
+            }
+            if let Some(tool) = find_tool(INTERACTIVE_PUBLISH_TOOL) {
+                let desc = tool["function"]["description"].as_str().unwrap();
+                assert!(desc.contains("task Evidence"));
+                assert!(!desc.contains("in your reply bubble"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn publish_validates_commits_reconciles_and_verifier_evaluates() {
         let dir = tempdir().unwrap();
         let ws = tempdir().unwrap();
@@ -1603,6 +1695,10 @@ mod tests {
         let manifests = provider.manifests();
         assert_eq!(manifests.len(), 1);
         assert_eq!(manifests[0].0, INTERACTIVE_PUBLISH_TOOL);
+        let description = manifests[0].1["description"].as_str().unwrap();
+        assert!(description.contains("Default to Markdown"));
+        assert!(description.contains("Never wrap or repeat a plain-text report"));
+        assert!(description.contains("below your main Bot reply"));
         assert!(
             manifests[0].1["modeScopes"]
                 .as_array()

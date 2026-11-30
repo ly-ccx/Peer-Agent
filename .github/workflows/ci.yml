@@ -85,6 +85,11 @@ jobs:
       - name: Native CLI scoped validation
         run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
 
+      - name: Run ADR 140 G08 against the RC.46 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/adr140-rc46-fixture.mjs
+
       - name: Preserve native CLI terminal checks
         if: always()
         uses: actions/upload-artifact@v7
@@ -195,6 +200,17 @@ jobs:
       - name: Check workspace compilation on Windows MSVC
         run: cargo check --locked --workspace
 
+      - name: Verify Windows JavaScript and Rust model lock recovery
+        shell: pwsh
+        run: |
+          cargo build --locked -p peer-store --features test-fixtures --example model-config-conformance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern=quarantine packages/runtime-node/src/model-config-file.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/native-cli/model-config-store.mjs --locks-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-store --lib lock::tests -- --nocapture
+
       - name: Build Windows release binaries (peer-native + peer-credential-helper)
         run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
 
@@ -205,7 +221,7 @@ jobs:
         run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib
 
       - name: Run Windows cross-platform integration tests
-        run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared
+        run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared --test classic_domains
 
       - name: Test Markdown memory transactions on Windows MSVC
         shell: pwsh
@@ -216,6 +232,17 @@ jobs:
           cargo test --locked -p peer-store --features test-fixtures --test memory_markdown
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p peer-protocol --test memory_wire
+
+      - name: Run ADR 140 G02 policy on Windows MSVC
+        shell: pwsh
+        run: |
+          $policyQa = Join-Path $env:RUNNER_TEMP ("adr140-policy-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $policyQa | Out-Null
+          $env:PEER_AGENT_HOME = Join-Path $policyQa "home"
+          cargo test --locked -p peer-core-rpc --test adr140_policy adr140_g02
+
+      - name: Run ADR 140 G08 against RC.46 on Windows MSVC
+        run: node scripts/adr140-rc46-fixture.mjs
 
       - name: Smoke test peer-native.exe
         shell: pwsh

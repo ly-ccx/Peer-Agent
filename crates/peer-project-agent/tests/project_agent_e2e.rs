@@ -1333,6 +1333,30 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
     ));
 }
 
+async fn priced_usage_model(
+    home: &std::path::Path,
+    endpoint: &str,
+    cancel: &CancellationToken,
+) -> NativeModel {
+    let base = endpoint.trim_end_matches("/chat/completions");
+    let now = time::OffsetDateTime::now_utc();
+    let period = format!("{:04}-{:02}", now.year(), now.month() as u8);
+    fs::write(
+        home.join("llm-providers.json"),
+        json!({"version":2,"channels":[{"id":"mock","provider":"openai",
+            "channelId":"openai-compatible","authMethod":"api_key","baseUrl":base,"apiKeyConfigured":false,
+            "spendBudget":{"monthlyLimitUsd":"200","resetTimezone":"UTC",
+              "anchor":{"periodKey":period,"amountUsd":"250","capturedAtUtc":format!("{period}-01T00:00:00Z"),"source":"manual"}}}],
+            "models":[{"id":"mock::usage","groupId":"mock","model":"usage","enabled":true,
+                "pricingSource":"manual","inputPrice":10,"outputPrice":20}]}).to_string(),
+    ).unwrap();
+    peer_runtime::model_config::load_model(
+        home,
+        &json!({"modelProviderId":"mock::usage","providerId":"mock","family":"openai","modelId":"usage"}),
+        cancel,
+    ).await.unwrap()
+}
+
 #[tokio::test]
 async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_streaming_activity() {
     let home = tempdir().unwrap();
@@ -1357,8 +1381,10 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
             }),
         )
     })]);
-    let model = mock_model(&server.endpoint);
     let cancel = CancellationToken::new();
+    let model = priced_usage_model(home.path(), &server.endpoint, &cancel).await;
+    let budget = peer_store::channel_budget::channel_budget(home.path(), "mock", None).unwrap();
+    assert_eq!(budget.local_budget.unwrap().percent_used, Some(125.0));
     let mut perm = AutoAllowPermission;
     let tick = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
@@ -1382,9 +1408,28 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     assert_eq!(bot_row["role"], "project_agent");
     assert_eq!(bot_row["workspaceId"], entry.workspace_id);
     assert_eq!(bot_row["providerRequestCount"], 1);
+    assert_eq!(bot_row["groupId"], "mock");
+    assert_eq!(bot_row["modelProviderId"], "mock::usage");
     assert_eq!(bot_row["inputTokens"], 20);
     assert_eq!(bot_row["outputTokens"], 5);
     assert_eq!(bot_row["totalTokens"], 25);
+    assert_eq!(bot_row["estimatedCostUsd"], 0.0003);
+    assert_eq!(bot_row["pricingSource"], "manual");
+    assert_eq!(bot_row["requestBreakdown"][0]["estimatedCostUsd"], "0.0003");
+    assert_eq!(bot_row["requestBreakdown"][0]["groupId"], "mock");
+
+    let replay = host
+        .conversations()
+        .record_runtime_turn_usage(
+            &conv_id,
+            &serde_json::from_value(bot_row.clone()).unwrap(),
+            bot_row,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay["ledgerRow"], *bot_row);
+    assert_eq!(fs::read_to_string(&ledger_path).unwrap(), ledger_raw);
 
     let raw = host
         .conversations()
@@ -2166,6 +2211,35 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
 }
 
 #[tokio::test]
+async fn failed_bot_reply_bills_observed_usage_once() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(ws.path(), Some("PricedBot")).unwrap();
+    host.submit_user_input(&entry.workspace_id, "empty", "Check usage on failure", None)
+        .unwrap();
+    let (server, cancel) = (
+        start_mock_server(vec![Box::new(|_| sse_text(""))]),
+        CancellationToken::new(),
+    );
+    let model = priced_usage_model(home.path(), &server.endpoint, &cancel).await;
+    let mut perm = AutoAllowPermission;
+    let tick = host
+        .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
+        .await
+        .unwrap();
+    let turn = tick.last_turn.unwrap();
+    assert!(matches!(turn.end, TurnEndKind::Failed { .. }));
+    let raw = fs::read_to_string(home.path().join("usage/requests.jsonl")).unwrap();
+    assert_eq!(raw.lines().count(), 1);
+    let row: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(row["streamId"], turn.turn_id);
+    assert_eq!(row["requestBreakdown"][0]["estimatedCostUsd"], "0.00023");
+    assert_eq!(row["pricingSource"], "manual");
+    host.close();
+}
+
+#[tokio::test]
 async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_continuity() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -2236,7 +2310,7 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
         }),
     ]);
 
-    let model = mock_model(&server.endpoint);
+    let model = priced_usage_model(home.path(), &server.endpoint, &cancel1).await;
     let mut perm = AutoAllowPermission;
     let tick1 = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel1)
@@ -2246,6 +2320,20 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     assert_eq!(
         tick1.last_turn.as_ref().unwrap().end,
         TurnEndKind::UserStopped
+    );
+
+    let turn_id = &tick1.last_turn.as_ref().unwrap().turn_id;
+    let ledger = fs::read_to_string(home.path().join("usage/requests.jsonl")).unwrap();
+    let charged = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| &row["streamId"] == turn_id)
+        .collect::<Vec<_>>();
+    assert_eq!(charged.len(), 1);
+    assert_eq!(charged[0]["pricingSource"], "manual");
+    assert_eq!(
+        charged[0]["requestBreakdown"][0]["estimatedCostUsd"],
+        "0.0003"
     );
 
     let messages = host
@@ -4406,6 +4494,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
             untrusted: false,
             fingerprint: format!("fp-mem-{}", idx + 1),
             extracted: false,
+            project_only: false,
         };
         host.memory_curator()
             .episodes()
@@ -4458,7 +4547,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
     // verified fact with file anchor is stored.
     let out1 = host
         .memory_curator()
-        .extract_due_with_model(&ws_id, ws.path(), timestamps[0], true, &model, &cancel)
+        .extract_due_with_model(&ws_id, ws.path(), timestamps[0], &model, &cancel)
         .await
         .unwrap();
     assert!(!out1.learned_ids.is_empty());
@@ -4491,7 +4580,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
     // Episode 2: still below 3-episode threshold.
     let _out2 = host
         .memory_curator()
-        .extract_due_with_model(&ws_id, ws.path(), timestamps[1], true, &model, &cancel)
+        .extract_due_with_model(&ws_id, ws.path(), timestamps[1], &model, &cancel)
         .await
         .unwrap();
     assert!(
@@ -4505,20 +4594,26 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
             .is_empty()
     );
 
-    // Episode 3 via host.run_background_maintenance: activates user preference at count 3.
+    // Episode 3 records the candidate while explicit preference confirmation is unavailable.
     let maint_rep = host
         .run_background_maintenance(&ws_id, timestamps[2], Some(&model), &cancel)
         .await
         .unwrap();
-    assert!(!maint_rep.curator_learned_ids.is_empty());
+    assert!(maint_rep.curator_learned_ids.is_empty());
     let active_prefs_after_3 = host.memory().list(&MemoryFilter {
         scope: Some("user"),
         workspace_id: None,
         kind: Some("preference"),
         status: Some("active"),
     });
-    assert_eq!(active_prefs_after_3.len(), 1);
-    assert_eq!(active_prefs_after_3[0].confirmed_count, 3);
+    assert!(active_prefs_after_3.is_empty());
+    let candidates = host.memory_curator().episodes().list_candidates(&ws_id);
+    let preference = candidates
+        .iter()
+        .find(|row| row.candidate["kind"] == "preference")
+        .unwrap();
+    assert_eq!(preference.episode_ids.len(), 3);
+    assert_eq!(preference.status, "candidate");
 
     // Write an expired memory and mutate src/db.rs, then run next-day daily maintenance.
     let exp_item = host

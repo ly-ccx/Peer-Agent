@@ -15,12 +15,13 @@ use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, ProjectAgentActivity, ProjectError, is_valid_workspace_id,
     needs_recovery_attention, now_iso, now_iso_offset_ms, sha256_json,
+    supervisor::frozen_worker_selection,
 };
 use peer_protocol::{HostSurface, approval_args_digest};
 use peer_runtime::{
     CancellationToken,
     model::NativeModel,
-    model_catalog::{has_role_model_config, resolve_role_model},
+    model_catalog::{has_role_model_config, resolve_desktop_model, resolve_role_model},
     model_config::load_model,
     session_host::{LocalPermissionDecision, PermissionInput},
 };
@@ -136,7 +137,6 @@ impl InteractiveContentBridge for RpcInteractiveContentBridge {
 #[derive(Debug, Clone)]
 pub(crate) struct HostRuntimeSettings {
     pub proactivity: String,
-    pub learn_preferences: bool,
     pub concurrency: Option<usize>,
     pub heartbeat_interval_ms: u64,
 }
@@ -145,7 +145,6 @@ impl Default for HostRuntimeSettings {
     fn default() -> Self {
         Self {
             proactivity: "standard".to_owned(),
-            learn_preferences: true,
             concurrency: None,
             heartbeat_interval_ms: HEARTBEAT_INTERVAL.as_millis() as u64,
         }
@@ -338,17 +337,24 @@ impl ProjectHostRuntime {
     }
 
     pub fn emit_changed(&self, workspace_ids: Vec<String>) {
+        self.emit_workspace_changes(workspace_ids, false);
+    }
+
+    pub fn emit_memory_policy_changed(&self, workspace_ids: Vec<String>) {
+        self.emit_workspace_changes(workspace_ids, true);
+    }
+
+    fn emit_workspace_changes(&self, workspace_ids: Vec<String>, memory_policy_changed: bool) {
         if workspace_ids.is_empty() {
             return;
         }
         let peer = self.peer.clone();
         self.spawner.spawn_send(async move {
-            let _ = peer
-                .notify(
-                    "project.bot.changed",
-                    json!({ "workspaceIds": workspace_ids }),
-                )
-                .await;
+            let mut event = json!({ "workspaceIds": workspace_ids });
+            if memory_policy_changed {
+                event["memoryPolicyChanged"] = json!(true);
+            }
+            let _ = peer.notify("project.bot.changed", event).await;
         });
     }
 
@@ -383,9 +389,6 @@ impl ProjectHostRuntime {
         if let Ok(mut st) = self.settings.lock() {
             if let Some(p) = params.get("proactivity").and_then(Value::as_str) {
                 st.proactivity = p.to_owned();
-            }
-            if let Some(lp) = params.get("learnPreferences").and_then(Value::as_bool) {
-                st.learn_preferences = lp;
             }
             if let Some(c) = params.get("concurrency").and_then(Value::as_u64) {
                 st.concurrency = usize::try_from(c).ok().filter(|n| *n > 0);
@@ -752,11 +755,14 @@ impl ProjectHostRuntime {
             if !self.spawner.spawn_isolated_local(
                 &format!("peer-maint-{ws_id}"),
                 move || async move {
-                    let model_opt = rt
-                        .load_model_for_role(&ws, "memory_curator", &maint_cancel)
-                        .await
-                        .ok()
-                        .map(|(m, _)| m);
+                    let model_opt = if rt.host().memory_policy(&ws).allows_curation() {
+                        rt.load_model_for_role(&ws, "memory_curator", &maint_cancel)
+                            .await
+                            .ok()
+                            .map(|(m, _)| m)
+                    } else {
+                        None
+                    };
                     let at = now_iso();
                     if !maint_cancel.is_cancelled()
                         && rt.host.holds_lease(&ws)
@@ -1291,22 +1297,24 @@ impl ProjectHostRuntime {
         session_id: &str,
         cancel: &CancellationToken,
     ) {
+        let Some(plan) = self
+            .host
+            .supervisor()
+            .find_plan_by_session(workspace_id, session_id)
+        else {
+            return;
+        };
         match self
-            .load_model_for_role(workspace_id, "session_worker", cancel)
+            .load_worker_model(workspace_id, &plan["delegationOrigin"], cancel)
             .await
         {
-            Ok((worker_model, _)) => {
+            Ok(worker_model) => {
                 let verifier_model = self
                     .load_model_for_role(workspace_id, "verifier", cancel)
                     .await
                     .ok()
                     .map(|(m, _)| m);
-                let plan_id = self
-                    .host
-                    .supervisor()
-                    .find_plan_by_session(workspace_id, session_id)
-                    .and_then(|p| p["planId"].as_str().map(str::to_owned))
-                    .unwrap_or_default();
+                let plan_id = plan["planId"].as_str().unwrap_or_default().to_owned();
                 let mut permission = BotApprovalPermissionInput {
                     workspace_id: workspace_id.to_owned(),
                     session_id: session_id.to_owned(),
@@ -1353,6 +1361,35 @@ impl ProjectHostRuntime {
                 }
             }
         }
+    }
+
+    async fn load_worker_model(
+        &self,
+        workspace_id: &str,
+        origin: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<NativeModel, String> {
+        let Some(frozen) = frozen_worker_selection(origin) else {
+            return self
+                .load_model_for_role(workspace_id, "session_worker", cancel)
+                .await
+                .map(|(model, _)| model);
+        };
+        if let Some(loader) = &self.model_loader {
+            return loader(
+                self.data_home.clone(),
+                frozen["modelProviderId"].as_str().map(str::to_owned),
+                frozen["reasoningEffort"].as_str().map(str::to_owned),
+                frozen["fastMode"] == true,
+                cancel.clone(),
+            )
+            .await
+            .map(|loaded| loaded.model)
+            .map_err(|e| e.message);
+        }
+        load_model(&self.data_home, frozen, cancel)
+            .await
+            .map_err(|e| e.code.to_owned())
     }
 
     async fn load_model_for_role(
@@ -1420,18 +1457,23 @@ impl ProjectHostRuntime {
         ) {
             return sel.selection;
         }
-        if let Ok((m, pid)) = self
-            .load_model_for_role(workspace_id, "session_worker", cancel)
-            .await
-        {
-            let provider = pid.unwrap_or_else(|| m.provider().to_owned());
-            return json!({
-                "providerId": provider,
-                "modelProviderId": provider,
-                "modelId": m.model_id(),
-                "family": m.provider(),
-                "reasoningEffort": "default",
-            });
+        if let Some(loader) = &self.model_loader {
+            if let Ok(loaded) =
+                loader(self.data_home.clone(), None, None, false, cancel.clone()).await
+            {
+                let mut selection = json!({
+                    "providerId": loaded.provider_id,
+                    "modelProviderId": loaded.provider_id,
+                    "modelId": loaded.model.model_id(),
+                    "family": loaded.model.provider(),
+                });
+                if !loaded.effort.is_empty() {
+                    selection["reasoningEffort"] = json!(loaded.effort);
+                }
+                return selection;
+            }
+        } else if let Ok(resolved) = resolve_desktop_model(&self.data_home, None, None, false) {
+            return resolved.selection;
         }
         json!({})
     }
@@ -1763,6 +1805,71 @@ mod yielded_turn_tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn delegated_worker_loads_its_frozen_model_and_effort() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        config.model_loader = Some(Arc::new(move |_, id, effort, fast, _| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((id.clone(), effort.clone(), fast));
+            Box::pin(async move {
+                Ok(ResolvedTurnModel {
+                    model: NativeModel::new(
+                        ModelConfig {
+                            endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+                            model: "test-model".into(),
+                            provider: "openai".into(),
+                            wire: Wire::Chat,
+                            generation: Default::default(),
+                        },
+                        None,
+                        Duration::from_secs(1),
+                    )
+                    .unwrap(),
+                    provider_id: id.unwrap_or_else(|| "default-model".into()),
+                    effort: effort.unwrap_or_else(|| "low".into()),
+                })
+            })
+        }));
+        let cancel = CancellationToken::new();
+        let engine = CoreEngine::new(config, cancel.clone(), None).unwrap();
+        let mut origin = json!({ "modelSelection": { "worker": {
+            "modelProviderId": "worker-entry", "providerId": "worker-channel", "family": "openai",
+            "modelId": "test-model", "reasoningEffort": "high", "fastMode": true,
+        } } });
+        engine
+            .project_host
+            .load_worker_model("worker-workspace", &origin, &cancel)
+            .await
+            .unwrap();
+        origin["modelSelection"]["worker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoningEffort");
+        engine
+            .project_host
+            .load_worker_model("worker-workspace", &origin, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (Some("worker-entry".into()), Some("high".into()), true),
+                (Some("worker-entry".into()), None, true),
+            ]
+        );
+        let resolved = engine
+            .project_host
+            .worker_selection_json("worker-workspace", &cancel)
+            .await;
+        assert_eq!(resolved["modelProviderId"], "default-model");
+        assert_eq!(resolved["reasoningEffort"], "low");
+    }
 
     #[tokio::test]
     async fn stop_response_during_yield_handoff_prevents_next_dispatch() {

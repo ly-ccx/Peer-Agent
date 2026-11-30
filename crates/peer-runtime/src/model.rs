@@ -22,6 +22,8 @@ mod reply_draft;
 mod sse;
 pub use continuation::LiveHistory;
 mod error;
+mod gemini_error;
+pub(crate) mod pricing;
 mod sse_frame;
 mod stream;
 mod usage;
@@ -46,6 +48,7 @@ pub struct NativeModel {
     context_window: Option<u64>,
     headers: reqwest::header::HeaderMap,
     compatibility: Option<Arc<grok::Compatibility>>,
+    pricing: Arc<pricing::RequestPricing>,
 }
 /// An encoded request bound to the exact provider instance that built it.
 /// Preflight counting and all physical sends use its original immutable wire bytes.
@@ -79,6 +82,7 @@ pub struct ModelTurn {
     pub calls: Vec<ModelToolCall>,
     pub usage: Option<Value>,
     pub request_fingerprint: String,
+    pub request_spend: Option<Arc<peer_protocol::RequestSpend>>,
     pub(crate) continuation: Option<continuation::Continuation>,
 }
 
@@ -101,6 +105,17 @@ pub enum ModelDelta<'a> {
 }
 
 impl NativeModel {
+    pub(crate) fn with_pricing(mut self, pricing: pricing::RequestPricing) -> Self {
+        self.pricing = Arc::new(pricing);
+        self
+    }
+
+    fn is_official_gemini(&self) -> bool {
+        self.wire == wire::Wire::Gemini
+            && self.endpoint.scheme() == "https"
+            && self.endpoint.host_str() == Some("generativelanguage.googleapis.com")
+            && self.endpoint.port_or_known_default() == Some(443)
+    }
     pub fn context_window(&self) -> Option<u64> {
         self.context_window
     }
@@ -128,6 +143,19 @@ impl NativeModel {
         }
         Ok(self)
     }
+    #[cfg(feature = "test-fixtures")]
+    pub fn with_grok_compatibility_fixture(
+        self,
+        home: &std::path::Path,
+    ) -> Result<Self, ModelError> {
+        if !home.join(".native-cli-fixture").is_file()
+            || !home.join(".native-model-oauth-fixture.json").is_file()
+        {
+            return Err(ModelError::new("model_oauth_fixture_denied"));
+        }
+        self.with_compatibility(home, "oauth_grok")
+    }
+
     pub(crate) fn validate_saved_media(&self, history: &Value) -> Result<(), ModelError> {
         media::admit(history, self.wire)
     }
@@ -192,6 +220,7 @@ impl NativeModel {
             context_window: None,
             headers: reqwest::header::HeaderMap::new(),
             compatibility: None,
+            pricing: Arc::default(),
         })
     }
     pub async fn turn(
@@ -387,6 +416,20 @@ impl PreparedRequest<'_> {
         &self,
         cancel: &CancellationToken,
         retry_deadline: Option<tokio::time::Instant>,
+        publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
+    ) -> Result<ModelTurn, ModelError> {
+        // Keep transport state out of the ordinary cognition futures that embed
+        // this request while handling tool permissions and retries.
+        Box::pin(self.send_with_admission(cancel, retry_deadline, || Ok(()), publish)).await
+    }
+
+    /// The admission guard lives through the first transport poll. Credential
+    /// and compatibility awaits take place before admission on every send.
+    pub async fn send_with_admission<G>(
+        &self,
+        cancel: &CancellationToken,
+        retry_deadline: Option<tokio::time::Instant>,
+        admit: impl Fn() -> Result<G, ModelError> + Sync,
         mut publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
     ) -> Result<ModelTurn, ModelError> {
         use ModelFailurePhase::{Connect, FirstByte, Headers, MidStream, Terminal};
@@ -394,21 +437,29 @@ impl PreparedRequest<'_> {
         let model = self.owner;
         let mut stream = Some(stream::Stream::new(model.wire));
         let mut final_observation = None;
+        let mut spend_facts = pricing::GeminiSpendFacts::default();
+        let mut request_identity = None;
         let mut phase = Connect;
         let mut response_metadata = None;
         let read = async {
             let send_request = async {
                 match &model.compatibility {
-                    Some(adapter) => adapter.send(model, &self.bytes, cancel).await,
-                    None => model
-                        .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
-                        .await?
-                        .body(self.bytes.clone())
-                        .send()
-                        .await
-                        .map_err(ModelError::request_failed),
+                    Some(adapter) => adapter.send(model, &self.bytes, cancel, &admit).await,
+                    None => {
+                        let request = model
+                            .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
+                            .await?
+                            .body(self.bytes.clone());
+                        send_admitted(request, &admit).await
+                    }
                 }
             };
+            request_identity = model.pricing.group_id.as_ref().and_then(|_| {
+                let at = time::OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok()?;
+                Some((uuid::Uuid::new_v4().to_string(), at))
+            });
             let mut response = tokio::time::timeout(model.deadline, send_request)
                 .await
                 .map_err(|_| ModelError::new("model_timeout").at(Headers))??;
@@ -442,7 +493,11 @@ impl PreparedRequest<'_> {
                 let body = tokio::time::timeout(model.deadline, read_error)
                     .await
                     .map_err(|_| ModelError::new("model_timeout"))??;
-                return Err(ModelError::http(status, &body));
+                return Err(if model.is_official_gemini() && status == 429 {
+                    ModelError::gemini_429(&body)
+                } else {
+                    ModelError::http(status, &body)
+                });
             }
             if !sse_content_type_allowed(response.headers()) {
                 return Err(ModelError::new("model_content_type_invalid").at(Headers));
@@ -482,6 +537,7 @@ impl PreparedRequest<'_> {
                 }
             }
             final_observation = decoder.observed_usage();
+            spend_facts = decoder.gemini_spend_facts(&self.body);
             let mut turn = stream
                 .take()
                 .expect("one request decoder")
@@ -502,26 +558,54 @@ impl PreparedRequest<'_> {
             biased;
             _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
             _ = retry_timeout => Err(ModelError::new("model_timeout")),
-            result = read => result,
+            // Keep the streaming reader off the enclosing conversation future's stack.
+            result = Box::pin(read) => result,
         };
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
-        result.map_err(|error| {
-            let error = if matches!(error.code, "model_timeout" | "model_stream_interrupted") {
-                stream
-                    .as_ref()
-                    .and_then(stream::Stream::terminal_stop_error)
-                    .unwrap_or(error)
-            } else {
-                error
-            }
-            .at(phase);
-            let error = match response_metadata {
-                Some((status, delay)) => error.response(status, delay),
-                None => error,
-            };
-            error.observed(self.fingerprint.clone(), observation)
-        })
+        if let Some(decoder) = &stream {
+            spend_facts = decoder.gemini_spend_facts(&self.body);
+        }
+        let request_spend =
+            request_identity
+                .zip(model.pricing.group_id.as_ref())
+                .map(|((id, at), group_id)| {
+                    let price = observation
+                        .as_ref()
+                        .and_then(|u| model.pricing.quote(model, u, &spend_facts, &at));
+                    Arc::new(peer_protocol::RequestSpend {
+                        id,
+                        at,
+                        group_id: group_id.clone(),
+                        model: model.model.clone(),
+                        model_version: spend_facts.model_version,
+                        raw_prompt_tokens: spend_facts.raw_prompt_tokens,
+                        usage: observation.clone(),
+                        estimated_cost_usd: price.map(|(cost, _)| cost),
+                        pricing_source: price.map(|(_, source)| source.to_owned()),
+                    })
+                });
+        result
+            .map(|mut turn| {
+                turn.request_spend = request_spend.clone();
+                turn
+            })
+            .map_err(|error| {
+                let error = if matches!(error.code, "model_timeout" | "model_stream_interrupted") {
+                    stream
+                        .as_ref()
+                        .and_then(stream::Stream::terminal_stop_error)
+                        .unwrap_or(error)
+                } else {
+                    error
+                }
+                .at(phase);
+                let error = match response_metadata {
+                    Some((status, delay)) => error.response(status, delay),
+                    None => error,
+                };
+                error.observed(self.fingerprint.clone(), observation, request_spend)
+            })
     }
 }
 async fn response_chunk(
@@ -568,6 +652,23 @@ fn decode(bytes: &[u8], max: usize) -> Result<Value, ModelError> {
     )
     .map(|v| v.value)
     .map_err(|_| ModelError::new("model_payload_invalid"))
+}
+
+async fn send_admitted<G>(
+    request: reqwest::RequestBuilder,
+    admit: &(impl Fn() -> Result<G, ModelError> + Sync),
+) -> Result<reqwest::Response, ModelError> {
+    let mut first = true;
+    let mut send = std::pin::pin!(request.send());
+    std::future::poll_fn(|cx| {
+        let _guard = if std::mem::take(&mut first) {
+            Some(admit()?)
+        } else {
+            None
+        };
+        std::future::Future::poll(send.as_mut(), cx).map_err(ModelError::request_failed)
+    })
+    .await
 }
 
 #[cfg(test)]

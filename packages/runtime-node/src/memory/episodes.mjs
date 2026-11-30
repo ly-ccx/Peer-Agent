@@ -5,6 +5,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { readMemoryWriterGuard } from '../data-store.mjs';
 
 import { isMemoryWorkspaceId } from './memory-store.mjs';
 
@@ -37,6 +38,7 @@ export function createEpisodeLog({ rootDir } = {}) {
     throw new TypeError('episode log requires rootDir');
   }
   const root = rootDir;
+  const writerGuard = () => readMemoryWriterGuard(root);
 
   function memoryDir(workspaceId) {
     return path.join(root, 'projects', workspaceId, 'memory');
@@ -63,7 +65,7 @@ export function createEpisodeLog({ rootDir } = {}) {
   function readClock(workspaceId) {
     const file = clockFile(workspaceId);
     const empty = { lastRunAt: null, userInputs: 0, pendingTexts: [], fingerprints: [] };
-    if (!existsSync(file)) return empty;
+    if (writerGuard().readOnly || !existsSync(file)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'));
       return {
@@ -78,6 +80,7 @@ export function createEpisodeLog({ rootDir } = {}) {
   }
 
   function writeClock(workspaceId, clock) {
+    if (writerGuard().readOnly) return;
     if (!ensure(workspaceId)) return;
     writeFileSync(clockFile(workspaceId), `${JSON.stringify(clock)}\n`, 'utf8');
   }
@@ -112,6 +115,8 @@ export function createEpisodeLog({ rootDir } = {}) {
   }
 
   function appendJson(file, record) {
+    const guard = writerGuard();
+    if (guard.readOnly) throw Object.assign(new Error(guard.code), guard);
     mkdirSync(path.dirname(file), { recursive: true });
     appendFileSync(file, `${JSON.stringify(record)}\n`, 'utf8');
   }

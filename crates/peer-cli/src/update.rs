@@ -522,10 +522,46 @@ async fn install_release_update(update: &UpdateInfo) -> Result<(), String> {
         return Err("release archive does not contain peer and peer-credential-helper".into());
     };
 
+    if let Some(home) = peer_protocol::data_home() {
+        use peer_project_agent::memory::migration::{
+            MEMORY_WRITER_FLOOR, MemoryRootStatus, memory_root_status,
+        };
+        match memory_root_status(&home) {
+            MemoryRootStatus::Legacy => (),
+            MemoryRootStatus::Published => {
+                // Probe the candidate without letting it see the real data root.
+                let probe = tempfile::tempdir().map_err(|_| "memory_writer_probe_unavailable")?;
+                let result = Command::new(&new_peer)
+                    .args(["core", "memory-writer-floor"])
+                    .env("PEER_AGENT_HOME", probe.path())
+                    .output()
+                    .map_err(|_| "memory_writer_probe_unavailable")?;
+                if !result.status.success()
+                    || String::from_utf8_lossy(&result.stdout)
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .is_none_or(|floor| floor < MEMORY_WRITER_FLOOR)
+                {
+                    return Err("memory_writer_floor_unsupported".into());
+                }
+            }
+            status => return Err(status.code().into()),
+        }
+    }
     atomic_swap_pair(&executable, &helper, &new_peer, &new_helper)
 }
 
 async fn install_update(update: &UpdateInfo) -> Result<(), String> {
+    if let Some(home) = peer_protocol::data_home() {
+        use peer_project_agent::memory::migration::{MemoryRootStatus, memory_root_status};
+        match memory_root_status(&home) {
+            MemoryRootStatus::Legacy => (),
+            MemoryRootStatus::Published if update.source == InstallSource::Release => (),
+            MemoryRootStatus::Published => return Err("memory_writer_probe_unavailable".into()),
+            status => return Err(status.code().into()),
+        }
+    }
     match update.source {
         InstallSource::Pnpm => {
             let pkg = format!("@peer-agent/cli@{}", update.latest_version);
@@ -562,6 +598,21 @@ async fn install_update(update: &UpdateInfo) -> Result<(), String> {
 }
 
 pub fn run(check_only: bool) -> io::Result<CliExit> {
+    if let Some(home) = peer_protocol::data_home() {
+        use peer_project_agent::memory::migration::{MemoryRootStatus, memory_root_status};
+        let status = memory_root_status(&home);
+        if !matches!(
+            status,
+            MemoryRootStatus::Legacy | MemoryRootStatus::Published
+        ) {
+            writeln!(
+                io::stderr().lock(),
+                "{}",
+                serde_json::json!({ "code": status.code(), "readOnly": true })
+            )?;
+            return Ok(CliExit::Runtime);
+        }
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

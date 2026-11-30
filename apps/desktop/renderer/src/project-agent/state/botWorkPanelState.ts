@@ -58,10 +58,10 @@ export function workPanelRelativeTime(value: string, now: number, isZh: boolean)
   return isZh ? `${Math.floor(minutes / 1440)} 天` : `${Math.floor(minutes / 1440)}d`;
 }
 
-export function workPanelRowTone(session: DrawerSession, lane: WorkPanelLane) {
+export function workPanelRowTone(session: DrawerSession, lane: WorkPanelLane, hasDecisionCard = false) {
   if (session.status === 'failed' || session.verification?.outcome === 'failed') return 'failed';
   if (session.status === 'cancelled' || session.status === 'superseded') return 'cancelled';
-  if (lane === 'needsYou') return 'attention';
+  if (lane === 'needsYou' && (session.followUp?.owner !== 'bot' || hasDecisionCard)) return 'attention';
   if (lane === 'delivered') return 'delivered';
   return session.status === 'queued' ? 'queued' : 'running';
 }

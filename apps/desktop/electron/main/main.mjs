@@ -237,6 +237,8 @@ import { createPendingTaskIpcRegistrations } from './ipc/register-pending-task-i
 import { createPasswordVaultIpcRegistrations } from './ipc/register-password-vault-ipc.mjs';
 import { createProviderConfigurationIpcRegistrations } from './ipc/register-provider-configuration-ipc.mjs';
 import { createProviderAccessIpcRegistrations } from './ipc/register-provider-access-ipc.mjs';
+import { createProviderSpendIpcRegistrations } from './ipc/register-provider-spend-ipc.mjs';
+import { createProviderBillingSync } from './provider-billing-sync.mjs';
 import { createRuntimeHostIpcRegistrations } from './ipc/register-runtime-host-ipc.mjs';
 import { createWorkspaceIpcRegistrations } from './ipc/register-workspace-ipc.mjs';
 import { registerDesktopProjectAgent } from './project-agent/project-agent-host.mjs';
@@ -264,6 +266,7 @@ import { createConversationSessionApplicationService } from './conversation-sess
 import { createFileAccessApplicationService } from './file-access-application-service.mjs';
 import { readBoundedDirectoryEntries } from './workspace-file-search.mjs';
 import { createBotDocumentResolver } from './bot-document-reference.mjs';
+import { createBotDocumentSources } from './bot-document-sources.mjs';
 import { createGoalApplicationService } from './goal-application-service.mjs';
 import { createOpenPathApplicationService } from './open-path-application-service.mjs';
 import { createEditorLaunchService } from './editor-launch-service.mjs';
@@ -365,7 +368,7 @@ let lastProjectAgentShell = null;
 const settingsStore = createSettingsStore({
   onChange: (partial, next) => {
     if (!partial || typeof partial !== 'object') return;
-    const touchesBotPolicy = Object.hasOwn(partial, 'projectAgent') || Object.hasOwn(partial, 'memory');
+    const touchesBotPolicy = Object.hasOwn(partial, 'projectAgent');
     if (!touchesBotPolicy) return;
     const nextShell = next?.projectAgent?.shell === 'classic' ? 'classic' : 'bots';
     const switchedFromClassic = lastProjectAgentShell === 'classic' && nextShell !== 'classic';
@@ -459,7 +462,6 @@ function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
   return {
     enabled,
     ...(typeof policy?.projectAgent?.proactivity === 'string' ? { proactivity: policy.projectAgent.proactivity } : {}),
-    learnPreferences: policy?.memory?.learnPreferences !== false,
     interactiveResults: policy?.projectAgent?.interactiveResults === true,
     interactiveContext: INTERACTIVE_CONTEXT.content,
     ...(Number.isInteger(policy?.projectAgent?.concurrency) && policy.projectAgent.concurrency > 0
@@ -742,7 +744,7 @@ function desktopContinuityContextFromProjection(projection) {
 function broadcastToAllWindows(channel, payload) {
   const wins = BrowserWindow.getAllWindows();
   for (const win of wins) {
-    if (!win.isDestroyed()) win.webContents.send(channel, payload);
+    if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
   }
   if (channel === 'project-agent:changed') {
     try {
@@ -1625,11 +1627,25 @@ const providerConfigurationApplicationService = createProviderConfigurationAppli
   },
 });
 
+const providerBillingSync = createProviderBillingSync({
+  BrowserWindow, session,
+  getProvider: groupId => llmConfigStore.listProviders().find(item => (item.groupId || item.id) === groupId),
+  readBudget: classicCoreBridge.getChannelBudget,
+  saveBudget: classicCoreBridge.saveChannelBudget,
+});
+
+function getOrdinaryBrowserContents(id) {
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  const contents = webContents.fromId(id);
+  return providerBillingSync.ownsContents(contents) ? null : contents;
+}
+
 const providerAccessApplicationService = createProviderAccessApplicationService({
   fetchQuota: (id, force) => fetchProviderSubscriptionQuota({
     providerId: id,
     llmConfigStore,
     force,
+    readBudget: classicCoreBridge.getChannelBudget,
     fetchImpl: (url, init) => fetchWithConnectionRecovery(url, init, {
       provider: 'subscription-quota',
       model: 'quota',
@@ -1765,11 +1781,14 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
     report: notice => { if (!sourceSender.isDestroyed()) sourceSender.send('resource-feedback:notice', notice); },
   }),
   getActiveWebContentsId: () => getActiveWebContentsId(),
-  registerWebContents: (registration) => registerBrowserWebContents(registration),
+  registerWebContents: (registration) => {
+    if (!getOrdinaryBrowserContents(Number(registration?.webContentsId))) return { ok: false, error: "invalid_web_contents_id" };
+    return registerBrowserWebContents(registration);
+  },
   unregisterWebContents: (registration) => unregisterBrowserWebContents(registration),
   rebuildMenu: () => rebuildAppMenu(),
   getBrowserSession: () => session.fromPartition(PEER_BROWSER_PARTITION),
-  getWebContentsById: (id) => webContents.fromId(id),
+  getWebContentsById: getOrdinaryBrowserContents,
   resolveWindowFromSender: (sender) => BrowserWindow.fromWebContents(sender),
   showSaveDialog: (window, options) => dialog.showSaveDialog(window, options),
   getDownloadsPath: () => app.getPath('downloads'),
@@ -1826,7 +1845,7 @@ const browserFdaDragApplicationService = createBrowserFdaDragApplicationService(
 
 const passwordVaultFillApplicationService = createPasswordVaultFillApplicationService({
   revealPassword: (id) => passwordVaultStore.revealPassword(id),
-  getWebContents: (id) => webContents.fromId(id),
+  getWebContents: getOrdinaryBrowserContents,
 });
 
 const conversationSessionApplicationService = createConversationSessionApplicationService({
@@ -1931,14 +1950,8 @@ const workspaceApplicationService = createWorkspaceApplicationService({
 });
 
 const resolveBotDocumentReference = createBotDocumentResolver({
-  getWorkspace: workspaceId => projectAgentDirectory.projectAccess?.directory?.get(workspaceId),
-  getTaskSession: sessionId => projectAgentDirectory.projectAccess?.getSession(sessionId),
+  ...createBotDocumentSources({ getSettings: () => settingsStore.getAll(), getProjectAccess: () => projectAgentDirectory.projectAccess }),
   getTaskPlan: planId => goalPlanStore.getPlan(planId),
-  getKnownRoots: () => {
-    const settings = settingsStore.getAll();
-    return [...(settings.workspaces || []).map(item => typeof item === 'string' ? item : item?.path), settings.activeWorkspace]
-      .filter(value => typeof value === 'string' && path.isAbsolute(value));
-  },
   readGitOrigin: async root => {
     const [location, remote] = await Promise.all([
       execFileAsync('git', ['-C', root, 'rev-parse', '--show-toplevel']),
@@ -2007,7 +2020,7 @@ browserWindowController = createBrowserWindowController({
   getFeedbackRecipient: feedbackRecipientForConversation,
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request), popupFeedback: popupResourceFeedback, isZh: () => sessionStore.getSession().locale?.startsWith('zh'),
   BrowserWindow, WebContentsView, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
-  preloadPath: path.join(__dirname, '../preload/browser-window.cjs'), getWebContents: id => webContents.fromId(id),
+  preloadPath: path.join(__dirname, '../preload/browser-window.cjs'), getWebContents: getOrdinaryBrowserContents,
   getEntry: (conversationId, tabId) => tabId ? getBrowserEntry(conversationId, tabId) : getActiveBrowserEntry(conversationId),
   register: registerBrowserWebContents, unregister: unregisterBrowserWebContents, rebuildMenu: () => rebuildAppMenu(),
   getOwner: conversationId => {
@@ -2754,6 +2767,11 @@ function registerDesktopIpcHost() {
     }),
     ...createProviderAccessIpcRegistrations({
       providers: providerAccessApplicationService,
+    }),
+    ...createProviderSpendIpcRegistrations({
+      billingSync: providerBillingSync,
+      readBudget: classicCoreBridge.getChannelBudget,
+      saveBudget: classicCoreBridge.saveChannelBudget,
     }),
     ...createWorkspaceIpcRegistrations({ workspace: workspaceApplicationService, searchFiles: fileAccessApplicationService.searchWorkspaceFiles }),
     ...createFileAccessIpcRegistrations({ fileAccess: fileAccessApplicationService }),
@@ -3947,6 +3965,7 @@ function startLocalRuntime() {
     // goalPlanStore 实例，避免出现"两个实例指向同磁盘、需重挂载才同步"的 bug。
     goalProvider: createLocalGoalProvider({ goalPlanStore }),
     ensureBrowserReady: browserPanelRevealCoordinator.ensureBrowserReady,
+    resolveBrowserContents: getOrdinaryBrowserContents,
     webUiCapture,
     extraProviders: [
       ...(skillStore ? [createLocalSkillProvider({ skillStore })] : []),

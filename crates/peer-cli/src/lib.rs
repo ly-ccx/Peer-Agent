@@ -33,6 +33,7 @@ pub enum Command {
     Version,
     Acp,
     CoreStdio,
+    CoreMemoryWriterFloor,
     CoreDaemon {
         socket: Option<PathBuf>,
         quiet: bool,
@@ -46,6 +47,7 @@ pub enum Command {
     BotsJson {
         standalone: bool,
     },
+    BotsMemoryPolicy(bots::MemoryPolicyCommand),
     Interactive(terminal::InteractiveMode),
     Models,
     SessionsList,
@@ -192,6 +194,12 @@ pub fn command(argv: &[String]) -> Command {
                 _ => Command::Unavailable("exec: invalid max turns".into()),
             }
         }
+        Some("bots") if argv.get(1).is_some_and(|name| name == "memory-policy") => {
+            bots::MemoryPolicyCommand::parse(&argv[2..]).map_or_else(
+                || Command::Unavailable("bots memory-policy: expected --workspace ID [--set KEY true|false] [--json] [--standalone]".into()),
+                Command::BotsMemoryPolicy,
+            )
+        }
         Some("bots") if argv.len() == 2 && argv[1] == "--json" => {
             Command::BotsJson { standalone: false }
         }
@@ -220,6 +228,7 @@ fn parse_core_command(args: &[String]) -> Command {
     };
     match first {
         "--stdio" if args.len() == 1 => Command::CoreStdio,
+        "memory-writer-floor" if args.len() == 1 => Command::CoreMemoryWriterFloor,
         "--daemon" => {
             let mut socket = None;
             let mut quiet = false;

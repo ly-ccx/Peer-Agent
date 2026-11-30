@@ -1,42 +1,61 @@
 import path from 'node:path';
-import { realpathSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, readFileSync, statSync } from 'node:fs';
 import { checkedHistoricalDocumentPath, historicalAliasTarget, isGitDocumentRevision } from './historical-document-path.mjs';
 
-const KNOWLEDGE = new Set(['peer-knowledge']);
+const KNOWLEDGE_NAMES = ['Peer-Knowledge', 'peer-knowledge'];
+const isKnowledgeName = name => name?.toLowerCase() === 'peer-knowledge';
 const inside = (root, target) => { const rel = path.relative(root, target); return rel === '' || rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel); };
 const failure = (status, extra) => ({ ok: false, status, content: '', error: status, ...extra });
 const permission = error => ['EACCES', 'EPERM'].includes(error?.code);
 const identity = remote => /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)ly-ccx\/peer-knowledge(?:\.git)?\/?$/i.test(String(remote).trim());
+const mostSpecificRoot = (roots, target, ceiling) => roots.reduce((best, root) =>
+  (!best || root.length > best.length) && (!ceiling || inside(ceiling, root)) && inside(root, target) ? root : best, ceiling);
 
 /** Bounded resource resolution for the existing file:read service; never a model tool. */
 export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => [], readGitOrigin,
   getTaskSession, getTaskPlan,
-  environment = process.env, realpath = realpathSync, stat = statSync, readFile = readFileSync } = {}) {
-  async function knowledgeRoot(root, { optional = false } = {}) {
+  environment = process.env, realpath = realpathSync, stat = statSync, lstat = lstatSync, readFile = readFileSync } = {}) {
+  function knowledgeConfiguration(root) {
     const configured = environment.PEER_KNOWLEDGE_ROOT;
-    let hinted;
+    if (configured) return { ok: true, root: configured };
+    const configPath = path.join(root, '.peer-workspace.local.json');
     try {
-      if (!configured) {
-        const value = JSON.parse(readFile(path.join(root, '.peer-workspace.local.json'), 'utf8'));
-        if (typeof value?.peerKnowledgeRoot === 'string') hinted = path.resolve(root, value.peerKnowledgeRoot);
-      }
-    } catch (error) { if (error?.code !== 'ENOENT') return failure(permission(error) ? 'permission_denied' : 'invalid_path'); }
-    const groups = configured ? [[configured]] : hinted ? [[hinted]] : [
-      ['Peer-Knowledge', 'peer-knowledge'].map(name => path.join(path.dirname(root), name)),
-      getKnownRoots().filter(candidate => KNOWLEDGE.has(path.basename(candidate).toLowerCase())),
+      lstat(configPath);
+    } catch (error) {
+      return error?.code === 'ENOENT' ? null : failure(permission(error) ? 'permission_denied' : 'invalid_path');
+    }
+    try {
+      const value = JSON.parse(readFile(configPath, 'utf8'));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return failure('invalid_path');
+      const hint = value.peerKnowledgeRoot;
+      if (hint === undefined || hint === '') return null;
+      if (typeof hint !== 'string' || !hint.trim() || /[\u0000-\u001f]/.test(hint)) return failure('invalid_path');
+      return { ok: true, root: path.resolve(root, hint) };
+    } catch (error) {
+      return failure(permission(error) ? 'permission_denied' : 'invalid_path');
+    }
+  }
+
+  async function knowledgeRoot(root, registered, { optional = false, external = false, configuration = knowledgeConfiguration(root) } = {}) {
+    if (configuration && !configuration.ok) return configuration;
+    const groups = configuration ? [{ candidates: [configuration.root] }] : [
+      ...(external ? [] : [{ candidates: KNOWLEDGE_NAMES.map(name => path.join(root, name)), withinWorkspace: true }]),
+      { candidates: KNOWLEDGE_NAMES.map(name => path.join(path.dirname(root), name)) },
+      { candidates: registered.filter(candidate => isKnowledgeName(path.basename(candidate))) },
     ];
-    for (const candidates of groups) {
+    for (const { candidates, withinWorkspace } of groups) {
       const matched = new Set();
       for (const candidate of candidates) {
         try {
           const canonical = realpath(candidate);
-          if (identity(await readGitOrigin(canonical))) matched.add(canonical);
+          if (withinWorkspace && (canonical === root || !inside(root, canonical))) continue;
+          if (stat(canonical).isDirectory() && identity(await readGitOrigin(canonical))) matched.add(canonical);
         } catch (error) { if (permission(error)) return failure('permission_denied'); }
       }
       if (matched.size > 1) return failure('ambiguous_path');
       if (matched.size === 1) return { ok: true, root: [...matched][0] };
     }
-    return optional && !configured && !hinted ? null : failure('workspace_unavailable');
+    return optional && !configuration ? null : failure('workspace_unavailable');
   }
 
   function checkedFile(target, scope, kind = 'file') {
@@ -57,6 +76,29 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
       : checkedFile(target, scope, reference.kind);
   }
 
+  function scopedTarget(target, scope, reference, known) {
+    if (!scope || !inside(scope, target)) return failure('scope_denied');
+    const lexicalScope = mostSpecificRoot(known, target, scope);
+    const checked = checkedTarget(target, lexicalScope, reference);
+    if (!checked.ok) return checked.status === 'not_found' ? { ...checked, attemptedRoot: lexicalScope } : checked;
+    // Keep identity stable while retaining the lexical scope as a ceiling.
+    return { ...checked, root: mostSpecificRoot(known, checked.target, lexicalScope) };
+  }
+
+  function relativeTarget(base, raw, scope) {
+    const target = path.resolve(base, raw);
+    if (!inside(scope, target)) return null;
+    const parts = raw.split('/');
+    if (parts.includes('..')) {
+      // A path may not leave its selected root and re-enter it via later segments.
+      for (const part of parts) {
+        base = path.join(base, part);
+        if (!inside(scope, base)) return null;
+      }
+    }
+    return target;
+  }
+
   function relativeOrigin(origin, scope, historical) {
     if (historical) {
       const checked = checkedHistoricalDocumentPath(origin, scope, { realpath, stat });
@@ -68,7 +110,7 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
 
   async function resolveTask(reference) {
     const task = reference.task;
-    const validId = value => typeof value === 'string' && value.trim() && value.length <= 256 && !/[\u0000-\u001f]/.test(value);
+    const validId = value => typeof value === 'string' && value.trim() && value.length <= 256 && !/[\u0000-\u001f/\\:]/.test(value);
     if (!task || !validId(task.sessionId) || !validId(task.planId)) return failure('invalid_path');
     const session = await getTaskSession?.(task.sessionId);
     const plan = await getTaskPlan?.(task.planId);
@@ -89,25 +131,32 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
       base = path.dirname(origin);
     }
     const raw = reference.path.replace(/\\/g, '/');
-    let target = path.resolve(base, raw);
-    if (!inside(scope, target) && path.isAbsolute(raw)) {
+    if (!path.isAbsolute(raw)) {
+      const target = relativeTarget(base, raw, scope);
+      return target ? checkedTarget(target, scope, reference) : failure('scope_denied');
+    }
+    if (raw.split('/').includes('..')) return failure('scope_denied');
+    let target = raw;
+    if (!inside(scope, target)) {
       try { target = reference.revision !== undefined ? historicalAliasTarget(target, realpath) : realpath(target); } catch { return failure('scope_denied'); }
     }
     return checkedTarget(target, scope, reference);
   }
 
-  async function otherRelativeLocations(raw, root, known) {
-    const companion = await knowledgeRoot(root, { optional: true });
+  async function otherRelativeLocations(raw, root, known, registered) {
+    const companion = await knowledgeRoot(root, registered, { optional: true });
     if (companion && !companion.ok) return companion;
     const roots = [...new Set([...known, ...(companion ? [companion.root] : [])])];
     const candidates = [], seen = new Set();
     let denied = false;
     for (const scope of roots) {
       if (scope === root) continue;
-      const match = checkedFile(path.resolve(scope, raw), scope);
+      const target = relativeTarget(scope, raw, scope);
+      if (!target) continue;
+      const match = scopedTarget(target, scope, { kind: 'file' }, known);
       if (match.status === 'permission_denied') denied = true;
       if (!match.ok || seen.has(match.target)) continue;
-      seen.add(match.target); candidates.push({ path: match.target, root: scope });
+      seen.add(match.target); candidates.push({ path: match.target, root: match.root });
       if (candidates.length === 16) break;
     }
     return candidates.length ? { ...failure('relative_base_required'), candidates }
@@ -120,7 +169,7 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
       || (reference.kind !== undefined && !['file', 'directory'].includes(reference.kind))
       || (reference.metadataOnly !== undefined && typeof reference.metadataOnly !== 'boolean')
       || (reference.revision !== undefined && (!isGitDocumentRevision(reference.revision) || reference.kind === 'directory'))
-      || (reference.revision !== undefined && reference.relativeTo !== undefined && (typeof reference.relativeTo !== 'string'
+      || (reference.relativeTo !== undefined && (typeof reference.relativeTo !== 'string'
         || reference.relativeTo.length > 8192 || !path.isAbsolute(reference.relativeTo) || /[\u0000-\u001f]/.test(reference.relativeTo)))
       || /^[a-z][\w+.-]*:\/\//i.test(reference.path)) return failure('invalid_path');
     const workspace = getWorkspace(reference.workspaceId);
@@ -128,60 +177,78 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
     try {
       if (reference.task !== undefined) return await resolveTask(reference);
       const root = realpath(workspace.path);
-      const known = [...new Set([root, ...getKnownRoots().flatMap(value => {
+      const registered = getKnownRoots();
+      const known = [...new Set([root, ...registered.flatMap(value => {
         try { return [realpath(value)]; } catch { return []; }
       })])];
       const raw = reference.path.replace(/\\/g, '/');
-      const parts = raw.replace(/^\.\//, '').split('/');
-      const qualifiedKnowledge = KNOWLEDGE.has(parts[0].toLowerCase());
-      const outside = path.isAbsolute(raw) && !known.some(base => inside(base, raw));
-      const baseOutside = reference.relativeTo && !known.some(base => inside(base, reference.relativeTo));
+      const absolute = path.isAbsolute(raw);
+      const parts = raw.split('/').filter(part => part && part !== '.');
+      const qualifiedKnowledge = !absolute && isKnowledgeName(parts[0]);
+      const configuration = qualifiedKnowledge ? knowledgeConfiguration(root) : undefined;
       let companion;
-      if (qualifiedKnowledge || outside || baseOutside) {
-        companion = await knowledgeRoot(root);
-        if (!companion.ok && qualifiedKnowledge) return companion;
+      if (configuration) {
+        companion = await knowledgeRoot(root, registered, { configuration });
+        if (!companion.ok) return companion;
+      }
+      const absoluteOrigin = reference.relativeTo?.replace(/\\/g, '/');
+      if ((absolute && !mostSpecificRoot(known, raw)) || (absoluteOrigin && !mostSpecificRoot(known, absoluteOrigin))) {
+        companion ??= await knowledgeRoot(root, registered, { configuration, external: true });
         if (companion.ok) known.push(companion.root);
       }
-      let candidates, scope, bareRelative = false;
-      if (path.isAbsolute(raw)) {
-        scope = known.find(base => inside(base, raw));
+      if (absolute) {
+        if (parts.includes('..')) return failure('scope_denied');
+        let scope = mostSpecificRoot(known, raw);
         let target = raw;
         if (!scope) {
           // Native tools may retain a physical root's OS alias (e.g. /var vs /private/var).
           // Resolve this exact target only; aliases never add an allowed root.
           try { target = reference.revision !== undefined ? historicalAliasTarget(raw, realpath) : realpath(raw); } catch { return failure('scope_denied'); }
-          scope = known.find(base => inside(base, target));
+          scope = mostSpecificRoot(known, target);
         }
-        candidates = [target];
+        return scopedTarget(target, scope, reference, known);
       }
-      else if (qualifiedKnowledge) { candidates = [path.resolve(companion.root, ...parts.slice(1))]; scope = companion.root; }
-      else {
-        const named = known.filter(base => path.basename(base).toLowerCase() === parts[0].toLowerCase());
+      if (absoluteOrigin) {
+        const scope = mostSpecificRoot(known, absoluteOrigin);
+        if (!scope) return failure('scope_denied');
+        const origin = relativeOrigin(absoluteOrigin, scope, reference.revision !== undefined);
+        const target = origin && relativeTarget(path.dirname(origin), raw, scope);
+        return target ? scopedTarget(target, scope, reference, known) : failure('scope_denied');
+      }
+
+      const named = known.filter(base => path.basename(base).toLowerCase() === parts[0]?.toLowerCase());
+      const localTarget = relativeTarget(root, raw, root);
+      if (!localTarget) return failure('scope_denied');
+      if (qualifiedKnowledge || named.length) {
+        const prefix = path.join(root, parts[0]);
+        const suffix = parts.slice(1).join('/');
+        if (!relativeTarget(prefix, suffix, prefix)) return failure('scope_denied');
+        // An existing local prefix fixes the source, including missing historical entries.
+        // lstat also reserves a dangling symlink so it cannot redirect a read to a namesake.
+        let localPrefix = true;
+        try { lstat(prefix); } catch (error) {
+          if (error?.code !== 'ENOENT') return failure(permission(error) ? 'permission_denied' : 'invalid_path');
+          localPrefix = false;
+        }
+        if (localPrefix) {
+          const local = scopedTarget(localTarget, mostSpecificRoot(known, prefix, root), reference, known);
+          // A configured companion can answer a missing qualifier. A literal match or an
+          // explicitly local path keeps its source, as does a virtual historical locator.
+          if (local.status !== 'not_found' || !configuration || /^\.\//.test(raw)) return local;
+        }
+        if (qualifiedKnowledge) {
+          companion ??= await knowledgeRoot(root, registered, { configuration });
+          if (!companion.ok) return companion;
+          return scopedTarget(path.resolve(companion.root, suffix), companion.root, reference, known);
+        }
         if (named.length > 1) return failure('ambiguous_path');
-        if (named.length) { candidates = [path.resolve(named[0], ...parts.slice(1))]; scope = named[0]; }
-        else {
-          let base = root;
-          bareRelative = !reference.relativeTo && !/^\.{1,2}(?:\/|$)/.test(raw);
-          if (reference.relativeTo) {
-            if (!known.some(value => inside(value, reference.relativeTo))) return failure('scope_denied');
-            const originScope = known.find(value => inside(value, reference.relativeTo));
-            const origin = relativeOrigin(reference.relativeTo, originScope, reference.revision !== undefined);
-            if (!origin) return failure('scope_denied');
-            base = path.dirname(origin);
-          }
-          candidates = [path.resolve(base, raw)];
-          scope = known.find(value => inside(value, base));
-        }
+        return scopedTarget(path.resolve(named[0], suffix), named[0], reference, known);
       }
-      const target = candidates[0];
-      // Keep a qualified reference inside its own root, including its lexical traversal.
-      const checked = checkedTarget(target, scope, reference);
-      if (checked.status === 'not_found' && bareRelative && reference.kind !== 'directory' && reference.revision === undefined) return await otherRelativeLocations(raw, root, known);
-      if (!checked.ok) return checked.status === 'not_found' ? { ...checked, attemptedRoot: scope ?? root } : checked;
-      // Keep identity stable while retaining the originally checked scope as a ceiling.
-      const physicalScope = known.filter(base => inside(scope, base) && inside(base, checked.target))
-        .sort((a, b) => b.length - a.length)[0] ?? scope;
-      return { ...checked, root: physicalScope };
+      const checked = scopedTarget(localTarget, root, reference, known);
+      if (checked.status === 'not_found' && !/^\.{1,2}(?:\/|$)/.test(raw) && reference.kind !== 'directory' && reference.revision === undefined) {
+        return await otherRelativeLocations(raw, root, known, registered);
+      }
+      return checked;
     } catch (error) {
       return failure(permission(error) ? 'permission_denied' : ['ENOENT', 'ENOTDIR'].includes(error?.code) ? 'not_found' : 'invalid_path');
     }

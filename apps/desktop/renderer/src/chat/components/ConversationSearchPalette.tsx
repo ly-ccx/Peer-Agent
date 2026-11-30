@@ -206,6 +206,7 @@ export function ConversationSearchPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const loadSeq = useRef(0);
+  const [botRevision, setBotRevision] = useState(0);
 
   // Reset query + focus when opening; load the active catalog once per open.
   useEffect(() => {
@@ -242,6 +243,16 @@ export function ConversationSearchPalette({
   }, [mode, open]);
 
   useEffect(() => {
+    if (!open || mode !== 'bots') return;
+    return clientApi.onProjectAgentChanged(event => {
+      if (!event.memoryPolicyChanged) return;
+      loadSeq.current++;
+      setBotHits(hits => hits.filter(hit => hit.kind !== 'memory'));
+      setBotRevision(revision => revision + 1);
+    });
+  }, [mode, open]);
+
+  useEffect(() => {
     if (!open || mode !== 'bots') return undefined;
     setLoading(true);
     const seq = ++loadSeq.current;
@@ -262,7 +273,7 @@ export function ConversationSearchPalette({
       });
     }, 80);
     return () => window.clearTimeout(handle);
-  }, [mode, open, query]);
+  }, [mode, open, query, botRevision]);
 
   // Typing only re-ranks the in-memory catalog — no IPC, no debounce needed.
   const rankedResults = useMemo(

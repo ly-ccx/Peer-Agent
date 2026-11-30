@@ -250,6 +250,13 @@ const INVOKE_CHANNELS = Object.freeze([
   'llm:oauth:open-pending',
   'llm:oauth:start',
   'llm:quota',
+  'usage:channel-budget',
+  'llm:save-spend-budget',
+  'llm:open-billing-sync',
+  'llm:read-billing-sync',
+  'llm:confirm-billing-sync',
+  'llm:close-billing-sync',
+  'llm:clear-billing-sync-session',
   'llm:service-templates:list',
   'llm:remove',
   'llm:remove-group',
@@ -316,6 +323,10 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:read-input-image',
   'project-agent:read-evidence',
   'project-agent:read-git-status',
+  'project-agent:git-overview',
+  'project-agent:git-branches',
+  'project-agent:git-switch-branch',
+  'project-agent:git-create-branch',
   'project-agent:rebind-folder',
   'project-agent:search',
   'project-agent:start-familiarize',
@@ -340,6 +351,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-memory:forget',
   'project-memory:list',
   'project-memory:pin',
+  'project-memory:policy',
   'project-memory:restore',
   'project-memory:set-switches',
   'prompt-context-epochs:chain',
@@ -467,6 +479,8 @@ const EVENT_CHANNELS = Object.freeze([
   'goalPlans:changed',
   'goalRunner:changed',
   'taskOverview:changed',
+  'billing-sync:invalidated',
+  'billing-sync:closed',
   'llm:oauth:authorized',
   'llm:oauth:pending',
   'llm:oauth:refreshed',
@@ -534,7 +548,18 @@ const FILE_ACCESS_CHANNELS = new Set([
   'git:list-branches',
 ]);
 
+const PROVIDER_SPEND_CHANNELS = new Set([
+  'usage:channel-budget',
+  'llm:save-spend-budget',
+  'llm:open-billing-sync',
+  'llm:read-billing-sync',
+  'llm:confirm-billing-sync',
+  'llm:close-billing-sync',
+  'llm:clear-billing-sync-session',
+]);
+
 function ownerFor(channel) {
+  if (PROVIDER_SPEND_CHANNELS.has(channel)) return "provider-spend-ipc";
   if (PROVIDER_CONFIGURATION_CHANNELS.has(channel)) return 'provider-configuration-ipc';
   if (PROVIDER_ACCESS_CHANNELS.has(channel)) return 'provider-access-ipc';
   if (FILE_ACCESS_CHANNELS.has(channel)) return 'file-access-ipc';

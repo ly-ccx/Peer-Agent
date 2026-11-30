@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,6 +79,49 @@ function withStore(fn) {
     if (cleanupNow) cleanup();
   }
 }
+
+function holdFixtureLock(configFile) {
+  const lock = `${configFile}.lock`;
+  mkdirSync(lock);
+  const ownerFile = path.join(lock, 'owner.json');
+  const owner = JSON.stringify({
+    version: 1, pid: process.pid, host: os.hostname(), createdAtMs: Date.now(), nonce: randomUUID(),
+  });
+  writeFileSync(ownerFile, owner);
+  return { ownerFile, owner };
+}
+
+test('bootstrap model lists read a v2 snapshot while a live owner blocks writes', () => withStore(({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const saved = store.addProvider({ provider: 'openai', model: 'startup-fixture' });
+  const { ownerFile, owner } = holdFixtureLock(configFile);
+  const before = readFileSync(configFile, 'utf8');
+
+  assert.deepEqual(store.listProviders().map(row => row.id), [saved.id]);
+  assert.deepEqual(store.listGroups().map(row => row.model), ['startup-fixture']);
+  assert.deepEqual(store.listChatProviders().map(row => row.id), [saved.id]);
+  assert.throws(() => store.addProvider({ provider: 'openai', model: 'blocked' }), /model_config_lock_busy/);
+  assert.equal(readFileSync(configFile, 'utf8'), before);
+  assert.equal(readFileSync(ownerFile, 'utf8'), owner);
+}));
+
+test('bootstrap serves a normalized legacy snapshot when migration cannot take the write lock', t => withStore(({ configFile, credentialSecrets }) => {
+  const raw = JSON.stringify([{ id: 'legacy', provider: 'openai', model: 'legacy-model', apiKey: 'synthetic-secret' }]);
+  writeFileSync(configFile, raw);
+  const { ownerFile, owner } = holdFixtureLock(configFile);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const store = createLlmConfigStore({ configFile, legacySecretDecryptor: () => assert.fail('busy reader reached the Vault migration') });
+  const [provider] = store.listProviders();
+  assert.equal(provider.model, 'legacy-model');
+  assert.equal(provider.groupId, 'legacy');
+  assert.equal(Object.hasOwn(provider, 'apiKey'), false);
+  assert.deepEqual(store.listGroups().map(row => row.id), ['legacy']);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /migration deferred.*write lock is busy/);
+  assert.equal(credentialSecrets.size, 0);
+  assert.equal(readFileSync(configFile, 'utf8'), raw);
+  assert.equal(readFileSync(ownerFile, 'utf8'), owner);
+}));
 
 test('configuration mutations preserve corrupt and future-version documents instead of replacing them with an empty store', () => withStore(({ configFile }) => {
   for (const original of ['{broken', JSON.stringify({ version: 99, channels: [], models: [], future: true })]) {
@@ -1780,4 +1824,29 @@ test('refreshOAuthTokens syncs stale oauthExpires hints across the group without
   }
   const [persistedChannel] = readPersistedChannels(configFile);
   assert.equal(persistedChannel.oauthExpires, freshAt);
+}));
+
+test('provider and model writes preserve the Core budget and explicit manual prices', () => withStore(async ({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const item = store.addProvider({
+    groupId: 'google', provider: 'google', channelId: 'google-ai', authMethod: 'api_key',
+    name: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-pro',
+    inputPrice: 9, outputPrice: 27, cacheReadPrice: 3, pricingSource: 'manual',
+  });
+  const budget = { enabled: true, monthlyLimitUsd: '200.00', policy: 'warn_only',
+    anchor: { source: 'manual', periodKey: '2026-11', capturedAtUtc: '2026-11-25T12:00:00Z', amountUsd: '102.58' } };
+  const document = JSON.parse(readFileSync(configFile, 'utf8'));
+  document.channels[0].spendBudget = budget;
+  writeFileSync(configFile, JSON.stringify(document));
+  store.updateProvider(item.id, { modelLabel: 'Official label', metadataSource: 'remote',
+    pricingSource: 'gemini-official-reference', inputPrice: 1.25, outputPrice: 10, cacheReadPrice: 0.125 });
+  store.addModel('google', { model: 'gemini-2.5-flash', pricingSource: 'gemini-official-reference', inputPrice: 0.3 });
+  store.updateProvider(item.id, { name: 'Google AI', modelLabel: 'Manual label', metadataSource: 'manual' });
+  const row = readPersistedModels(configFile).find(model => model.id === item.id);
+  assert.deepEqual(readPersistedChannels(configFile)[0].spendBudget, budget);
+  assert.equal(row.pricingSource, 'manual');
+  assert.equal(row.inputPrice, 9);
+  assert.equal(row.outputPrice, 27);
+  assert.equal(row.cacheReadPrice, 3);
+  assert.equal(row.modelLabel, 'Manual label');
 }));

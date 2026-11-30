@@ -25,6 +25,7 @@ export function BotComposer({
   onStop,
   modelControls,
   permissionControls,
+  branchPill,
   modelUpdating = false,
   draftRequest = null,
   onDraftPrepared,
@@ -51,6 +52,7 @@ export function BotComposer({
   readonly stopping?: boolean;
   readonly onStop?: () => void;
   readonly modelControls?: ReactNode;
+  readonly branchPill?: ReactNode;
   readonly permissionControls?: (onSavingChange: (saving: boolean) => void) => ReactNode;
   readonly modelUpdating?: boolean;
   readonly draftRequest?: { readonly id: number; readonly text: string } | null;
@@ -203,6 +205,7 @@ export function BotComposer({
             title={i18n.t('projectAgent.chat.attach')} disabled={!ready} onClick={() => fileInput.current?.click()}><PeerIcon name="plus" size={18} /></button>
           {!modelControls ? <p>{i18n.t('projectAgent.chat.hint')}</p> : null}
           {permissionControls?.(setPermissionSaving)}
+          {branchPill}
         </div>
         <div className="bot-composer-actions">
           {modelControls}

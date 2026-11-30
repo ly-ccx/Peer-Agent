@@ -1973,6 +1973,13 @@ fn every_native_wire_bills_known_usage_on_an_empty_response_without_tool_executi
         let server = Server::new(vec![empty]);
         let f = Fixture::new(&server);
         f.use_wire(wire, channel, provider);
+        let config = f.root.path().join("llm-providers.json");
+        let mut doc = get(&config);
+        doc["models"][0]["pricingSource"] = json!("manual");
+        doc["models"][0]["inputPrice"] = json!(10);
+        doc["models"][0]["outputPrice"] = json!(20);
+        doc["models"][0]["cacheReadPrice"] = json!(2);
+        put(config, &doc);
         let output = f.run();
         assert_eq!(output.status.code(), Some(1), "{wire}");
         assert!(
@@ -1986,6 +1993,12 @@ fn every_native_wire_bills_known_usage_on_an_empty_response_without_tool_executi
         assert_eq!(rows[0]["outputTokens"], 3);
         assert_eq!(rows[0]["cacheReadTokens"], 5);
         assert_eq!(rows[0]["totalTokens"], 23);
+        assert_eq!(rows[0]["estimatedCostUsd"], 0.00022, "{wire}");
+        assert_eq!(rows[0]["pricingSource"], "manual", "{wire}");
+        assert_eq!(
+            rows[0]["requestBreakdown"][0]["estimatedCostUsd"], "0.00022",
+            "{wire}"
+        );
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         assert_eq!(f.history().len(), 1);
     }
@@ -3566,6 +3579,12 @@ fn hard_exit_between_loop_finish_stop_and_billing_recovers_known_usage_once() {
             };
             let server = Server::new(vec![reply, reply_text("Later task.")]);
             let f = Fixture::new(&server);
+            let config = f.root.path().join("llm-providers.json");
+            let mut models = get(&config);
+            models["models"][0]["pricingSource"] = json!("manual");
+            models["models"][0]["inputPrice"] = json!(10);
+            models["models"][0]["outputPrice"] = json!(20);
+            put(config, &models);
             let output = f
                 .command("exec", "p")
                 .env("PEER_NATIVE_BILLING_CRASH", point)
@@ -3602,13 +3621,20 @@ fn hard_exit_between_loop_finish_stop_and_billing_recovers_known_usage_once() {
             if known {
                 assert_eq!(ledger_rows(&f).len(), 1);
                 assert_eq!(ledger_rows(&f)[0]["totalTokens"], 16);
+                assert_eq!(
+                    ledger_rows(&f)[0]["requestBreakdown"][0]["estimatedCostUsd"],
+                    "0.0002"
+                );
+                assert_eq!(ledger_rows(&f)[0]["pricingSource"], "manual");
             } else {
-                assert!(!f.root.path().join("usage/requests.jsonl").exists());
+                assert_eq!(ledger_rows(&f).len(), 1);
+                assert!(ledger_rows(&f)[0]["requestBreakdown"][0]["estimatedCostUsd"].is_null());
                 assert_eq!(budget["unknownUsage"], true);
             }
             let retry = f.command("recover", "p").output().unwrap();
             assert_eq!(retry.status.code(), Some(0));
             assert_eq!(server.requests.lock().unwrap().len(), 1);
+            assert_eq!(ledger_rows(&f).len(), 1);
             f.seed("p2", "c2", "s2", "work2", "epoch2");
             let output = f.command("exec", "p2").output().unwrap();
             assert_eq!(
@@ -3617,7 +3643,7 @@ fn hard_exit_between_loop_finish_stop_and_billing_recovers_known_usage_once() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(ledger_rows(&f).len(), if known { 2 } else { 1 });
+            assert_eq!(ledger_rows(&f).len(), 2);
         }
     }
 }

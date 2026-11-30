@@ -1,3 +1,4 @@
+import { geminiReferencePrice } from "./gemini-model-catalog.mjs";
 import {
   enrichModelsWithRegistry,
   fetchModelsDevRegistry,
@@ -507,7 +508,10 @@ export async function listOpenAICompatibleModels({
   const registry = fetchImpl && !registryFetchImpl
     ? new Map()
     : await fetchModelsDevRegistry({ fetchImpl: registryFetchImpl });
-  const models = enrichModelsWithRegistry(providerModels, registry);
+  const referenceModels = catalogWire === 'gemini' && new URL(root).origin === 'https://generativelanguage.googleapis.com'
+    ? providerModels.map(model => ({ ...model, ...geminiReferencePrice(model.id) }))
+    : providerModels;
+  const models = enrichModelsWithRegistry(referenceModels, registry);
   return { models, source: 'remote' };
 }
 

@@ -7,7 +7,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import * as jsxRuntime from 'react/jsx-runtime';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
+import type { BotGitRepository } from '@peer-agent/protocol';
 import type { WorkPanelGitStatus } from '../gitStatusTypes';
+import * as resourceState from '../../ui/resources/resourceState.ts';
 import * as workPanelState from '../state/botWorkPanelState.ts';
 import { indexBotWork } from '../state/botWorkState.ts';
 import { readDrawerSession } from '../state/drawerState.ts';
@@ -34,6 +36,8 @@ const status: Status = { kind: 'status', isGitRepo: true, repoRoot: '/repo', bra
 const icons = { PeerIcon: ({ name }: { name: string }) => jsxRuntime.jsx('svg', { 'data-icon': name }) };
 const view = load<typeof import('./BotWorkGitSection')>('./BotWorkGitSection.tsx', { '../../ui/icons': icons });
 const noop = () => {};
+const repo = { ...status, repoKey: 'Peer-Agent', name: 'Peer-Agent', upstream: null, defaultRef: null,
+  compareRef: null, ahead: null, behind: 2 } satisfies BotGitRepository;
 
 type Node = ReactElement<{ children?: ReactNode; [key: string]: unknown }>;
 function elements(node: ReactNode): Node[] {
@@ -81,10 +85,27 @@ test('Git is collapsed by default; refresh is outside details and only live path
   assert.match(renderToStaticMarkup(view.BotWorkGitSection({ ...props, error: true, loading: true })), /disabled=""/);
 });
 
+test('multiple repositories use the compact disclosure and refresh independently', () => {
+  let refreshes = 0;
+  const repos = [repo, { ...repo, repoKey: 'Peer-Knowledge', name: 'Peer-Knowledge', branch: 'main', changedCount: 0, clean: true }];
+  const section = view.BotWorkGitSection({ repos, loading: false, error: false, i18n, reload: () => { refreshes++; } });
+  const html = renderToStaticMarkup(section);
+  assert.match(html, /<summary><svg data-icon="chevronDown"/);
+  assert.match(html, /2 个仓库/);
+  assert.match(html, /Peer-Agent.*feature\/docs.*4 处改动.*落后 2 个提交/);
+  assert.match(html, /Peer-Knowledge.*main.*干净/);
+  const all = elements(section);
+  const disclosure = all.find(node => node.type === 'details')!;
+  const refresh = all.find(node => node.props['aria-label'] === '刷新 Git 状态')!;
+  assert.ok(!elements(disclosure).includes(refresh));
+  (refresh.props.onClick as (event: unknown) => void)({ stopPropagation: noop });
+  assert.equal(refreshes, 1);
+});
+
 const actions = { onOpenTask: noop, onOpenBlocker: noop, onOpenCard: noop, onOpenGrant: noop, onOpenObjective: noop };
 
 function loadPanel(overrides: Record<string, unknown> = {}) {
-  let current: Status | undefined = status;
+  let current: { status?: Status; repos?: readonly BotGitRepository[] } = { status };
   const opened: unknown[][] = [];
   const react = { useId: () => 'board', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
     useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] };
@@ -95,7 +116,7 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ owner: { workspaceId: 'bot', path: '/repo/nested' }, ready: true, openReference: (...args: unknown[]) => opened.push(args) }) },
     '../state/botWorkPanelState': workPanelState, '../state/useBotWorkPanelData': { useBotWorkPanelData: () => ({ items: [] }) },
     '../state/useBotWorkPanelObjectives': { useBotWorkPanelObjectives: () => ({ items: [] }) },
-    '../state/useBotWorkPanelGitStatus': { useBotWorkPanelGitStatus: () => ({ status: current, loading: false, error: false, reload: noop }) },
+    '../state/useBotWorkPanelGitStatus': { useBotWorkPanelGitStatus: () => ({ ...current, loading: false, error: false, reload: noop }) },
     './BotWorkGitSection': view, './BotWorkSessionRow': { BotWorkSessionRow: ({ session }: { session: { sessionId: string } }) =>
       jsxRuntime.jsx('button', { 'data-session-id': session.sessionId }) }, './BotWorkMaterials': {}, '../styles/bot-work-panel.css': {},
     ...overrides,
@@ -103,11 +124,11 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
   const props = { workspaceId: 'bot', workIndex: { byId: new Map(), byAnchor: new Map(), available: true }, rows: [], messages: [], recovering: false,
     headerTarget: null, i18n, botName: 'Bot', avatar: null, onOpenAutomations: noop, onOpenHistory: noop, onRefreshWork: async () => {},
     obligationGrants: [], children: null, ...actions } satisfies Parameters<typeof panel.BotWorkPanel>[0];
-  return { ...panel, props, opened, clearGit: () => { current = undefined; } };
+  return { ...panel, props, opened, showRepositories: () => { current = { repos: [repo] }; }, clearGit: () => { current = {}; } };
 }
 
 test('BotWorkPanel nests Git inside outputs and retains scoped resource and history navigation', () => {
-  const { BotWorkPanel, props, opened, clearGit } = loadPanel();
+  const { BotWorkPanel, props, opened, showRepositories, clearGit } = loadPanel();
   let history = 0;
   const all = elements(BotWorkPanel({ ...props, onOpenHistory: () => { history++; } }));
   const head = all.find(node => node.props.className === 'bot-work-panel-head');
@@ -121,6 +142,9 @@ test('BotWorkPanel nests Git inside outputs and retains scoped resource and hist
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [[{ workspaceId: 'bot', path: 'report.md#L7', kind: 'file' }, { literalPath: true }]]);
   (all.find(node => String(node.props.className).includes('bot-work-panel-history'))!.props.onClick as () => void)();
   assert.equal(history, 1);
+  showRepositories();
+  const outputs = elements(BotWorkPanel(props)).find(node => node.type === 'details')!;
+  assert.deepEqual(elements(outputs).find(node => node.type === view.BotWorkGitSection)?.props.repos, [repo]);
   clearGit();
   assert.ok(!elements(BotWorkPanel(props)).some(node => node.type === view.BotWorkGitSection));
 });
@@ -205,13 +229,128 @@ test('automation disclosure reads only when active, filters the workspace, and s
   assert.deepEqual([retries, opened], [1, 1]);
 });
 
+test('automation disclosure revalidates missed changes after either close and scopes late responses to their reader', async () => {
+  type Cleanup = (() => void) | undefined;
+  type Automation = { definition: { automationId: string; name: string; workspacePath: string; status: string } };
+  const fields: unknown[] = [];
+  const effects: (() => void)[] = [];
+  let cursor = 0;
+  const same = (before: readonly unknown[], after: readonly unknown[]) =>
+    before.length === after.length && before.every((value, index) => Object.is(value, after[index]));
+  // Commit the production effect callbacks after each render, with dependency tracking and cleanup.
+  const react = {
+    useState<T>(initial: T) {
+      const index = cursor++;
+      if (!(index in fields)) fields[index] = initial;
+      return [fields[index], (value: T) => { fields[index] = value; }];
+    },
+    useMemo<T>(get: () => T, deps: readonly unknown[]) {
+      const index = cursor++;
+      const entry = fields[index] as { deps: readonly unknown[]; value: T } | undefined;
+      if (entry && same(entry.deps, deps)) return entry.value;
+      const value = get();
+      fields[index] = { deps, value };
+      return value;
+    },
+    useEffect(effect: () => Cleanup, deps: readonly unknown[]) {
+      const index = cursor++;
+      const entry = fields[index] as { deps: readonly unknown[]; cleanup: Cleanup } | undefined;
+      if (entry && same(entry.deps, deps)) return;
+      effects.push(() => { entry?.cleanup?.(); fields[index] = { deps, cleanup: effect() }; });
+    },
+    useSyncExternalStore<T>(_subscribe: unknown, read: () => T) { return read(); },
+  };
+  const subscriptions = new Set<() => void>();
+  const requests: { path: string; resolve: (items: Automation[]) => void }[] = [];
+  const clientApi = {
+    automationsList: ({ workspacePath }: { workspacePath: string }) =>
+      new Promise<Automation[]>(resolve => requests.push({ path: workspacePath, resolve })),
+    onAutomationsChanged(callback: () => void) {
+      subscriptions.add(callback);
+      return () => { subscriptions.delete(callback); };
+    },
+  };
+  const hooks = load<typeof import('../../ui/resources/useResourceState')>('../../ui/resources/useResourceState.ts', {
+    react, './resourceState': resourceState,
+  });
+  const { BotWorkPanel, props } = loadPanel({
+    react: { ...react, useId: () => 'panel', useLayoutEffect: noop, useRef: (current: unknown) => ({ current }) },
+    '../../clientApi': { clientApi }, '../../ui/resources/useResourceState': hooks,
+  });
+  const child = elements(BotWorkPanel(props)).find(node => node.props.workspacePath === '/repo/nested' && 'active' in node.props)!;
+  const component = child.type as (props: Record<string, unknown>) => ReactElement;
+  fields.length = 0;
+  effects.length = 0;
+  const firstPath = '/repo/nested', nextPath = '/repo/other';
+  const item = (name: string, status = 'active', workspacePath = firstPath): Automation =>
+    ({ definition: { automationId: name, name, status, workspacePath } });
+  const render = (active = true, workspacePath = firstPath) => {
+    cursor = 0;
+    const element = component({ ...child.props, active, workspacePath });
+    for (const effect of effects.splice(0)) effect();
+    return element as Node;
+  };
+  const toggle = (open: boolean) => {
+    (render().props.onToggle as (event: unknown) => void)({ currentTarget: { open } });
+    render();
+  };
+  const html = (workspacePath?: string) => renderToStaticMarkup(render(true, workspacePath));
+  const resolve = async (request: number, items: Automation[]) => {
+    requests[request]!.resolve(items);
+    await new Promise<void>(done => setImmediate(done));
+  };
+  const notify = () => { for (const subscription of subscriptions) subscription(); };
+
+  render();
+  assert.deepEqual([requests.length, subscriptions.size], [0, 0]);
+  toggle(true);
+  assert.deepEqual([requests.length, subscriptions.size], [1, 1]);
+  await resolve(0, [item('Daily report')]);
+  assert.match(html(), /Daily report/);
+  assert.equal(requests.length, 1, 'receiving the first snapshot must not trigger another load');
+
+  toggle(false);
+  assert.equal(subscriptions.size, 0);
+  const afterFold = [item('Daily report', 'archived'), item('Weekly summary')];
+  notify();
+  assert.equal(requests.length, 1);
+  toggle(true);
+  assert.deepEqual([requests.length, subscriptions.size], [2, 1]);
+  assert.match(html(), /Daily report/, 'the prior snapshot remains visible during refresh');
+  await resolve(1, afterFold);
+  assert.match(html(), /Weekly summary/);
+  assert.doesNotMatch(html(), /Daily report/);
+
+  render(false);
+  assert.equal(subscriptions.size, 0);
+  const afterPanelClose = [item('Weekly summary', 'archived'), item('Monthly review')];
+  notify();
+  assert.equal(requests.length, 2);
+  render();
+  assert.deepEqual([requests.length, subscriptions.size], [3, 1]);
+  await resolve(2, afterPanelClose);
+  assert.match(html(), /Monthly review/);
+  assert.doesNotMatch(html(), /Weekly summary/);
+
+  notify();
+  assert.equal(requests.length, 4);
+  assert.doesNotMatch(html(nextPath), /Monthly review/);
+  assert.equal(subscriptions.size, 1);
+  assert.deepEqual(requests.map(request => request.path), [firstPath, firstPath, firstPath, firstPath, nextPath]);
+  await resolve(4, [item('Other workspace', 'active', nextPath)]);
+  await resolve(3, [item('Late old response')]);
+  assert.match(html(nextPath), /Other workspace/);
+  assert.doesNotMatch(html(nextPath), /Late old response/);
+  assert.equal(requests.length, 5);
+});
+
 test('hook reads only while open and discards old responses on workspace, session, refresh and close transitions', async () => {
   const timers = new Map<number, () => Promise<void>>();
   let timerId = 0;
   let cursor = 0;
   const state: unknown[] = [];
-  let previous: unknown[] | undefined;
-  let cleanup: (() => void) | undefined;
+  const effects: { deps: unknown[]; cleanup: (() => void) | undefined }[] = [];
+  let effectCursor = 0;
   const requests: { owner: string; resolve: (result: WorkPanelGitStatus) => void }[] = [];
   const { useBotWorkPanelGitStatus } = load<typeof import('../state/useBotWorkPanelGitStatus')>('../state/useBotWorkPanelGitStatus.ts', {
     react: {
@@ -221,13 +360,17 @@ test('hook reads only while open and discards old responses on workspace, sessio
         return [state[index], (next: unknown) => { state[index] = typeof next === 'function' ? next(state[index]) : next; }];
       },
       useEffect(effect: () => (() => void) | undefined, deps: unknown[]) {
-        if (previous && deps.every((value, index) => Object.is(value, previous?.[index]))) return;
-        cleanup?.(); previous = deps; cleanup = effect();
+        const index = effectCursor++;
+        const previous = effects[index];
+        if (previous && deps.every((value, index) => Object.is(value, previous.deps[index]))) return;
+        previous?.cleanup?.();
+        effects[index] = { deps, cleanup: effect() || undefined };
       },
     },
+    './botGitRefresh': { BOT_GIT_REFRESH: 'git-refresh' },
     '../../clientApi': { clientApi: { projectAgentReadGitStatus: ({ workspaceId }: { workspaceId: string }) => new Promise<WorkPanelGitStatus>(resolve => requests.push({ owner: workspaceId, resolve })) } },
-  }, { setTimeout: (callback: () => Promise<void>) => { timers.set(++timerId, callback); return timerId; }, clearTimeout: (id: number) => timers.delete(id) });
-  const render = (owner: string, open: boolean, revision = 'running') => { cursor = 0; return useBotWorkPanelGitStatus(owner, `/${owner}`, open, revision); };
+  }, { window: new EventTarget(), setTimeout: (callback: () => Promise<void>) => { timers.set(++timerId, callback); return timerId; }, clearTimeout: (id: number) => timers.delete(id) });
+  const render = (owner: string, open: boolean, revision = 'running') => { cursor = 0; effectCursor = 0; return useBotWorkPanelGitStatus(owner, `/${owner}`, open, revision); };
   const start = () => { const next = [...timers.values()]; assert.equal(next.length, 1); timers.clear(); return next[0]!(); };
   render('a', false); assert.equal(timers.size, 0);
   render('a', true); const a = start();

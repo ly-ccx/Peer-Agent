@@ -38,6 +38,7 @@ import type {
   LlmServiceTemplateDescriptor,
   LlmProviderConfigView,
   LlmProviderTestResult, LlmSubscriptionQuota,
+  BillingSyncConfirm, BillingSyncPreview, BillingSyncResult, ChannelBudgetView, ChannelBudgetUpdate,
   LocalMcpServerUpsertRequest,
   LocalMcpServerView,
   LocaleCode,
@@ -62,6 +63,7 @@ import type {
   ProjectMemoryExportResult,
   ProjectMemoryForgetRequest,
   ProjectMemoryItemResult,
+  ProjectMemoryPolicyResult,
   ProjectMemoryListRequest,
   ProjectMemoryListResult,
   ProjectMemoryPinRequest,
@@ -1159,11 +1161,16 @@ export interface BootstrapPreloadApi {
   readonly projectAgentRetry: (params: { workspaceId: string; turnId: string }) => Promise<{ ok: boolean; code?: string }>;
   readonly projectAgentStopResponse: (params: ProjectAgentStopResponseRequest) => Promise<ProjectAgentStopResponseResult>;
   readonly projectAgentReadGitStatus: (params: { workspaceId: string }) => Promise<import('../../project-agent/gitStatusTypes').WorkPanelGitStatus>;
+  readonly projectAgentGitOverview: (params: import('@peer-agent/protocol').BotGitWorkspaceRequest) => Promise<import('@peer-agent/protocol').BotGitOverview>;
+  readonly projectAgentGitBranches: (params: import('@peer-agent/protocol').BotGitRepositoryRequest) => Promise<import('@peer-agent/protocol').BotGitBranches>;
+  readonly projectAgentGitSwitchBranch: (params: import('@peer-agent/protocol').BotGitSwitchRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
+  readonly projectAgentGitCreateBranch: (params: import('@peer-agent/protocol').BotGitCreateRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
   readonly projectObjectivesList: (params: ProjectObjectiveListRequest) => Promise<ProjectObjectiveListResult>;
   readonly projectObjectivesUpdate: (params: ProjectObjectiveUpdateRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesPause: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesResume: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesDelete: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
+  readonly projectMemoryPolicy: (params: { readonly workspaceId: string }) => Promise<ProjectMemoryPolicyResult>;
   readonly projectMemoryList: (params: ProjectMemoryListRequest) => Promise<ProjectMemoryListResult>;
   readonly projectMemoryPin: (params: ProjectMemoryPinRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryForget: (params: ProjectMemoryForgetRequest) => Promise<ProjectMemoryItemResult>;
@@ -1171,7 +1178,7 @@ export interface BootstrapPreloadApi {
   readonly projectMemoryEdit: (params: ProjectMemoryEditRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryExport: (params: ProjectMemoryExportRequest) => Promise<ProjectMemoryExportResult>;
   readonly projectMemorySetSwitches: (params: ProjectMemorySetSwitchesRequest) => Promise<ProjectMemorySetSwitchesResult>;
-  readonly onProjectAgentChanged: (listener: (event: { workspaceIds: readonly string[] }) => void) => () => void;
+  readonly onProjectAgentChanged: (listener: (event: { workspaceIds: readonly string[]; memoryPolicyChanged?: boolean }) => void) => () => void;
   readonly onProjectAgentObligationGrants: (listener: (event: { workspaceId?: string; grantId?: string | null; status?: string | null }) => void) => () => void;
   readonly onProjectAgentConversationChanged: (listener: (event: { workspaceIds: readonly string[] }) => void) => () => void;
   readonly onProjectAgentActivity: (listener: (event: ProjectAgentActivity) => void) => () => void;
@@ -1667,6 +1674,15 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     readonly providerId?: string;
     readonly latencyMs?: number;
   }>;
+  readonly usageGetChannelBudget: (params: { groupId: string; nowUtc?: string }) => Promise<ChannelBudgetView>;
+  readonly llmSaveSpendBudget: (params: ChannelBudgetUpdate) => Promise<{ revision: string }>;
+  readonly onBillingSyncInvalidated: (callback: (notice: { syncId: string }) => void) => () => void;
+  readonly onBillingSyncClosed: (callback: (notice: { syncId: string }) => void) => () => void;
+  readonly llmOpenBillingSync: (params: { groupId: string }) => Promise<BillingSyncResult<{ syncId: string }>>;
+  readonly llmReadBillingSync: (params: { syncId: string }) => Promise<BillingSyncResult<BillingSyncPreview>>;
+  readonly llmConfirmBillingSync: (params: BillingSyncConfirm) => Promise<BillingSyncResult<{ revision: string }>>;
+  readonly llmCloseBillingSync: (params: { syncId: string }) => Promise<BillingSyncResult>;
+  readonly llmClearBillingSyncSession: () => Promise<BillingSyncResult>;
   readonly llmGetSubscriptionQuota: (params: { id: string; force?: boolean }) => Promise<LlmSubscriptionQuota>;
   // ADR 28: 启动 ChatGPT 订阅 OAuth 登录(browser 模式)。
   // 链路契约:"先登录、成功后才落盘"。

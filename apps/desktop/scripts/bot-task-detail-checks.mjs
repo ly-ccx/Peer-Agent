@@ -34,7 +34,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   const open = async (source = 'board') => {
     const row = await taskEntry(page, task, { source });
     await row.click();
-    await detail.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await page.locator('.bot-main-head').getByRole('heading', { name: task.title, exact: true }).waitFor();
     await openTaskInspector(page);
     const latest = conversationMessages.at(-1);
     const pendingQuestion = latest.cards?.find(card => card.kind === 'question' && card.resolvedState !== 'resolved');
@@ -76,18 +76,20 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     const historical = ['paused', 'cancelled'].includes(status);
     const needsUser = ['waiting_user', 'result_ready'].includes(status);
     const lane = ({ running: 'doing', waiting_user: 'needsYou', result_ready: 'needsYou', accepted: 'delivered',
-      failed: 'needsYou', queued: 'todo' })[status];
+      failed: 'needsYou', queued: 'todo', cancelled: 'delivered' })[status];
+    const tone = ({ running: 'running', waiting_user: 'attention', result_ready: 'attention', accepted: 'delivered',
+      failed: 'failed', queued: 'queued', cancelled: 'cancelled' })[status];
     change(status);
     await until(() => detail.getAttribute('data-status'), value => value === status);
     await parent.click();
     await detail.waitFor({ state: 'hidden' });
     const boardRow = await taskEntry(page, task);
-    if (historical) {
+    if (!lane) {
       await boardRow.waitFor({ state: 'detached' });
     } else {
       await boardRow.waitFor();
       assert.equal(await boardRow.evaluate(node => node.closest('[data-lane]').dataset.lane), lane);
-      assert.equal(await boardRow.getAttribute('data-needs-user'), String(needsUser));
+      assert.equal(await boardRow.getAttribute('data-tone'), tone);
     }
     const source = historical || status === 'failed' ? 'history' : needsUser ? 'active' : 'board';
     const row = source === 'board' ? boardRow : await taskEntry(page, task, { source });
@@ -97,17 +99,18 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     assert.equal(await page.getByRole('button', { name: '任务详情', exact: true }).getAttribute('aria-expanded'), 'false');
     const scene = detail.locator('.bot-task-conversation-stage .bot-inline-scene');
     assert.equal(await scene.isVisible(), true, 'full worker conversation is available before inspecting details');
-    assert.doesNotMatch(await detail.innerText(), /核验结果|下一步由|继续追问|任务信息|创建于|internal-|list_files|write_file/);
+    assert.equal(await detail.locator('.bot-task-frozen-model').innerText(), 'internal-execution-model-id');
+    assert.doesNotMatch(await detail.locator('.bot-task-conversation-stage').innerText(), /核验结果|下一步由|继续追问|任务信息|创建于|internal-|list_files|write_file/);
     if (['running', 'waiting_user', 'accepted', 'failed'].includes(status)) await page.screenshot({
       animations: 'disabled', path: path.join(captureDirectory, `task-detail-${status}.png`),
     });
     await openTaskInspector(page);
     const visible = await detail.innerText();
     if (status === 'waiting_user' || status === 'result_ready') {
-      assert.match(await detail.locator('.bot-task-status-pill').innerText(), status === 'waiting_user' ? /等待跟进/ : /结果待确认/);
+      assert.match(await detail.locator('.bot-tb-status-text').innerText(), status === 'waiting_user' ? /等待跟进/ : /结果待确认/);
       assert.doesNotMatch(visible, /需要你处理|查看并处理/);
     }
-    assert.doesNotMatch(visible, /internal-source-message-id|internal-execution-model-id|tool-result:\/\/|冻结的模型|锚点|打开现场/);
+    assert.doesNotMatch(visible, /internal-source-message-id|tool-result:\/\/|冻结的模型|锚点|打开现场/);
     const ended = status === 'accepted' || status === 'cancelled';
     if (ended) {
       assert.match(visible, /继续追问[\s\S]*询问结果[\s\S]*由你确认发送/);
@@ -134,7 +137,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await open('history');
   change('failed', true);
   await until(() => detail.getAttribute('data-status'), value => value === 'unavailable');
-  assert.match(await detail.locator('.bot-task-status-pill').innerText(), /状态暂不可用/);
+  assert.match(await detail.locator('.bot-tb-status-text').innerText(), /状态暂不可用/);
   change('waiting_user'); await until(() => detail.getAttribute('data-status'), value => value === 'waiting_user');
   await until(() => taskInstructions.textContent(), text => text.includes(instructions));
   await scope.focus(); await page.keyboard.press('Enter');
@@ -156,7 +159,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   assert.equal(await scene.count(), 1, 'reopening task details does not duplicate the worker conversation');
   await sceneIdentity.dispose();
   task.title = '逐条核对本项目跨月份的历史 AI 任务、交付结果与验证依据，并整理可追溯的完成情况';
-  change('waiting_user'); await until(() => detail.getByRole('heading', { name: task.title, exact: true }).innerText(), title => title === task.title);
+  change('waiting_user'); await until(() => page.locator('.bot-main-head').getByRole('heading', { name: task.title, exact: true }).innerText(), title => title === task.title);
   for (const width of [1280, 760]) {
     await page.setViewportSize({ width, height: 900 });
     for (const appearance of ['dark', 'light']) {

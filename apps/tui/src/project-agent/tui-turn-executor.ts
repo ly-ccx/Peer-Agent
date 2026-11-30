@@ -228,7 +228,7 @@ export function createTuiTurnExecutor(options: {
         } : {}), input: { content, omitCurrentUser: !content, history: [], modelMessages: history, turnId: streamId, turnIndex: 0,
           systemContextInput: { role: profile.role, workspaceId, workId: profile.workId, sessionId: profile.sessionId, planId: profile.planId,
             interactiveMaterials: options.userMaterialNotices?.(toolContext),
-            turnContext: {...profile.context, agentKind: profile.agentKind}, runtimeReminders, continuityContext: input.continuityContext,
+            turnContext: {...profile.context, agentKind: profile.agentKind, requiredCapabilities: profile.requiredCapabilities}, runtimeReminders, continuityContext: input.continuityContext,
             ...(profile.role === 'project_agent' && useMemory ? { projectMemory: options.readMemory(workspaceId) } : {}),
             ...(profile.role === 'work_session' ? { workSessionExecution: { phase: input.plan?.delegationOrigin?.phase, goalRevision: input.plan?.delegationOrigin?.coordinationBinding?.goalRevision, takeover: input.plan?.delegationOrigin?.takeover?.text }, workSessionOrigin: { ...profile.context?.workSessionOrigin,
               readOnly: input.plan?.delegationOrigin?.readOnly === true,
@@ -292,11 +292,13 @@ export function createTuiTurnExecutor(options: {
     return done;
   }
   return { runTurn, resolveGoalRole, executionScheduler,
-    async readDelegationCapabilities({ readOnly, workspaceId, agentKind = 'worker' }: { readOnly: boolean; workspaceId: string; agentKind?: string }) {
+    async readDelegationCapabilities({ readOnly, workspaceId, agentKind = 'worker', requiredCapabilities }: {
+      readOnly: boolean; workspaceId: string; agentKind?: string; requiredCapabilities?: readonly string[];
+    }) {
       const host = createTuiHost({ workspaceRoot: options.resolveWorkspacePath(workspaceId), userDataPath: options.dataHome,
         accessLevel: options.getSettings().localAccessLevel, providers: options.getProviders(), goalPlanStore: options.goalPlanStore });
       try {
-        const turnProfile = { role: 'work_session', agentKind, workspaceId };
+        const turnProfile = { role: 'work_session', agentKind, workspaceId, requiredCapabilities };
         const excluded = agentCommunicationExcludedPrefixes(turnProfile);
         return (host.toolDefinitionsForMode?.('goal') || []).filter(tool => !tool.capabilityId.startsWith('local.web.control.')
           && !excluded.some((prefix: string) => tool.capabilityId.startsWith(prefix))

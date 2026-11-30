@@ -17,6 +17,7 @@ export function useBotDetailWorkspace(workspaceId: string, memory: DrawerMemory,
   // Domain navigation may need to reveal the workspace, but changing a detail
   // inside the visible pane must not override that domain's focus restoration.
   // Closing the workspace is not a new navigation intent and must not reopen it.
-  useEffect(() => { if (ready && inspect && memory.open && (!workspace?.open || !workspace.detailActive)) show?.({ target: reference, title }); }, [ready, show, memory.open, key, !!inspect]);
+  // Each explicit inspection has a new object, even when its reply ID matches.
+  useEffect(() => { if (ready && inspect && memory.open && (!workspace?.open || !workspace.detailActive)) show?.({ target: reference, title }); }, [ready, show, memory.open, key, inspect]);
   return inspect ? workspace : null;
 }

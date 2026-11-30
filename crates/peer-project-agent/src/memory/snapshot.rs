@@ -33,6 +33,8 @@ pub struct MemorySnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<FrozenMemoryItem>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_epoch: Option<u64>,
 }
 
 fn snapshots_file(data_home: &Path, workspace_id: &str) -> Result<PathBuf, ProjectError> {
@@ -73,6 +75,21 @@ pub fn create_snapshot(
     data_home: &Path,
     workspace_id: &str,
 ) -> Result<MemorySnapshot, ProjectError> {
+    create_snapshot_if_allowed(data_home, workspace_id)?
+        .ok_or_else(|| ProjectError::code("memory_disabled"))
+}
+
+pub(crate) fn create_snapshot_if_allowed(
+    data_home: &Path,
+    workspace_id: &str,
+) -> Result<Option<MemorySnapshot>, ProjectError> {
+    let Ok((_gate, policy)) = super::policy::PolicyGate::open(data_home, workspace_id) else {
+        return Ok(None);
+    };
+    if !policy.allows_legacy_read() {
+        return Ok(None);
+    }
+    let _writer = super::migration::legacy_write_guard(data_home)?;
     let file = snapshots_file(data_home, workspace_id)?;
     let store = MemoryStore::new(data_home);
     let at = now_iso();
@@ -93,6 +110,7 @@ pub fn create_snapshot(
         item_ids: active.iter().map(|i| i.id.clone()).collect(),
         items: active.iter().map(freeze_item).collect(),
         created_at: at,
+        policy_epoch: Some(policy.policy_epoch),
     };
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
@@ -111,10 +129,16 @@ pub fn create_snapshot(
     handle
         .sync_all()
         .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-    Ok(snapshot)
+    Ok(Some(snapshot))
 }
 
 pub fn read_snapshots(data_home: &Path, workspace_id: &str) -> Vec<MemorySnapshot> {
+    let Ok((_gate, policy)) = super::policy::PolicyGate::open(data_home, workspace_id) else {
+        return Vec::new();
+    };
+    if !policy.allows_legacy_read() {
+        return Vec::new();
+    }
     let Ok(file) = snapshots_file(data_home, workspace_id) else {
         return Vec::new();
     };
@@ -124,5 +148,6 @@ pub fn read_snapshots(data_home: &Path, workspace_id: &str) -> Vec<MemorySnapsho
     raw.lines()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<MemorySnapshot>(line).ok())
+        .filter(|snapshot| snapshot.policy_epoch == Some(policy.policy_epoch))
         .collect()
 }

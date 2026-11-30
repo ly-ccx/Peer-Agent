@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-import { pathOf } from '../data-store.mjs';
+import { getDataHome, pathOf, readMemoryWriterGuard } from '../data-store.mjs';
 import { memorySecretReason } from './memory-redaction.mjs';
 import { memoryConflictDecision } from './conflict.mjs';
 
@@ -106,6 +106,7 @@ export function createMemoryStore({
   now = () => new Date(),
 } = {}) {
   const foldedCache = new Map();
+  const writerGuard = () => readMemoryWriterGuard(rootDir || getDataHome());
   function fileVersion(file) {
     try { const stat = statSync(file); return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`; }
     catch { return null; }
@@ -200,6 +201,7 @@ export function createMemoryStore({
   }
 
   function readFolded(file) {
+    if (writerGuard().readOnly) return [];
     const version = fileVersion(file);
     if (version === null) { foldedCache.delete(file); return []; }
     const cached = foldedCache.get(file);
@@ -225,9 +227,15 @@ export function createMemoryStore({
     return items;
   }
 
-  function append(file, record) {
+  function appendRows(file, records) {
+    const guard = writerGuard();
+    if (guard.readOnly) throw Object.assign(new Error(guard.code), guard);
     mkdirSync(path.dirname(file), { recursive: true });
-    appendFileSync(file, `${JSON.stringify(record)}\n`, 'utf8');
+    appendFileSync(file, records.map(item => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+  }
+
+  function append(file, record) {
+    appendRows(file, [record]);
   }
 
   function writeNew(record) {
@@ -246,8 +254,7 @@ export function createMemoryStore({
       record = { ...record, status: 'conflicted', conflictId, conflictsWith: ids.filter(id => id !== record.id) };
     }
     records.push(record);
-    const file = fileFor(record); mkdirSync(path.dirname(file), { recursive: true });
-    appendFileSync(file, records.map(item => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+    appendRows(fileFor(record), records);
     return { ok: true, item: copyItem(record) };
   }
 
@@ -499,7 +506,7 @@ export function createMemoryStore({
     const record = { ...current, status: 'active', updatedAt };
     delete record.conflictId; delete record.conflictsWith;
     records.push(record);
-    appendFileSync(fileFor(record), records.map(item => JSON.stringify(item)).join('\n') + '\n', 'utf8');
+    appendRows(fileFor(record), records);
     return { ok: true, item: copyItem(record) };
   }
 

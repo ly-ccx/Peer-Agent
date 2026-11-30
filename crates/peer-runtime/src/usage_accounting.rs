@@ -1,7 +1,11 @@
 //! ADR 56 RuntimeUsageAccounting: one request observation, two distinct scopes.
 //! The caller supplies disjoint provider-normalized safe integer quantities.
-use peer_protocol::{ProviderRequestUsage, RuntimeTurnUsage, UsageAmounts, UsagePurpose};
+use peer_protocol::{
+    MAX_REQUEST_BREAKDOWN_BYTES, ProviderRequestUsage, RequestSpend, RuntimeTurnUsage,
+    UsageAmounts, UsagePurpose,
+};
 use serde::Serialize;
+use std::sync::Arc;
 const MAX: u64 = 9_007_199_254_740_991;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +19,9 @@ pub struct RuntimeUsageAccounting {
     count: u64,
     last: Option<ProviderRequestUsage>,
     total: UsageAmounts,
+    request_breakdown: Vec<RequestSpend>,
+    breakdown_bytes: usize,
+    breakdown_limited: bool,
 }
 pub struct RequestMetadata<'a> {
     pub fingerprint: Option<&'a str>,
@@ -54,6 +61,16 @@ impl RuntimeUsageAccounting {
         usage: Option<UsageAmounts>,
         metadata: RequestMetadata<'_>,
     ) -> Result<UsageSnapshot, &'static str> {
+        self.observe_request(usage, metadata, None)?;
+        Ok(self.snapshot())
+    }
+
+    pub fn observe_request(
+        &mut self,
+        usage: Option<UsageAmounts>,
+        metadata: RequestMetadata<'_>,
+        spend: Option<Arc<RequestSpend>>,
+    ) -> Result<(), &'static str> {
         if metadata.fingerprint.is_some_and(|s| s.len() > 1024) {
             return Err("native_usage_limit");
         }
@@ -84,12 +101,28 @@ impl RuntimeUsageAccounting {
         } else {
             None
         };
+        // Bound the persisted turn and recovery snapshot. The count continues to
+        // advance so a truncated breakdown cannot be mistaken for full coverage.
+        if let Some(spend) = spend
+            && !self.breakdown_limited
+        {
+            let bytes = serde_json::to_vec(spend.as_ref())
+                .map_err(|_| "native_usage_invalid")?
+                .len()
+                + 1;
+            if self.breakdown_bytes + bytes + 2 <= MAX_REQUEST_BREAKDOWN_BYTES {
+                self.breakdown_bytes += bytes;
+                self.request_breakdown.push(Arc::unwrap_or_clone(spend));
+            } else {
+                self.breakdown_limited = true;
+            }
+        }
         self.count = count;
         self.total = total;
         if metadata.capacity_bearing && request.is_some() {
             self.last = request;
         }
-        Ok(self.snapshot())
+        Ok(())
     }
     pub fn snapshot(&self) -> UsageSnapshot {
         UsageSnapshot {
@@ -98,6 +131,7 @@ impl RuntimeUsageAccounting {
             turn_total: RuntimeTurnUsage {
                 provider_request_count: self.count,
                 amounts: self.total.clone(),
+                request_breakdown: self.request_breakdown.clone(),
             },
         }
     }

@@ -1,8 +1,9 @@
 //! Automatic episodic Memory Curator (`curator.mjs` & `memory-curator-turn.mjs`).
 //! Runs outside the main bot turn using ephemeral zero-tool model evaluation and strict admission policy.
 
+use super::policy::{EffectiveMemoryPolicy, PolicyGate, SourceAdmission};
 use crate::{
-    ProjectError, is_valid_workspace_id,
+    ProjectError,
     memory::{
         MemoryStore, WriteCuratedMemoryRequest,
         admission::{
@@ -112,7 +113,55 @@ impl MemoryCurator {
         anchor_message_id: Option<&str>,
         at_iso: &str,
     ) -> Option<MemoryEpisode> {
-        if !is_valid_workspace_id(workspace_id) || texts.is_empty() {
+        let (_gate, policy) = PolicyGate::open(&self.data_home, workspace_id).ok()?;
+        if !policy.allows_collection() || !policy.learn_preferences {
+            return None;
+        }
+        self.record_user_material(workspace_id, texts, anchor_message_id, at_iso)
+    }
+
+    pub(crate) fn record_turn_sources(
+        &self,
+        workspace: &str,
+        inputs: &[crate::ProjectInput],
+        events: &[Value],
+        epoch: u64,
+        at_iso: &str,
+        anchor: Option<&str>,
+    ) {
+        let Ok((_gate, policy)) = PolicyGate::open(&self.data_home, workspace) else {
+            return;
+        };
+        if !policy.admits_epoch(epoch) || !policy.allows_collection() {
+            return;
+        }
+        if inputs.is_empty() {
+            self.record_task_material(workspace, events, at_iso, &policy);
+        } else if policy.learn_preferences {
+            // Free-form user input has no independent project-fact classification.
+            let texts: Vec<_> = inputs
+                .iter()
+                .filter(|input| {
+                    SourceAdmission::admits(
+                        input.memory_source_admission,
+                        &input.created_at,
+                        &policy,
+                    ) == Some(SourceAdmission::All)
+                })
+                .map(|input| input.text.clone())
+                .collect();
+            self.record_user_material(workspace, &texts, anchor, at_iso);
+        }
+    }
+
+    fn record_user_material(
+        &self,
+        workspace_id: &str,
+        texts: &[String],
+        anchor_message_id: Option<&str>,
+        at_iso: &str,
+    ) -> Option<MemoryEpisode> {
+        if texts.is_empty() {
             return None;
         }
         if texts.iter().any(|t| memory_secret_reason(t).is_some()) {
@@ -143,6 +192,7 @@ impl MemoryCurator {
             untrusted: false,
             fingerprint: fp.clone(),
             extracted: false,
+            project_only: false,
         };
         if self.episodes.append_episode(&ep).is_ok() {
             self.episodes.remember_fingerprint(workspace_id, &fp);
@@ -160,10 +210,36 @@ impl MemoryCurator {
         events: &[Value],
         at_iso: &str,
     ) -> Option<MemoryEpisode> {
-        if !is_valid_workspace_id(workspace_id) {
-            return None;
-        }
-        let ended: Vec<&Value> = events.iter().filter(|e| is_task_end_event(e)).collect();
+        let (_gate, policy) = PolicyGate::open(&self.data_home, workspace_id).ok()?;
+        self.record_task_material(workspace_id, events, at_iso, &policy)
+    }
+
+    fn record_task_material(
+        &self,
+        workspace_id: &str,
+        events: &[Value],
+        at_iso: &str,
+        policy: &EffectiveMemoryPolicy,
+    ) -> Option<MemoryEpisode> {
+        let mut project_only = !policy.learn_preferences;
+        let ended: Vec<&Value> = events
+            .iter()
+            .filter(|e| {
+                if !is_task_end_event(e) {
+                    return false;
+                }
+                let stamp = e.get("memorySourceAdmission").map(|value| {
+                    serde_json::from_value(value.clone()).unwrap_or(SourceAdmission::Blocked)
+                });
+                let Some(admission) =
+                    SourceAdmission::admits(stamp, e["at"].as_str().unwrap_or(""), policy)
+                else {
+                    return false;
+                };
+                project_only |= admission == SourceAdmission::ProjectOnly;
+                true
+            })
+            .collect();
         if ended.is_empty() {
             return None;
         }
@@ -261,6 +337,7 @@ impl MemoryCurator {
             untrusted,
             fingerprint: fp.clone(),
             extracted: false,
+            project_only,
         };
         if self.episodes.append_episode(&ep).is_ok() {
             self.episodes.remember_fingerprint(workspace_id, &fp);
@@ -270,7 +347,7 @@ impl MemoryCurator {
         }
     }
 
-    pub fn apply_episode_output(
+    fn apply_episode_output(
         &self,
         workspace_id: &str,
         workspace_path: &Path,
@@ -298,6 +375,9 @@ impl MemoryCurator {
         let mut decisions = Vec::new();
 
         for mut cand in candidates {
+            if cand.kind == "preference" && (!learn_preferences || episode.project_only) {
+                continue;
+            }
             cand.untrusted = cand.untrusted || episode.untrusted;
             let key = candidate_key(&cand);
             let prior = self.episodes.read_candidate(workspace_id, &key);
@@ -339,7 +419,8 @@ impl MemoryCurator {
                 decisions.push(json!({ "decision": "reject", "reason": admission.reason }));
                 continue;
             }
-            if admission.decision != "activate" {
+            // Preference suggestions need the later explicit confirmation path.
+            if admission.decision != "activate" || cand.kind == "preference" {
                 let _ = self.episodes.write_candidate(
                     workspace_id,
                     &MemoryCandidateRecord {
@@ -519,10 +600,15 @@ impl MemoryCurator {
         workspace_id: &str,
         workspace_path: &Path,
         at_iso: &str,
-        learn_preferences: bool,
         model: &NativeModel,
         cancel: &CancellationToken,
     ) -> Result<CuratorOutcome, ProjectError> {
+        let Ok((gate, policy)) = PolicyGate::open(&self.data_home, workspace_id) else {
+            return Ok(curator_skipped("memory_disabled"));
+        };
+        if !policy.allows_curation() {
+            return Ok(curator_skipped("memory_disabled"));
+        }
         let Some(episode) = self.episodes.next_unextracted(workspace_id) else {
             return Ok(CuratorOutcome {
                 skipped: Some("no_new_material"),
@@ -539,8 +625,13 @@ impl MemoryCurator {
                 decisions: Vec::new(),
             });
         }
-        self.episodes.mark_ran(workspace_id, at_iso);
-        let prompt = curator_prompt(&episode);
+        drop(gate);
+        let mut prompt = curator_prompt(&episode);
+        if !policy.learn_preferences || episode.project_only {
+            prompt.push_str(
+                "\nExtract only project engineering facts from this source. Omit preferences.",
+            );
+        }
         let history = json!({
             "messages": [{
                 "id": format!("cur-{}", uuid::Uuid::new_v4()),
@@ -549,18 +640,67 @@ impl MemoryCurator {
                 "content": prompt,
             }]
         });
-        let raw_text = match Box::pin(model.turn("", &history, &json!([]), cancel)).await {
-            Ok(turn) => turn.content,
-            Err(_) => String::new(),
+        let Ok(prepared) = model.prepare_request(
+            "",
+            &history,
+            &json!([]),
+            &peer_runtime::model::LiveHistory::default(),
+        ) else {
+            return Ok(curator_skipped("model_failed"));
         };
+        let raw_text = match prepared
+            .send_with_admission(
+                cancel,
+                None,
+                || {
+                    let (gate, current) = PolicyGate::open(&self.data_home, workspace_id)
+                        .map_err(|_| peer_runtime::model::ModelError::new("memory_disabled"))?;
+                    if !current.allows_curation() || current.policy_epoch != policy.policy_epoch {
+                        return Err(peer_runtime::model::ModelError::new("memory_disabled"));
+                    }
+                    Ok(gate)
+                },
+                async |_| Ok(()),
+            )
+            .await
+        {
+            Ok(turn) => turn.content,
+            Err(error) if error.code == "memory_disabled" => {
+                return Ok(curator_skipped("memory_disabled"));
+            }
+            Err(_) => return Ok(curator_skipped("model_failed")),
+        };
+        let Ok((_gate, current)) = PolicyGate::open(&self.data_home, workspace_id) else {
+            return Ok(curator_skipped("memory_disabled"));
+        };
+        if !current.allows_curation() || current.policy_epoch != policy.policy_epoch {
+            return Ok(curator_skipped("memory_disabled"));
+        }
+        if self
+            .episodes
+            .next_unextracted(workspace_id)
+            .is_none_or(|next| next.id != episode.id)
+        {
+            return Ok(curator_skipped("source_already_processed"));
+        }
+        self.episodes.mark_ran(workspace_id, at_iso);
         Ok(self.apply_episode_output(
             workspace_id,
             workspace_path,
             &episode,
             &raw_text,
-            learn_preferences,
+            current.learn_preferences,
             &[],
         ))
+    }
+}
+
+fn curator_skipped(reason: &'static str) -> CuratorOutcome {
+    CuratorOutcome {
+        skipped: Some(reason),
+        episode_id: None,
+        learned_ids: Vec::new(),
+        decisions: Vec::new(),
     }
 }
 
@@ -571,14 +711,14 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn curator_records_episodes_and_activates_after_three_preference_occurrences() {
+    fn curator_records_facts_and_keeps_preferences_pending() {
         let home = tempdir().unwrap();
         let ws = tempdir().unwrap();
         fs::create_dir_all(ws.path().join("src")).unwrap();
         fs::write(ws.path().join("src/config.rs"), b"const PG: u8 = 16;\n").unwrap();
 
         let curator = MemoryCurator::new(home.path());
-        let mut last_out = None;
+        let mut learned_ids = Vec::new();
         for idx in 1..=3 {
             let ep = MemoryEpisode {
                 id: format!("ep-{idx}"),
@@ -599,6 +739,7 @@ mod tests {
                 untrusted: false,
                 fingerprint: format!("fp-{idx}"),
                 extracted: false,
+                project_only: false,
             };
             curator.episodes().append_episode(&ep).unwrap();
             let model_json = json!({
@@ -617,26 +758,39 @@ mod tests {
                     }
                 ]
             });
-            last_out = Some(curator.apply_episode_output(
+            let outcome = curator.apply_episode_output(
                 "ws-c",
                 ws.path(),
                 &ep,
                 &model_json.to_string(),
                 true,
                 &[],
-            ));
+            );
+            learned_ids.extend(outcome.learned_ids);
         }
 
-        let out = last_out.unwrap();
-        assert!(!out.learned_ids.is_empty());
+        let facts = curator.store().list(&crate::memory::MemoryFilter {
+            scope: Some("project"),
+            workspace_id: Some("ws-c"),
+            kind: Some("fact"),
+            status: Some("active"),
+        });
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].text, "uses postgres 16");
+        assert_eq!(learned_ids, [facts[0].id.clone()]);
         let all = curator.store().list(&crate::memory::MemoryFilter {
             scope: Some("user"),
             workspace_id: None,
             kind: Some("preference"),
             status: Some("active"),
         });
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].trust, "inferred");
-        assert_eq!(all[0].confirmed_count, 3);
+        assert!(all.is_empty());
+        let candidates = curator.episodes().list_candidates("ws-c");
+        let preference = candidates
+            .iter()
+            .find(|row| row.candidate["kind"] == "preference")
+            .unwrap();
+        assert_eq!(preference.status, "candidate");
+        assert_eq!(preference.episode_ids.len(), 3);
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { InputDraftTaskRef } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
@@ -28,6 +28,11 @@ import { BotProfileDrawer } from './drawer/BotProfileDrawer';
 import type { BotInspect } from './drawer/agentProcess';
 import type { TaskConversationContext, TaskConversationRequest } from './state/taskConversationState';
 import { TaskWorkspaceView } from './task-workspace/TaskWorkspaceView';
+import type { InspectorTab } from './task-workspace/TaskEvidenceInspector';
+import { TaskExecutionDuration } from './TaskExecutionDuration';
+import { verdictStrip } from './task-workspace/verdictStrip';
+import { useTaskReport } from './state/useTaskReport';
+import { taskWorkspaceSession } from './state/taskDetailState';
 import {
   canGoBack,
   canGoForward,
@@ -58,6 +63,7 @@ import {
 } from './state/botListState';
 import {
   closeDrawer,
+  isActivelyVerifying,
   openDrawer,
   readDrawerMemory,
   writeDrawerMemory,
@@ -135,6 +141,9 @@ export function BotListShell({
   const showSearchInput = searchOpen || list.query.length > 0;
   const profileButtonRef = useRef<HTMLButtonElement | null>(null);
   const inspectorButtonRef = useRef<HTMLButtonElement | null>(null);
+  const taskTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const taskTitleId = useId();
+  const taskInspectorId = useId();
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
@@ -146,7 +155,9 @@ export function BotListShell({
   const [taskRequest, setTaskRequest] = useState<(TaskConversationRequest & { readonly workspaceId: string }) | null>(null);
   const [citeRequest, setCiteRequest] = useState<(CiteTaskRequest & { readonly workspaceId: string }) | null>(null);
   const [nav, setNav] = useState<NavigationState>(() => initialNavigationState(list.openedId));
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
+  const inspectorOpen = inspectorTab !== null;
+  const closeInspector = useCallback(() => setInspectorTab(null), []);
   const [openedWorkspacePath, setOpenedWorkspacePath] = useState('');
   const [replyFlash, setReplyFlash] = useState<string | null>(null);
   const [replyPresence, setReplyPresence] = useState<{ workspaceId: string; mood: BotAvatarMood | null } | null>(null);
@@ -177,19 +188,19 @@ export function BotListShell({
     : null;
 
   const openBotView = useCallback((workspaceId: string) => {
-    setInspectorOpen(false);
+    closeInspector();
     list.openBot(workspaceId);
     setNav((current) => navigateTo(current, { kind: 'bot', workspaceId }));
-  }, [list]);
+  }, [list, closeInspector]);
 
   const openTaskView = useCallback((workspaceId: string, sessionId: string) => {
     revealPrimary?.();
     setInspect(null);
-    setInspectorOpen(false);
+    closeInspector();
     setDrawerMemory((current) => closeDrawer(current));
     list.openBot(workspaceId);
     setNav((current) => navigateTo(current, { kind: 'task', workspaceId, sessionId }));
-  }, [list, revealPrimary]);
+  }, [list, revealPrimary, closeInspector]);
 
   const goBack = useCallback(() => {
     setNav((current) => {
@@ -197,10 +208,10 @@ export function BotListShell({
       const next = navigateBack(current);
       const target = currentNavigationView(next);
       if (target) list.openBot(target.workspaceId);
-      setInspectorOpen(false);
+      closeInspector();
       return next;
     });
-  }, [list]);
+  }, [list, closeInspector]);
 
   const goForward = useCallback(() => {
     setNav((current) => {
@@ -208,10 +219,10 @@ export function BotListShell({
       const next = navigateForward(current);
       const target = currentNavigationView(next);
       if (target) list.openBot(target.workspaceId);
-      setInspectorOpen(false);
+      closeInspector();
       return next;
     });
-  }, [list]);
+  }, [list, closeInspector]);
 
   // Keep NavigationState synchronized when list.openedId changes externally (e.g. startup or creation)
   useEffect(() => {
@@ -251,28 +262,40 @@ export function BotListShell({
     () => historyTotalOf(opened, work.available ? work.sessions : null),
     [opened, work.available, work.sessions],
   );
-  const activeTaskSession = useMemo(
+  const liveTaskSession = useMemo(
     () => (activeTaskSessionId ? work.sessions.find((s) => s.sessionId === activeTaskSessionId) ?? null : null),
     [activeTaskSessionId, work.sessions],
   );
-  const activeTaskTitle = useMemo(() => {
-    if (!activeTaskSessionId) return '';
-    if (activeTaskSession?.title && activeTaskSession.title !== activeTaskSessionId) return activeTaskSession.title;
-    const fromSidebar = openedActive.items.find((t) => t.sessionId === activeTaskSessionId)?.title;
-    if (fromSidebar && fromSidebar !== activeTaskSessionId) return fromSidebar;
-    return i18n.t('projectAgent.chat.work.related');
-  }, [activeTaskSessionId, activeTaskSession?.title, openedActive.items, i18n]);
-  const toggleInspector = useCallback(() => {
-    setInspectorOpen((current) => {
-      const next = !current;
-      if (next && resources?.open) resources.close();
-      return next;
-    });
+  const taskReport = useTaskReport(opened?.workspaceId ?? '', activeTaskSessionId, Boolean(activeTaskSessionId && !pageOverride),
+    liveTaskSession?.status, work.available || !liveTaskSession,
+    `${liveTaskSession?.sourceRevision ?? ''}:${liveTaskSession?.observationRevision ?? ''}`,
+    liveTaskSession?.status === 'running' ? 3_600 : undefined);
+  const activeTaskSession = taskWorkspaceSession(liveTaskSession, taskReport, work.available, i18n);
+  const taskTitle = activeTaskSession?.title && activeTaskSession.title !== activeTaskSessionId
+    ? activeTaskSession.title : openedActive.items.find(t => t.sessionId === activeTaskSessionId)?.title;
+  const activeTaskTitle = taskTitle && taskTitle !== activeTaskSessionId ? taskTitle : i18n.t('projectAgent.chat.work.related');
+  const verification = activeTaskSession?.verification;
+  const verdict = activeTaskSession && verification && !isActivelyVerifying(activeTaskSession) ? verdictStrip(verification, isZh) : null;
+
+  useLayoutEffect(() => {
+    const title = taskTitleRef.current;
+    if (!title) return;
+    const { activeElement, body } = title.ownerDocument;
+    if (activeElement === body || activeElement?.closest('[hidden], [inert]')) title.focus({ preventScroll: true });
+  }, [activeTaskSessionId, activePage]);
+
+  const openInspectorTab = useCallback((tab: InspectorTab) => {
+    if (resources?.open) resources.close();
+    setInspectorTab(tab);
   }, [resources]);
+  const toggleInspector = useCallback(() => {
+    if (inspectorOpen) closeInspector();
+    else openInspectorTab('brief');
+  }, [inspectorOpen, closeInspector, openInspectorTab]);
 
   useEffect(() => {
-    if (resources?.open) setInspectorOpen(false);
-  }, [resources?.open]);
+    if (resources?.open) closeInspector();
+  }, [resources?.open, closeInspector]);
 
   useEffect(() => {
     setInspect(null);
@@ -280,9 +303,9 @@ export function BotListShell({
     setTaskRequest(null);
     setReplyFlash(null);
     setDrawerLoadedFor(null);
-    setInspectorOpen(false);
+    closeInspector();
     setOpenedWorkspacePath('');
-  }, [opened?.workspaceId]);
+  }, [opened?.workspaceId, closeInspector]);
 
   useEffect(() => {
     if (!opened?.workspaceId) return;
@@ -769,7 +792,7 @@ export function BotListShell({
           </div>
         ) : opened ? (
           <div className="bot-main-thread motion-enter-fade" key={opened.workspaceId}>
-            <header className="bot-main-head">
+            <header className={`bot-main-head${activeTaskSessionId ? ' is-task' : ''}`}>
               {sidebarExpandButton}
               {activeTaskSessionId ? (
                 <>
@@ -777,6 +800,8 @@ export function BotListShell({
                     <button
                       type="button"
                       className="bot-crumb-parent"
+                      aria-label={opened.profile.displayName}
+                      title={opened.profile.displayName}
                       onClick={() => openBotView(opened.workspaceId)}
                     >
                       <BotAvatar
@@ -789,7 +814,17 @@ export function BotListShell({
                     </button>
                     <PeerIcon name="chevronRight" size={14} className="bot-crumb-sep" />
                     <ExecutorIcon className="bot-crumb-cli" />
-                    <span className="bot-crumb-current">{activeTaskTitle}</span>
+                    <h1 ref={taskTitleRef} id={taskTitleId} tabIndex={-1} className="bot-crumb-current" title={activeTaskTitle}>{activeTaskTitle}</h1>
+                    {activeTaskSession ? <TaskExecutionDuration surface="header" timing={activeTaskSession} i18n={i18n} /> : null}
+                    {verdict?.tone ? (
+                      <button type="button" className="bot-task-verdict" data-tone={verdict.tone}
+                        aria-label={verdict.label} title={verdict.label}
+                        aria-controls={inspectorOpen ? taskInspectorId : undefined}
+                        onClick={() => openInspectorTab('verdict')}>
+                        <PeerIcon name={verdict.tone === 'good' ? 'check' : 'warning'} size={13} />
+                        <span>{verdict.label}</span>
+                      </button>
+                    ) : null}
                   </nav>
                   <BotCapabilitiesButton
                     mode="inherited"
@@ -807,6 +842,9 @@ export function BotListShell({
                     type="button"
                     className={`bot-profile bot-inspector-toggle${inspectorOpen ? ' is-active' : ''}`}
                     aria-expanded={inspectorOpen}
+                    aria-controls={inspectorOpen ? taskInspectorId : undefined}
+                    aria-label={isZh ? '任务详情' : 'Task details'}
+                    title={isZh ? '任务详情' : 'Task details'}
                     onClick={toggleInspector}
                   >
                     <PeerIcon name="panelRight" size={15} />
@@ -907,15 +945,19 @@ export function BotListShell({
                   workspacePath={openedWorkspacePath}
                   profile={opened.profile}
                   sessionId={activeTaskSessionId}
-                  liveSession={activeTaskSession}
-                  sessionsAvailable={work.available}
+                  session={activeTaskSession}
+                  title={activeTaskTitle}
+                  titleId={taskTitleId}
+                  taskReport={taskReport}
                   context={taskContext?.sessionId === activeTaskSessionId ? taskContext : null}
-                  inspectorOpen={inspectorOpen}
+                  models={modelControls.models}
+                  inspectorId={taskInspectorId}
+                  inspectorTab={inspectorTab}
                   inspectorTriggerRef={inspectorButtonRef}
                   i18n={i18n}
                   isZh={isZh}
-                  onToggleInspector={toggleInspector}
-                  onCloseInspector={() => setInspectorOpen(false)}
+                  onOpenInspectorTab={openInspectorTab}
+                  onCloseInspector={closeInspector}
                   onBackToBot={handleBackToBotFromTask}
                   onTaskConversation={openTaskConversation}
                   onOpenTask={(nextSessionId) => openTaskView(opened.workspaceId, nextSessionId)}

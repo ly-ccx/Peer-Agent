@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeTaskDetail, settleTaskReport, taskProgressPreview } from './taskDetailState.ts';
+import { mergeTaskDetail, settleTaskReport, taskProgressPreview, taskWorkspaceSession } from './taskDetailState.ts';
 import { createI18n } from '@peer-agent/i18n';
 import type { TaskConversationContext } from './taskConversationState';
 import { readDrawerSession } from './drawerState.ts';
@@ -89,4 +89,17 @@ test('working plan merges matching detail and survives a detail payload without 
   assert.equal(mergeTaskDetail(selected, noPlan)?.workingPlan, selected.workingPlan);
   assert.equal(mergeTaskDetail(noPlan, detail)?.workingPlan, detail.workingPlan);
   assert.equal(mergeTaskDetail(selected, { ...detail, sessionId: 'other' })?.workingPlan, selected.workingPlan);
+});
+
+test('the workspace shares a completed verdict with its header only while the report is current', () => {
+  const verification = { sessionId: 'work', outcome: 'passed', checks: [], reviewAttempts: [], outputs: [] };
+  const detail = readDrawerSession({ sessionId: 'work', observationRevision: 'review-1', report: { verification } })!;
+  const live = readDrawerSession({ sessionId: 'work', observationRevision: 'review-1', status: 'result_ready' })!;
+  const report = { detail, state: 'ready' as const, refresh() {} };
+  const i18n = createI18n('en');
+  assert.equal(taskWorkspaceSession(live, report, true, i18n)?.verification?.outcome, 'passed');
+  assert.equal(taskWorkspaceSession(live, { ...report, state: 'unavailable' }, true, i18n)?.verification, undefined);
+  assert.equal(taskWorkspaceSession(live, report, false, i18n)?.verification, undefined);
+  assert.equal(taskWorkspaceSession({ ...live, status: 'running' }, report, true, i18n)?.verification, undefined);
+  assert.equal(taskWorkspaceSession({ ...live, observationRevision: 'review-2' }, report, true, i18n)?.verification, undefined);
 });

@@ -282,6 +282,10 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadInputImage: (params) => ipcRenderer.invoke('project-agent:read-input-image', params),
   projectAgentReadEvidence: (params) => ipcRenderer.invoke('project-agent:read-evidence', params),
   projectAgentReadGitStatus: (params) => ipcRenderer.invoke('project-agent:read-git-status', params),
+  projectAgentGitOverview: (params) => ipcRenderer.invoke('project-agent:git-overview', params),
+  projectAgentGitBranches: (params) => ipcRenderer.invoke('project-agent:git-branches', params),
+  projectAgentGitSwitchBranch: (params) => ipcRenderer.invoke('project-agent:git-switch-branch', params),
+  projectAgentGitCreateBranch: (params) => ipcRenderer.invoke('project-agent:git-create-branch', params),
   projectAgentListSessions: (params) => ipcRenderer.invoke('project-agent:list-sessions', params),
   projectAgentGetSession: (params) => ipcRenderer.invoke('project-agent:get-session', params),
   projectAgentCancelSession: (params) => ipcRenderer.invoke('project-agent:cancel-session', params),
@@ -311,6 +315,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectObjectivesPause: (params) => ipcRenderer.invoke('project-objectives:pause', params),
   projectObjectivesResume: (params) => ipcRenderer.invoke('project-objectives:resume', params),
   projectObjectivesDelete: (params) => ipcRenderer.invoke('project-objectives:delete', params),
+  projectMemoryPolicy: (params) => ipcRenderer.invoke('project-memory:policy', params),
   projectMemoryList: (params) => ipcRenderer.invoke('project-memory:list', params),
   projectMemoryPin: (params) => ipcRenderer.invoke('project-memory:pin', params),
   projectMemoryForget: (params) => ipcRenderer.invoke('project-memory:forget', params),
@@ -595,6 +600,23 @@ contextBridge.exposeInMainWorld('peerAgent', {
   llmSetDefault: (params) => ipcRenderer.invoke('llm:set-default', params),
   llmTestConnection: (params) => ipcRenderer.invoke('llm:test', params),
   llmComplete: (params) => ipcRenderer.invoke('llm:complete', params),
+  usageGetChannelBudget: (params) => ipcRenderer.invoke('usage:channel-budget', params),
+  llmSaveSpendBudget: (params) => ipcRenderer.invoke('llm:save-spend-budget', params),
+  onBillingSyncInvalidated: (callback) => {
+    const listener = (_event, notice) => callback(notice);
+    ipcRenderer.on('billing-sync:invalidated', listener);
+    return () => ipcRenderer.removeListener('billing-sync:invalidated', listener);
+  },
+  onBillingSyncClosed: (callback) => {
+    const listener = (_event, notice) => callback(notice);
+    ipcRenderer.on('billing-sync:closed', listener);
+    return () => ipcRenderer.removeListener('billing-sync:closed', listener);
+  },
+  llmOpenBillingSync: (params) => ipcRenderer.invoke('llm:open-billing-sync', params),
+  llmReadBillingSync: (params) => ipcRenderer.invoke('llm:read-billing-sync', params),
+  llmConfirmBillingSync: (params) => ipcRenderer.invoke('llm:confirm-billing-sync', params),
+  llmCloseBillingSync: (params) => ipcRenderer.invoke('llm:close-billing-sync', params),
+  llmClearBillingSyncSession: (params) => ipcRenderer.invoke('llm:clear-billing-sync-session', params),
   llmGetSubscriptionQuota: (params) => ipcRenderer.invoke('llm:quota', params),
   llmOAuthStart: (params) => ipcRenderer.invoke('llm:oauth:start', params),
   llmOAuthOpenPending: () => ipcRenderer.invoke('llm:oauth:open-pending'),

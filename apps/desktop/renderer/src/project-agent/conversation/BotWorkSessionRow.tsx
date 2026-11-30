@@ -14,7 +14,7 @@ export function BotWorkSessionRow({ session, question, lane, now, i18n, onOpen }
   readonly i18n: I18nRuntime;
   readonly onOpen: (sessionId: string) => void;
 }) {
-  const tone = workPanelRowTone(session, lane);
+  const tone = workPanelRowTone(session, lane, question !== undefined);
   const knownStatus = WORK_SESSION_STATUSES.find(value => value === session.status);
   const status = formatDrawerSessionStatus(session, i18n,
     session.status === 'waiting_user' && session.followUp?.owner === 'bot' ? i18n.t('projectAgent.chat.work.waiting')

@@ -51,6 +51,10 @@ test('working plan strip starts collapsed and toggles the same accessible detail
   const collapsed = render();
   const [toggle] = nodes(collapsed, 'button');
   assert.equal(toggle.props.type, 'button');
+  assert.equal(toggle.props.className, 'bot-working-plan-strip');
+  assert.equal(nodes(collapsed, 'icon')[0].props.name, 'chevronUp');
+  assert.equal(collapsed?.props.children[0].props.id, toggle.props['aria-controls']);
+  assert.equal(collapsed?.props.children[1], toggle);
   assert.equal(toggle.props['aria-label'], 'Expand working plan');
   assert.equal(toggle.props['aria-expanded'], false);
   assert.equal(JSON.stringify(collapsed).includes('Verify the output'), true);
@@ -65,7 +69,7 @@ test('working plan strip starts collapsed and toggles the same accessible detail
   assert.equal(nodes(expanded, 'div').find(node => node.props.id === toggle.props['aria-controls']).props.hidden, false);
   assert.equal(nodes(expanded, 'ol').length, 1);
   assert.equal(nodes(expanded, 'li').length, 4);
-  assert.deepEqual(nodes(expanded, 'icon').map(node => node.props.name), ['chevronUp', 'check', 'loader', 'warning']);
+  assert.deepEqual(nodes(expanded, 'icon').map(node => node.props.name), ['check', 'loader', 'warning', 'chevronDown']);
   assert.match(JSON.stringify(expanded), /Compare results.*Waiting for a maintainer.*Keep the workspace read-only/);
 
   expandedToggle.props.onClick();

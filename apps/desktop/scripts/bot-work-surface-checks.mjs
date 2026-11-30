@@ -23,7 +23,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await taskReference.focus(); await page.keyboard.press('Enter');
   const workspace = page.locator('.bot-task-workspace');
   await workspace.waitFor({ state: 'visible' });
-  await workspace.getByRole('heading', { name: '核查历史任务完成情况', exact: true }).waitFor();
+  await page.locator('.bot-main-head').getByRole('heading', { name: '核查历史任务完成情况', exact: true }).waitFor();
   assert.equal(await page.locator('.bot-crumb-current').innerText(), '核查历史任务完成情况');
   await page.locator('.bot-crumb-parent').click();
   await workspace.waitFor({ state: 'hidden' });
@@ -176,7 +176,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await page.setViewportSize(waitingViewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, waitingTheme);
   await work.getByRole('button', { name: '查看任务详情', exact: true }).focus(); await page.keyboard.press('Enter');
-  await workspace.getByRole('heading', { name: initial.sessions[0].title, exact: true }).waitFor();
+  await page.locator('.bot-main-head').getByRole('heading', { name: initial.sessions[0].title, exact: true }).waitFor();
   await page.locator('.bot-crumb-parent').click();
   await workspace.waitFor({ state: 'hidden' });
   assert.equal(await page.locator('.bot-composer textarea').isVisible(), true);

@@ -1,3 +1,4 @@
+import { classifyGemini429 } from './gemini-error.mjs';
 import electron from 'electron';
 import { createPredictionCredentialResolver } from './input-prediction/credential-resolver.mjs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -168,7 +169,13 @@ function isOAuthAuthMethod(value) {
   return value === 'oauth_chatgpt' || value === 'oauth_grok';
 }
 
+const MODEL_PRICE_FIELDS = [
+  'inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice',
+  'longContextInputThreshold', 'longContextInputPrice', 'longContextOutputPrice', 'longContextCacheReadPrice',
+];
+
 function applyExplicitModelMetadataPatch(item, patch) {
+  const keepManualPricing = item.pricingSource === 'manual' && patch.pricingSource !== 'manual';
   if (patch.modelLabel !== undefined) {
     const modelLabel = String(patch.modelLabel || '').trim();
     if (modelLabel) item.modelLabel = modelLabel;
@@ -179,9 +186,9 @@ function applyExplicitModelMetadataPatch(item, patch) {
     if (['remote', 'models.dev', 'builtin', 'local', 'manual'].includes(source)) item.metadataSource = source;
     else delete item.metadataSource;
   }
-  if (patch.pricingSource !== undefined) {
+  if (!keepManualPricing && patch.pricingSource !== undefined) {
     const source = String(patch.pricingSource || '').trim();
-    if (['provider', 'models.dev-reference'].includes(source)) item.pricingSource = source;
+    if (['manual', 'provider', 'models.dev-reference', 'gemini-official-reference'].includes(source)) item.pricingSource = source;
     else delete item.pricingSource;
   }
   if (patch.metadataSyncedAt !== undefined) {
@@ -205,10 +212,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
   const optionalFields = [
     'contextWindow',
     'maxOutputTokens',
-    'inputPrice',
-    'outputPrice',
-    'cacheWritePrice',
-    'cacheReadPrice',
+    ...MODEL_PRICE_FIELDS,
     'reasoningParamStyle',
     'reasoningEffortMap',
     'supportsPromptCaching',
@@ -216,7 +220,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
     'supportsReasoning',
   ];
   for (const field of optionalFields) {
-    if (patch[field] === undefined) continue;
+    if (patch[field] === undefined || (keepManualPricing && MODEL_PRICE_FIELDS.includes(field))) continue;
     if (patch[field] === null || patch[field] === '') delete item[field];
     else item[field] = patch[field];
   }
@@ -230,6 +234,7 @@ export function createLlmConfigStore({
   providerFetch = fetchWithConnectionRecovery,
 } = {}) {
   let productionCredentialClient;
+  let warnedMigrationBusy = false;
   const accountUsageRevisions = createAccountUsageRevisions();
   function credentials() {
     if (providedCredentialClient) return providedCredentialClient;
@@ -260,7 +265,7 @@ export function createLlmConfigStore({
     if (!tokens?.access) return false;
     try {
       return withModelConfigLock(configFile, () => {
-        const items = readAllUnlocked();
+        const { items } = readAndMigrateLocked();
         const matches = items.filter((entry) => entry.id === id);
         if (
           matches.length !== 1
@@ -774,7 +779,7 @@ export function createLlmConfigStore({
       'reasoningEffortLevels', 'reasoningEffortValues', 'enabled', 'isDefault',
     ]) delete channel[field];
     for (const field of [
-      'apiKey', 'oauthTokens', 'oauthClientId', 'oauthClientSecret',
+      'spendBudget', 'apiKey', 'oauthTokens', 'oauthClientId', 'oauthClientSecret',
       'oauthClientSecretConfigured',
     ]) delete channel[field];
     channel.groupId = channel.id;
@@ -782,7 +787,15 @@ export function createLlmConfigStore({
   }
 
   function readStoredState() {
-    const snapshot = readModelConfigFile(configFile);
+    let snapshot;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        snapshot = readModelConfigFile(configFile);
+        break;
+      } catch (error) {
+        if (error.message !== 'model_config_changed' || attempt === 4) throw error;
+      }
+    }
     const parsed = snapshot.value;
     const flat = Array.isArray(parsed) ? parsed : parsed.providers;
     if (Array.isArray(flat)) {
@@ -817,18 +830,36 @@ export function createLlmConfigStore({
   }
 
   function readAll() {
-    return withModelConfigLock(configFile, readAllUnlocked);
+    return readConfigView().items;
   }
-  function readAllUnlocked() {
+
+  function readConfigView() {
+    const view = readNormalizedSnapshot();
+    if (!view.migrated) return view;
+    try {
+      const current = withModelConfigLock(configFile, readAndMigrateLocked);
+      warnedMigrationBusy = false;
+      return current;
+    } catch (error) {
+      if (error.message !== 'model_config_lock_busy') throw error;
+      if (!warnedMigrationBusy) {
+        warnedMigrationBusy = true;
+        console.warn('Model configuration migration deferred while its write lock is busy. Showing the current configuration.');
+      }
+      return view;
+    }
+  }
+
+  function readNormalizedSnapshot() {
     const state = readStoredState();
     const channels = new Map(state.channels.map((channel) => [channel.id || channel.groupId, channel]));
     let legacyChannelValuesCleaned = false;
     const parsed = state.models.filter(model => !retiredRowCode(model, channels)).map((model) => {
       const channel = channels.get(groupKey(model));
-      if (!channel) return model;
+      if (!channel) return { ...model };
       // 模型条目值优先于渠道级残留值（thinking 档位等模型级字段是按模型声明的；
       // 渠道层若曾因 writeAll 白名单缺口沾上模型值，以模型值为准并忽略渠道残留）。
-      const merged = { ...channel, ...model, groupId: channel.id || channel.groupId };
+      const merged = { ...channel, ...model, groupId: channel.id || channel.groupId, spendBudget: channel.spendBudget };
       // 清洗历史脏数据：渠道层残留的 reasoningEffortValues 不参与合并后的模型值，
       // 仅当模型自身无声明时交由 backfill/静态表链路重新判定；模型有值时渠道残留
       // 已被合并值覆盖，同样视为需要清洗（写盘时 channelFromItem 白名单会拦截，
@@ -849,6 +880,7 @@ export function createLlmConfigStore({
       if (migrateChannelItem(item)) migrated = true;
       if (migrateSubscriptionItem(item)) migrated = true;
       if (migrateGroupId(item)) migrated = true;
+      if (item.apiKey !== undefined || item.oauthTokens !== undefined) migrated = true;
       if (Object.hasOwn(item, 'oauthClientId')) {
         delete item.oauthClientId;
         migrated = true;
@@ -862,21 +894,23 @@ export function createLlmConfigStore({
         migrated = true;
       }
     }
-    const credentialSnapshots = migrateLegacyCredentials(parsed);
-    if (credentialSnapshots) migrated = true;
-    if (migrated) {
-      try {
-        writeAll(parsed);
-      } catch (error) {
-        if (credentialSnapshots) rollbackCredentialSnapshots(credentialSnapshots, error);
-        throw error;
-      }
-    }
-    return parsed;
+    return { state, items: parsed, migrated };
   }
 
-  function writeAll(items, channelsOverride) {
-    const previous = readStoredState();
+  function readAndMigrateLocked() {
+    const view = readNormalizedSnapshot();
+    if (!view.migrated) return view;
+    const credentialSnapshots = migrateLegacyCredentials(view.items);
+    try {
+      writeAll(view.items, undefined, view.state);
+    } catch (error) {
+      if (credentialSnapshots) rollbackCredentialSnapshots(credentialSnapshots, error);
+      throw error;
+    }
+    return view;
+  }
+
+  function writeAll(items, channelsOverride, previous = readStoredState()) {
     const channels = new Map(
       (channelsOverride || previous.channels).map((channel) => [channel.id || channel.groupId, channel]),
     );
@@ -903,6 +937,7 @@ export function createLlmConfigStore({
       } else if (channel?.reasoningEffortValues !== undefined) {
         delete channel.reasoningEffortValues;
       }
+      delete model.spendBudget;
       model.id = item.id;
       model.groupId = groupKey(item);
       return model;
@@ -952,6 +987,7 @@ export function createLlmConfigStore({
       modelLabel: item.modelLabel || undefined,
       metadataSource: item.metadataSource || undefined,
       pricingSource: item.pricingSource || undefined,
+      spendBudget: item.spendBudget || undefined,
       metadataSyncedAt: item.metadataSyncedAt || undefined,
       enabled: item.enabled,
       isDefault: item.isDefault,
@@ -1056,8 +1092,7 @@ export function createLlmConfigStore({
   }
 
   function listGroups() {
-    const state = readStoredState();
-    const models = readAll();
+    const { state, items: models } = readConfigView();
     const modelsByGroup = new Map();
     for (const model of models) {
       const groupId = groupKey(model);
@@ -1159,10 +1194,10 @@ export function createLlmConfigStore({
       outputPrice: isSubscription ? subscriptionMetadata?.outputPrice : (outputPrice ?? undefined),
       cacheWritePrice: isSubscription ? undefined : (cacheWritePrice ?? undefined),
       cacheReadPrice: isSubscription ? subscriptionMetadata?.cacheReadPrice : (cacheReadPrice ?? undefined),
-      longContextInputThreshold: isSubscription ? subscriptionMetadata?.longContextInputThreshold : undefined,
-      longContextInputPrice: isSubscription ? subscriptionMetadata?.longContextInputPrice : undefined,
-      longContextCacheReadPrice: isSubscription ? subscriptionMetadata?.longContextCacheReadPrice : undefined,
-      longContextOutputPrice: isSubscription ? subscriptionMetadata?.longContextOutputPrice : undefined,
+      longContextInputThreshold: isSubscription ? subscriptionMetadata?.longContextInputThreshold : input.longContextInputThreshold,
+      longContextInputPrice: isSubscription ? subscriptionMetadata?.longContextInputPrice : input.longContextInputPrice,
+      longContextCacheReadPrice: isSubscription ? subscriptionMetadata?.longContextCacheReadPrice : input.longContextCacheReadPrice,
+      longContextOutputPrice: isSubscription ? subscriptionMetadata?.longContextOutputPrice : input.longContextOutputPrice,
       supportsVision: isSubscription
         ? subscriptionMetadata?.supportsVision
         : supportsVision,
@@ -1384,6 +1419,7 @@ export function createLlmConfigStore({
       ...source,
       id: copyId,
       groupId: copyId,
+      spendBudget: undefined,
       name: nextCopyName(source.name, items.map((i) => i.name)),
       oauthConfigured: false,
       oauthExpires: undefined,
@@ -1488,6 +1524,10 @@ export function createLlmConfigStore({
       maxOutputTokens: patch.maxOutputTokens,
       modelOptions: normalizeModelOptions(patch.modelOptions),
       modelOptionValues: normalizeModelOptionValues(patch.modelOptionValues),
+      longContextInputThreshold: patch.longContextInputThreshold,
+      longContextInputPrice: patch.longContextInputPrice,
+      longContextCacheReadPrice: patch.longContextCacheReadPrice,
+      longContextOutputPrice: patch.longContextOutputPrice,
       inputPrice: patch.inputPrice,
       outputPrice: patch.outputPrice,
       cacheWritePrice: patch.cacheWritePrice,
@@ -1842,7 +1882,7 @@ export function createLlmConfigStore({
 
   const locked = method => (...args) => withModelConfigLock(configFile, () => method(...args));
   return { resolveCredentialAsync: createPredictionCredentialResolver({ configFile, dataHome: credentialDataHome || getDataHome() }),
-    listProviders: locked(listProviders), listGroups: locked(listGroups), listChatProviders: locked(listChatProviders),
+    listProviders, listGroups, listChatProviders,
     addProvider: locked(addProvider), addModel: locked(addModel), updateProvider: locked(updateProvider),
     duplicateProvider: locked(duplicateProvider), duplicateModel: locked(duplicateModel),
     removeProvider: locked(removeProvider), removeGroup: locked(removeGroup), setDefault: locked(setDefault),
@@ -1926,6 +1966,11 @@ async function testGemini(resolved, model, start, fetchImpl) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
+    const origin = new URL(res.url || resolved.testEndpoint || resolved.endpoint).origin;
+    if (res.status === 429 && origin === 'https://generativelanguage.googleapis.com') {
+      const gemini = classifyGemini429(text);
+      return { success: false, error: gemini.errorCategory, ...gemini, latencyMs };
+    }
     return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}`, latencyMs };
   }
   await res.json().catch(() => ({}));

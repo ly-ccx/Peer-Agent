@@ -228,6 +228,20 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> Result<(), StoreError>
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn move_lock_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use winsafe::{MoveFileEx, co::MOVEFILE};
+
+    let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unicode in model lock path",
+        ));
+    };
+    MoveFileEx(from, Some(to), MOVEFILE::default())
+        .map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))
+}
+
 /// Exclusive non-blocking directory lock.
 /// On Unix, holds an `O_DIRECTORY | O_CLOEXEC` FD with `flock`.
 /// On Windows, holds an `fs2` exclusive lock on `<dir>/.peer-dir.lock` and
@@ -243,6 +257,14 @@ pub(crate) struct DirectoryGuard {
 
 impl DirectoryGuard {
     pub(crate) fn lock_nonblocking(path: &Path) -> Result<Self, StoreError> {
+        Self::lock_nonblocking_mode(path, false)
+    }
+
+    pub(crate) fn lock_shared_nonblocking(path: &Path) -> Result<Self, StoreError> {
+        Self::lock_nonblocking_mode(path, true)
+    }
+
+    fn lock_nonblocking_mode(path: &Path, shared: bool) -> Result<Self, StoreError> {
         #[cfg(unix)]
         {
             use rustix::fs::{FlockOperation, Mode, OFlags};
@@ -253,7 +275,12 @@ impl DirectoryGuard {
             )
             .map(File::from)
             .map_err(|_| StoreError::ReadFailed)?;
-            rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+            let operation = if shared {
+                FlockOperation::NonBlockingLockShared
+            } else {
+                FlockOperation::NonBlockingLockExclusive
+            };
+            rustix::fs::flock(&file, operation).map_err(|e| {
                 if matches!(e, rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) {
                     StoreError::LockBusy
                 } else {
@@ -280,7 +307,12 @@ impl DirectoryGuard {
             if is_reparse_point(&meta) || !meta.is_file() {
                 return Err(StoreError::ReadFailed);
             }
-            lock.try_lock_exclusive().map_err(|e| {
+            let acquired = if shared {
+                FileExt::try_lock_shared(&lock)
+            } else {
+                FileExt::try_lock_exclusive(&lock)
+            };
+            acquired.map_err(|e| {
                 if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33)
                 /* ERROR_LOCK_VIOLATION */
                 {

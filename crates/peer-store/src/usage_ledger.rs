@@ -120,6 +120,32 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
         "providerRequestCount":usage.provider_request_count,"inputTokens":usage.amounts.input_tokens,"outputTokens":usage.amounts.output_tokens,
         "cacheReadTokens":usage.amounts.cache_read_tokens,"cacheWriteTokens":usage.amounts.cache_write_tokens,
         "estimatedCostUsd":attribution.get("estimatedCostUsd").unwrap_or(&Value::Null),"pricingSource":text(&attribution["pricingSource"])});
+    if !usage.valid_breakdown() {
+        return Err(invalid());
+    }
+    if !usage.request_breakdown.is_empty() {
+        let mut total: Option<peer_protocol::Usd> = None;
+        let mut source = None;
+        for request in &usage.request_breakdown {
+            if let Some(cost) = request.estimated_cost_usd {
+                total = Some(
+                    total
+                        .unwrap_or_default()
+                        .checked_add(cost)
+                        .ok_or_else(invalid)?,
+                );
+                let new = request.pricing_source.as_deref();
+                source = if source.is_none() || source == new {
+                    new
+                } else {
+                    Some("mixed")
+                };
+            }
+        }
+        row["requestBreakdown"] = json!(usage.request_breakdown);
+        row["estimatedCostUsd"] = json!(total.map(peer_protocol::Usd::as_f64));
+        row["pricingSource"] = json!(source);
+    }
     if row["id"].is_null() {
         row["id"] = json!(format!("runtime_turn_{}", uuid::Uuid::new_v4()));
     }
@@ -482,6 +508,15 @@ impl ConversationStore {
         }
         Ok(recovered)
     }
+    /// Project hosts may resume without sending a model request. Retry any
+    /// interrupted settlement even when no new usage row will be appended.
+    pub fn recover_pending_runtime_usage(&self) -> Result<()> {
+        if files::identity(&self.directory.join(INTENT_FILE))?.is_some() {
+            self.recover_runtime_usage(None)?;
+        }
+        Ok(())
+    }
+
     /// A completed/errored turn's known usage; duplicates return the original row.
     /// Before the intent, cancellation is safe. After it, finish or retain recovery.
     pub fn record_runtime_turn_usage(
@@ -522,6 +557,7 @@ impl ConversationStore {
                 "cacheReadTokens",
                 "cacheWriteTokens",
                 "totalTokens",
+                "requestBreakdown",
             ] {
                 if !equal(&old[key], &row[key])? {
                     return Err(StoreError::UsageConflict);

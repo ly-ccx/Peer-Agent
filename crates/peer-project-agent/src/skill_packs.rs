@@ -150,13 +150,14 @@ pub const SKILL_PACKS: [SkillPackSpec; 7] = [
     },
     SkillPackSpec {
         id: "interactive",
-        summary: "publish interactive OpenUI reply cards directly (Desktop) or inspect admitted interactive results",
+        summary: "publish requested or useful interactive or visual results (Desktop), or inspect admitted fixed results",
         capabilities: &[
             peer_protocol::interactive_result::INTERACTIVE_PUBLISH_CAPABILITY,
             crate::INTERACTIVE_INSPECT_CAPABILITY,
         ],
         guide: "# Interactive Results Guide\n\
-                - On Desktop with Interactive Results enabled, call `publish_interactive_result` directly to attach an interactive OpenUI card (filterable table, chart, comparison, or calculator) that renders inline inside your reply bubble, then summarize via `post_reply`.\n\
+                - Default to Markdown, including status reports, Git checks, code-change summaries and plain-text Worker reports. Never publish a card that repeats the prose.\n\
+                - On enabled Desktop, use `publish_interactive_result` directly for explicitly requested interactive views, dashboards, filters, calculators, charts or visual comparisons, or when meaningful controls or a structured visual comparison add value Markdown cannot express clearly. Then give a short conclusion via `post_reply`.\n\
                 - Use `inspect_interactive_result` with `view: \"metadata\"` or `\"text\"` to inspect admitted interactive results belonging to this project.\n\
                 - Interactive controls stay local and never grant file write, shell, or approval authority.",
     },
@@ -222,6 +223,29 @@ pub fn build_allowlist(initial_packs: &[String], activated_packs: &[String]) -> 
         }
     }
     out
+}
+
+pub fn is_memory_capability(capability: &str) -> bool {
+    capability.starts_with("local.memory.")
+}
+
+pub(crate) fn without_memory_definitions(definitions: &Value) -> Value {
+    let mut tools = definitions.as_array().cloned().unwrap_or_default();
+    tools.retain(|tool| {
+        !tool["function"]["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("memory_"))
+    });
+    for tool in &mut tools {
+        if tool["function"]["name"] == ACTIVATE_SKILL_PACK_TOOL
+            && let Some(packs) =
+                tool["function"]["parameters"]["properties"]["packs"]["items"]["enum"]
+                    .as_array_mut()
+        {
+            packs.retain(|pack| pack != "memory");
+        }
+    }
+    Value::Array(tools)
 }
 
 /// Return tool definitions sorted by `ordered_caps` so newly activated packs always append

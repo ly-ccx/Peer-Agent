@@ -136,3 +136,11 @@ test('a local persistence blocker retains the host Bot responsibility through th
   assert.equal(current[0].lane, 'needsYou');
   assert.equal(current[0].roots[0].id, 'session:local');
 });
+
+test('a Bot-owned follow-up only takes the attention tone if a user decision card is present', () => {
+  const waiting = readDrawerSession({ sessionId: 'follow-up', status: 'waiting_user',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'technical_block' } })!;
+  assert.equal(workPanelRowTone(waiting, 'needsYou'), 'running');
+  assert.equal(workPanelRowTone(waiting, 'needsYou', true), 'attention');
+  assert.equal(workPanelRowTone(session('human', undefined, 'waiting_user'), 'needsYou'), 'attention');
+});

@@ -3,8 +3,8 @@
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from '@peer-agent/protocol';
-import { normalizeExecutionResourceScope } from '@peer-agent/protocol';
+import type { ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 
 export const DRAWER_WIDTH = 380;
@@ -40,6 +40,7 @@ export interface DrawerStore {
 }
 
 export interface DrawerSession {
+  readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
   readonly workingPlan?: WorkingPlanView;
   readonly parentSessionId?: string;
@@ -65,6 +66,9 @@ export interface DrawerSession {
   readonly anchorMessageId: string;
   readonly objectiveId?: string;
   readonly modelLabel: string;
+  readonly modelProviderId?: string;
+  readonly modelId?: string;
+  readonly modelEffort?: ModelReasoningEffort;
   readonly summary: string;
   readonly workerOutput?: string;
   readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
@@ -96,12 +100,6 @@ export interface MemoryRecord {
   readonly pinned: boolean;
   readonly needsReverify?: boolean;
   readonly sourceRefs?: readonly string[];
-}
-
-export interface MemorySwitches {
-  readonly memoryEnabled: boolean;
-  readonly useMemory: boolean;
-  readonly learnPreferences: boolean;
 }
 
 export interface MemoryFilter {
@@ -346,9 +344,11 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     && ['ready', 'requesting', 'tools', 'completed'].includes(progress.phase);
   const epoch = record.followUpEpoch;
   const workingPlan = readWorkingPlan(record.workingPlan);
+  const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
   return {
     sessionId,
     ...(workingPlan ? { workingPlan } : {}),
+    ...(deliveryBinding ? { deliveryBinding } : {}),
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),
     ...(readString(origin.parentSessionId) ? { parentSessionId: readString(origin.parentSessionId) } : {}),
     ...(readString(report.planId) || readString(record.planId) ? { planId: readString(report.planId) || readString(record.planId) } : {}),
@@ -370,7 +370,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     conversationId: readString(record.conversationId),
     anchorMessageId: readString(origin.anchorMessageId),
     ...(readString(origin.objectiveId) ? {objectiveId:readString(origin.objectiveId)} : {}),
-    modelLabel: frozenModelLabel(origin.modelSelection),
+    ...readFrozenWorkerModel(origin.modelSelection),
     // This drawer field is the task instruction disclosure. Worker output now
     // has a distinct source; it must not be relabeled as task instructions.
     summary: readString(report.taskBrief) || (report.contentSource ? '' : readString(report.summary)),
@@ -432,15 +432,6 @@ export function readMemoryRecords(raw: unknown): MemoryRecord[] {
   return items;
 }
 
-export function readMemorySwitches(raw: unknown): MemorySwitches {
-  const record = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  return {
-    memoryEnabled: record.memoryEnabled !== false,
-    useMemory: record.useMemory !== false,
-    learnPreferences: record.learnPreferences !== false,
-  };
-}
-
 export function filterMemoryRecords(items: readonly MemoryRecord[], filter: MemoryFilter): MemoryRecord[] {
   return items.filter((item) => {
     if (filter.kind && item.kind !== filter.kind) return false;
@@ -468,12 +459,18 @@ export function briefFromMemories(items: readonly DrawerMemoryItem[]): string {
   return pinned?.text ?? '';
 }
 
-function frozenModelLabel(selection: unknown): string {
-  if (!selection || typeof selection !== 'object') return '';
-  const worker = (selection as { worker?: unknown }).worker;
-  if (!worker || typeof worker !== 'object') return '';
-  const record = worker as Record<string, unknown>;
-  return readString(record.modelId) || readString(record.modelProviderId);
+function readFrozenWorkerModel(selection: unknown): Pick<DrawerSession, 'modelLabel' | 'modelProviderId' | 'modelId' | 'modelEffort'> {
+  const worker = (selection as { worker?: unknown } | null)?.worker;
+  const record = worker && typeof worker === 'object' ? worker as Record<string, unknown> : {};
+  const modelId = readString(record.modelId);
+  const modelProviderId = readString(record.modelProviderId);
+  const modelEffort = record.reasoningEffort;
+  return {
+    modelLabel: modelId || modelProviderId || readString(worker),
+    ...(modelId ? { modelId } : {}),
+    ...(modelProviderId ? { modelProviderId } : {}),
+    ...(isModelReasoningEffort(modelEffort) ? { modelEffort } : {}),
+  };
 }
 
 function readStringList(value: unknown): string[] {

@@ -250,6 +250,9 @@ export function createExecutionScheduler({ rootDir = null, getConcurrency = () =
       drain();
     },
     reserveResources,
+    withUserDirectoryMutation(paths, run) {
+      return resourceStore()?.withUserDirectoryMutation(paths, run) ?? { ok: false, code: 'resource_unavailable' };
+    },
     prepareResources() { resourceStore()?.revision(); },
     inspectResources(plan) {
       try { return resourceStore()?.inspect(plan, hostEpochFor(plan.delegationOrigin.workspaceId)) || { allowed: true }; }

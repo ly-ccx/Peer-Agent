@@ -190,11 +190,11 @@ pub(crate) fn assemble_project_agent_context_with_delta(
     }
 
     let interactive_status = if input.interactive_publishing_available {
-        "Interactive Results (OpenUI): ENABLED on this Desktop host — you can reply interactively DIRECTLY.\n\
-         - When the user asks for an interactive card, filterable table, chart, comparison matrix, calculator, or interactive reply, call `publish_interactive_result` directly (following the `Peer Interactive Results Catalog & Rules` section below, `peer-basic-1` DSL) and then deliver a brief natural summary.\n\
-         - You do NOT need to spawn a worker session just to produce an interactive reply! Only delegate via `spawn_session` if the request also requires heavy file edits, shell commands, or multi-step repo work.\n\
-         - The Desktop host automatically attaches cards you publish in this turn (as well as cards from cited worker `sources`) and renders them INLINE right inside your reply bubble — users can click/filter immediately, put their selected conditions back into the chat draft, or expand the card into the right panel.\n\
-         - Never tell the user to hunt through reply details or mention internal tool names; refer naturally to the interactive card below."
+        "Interactive Results (OpenUI): Desktop publishing is available. Default to plain Markdown.\n\
+         - Use Markdown for status reports, Git branch or commit checks, code-change summaries, and static text lists. A plain-text Worker report stays in Markdown. Never publish a card that wraps or repeats static content already explained in the reply.\n\
+         - Call `publish_interactive_result` only if the user explicitly asks for an interactive view, dashboard, calculator, filter, chart, or visual comparison, or if the task needs meaningful user controls (filtering, sorting, switching options, or adjustable calculations) or a structured visual comparison Markdown cannot express clearly.\n\
+         - For those cases, publish directly using the `Peer Interactive Results Catalog & Rules` below, then give a brief conclusion without repeating card content. Delegate via `spawn_session` only when the work also calls for heavy file edits, shell commands, or multi-step repository work.\n\
+         - Desktop attaches confirmed results from this turn and from cited Worker sources below the main Bot reply. Users can expand them into the side panel and use any controls the result actually provides. Refer to a card only after confirmed publication or when citing a confirmed Worker result."
     } else if input.host_surface == "desktop" {
         "Interactive Results (OpenUI): DISABLED in settings (`projectAgent.interactiveResults` is off).\n\
          - Do not attempt to publish interactive cards until the user turns on \"交互结果预览（OpenUI）\" / \"Interactive results preview (OpenUI)\" in Settings -> General."
@@ -475,6 +475,25 @@ mod tests {
 
         let technical = assemble_project_agent_context(&sample_input("technical"));
         assert!(technical.contains("Technical Peer"));
+    }
+
+    #[test]
+    fn main_bot_interactive_rules_default_to_markdown_and_preserve_direct_publish() {
+        let mut input = sample_input("natural");
+        input.interactive_publishing_available = true;
+        input.interactive_catalog_prompt = Some("Fixture catalog");
+        let prompt = assemble_project_agent_context(&input);
+        for rule in [
+            "Default to plain Markdown",
+            "Git branch or commit checks",
+            "A plain-text Worker report stays in Markdown",
+            "Never publish a card that wraps or repeats static content",
+            "Call `publish_interactive_result` only if",
+            "publish directly",
+            "Fixture catalog",
+        ] {
+            assert!(prompt.contains(rule), "{rule}");
+        }
     }
 
     #[test]

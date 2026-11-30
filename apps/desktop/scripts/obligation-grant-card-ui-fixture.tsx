@@ -10,7 +10,7 @@ function Fixture() {
   const obligations = useObligationGrants('workspace', 'parent', async () => {});
   return <BotWorkPanel workspaceId="workspace" workIndex={indexBotWork([], true)} rows={[]} messages={[]}
     recovering={false} headerTarget={null} i18n={i18n} botName="Bot" avatar={null} onOpenTask={() => {}} onRefreshWork={async () => {}}
-    onOpenSettings={() => {}} onOpenHistory={() => {}} onOpenBlocker={() => {}} onOpenCard={() => {}} onOpenObjective={() => {}}
+    onOpenAutomations={() => {}} onOpenHistory={() => {}} onOpenBlocker={() => {}} onOpenCard={() => {}} onOpenObjective={() => {}}
     onOpenGrant={id => document.getElementById(`obligation-grant-${id}`)?.focus()} obligationGrants={obligations.grants}>
     <div className="bot-convo">
       <div className="bot-thread"><p className="bot-thread-row">刚才的对话还在这里。</p></div>

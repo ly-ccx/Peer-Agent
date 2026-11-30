@@ -121,8 +121,7 @@
 .bot-work-panel :is(.bot-work-panel-section, .bot-work-panel-foundation details):not([open]) > summary > svg { transform: rotate(-90deg); }
 .bot-work-panel-foundation > details + details { border-block-start: 1px solid var(--chrome-hairline); }
 .bot-work-panel-automation-name { padding-block: var(--space-1); color: var(--graphite-base); }
-.bot-work-panel-git { border-block-start: 1px solid var(--chrome-hairline); }
-.bot-work-panel-git { position: relative; }
+.bot-work-panel-git { position: relative; border-block-start: 1px solid var(--chrome-hairline); }
 .bot-work-panel-git summary { padding-inline-end: var(--space-9); }
 .bot-work-panel-git-summary { display: flex; min-width: 0; gap: var(--space-2); align-items: baseline; }
 .bot-work-panel-git-summary > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--graphite-base); }
@@ -130,7 +129,7 @@
 .bot-work-panel-git-refresh { position: absolute; inset-block-start: 0; inset-inline-end: 0; }
 .bot-work-panel-git-body { padding-block-end: var(--space-2); }
 .bot-work-panel-git-body p { margin-block: var(--space-1); }
-.bot-work-panel-git-root, .bot-work-panel-git-entries bdi { overflow-wrap: anywhere; }
+.bot-work-panel-git-root, .bot-work-panel-git-entries bdi, .bot-work-panel-git-repository { overflow-wrap: anywhere; }
 .bot-work-panel-git-entries { list-style: none; margin: var(--space-2) 0; padding: 0; }
 .bot-work-panel-git-entries li > :is(button, span) { display: flex; gap: var(--space-2); align-items: baseline; padding: var(--space-1); max-width: 100%; }
 .bot-work-panel-git-entries code { flex: none; color: var(--graphite-soft); }

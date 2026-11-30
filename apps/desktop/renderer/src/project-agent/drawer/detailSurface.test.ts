@@ -109,8 +109,10 @@ test('Bot management never reveals resources; explicit reply inspection reveals 
   assert.equal(render(true, null), null); assert.equal(reveals, 0, 'opening settings does not open resources');
   render(true, { replyId: 'r' }); assert.equal(reveals, 1);
   render(true, { replyId: 'r', evidence: 'e' });
-  render(true, { replyId: 'r' }); assert.equal(reveals, 1, 'the reply owns its local return focus');
-  pane.open = false; render(true, { replyId: 'r' }); assert.equal(reveals, 1, 'closing is not a new navigation intent');
-  render(true, { sessionId: 'new-task' }); assert.equal(reveals, 2);
-  pane.detailActive = false; render(true, { replyId: 'new-reply' }); assert.equal(reveals, 3);
+  const sameReply = { replyId: 'r' };
+  render(true, sameReply); assert.equal(reveals, 1, 'the reply owns its local return focus');
+  pane.open = false; render(true, sameReply); assert.equal(reveals, 1, 'closing is not a new navigation intent');
+  render(true, { ...sameReply }); assert.equal(reveals, 2, 'a fresh click can reopen the same reply');
+  pane.open = false; render(true, { sessionId: 'new-task' }); assert.equal(reveals, 3);
+  pane.detailActive = false; render(true, { replyId: 'new-reply' }); assert.equal(reveals, 4);
 });

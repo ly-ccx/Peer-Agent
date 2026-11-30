@@ -251,6 +251,16 @@ pub struct InitializeResult {
     pub server: ServerInfo,
     pub pid: u32,
     pub capabilities: CoreCapabilitiesSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_writer_guard: Option<MemoryWriterGuard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryWriterGuard {
+    pub writer_floor: u32,
+    pub status: String,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

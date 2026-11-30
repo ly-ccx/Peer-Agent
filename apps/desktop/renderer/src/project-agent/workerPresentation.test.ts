@@ -17,9 +17,6 @@ import * as status from './state/workerStatus.ts';
 import * as drawerState from './state/drawerState.ts';
 import * as workPanelState from './state/botWorkPanelState.ts';
 import * as agentActivityState from './state/agentActivityState.ts';
-import { mergeTaskDetail } from './state/taskDetailState.ts';
-import { taskExecutionTitle } from './state/taskExecutionDuration.ts';
-import { verdictStrip } from './task-workspace/verdictStrip.ts';
 import * as protocol from '@peer-agent/protocol';
 import type { ExecutorIcon as Executor } from './ExecutorIcon';
 import type { ReplyTaskReferences as InlineFeed } from './conversation/ReplyTaskReferences';
@@ -105,17 +102,14 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../../app/hooks/useCompositionGuard': { useCompositionGuard: () => ({}) },
   '../BotAccessControl': { BotAccessControl: () => null },
   '../state/drawerState': drawerState,
-  '../state/taskDetailState': { mergeTaskDetail },
-  '../TaskExecutionDuration': { TaskExecutionDuration: () => null },
-  '../state/taskExecutionDuration': { taskExecutionTitle },
-  '../state/useTaskReport': { useTaskReport: () => ({ detail: null }) },
   '../state/TaskCancellation': { useTaskCancellation: () => ({ states: {}, cancel() {} }) },
   '../state/taskCancellationFocus': {},
   '../conversation/ComposerTouchBar': { ComposerTouchBar },
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
+  './TaskBranchLineage': { TaskBranchLineage: () => null },
   './TaskEvidenceInspector': { TaskEvidenceInspector: () => null },
   './TaskWorkingPlanStrip': workingPlanStrip,
-  './verdictStrip': { verdictStrip },
+  './frozenTaskModel': { frozenTaskModel: () => null },
   '../styles/bot-task-workspace.css': {},
   '../styles/bot-touchbar.css': {},
 });
@@ -312,15 +306,16 @@ test('compact work rows use status icons while agent activity retains the Peer e
   assert.match(activityMarkup, /bot-agent-marker[^>]*data-agent-icon="[^"]+".*data-executor-kind="peer"/);
 });
 
-test('task workspace header and Touch Bar animate only real execution or verification and use the matching action', () => {
+test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
   const followUp = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
   const renderWorkspace = (facts: Record<string, unknown>, locale: 'zh-CN' | 'en-US' = 'zh-CN') => {
     const liveSession = readDrawerSession({ sessionId: 'task', title: 'Prepare report', cancelable: true, ...facts })!;
     const i18n = createI18n(locale);
     return renderToStaticMarkup(createElement(TaskWorkspaceView, {
       workspaceId: 'ws', workspacePath: '/fixture', profile: { displayName: 'Peer' } as BotProfile,
-      sessionId: liveSession.sessionId, liveSession, sessionsAvailable: true, context: null, inspectorOpen: false,
-      inspectorTriggerRef: { current: null }, i18n, isZh: locale === 'zh-CN', onToggleInspector() {}, onCloseInspector() {},
+      sessionId: liveSession.sessionId, session: liveSession, title: liveSession.title, titleId: 'title',
+      taskReport: { detail: null, state: 'ready', refresh() {} }, models: [], context: null, inspectorId: 'inspector', inspectorTab: null,
+      inspectorTriggerRef: { current: null }, i18n, isZh: locale === 'zh-CN', onOpenInspectorTab() {}, onCloseInspector() {},
       onBackToBot() {}, onTaskConversation() {}, onOpenTask() {}, onCiteToBot() {}, async onRefreshSessions() {},
     }));
   };
@@ -330,7 +325,6 @@ test('task workspace header and Touch Bar animate only real execution or verific
   };
   const awaiting = renderWorkspace({ status: 'result_ready', verificationActive: false, followUp, workingPlan });
   assert.match(awaiting, /aria-label="工作计划"/);
-  assert.match(awaiting, /bot-task-status-pill[^>]*><svg data-icon="circle"><\/svg><span>等待主 Bot 汇报结果<\/span>/);
   assert.match(awaiting, /bot-tb-status-text">等待主 Bot 汇报结果/);
   assert.match(awaiting, /title="撤回任务" aria-label="撤回任务"><svg data-icon="close"><\/svg><span>撤回<\/span>/);
   assert.doesNotMatch(awaiting, /motion-spin|>停止</);
@@ -342,14 +336,13 @@ test('task workspace header and Touch Bar animate only real execution or verific
 
   const verifying = renderWorkspace({ status: 'verifying', conversationId: 'live-verifier', verificationActive: true, followUp, workingPlan });
   assert.match(verifying, /aria-label="工作计划"/);
-  assert.equal((verifying.match(/data-icon="loader" class="motion-spin"/g) ?? []).length, 2);
-  assert.match(verifying, /bot-task-status-pill[^>]*>.*<span>正在核对结果<\/span>/);
+  assert.equal((verifying.match(/data-icon="loader" class="motion-spin"/g) ?? []).length, 1);
   assert.match(verifying, /bot-tb-status-text">正在核对结果/);
   assert.match(verifying, /data-icon="stop"><\/svg><span>停止<\/span>/);
   assert.doesNotMatch(verifying, /撤回任务/);
 
   const failed = renderWorkspace({ status: 'result_ready', followUp: { ...followUp, reason: 'verification_failed' } });
-  assert.match(failed, /data-tone="danger"><svg data-icon="warning"><\/svg><span>核验未通过/);
+  assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">核验未通过/);
   assert.match(failed, /重新核验/);
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
 });

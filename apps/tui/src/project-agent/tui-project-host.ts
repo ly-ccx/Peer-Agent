@@ -165,7 +165,7 @@ export function createTuiProjectHost(options: {
     readReport: (plan: any) => supervisor.readReportSummary(plan.delegationOrigin.sessionId, plan),
     completeRecheck: (input: any) => goalRunner.completeRecheck(input)} as never);
   const supervisor = createSessionSupervisor({conversationStore: conversations, goalPlanStore: plans, goalRunner,
-    readDelegationCapabilities: (input: { readOnly: boolean; workspaceId: string }) => executor.readDelegationCapabilities(input),
+    readDelegationCapabilities: (input: Parameters<typeof executor.readDelegationCapabilities>[0]) => executor.readDelegationCapabilities(input),
     readResourceFeedback: interactive.feedback.restore,
     projectReportEvidence: interactive.publications.projectReportEvidence,
     recoverStoppedPublications: interactive.recoverWorkspace,

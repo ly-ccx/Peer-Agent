@@ -109,6 +109,7 @@ pub struct ResolvedNativeModel {
     pub generation: GenerationOptions,
     pub headers: reqwest::header::HeaderMap,
     pub auth_method: String,
+    pub(crate) pricing: crate::model::pricing::RequestPricing,
 }
 pub fn resolve_model(config: &Value, selected: &Value) -> Result<ResolvedNativeModel, ModelError> {
     resolve_with_context(config, selected, None)
@@ -232,6 +233,7 @@ fn resolve_with_context(
                     .map(|n| n.floor() as u64)
                     .filter(|n| *n > 0)
             }),
+        pricing: crate::model::pricing::RequestPricing::config(group, &flat),
         endpoint: resolved.endpoint,
         model: model.into(),
         credential_key: format!(
@@ -331,6 +333,7 @@ pub async fn load_session_model(
     .and_then(|model| {
         model
             .with_provider_id(selected["modelProviderId"].as_str())
+            .with_pricing(resolved.pricing)
             .with_context_window(resolved.context_window)
             .with_headers(resolved.headers)
             .with_oauth(oauth)

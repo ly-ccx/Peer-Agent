@@ -75,7 +75,7 @@ export async function checkWorkPanelLayout({ page, report, captureDirectory }) {
         }
       }
     }
-    await page.locator('.bot-work-panel-actions button').last().focus(); await page.keyboard.press('Escape');
+    await page.locator('.bot-work-panel-head > button').focus(); await page.keyboard.press('Escape');
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
   } finally {
@@ -111,7 +111,7 @@ export async function checkParallelPanelTasks({ page, until, report, captureDire
       await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `parallel-work-${width}-${appearance}.png`) });
       for (const session of [initial.sessions[0], parallel]) {
         await rows.filter({ has: page.getByText(session.title, { exact: true }) }).click();
-        await workspace.getByRole('heading', { name: session.title, exact: true }).waitFor();
+        await page.locator('.bot-main-head').getByRole('heading', { name: session.title, exact: true }).waitFor();
         await openTaskInspector(page);
         await inspector.getByRole('tab', { name: '边界与信息', exact: true }).click();
         await inspector.getByText(session.sessionId, { exact: true }).waitFor();

@@ -158,7 +158,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
               ? <p className="bot-work-panel-note">{i18n.t('projectAgent.workPanel.emptyOutputs')}</p> : null}
             {data.loaded ? <button type="button" className="ui-button is-compact" disabled={data.loading} onClick={data.loadMore}>
               {i18n.t('projectAgent.workPanel.loadMore')}</button> : null}
-            {git.status ? <BotWorkGitSection key={workspaceId} {...git} i18n={i18n}
+            {git.status || git.repos?.length ? <BotWorkGitSection key={workspaceId} {...git} i18n={i18n}
               onOpen={workspacePath ? (path, kind) => leave(() => resources?.openReference({ workspaceId, path, kind }, { literalPath: true })) : undefined} /> : null}
           </details>
           <details><summary><PeerIcon name="chevronDown" size={12} />
@@ -184,10 +184,15 @@ function WorkPanelAutomations({ workspacePath, active, i18n, onOpen }: {
     const items = await clientApi.automationsList({ workspacePath });
     return items.filter(item => item.definition.workspacePath === workspacePath && item.definition.status !== 'archived');
   }, enabled);
-  const { reload } = resource;
+  const { reload, snapshot } = resource;
   useEffect(() => {
-    if (enabled) return clientApi.onAutomationsChanged(() => void reload());
-  }, [enabled, reload]);
+    if (!enabled) return;
+    const unsubscribe = clientApi.onAutomationsChanged(() => void reload());
+    // The reader starts a fresh identity's first read. Revalidate receipts from an earlier activation.
+    const { loaded, error } = snapshot();
+    if (loaded || error) void reload();
+    return unsubscribe;
+  }, [enabled, reload, snapshot]);
   return <details className="bot-work-panel-automations" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary><PeerIcon name="chevronDown" size={12} />{i18n.t('projectAgent.workPanel.automation')}</summary>
     {resource.error ? <ReadFailure message={i18n.t('resources.readFailed')} retry={() => void reload()} i18n={i18n} />

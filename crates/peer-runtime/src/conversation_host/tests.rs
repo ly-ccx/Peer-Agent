@@ -547,7 +547,10 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "real ordinary source").unwrap();
     let (endpoint, served) = server(vec![stream("tool"), stream("text"), stream("text")]);
-    let model = model(endpoint);
+    let model = model(endpoint).with_pricing(crate::model::pricing::RequestPricing::config(
+        "fixture",
+        &json!({"pricingSource":"manual","inputPrice":10,"outputPrice":20,"cacheReadPrice":2}),
+    ));
     let runtime = NativeConversationRuntime::new(
         root.path(),
         ConversationAccess::new(LocalAccessLevel::SessionLocal),
@@ -640,13 +643,24 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
             .any(|m| m["role"] == "tool"
                 && m["content"].to_string().contains("real ordinary source"))
     );
-    assert_eq!(
-        std::fs::read_to_string(root.path().join("usage/requests.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    let ledger = std::fs::read_to_string(root.path().join("usage/requests.jsonl")).unwrap();
+    let rows: Vec<Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["groupId"], "fixture");
+        assert_eq!(row["pricingSource"], "manual");
+        assert!(row["estimatedCostUsd"].as_f64().unwrap() > 0.0);
+        assert!(
+            row["requestBreakdown"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["at"].is_string())
+        );
+    }
 }
 
 #[tokio::test]

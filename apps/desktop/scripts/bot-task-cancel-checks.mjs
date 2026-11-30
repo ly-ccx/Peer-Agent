@@ -33,7 +33,7 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   const parent = page.locator('.bot-crumb-parent');
   const status = workspace.locator('.bot-tb-status-text');
   const cancelFromTask = workspace.getByRole('button', { name: /^(停止|正在停止…)$/ });
-  await workspace.getByRole('heading', { name: first.title, exact: true }).waitFor();
+  await page.locator('.bot-main-head').getByRole('heading', { name: first.title, exact: true }).waitFor();
   assert.equal(await cancelFromTask.count(), 1);
   await cancelFromTask.focus(); await page.keyboard.press('Enter');
   await until(() => cancelFromTask.isDisabled(), Boolean);
@@ -90,7 +90,7 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   update({ sessions: [first, other], cancelMode: 'deferred-status' });
   await until(() => panelTasks.count(), count => count === 2);
   await (await taskEntry(page, first, { source: 'active' })).click();
-  await workspace.getByRole('heading', { name: first.title, exact: true }).waitFor();
+  await page.locator('.bot-main-head').getByRole('heading', { name: first.title, exact: true }).waitFor();
   await page.setViewportSize({ width: 760, height: 860 });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   await cancelFromTask.scrollIntoViewIfNeeded();

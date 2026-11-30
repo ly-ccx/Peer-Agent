@@ -77,6 +77,7 @@ export function resolveSubscriptionTestResult(oauthStatus, model) {
 export function classifyProviderError(error, context = {}) {
   const text = String(error || '').toLowerCase();
   if (!text) return 'unknown';
+  if (['gemini_rate_limited', 'gemini_spend_or_quota_exhausted', 'gemini_usage_limit_unknown'].includes(text)) return text;
 
   if (
     text.includes('api key not configured')
@@ -165,6 +166,8 @@ export function connectionStateForErrorCategory(errorCategory) {
     case 'credential_invalid':
     case 'auth_expired':
     case 'quota_exhausted':
+    case 'gemini_spend_or_quota_exhausted':
+    case 'gemini_usage_limit_unknown':
     case 'permission_denied':
     case 'local_runtime_stopped':
       return 'needs_attention';
@@ -285,7 +288,12 @@ function reasonForErrorCategory(errorCategory) {
     case 'endpoint_unreachable':
       return '无法连接服务';
     case 'rate_limited':
+    case 'gemini_rate_limited':
       return '请求过于频繁';
+    case 'gemini_spend_or_quota_exhausted':
+      return 'Gemini 支出上限或额度已用完';
+    case 'gemini_usage_limit_unknown':
+      return 'Gemini 上游用量限制（原因未确认）';
     case 'quota_exhausted':
       return '额度已用完';
     case 'permission_denied':
@@ -342,7 +350,11 @@ function suggestedActionsFor(errorCategory, connectionState) {
     case 'endpoint_unreachable':
       return ['重新测试', '检查 API 地址或网络'];
     case 'rate_limited':
+    case 'gemini_rate_limited':
       return ['稍后重试'];
+    case 'gemini_spend_or_quota_exhausted':
+    case 'gemini_usage_limit_unknown':
+      return ['查看 AI Studio 支出', '查看 AI Studio 速率限制'];
     case 'quota_exhausted':
       return ['查看服务商额度', '更换模型'];
     case 'permission_denied':

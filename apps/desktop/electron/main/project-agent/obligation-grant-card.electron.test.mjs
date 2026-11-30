@@ -56,12 +56,13 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   const needsYou = panel.locator('[data-lane="needsYou"]');
   assert.equal(await panel.locator('[data-lane]').count(), 1);
   assert.equal(await needsYou.getByRole('listitem').count(), 4);
-  assert.equal(await needsYou.getByRole('heading').innerText(), '需要你 4');
-  const outputs = panel.locator('details').filter({ has: page.getByText(/^产物与变更/) });
-  const references = panel.locator('details').filter({ has: page.getByText(/^过程参考/) });
+  assert.equal(await needsYou.locator(':scope > summary').innerText(), '需要你 4');
+  const folds = panel.locator('.bot-work-panel-foundation > details');
+  const outputs = folds.filter({ has: page.locator('summary').filter({ hasText: /^产出与变更$/ }) });
+  const references = folds.filter({ has: page.locator('summary').filter({ hasText: /^参考材料/ }) });
   assert.equal(await outputs.evaluate(node => node.open), false);
   assert.equal(await references.evaluate(node => node.open), false);
-  await outputs.locator('summary').click();
+  await outputs.locator(':scope > summary').click();
   assert.equal(await outputs.evaluate(node => node.open), true);
   assert.equal(await references.evaluate(node => node.open), false);
   await needsYou.getByRole('button').first().click();

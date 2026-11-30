@@ -558,6 +558,13 @@ async fn deliver_terminal_outcome(
                 "streamFailure": { "code": err_code },
                 "usage": usage_json,
             });
+            if let Some(delay) = outcome
+                .model_error
+                .filter(|err| err.http_status == Some(429))
+                .and_then(|err| err.retry_after_ms)
+            {
+                payload["streamFailure"]["retryAfterMs"] = json!(delay);
+            }
             if let Some(lu) = lifetime_usage {
                 payload["lifetimeUsage"] = lu;
             }

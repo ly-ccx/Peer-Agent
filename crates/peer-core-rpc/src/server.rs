@@ -14,6 +14,9 @@ use crate::{
     },
     transport::{BoundedLineReader, FrameWriter, FrameWriterHandle, encode_frame},
 };
+use peer_project_agent::memory::migration::{
+    MEMORY_WRITER_FLOOR, MemoryRootStatus, memory_root_status,
+};
 use peer_protocol::{JsonDecodeError, JsonLimits, LocalAccessLevel, decode_json_bounded};
 use peer_runtime::{
     CancellationToken,
@@ -640,6 +643,7 @@ pub struct CoreEngine {
     pub hub: Arc<PeerHub>,
     pub shutdown: CancellationToken,
     pub daemon_meta: Option<DaemonRuntimeMeta>,
+    memory_root_at_startup: MemoryRootStatus,
     draining: AtomicBool,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -660,6 +664,7 @@ impl CoreEngine {
         shutdown: CancellationToken,
         daemon_meta: Option<DaemonRuntimeMeta>,
     ) -> io::Result<Arc<Self>> {
+        let memory_root_at_startup = memory_root_status(&config.data_home);
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalJob>();
         let local_stop = CancellationToken::new();
         let thread_stop = local_stop.clone();
@@ -723,6 +728,7 @@ impl CoreEngine {
             hub,
             shutdown,
             daemon_meta,
+            memory_root_at_startup,
             draining: AtomicBool::new(false),
             access,
             runtime,
@@ -876,6 +882,11 @@ impl ServerContext {
                 version: self.config.version.clone(),
             },
             pid: std::process::id(),
+            memory_writer_guard: Some(crate::protocol::MemoryWriterGuard {
+                writer_floor: MEMORY_WRITER_FLOOR,
+                status: self.engine.memory_root_at_startup.code().into(),
+                read_only: self.engine.memory_root_at_startup != MemoryRootStatus::Legacy,
+            }),
             capabilities: CoreCapabilitiesSummary {
                 domains: classic_domains(),
                 planned_domains: vec!["bot".into()],
@@ -990,6 +1001,20 @@ impl ServerContext {
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::not_initialized());
         }
+        if matches!(
+            method,
+            "project.memory.pin"
+                | "project.memory.forget"
+                | "project.memory.restore"
+                | "project.memory.edit"
+        ) {
+            let status = memory_root_status(&self.config.data_home);
+            if status != MemoryRootStatus::Legacy {
+                let mut error = RpcError::invalid_request("Memory writes are unavailable");
+                error.data = Some(serde_json::json!({ "code": status.code(), "readOnly": true }));
+                return Err(error);
+            }
+        }
         let external_capabilities = self.snapshot_external_capabilities()?;
         match method {
             "core.ping" => {
@@ -1089,6 +1114,10 @@ impl ServerContext {
             "classic.usage.stats" => classic_usage::handle_stats(self, params),
             "classic.usage.daily" => classic_usage::handle_daily(self, params),
             "classic.usage.day" => classic_usage::handle_day(self, params),
+            "classic.usage.channelBudget" => classic_usage::handle_channel_budget(self, params),
+            "classic.usage.saveChannelBudget" => {
+                classic_usage::handle_save_channel_budget(self, params)
+            }
             "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self),
             "classic.skills.list" => classic_skills::handle_list(self, params),
             "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),
@@ -1112,6 +1141,10 @@ impl ServerContext {
             "classic.llm.catalog" => classic_llm::handle_catalog(self),
             "classic.llm.complete" => classic_llm::handle_complete(self, params).await,
             "classic.llm.quota" => classic_llm::handle_quota(self, params).await,
+            "project.memory.policy" => project::handle_memory_policy(self, params),
+            "project.memory.governanceStatus" => {
+                project::handle_memory_governance_status(self, params)
+            }
             "project.memory.list" => project::handle_memory_list(self, params),
             "project.memory.pin" => project::handle_memory_pin(self, params),
             "project.memory.forget" => project::handle_memory_forget(self, params),

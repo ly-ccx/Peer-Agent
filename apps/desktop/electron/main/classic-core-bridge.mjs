@@ -305,7 +305,7 @@ export function createClassicCoreBridge({
         ? params.workspaceIds.filter((id) => typeof id === 'string' && id)
         : [];
       if (workspaceIds.length > 0) {
-        broadcast?.('project-agent:changed', { workspaceIds });
+        broadcast?.('project-agent:changed', { workspaceIds, ...(params?.memoryPolicyChanged === true ? { memoryPolicyChanged: true } : {}) });
       }
       scheduleProjectBotHostStatusRefresh();
       return;
@@ -1042,6 +1042,14 @@ export function createClassicCoreBridge({
     });
   }
 
+  async function getChannelBudget(params) {
+    return requireClient().request('classic.usage.channelBudget', params);
+  }
+
+  async function saveChannelBudget(params) {
+    return requireClient().request('classic.usage.saveChannelBudget', params);
+  }
+
   async function getUsageCacheHitRate() {
     return requireClient().request('classic.usage.cacheHitRate', {});
   }
@@ -1146,6 +1154,10 @@ export function createClassicCoreBridge({
 
   async function fetchLlmQuota(id) {
     return requireClient().request('classic.llm.quota', { id }, { timeoutMs: 25_000 });
+  }
+
+  async function projectMemoryPolicy(params = {}) {
+    return requireClient().request('project.memory.policy', params || {});
   }
 
   async function projectMemoryList(params = {}) {
@@ -1471,6 +1483,8 @@ export function createClassicCoreBridge({
     getUsageDaily,
     getUsageDay,
     getUsageCacheHitRate,
+    getChannelBudget,
+    saveChannelBudget,
     listSkills,
     getSkillDetail,
     enableSkill,
@@ -1490,6 +1504,7 @@ export function createClassicCoreBridge({
     listLlmCatalog,
     completeLlmPrompt,
     fetchLlmQuota,
+    projectMemoryPolicy,
     projectMemoryList,
     projectMemoryPin,
     projectMemoryForget,

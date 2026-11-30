@@ -6,9 +6,9 @@ import path from 'node:path';
 import { createBotDocumentResolver } from './bot-document-reference.mjs';
 import { documentIdentity, observeDocumentRead } from './document-observation.mjs';
 
-function fixture() {
+function fixture(workspaceName = 'Bot') {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'peer-doc-preview-')));
-  const root = path.join(dir, 'Bot'); const knowledge = path.join(dir, 'Peer-Knowledge');
+  const root = path.join(dir, workspaceName); const knowledge = path.join(dir, 'Peer-Knowledge');
   mkdirSync(root); mkdirSync(path.join(knowledge, 'knowledge'), { recursive: true });
   writeFileSync(path.join(root, 'README.md'), '# Bot');
   writeFileSync(path.join(knowledge, 'knowledge', 'ADR.md'), '# Decision');
@@ -89,6 +89,82 @@ test('project and confirmed cross-repository paths resolve without changing the 
     assert.equal(reference.path, 'Peer-Knowledge/knowledge/ADR.md');
     assert.equal((await resolve({ workspaceId: 'bot', path: 'README.md' })).target, path.join(f.root, 'README.md'));
     assert.equal((await resolve({ ...reference, path: 'ADR.md', relativeTo: path.join(f.knowledge, 'knowledge/ADR.md') })).ok, true);
+  } finally { f.dispose(); }
+});
+
+test('literal references reach an in-workspace companion with no registered or sibling knowledge root', async () => {
+  const f = fixture('peer-dev');
+  try {
+    rmSync(f.knowledge, { recursive: true });
+    const child = path.join(f.root, 'Peer-Knowledge');
+    const folder = path.join(child, 'design', 'product');
+    const target = path.join(folder, '说明.md');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(target, '# Local document');
+    const resolve = createBotDocumentResolver({ ...f.options, readGitOrigin: async candidate => candidate === child
+      ? 'https://github.com/ly-ccx/Peer-Knowledge.git' : '' });
+    const reference = { workspaceId: 'bot', path: 'Peer-Knowledge/design/product/说明.md' };
+    for (const file of [reference.path, `./${reference.path}`, target]) {
+      assert.deepEqual(await resolve({ ...reference, path: file }), { ok: true, root: f.root, target });
+    }
+    assert.equal((await resolve({ ...reference, path: './Peer-Knowledge/design/product', kind: 'directory' })).target, folder);
+    assert.deepEqual((await resolve({ ...reference, path: 'design/product/说明.md' })).candidates, [{ path: target, root: child }]);
+    const revision = { kind: 'git', commit: 'a'.repeat(40) };
+    unlinkSync(target);
+    assert.deepEqual(await resolve({ ...reference, revision }), { ok: true, root: f.root, target, gitDirectory: folder });
+
+    writeFileSync(target, '# Local document');
+    symlinkSync(path.join(f.dir, 'private.md'), path.join(child, 'escape.md'));
+    for (const file of ['Peer-Knowledge/escape.md', 'Peer-Knowledge/../README.md', '../private.md']) {
+      assert.equal((await resolve({ ...reference, path: file })).status, 'scope_denied');
+      assert.equal((await resolve({ ...reference, path: file, revision })).status, 'scope_denied');
+    }
+    const configuration = path.join(f.root, '.peer-workspace.local.json');
+    writeFileSync(configuration, '{ broken');
+    assert.equal((await resolve(reference)).status, 'invalid_path');
+    writeFileSync(configuration, JSON.stringify({ peerKnowledgeRoot: path.join(f.dir, 'missing') }));
+    assert.equal((await resolve(reference)).status, 'workspace_unavailable');
+    const brokenEnvironment = createBotDocumentResolver({ ...f.options, environment: { PEER_KNOWLEDGE_ROOT: path.join(f.dir, 'missing') } });
+    assert.equal((await brokenEnvironment(reference)).status, 'workspace_unavailable');
+  } finally { f.dispose(); }
+});
+
+test('explicit companion and document origins retain scope when a same-named local directory exists', async () => {
+  const f = fixture('peer-dev');
+  try {
+    const local = path.join(f.root, 'Peer-Knowledge', 'knowledge');
+    mkdirSync(local, { recursive: true });
+    const resolve = createBotDocumentResolver(f.options);
+    const external = path.join(f.knowledge, 'knowledge', 'ADR.md');
+    const reference = { workspaceId: 'bot', path: 'Peer-Knowledge/knowledge/ADR.md' };
+    assert.equal((await resolve({ workspaceId: 'bot', path: external })).target, external);
+    assert.equal((await resolve({ workspaceId: 'bot', path: './ADR.md', relativeTo: external })).target, external);
+    assert.equal((await resolve(reference)).status, 'not_found');
+    assert.equal((await resolve({ workspaceId: 'bot', path: 'Peer-Knowledge/../Peer-Knowledge/knowledge/ADR.md' })).status, 'scope_denied');
+
+    const configured = createBotDocumentResolver({ ...f.options, environment: { PEER_KNOWLEDGE_ROOT: f.knowledge } });
+    assert.equal((await configured(reference)).target, external);
+    assert.equal((await configured({ ...reference, path: `./${reference.path}` })).status, 'not_found');
+    const nested = path.join(local, 'ADR.md');
+    writeFileSync(nested, '# local');
+    assert.equal((await configured(reference)).target, nested);
+  } finally { f.dispose(); }
+});
+
+test('an existing relative file keeps its Bot root even when other registered roots share the prefix', async () => {
+  const f = fixture();
+  try {
+    const local = path.join(f.root, 'Peer-Agent');
+    const other = path.join(f.dir, 'Peer-Agent');
+    for (const root of [local, other]) {
+      mkdirSync(path.join(root, 'src'), { recursive: true });
+      writeFileSync(path.join(root, 'src', 'a.ts'), `// ${root}`);
+    }
+    const reference = { workspaceId: 'bot', path: 'Peer-Agent/src/a.ts' };
+    for (const roots of [[other], [other, local]]) {
+      const resolve = createBotDocumentResolver({ ...f.options, getKnownRoots: () => roots });
+      assert.deepEqual(await resolve(reference), { ok: true, root: roots.includes(local) ? local : f.root, target: path.join(local, 'src', 'a.ts') });
+    }
   } finally { f.dispose(); }
 });
 

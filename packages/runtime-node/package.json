@@ -23,6 +23,7 @@
       "types": "./dist/providers-public.d.ts",
       "default": "./dist/providers-public.js"
     },
+    "./data-store": "./dist/data-store.mjs",
     "./obligation-log": "./dist/project-agent/obligation-log.mjs",
     "./execution-obligation": "./dist/project-agent/execution-obligation.mjs",
     "./work-budget": "./dist/project-agent/work-budget.mjs",

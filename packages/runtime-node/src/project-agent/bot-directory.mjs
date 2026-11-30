@@ -433,5 +433,9 @@ export function createBotDirectory({
     search: (value) => query(value).items,
     conversationId: (workspaceId) => profiles.read(workspaceId)?.agentConversationId || '',
     workspaceIds: () => activeProfiles().map((profile) => profile.workspaceId),
+    workspacePaths: () => {
+      const active = new Set(activeProfiles().map(profile => profile.workspaceId));
+      return (registry?.list?.() ?? []).filter(entry => active.has(entry.workspaceId)).map(entry => entry.path);
+    },
   };
 }

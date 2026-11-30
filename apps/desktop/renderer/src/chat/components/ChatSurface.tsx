@@ -73,7 +73,7 @@ import {
   isEmptyAssistantPlaceholder,
   isEmptyUserMessage,
 } from '../state/streamSegments';
-import { canShowStreamResume, formatStreamErrorLabel, resolveStreamResumeTarget, restoreStreamErrorFromInterrupted } from '../state/streamResume';
+import { canShowStreamResume, formatStreamErrorLabel, isGeminiUsageLimit, resolveStreamResumeTarget, restoreStreamErrorFromInterrupted } from '../state/streamResume';
 import {
   buildConversationAttachmentContext,
   buildConfigInstructionContext,
@@ -2639,8 +2639,21 @@ export function ChatSurface({
             </span>
             <span className="chat-stream-error-text">
               {formatStreamErrorLabel(streamError, isZh)}
+              {convState.geminiRetryHint?.code === streamError &&
+                (isZh ? ` Google 建议 ${convState.geminiRetryHint.seconds} 秒后重试。`
+                  : ` Google suggests retrying after ${convState.geminiRetryHint.seconds}s.`)}
             </span>
             <div className="chat-stream-error-actions">
+              {isGeminiUsageLimit(streamError) && <>
+                <button type="button" className="chat-stream-error-resume"
+                  onClick={() => void clientApi.openBrowserExternal('https://aistudio.google.com/spend')}>
+                  {isZh ? '查看支出' : 'Spend'}
+                </button>
+                <button type="button" className="chat-stream-error-resume"
+                  onClick={() => void clientApi.openBrowserExternal('https://aistudio.google.com/rate-limit')}>
+                  {isZh ? '查看速率限制' : 'Rate limits'}
+                </button>
+              </>}
               {showStreamResume ? (
                 <button
                   type="button"

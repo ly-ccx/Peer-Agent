@@ -1,6 +1,7 @@
 //! Project Agent RPC domain handlers (`project.memory.*`, `project.objectives.*`, `project.profile.*`).
 
 use crate::{protocol::RpcError, server::ServerContext};
+use peer_project_agent::memory::policy::{CommitStatus, PolicyGate, PolicyPatch, PolicyRevisions};
 use peer_project_agent::{
     BotProfileStore, MemoryFilter, MemoryStore, ObjectiveActions, ObjectiveBudget,
     ObjectiveCommandPatch, ObjectiveMilestone, ObjectiveStore, ProjectError, SessionSupervisor,
@@ -77,30 +78,36 @@ pub fn handle_memory_list(ctx: &ServerContext, params_val: Value) -> Result<Valu
         });
 
     let store = MemoryStore::new(&ctx.config.data_home);
-    let items: Vec<_> = store
-        .list(&MemoryFilter {
-            scope: None,
-            workspace_id: Some(ws),
-            kind: kind_filter,
-            status: status_filter,
-        })
-        .into_iter()
-        .filter(|item| trust_filter.is_none_or(|t| item.trust == t))
-        .filter(|item| {
-            id_filter
-                .as_ref()
-                .is_none_or(|wanted| wanted.contains(item.id.as_str()))
-        })
-        .collect();
-
-    let memory_enabled = BotProfileStore::new(&ctx.config.data_home)
-        .read(ws)
-        .is_none_or(|p| p.is_memory_enabled());
+    let gate = PolicyGate::open(&ctx.config.data_home, ws).ok();
+    let policy = gate
+        .as_ref()
+        .map(|(_, policy)| policy.clone())
+        .unwrap_or_else(|| ctx.project_host.host().memory_policy(ws));
+    let items: Vec<_> = if policy.allows_legacy_read() {
+        store
+            .list(&MemoryFilter {
+                scope: None,
+                workspace_id: Some(ws),
+                kind: kind_filter,
+                status: status_filter,
+            })
+            .into_iter()
+            .filter(|item| trust_filter.is_none_or(|t| item.trust == t))
+            .filter(|item| {
+                id_filter
+                    .as_ref()
+                    .is_none_or(|wanted| wanted.contains(item.id.as_str()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(json!({
         "ok": true,
         "items": items,
-        "memoryEnabled": memory_enabled,
+        "memoryEnabled": policy.project_enabled,
+        "policy": policy,
     }))
 }
 
@@ -113,6 +120,12 @@ pub fn handle_memory_pin(ctx: &ServerContext, params_val: Value) -> Result<Value
         Ok(ws) => ws,
         Err(resp) => return Ok(resp),
     };
+    let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
+        return Ok(ctx.project_host.host().memory_policy(ws).rejection());
+    };
+    if !policy.allows_legacy_read() {
+        return Ok(policy.rejection());
+    }
     let Some(id) = obj.get("id").and_then(Value::as_str) else {
         return Ok(ok_fail("INVALID_INPUT"));
     };
@@ -134,6 +147,13 @@ pub fn handle_memory_forget(ctx: &ServerContext, params_val: Value) -> Result<Va
         Ok(ws) => ws,
         Err(resp) => return Ok(resp),
     };
+    let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
+        return Ok(ctx.project_host.host().memory_policy(ws).rejection());
+    };
+    let governed_cleanup = obj.get("explicitGovernance").and_then(Value::as_bool) == Some(true);
+    if policy.root_status.read_only || (!governed_cleanup && !policy.use_memory) {
+        return Ok(policy.rejection());
+    }
     let Some(id) = obj.get("id").and_then(Value::as_str) else {
         return Ok(ok_fail("INVALID_INPUT"));
     };
@@ -164,6 +184,12 @@ pub fn handle_memory_restore(ctx: &ServerContext, params_val: Value) -> Result<V
         Ok(ws) => ws,
         Err(resp) => return Ok(resp),
     };
+    let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
+        return Ok(ctx.project_host.host().memory_policy(ws).rejection());
+    };
+    if !policy.allows_legacy_read() {
+        return Ok(policy.rejection());
+    }
     let Some(id) = obj.get("id").and_then(Value::as_str) else {
         return Ok(ok_fail("INVALID_INPUT"));
     };
@@ -203,6 +229,12 @@ pub fn handle_memory_edit(ctx: &ServerContext, params_val: Value) -> Result<Valu
         Ok(ws) => ws,
         Err(resp) => return Ok(resp),
     };
+    let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
+        return Ok(ctx.project_host.host().memory_policy(ws).rejection());
+    };
+    if !policy.allows_legacy_read() {
+        return Ok(policy.rejection());
+    }
     let Some(id) = obj.get("id").and_then(Value::as_str) else {
         return Ok(ok_fail("INVALID_INPUT"));
     };
@@ -219,36 +251,89 @@ pub fn handle_memory_edit(ctx: &ServerContext, params_val: Value) -> Result<Valu
     }
 }
 
-pub fn handle_memory_set_switches(
+pub fn handle_memory_policy(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let workspace = params["workspaceId"].as_str().unwrap_or("");
+    let policy = ctx.project_host.host().memory_policy(workspace);
+    Ok(json!({ "ok": true, "policy": policy }))
+}
+
+pub fn handle_memory_governance_status(
     ctx: &ServerContext,
-    params_val: Value,
+    params: Value,
 ) -> Result<Value, RpcError> {
-    let obj = match require_object(&params_val) {
-        Ok(obj) => obj,
-        Err(resp) => return Ok(resp),
+    use peer_project_agent::memory::migration::open_memory_governance;
+    use peer_protocol::memory::MemoryScopeKey;
+
+    let workspace = params["workspaceId"].as_str().unwrap_or("");
+    let policy = ctx.project_host.host().memory_policy(workspace);
+    if policy.policy_epoch == 0 || policy.root_status.status != "legacy_memory_writer_fenced" {
+        return Ok(json!({ "ok": true, "policy": policy }));
+    }
+    let Ok(scope) = MemoryScopeKey::project(workspace) else {
+        return Ok(json!({ "ok": false, "code": "invalid_memory_scope", "policy": policy }));
     };
-    let ws = match trimmed_workspace_id(obj) {
-        Ok(ws) => ws,
-        Err(resp) => return Ok(resp),
+    let epoch = open_memory_governance(&ctx.config.data_home).and_then(|store| {
+        store
+            .revocation_epoch(&scope)
+            .map_err(|error| ProjectError::code(error.as_str()))
+    });
+    match epoch {
+        Ok(epoch) => Ok(json!({ "ok": true, "policy": policy, "revocationEpoch": epoch })),
+        Err(error) => Ok(json!({ "ok": false, "policy": policy, "code": error.code })),
+    }
+}
+
+pub fn handle_memory_set_switches(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let Some(obj) = params.as_object() else {
+        return Ok(ok_fail("INVALID_INPUT"));
     };
-    let profiles = BotProfileStore::new(&ctx.config.data_home);
-    let enabled = match obj.get("memoryEnabled").and_then(Value::as_bool) {
-        Some(value) => {
-            let Some(mut profile) = profiles.read(ws) else {
-                return Ok(ok_fail("NOT_FOUND"));
-            };
-            if profile.status == "archived" {
-                return Ok(ok_fail("NOT_FOUND"));
-            }
-            profile.memory_enabled = Some(value);
-            if let Err(err) = profiles.save(profile) {
-                return Ok(ok_fail(err.code));
-            }
-            value
-        }
-        None => profiles.read(ws).is_none_or(|p| p.is_memory_enabled()),
+    let workspace = params["workspaceId"].as_str().unwrap_or("");
+    let host = ctx.project_host.host();
+    // Keep the old project-only RPC payload working while the desktop rolls forward.
+    let (patch, revisions) = if let Some(patch) = obj.get("patch") {
+        let Ok(patch) = serde_json::from_value::<PolicyPatch>(patch.clone()) else {
+            return Ok(ok_fail("INVALID_INPUT"));
+        };
+        let Ok(revisions) = serde_json::from_value::<PolicyRevisions>(params["expected"].clone())
+        else {
+            return Ok(ok_fail("INVALID_INPUT"));
+        };
+        (patch, revisions)
+    } else if let Some(enabled) = params["memoryEnabled"].as_bool() {
+        let current = host.memory_policy(workspace);
+        (
+            PolicyPatch {
+                project_enabled: Some(enabled),
+                ..Default::default()
+            },
+            PolicyRevisions {
+                profile_revision: Some(current.profile_revision),
+                ..Default::default()
+            },
+        )
+    } else {
+        return Ok(ok_fail("INVALID_INPUT"));
     };
-    Ok(json!({ "ok": true, "memoryEnabled": enabled }))
+    let receipt = host.apply_memory_policy(workspace, &patch, &revisions);
+    if matches!(
+        receipt.settings_commit,
+        CommitStatus::Applied | CommitStatus::Unconfirmed
+    ) {
+        let mut changed = BotProfileStore::new(&ctx.config.data_home).list_workspace_ids();
+        changed.push(workspace.to_owned());
+        changed.sort();
+        changed.dedup();
+        ctx.project_host.emit_memory_policy_changed(changed);
+    } else if matches!(
+        receipt.profile_commit,
+        CommitStatus::Applied | CommitStatus::Unconfirmed
+    ) {
+        ctx.project_host
+            .emit_memory_policy_changed(vec![workspace.to_owned()]);
+    }
+    let mut result = json!(receipt);
+    result["memoryEnabled"] = json!(receipt.effective.project_enabled);
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------

@@ -10,9 +10,9 @@ use crate::{
     AcceptanceDecision, AgentTurnOutcome, BotDirectory, BotProfile, BotProfileStore,
     ConversationSearchHit, ConversationSearchIndex, CoordinationHub, CreateBotProfile, DigestQueue,
     ExecutionObligationService, HandoffOutcome, InputDraftStore, InputQueue,
-    InteractiveResultStore, MemoryCurator, MemoryFilter, MemoryMaintenance, MemoryStore,
-    ObjectiveActionItem, ObjectiveActions, ObjectiveStore, ProjectError, ProjectInbox,
-    ProjectInput, ProjectRecoveryBarrier, ProjectRegistry, ProjectRegistryEntry, QuestionState,
+    InteractiveResultStore, MemoryCurator, MemoryMaintenance, MemoryStore, ObjectiveActionItem,
+    ObjectiveActions, ObjectiveStore, ProjectError, ProjectInbox, ProjectInput,
+    ProjectRecoveryBarrier, ProjectRegistry, ProjectRegistryEntry, QuestionState,
     RecoveryDiagnostic, SessionSupervisor, SpawnCriterion, SpawnSessionRequest, SubmitInputRequest,
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
     get_session_projected, handoff_question_id, is_handoff_conflict, now_iso, parse_iso_ms,
@@ -312,6 +312,26 @@ impl NativeProjectHost {
     pub fn approvals(&self) -> &ApprovalStore {
         &self.approvals
     }
+    pub fn memory_policy(
+        &self,
+        workspace_id: &str,
+    ) -> crate::memory::policy::EffectiveMemoryPolicy {
+        use crate::memory::policy::{effective_memory_policy, known_policy_scope, unknown_scope};
+        if !known_policy_scope(&self.data_home, workspace_id) {
+            return unknown_scope(&self.data_home, workspace_id);
+        }
+        effective_memory_policy(&self.data_home, workspace_id)
+    }
+
+    pub fn apply_memory_policy(
+        &self,
+        workspace_id: &str,
+        patch: &crate::memory::policy::PolicyPatch,
+        revisions: &crate::memory::policy::PolicyRevisions,
+    ) -> crate::memory::policy::AppliedPolicyReceipt {
+        crate::memory::policy::apply_memory_policy(&self.data_home, workspace_id, patch, revisions)
+    }
+
     pub fn memory(&self) -> &MemoryStore {
         &self.memory
     }
@@ -428,6 +448,8 @@ impl NativeProjectHost {
             .acquire(workspace_id, &self.host_identity, now_ms)?
         {
             AcquireLease::Acquired { token, took_over } => {
+                // Reconstruct the on-disk generation before admitting work under this lease.
+                self.memory_policy(workspace_id);
                 self.coordination.insert_lease(workspace_id, token);
                 Ok(LeaseStatus::Acquired { took_over })
             }
@@ -2076,11 +2098,6 @@ impl NativeProjectHost {
             .get("digestTime")
             .and_then(Value::as_str)
             .unwrap_or("09:00");
-        let learn_prefs = profile
-            .extra
-            .get("learnPreferences")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
 
         let mut report = MaintenanceReport::default();
 
@@ -2131,10 +2148,15 @@ impl NativeProjectHost {
         report.watch_signals = watch_rep.signals_emitted;
 
         // 3. Deterministic memory maintenance
-        let maint = self
-            .memory_maintenance
-            .run_due(workspace_id, &ws_path, at_iso, digest_time)?;
-        report.memory_maintained_ids = maint.changed_ids;
+        if let Ok((_gate, policy)) =
+            crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
+            && policy.allows_curation()
+        {
+            let maint =
+                self.memory_maintenance
+                    .run_due(workspace_id, &ws_path, at_iso, digest_time)?;
+            report.memory_maintained_ids = maint.changed_ids;
+        }
 
         // 4. Optional model-backed episodic memory curation
         if let Some(model) = model_opt {
@@ -2142,7 +2164,6 @@ impl NativeProjectHost {
                 workspace_id,
                 &ws_path,
                 at_iso,
-                learn_prefs,
                 model,
                 cancel,
             ))
@@ -2227,12 +2248,7 @@ impl NativeProjectHost {
             .into_iter()
             .filter_map(|s| serde_json::to_value(s).ok())
             .collect();
-        let memories = self.memory.list(&MemoryFilter {
-            scope: None,
-            workspace_id: Some(workspace_id),
-            kind: None,
-            status: Some("active"),
-        });
+        let memories = self.memory.visible_search_items(Some(workspace_id));
         let docs = collect_conversation_search_documents(&[], &msg_refs, &tasks, &memories);
         let db_path = self
             .data_home
@@ -2277,12 +2293,7 @@ impl NativeProjectHost {
         }
         let msg_refs: Vec<(&str, &Value)> =
             msg_storage.iter().map(|(ws, m)| (ws.as_str(), m)).collect();
-        let memories = self.memory.list(&MemoryFilter {
-            scope: None,
-            workspace_id: None,
-            kind: None,
-            status: Some("active"),
-        });
+        let memories = self.memory.visible_search_items(None);
         let docs = collect_conversation_search_documents(&bots, &msg_refs, &tasks, &memories);
         let idx = ConversationSearchIndex::open_in_memory()?;
         idx.rebuild(&docs)?;
@@ -2446,14 +2457,9 @@ impl NativeProjectHost {
         }
         let responsibility = self
             .memory
-            .list(&MemoryFilter {
-                scope: Some("project"),
-                workspace_id: Some(workspace_id),
-                kind: None,
-                status: Some("active"),
-            })
+            .visible_search_items(Some(workspace_id))
             .into_iter()
-            .find(|m| m.kind == "responsibility" && m.pinned)
+            .find(|m| m.scope == "project" && m.kind == "responsibility" && m.pinned)
             .map(|m| m.text.trim().to_owned())
             .unwrap_or_default();
         let display_name = if profile.display_name.trim().is_empty() {

@@ -185,16 +185,21 @@ fn known_login_with_displaced_config_owner_reports_unknown_and_preserves_new_cre
     assert_eq!(bytes(&f, "llm-providers.json"), source);
     assert_eq!(raw_token(&f)["access"], "synthetic-login-access");
     let encrypted = bytes(&f, "credentials.vault.json");
-    assert!(f.root.path().join("llm-providers.json.lock").is_dir());
-    // Both owners were created by this fixture; no product process or personal
-    // lock is removed. Explicitly settle this simulated ownership incident.
-    for path in ["llm-providers.json.lock", "displaced-config-lock"] {
-        std::fs::remove_dir(f.root.path().join(path)).unwrap();
-    }
+    let config = f.root.path().join("llm-providers.json");
+    let displaced_owner = f.root.path().join("displaced-config-lock/owner.json");
+    let owner = std::fs::read(&displaced_owner).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&owner).unwrap()["version"],
+        1
+    );
+    // The fixture's writers have exited. Clear only the simulated replacement's
+    // empty lock and retain the original owner record for diagnosis.
+    assert!(peer_store::DirectoryLock::reclaim_empty_legacy(&config).unwrap());
     assert_eq!(state(&f)["status"], "authenticated");
     assert!(cli(&f, "reconcile").output().unwrap().status.success());
     assert_hints(&f, &source, Some(&raw_token(&f)));
     assert_eq!(bytes(&f, "credentials.vault.json"), encrypted);
+    assert_eq!(std::fs::read(displaced_owner).unwrap(), owner);
     assert_eq!(idp.requests.lock().unwrap().len(), 1);
 }
 #[test]
