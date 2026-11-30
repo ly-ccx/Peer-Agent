@@ -14,7 +14,9 @@ pub(super) fn semantic_floor(entry: &Value, state: &Value) -> u64 {
     if matches!(
         kind,
         "worker_parent_coordination" | "coordination_erased_checkpoint"
-    ) || state.get("parentCoordination").is_some()
+    ) || state["parentCoordination"]
+        .as_object()
+        .is_some_and(|records| !records.is_empty())
     {
         return peer_protocol::PARENT_COORDINATION_WRITER_FLOOR;
     }
@@ -406,6 +408,32 @@ impl CoordinationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordination_recovery_raises_floor_only_for_parent_coordination_facts() {
+        let recovery = json!({"kind":"history_reconciled"});
+        assert_eq!(
+            semantic_floor(&recovery, &json!({"parentCoordination":{}})),
+            4
+        );
+        assert_eq!(
+            semantic_floor(
+                &recovery,
+                &json!({"parentCoordination":{"highWatermark":"1"}}),
+            ),
+            peer_protocol::PARENT_COORDINATION_WRITER_FLOOR
+        );
+        for kind in [
+            "worker_parent_coordination",
+            "coordination_erased_checkpoint",
+        ] {
+            assert_eq!(
+                semantic_floor(&json!({"kind":kind}), &json!({})),
+                peer_protocol::PARENT_COORDINATION_WRITER_FLOOR
+            );
+        }
+    }
+
     #[test]
     fn history_seeding_supervision_preserves_its_executor_floor() {
         assert_eq!(

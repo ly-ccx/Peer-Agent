@@ -629,7 +629,9 @@ pub fn inspect_coordination_fork(directory: &Path) -> Result<Value, ProjectError
                 }));
             }
         }
-        merged[bucket] = Value::Object(bucket_map);
+        if bucket != "parentCoordination" || !bucket_map.is_empty() {
+            merged[bucket] = Value::Object(bucket_map);
+        }
     }
 
     let mut held_work_ids = Vec::new();
@@ -984,7 +986,10 @@ fn recover_fork_backup(
         ]
         .into_iter()
         .any(|b| st[b].as_object().is_some_and(|m| !m.is_empty()));
-        let semantic_floor = if st["parentCoordination"].is_object() {
+        let semantic_floor = if st["parentCoordination"]
+            .as_object()
+            .is_some_and(|records| !records.is_empty())
+        {
             PARENT_COORDINATION_WRITER_FLOOR
         } else if has_hooks {
             WORK_HOOK_SEMANTIC_FLOOR
@@ -2119,6 +2124,9 @@ mod tests {
         );
 
         let snap = host.coordination().ensure_snapshot(&ws_id).unwrap();
+        assert_eq!(snap.minimum_writer_version, 4);
+        let baseline = read_json_regular(&ws_dir.join("coordination-v2/baseline.jsonl")).unwrap();
+        assert!(baseline["state"].get("parentCoordination").is_none());
         assert_eq!(snap.state["works"]["done"]["state"], "delivered");
         assert_eq!(snap.state["works"]["safe"]["state"], "runnable");
         assert_eq!(snap.state["works"]["conflict"]["state"], "blocked_system");
@@ -2172,6 +2180,84 @@ mod tests {
             }
         }
         assert!(host.inbox().list_recent(&ws_id, 50).is_empty());
+    }
+
+    #[test]
+    fn coordination_recovery_preserves_parent_coordination_and_its_writer_floor() {
+        let home = tempdir().unwrap();
+        let ws_path = tempdir().unwrap();
+        let (host, ws_id) = seed_forked_workspace(home.path(), ws_path.path(), &[]);
+        let v2 = home
+            .path()
+            .join("project-runtime")
+            .join(&ws_id)
+            .join("coordination-v2");
+        let head_file = v2.join("head.json");
+        let mut head = read_json_regular(&head_file).unwrap();
+        let at = "2026-11-30T04:00:00Z";
+        let mut event = json!({
+            "schemaVersion": 1,
+            "storageVersion": 2,
+            "revision": 5,
+            "previousHash": head["hash"],
+            "kind": "worker_parent_coordination",
+            "version": peer_protocol::PARENT_COORDINATION_VERSION,
+            "transaction": {
+                "binding": {
+                    "workspaceId": ws_id,
+                    "parentConversationId": "parent",
+                    "sessionId": "historical-child",
+                    "followUpEpoch": 0,
+                    "executionEpoch": "execution",
+                    "goalRevision": 1,
+                    "planId": "historical-plan",
+                    "workerConversationId": "worker",
+                },
+                "at": at,
+                "nowMs": crate::parse_iso_ms(at).unwrap(),
+                "command": {
+                    "op": "notice",
+                    "callId": "historical-notice",
+                    "payload": { "kind": "progress", "summary": "Preserve this update" },
+                },
+            },
+        });
+        event["hash"] = json!(javascript_json_digest(&event).unwrap());
+        let mut segment = fs::OpenOptions::new()
+            .append(true)
+            .open(v2.join("segments/000000000001.jsonl"))
+            .unwrap();
+        writeln!(segment, "{}", javascript_json_string(&event).unwrap()).unwrap();
+        drop(segment);
+        head["revision"] = event["revision"].clone();
+        head["hash"] = event["hash"].clone();
+        fs::write(&head_file, serde_json::to_vec(&head).unwrap()).unwrap();
+
+        let original = inspect_coordination_fork(v2.parent().unwrap()).unwrap();
+        assert_eq!(
+            original["state"]["parentCoordination"]["highWatermark"],
+            "1"
+        );
+        restore_fork(&host, &ws_id, &[]);
+
+        let manifest = read_json_regular(&v2.join("manifest.json")).unwrap();
+        let head = read_json_regular(&head_file).unwrap();
+        let snap = host.coordination().ensure_snapshot(&ws_id).unwrap();
+        for floor in [
+            &manifest["minimumReaderVersion"],
+            &manifest["minimumWriterVersion"],
+            &head["minimumWriterVersion"],
+        ] {
+            assert_eq!(*floor, PARENT_COORDINATION_WRITER_FLOOR);
+        }
+        assert_eq!(
+            snap.minimum_writer_version,
+            PARENT_COORDINATION_WRITER_FLOOR
+        );
+        assert_eq!(
+            snap.state["parentCoordination"],
+            original["state"]["parentCoordination"]
+        );
     }
 
     #[test]

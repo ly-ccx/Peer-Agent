@@ -2,6 +2,30 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.47 - 2026-11-30
+
+### 新增与改进
+
+- #404、#406、#405 · ADR 143。子 Agent 非阻塞汇报与结构化问询，主 Bot 可静默裁决、运行中纠偏或安排辅助任务。单卡升级与防循环熔断，Desktop、Native CLI 和 TUI 共用协同记录与决定回执。
+- #398 · ADR 142。原生请求账本统一计价，Gemini API Key 渠道提供太平洋时间月度预算、结构化 429 归因、隔离 AI Studio 校准和跨端预算查询。
+- #390。工作现场使用可折叠的紧凑任务分组，已交付默认显示最近五条。折叠区汇集产出、变更、参考材料与可刷新自动化，头像右下显示工作状态，Bot 管理抽屉和资源工作区独立开合。
+- #396。在 Bot 对话底栏显示和切换分支，支持指定基线新建分支。子任务显示基线提交、开发分支与 Worktree 位置。
+- #392、#394、#397。委派任务使用单顶栏、向上展开的底部计划和冻结模型与思考强度。主对话回复与卡片齐宽，并将 OpenUI 发布限制在明确要求的交互交付物。
+- #393、#391、#399、#401。修复嵌套和多仓工作区中的文档链接。Desktop 启动可无锁读配置，JS 与 Rust 可恢复死进程锁，Windows NTFS 使用有界重试和单赢家回收。
+- #402、#403。修复 Bot 回复错序、孤立时间条、队列中断后卡死与追问串话。Rust 历史恢复持久化成果保留标记并静默取消旧执行，仅在有 ADR 143 协同事实时启用对应格式护栏。
+- #388、#389、#395 · ADR 140 v2 P1-1 至 P1-3。交付 Markdown 真源与治理库、RC.46 无损离线迁移、`writer_floor=16`、隔离兼容导出，以及六面策略和 Desktop、Native CLI 的开关。生产自动迁移由后续阶段启用。
+
+### Highlights (English)
+
+- #404, #406, #405 · ADR 143. Workers can report without pausing or ask structured questions. The Main Bot can act silently, steer ongoing work or assign a helper. Decisions that require the user open one card, with loop protection. Desktop, Native CLI and TUI share coordination records and receipts.
+- #398 · ADR 142. Unify native request pricing and provide Gemini API key budgets in Pacific Time, structured 429 diagnosis, isolated AI Studio calibration and a shared budget query.
+- #390. Use compact collapsible task groups, a five-item delivery preview, collapsible outputs and references, and workspace automations that refresh on reopen. Give Bot avatars a consistent shape and separate the management drawer from the resource workspace.
+- #396. Show or switch the branch in the Bot composer and create branches from an explicit base. Show the base commit, development branch and Worktree location for delegated tasks.
+- #392, #394, #397. Use one task header, an upward-opening plan above the composer and frozen model and reasoning effort. Align full-width Bot replies and cards, and scope OpenUI publication to explicitly requested interactive deliverables.
+- #393, #391, #399, #401. Repair links in nested and multi-repository workspaces. Keep model configuration readable on startup and reclaim dead owner locks in JavaScript and Rust, with bounded retries and a single winner on Windows NTFS.
+- #402, #403. Fix reply ordering, orphaned timestamps, stalled input after interruption and misdirected follow-ups. Historical recovery persists the retention flag for child work and silently cancels the old execution. An empty coordination log leaves the compatible recovery format in use.
+- #388, #389, #395 · ADR 140 v2 P1-1 through P1-3. Add Markdown-backed storage and governance, lossless RC.46 offline migration, `writer_floor=16`, isolated compatibility export and a shared memory policy with Desktop and Native CLI controls. Production auto-migration is gated for a later phase.
+
 ## 0.1.0-rc.40 - 2026-11-08
 
 ### 修复与改进

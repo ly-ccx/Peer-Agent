@@ -11,7 +11,7 @@ Peer 是面向代码、文档与研究工作的本地工作委托系统。把目
 
 你保留重要判断和授权。任务、计划与成功标准在项目对话背后组织执行。
 
-> **先选择对应版本。** 项目 Bot 体验属于 **0.1 预览版**，本源码准备发布到 beta 通道 **`0.1.0-rc.46`**（npm `rc`）；当前正式版：**`0.0.18`**（npm `latest`）使用经典界面。可下载版本及升级说明以[已发布版本](https://github.com/ly-ccx/Peer-Agent/releases)为准，源码版本号不表示安装包已经发布。
+> **先选择对应版本。** 项目 Bot 体验属于 **0.1 预览版**，本源码准备发布到 beta 通道 **`0.1.0-rc.47`**（npm `rc`）；当前正式版：**`0.0.18`**（npm `latest`）使用经典界面。可下载版本及升级说明以[已发布版本](https://github.com/ly-ccx/Peer-Agent/releases)为准，源码版本号不表示安装包已经发布。
 
 ![真实项目 Bot 界面，使用虚构的官网、文档与研究项目](docs/screenshots/project-bot-showcase-light.jpg)
 
@@ -47,11 +47,11 @@ Peer 是面向代码、文档与研究工作的本地工作委托系统。把目
 | 工程改造 | 跨文件完成一项功能，同时保持兼容 | 关联改动、核验结论与剩余缺口 |
 | 研究与文档 | 比较几种方案，整理建议 | 结论、来源引用与待澄清问题 |
 
-对话旁的工作现场面板集中显示当前任务、子 Agent 进度、注意力和保存的资料；查看工作时保留主对话与草稿。
+对话旁的工作现场以紧凑信息流分组显示任务，可查看近期交付、变更、参考材料与工作区自动化。查看工作时保留主对话与草稿。
 
 0.1 预览版的“工作区”可以在对话旁打开网页、文档、代码、目录与 Diff。自 RC30 起，独立第四栏还承载只读子 Agent 会话，与机器人资料和设置分开。已保存的 Bot 回复下可直接点击“引用”，保留草稿并针对原消息追问。阅读结果、授权修改、签收工作和 Git 合回分别处理。
 
-RC36 包含默认关闭的交互结果预览。固定版本与后续讨论见[用户文档](docs/docs.html#working)。
+Bot 输入区显示当前 Git 分支，委派任务展示基线提交与执行分支，Bot 抽屉提供记忆设置。委派任务的「协同记录」可查看子 Agent 汇报与裁决。Desktop 提供需要用户处理的决策卡，Native CLI 和 TUI 可查看同一记录。任务详情和可选交互结果预览见[用户文档](docs/docs.html#working)。
 
 <a id="-快速开始"></a>
 
@@ -69,7 +69,7 @@ RC36 包含默认关闭的交互结果预览。固定版本与后续讨论见[�
 
 升级前备份完整数据目录。Desktop、CLI/TUI 与 Gateway 按同一版本说明升级，回退按对应发布说明恢复备份。
 
-Linux x64 选择 `Peer-Agent-<ver>-x64.AppImage`（推荐）或 `.deb`。两者均未签名，应用内更新只支持 AppImage（`latest-linux.yml`）。AppImage 依赖和显示服务要求，以发布说明为准。
+Linux x64 选择 `Peer-Agent-<ver>-x64.AppImage`（推荐）或 `.deb`。两者均未签名。AppImage 支持应用内更新，预览通道使用 `beta-linux.yml`，提供 Linux 更新的正式版使用 `latest-linux.yml`。AppImage 依赖和显示服务要求，以发布说明为准。
 
 [正式版 0.0.18](https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18) 使用经典工作流。
 
@@ -85,7 +85,7 @@ Linux x64 选择 `Peer-Agent-<ver>-x64.AppImage`（推荐）或 `.deb`。两者�
 
     npm install -g @peer-agent/cli
 
-npm 包安装对应平台的二进制及 helper；可用平台与安装包以对应发布页为准。npm beta 标签属于较早的 beta 通道，不是当前 RC。`peer update` 安装当前通道（正式版、beta 或 rc）的最新版本。`peer update --check` 只报告，不安装。`peer sessions`、`peer models`、`peer doctor`、`peer completions` 与 `peer export` 是并列的基础 shell 命令。`peer sessions delete` 同时移除该会话的目标计划；非交互删除必须带 `--yes`。模式与脚本用法见 [CLI 文档](https://ly-ccx.github.io/Peer-Agent/docs.html#cli)。
+预览版 npm 包在 Apple 芯片 macOS 和 Linux x64 安装 `peer` 与凭据 helper。各平台安装包见对应发布页。npm beta 标签属于较早的 beta 通道，不是当前 RC。`peer update` 安装当前通道（正式版、beta 或 rc）的最新版本。`peer update --check` 只报告，不安装。`peer sessions`、`peer models`、`peer doctor`、`peer completions` 与 `peer export` 是并列的基础 shell 命令。`peer sessions delete` 同时移除该会话的目标计划；非交互删除必须带 `--yes`。模式与脚本用法见 [CLI 文档](https://ly-ccx.github.io/Peer-Agent/docs.html#cli)。
 
 ### 从 0.1 源码启动
 
@@ -125,7 +125,7 @@ npm 包安装对应平台的二进制及 helper；可用平台与安装包以对
 
 | 能力 | 入口 |
 | --- | --- |
-| 模型服务与路由 | [连接模型](https://ly-ccx.github.io/Peer-Agent/docs.html#model) |
+| 模型服务、路由与 Gemini 支出预算 | [连接模型](https://ly-ccx.github.io/Peer-Agent/docs.html#model) |
 | 外部工具服务 | [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html#mcp) |
 | 可复用指令包 | [Skills](https://ly-ccx.github.io/Peer-Agent/docs.html#skill) |
 | 能力包与本地适配器 | [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html#plugin) |

@@ -1,20 +1,20 @@
 ---
 name: release-process
 description: Peer Agent 发版流程（版本戳、release notes、CHANGELOG、根 README 漂移检查、CLI 平台矩阵核对、GitHub Pages 文档站、打 tag 触发 CI）。
-whenToUse: 用户要求发版、打 beta/正式 tag、写 release notes、更新 CHANGELOG、检查/更新根 README、同步 docs 站点/Pages，或询问如何发布 Desktop/CLI。
-version: 0.1.6
+whenToUse: 用户要求发版、打 beta/RC/正式 tag、写 release notes、更新 CHANGELOG、检查/更新根 README、同步 docs 站点/Pages，或询问如何发布 Desktop/CLI。
+version: 0.1.7
 ---
 
 # Peer Agent 发布流程 Skill
 
-在本仓库执行一次 **beta / 正式发版**。  
+在本仓库执行一次 **beta / RC / 正式发版**。
 本 Skill 在既有 tag 驱动 CI 流程之上，**强制纳入文档站与 Changelog 更新**，避免“只发安装包、文档还是旧的”。
 
 ## 范围与事实源
 
 | 项 | 路径 / 事实 |
 |---|---|
-| 版本权威（发布时） | git tag `v*`（如 `v0.0.4-beta.5` / `v0.1.0`） |
+| 版本权威（发布时） | git tag `v*`（如 `v0.0.4-beta.5` / `v0.1.0-rc.47` / `v0.1.0`） |
 | 仓库基线版本文件 | `VERSION` + 各 `package.json` / Cargo 清单（由 `scripts/stamp-version.mjs` 回写） |
 | 产品说明（中英） | `release-notes/vX.Y.Z.md`（更新日志唯一内容来源；`<!-- locale:zh-CN -->` / `<!-- locale:en-US -->`） |
 | 累积 Changelog | `CHANGELOG.md` |
@@ -28,9 +28,10 @@ version: 0.1.6
 ## 前置检查
 
 1. 在干净工作区或明确列出的改动集上工作：`git status -sb`。
-2. 确认当前分支策略：预发布可以在 `dev/<version>` 或发布约定分支打 tag；**正式版必须先合并 `main`，再创建正式 tag**，不得直接从开发/发布分支发布 latest。
+2. 确认目标分支及合流方式。RC 使用约定的发布目标分支（如 `PeerAgent/dev/0.1.0`）。受保护的目标分支通过 PR 合流。正式版目标为 `main`。
 3. 与用户确认目标版本字符串：
-   - 预发布：`0.0.4-beta.N` → tag `v0.0.4-beta.N`（CI prerelease / beta 通道）
+   - Beta — `0.0.4-beta.N` → tag `v0.0.4-beta.N`（预发布更新通道）
+   - RC — `0.1.0-rc.N` → tag `v0.1.0-rc.N`（预发布构建与 Desktop beta 更新通道）
    - 正式：`x.y.z` → tag `vX.Y.Z`（latest 通道）
 4. 确认本轮用户可见变更摘要（Desktop / CLI / docs / 修复 / 破坏性变更）。
 
@@ -38,9 +39,11 @@ version: 0.1.6
 
 ### 0) 冻结变更范围
 
-发布新版本或 RC 必须合入本仓库全部未合并 PR（用户规则，2026-10-22），不能只处理发版代理自己的 PR。先列出所有 open PR（包括 draft、其它目标分支），逐一审查、解冲突、完成必要检查并合并；有未合并或无法解决的 PR 就阻断发布，不能静默排除、绕过检查或强行合并。未提交的在制文件继续保留，不因该规则一并提交。
+按 2026-11-30 的固定发版列车制，锁定本班目标分支及已就绪的 PR 清单，并核对清单中每项已合入目标分支。查阅 open PR 以核对范围和顺延事项。未完成的大需求与无关 Draft 进入后续列车。列车内合流冲突或必过检查失败时暂停。
 
-全部 PR 合入后才冻结候选，并对组合后的源码完成发布前全量回归与产品截图验收。新增合入使之前较小候选的验收失效，不能沿用旧指纹。推送 tag 前再次运行 `gh pr list --state open --limit 1000`，必须为空；交付回执列出实际合并 PR 和最终候选。若 tag 已推送但尚未发布，先停掉旧流水线、保留证据并核对 Release/npm 是否存在；已有正式产物或 npm 版本不得覆盖重发。
+用最终组合候选完成一次 L2 发版门禁。将重型验证交给发版 PR 的一轮三端 CI，辅以发版源、版本、站点或特定恢复路径的必要定向检查。发版 PR 的工作流与分层规划之间若有覆盖差异，按实际 CI 结果记录。标准产品回归归口 L2，审阅现有证据并明确未采集项。避免在本地另跑全量 `pnpm test`、完整 Native 互通或 200-Bot 烟测。候选源码变化时，应将验证重新绑定到实际发布的源码。
+
+打 tag 前复核本班 PR 清单及目标分支的已验证提交。交付回执列出本班实际合入 PR、顺延项及原因、最终候选和 L2 回执。若 tag 已推送但尚未发布，先停掉旧流水线、保留证据并核对 Release/npm 是否存在。已有正式产物或 npm 版本不得覆盖重发。
 
 - 用 `git log` / `git diff` 汇总自上一 tag 以来的用户可见变更。
 - 上一 tag 可参考：`git tag --list 'v*' --sort=-v:refname | head`。
@@ -231,24 +234,26 @@ release: prepare v<version>
 - stamp version manifests
 ```
 
-只提交发版相关文件；不要夹带无关本地实验。若本轮更新了根 `README.md`，一并纳入该准备提交。
+发版准备提交包含本轮发版资料和版本同步。根 `README.md` 若有更新则一并提交。经用户授权的发版规则更新可纳入同一准备提交。
 
-### 6) 合并主线并打 tag（触发 CI）
+### 6) 合流并打附注 tag（触发 CI）
 
-预发布 tag 可以继续留在发布分支。正式版本必须先把已验证的发布准备提交通过 PR 合并到 `main`，再从最新 `origin/main` 创建 tag：
+发版准备 PR 指向本班目标分支。终审人确认最终候选 L2 检查通过后合入，并从目标分支上与已验证候选内容相同的精确提交创建附注 tag。正式版目标为 `main`，RC 可使用 `PeerAgent/dev/0.1.0` 等约定分支。
 
 ```bash
-git push origin HEAD
-# 正式版：创建/合并以当前分支为 head、main 为 base 的 PR
-git fetch origin main --tags
-git switch main
-git pull --ff-only origin main
-RELEASE_TAG=v<version> RELEASE_COMMIT=HEAD pnpm release:source-check
-git tag -a v<version> -m "<version>"
-git push origin v<version>
+# 合流后，在隔离工作区查看终审确认的目标分支提交
+version=0.1.0-rc.47
+release_target=PeerAgent/dev/0.1.0
+git fetch origin "$release_target" --tags
+git switch --detach "origin/$release_target"
+git rev-parse HEAD
+# 确认 HEAD 对应终审回执的提交与文件树，再执行
+RELEASE_TAG="v$version" RELEASE_COMMIT=HEAD pnpm release:source-check
+git tag -a "v$version" -m "$version"
+git push origin "refs/tags/v$version"
 ```
 
-`release:source-check` 会校验 tag 版本与 `VERSION` 一致；对稳定版还会校验发布提交已被 `origin/main` 包含。门禁失败时禁止打 tag。预发布仅校验版本，可从发布分支触发 beta 通道。
+`release:source-check` 校验 tag 版本与候选的 `VERSION`。稳定版还要求发布提交在 `origin/main` 中。RC 的目标分支、已合入范围和精确提交由发版回执核对，任何门禁失败均暂停 tag。
 
 CI（`release.yml`）会：
 
@@ -293,7 +298,8 @@ curl -sL https://ly-ccx.github.io/Peer-Agent/changelog-data/manifest.json | node
 - [ ] 若命中 README 触发条件：已更新并随发版提交；否则汇报中记录 `README: no-op`
 - [ ] 若有「开启开发线」动作：只做了 3.6 允许的最小动作，未伪造发布态（无 notes / 无站点数据 / README 不写「当前通道」）
 - [ ] `stamp-version` + `check-version` 通过
-- [ ] `v<version>` tag 已推送且 CI 触发
+- [ ] 最终组合候选已完成 L2 验证，回执含合入与顺延清单
+- [ ] 终审人从目标分支已验证提交推送附注 `v<version>` tag，CI 已触发
 - [ ] 线上 Pages / Release 冒烟通过
 
 ## 权限与安全
@@ -336,13 +342,19 @@ node scripts/stamp-version.mjs X.Y.Z
 node scripts/check-version.mjs
 
 # 3) 提交并推送分支
-git add release-notes CHANGELOG.md docs README.md VERSION package.json apps packages crates Cargo.lock
+git add release-notes CHANGELOG.md docs README.md README.zh-CN.md VERSION package.json apps packages crates Cargo.lock
 git commit -m "release: prepare vX.Y.Z"
 git push origin HEAD
 
-# 4) tag 触发 CI
-git tag vX.Y.Z
-git push origin vX.Y.Z
+# 4) 终审人在合流后的目标分支精确提交上打附注 tag（示例为 RC）
+version=0.1.0-rc.47
+release_target=PeerAgent/dev/0.1.0
+git fetch origin "$release_target" --tags
+git switch --detach "origin/$release_target"
+# 核对 HEAD 和终审回执
+RELEASE_TAG="v$version" RELEASE_COMMIT=HEAD pnpm release:source-check
+git tag -a "v$version" -m "$version"
+git push origin "refs/tags/v$version"
 
 # 5) 核验 Pages / Release
 gh run list --workflow=release.yml --limit 5

@@ -112,7 +112,7 @@ export const copy = {
 
   'bento.wt.kicker': ['Parallelism · ADR 80', '并发与隔离 · Worktree 机制'],
   'bento.wt.title': ['Isolated Git worktrees per write task.', '写代码自动进独立 Worktree，互不污染。'],
-  'bento.wt.body': ['Independent engineering tasks run on their own worktrees while read-only explorers inspect in parallel. Git integration stays a separate explicit handoff.', '多条写任务各自拥有独立工作树，只读探查并行不阻塞；是否合回源头分支保留明确交回闸门。'],
+  'bento.wt.body': ['Independent write tasks can run in separate worktrees. In RC47, the Bot shows the active branch and task details show where each branch started. Git integration has its own explicit handoff.', '独立写任务可在各自的工作树运行。RC47 的 Bot 显示当前分支，任务详情会标明分支起点。Git 合回保留明确的交回步骤。'],
 
   'bento.route.kicker': ['Model Routing · ADR 83', '模型分工 · 档位与角色'],
   'bento.route.title': ['Right model per role. Cross-source review.', '对话、执行、复核各用所长，支持异源交叉核验。'],
@@ -132,7 +132,7 @@ export const copy = {
 
   'bento.mem.kicker': ['Memory & Objectives · ADR 81/82', '项目记忆与目标 · 越用越顺'],
   'bento.mem.title': ['Context that compounds across days.', '围绕项目沉淀事实，按变化主动提醒。'],
-  'bento.mem.body': ['Project memory records verified facts and explicit preferences with source links—never elevating guesses into instructions. Objectives watch schedules, git or CI and speak only when facts change.', '项目记忆附带来源与核验级别，不把猜测当指令；项目目标可按定时、Git 或 CI 变化探测，只在有实质进展或风险时开口。'],
+  'bento.mem.body': ['Project memory keeps verified facts and preferences with their sources. In RC47, manage memory and preference learning from the Bot drawer. Objectives can track changes on a schedule, in Git or in CI.', '项目记忆为已核对的事实与偏好保留来源。RC47 可从 Bot 抽屉管理记忆与偏好学习。项目目标可以按计划或 Git、CI 的变化进行跟踪。'],
 
   'cases.eyebrow': ['What you can delegate', '首批打透的委托场景'],
   'cases.title': ['Give it the outcome you need.', '交代你要的结果，带着证据交回。'],
@@ -185,7 +185,7 @@ export const copy = {
   'download.body': ['Try the 0.1 Project Bot preview across Desktop and TUI, or pick the classic 0.0.18 stable release. Always back up ~/.peer-agent before upgrading.', '体验 Desktop 与 TUI 统一的 0.1 项目 Bot 预览版，或继续使用经典 0.0.18 正式版。升级前请备份完整数据目录。'],
   'release.preview': ['Project Bot preview · Recommended', '项目 Bot 预览版 · 推荐'],
   'release.preview.ver': ['0.1.0-rc.40 line', '0.1.0-rc.40 预览线'],
-  'release.preview.body': ['Includes Project Bots, the Attention Radar, Work Panel, isolated worktrees, role-based model routing, project memory, objectives and the fourth-pane Workspace.', '包含项目 Bot、跨项目注意力角标、工作现场面板、Worktree 并发隔离、按角色模型分工、项目记忆、项目目标与第四栏阅读工作区。'],
+  'release.preview.body': ['Includes Project Bots, the Attention Radar, Work Panel, delegated-task coordination, isolated worktrees, role-based model routing, project memory, objectives and the fourth-pane Workspace.', '包含项目 Bot、跨项目注意力角标、工作现场面板、委派任务协同、Worktree 并发隔离、按角色模型分工、项目记忆、项目目标与第四栏阅读工作区。'],
   'release.preview.action': ['Open preview downloads', '下载 0.1 预览版'],
   'release.preview.note': ['Back up ~/.peer-agent before upgrading. Read the release notes for format compatibility.', '升级前请完整备份 ~/.peer-agent，并阅读对应版本的兼容性说明。'],
   'release.stable': ['Classic stable release', '经典正式版'],

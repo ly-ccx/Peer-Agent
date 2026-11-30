@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "peer-cli"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "peer-core-rpc"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "peer-project-agent",
  "peer-protocol",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "peer-credential-helper"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "peer-project-agent"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "peer-protocol"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "rust_decimal",
  "ryu-js",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "peer-runtime"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "peer-store"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "peer-tui"
-version = "0.1.0-rc.46"
+version = "0.1.0-rc.47"
 dependencies = [
  "crossterm",
  "ratatui",

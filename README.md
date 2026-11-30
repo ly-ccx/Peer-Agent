@@ -11,7 +11,7 @@ Peer is a local work delegation system for people moving code, documents and res
 
 You keep the important decisions and permissions. Tasks, plans and success criteria organize execution behind the project conversation.
 
-> **Choose the matching version.** The project Bot experience belongs to the **0.1 preview**, with this source prepared for beta channel **`0.1.0-rc.46`** (npm `rc`). Current stable release: **`0.0.18`** (npm `latest`) uses the classic interface. Download availability is determined by [published releases](https://github.com/ly-ccx/Peer-Agent/releases), not the source version.
+> **Choose the matching version.** The project Bot experience belongs to the **0.1 preview**, with this source prepared for beta channel **`0.1.0-rc.47`** (npm `rc`). Current stable release: **`0.0.18`** (npm `latest`) uses the classic interface. Download availability is determined by [published releases](https://github.com/ly-ccx/Peer-Agent/releases), not the source version.
 
 ![Actual project Bot interface with fictional website, documentation and research projects](docs/screenshots/project-bot-showcase-light.jpg)
 
@@ -47,11 +47,11 @@ The preview keeps supervision, stopping and resource handoff durable, and distin
 | Engineering changes | Update a feature across the project while keeping compatibility | Related changes, verification findings and remaining gaps |
 | Research and documentation | Compare approaches and write a recommendation | Conclusions, source references and open questions |
 
-The work panel beside the conversation groups current tasks, child Agent progress, attention and saved materials. It keeps the main conversation and draft in place while you inspect the work.
+The work panel beside the conversation groups tasks in a compact feed and gives quick access to recent deliveries, changes, references and workspace automations. The main conversation and draft stay in place while you inspect work.
 
 In the 0.1 preview, the Workspace beside the conversation opens web pages, documents, code, directories and diffs. From RC30, an independent fourth pane also holds read-only child Agent conversations, separate from Bot settings. Use Quote under a saved Bot reply to follow up on that message while keeping your draft. Reading a result, authorizing a write, accepting work and integrating Git changes are distinct actions.
 
-RC36 includes an opt-in preview of interactive results. See the [user documentation](docs/docs.html#working) for saved versions and follow-ups.
+The Bot composer shows the current Git branch. Delegated tasks show their base commit and execution branch, and the Bot drawer provides memory controls. Delegated tasks also provide a coordination log for Worker updates and decisions, with user decision cards on Desktop and the same records in Native CLI and TUI. See the [user guide](docs/docs.html#working) for task details and the opt-in interactive result preview.
 
 <a id="-quick-start"></a>
 
@@ -69,7 +69,7 @@ Optional smart input suggestions use one switch and a dedicated model. No reques
 
 Back up the complete data directory before upgrading. Upgrade Desktop, CLI/TUI and Gateway according to the same release instructions. Rollback follows the release-specific backup procedure.
 
-On Linux x64, choose `Peer-Agent-<ver>-x64.AppImage` (preferred) or `.deb`. Both are unsigned, and in-app updates are AppImage-only (`latest-linux.yml`). Read the release notes for AppImage dependencies and display-server guidance.
+On Linux x64, choose `Peer-Agent-<ver>-x64.AppImage` (preferred) or `.deb`. Both are unsigned. AppImage builds support in-app updates, using `beta-linux.yml` for preview releases and `latest-linux.yml` for stable releases that provide Linux updates. Read the release notes for AppImage dependencies and display-server guidance.
 
 The [stable 0.0.18 release](https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18) uses classic workflows.
 
@@ -85,7 +85,7 @@ Stable channel:
 
     npm install -g @peer-agent/cli
 
-The npm package installs the platform binary and its helper. Available platforms and artifacts are listed on the corresponding release page. The npm beta tag is an older beta channel, not the current RC. `peer update` installs the newest release on the channel already installed (stable, beta, or rc). `peer update --check` only reports it. `peer sessions`, `peer models`, `peer doctor`, `peer completions`, and `peer export` are the basic shell commands beside it. `peer sessions delete` also removes that session's goal plans; a non-interactive delete requires `--yes`. See the [CLI reference](https://ly-ccx.github.io/Peer-Agent/docs.html#cli) for modes and scripted usage.
+The preview npm package installs `peer` and its helper on Apple silicon macOS and Linux x64. See the corresponding release page for platform artifacts. The npm beta tag is an older beta channel, not the current RC. `peer update` installs the newest release on the channel already installed (stable, beta, or rc). `peer update --check` only reports it. `peer sessions`, `peer models`, `peer doctor`, `peer completions`, and `peer export` are the basic shell commands beside it. `peer sessions delete` also removes that session's goal plans; a non-interactive delete requires `--yes`. See the [CLI reference](https://ly-ccx.github.io/Peer-Agent/docs.html#cli) for modes and scripted usage.
 
 ### Run the 0.1 source
 
@@ -125,7 +125,7 @@ A completed reply is not a completed delegation. Verification, acceptance and in
 
 | Capability | Entry |
 | --- | --- |
-| Model providers and routing | [Connect a model](https://ly-ccx.github.io/Peer-Agent/docs.html#model) |
+| Model providers, routing and Gemini spend budgets | [Connect a model](https://ly-ccx.github.io/Peer-Agent/docs.html#model) |
 | External tool servers | [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html#mcp) |
 | Reusable instruction packages | [Skills](https://ly-ccx.github.io/Peer-Agent/docs.html#skill) |
 | Capability packages and local adapters | [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html#plugin) |
