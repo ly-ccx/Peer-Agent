@@ -274,7 +274,10 @@ impl PolicyGate {
         })
     }
 
-    fn evaluate(&self, workspace: &str) -> Result<EffectiveMemoryPolicy, ProjectError> {
+    pub(super) fn evaluate(&self, workspace: &str) -> Result<EffectiveMemoryPolicy, ProjectError> {
+        if !valid_scope(workspace) {
+            return Err(ProjectError::code("invalid_memory_scope"));
+        }
         self.lock.check(&self.directory)?;
         let settings = Document::read(&self.root, "settings.json");
         let profile = Document::read(&self.root, &profile_name(workspace));

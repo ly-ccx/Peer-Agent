@@ -201,6 +201,11 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
         key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         write_new(&path, &key)?;
     }
+    MemoryGovernance::open(root, read_purge_key(root)?).map_err(governance_error)
+}
+
+pub(super) fn read_purge_key(root: &Path) -> Result<[u8; 32]> {
+    let path = checked_path(root, KEY)?;
     let file = open_memory_source(&path).map_err(io_error)?;
     #[cfg(unix)]
     {
@@ -217,7 +222,7 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
     if key == [0; 32] {
         return Err(failure("invalid_memory_device_key"));
     }
-    MemoryGovernance::open(root, key).map_err(governance_error)
+    Ok(key)
 }
 
 /// Explicit offline host entry. The host must verify that every legacy

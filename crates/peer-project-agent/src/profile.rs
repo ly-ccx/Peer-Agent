@@ -318,7 +318,7 @@ impl BotProfileStore {
         }
     }
 
-    fn profile_file(&self, workspace_id: &str) -> PathBuf {
+    pub(crate) fn profile_file(&self, workspace_id: &str) -> PathBuf {
         self.projects_dir.join(workspace_id).join("profile.json")
     }
 

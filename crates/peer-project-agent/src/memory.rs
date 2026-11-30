@@ -14,6 +14,8 @@ pub mod index;
 pub mod maintenance;
 pub mod migration;
 pub mod policy;
+mod search;
+pub(crate) use search::MemorySearch;
 pub mod snapshot;
 
 use crate::{ProjectError, is_valid_workspace_id, now_iso, parse_iso_ms};
@@ -52,6 +54,12 @@ const REF_MAX: usize = 200;
 const REF_COUNT_MAX: usize = 16;
 const INFERRED_STALE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize)]
+struct SearchTombstone {
+    id: String,
+    status: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -324,25 +332,39 @@ impl MemoryStore {
     }
 
     fn fold_file(&self, file: &Path) -> Vec<MemoryItem> {
+        self.read_folded(file, false).unwrap_or_default()
+    }
+
+    fn read_folded(&self, file: &Path, search_tombstones: bool) -> Option<Vec<MemoryItem>> {
         if !migration::legacy_read_allowed(&self.data_home) {
-            return Vec::new();
+            return None;
         }
-        let Ok(raw) = fs::read_to_string(file) else {
-            return Vec::new();
-        };
+        let raw = fs::read_to_string(file).ok()?;
         let mut folded: BTreeMap<String, MemoryItem> = BTreeMap::new();
-        for line in raw.lines() {
-            if line.trim().is_empty() {
-                continue;
+        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            let parsed = serde_json::from_str::<MemoryItem>(line);
+            if search_tombstones {
+                // These states may be lightweight tombstones without a body.
+                let tombstone = match &parsed {
+                    Ok(row) if matches!(row.status.as_str(), "inactive" | "deleted") => {
+                        Some(row.id.clone())
+                    }
+                    Err(_) => serde_json::from_str::<SearchTombstone>(line)
+                        .ok()
+                        .filter(|row| matches!(row.status.as_str(), "inactive" | "deleted"))
+                        .map(|row| row.id),
+                    _ => None,
+                };
+                if let Some(id) = tombstone {
+                    folded.remove(id.trim());
+                    continue;
+                }
             }
-            let Ok(parsed) = serde_json::from_str::<MemoryItem>(line) else {
-                continue;
-            };
-            if let Some(norm) = normalize_item(parsed) {
+            if let Some(norm) = parsed.ok().and_then(normalize_item) {
                 folded.insert(norm.id.clone(), norm);
             }
         }
-        folded.into_values().collect()
+        Some(folded.into_values().collect())
     }
 
     fn append_item(&self, file: &Path, item: &MemoryItem) -> Result<(), ProjectError> {

@@ -9,6 +9,7 @@
 
 pub mod acceptance;
 pub mod attachments;
+pub mod bot_search;
 pub mod cards;
 pub mod circuit_breaker;
 pub mod context_delta;
@@ -36,6 +37,7 @@ pub mod registry;
 pub mod reply;
 pub mod runner;
 pub mod scheduler;
+mod search_cache;
 pub mod search_index;
 pub mod session_projection;
 pub mod skill_packs;
