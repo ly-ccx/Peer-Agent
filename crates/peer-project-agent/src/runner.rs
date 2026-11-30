@@ -499,6 +499,8 @@ impl ProjectAgentRunner {
                 "kind": "system_card",
                 "card": "agent_unavailable",
                 "turnId": ctx.turn_id,
+                "turnKind": ctx.turn_kind,
+                "replyTo": ctx.input_anchors,
                 "content": content,
                 "actions": ["retry"],
                 "meta": meta,
@@ -531,6 +533,8 @@ struct TurnFailureCtx<'a> {
     workspace_id: &'a str,
     conversation_id: &'a str,
     turn_id: &'a str,
+    turn_kind: &'a str,
+    input_anchors: &'a [String],
     provider_scope: &'a str,
     now_ms: i64,
     preempted: Option<&'a AtomicBool>,
@@ -2228,6 +2232,7 @@ impl ProjectAgentRunner {
                                 "kind": "system_card",
                                 "card": "agent_unavailable",
                                 "turnId": turn_id,
+                                "turnKind": "user",
                                 "replyTo": anchors,
                                 "content": content,
                                 "actions": ["retry"],
@@ -3105,6 +3110,8 @@ impl ProjectAgentRunner {
             workspace_id: opts.workspace_id,
             conversation_id: opts.conversation_id,
             turn_id: &turn_id,
+            turn_kind: opts.kind,
+            input_anchors: &current_input_anchors,
             provider_scope: &provider_scope,
             now_ms,
             preempted,
@@ -3870,7 +3877,15 @@ impl ProjectAgentRunner {
                     self.set_activity_phase(opts.workspace_id, "done", None, true);
                 }
             }
-        } else if !snapshot.waiting_session_ids.is_empty() {
+        } else if !snapshot.waiting_session_ids.is_empty()
+            && !matches!(
+                final_end,
+                TurnEndKind::UserStopped
+                    | TurnEndKind::Preempted
+                    | TurnEndKind::Failed { .. }
+                    | TurnEndKind::CircuitOpen
+            )
+        {
             let waiting_ids = snapshot.waiting_session_ids;
             if visible_activity {
                 if public_updates.is_empty() {

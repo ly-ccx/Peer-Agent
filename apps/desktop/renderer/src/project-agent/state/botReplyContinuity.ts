@@ -1,6 +1,7 @@
 import { parseQuietReply } from '@peer-agent/protocol';
 import type { ProjectAgentActivity } from '@peer-agent/protocol';
 import type { BotChatMessage, ConversationDisplayRow, ConversationRow, PendingBotInput } from './botConversationState';
+import { conversationSeparator } from './botConversationState.ts';
 import { answeredInputIds, isActivityRunning } from './botActivityState.ts';
 import { isRetiredRecovery } from './recoveryPresentation.ts';
 import type { BotAvatarMood } from './botAvatarState';
@@ -25,6 +26,7 @@ export interface BotReplyRow {
 export type BotConversationViewRow = Exclude<ConversationRow, { type: 'message' }>
   | (Extract<ConversationRow, { type: 'message' }> & { readonly replyWait?: UserReplyWait })
   | BotReplyRow;
+type PositionedRow = Exclude<BotConversationViewRow, { type: 'separator' }>;
 
 /**
  * One user send is one anchor, whichever spelling the host used.
@@ -99,7 +101,7 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
     if (answeredId(message.id) || settled(message)) break;
     if (!message.pending || message.pending === 'received') restored.add(message.id);
   }
-  const result: BotConversationViewRow[] = [];
+  const result: (PositionedRow | null)[] = [];
   const open = new Map<string, MutableReply>();
   const openAnchors = new Map<string, MutableReply>();
   const byTurn = new Map<string, MutableReply>();
@@ -115,6 +117,13 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
   }
   const canonicalAnchor = (id: string) => anchorBySpelling.get(id) ?? id;
   const groups: MutableReply[] = [];
+  const positions = new Map<MutableReply, number>();
+  const placeReply = (group: MutableReply) => {
+    const previous = positions.get(group);
+    if (previous !== undefined) result[previous] = null;
+    positions.set(group, result.length);
+    result.push(group);
+  };
   const create = (identity: string, replyTo: readonly string[]) => {
     const anchor = replyTo.map(canonicalAnchor).filter(id => id.startsWith('input-')).sort((a, b) =>
       (inputOrder.get(a) ?? Number.MAX_SAFE_INTEGER) - (inputOrder.get(b) ?? Number.MAX_SAFE_INTEGER) || a.localeCompare(b))[0];
@@ -123,7 +132,7 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
     for (let occurrence = 2; used.has(id); occurrence += 1) id = `${preferred}:${occurrence}`;
     used.add(id); identityCache.set(identity, id);
     const group: MutableReply = { type: 'reply', id, replyTo: [...replyTo], aliases: [], messages: [], paragraphs: [], paragraphIndex: new Map() };
-    groups.push(group); result.push(group);
+    groups.push(group); placeReply(group);
     return group;
   };
   const associate = (group: MutableReply, replyTo: readonly string[]) => {
@@ -132,7 +141,7 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
     }
   };
   for (const row of rows) {
-    if (row.type === 'separator') { result.push(row); continue; }
+    if (row.type === 'separator') continue;
     if (row.type === 'activity') {
       const activity = row.activity;
       const work = activity.workId || activity.turnId;
@@ -166,7 +175,10 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
     const work = message.meta.workId || turn?.meta.workId || turnId;
     const anchors = anchorKey(replyTo.map(canonicalAnchor));
     const previousTurn = byTurn.get(turnId);
-    let group = previousTurn ?? open.get(work) ?? (anchors ? openAnchors.get(anchors) : undefined);
+    const separateDelivery = message.kind === 'agent_reply'
+      && (message.turnKind === 'wake' || turn?.turnKind === 'wake' || message.proactive);
+    let group = previousTurn ?? (separateDelivery ? undefined : open.get(work)
+      ?? (anchors ? openAnchors.get(anchors) : undefined));
     // A delivered reply ends this visible response. A later result is a new message.
     const additionalReply = group?.message?.kind === 'agent_reply';
     if (additionalReply) group = undefined;
@@ -182,6 +194,9 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
       ?? (row.activity ? (row.activity.segments ?? []).flatMap(segment => segment.kind === 'text' ? [segment] : []) : undefined) ?? row.narration ?? []);
     if (turn?.displayContract === 2 || message.displayContract === 2) group.segmented = true;
     if (message.kind === 'agent_reply') {
+      // Delivery belongs at its own position in the persisted timeline. A
+      // matching work or citation only lets the reply reuse its carrier.
+      if (positions.get(group) !== result.length - 1) placeReply(group);
       appendConclusion(group, turnId, finalText?.leadingText ?? message.content);
       // The delivered canonical reply is the reading-column body; streamed public text
       // becomes process (ADR87 D6; legacy delivered records collapse the same way, D7.3).
@@ -201,15 +216,54 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
   }
   // A receipt is not a reply. Only real server rows claim the corresponding input aliases.
   for (const group of groups) for (const id of group.replyTo) claim(id);
-  return result.map(row => {
-    if (row.type !== 'message' || row.message.kind !== 'user_input') return row;
-    const message = row.message;
-    if (!message.inputId || message.pending && message.pending !== 'received'
-      || claimed.has(message.id) || answeredId(message.id) || settled(message)) return row;
-    const receipt = local.get(`input-${message.inputId}`);
-    if (!receipt && !restored.has(message.id) && message.pending !== 'received'
-      && !message.dispositions.some(mark => mark.kind === 'queued')) return row;
-    return { ...row, replyWait: receipt?.deliveryIssue ? 'deliveryIssue' : 'waiting' };
+  const ordered: PositionedRow[] = [];
+  const movedReplyTimes = new Map<BotReplyRow, string>();
+  for (const row of result) {
+    if (!row) continue;
+    const startedAt = row.type === 'reply' && row.replyTo.length
+      ? row.activity?.startedAt ?? (row.message?.turnKind === 'user' ? row.message.meta.diagnosticTiming?.startedAt : undefined)
+      : undefined;
+    const startedMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+    let index = ordered.length;
+    if (row.type === 'reply' && Number.isFinite(startedMs)) {
+      const replyAnchors = new Set(row.replyTo.map(canonicalAnchor));
+      // The input that already owned the running reply stays above it.
+      // Later receipts can appear during that run without relocating its reply.
+      while (index > 0) {
+        const prior = ordered[index - 1]!;
+        if (prior.type !== 'message' || prior.message.kind !== 'user_input'
+          || !(Date.parse(prior.message.createdAt) > startedMs) || replyAnchors.has(canonicalAnchor(prior.message.id))) break;
+        index -= 1;
+      }
+    }
+    if (index === ordered.length) ordered.push(row);
+    else if (row.type === 'reply' && startedAt) {
+      ordered.splice(index, 0, row);
+      movedReplyTimes.set(row, startedAt);
+    }
+  }
+  let previous: BotChatMessage | null = null;
+  return ordered.flatMap(row => {
+    // Separators are owned by actual presentation rows, after quiet replies
+    // are removed and process records have been folded into their delivery.
+    const message = row.type === 'reply'
+      ? row.paragraphs.length || row.message?.cards.length ? row.message ?? row.messages[0] : undefined
+      : row.message.kind === 'agent_activity' && !row.message.agentActivity
+        || row.message.kind === 'system_card' && !row.message.cards.length && !row.message.content.trim()
+        ? undefined : row.message;
+    const positionTime = row.type === 'reply' ? movedReplyTimes.get(row) : undefined;
+    const owner = message && positionTime ? { ...message, createdAt: positionTime } : message;
+    const separator = owner ? conversationSeparator(previous, owner) : null;
+    if (owner?.createdAt) previous = owner;
+    const withSeparator = (presented: BotConversationViewRow) => separator ? [separator, presented] : [presented];
+    if (row.type !== 'message' || row.message.kind !== 'user_input') return withSeparator(row);
+    const input = row.message;
+    if (!input.inputId || input.pending && input.pending !== 'received'
+      || claimed.has(input.id) || answeredId(input.id) || settled(input)) return withSeparator(row);
+    const receipt = local.get(`input-${input.inputId}`);
+    if (!receipt && !restored.has(input.id) && input.pending !== 'received'
+      && !input.dispositions.some(mark => mark.kind === 'queued')) return withSeparator(row);
+    return withSeparator({ ...row, replyWait: receipt?.deliveryIssue ? 'deliveryIssue' : 'waiting' });
   });
 }
 

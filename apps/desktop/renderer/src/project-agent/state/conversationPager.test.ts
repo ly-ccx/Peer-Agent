@@ -14,6 +14,26 @@ test('unchanged refresh retains historical message identity but publishes a chan
   assert.notEqual(snapshots[1]!.messages[0], snapshots[2]!.messages[0]);
 });
 
+test('a repeated process sidecar cannot hide a gap in the latest message window', async () => {
+  const at = '2026-01-01T00:00:00Z';
+  const reply = (id: string) => ({ id, role: 'assistant', kind: 'agent_reply', createdAt: at, content: id });
+  const process = { id: 'shared-process', role: 'assistant', kind: 'agent_turn', createdAt: at };
+  let current = false;
+  let shown: string[] = [];
+  const pager = createConversationPager({
+    read: async ({ before }) => {
+      if (!current) return { ok: true, messages: [reply('earlier'), process] };
+      if (before === 'latest') return { ok: true, messages: [reply('earlier'), reply('between')] };
+      return { ok: true, messages: [reply('latest'), process], nextCursor: 'latest' };
+    },
+    publish: ({ messages }) => { shown = messages.filter(message => message.kind === 'agent_reply').map(message => message.id); },
+  });
+  await pager.refresh();
+  current = true;
+  await pager.refresh();
+  assert.deepEqual(shown, ['earlier', 'between', 'latest']);
+});
+
 test('latest host refresh retires a disappeared confirmation while preserving loaded history and real system messages', async () => {
   let shown = true;
   let snapshot: Parameters<Parameters<typeof createConversationPager>[0]['publish']>[0];

@@ -36,7 +36,7 @@ import { checkQuickChatBots } from './quick-chat-bot-checks.mjs';
 import { createQuickChatNativeController } from './quick-chat-native-fixture.mjs';
 import { createAttentionNativeController } from './bot-attention-native-fixture.mjs';
 import { startBotShellModelFixture } from './bot-shell-native-model-fixture.mjs';
-import { checkNativeBotRetry, checkNativeBotStop, checkNativeBotStreaming, checkNativeBotWork, checkNativeClassicImage } from './bot-shell-native-checks.mjs';
+import { checkNativeBotInterruptedQueue, checkNativeBotRetry, checkNativeBotStop, checkNativeBotStreaming, checkNativeBotWork, checkNativeClassicImage } from './bot-shell-native-checks.mjs';
 import { checkLongHistoryRender } from './long-history-render-checks.mjs';
 // RC-01: production main/preload/renderer, synthetic cognition at the model wire.
 // This proves shell/IPC/durable input behavior, not live-model latency. The image
@@ -77,6 +77,7 @@ writeFileSync(effortCommand, JSON.stringify({ failNext: false }));
 const recoveryOnly = process.argv.includes('--recovery-only');
 const longHistoryRender = process.argv.includes('--long-history-render-only');
 const focusedNativeWork = process.argv.includes('--native-work-only');
+const focusedInterruptedQueue = process.argv.includes('--interrupted-queue-only');
 const focusedClassicImage = process.argv.includes('--native-classic-image-only');
 const focusedStreaming = process.argv.includes('--streaming-only') || process.argv.includes('--stop-resume-only');
 const focusedQuickChat = process.argv.includes('--quick-chat-bots-only');
@@ -87,7 +88,26 @@ const focusedWorkSurfaces = process.argv.includes('--work-surfaces-only');
 const fixture = seedBotShellHome({ home, ...(memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
-  : recoveryOnly || focusedStreaming || focusedNativeWork || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } } : {}) });
+  : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } } : {}) });
+if (focusedInterruptedQueue) {
+  const now = Date.now();
+  const time = minutesAgo => new Date(now - minutesAgo * 60_000).toISOString();
+  const original = 'input-original-fixture';
+  const retry = 'input-retry-fixture';
+  const workId = 'shared-fixture-work';
+  writeBotShellHistory(home, fixture.bots[1].conversationId, [
+    { id: original, kind: 'user_input', role: 'user', content: '核对下方区域', createdAt: time(50) },
+    { id: 'earlier-failure', kind: 'system_card', role: 'assistant', turnId: 'earlier-turn', replyTo: [original],
+      content: '上一次回复中断', createdAt: time(49), meta: { workId },
+      cards: [{ cardId: 'earlier-failure-card', kind: 'agent_unavailable', content: '上一次回复中断' }] },
+    { id: retry, kind: 'user_input', role: 'user', content: '重试顺序验证', createdAt: time(48) },
+    { id: 'fixture-ack', kind: 'agent_reply', role: 'assistant', replyTo: [retry], content: '正在重新核对。', createdAt: time(47) },
+    { id: 'fixture-delivery', kind: 'agent_reply', role: 'assistant', turnId: 'fixture-wake-turn', replyTo: [original],
+      content: '后台任务已交付，结论在这里。', createdAt: time(25), meta: { workId } },
+    { id: 'fixture-wake-turn', kind: 'agent_turn', role: 'assistant', turnKind: 'wake', createdAt: time(25) },
+    { id: 'quiet-fixture-reply', kind: 'agent_reply', role: 'assistant', content: 'NO_REPLY', createdAt: time(5) },
+  ]);
+}
 const recoveryHistories = recoveryOnly ? await Promise.all(fixture.bots.map(bot => seedHistoryRecovery({ home, bot }))) : [];
 if (sharedUiOnly) seedUiAutomation({ home, workspacePath: fixture.bots[0].path });
 const classicUiFixture = sharedUiOnly ? seedClassicUiFixture({ home }) : null;
@@ -654,6 +674,10 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
+  } else if (focusedInterruptedQueue) {
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await checkNativeBotInterruptedQueue({ page, model, until, report, bots: fixture.bots,
+      home, captureDirectory: artifactDirectory ?? root });
   } else if (focusedNativeWork) {
     await checkNativeBotWork({ page, model, until, report, bot: fixture.bots[2], home, captureDirectory: root });
   } else if (focusedClassicImage) {

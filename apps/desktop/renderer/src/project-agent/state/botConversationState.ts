@@ -63,6 +63,7 @@ export { agentFailurePresentation } from './recoveryPresentation.ts';
 
 export interface BotChatMeta {
   readonly workId?: string;
+  readonly diagnosticTiming?: { readonly startedAt: string };
   readonly sessionStates?: readonly ReplySessionState[];
   readonly replyTo?: readonly string[];
   readonly sources?: readonly string[];
@@ -494,7 +495,7 @@ export function conversationRows(messages: readonly BotChatMessage[]): Conversat
   for (let index = 0; index < visible.length; index += 1) {
     const message = visible[index]!;
     const previous = index > 0 ? visible[index - 1]! : null;
-    const separator = separatorFor(previous, message);
+    const separator = conversationSeparator(previous, message);
     if (separator) rows.push(separator);
     rows.push({ type: 'message', message });
   }
@@ -622,7 +623,7 @@ export function showAgentThinking(
   return awaitingReply;
 }
 
-function separatorFor(previous: BotChatMessage | null, message: BotChatMessage): ConversationRow | null {
+export function conversationSeparator(previous: BotChatMessage | null, message: BotChatMessage): Extract<ConversationRow, { type: 'separator' }> | null {
   const proactive = message.proactive === true;
   const digest = message.meta.surfacing === 'digest';
   const previousAt = previous ? Date.parse(previous.createdAt) : Number.NaN;
@@ -660,9 +661,12 @@ function readMeta(value: unknown): BotChatMeta {
   const record = value as Record<string, unknown>;
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
+  const timing = record.diagnosticTiming as { startedAt?: unknown } | undefined;
+  const startedAt = readString(timing?.startedAt);
   return {
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
+    ...(startedAt ? { diagnosticTiming: { startedAt } } : {}),
     sources: readStringList(record.sources),
     sessionStates: Array.isArray(record.sessionStates) ? record.sessionStates.flatMap((item: unknown) => {
       if (!item || typeof item !== 'object') return [];

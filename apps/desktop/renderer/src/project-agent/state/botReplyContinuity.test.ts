@@ -173,6 +173,40 @@ function project(messages: BotChatMessage[], current: ProjectAgentActivity | nul
 }
 const authors = (rows: ReturnType<typeof project>) => rows.filter(conversationRowShowsAuthor);
 
+test('background delivery retains its own timeline position and time separator across refresh and reopen', () => {
+  const oldInput = message('input-original', 'user_input', { inputId: 'original' });
+  const opening = message('opening-original', 'agent_turn', { turnKind: 'user', replyTo: [oldInput.id],
+    meta: { workId: 'shared-work' }, publicUpdates: [{ id: 'opening', text: 'Starting the original work.' }] });
+  const retryInput = message('input-retry', 'user_input', { inputId: 'retry', content: 'Retry' });
+  const ack = message('retry-ack', 'agent_reply', { replyTo: [retryInput.id], content: 'Checking again.' });
+  const delivery = message('delivery', 'agent_reply', { turnId: 'wake-delivery', turnKind: 'wake', replyTo: [oldInput.id],
+    sources: ['completed-work'], createdAt: '2026-10-22T00:26:00Z', content: 'Here is the result.',
+    meta: { workId: 'shared-work' } });
+  const quiet = message('quiet', 'agent_reply', { content: 'NO_REPLY', createdAt: '2026-10-22T00:46:00Z' });
+  const earlier = [oldInput, opening, retryInput, ack];
+  const complete = [...earlier, delivery, quiet];
+  const cache = new Map<string, string>();
+  project(earlier, null, cache);
+  for (const rows of [project(complete, null, cache), project(complete, null)]) {
+    assert.deepEqual(rows.map(entry => entry.type === 'reply'
+      ? entry.message?.id ?? entry.messages[0]?.id : entry.type === 'message' ? entry.message.id : entry.id),
+    [oldInput.id, opening.id, retryInput.id, ack.id, 'sep-delivery', delivery.id]);
+  }
+});
+
+test('an interrupted live reply keeps its position before follow-up receipts sent while it was running', () => {
+  const first = message('input-first', 'user_input', { inputId: 'first', content: 'Start the task' });
+  const question = message('input-question', 'user_input', { inputId: 'question', content: '?', createdAt: '2026-10-22T00:03:00Z' });
+  const followup = message('input-followup', 'user_input', { inputId: 'followup', content: 'What happened?', createdAt: '2026-10-22T00:04:00Z' });
+  const current = activity({ turnId: 'interrupted', replyTo: [first.id], phase: 'error', startedAt: '2026-10-22T00:01:00Z',
+    finishedAt: '2026-10-22T00:05:00Z', segments: [{ kind: 'text', id: 'opening', text: 'I started.' }] });
+  const rows = project([first, question, followup], current);
+  assert.deepEqual(rows.map(entry => entry.type === 'reply' ? entry.activity?.turnId : entry.type === 'message' ? entry.message.id : entry.id),
+    [first.id, current.turnId, question.id, followup.id]);
+  assert.equal(userRow(rows, question.id).replyWait, 'waiting');
+  assert.equal(userRow(rows, followup.id).replyWait, 'waiting');
+});
+
 test('first Activity, first token, streaming and done stay one bot row', () => {
   const prior = message('input-old', 'user_input', { inputId: 'old' });
   const earlier = message('old-reply', 'agent_reply', { replyTo: [prior.id], content: '上一轮已经回答过。' });
