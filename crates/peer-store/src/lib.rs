@@ -56,7 +56,10 @@ mod conversation_preview;
 mod conversation_terminal;
 mod conversation_write;
 pub use context_accounting::context_model_key;
-pub use conversation_crud::{ConversationListQuery, ConversationSearchQuery};
+pub use conversation_crud::{
+    ConversationHistoryIndex, ConversationListQuery, ConversationSearchQuery,
+    IndexedConversationHistory,
+};
 pub use conversation_execution::{
     ConversationClaimFailure, ConversationExecutionToken, ConversationHookRecord,
     ConversationMetadataPublication, ConversationRecovery, ConversationUsageReceipt,
@@ -96,8 +99,8 @@ pub use transcript::{TranscriptError, TranscriptLimit, TranscriptLimits, Transcr
 pub mod channel_budget;
 pub mod usage_queries;
 
-pub use files::file_stat_token;
 pub(crate) use files::identity;
+pub use files::{SourceRevision, file_stat_token};
 pub use goal_source::{GoalSourceSnapshot, GoalSourceStore};
 pub use history::{ConversationMetadataSnapshot, ConversationStore, HistorySnapshot};
 pub use lease::{

@@ -128,6 +128,13 @@ impl MemoryGovernance {
         data_root: &Path,
         scope: &MemoryScopeKey,
     ) -> Result<Option<u64>> {
+        Self::with_existing_reader(data_root, |conn| epoch(conn, scope))
+    }
+
+    fn with_existing_reader<T>(
+        data_root: &Path,
+        read: impl FnOnce(&Connection) -> DbResult<T>,
+    ) -> Result<Option<T>> {
         let unavailable = Code::MemoryGovernanceUnavailable;
         match std::fs::symlink_metadata(data_root.join("project-runtime")) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -155,12 +162,42 @@ impl MemoryGovernance {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(|_| unavailable)?;
         conn.execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(|_| unavailable)?;
-        let output = epoch(&conn, scope).map_err(|_| unavailable)?;
+        let output = read(&conn).map_err(|_| unavailable)?;
         dir.check_current().map_err(|_| unavailable)?;
         if dir.file_key(DB_NAME).map_err(|_| unavailable)? != Some(identity) {
             return Err(unavailable);
         }
         Ok(Some(output))
+    }
+
+    /// Legacy rows cannot prove a canonical Markdown revision. Check their
+    /// identities against the same revocation and erase fences as compatibility
+    /// import, without provisioning a governance database during search.
+    pub fn filter_legacy_search<T>(
+        data_root: &Path,
+        scope: &MemoryScopeKey,
+        expected_epoch: u64,
+        purge_key: &[u8; 32],
+        rows: Vec<T>,
+        id: impl Fn(&T) -> &str,
+    ) -> Result<Vec<T>> {
+        Self::with_existing_reader(data_root, |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if epoch(&tx, scope)? != expected_epoch {
+                return Err(Code::MemoryGovernanceUnavailable.into());
+            }
+            let mut keep = Vec::new();
+            for row in rows {
+                let id = id(&row);
+                if !identity_revoked(&tx, scope, id)?
+                    && !purged(&tx, scope, &purge_token(purge_key, scope, id))?
+                {
+                    keep.push(row);
+                }
+            }
+            Ok(keep)
+        })?
+        .ok_or(Code::MemoryGovernanceUnavailable)
     }
 
     /// Open or initialize the device database under the explicitly selected data root.
@@ -425,13 +462,7 @@ impl MemoryGovernance {
     }
 
     fn purge_token(&self, scope: &MemoryScopeKey, id: &str) -> [u8; 32] {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.purge_key).expect("HMAC accepts a 32-byte key");
-        mac.update(b"peer-agent/adr140/purged-memory/v1\0");
-        mac.update(scope.as_str().as_bytes());
-        mac.update(b"\0");
-        mac.update(id.as_bytes());
-        mac.finalize().into_bytes().into()
+        purge_token(&self.purge_key, scope, id)
     }
 
     pub(crate) fn check_admission(&self, reference: &MemoryRef) -> Result<()> {
@@ -745,6 +776,15 @@ fn revoke(
         ],
     )?;
     Ok(epoch)
+}
+
+fn purge_token(key: &[u8; 32], scope: &MemoryScopeKey, id: &str) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
+    mac.update(b"peer-agent/adr140/purged-memory/v1\0");
+    mac.update(scope.as_str().as_bytes());
+    mac.update(b"\0");
+    mac.update(id.as_bytes());
+    mac.finalize().into_bytes().into()
 }
 
 fn purged(conn: &Connection, scope: &MemoryScopeKey, token: &[u8; 32]) -> DbResult<bool> {

@@ -23,6 +23,34 @@ const DEFAULT_LIST_LIMIT: usize = 500;
 const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+pub struct ConversationHistoryIndex(HashSet<String>);
+
+pub struct IndexedConversationHistory {
+    pub messages: Vec<Value>,
+    /// A transient sidecar read error can fall back to the unpatched body,
+    /// but callers must not cache that projection.
+    pub read_complete: bool,
+}
+
+impl ConversationHistoryIndex {
+    pub fn contains(&self, id: &str) -> bool {
+        valid_id(id, false) && self.0.contains(id)
+    }
+
+    pub fn read(
+        &self,
+        store: &ConversationStore,
+        id: &str,
+    ) -> Result<Option<IndexedConversationHistory>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        self.contains(id)
+            .then(|| store.read_full_window_messages(id))
+            .transpose()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ConversationListQuery {
     pub workspace_path: Option<Option<String>>,
@@ -591,21 +619,23 @@ fn read_jsonl_byte_window(
     Ok((messages, cursor, has_more))
 }
 
-fn merge_stream_patch(stream_file: &Path, messages: &mut [Value]) {
-    let Ok(Some(bytes)) = files::read(stream_file, log::MAX_BYTES) else {
-        return;
+fn merge_stream_patch(stream_file: &Path, messages: &mut [Value]) -> bool {
+    let bytes = match files::read(stream_file, log::MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
     let Ok(sidecar) = serde_json::from_slice::<Value>(&bytes) else {
-        return;
+        return true;
     };
     if sidecar["version"].as_f64() != Some(1.0) {
-        return;
+        return true;
     }
     let Some(message_id) = sidecar["messageId"].as_str().filter(|s| !s.is_empty()) else {
-        return;
+        return true;
     };
     let Some(patch) = sidecar["patch"].as_object() else {
-        return;
+        return true;
     };
     if let Some(target) = messages
         .iter_mut()
@@ -616,6 +646,7 @@ fn merge_stream_patch(stream_file: &Path, messages: &mut [Value]) {
             obj.insert(k.clone(), v.clone());
         }
     }
+    true
 }
 
 impl ConversationStore {
@@ -872,13 +903,19 @@ impl ConversationStore {
         Ok(meta)
     }
 
-    fn read_full_window_messages(&self, id: &str) -> Result<Vec<Value>, StoreError> {
+    fn read_full_window_messages(
+        &self,
+        id: &str,
+    ) -> Result<IndexedConversationHistory, StoreError> {
         let mut messages = decode_jsonl_messages(&self.directory.join(format!("{id}.jsonl")))?;
-        merge_stream_patch(
+        let read_complete = merge_stream_patch(
             &self.directory.join(format!("{id}.stream.json")),
             &mut messages,
         );
-        Ok(messages)
+        Ok(IndexedConversationHistory {
+            messages,
+            read_complete,
+        })
     }
 
     /// Share one validated index across a read-only list projection. Read each
@@ -886,11 +923,7 @@ impl ConversationStore {
     pub fn indexed_full_message_reader(
         &self,
     ) -> impl Fn(&str) -> Result<Option<Vec<Value>>, StoreError> + '_ {
-        let known = self.read_index_rows().map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| row["id"].as_str().map(str::to_owned))
-                .collect::<HashSet<_>>()
-        });
+        let known = self.full_history_index();
         move |id: &str| {
             if !valid_id(id, false) {
                 return Err(StoreError::InvalidInput);
@@ -898,10 +931,38 @@ impl ConversationStore {
             known
                 .as_ref()
                 .map_err(|error| *error)?
-                .contains(id)
-                .then(|| self.read_full_window_messages(id))
-                .transpose()
+                .read(self, id)
+                .map(|history| history.map(|h| h.messages))
         }
+    }
+
+    pub fn full_history_index(&self) -> Result<ConversationHistoryIndex, StoreError> {
+        self.read_index_rows()
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect::<HashSet<_>>()
+            })
+            .map(ConversationHistoryIndex)
+    }
+
+    /// Version every input used by the indexed full-history reader and its
+    /// committed-history fallback. The index is observed once per catalog pass.
+    pub fn history_index_revision(&self) -> Result<crate::SourceRevision, StoreError> {
+        crate::SourceRevision::read(&self.directory.join("index.jsonl"))
+    }
+
+    pub fn history_body_revision(
+        &self,
+        id: &str,
+    ) -> Result<[crate::SourceRevision; 2], StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok([
+            crate::SourceRevision::read(&self.directory.join(format!("{id}.jsonl")))?,
+            crate::SourceRevision::read(&self.directory.join(format!("{id}.stream.json")))?,
+        ])
     }
 
     pub fn read_conversation_window(
@@ -923,7 +984,7 @@ impl ConversationStore {
         let stream_path = self.directory.join(format!("{id}.stream.json"));
 
         if full {
-            let messages = self.read_full_window_messages(id)?;
+            let messages = self.read_full_window_messages(id)?.messages;
             return Ok(Some(json!({
                 "meta": meta,
                 "window": messages,

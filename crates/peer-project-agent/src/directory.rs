@@ -3,6 +3,9 @@
 //! Matches `packages/protocol/src/project.ts`, `packages/runtime-node/src/project-agent/bot-directory.mjs`,
 //! and `packages/runtime-node/src/project-agent/attention.mjs` (ADR 84, ADR 100).
 
+mod search;
+pub(crate) use search::DirectorySearch;
+
 use crate::{
     BotProfile, BotProfileStore, FollowUpProjection, InputQueue, ProjectError, ProjectRegistry,
     QueuedInputMeta, atomic_write, cards, is_valid_workspace_id, now_iso, parse_iso_ms,
@@ -862,6 +865,14 @@ pub struct BotDetail {
     pub profile: BotProfile,
 }
 
+fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| is_visible_bot_message(m) && message_kind(m) != "agent_activity")
+        .map(project_bot_list_message)
+}
+
 pub struct BotDirectory {
     data_home: PathBuf,
     profiles: BotProfileStore,
@@ -969,12 +980,25 @@ impl BotDirectory {
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
         now_ms: i64,
     ) -> BotRowProjection {
+        let last_msg = last_summary_message(messages);
+        self.project_row_with_preview(
+            profile,
+            messages,
+            last_msg.as_ref(),
+            sessions_by_workspace,
+            now_ms,
+        )
+    }
+
+    fn project_row_with_preview(
+        &self,
+        profile: BotProfile,
+        messages: &[Value],
+        last_msg: Option<&BotListMessage>,
+        sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
+        now_ms: i64,
+    ) -> BotRowProjection {
         let workspace_id = profile.workspace_id.clone();
-        let last_msg = messages
-            .iter()
-            .rev()
-            .find(|m| is_visible_bot_message(m) && message_kind(m) != "agent_activity")
-            .map(project_bot_list_message);
         let sessions = sessions_by_workspace
             .get(&workspace_id)
             .map(Vec::as_slice)
@@ -1018,13 +1042,8 @@ impl BotDirectory {
             now_ms,
         );
         let cursor = self.read_cursor(&workspace_id);
-        let item = project_bot_list_item(
-            profile,
-            last_msg.as_ref(),
-            sessions,
-            &attention,
-            cursor.as_deref(),
-        );
+        let item =
+            project_bot_list_item(profile, last_msg, sessions, &attention, cursor.as_deref());
         let titles = sessions
             .iter()
             .filter(|s| !s.title.is_empty())

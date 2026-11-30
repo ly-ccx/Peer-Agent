@@ -6,10 +6,8 @@
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     AvatarPartsPatch, BOT_AVATAR_COLORS, BOT_AVATAR_HEADS, BOT_AVATAR_NECKS, BOT_AVATAR_SHAPES,
-    BotDirectory, BotProfileStore, ConversationSearchDocument, ConversationSearchHit,
-    ConversationSearchIndex, MemoryStore, ProjectError, ProjectRegistry, SessionSupervisor,
-    clean_display_name, collect_conversation_search_documents, is_effective_memory,
-    is_valid_workspace_id, now_iso, parse_iso_ms,
+    BotDirectory, BotProfileStore, ProjectRegistry, bot_search::read_all_goal_plans,
+    clean_display_name, is_valid_workspace_id, now_iso,
 };
 use peer_protocol::LocalAccessLevel;
 use peer_store::{
@@ -567,38 +565,6 @@ fn read_workspace_access_policy(data_home: &Path, workspace_id: &str) -> Value {
     }
 }
 
-fn read_all_goal_plans(data_home: &Path) -> Vec<Value> {
-    let dir = data_home.join("goal-plans");
-    let index_path = dir.join("index.jsonl");
-    let Ok(raw_index) = fs::read_to_string(&index_path) else {
-        return Vec::new();
-    };
-    let mut plans = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for line in raw_index.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(plan_id) = row["planId"].as_str().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if !seen_ids.insert(plan_id.to_owned()) {
-            continue;
-        }
-        let detail_path = dir.join(format!("{plan_id}.json"));
-        let hydrated = fs::read_to_string(&detail_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(|v| v.is_object());
-        plans.push(hydrated.unwrap_or(row));
-    }
-    plans
-}
-
 fn active_plan_for_conversation<'a>(plans: &'a [Value], conv_id: &str) -> Option<&'a Value> {
     plans
         .iter()
@@ -1143,54 +1109,6 @@ pub fn handle_bot_list_history(ctx: &ServerContext, params_val: Value) -> Result
     }))
 }
 
-#[derive(Default)]
-pub(crate) struct BotSearchIndex {
-    indexed: Option<(Vec<ConversationSearchDocument>, ConversationSearchIndex)>,
-}
-
-impl BotSearchIndex {
-    fn search(
-        &mut self,
-        docs: Vec<ConversationSearchDocument>,
-        query: &str,
-        workspace_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<ConversationSearchHit>, ProjectError> {
-        if let Some((previous, index)) = &self.indexed
-            && *previous == docs
-        {
-            return index.search(query, workspace_id, None, limit);
-        }
-        // Compare the newly projected corpus on every request so updates,
-        // deletions and expired memories take effect before any cached lookup.
-        let index = ConversationSearchIndex::open_in_memory()?;
-        index.rebuild(&docs)?;
-        let hits = index.search(query, workspace_id, None, limit)?;
-        let bytes = std::mem::size_of_val(docs.as_slice())
-            + docs
-                .iter()
-                .map(|doc| {
-                    [
-                        doc.id.as_str(),
-                        &doc.kind,
-                        &doc.workspace_id,
-                        &doc.title,
-                        &doc.text,
-                        &doc.updated_at,
-                        doc.message_id.as_deref().unwrap_or_default(),
-                        doc.session_id.as_deref().unwrap_or_default(),
-                        doc.memory_id.as_deref().unwrap_or_default(),
-                    ]
-                    .iter()
-                    .map(|field| field.len())
-                    .sum::<usize>()
-                })
-                .sum::<usize>();
-        self.indexed = (bytes <= 16 * 1024 * 1024).then_some((docs, index));
-        Ok(hits)
-    }
-}
-
 pub fn handle_bot_search(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let query = params_val
         .get("query")
@@ -1206,64 +1124,11 @@ pub fn handle_bot_search(ctx: &ServerContext, params_val: Value) -> Result<Value
         .map(|n| n as usize)
         .unwrap_or(50);
 
-    let data_home = &ctx.config.data_home;
-    let supervisor = SessionSupervisor::new(data_home, None);
-    let sessions_by_ws = supervisor.list_all_bot_sessions();
-    let mut msg_storage: Vec<(String, Value)> = Vec::new();
-    let rows = BotDirectory::new(data_home).project_rows_with_history(
-        &sessions_by_ws,
-        |ws_id, messages| {
-            msg_storage.extend(
-                messages
-                    .into_iter()
-                    .map(|message| (ws_id.to_owned(), message)),
-            );
-        },
-    );
-    let (items, catalog) = BotDirectory::filter_projected_rows(rows, Some(query), false);
-    let bots: Vec<Value> = catalog
-        .into_iter()
-        .filter_map(|item| serde_json::to_value(item).ok())
-        .collect();
-
-    let msg_refs: Vec<(&str, &Value)> =
-        msg_storage.iter().map(|(ws, m)| (ws.as_str(), m)).collect();
-
-    let mut tasks: Vec<Value> = Vec::new();
-    for plan in read_all_goal_plans(data_home) {
-        let origin = &plan["delegationOrigin"];
-        let Some(ws_id) = origin["workspaceId"].as_str().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(session_id) = origin["sessionId"].as_str().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let title = plan["title"].as_str().map(str::trim).unwrap_or("");
-        if title.is_empty() {
-            continue;
-        }
-        tasks.push(json!({
-            "workspaceId": ws_id,
-            "sessionId": session_id,
-            "title": title,
-            "updatedAt": plan["updatedAt"].as_str().unwrap_or(""),
-        }));
-    }
-
-    let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-    let memories: Vec<_> = MemoryStore::new(data_home)
-        .visible_search_items(workspace_id)
-        .into_iter()
-        .filter(|m| is_effective_memory(m, now_ms))
-        .collect();
-
-    let docs = collect_conversation_search_documents(&bots, &msg_refs, &tasks, &memories);
-    let hits = ctx
+    let (items, hits) = ctx
         .bot_search
         .lock()
         .unwrap_or_else(|lock| lock.into_inner())
-        .search(docs, query, workspace_id, limit)
-        .unwrap_or_default();
+        .search(query, workspace_id, limit);
 
     Ok(json!({ "ok": true, "items": items, "hits": hits }))
 }
@@ -1282,39 +1147,6 @@ mod tests {
         assert_eq!(
             encode_base64(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
             "iVBORw0KGgo="
-        );
-    }
-
-    #[test]
-    fn bot_search_reuses_equal_documents_and_removes_retired_hits() {
-        let mut search = BotSearchIndex::default();
-        let bots = [json!({
-            "workspaceId": "project",
-            "profile": { "displayName": "Build Assistant" },
-            "preview": "old report",
-        })];
-        let mut docs = collect_conversation_search_documents(&bots, &[], &[], &[]);
-        assert_eq!(
-            search
-                .search(docs.clone(), "report", None, 1)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            search
-                .search(docs.clone(), "assistant", None, 1)
-                .unwrap()
-                .len(),
-            1
-        );
-        docs[0].text = "current notes".into();
-        assert!(search.search(docs, "report", None, 1).unwrap().is_empty());
-        assert!(
-            search
-                .search(Vec::new(), "assistant", None, 1)
-                .unwrap()
-                .is_empty()
         );
     }
 }

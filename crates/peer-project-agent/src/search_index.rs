@@ -8,9 +8,10 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
+    sync::Arc,
 };
 
 const DEFAULT_LIMIT: usize = 50;
@@ -190,12 +191,209 @@ fn like_pattern(term: &str) -> String {
     format!("%{escaped}%")
 }
 
+fn indexable(doc: &ConversationSearchDocument) -> bool {
+    !doc.id.trim().is_empty() && valid_kind(&doc.kind)
+}
+
+fn sql_error(error: rusqlite::Error) -> ProjectError {
+    ProjectError::new("SQLITE_ERROR", error.to_string())
+}
+
+/// An immutable, last-wins view of one source. Sharing its Arc certifies that
+/// source verification did not produce a new revision.
+pub(crate) struct SearchPartition {
+    docs: BTreeMap<String, ConversationSearchDocument>,
+    bytes: usize,
+}
+
+impl SearchPartition {
+    pub(crate) fn new(docs: Vec<ConversationSearchDocument>) -> Arc<Self> {
+        let docs: BTreeMap<_, _> = docs
+            .into_iter()
+            .filter(indexable)
+            .map(|doc| (doc.id.trim().to_owned(), doc))
+            .collect();
+        let bytes = 256
+            + docs
+                .iter()
+                .map(|(id, doc)| {
+                    // Include the B-tree entries, SQLite's document copy and an
+                    // allowance for the FTS token pages.
+                    512 + id.len()
+                        + 4 * (doc.id.len()
+                            + doc.kind.len()
+                            + doc.workspace_id.len()
+                            + doc.title.len()
+                            + doc.text.len()
+                            + doc.updated_at.len()
+                            + doc.message_id.as_deref().unwrap_or_default().len()
+                            + doc.session_id.as_deref().unwrap_or_default().len()
+                            + doc.memory_id.as_deref().unwrap_or_default().len())
+                })
+                .sum::<usize>();
+        Arc::new(Self { docs, bytes })
+    }
+
+    pub(crate) fn workspace_id(&self) -> Option<&str> {
+        self.docs
+            .values()
+            .next()
+            .map(|doc| doc.workspace_id.as_str())
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+type Partitions = Vec<(String, Arc<SearchPartition>)>;
+
+#[derive(Default)]
+pub(crate) struct PartitionedSearchIndex {
+    indexed: Option<(Partitions, ConversationSearchIndex)>,
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
+    #[cfg(test)]
+    pub(crate) last_delta: (usize, usize),
+}
+
+impl PartitionedSearchIndex {
+    pub(crate) fn search(
+        &mut self,
+        parts: Partitions,
+        query: &str,
+        workspace: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ConversationSearchHit>, ProjectError> {
+        const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+        let previous = self.indexed.take();
+        let index = match previous {
+            Some((old, index)) => {
+                // Comparing source identities is the only corpus work on a warm query.
+                if old.len() == parts.len()
+                    && old.iter().zip(&parts).all(|((old_key, old), (key, part))| {
+                        old_key == key && Arc::ptr_eq(old, part)
+                    })
+                {
+                    self.indexed = Some((old, index));
+                    return self
+                        .indexed
+                        .as_ref()
+                        .expect("restored index")
+                        .1
+                        .search(query, workspace, None, limit);
+                }
+                if self.update(&index, &old, &parts)? {
+                    index
+                } else {
+                    self.rebuild(&parts)?
+                }
+            }
+            None => self.rebuild(&parts)?,
+        };
+        let hits = index.search(query, workspace, None, limit)?;
+        if parts.iter().map(|(_, part)| part.bytes).sum::<usize>() <= MAX_INDEX_BYTES
+            && index
+                .sqlite_bytes()
+                .is_ok_and(|bytes| bytes <= MAX_INDEX_BYTES)
+        {
+            self.indexed = Some((parts, index));
+        }
+        Ok(hits)
+    }
+
+    fn rebuild(&mut self, parts: &Partitions) -> Result<ConversationSearchIndex, ProjectError> {
+        let index = ConversationSearchIndex::open_in_memory()?;
+        index.rebuild_from(parts.iter().flat_map(|(_, part)| part.docs.values()))?;
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+        Ok(index)
+    }
+
+    fn update(
+        &mut self,
+        index: &ConversationSearchIndex,
+        old: &Partitions,
+        new: &Partitions,
+    ) -> Result<bool, ProjectError> {
+        let old_by_key: HashMap<_, _> = old.iter().map(|(key, part)| (key, part)).collect();
+        let new_by_key: HashMap<_, _> = new.iter().map(|(key, part)| (key, part)).collect();
+        // Last-wins depends on relative order when an ID can occur in several
+        // partitions. A reorder of existing sources is uncommon and rebuilds.
+        if !old
+            .iter()
+            .filter(|(key, _)| new_by_key.contains_key(key))
+            .map(|(key, _)| key)
+            .eq(new
+                .iter()
+                .filter(|(key, _)| old_by_key.contains_key(key))
+                .map(|(key, _)| key))
+        {
+            return Ok(false);
+        }
+        let mut candidates = HashSet::new();
+        for (key, part) in old {
+            match new_by_key.get(key) {
+                Some(next) if Arc::ptr_eq(part, next) => {}
+                Some(next) => {
+                    candidates.extend(part.docs.iter().filter_map(|(id, doc)| {
+                        (next.docs.get(id) != Some(doc)).then_some(id.as_str())
+                    }));
+                    candidates.extend(
+                        next.docs
+                            .keys()
+                            .filter_map(|id| (!part.docs.contains_key(id)).then_some(id.as_str())),
+                    );
+                }
+                None => candidates.extend(part.docs.keys().map(String::as_str)),
+            }
+        }
+        for (key, part) in new {
+            if !old_by_key.contains_key(key) {
+                candidates.extend(part.docs.keys().map(String::as_str));
+            }
+        }
+
+        let total = new
+            .iter()
+            .map(|(_, part)| part.docs.len())
+            .sum::<usize>()
+            .max(old.iter().map(|(_, part)| part.docs.len()).sum());
+        if candidates.len() > (total * 3 / 10).max(1) {
+            return Ok(false);
+        }
+        let mut removed = Vec::new();
+        let mut upserted = Vec::new();
+        for id in candidates {
+            let before = old.iter().rev().find_map(|(_, part)| part.docs.get(id));
+            let after = new.iter().rev().find_map(|(_, part)| part.docs.get(id));
+            if before != after {
+                match after {
+                    Some(doc) => upserted.push(doc),
+                    None => removed.push(id),
+                }
+            }
+        }
+        if !removed.is_empty() || !upserted.is_empty() {
+            index.apply_delta(removed.iter().copied(), upserted.iter().copied())?;
+        }
+        #[cfg(test)]
+        {
+            self.last_delta = (removed.len(), upserted.len());
+        }
+        Ok(true)
+    }
+}
+
 pub struct ConversationSearchIndex {
     conn: Connection,
+    paired_rowids: bool,
 }
 
 impl ConversationSearchIndex {
-    fn init(conn: Connection) -> Result<Self, ProjectError> {
+    fn init(conn: Connection, paired_rowids: bool) -> Result<Self, ProjectError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
@@ -214,7 +412,10 @@ impl ConversationSearchIndex {
                USING fts5(id UNINDEXED, title, body, tokenize='trigram');",
         )
         .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            paired_rowids,
+        })
     }
 
     pub fn open(file: &Path) -> Result<Self, ProjectError> {
@@ -223,13 +424,13 @@ impl ConversationSearchIndex {
         }
         let conn =
             Connection::open(file).map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Self::init(conn)
+        Self::init(conn, false)
     }
 
     pub fn open_in_memory() -> Result<Self, ProjectError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Self::init(conn)
+        Self::init(conn, true)
     }
 
     pub fn size(&self) -> Result<usize, ProjectError> {
@@ -240,25 +441,113 @@ impl ConversationSearchIndex {
         Ok(n as usize)
     }
 
+    fn sqlite_bytes(&self) -> Result<usize, ProjectError> {
+        let pages: usize = self
+            .conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .map_err(sql_error)?;
+        let page_size: usize = self
+            .conn
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .map_err(sql_error)?;
+        Ok(pages.saturating_mul(page_size))
+    }
+
     pub fn upsert(&self, doc: &ConversationSearchDocument) -> Result<bool, ProjectError> {
-        let id = doc.id.trim();
-        if id.is_empty() || !valid_kind(&doc.kind) {
+        if !indexable(doc) {
             return Ok(false);
         }
-        self.conn
-            .execute(
-                "INSERT INTO search_doc(id, kind, workspace_id, title, body, message_id, session_id, memory_id, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                   kind = excluded.kind,
-                   workspace_id = excluded.workspace_id,
-                   title = excluded.title,
-                   body = excluded.body,
-                   message_id = excluded.message_id,
-                   session_id = excluded.session_id,
-                   memory_id = excluded.memory_id,
-                   updated_at = excluded.updated_at",
-                params![
+        self.apply_delta(std::iter::empty(), [doc])?;
+        Ok(true)
+    }
+
+    pub fn remove(&self, id: &str) -> Result<bool, ProjectError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        self.remove_tokens(&tx, id)?;
+        let n = tx
+            .execute("DELETE FROM search_doc WHERE id = ?1", [id])
+            .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(n > 0)
+    }
+
+    fn remove_tokens(&self, conn: &Connection, id: &str) -> Result<(), ProjectError> {
+        // The disposable index uses the same rowid in both normal-content
+        // tables. Older disk indexes can have independently assigned rowids.
+        let sql = if self.paired_rowids {
+            "DELETE FROM search_fts WHERE rowid = (SELECT rowid FROM search_doc WHERE id = ?1)"
+        } else {
+            "DELETE FROM search_fts WHERE id = ?1"
+        };
+        conn.prepare_cached(sql)
+            .map_err(sql_error)?
+            .execute([id])
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    pub fn apply_delta<'a>(
+        &self,
+        removed: impl IntoIterator<Item = &'a str>,
+        upserted: impl IntoIterator<Item = &'a ConversationSearchDocument>,
+    ) -> Result<(), ProjectError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        {
+            let mut delete = tx
+                .prepare_cached("DELETE FROM search_doc WHERE id = ?1")
+                .map_err(sql_error)?;
+            for id in removed {
+                self.remove_tokens(&tx, id)?;
+                delete.execute([id]).map_err(sql_error)?;
+            }
+            self.write_documents(&tx, upserted.into_iter().filter(|doc| indexable(doc)), true)?;
+        }
+        tx.commit().map_err(sql_error)
+    }
+
+    pub fn rebuild(&self, docs: &[ConversationSearchDocument]) -> Result<(), ProjectError> {
+        self.rebuild_from(docs.iter())
+    }
+
+    fn rebuild_from<'a>(
+        &self,
+        docs: impl DoubleEndedIterator<Item = &'a ConversationSearchDocument>,
+    ) -> Result<(), ProjectError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        tx.execute_batch("DELETE FROM search_doc; DELETE FROM search_fts;")
+            .map_err(sql_error)?;
+        let mut seen = HashSet::new();
+        let unique = docs
+            .rev()
+            .filter(|doc| indexable(doc) && seen.insert(doc.id.trim()));
+        self.write_documents(&tx, unique, false)?;
+        tx.commit().map_err(sql_error)
+    }
+
+    fn write_documents<'a>(
+        &self,
+        conn: &Connection,
+        docs: impl Iterator<Item = &'a ConversationSearchDocument>,
+        replace: bool,
+    ) -> Result<(), ProjectError> {
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO search_doc(id, kind, workspace_id, title, body, message_id, session_id, memory_id, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+        ).map_err(sql_error)?;
+        let mut delete = conn
+            .prepare_cached("DELETE FROM search_doc WHERE id = ?1")
+            .map_err(sql_error)?;
+        let mut insert_fts = conn
+            .prepare_cached("INSERT INTO search_fts(rowid, id, title, body) VALUES(?1, ?2, ?3, ?4)")
+            .map_err(sql_error)?;
+        for doc in docs {
+            let id = doc.id.trim();
+            if replace {
+                self.remove_tokens(conn, id)?;
+                delete.execute([id]).map_err(sql_error)?;
+            }
+            insert
+                .execute(params![
                     id,
                     doc.kind,
                     doc.workspace_id,
@@ -268,88 +557,18 @@ impl ConversationSearchIndex {
                     doc.session_id,
                     doc.memory_id,
                     doc.updated_at,
-                ],
-            )
-            .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        self.conn
-            .execute("DELETE FROM search_fts WHERE id = ?1", params![id])
-            .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        self.conn
-            .execute(
-                "INSERT INTO search_fts(id, title, body) VALUES(?1, ?2, ?3)",
-                params![id, doc.title, doc.text],
-            )
-            .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Ok(true)
-    }
-
-    pub fn remove(&self, id: &str) -> Result<bool, ProjectError> {
-        let n = self
-            .conn
-            .execute("DELETE FROM search_doc WHERE id = ?1", params![id])
-            .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        self.conn
-            .execute("DELETE FROM search_fts WHERE id = ?1", params![id])
-            .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Ok(n > 0)
-    }
-
-    pub fn rebuild(&self, docs: &[ConversationSearchDocument]) -> Result<(), ProjectError> {
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE; DELETE FROM search_doc; DELETE FROM search_fts;")
-            .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        let res = (|| -> Result<(), ProjectError> {
-            let mut ins_doc = self
-                .conn
-                .prepare(
-                    "INSERT INTO search_doc(id, kind, workspace_id, title, body, message_id, session_id, memory_id, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(id) DO UPDATE SET
-                       kind = excluded.kind, workspace_id = excluded.workspace_id,
-                       title = excluded.title, body = excluded.body,
-                       message_id = excluded.message_id, session_id = excluded.session_id,
-                       memory_id = excluded.memory_id, updated_at = excluded.updated_at",
-                )
-                .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-            let mut ins_fts = self
-                .conn
-                .prepare("INSERT INTO search_fts(id, title, body) VALUES(?1, ?2, ?3)")
-                .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-            let mut seen = HashSet::new();
-            for doc in docs.iter().rev() {
-                let id = doc.id.trim();
-                if id.is_empty() || !valid_kind(&doc.kind) || !seen.insert(id.to_owned()) {
-                    continue;
-                }
-                ins_doc
-                    .execute(params![
-                        id,
-                        doc.kind,
-                        doc.workspace_id,
-                        doc.title,
-                        doc.text,
-                        doc.message_id,
-                        doc.session_id,
-                        doc.memory_id,
-                        doc.updated_at,
-                    ])
-                    .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-                ins_fts
-                    .execute(params![id, doc.title, doc.text])
-                    .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => self
-                .conn
-                .execute_batch("COMMIT;")
-                .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string())),
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
+                ])
+                .map_err(sql_error)?;
+            insert_fts
+                .execute(params![
+                    self.paired_rowids.then(|| conn.last_insert_rowid()),
+                    id,
+                    doc.title,
+                    doc.text,
+                ])
+                .map_err(sql_error)?;
         }
+        Ok(())
     }
 
     pub fn sync(&self, docs: &[ConversationSearchDocument]) -> Result<(), ProjectError> {
@@ -465,6 +684,71 @@ mod tests {
     use super::*;
     use crate::memory::MemoryItem;
     use serde_json::json;
+
+    #[test]
+    fn delta_rolls_back_both_tables_and_respects_cross_partition_last_wins() {
+        let doc = |id: &str, text: &str| ConversationSearchDocument {
+            id: id.into(),
+            title: text.into(),
+            text: text.into(),
+            kind: "memory".into(),
+            workspace_id: "ws".into(),
+            message_id: None,
+            session_id: None,
+            memory_id: Some(id.into()),
+            updated_at: String::new(),
+        };
+        let index = ConversationSearchIndex::open_in_memory().unwrap();
+        let retained = doc("retained", "retained old token");
+        let removed = doc("removed", "deletable token");
+        index.rebuild(&[retained.clone(), removed.clone()]).unwrap();
+        index
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_update BEFORE INSERT ON search_doc WHEN new.title = 'error'
+             BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+            )
+            .unwrap();
+        assert!(
+            index
+                .apply_delta(["removed"], [&doc("retained", "error")])
+                .is_err()
+        );
+        assert_eq!(
+            index.search("old token", None, None, 50).unwrap(),
+            [retained]
+        );
+        assert_eq!(
+            index.search("deletable", None, None, 50).unwrap(),
+            [removed]
+        );
+
+        let earlier = doc("duplicate", "source fallback");
+        let later = doc("duplicate", "winning source");
+        let background = SearchPartition::new(
+            (0..20)
+                .map(|i| doc(&format!("background-{i}"), "ordinary"))
+                .collect(),
+        );
+        let first = SearchPartition::new(vec![earlier.clone()]);
+        let last = SearchPartition::new(vec![later.clone()]);
+        let mut overlay = PartitionedSearchIndex::default();
+        let prefix = || {
+            vec![
+                ("background".into(), Arc::clone(&background)),
+                ("first".into(), Arc::clone(&first)),
+            ]
+        };
+        let mut both = prefix();
+        both.push(("last".into(), last));
+        assert_eq!(overlay.search(both, "source", None, 50).unwrap(), [later]);
+        assert_eq!(
+            overlay.search(prefix(), "source", None, 50).unwrap(),
+            [earlier]
+        );
+        assert_eq!(overlay.last_delta, (0, 1));
+        assert_eq!(overlay.rebuilds, 1);
+    }
 
     #[test]
     fn incremental_sync_matches_rebuild_and_handles_cjk_ranking() {

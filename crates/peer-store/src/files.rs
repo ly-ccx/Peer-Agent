@@ -90,3 +90,56 @@ pub(crate) fn fingerprint(versions: &[Option<FileIdentity>]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
+
+/// Observation for disposable caches. Symlinks use the caller's uncached reader.
+/// Missing sources are versioned too, so creation invalidates cached projections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRevision(Option<(FileIdentity, Option<[u8; 32]>)>);
+
+impl SourceRevision {
+    pub fn read(path: &Path) -> Result<Self, StoreError> {
+        let before = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => from_metadata(&meta),
+            Ok(_) => return Err(StoreError::ReadFailed),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self(None)),
+            Err(_) => return Err(StoreError::ReadFailed),
+        };
+        // Hash small sources defensively. On Windows the portable metadata
+        // identity uses creation time, which can be inherited on replacement.
+        // Coarse Unix times also cannot prove freshness.
+        let mut digest = None;
+        if before.size <= 4096
+            || !cfg!(unix)
+            || (before.modified_ns % 1_000_000_000 == 0 && before.changed_ns % 1_000_000_000 == 0)
+        {
+            use sha2::{Digest, Sha256};
+            const MAX_VERIFICATION_BYTES: u64 = 32 * 1024 * 1024;
+            if before.size > MAX_VERIFICATION_BYTES {
+                return Err(StoreError::HistoryLimit);
+            }
+            let file = File::open(path).map_err(|_| StoreError::ReadFailed)?;
+            if from_metadata(&file.metadata().map_err(|_| StoreError::ReadFailed)?) != before {
+                return Err(StoreError::VersionChanged);
+            }
+            let mut hash = Sha256::new();
+            let size = std::io::copy(&mut file.take(MAX_VERIFICATION_BYTES + 1), &mut hash)
+                .map_err(|_| StoreError::ReadFailed)?;
+            if size != before.size
+                || from_metadata(&fs::symlink_metadata(path).map_err(|_| StoreError::ReadFailed)?)
+                    != before
+            {
+                return Err(StoreError::VersionChanged);
+            }
+            digest = Some(hash.finalize().into());
+        }
+        Ok(Self(Some((before, digest))))
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.as_ref().map_or(0, |(file, _)| file.size)
+    }
+
+    pub fn is_missing(&self) -> bool {
+        self.0.is_none()
+    }
+}

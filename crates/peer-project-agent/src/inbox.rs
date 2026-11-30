@@ -8,14 +8,15 @@
 
 use crate::{ProjectError, atomic_write, is_valid_workspace_id, now_iso, parse_iso_ms};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use peer_store::DirectoryLock;
+use peer_store::{DirectoryLock, SourceRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{Read, Write},
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -24,6 +25,57 @@ pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_ARCHIVE_AFTER_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const UNSCOPED_DIR: &str = "_unscoped";
+const MAX_IDLE_INBOXES: usize = 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingRow<'a> {
+    event_id: &'a str,
+    seq: u64,
+}
+
+fn event_sequence(event: &Value) -> Option<u64> {
+    event["eventId"].as_str().filter(|id| !id.is_empty())?;
+    event["seq"].as_u64().filter(|&seq| seq > 0)
+}
+
+fn scan_pending(mut reader: impl BufRead, cursor: u64) -> io::Result<bool> {
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        let possible = serde_json::from_str::<PendingRow<'_>>(&line)
+            .map_or(true, |row| !row.event_id.is_empty() && row.seq > cursor);
+        // Validate prospective hits with the same JSON semantics as the
+        // batch reader. The fallback accepts escaped strings and last-wins
+        // duplicate JSON keys, which a derived borrowed struct cannot decode.
+        if possible
+            && serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|event| event_sequence(&event))
+                .is_some_and(|seq| seq > cursor)
+        {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
+}
+
+fn pending_in_file(file: File, cursor: u64, known_utf8: bool) -> io::Result<bool> {
+    let mut reader = BufReader::new(file);
+    if !scan_pending(&mut reader, cursor)? {
+        return Ok(false);
+    }
+    if !known_utf8 {
+        // The batch reader rejects an invalid UTF-8 file as a whole. Stop
+        // parsing events at the first hit, but validate the remaining bytes
+        // of a new file version before reporting a batch that cannot be read.
+        let mut line = String::new();
+        while reader.read_line(&mut line)? != 0 {
+            line.clear();
+        }
+    }
+    Ok(true)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +195,7 @@ pub struct ProjectInbox {
     merge_window_ms: i64,
     max_bytes: u64,
     archive_after_ms: i64,
+    idle_inboxes: Mutex<HashMap<PathBuf, (SourceRevision, u64)>>,
 }
 
 impl ProjectInbox {
@@ -152,6 +205,7 @@ impl ProjectInbox {
             merge_window_ms: DEFAULT_MERGE_WINDOW_MS,
             max_bytes: DEFAULT_MAX_BYTES,
             archive_after_ms: DEFAULT_ARCHIVE_AFTER_MS,
+            idle_inboxes: Mutex::default(),
         }
     }
 
@@ -166,6 +220,7 @@ impl ProjectInbox {
             merge_window_ms: merge_window_ms.max(0),
             max_bytes: max_bytes.max(1),
             archive_after_ms: archive_after_ms.max(0),
+            idle_inboxes: Mutex::default(),
         }
     }
 
@@ -199,9 +254,7 @@ impl ProjectInbox {
             let Ok(ev) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if ev["eventId"].as_str().is_some_and(|s| !s.is_empty())
-                && ev["seq"].as_u64().is_some_and(|n| n > 0)
-            {
+            if event_sequence(&ev).is_some() {
                 events.push(ev);
             }
         }
@@ -614,9 +667,53 @@ impl ProjectInbox {
 
     pub fn has_pending(&self, workspace_id: &str) -> bool {
         let cursor = self.read_cursor(workspace_id).seq;
-        self.read_events(workspace_id)
-            .iter()
-            .any(|ev| ev["seq"].as_u64().unwrap_or(0) > cursor)
+        let path = self.inbox_file(workspace_id);
+        let stamp = SourceRevision::read(&path).ok();
+        let verified_cursor = {
+            let mut idle = self
+                .idle_inboxes
+                .lock()
+                .unwrap_or_else(|lock| lock.into_inner());
+            let cached = idle
+                .get(&path)
+                .filter(|(previous, _)| stamp.as_ref() == Some(previous))
+                .map(|(_, seq)| *seq);
+            if cached.is_none() {
+                idle.remove(&path);
+            }
+            cached
+        };
+        if verified_cursor == Some(cursor) {
+            return false;
+        }
+        let known_utf8 = verified_cursor.is_some();
+        if stamp.as_ref().is_some_and(SourceRevision::is_missing) {
+            return false;
+        }
+        let mut pending =
+            File::open(&path).and_then(|file| pending_in_file(file, cursor, known_utf8));
+        if known_utf8 && matches!(pending, Ok(true)) && SourceRevision::read(&path).ok() != stamp {
+            pending = File::open(&path).and_then(|file| pending_in_file(file, cursor, false));
+        }
+        match pending {
+            Ok(true) => true,
+            Ok(false) => {
+                if let Some(stamp) = stamp
+                    && SourceRevision::read(&path).as_ref() == Ok(&stamp)
+                {
+                    let mut idle = self
+                        .idle_inboxes
+                        .lock()
+                        .unwrap_or_else(|lock| lock.into_inner());
+                    if idle.len() >= MAX_IDLE_INBOXES {
+                        idle.clear();
+                    }
+                    idle.insert(path, (stamp, cursor));
+                }
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Strict read-only diagnostic snapshot matching `project-inbox.mjs#diagnosticSnapshot`,
@@ -743,6 +840,84 @@ fn is_yyyy_mm_dd(s: &str) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn pending_scan_preserves_cursor_and_jsonl_rules_across_file_changes() {
+        let home = tempdir().unwrap();
+        let inbox = ProjectInbox::new(home.path());
+        let ws = "ws-inbox";
+        let path = inbox.inbox_file(ws);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
+        for seq in 1..=100_000 {
+            writeln!(
+                file,
+                r#"{{"eventId":"{seq}","seq":{seq},"ignored":{{"padding":true}}}}"#
+            )
+            .unwrap();
+            if seq == 50_000 {
+                writeln!(file, "{{broken JSON").unwrap();
+            }
+        }
+        file.flush().unwrap();
+        drop(file);
+        let mut cursor = 100_000;
+        let set_cursor =
+            |seq| fs::write(inbox.cursor_file(ws), json!({"seq":seq}).to_string()).unwrap();
+        let assert_matches = |cursor| {
+            let expected = inbox
+                .read_events(ws)
+                .iter()
+                .any(|ev| event_sequence(ev).unwrap() > cursor);
+            assert_eq!(inbox.has_pending(ws), expected);
+            expected
+        };
+        set_cursor(cursor);
+        assert!(!assert_matches(cursor));
+        assert!(inbox.idle_inboxes.lock().unwrap().contains_key(&path));
+        assert!(!inbox.has_pending(ws));
+
+        let mut append = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(append, r#"{{"eventId":"", "seq":100100}}"#).unwrap();
+        writeln!(append, r#"{{"eventId":"old", "seq":999999, "seq":1}}"#).unwrap();
+        writeln!(append, r#"{{"eventId":"r\u006fw", "seq":100001}}"#).unwrap();
+        drop(append);
+        assert!(assert_matches(cursor));
+
+        cursor += 1;
+        set_cursor(cursor);
+        assert!(!assert_matches(cursor));
+        set_cursor(cursor - 1);
+        assert!(inbox.has_pending(ws));
+        set_cursor(cursor);
+
+        // Rotate to a new inode, then rewrite the same-length row in place.
+        atomic_write(&path, br#"{"eventId":"new","seq":100002}"#).unwrap();
+        assert!(assert_matches(cursor));
+        fs::write(&path, br#"{"eventId":"old","seq":100001}"#).unwrap();
+        assert!(!assert_matches(cursor));
+        fs::write(&path, br#"{"eventId":"new","seq":100002}"#).unwrap();
+        assert!(assert_matches(cursor));
+        atomic_write(&path, b"{\"eventId\":\"new\",\"seq\":100002}\n\xff").unwrap();
+        assert!(!assert_matches(cursor));
+        fs::write(&path, b"").unwrap();
+        assert!(!assert_matches(cursor));
+    }
+
+    #[test]
+    fn pending_scan_reads_no_further_after_first_valid_unconsumed_event() {
+        let row = b"{\"eventId\":\"next\",\"seq\":11}\n";
+        let fail = io::repeat(b'!').take(1);
+        // Only the first buffer is needed. A second buffer would return an error.
+        struct NoMoreReads;
+        impl Read for NoMoreReads {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("past event"))
+            }
+        }
+        let source = row.as_slice().chain(fail).chain(NoMoreReads);
+        assert!(scan_pending(BufReader::with_capacity(row.len(), source), 10).unwrap());
+    }
 
     #[test]
     fn inbox_dedup_merge_window_and_gzip_archive_work() {
