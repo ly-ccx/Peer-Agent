@@ -131,5 +131,5 @@ test('workflow runs bootstrap tests before dependency acquisition and bounds the
   for (const job of ['macos', 'ubuntu']) {
     assert.ok(entry.includes(`${job}:\n    needs: [changes, docs-check]`), `${job} must wait for bootstrap tests`);
   }
-  assert.equal([...platform.matchAll(/Install Linux build dependencies\n\s+if: runner.os == 'Linux'\n\s+timeout-minutes: 12\n\s+run: bash scripts\/ci-install-linux-deps\.sh/g)].length, 3);
+  assert.equal([...platform.matchAll(/Install Linux build dependencies\n\s+if: runner.os == 'Linux'\n\s+timeout-minutes: 12\n\s+run: bash scripts\/ci-install-linux-deps\.sh/g)].length, 2);
 });

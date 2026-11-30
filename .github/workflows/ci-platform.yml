@@ -26,10 +26,10 @@ permissions:
   contents: read
 
 jobs:
-  ts-static:
-    if: inputs.ts || inputs.l2
+  desktop-prep:
+    if: inputs.ts || inputs.desktop || inputs.l2
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,41 +41,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-${{ inputs.os }}-ts-build
-          cache-on-failure: false
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        timeout-minutes: 12
-        run: bash scripts/ci-install-linux-deps.sh
-      - run: pnpm build
-      - run: |
-          node --test scripts/check-packaged-main-imports.test.mjs
-          pnpm check:packaged-main
-      - run: pnpm typecheck
-      - run: pnpm architecture:check
-      - run: pnpm ui:check
-      - run: pnpm --filter @peer-agent/desktop ipc:check
-      - name: Save workspace build for parallel tests
-        run: tar -cf "$RUNNER_TEMP/ts-build.tar" apps/*/dist packages/*/dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ci-ts-build-${{ inputs.os }}
-          path: ${{ runner.temp }}/ts-build.tar
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-  desktop-binaries:
-    if: inputs.ts || inputs.desktop || inputs.l2
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
+          # Reuse the previous desktop binary job's warm cache.
           shared-key: ci-${{ inputs.os }}-desktop-binaries
           key: ${{ hashFiles('crates/**', 'capabilities/**', 'packages/protocol/**') }}
           cache-workspace-crates: true
@@ -84,11 +50,35 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 12
         run: bash scripts/ci-install-linux-deps.sh
+      - run: pnpm build
+      - name: Check packaged main imports
+        if: inputs.ts || inputs.l2
+        run: |
+          node --test scripts/check-packaged-main-imports.test.mjs
+          pnpm check:packaged-main
+      - if: inputs.ts || inputs.l2
+        run: pnpm typecheck
+      - if: inputs.ts || inputs.l2
+        run: pnpm architecture:check
+      - if: inputs.ts || inputs.l2
+        run: pnpm ui:check
+      - if: inputs.ts || inputs.l2
+        run: pnpm --filter @peer-agent/desktop ipc:check
       - name: Build release Peer Core and credential fixtures
         run: |
           cargo build --locked --release -p peer-cli --bin peer-native -p peer-credential-helper --bin peer-credential-helper
           cargo build --locked -p peer-credential-helper --example vault-fixture --features test-fixtures
+      - name: Archive the workspace build and native binaries
+        run: |
+          tar -cf "$RUNNER_TEMP/ts-build.tar" apps/*/dist packages/*/dist
           tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper} target/debug/examples/vault-fixture
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-ts-build-${{ inputs.os }}
+          path: ${{ runner.temp }}/ts-build.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
       - uses: actions/upload-artifact@v7
         with:
           name: ci-desktop-binaries-${{ inputs.os }}
@@ -141,7 +131,7 @@ jobs:
 
   js-tests:
     if: inputs.ts || inputs.l2
-    needs: [ts-static, desktop-binaries]
+    needs: desktop-prep
     runs-on: ${{ inputs.os }}
     timeout-minutes: 25
     steps:
@@ -208,7 +198,7 @@ jobs:
 
   desktop-smoke-l1:
     if: inputs.desktop && !inputs.l2
-    needs: [ts-static, desktop-binaries]
+    needs: desktop-prep
     runs-on: ${{ inputs.os }}
     timeout-minutes: 10
     steps:
@@ -224,11 +214,12 @@ jobs:
 
   desktop-e2e-l2:
     if: inputs.l2
-    needs: [ts-static, desktop-binaries]
+    needs: desktop-prep
     runs-on: ${{ inputs.os }}
     timeout-minutes: 16
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.os == 'macos-15' && 2 || 4 }}
       matrix:
         shard: [1, 2, 3, 4]
     steps:

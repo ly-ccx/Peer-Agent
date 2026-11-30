@@ -44,8 +44,8 @@ version: 0.1.8
 让最终组合候选完成一次 L2 发版门禁。使用 `release/**` 源分支的 PR 触发三端验证。CI/烟测基础设施改动、推送到 `PeerAgent/dev/0.1.0`、手动触发的默认 `mode=l2` 和 Nightly 也会启用完整门禁。
 
 - **L0**　在本地做改动范围内的静态与定向测试。构建工作区、release `peer-native` 和 debug `vault-fixture` 后可运行 `pnpm --filter @peer-agent/desktop smoke:bots --l1-smoke`。Linux 使用 `xvfb-run -a`。
-- **L1**　`changes` 按整个 PR 差异分流。纯 Markdown、`skills/**`、`release-notes/**`、`docs/**` 走 `docs-check`。Rust、Cargo、`scripts/native-cli/**` 或协议改动走 `native-verify` 和 `ci-windows-rust`。App、包、脚本、JS 工作区改动走 `ts-static` 和 `js-tests`。Desktop 与其共享 Core（含 `peer-cli` 中的 `peer core --stdio` 启动路径）、包、能力改动再走 `desktop-smoke-l1`。纯 Rust CLI/TUI 改动走 Native 检查。
-- **L2**　macOS 和 Ubuntu 每端的 `desktop-e2e-l2` 并行运行 `pnpm --filter @peer-agent/desktop smoke:bots --l2-shard <index>/4`。第 1 片保留 200-Bot 规模、列表和搜索延迟断言。其余片复用各平台 `desktop-binaries` 的本次构建，继续验证长历史、会话、任务、权限、设置和可访问性。复核 `ci-macos-14`、`ci-ubuntu-latest`、`ci-windows-rust` 和各分片的结果。
+- **L1**　`changes` 按整个 PR 差异分流。纯 Markdown、`skills/**`、`release-notes/**`、`docs/**` 走 `docs-check`。Rust、Cargo、`scripts/native-cli/**` 或协议改动走 `native-verify` 和 `ci-windows-rust`。App、包、脚本、JS 工作区改动走 `desktop-prep` 和 `js-tests`。Desktop 与其共享 Core（含 `peer-cli` 中的 `peer core --stdio` 启动路径）、包、能力改动再走 `desktop-smoke-l1`。纯 Rust CLI/TUI 改动走 Native 检查。
+- **L2**　macOS 和 Ubuntu 的 `desktop-e2e-l2` 分别最多同时运行 2 个和 4 个分片，命令为 `pnpm --filter @peer-agent/desktop smoke:bots --l2-shard <index>/4`。第 1 片保留 200-Bot 规模、列表和搜索延迟断言。各分片复用本次运行中各平台 `desktop-prep` 产出的 JS 和 Peer Core 构建。其余片继续验证长历史、会话、任务、权限、设置和可访问性。复核 `ci-macos-14`、`ci-ubuntu-latest`、`ci-windows-rust` 和各分片的结果。
 - **Nightly**　`ci-nightly.yml` 每日 18:00 UTC（北京时间 02:00）调用 `PeerAgent/dev/0.1.0` 上的 L2。调度文件进入默认分支 `main` 后，GitHub 才会启用定时触发。
 
 定向核验发版源、版本、站点与相关恢复路径。L2 的标准产品回归还包含 `qa:product:capture` 和人工证据审阅。记录未采集项以及尚未通过的检查。候选源码变化后，将验证重新绑定到实际发布提交。
