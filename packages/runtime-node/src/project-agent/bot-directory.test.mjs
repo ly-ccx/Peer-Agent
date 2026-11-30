@@ -31,6 +31,18 @@ test('a torn task transcript does not blank the bot list', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a stored quiet wake does not replace the last public reply in the Bot preview or page', () => {
+  const root = tempRoot();
+  try {
+    const { entry, directory, conversationId, conversationStore } = harness(root);
+    conversationStore.appendMessage(conversationId, { id: 'delivery', role: 'assistant', kind: 'agent_reply', content: 'Delivered result' });
+    conversationStore.appendMessage(conversationId, { id: 'quiet-wake', role: 'assistant', kind: 'agent_reply', content: '**NO_REPLY**.' });
+    assert.equal(directory.list()[0].preview, 'Delivered result');
+    const page = directory.readConversation(entry.workspaceId, { latest: true, limit: 1 });
+    assert.deepEqual(page.messages.map(message => message.id), ['delivery']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('active identity lookup preserves profile gating without reading conversation or task facts', () => {
   const root = tempRoot();
   try {

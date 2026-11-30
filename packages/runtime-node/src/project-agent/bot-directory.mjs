@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-import { projectBotListItem, sortBotList } from '@peer-agent/protocol';
+import { parseQuietReply, projectBotListItem, sortBotList } from '@peer-agent/protocol';
 
 import { pathOf } from '../data-store.mjs';
 import { createBotProfileStore, isBotWorkspaceId } from './bot-profile-store.mjs';
@@ -58,6 +58,7 @@ function messageAt(message) {
 
 export function isVisibleBotMessage(message) {
   const kind = messageKind(message);
+  if (kind === 'agent_reply' && parseQuietReply(messageText(message)).isPureQuiet) return false;
   if (kind === 'agent_activity' && ['verifying', 'verified'].includes(message.agentActivity?.state)) return false;
   if (kind === 'system_card' && Array.isArray(message.cards) && message.cards.length && message.cards.every(card => card?.kind === 'verdict')) return false;
   if (VISIBLE_KINDS.has(kind)) return true;

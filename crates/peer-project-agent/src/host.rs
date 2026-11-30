@@ -17,7 +17,7 @@ use crate::{
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
     get_session_projected, handoff_question_id, is_handoff_conflict, now_iso, parse_iso_ms,
     project_completion_review_for_plan,
-    runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnEndKind},
+    runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnAdmission, TurnEndKind},
     task_result_references,
 };
 use peer_protocol::interactive_result::{
@@ -713,7 +713,11 @@ impl NativeProjectHost {
                 },
                 model,
                 verifier_model,
-                retry_turn.as_deref(),
+                TurnAdmission {
+                    retry_turn: retry_turn.as_deref(),
+                    deferred_user_inputs: &pending[idx + 1..],
+                    ..Default::default()
+                },
                 cancel,
             ))
             .await?;
@@ -1209,7 +1213,7 @@ impl NativeProjectHost {
         if self.inputs.has_pending(workspace_id) || cancel.is_cancelled() {
             return Ok(None);
         }
-        let outcome = Box::pin(self.runner.run_turn_with_preempt(
+        let outcome = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -1223,9 +1227,12 @@ impl NativeProjectHost {
             },
             model,
             verifier_model,
-            retry_turn,
+            TurnAdmission {
+                retry_turn,
+                preempted: Some(&preempted),
+                ..Default::default()
+            },
             &wake_cancel,
-            Some(&preempted),
         ))
         .await?;
         if !self.holds_lease_generation(workspace_id, &epoch) {

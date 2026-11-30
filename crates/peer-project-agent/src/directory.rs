@@ -238,6 +238,15 @@ pub fn is_visible_bot_message(message: &Value) -> bool {
         return false;
     }
     let kind = message_kind(message);
+    if kind == "agent_reply"
+        && let Some(text) = message["content"]
+            .as_str()
+            .or_else(|| message["text"].as_str())
+        && text.contains(crate::quiet_reply::QUIET_REPLY_MARKER)
+        && crate::quiet_reply::parse_quiet_reply(text).is_pure_quiet
+    {
+        return false;
+    }
     if kind == "agent_activity"
         && matches!(
             message["agentActivity"]["state"].as_str(),
@@ -1930,6 +1939,7 @@ mod tests {
                 "meta": { "diagnosticTiming": { "startedAt": "2026-11-19T00:59:58.000Z", "outcome": "error" } },
                 "rounds": [{ "text": "internal tool diagnostic" }] }),
             json!({ "id": "failed-1", "role": "assistant", "kind": "system_card", "turnId": "turn-1", "content": "Disconnected", "createdAt": at }),
+            json!({ "id": "quiet-1", "role": "assistant", "kind": "agent_reply", "content": "**NO_REPLY**.", "createdAt": at }),
         ] {
             host.conversations()
                 .append_message_idempotent(&conversation, &row, at, None)

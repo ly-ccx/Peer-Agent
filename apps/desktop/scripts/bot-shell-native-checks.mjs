@@ -199,6 +199,9 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
   await selectBotByName(page, 'project-001');
   await thread(page).getByText('后台任务已交付，结论在这里。', { exact: true }).waitFor();
   await assertThreadOrder(['重试顺序验证', '正在重新核对。', '后台任务已交付，结论在这里。']);
+  const preview = page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-001' }) });
+  assert.match(await preview.innerText(), /后台任务已交付/);
+  assert.doesNotMatch(await preview.innerText(), /NO_REPLY/);
   assert.equal(await thread(page).locator('.bot-separator').count(), 1);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'ordered-delivery-timestamp.png') });
   await selectBotByName(page, 'project-002');

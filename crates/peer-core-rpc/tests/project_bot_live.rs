@@ -849,8 +849,25 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
         );
         let (requested, first_request) = tokio::sync::oneshot::channel();
         let mock = tokio::spawn(async move {
+            let user_messages = |request: String| {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .filter_map(|message| message["content"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
             let (mut first, _) = listener.accept().await.unwrap();
-            let _ = read_http_request(&mut first).await;
+            let head = user_messages(read_http_request(&mut first).await);
+            assert_eq!(head.last().map(String::as_str), Some("Start a task"));
+            assert!(
+                !head
+                    .iter()
+                    .any(|message| message == "?" || message == "啥情况?")
+            );
             requested.send(()).unwrap();
             if stop {
                 let _ = first.read(&mut [0_u8; 1]).await;
@@ -862,9 +879,16 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
                 ).as_bytes()).await.unwrap();
             }
             drop(first);
-            for reply in ["First follow-up answered", "Second follow-up answered"] {
+            for (input, reply) in [
+                ("?", "First follow-up answered"),
+                ("啥情况?", "Second follow-up answered"),
+            ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let _ = read_http_request(&mut stream).await;
+                let history = user_messages(read_http_request(&mut stream).await);
+                assert_eq!(history.last().map(String::as_str), Some(input));
+                if input == "?" {
+                    assert!(!history.iter().any(|message| message == "啥情况?"));
+                }
                 write_sse_reply(&mut stream, &sse_text_response(reply)).await;
             }
         });

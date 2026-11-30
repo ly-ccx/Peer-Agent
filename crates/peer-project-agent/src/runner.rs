@@ -138,6 +138,13 @@ pub struct RunTurnOptions<'a> {
     pub manual_trial: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct TurnAdmission<'a> {
+    pub retry_turn: Option<&'a str>,
+    pub deferred_user_inputs: &'a [ProjectInput],
+    pub preempted: Option<&'a AtomicBool>,
+}
+
 type ActivityListener = Arc<dyn Fn(ProjectAgentActivity, String) + Send + Sync>;
 
 pub struct ProjectAgentRunner {
@@ -1148,12 +1155,8 @@ fn load_bot_history(
     }
 }
 
-/// If a pending `user_input` was persisted to the conversation log before an earlier
-/// turn's `agent_reply` finished, `live_messages` ends with that later `assistant` reply
-/// rather than the pending user message. Move the already-committed user message to the
-/// tail (preserving 1:1 `committed_message_ids` alignment) so the model directly sees and
-/// responds to the pending input, and providers that forbid assistant-terminated histories
-/// (e.g. Gemini `v1beta`) never reject the request with HTTP 400.
+/// A queued input or an explicit retry may have been committed before newer
+/// conversation facts. End the model request with the input this turn owns.
 fn reposition_committed_user_input_if_present(
     live_messages: &mut Vec<Value>,
     committed_message_ids: &mut Vec<Option<String>>,
@@ -1165,10 +1168,7 @@ fn reposition_committed_user_input_if_present(
     else {
         return false;
     };
-    let has_later_assistant = live_messages[pos + 1..]
-        .iter()
-        .any(|m| m["role"].as_str() == Some("assistant"));
-    if has_later_assistant {
+    if pos + 1 < live_messages.len() {
         let msg = live_messages.remove(pos);
         let id = committed_message_ids.remove(pos);
         live_messages.push(msg);
@@ -2155,7 +2155,7 @@ impl ProjectAgentRunner {
         model: &NativeModel,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
-        self.run_turn_with_verifier(opts, model, None, None, cancel)
+        self.run_turn_with_verifier(opts, model, None, TurnAdmission::default(), cancel)
             .await
     }
 
@@ -2164,29 +2164,14 @@ impl ProjectAgentRunner {
         opts: &RunTurnOptions<'_>,
         model: &NativeModel,
         verifier_model: Option<&NativeModel>,
-        explicit_retry_turn: Option<&str>,
+        admission: TurnAdmission<'_>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
-        self.run_turn_with_preempt(
-            opts,
-            model,
-            verifier_model,
-            explicit_retry_turn,
-            cancel,
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn run_turn_with_preempt(
-        &self,
-        opts: &RunTurnOptions<'_>,
-        model: &NativeModel,
-        verifier_model: Option<&NativeModel>,
-        explicit_retry_turn: Option<&str>,
-        cancel: &CancellationToken,
-        preempted: Option<&AtomicBool>,
-    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let TurnAdmission {
+            retry_turn: explicit_retry_turn,
+            deferred_user_inputs,
+            preempted,
+        } = admission;
         if !opts.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -2301,9 +2286,24 @@ impl ProjectAgentRunner {
                 .write(true)
                 .open(&conv_file);
         }
-        let history_messages =
+        let mut history_messages =
             crate::read_full_conversation_messages(&conv_store, opts.conversation_id)
                 .unwrap_or_default();
+        if !deferred_user_inputs.is_empty() {
+            let deferred_ids: HashSet<_> = deferred_user_inputs
+                .iter()
+                .map(|input| input.input_id.as_str())
+                .collect();
+            // Queue consumption records receipts for the whole batch. Only the
+            // input admitted to this turn belongs to its model and anchor context.
+            history_messages.retain(|message| {
+                message["kind"] != "user_input"
+                    || message["id"]
+                        .as_str()
+                        .and_then(|id| id.strip_prefix("input-"))
+                        .is_none_or(|id| !deferred_ids.contains(id))
+            });
+        }
 
         let mut valid_user_ids = HashSet::new();
         let mut answered_user_ids = HashSet::new();
