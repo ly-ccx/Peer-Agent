@@ -16,6 +16,9 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
   const select = async (mouseUp = true) => {
     // Reading an already-mounted old row still needs explicit history intent;
     // scrollIntoView alone must not masquerade as the user's choice to stop following.
+    // Clicking or typing in the composer leaves it focused. A keyboard
+    // selection belongs to the conversation, where selectionchange is read.
+    await page.locator('.bot-thread').focus();
     await wheelBotConversation(page, -1);
     await scrollToBotMessage(page, reply);
     await body.locator('p').first().scrollIntoViewIfNeeded();

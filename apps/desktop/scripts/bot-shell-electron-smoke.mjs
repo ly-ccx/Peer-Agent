@@ -306,6 +306,11 @@ let observedService = serviceText.replace('function readConversation(payload = {
   }
   globalThis.rcBotShellRecord('reads',{  before: payload.before ?? null, nextCursor: result.nextCursor,
     count: result.messages?.length, firstId: result.messages?.[0]?.id, lastId: result.messages?.at(-1)?.id });`);
+if (args.includes('--chat-details-only')) {
+  observedService = `import { withChatDetailClocks } from ${JSON.stringify(new URL('./bot-shell-chat-detail-checks.mjs', import.meta.url).href)};\n` + observedService.replace(
+    '  const result = page;', '  const result = page; if (payload.processFor && page.messages) page.messages = withChatDetailClocks(page.messages);',
+  );
+}
 if (workSurfaces) observedService = instrumentHistoryReads(observedService);
 const timingSeams = [
   ['function list(payload = {}) {', 'function list(payload = {}) { const rcListStart = performance.now();'],

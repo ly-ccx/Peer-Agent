@@ -6,7 +6,7 @@ const pr = (files, headRef = 'feature/example') => classifyChanges({ event: 'pul
 const none = { l2_full: false, docs_only: false, rust: false, desktop: false, ts: false };
 
 test('documentation takes precedence in application and crate directories', () => {
-  assert.deepEqual(pr(['README.md', 'apps/desktop/README.md', 'crates/peer-cli/notes.md', 'docs/site.html', 'skills/foo/info.json', 'release-notes/v1.md']), {
+  assert.deepEqual(pr(['README.md', 'apps/desktop/README.md', 'crates/peer-cli/notes.md', 'docs/site.html', 'skills/foo/info.json', 'release-notes/v1.md', '.github/actions/ci-node/README.md']), {
     ...none, docs_only: true,
   });
   assert.deepEqual(pr(['docs/site.html', 'crates/peer-cli/src/main.rs']), { ...none, rust: true });

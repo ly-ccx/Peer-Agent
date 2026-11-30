@@ -1,6 +1,7 @@
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { openWorkPanel } from './bot-work-panel-checks.mjs';
 import { chooseModelInPanel } from './bot-model-switch-checks.mjs';
 import { checkEffortStability } from './bot-effort-stability-checks.mjs';
 
@@ -32,8 +33,12 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await until(() => page.locator('.bot-app-menu-menu[data-surface-state="open"]').count(), count => count === 1);
   await composer.click();
   await until(() => page.getByRole('menu').count(), count => count === 0);
+  // The task surface is now a workspace panel. Visit it alongside the drawer's current tabs.
+  await openWorkPanel(page);
+  await page.locator('.bot-work-panel-toggle').click();
+  await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  for (const name of ['概况', '任务', '目标', '记忆', '设置']) {
+  for (const name of ['概况', '目标', '能力', '记忆', '设置']) {
     await page.getByRole('tab', { name, exact: true }).click();
     await page.locator('.bot-drawer-pane').waitFor();
   }
@@ -69,7 +74,10 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.locator(BOT_DETAIL_SURFACE).waitFor();
   await page.getByRole('tab', { name: '设置', exact: true }).click();
   await page.screenshot({ path: path.join(captureDirectory, 'surface-drawer-narrow.png') });
-  assert.equal(await page.locator('.bot-resource-layout').getAttribute('data-resource-focus'), 'resource', 'portalled Bot tabs retain the visible resource area in a compact window');
+  assert.equal(await page.locator(BOT_DETAIL_SURFACE).evaluate(panel => {
+    const { left, right, top, bottom, width } = panel.getBoundingClientRect();
+    return width > 0 && left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+  }), true, 'the compact Bot settings surface remains inside the viewport');
   assert.equal(await page.locator(BOT_DETAIL_SURFACE).isVisible(), true);
   await page.keyboard.press('Escape');
   await until(() => page.locator(BOT_DETAIL_SURFACE).count(), count => count === 0);

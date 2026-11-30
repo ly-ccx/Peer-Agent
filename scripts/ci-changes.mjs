@@ -13,7 +13,7 @@ export function classifyChanges({ event, ref, headRef, mode, files }) {
     || event === 'workflow_dispatch' && mode !== 'l1'
     || event === 'push' && ref === 'refs/heads/PeerAgent/dev/0.1.0'
     || event === 'pull_request' && headRef.startsWith('release/')
-    || files.some(isCi);
+    || files.some(file => !isDocs(file) && isCi(file));
   const docsOnly = files?.length > 0 && files.every(isDocs);
   const manual = event === 'workflow_dispatch';
   const affected = matcher => manual || Boolean(files?.some(file => !isDocs(file) && matcher.test(file)));
