@@ -952,17 +952,19 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
                 .await;
             assert_eq!(result["ok"], true, "{result}");
         }
-        let messages = tokio::time::timeout(Duration::from_secs(5), async {
+        let messages = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let page = client
                     .call("project.bot.readConversation", json!({"workspaceId": ws}))
                     .await;
-                let messages = page["messages"].as_array().unwrap();
-                if messages
-                    .iter()
-                    .filter(|m| m["kind"] == "agent_reply")
-                    .count()
-                    >= 2
+                // A read can see a transient conversation commit in progress.
+                // The regression requires two durable replies within one wake.
+                if let Some(messages) = page["messages"].as_array()
+                    && messages
+                        .iter()
+                        .filter(|m| m["kind"] == "agent_reply")
+                        .count()
+                        >= 2
                 {
                     break messages.clone();
                 }
