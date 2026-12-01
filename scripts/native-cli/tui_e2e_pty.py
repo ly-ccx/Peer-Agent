@@ -484,12 +484,12 @@ def run_all(binary: Path, output: Path):
         try:
             matter.wait_text('·case1-ws')
             matter.send(b'\x1b[17~')  # F6
-            matter.wait_text('NEEDS YOU')
-            matter.wait_text('Check persistence')
+            matter.wait_text('NEEDSYOU')
+            matter.wait_text('Checkpersistence')
             matter.send(b'\r')
-            matter.wait_text('Done means')
-            matter.wait_text('Settings survive restart')
-            matter.wait_text('Keep both fields?')
+            matter.wait_text('Donemeans')
+            matter.wait_text('Settingssurviverestart')
+            matter.wait_text('Keepbothfields?')
             matter.send(b'\x1b[17~')
             matter.send(b'\x03')
             assert matter.wait_exit() == 0
