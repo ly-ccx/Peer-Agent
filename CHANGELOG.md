@@ -15,7 +15,7 @@ All notable changes to Peer Agent are tracked here.
 - #415、#419。为无效 Shell 命令提供诊断，允许委派 Worker 在同一轮次修正。记忆写入降级时保留已提交的委派回执，防止重复派工。
 - #417。移除 Desktop Quick Chat 与全局 `Cmd+Shift+N`，旧 `quickChat` 设置仍可加载。
 - #408、#407。增量更新 Bot 搜索索引，复用收件箱游标。方案 A 按变更范围分流日常检查，发版候选运行三端集中门禁、并行 Electron 烟测与 200-Bot 目录覆盖。
-- 同步中英用户指南与站点更新日志。
+- #424。重写官网、README 和用户指南，围绕项目 Bot、任务书与执行记录、协同决策和原生终端组织内容，区分 0.1 开发线与 0.0.18 经典稳定版。同步站点更新日志。
 
 ### Highlights (English)
 
@@ -28,7 +28,7 @@ All notable changes to Peer Agent are tracked here.
 - #415, #419. Invalid Shell input gives Workers a reason they can act on in the same turn. Memory fallback preserves committed delegation receipts and prevents duplicate dispatches.
 - #417. Desktop Quick Chat and the global `Cmd+Shift+N` shortcut are retired. Legacy `quickChat` settings still load.
 - #408, #407. Update the Bot search index incrementally and reuse inbox cursors. Plan A scopes routine checks and runs a three-platform release gate with parallel Electron smoke tests and 200-Bot catalog coverage.
-- Updated the bilingual user guide and website changelog.
+- #424. Reorganize the website, README and user guide around Project Bots, Matters and Runs, coordination decisions, and the native terminal. Distinguish the 0.1 development line from the classic 0.0.18 stable release and update the website changelog.
 
 ## 0.1.0-rc.47 - 2026-11-30
 
