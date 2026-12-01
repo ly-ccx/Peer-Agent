@@ -1,87 +1,60 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  BOT_AVATAR_COLORS,
-  BOT_AVATAR_HEADS,
-  BOT_AVATAR_NECKS,
-  BOT_AVATAR_SHAPES,
-} from '@peer-agent/protocol';
-import {
-  CAT_COATS,
-  CAT_PALETTES,
-  botAvatarDisplayColor,
-  createRandomCatParts,
-  resolveCatAvatarConfig,
-  resolveCatPalette,
-} from './botCatParts.ts';
+import { BOT_AVATAR_COLORS, BOT_AVATAR_SHAPES, generateAvatar, type BotAvatar } from '@peer-agent/protocol';
+import { CAT_COAT_PICKER_ORDER, botAvatarDisplayColor, resolveCatAvatarConfig } from './botCatParts.ts';
 
-test('8 个主题色映射到柔和穿搭色板与亮暗底盘且覆盖旧版色值', () => {
-  assert.equal(CAT_PALETTES.length, BOT_AVATAR_COLORS.length);
+test('the picker covers eight breeds, each with a dedicated light and dark background', () => {
+  assert.deepEqual([...CAT_COAT_PICKER_ORDER].sort(), [...BOT_AVATAR_SHAPES].sort());
+  const backgrounds = BOT_AVATAR_SHAPES.map(shape => {
+    const { coat } = resolveCatAvatarConfig({ kind: 'generated', shape, color: '#55bac7', variant: 0 }, 'cat');
+    return [coat.id, coat.bgLight, coat.bgDark];
+  });
+  assert.deepEqual(backgrounds, [
+    ['black', '#FFE2EC', '#442835'],
+    ['calico', '#DCEBFF', '#2A384D'],
+    ['ragdoll', '#E3F2FD', '#273A4A'],
+    ['tuxedo', '#DFF4EA', '#243C33'],
+    ['blue', '#FFF2CC', '#423922'],
+    ['ginger', '#FFE8D6', '#473327'],
+    ['silver', '#E8F5E9', '#253B2F'],
+    ['siamese', '#EFE4FF', '#362B4A'],
+  ]);
+});
+
+test('generated workspace identities stay deterministic and spread across all eight breeds', () => {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < 512; i++) {
+    const workspaceId = `avatar-workspace-${i}`;
+    const generated = generateAvatar(workspaceId);
+    const resolved = resolveCatAvatarConfig(generated, workspaceId);
+    assert.deepEqual(resolveCatAvatarConfig(generateAvatar(workspaceId), workspaceId), resolved);
+    counts.set(resolved.coat.id, (counts.get(resolved.coat.id) ?? 0) + 1);
+  }
+  assert.equal(counts.size, 8);
+  for (const count of counts.values()) assert.ok(count >= 48 && count <= 80);
+});
+
+test('existing profiles keep their visual slot and normalized accent when variant or accessories are legacy', () => {
+  const workspaceId = 'legacy';
+  const legacy = {
+    kind: 'generated', shape: 'pill', color: '#0891B2', head: 'beret', neck: 'scarf', backdrop: false,
+  } as const;
+  const resolved = resolveCatAvatarConfig(legacy, workspaceId);
+  assert.equal(resolved.shape, 'star');
+  assert.equal(resolved.color, '#55bac7');
+  assert.equal(resolved.variant, generateAvatar(workspaceId).variant);
+  assert.equal(resolveCatAvatarConfig({ ...legacy, variant: 3 }, workspaceId).coat.id, 'ginger');
+  const unknown = { ...legacy, shape: 'retired', head: 'retired', neck: 'retired', variant: 0 } as unknown as BotAvatar;
+  assert.equal(resolveCatAvatarConfig(unknown, workspaceId).coat.id, 'black');
+});
+
+test('changing the chat accent leaves the breed and its background intact', () => {
+  const avatar = { kind: 'generated', shape: 'square', variant: 0 } as const;
+  const baseline = resolveCatAvatarConfig({ ...avatar, color: '#2563eb' }, 'cat');
+  assert.equal(botAvatarDisplayColor('#2563eb'), '#6474e5');
   for (const color of BOT_AVATAR_COLORS) {
-    const palette = resolveCatPalette(color);
-    assert.equal(palette.id, color);
-    assert.notEqual(palette.bgLight, palette.bgDark);
-    assert.notEqual(palette.outfit, palette.outfitDark);
+    const resolved = resolveCatAvatarConfig({ ...avatar, color }, 'cat');
+    assert.equal(resolved.color, color);
+    assert.deepEqual(resolved.coat, baseline.coat);
   }
-  assert.equal(botAvatarDisplayColor('#0891b2'), '#55bac7');
-  assert.equal(resolveCatPalette('#0891b2').id, '#55bac7');
-});
-
-test('8 种毛色完整覆盖协议 shape 且缺省部件回落到精选搭配与开启柔彩底盘', () => {
-  assert.equal(CAT_COATS.length, BOT_AVATAR_SHAPES.length);
-  const shapes = new Set(CAT_COATS.map((coat) => coat.shape));
-  for (const shape of BOT_AVATAR_SHAPES) {
-    assert.equal(shapes.has(shape), true);
-    const resolved = resolveCatAvatarConfig(
-      { kind: 'generated', shape, color: '#55bac7', variant: 0 },
-      `ws-${shape}`,
-    );
-    assert.equal(resolved.shape, shape);
-    assert.equal(resolved.color, '#55bac7');
-    assert.equal(resolved.backdrop, true);
-    assert.equal(BOT_AVATAR_HEADS.includes(resolved.head), true);
-    assert.equal(BOT_AVATAR_NECKS.includes(resolved.neck), true);
-  }
-});
-
-test('自定义 head、neck 与 backdrop 显式值优先于默认造型', () => {
-  const resolved = resolveCatAvatarConfig(
-    {
-      kind: 'generated',
-      shape: 'diamond',
-      color: '#f36d63',
-      variant: 3,
-      head: 'headphones',
-      neck: 'cape',
-      backdrop: false,
-    },
-    'ws-custom',
-  );
-  assert.equal(resolved.coat.id, 'tuxedo');
-  assert.equal(resolved.head, 'headphones');
-  assert.equal(resolved.neck, 'cape');
-  assert.equal(resolved.color, '#f36d63');
-  assert.equal(resolved.palette.id, '#f36d63');
-  assert.equal(resolved.backdrop, false);
-});
-
-test('随机混搭总是切换毛色、配色、头饰与领饰并保留底盘开关', () => {
-  const current = resolveCatAvatarConfig(
-    {
-      kind: 'generated',
-      shape: 'diamond',
-      color: '#55bac7',
-      variant: 1,
-      head: 'none',
-      neck: 'bowtie',
-      backdrop: false,
-    },
-    'ws-shuffle',
-  );
-  const next = createRandomCatParts(current, () => 0.37);
-  assert.notEqual(next.shape, current.shape);
-  assert.notEqual(next.color, current.color);
-  assert.notEqual(next.head, current.head);
-  assert.notEqual(next.neck, current.neck);
-  assert.equal(next.backdrop, false);
 });

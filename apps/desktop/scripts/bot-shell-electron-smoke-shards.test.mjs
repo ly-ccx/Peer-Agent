@@ -33,7 +33,7 @@ test('CI runs all four L2 shards once per platform with two macOS runners', () =
 test('full registry retains the RC.47 CI check calls and inline assertions', () => {
   const baseline = [
     'BotShellUpdater', 'BotProgressiveLoading', 'BotMessageLayout', 'BotMessageColors',
-    'QuickChatBots', 'QuickChatModel', 'BotShellReply', 'NativeBotStreaming', 'NativeBotRetry',
+    'RetiredQuickChat', 'BotShellReply', 'NativeBotStreaming', 'NativeBotRetry',
     'NativeBotStop', 'NativeBotWork', 'BotWorkSurfaces', 'BotWindowMaterial', 'BotTaskCancellation',
     'BotTaskWorkspace', 'BotTaskDetails', 'BotLifecycleGates', 'BotCoordination', 'BotComposerLayout',
     'BotAccessPolicy', 'BotCompletionReview', 'Typography', 'BotHistoryMotion', 'BotMemoryPolicy',

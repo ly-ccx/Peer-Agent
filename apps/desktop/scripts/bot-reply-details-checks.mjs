@@ -170,7 +170,15 @@ export async function hoverBotReply(page, message, button = message.locator('.bo
   let revealed = false;
   let pointer;
   while (!revealed && Date.now() < deadline) {
-    const point = await visibleHoverPoint();
+    let point = await visibleHoverPoint();
+    if (!point.visible && await message.evaluate(node =>
+      node.getBoundingClientRect().bottom <= node.closest('.bot-thread').getBoundingClientRect().top)) {
+      // Virtual overscan keeps older replies mounted even while the thread follows the latest.
+      // Scroll as a reader before locating that same reply after the composer was focused.
+      await wheelBotConversation(page, -80);
+      await scrollToBotMessage(page, message);
+      point = await visibleHoverPoint();
+    }
     pointer = point;
     assert.equal(point.visible, true, 'the reply is visible before a real pointer hovers it');
     await page.mouse.move(1, 1);

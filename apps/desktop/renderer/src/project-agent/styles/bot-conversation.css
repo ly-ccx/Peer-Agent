@@ -1269,9 +1269,7 @@
   flex-basis: 22px;
 }
 
-.bot-thinking-status .bot-avatar-generated[data-avatar-animated='true'][data-avatar-mood='thinking'] svg,
 .bot-thinking-status .bot-avatar-image[data-avatar-animated='true'][data-avatar-mood='thinking'],
-.bot-reply-context .bot-avatar-generated[data-avatar-animated='true'][data-avatar-mood='thinking'] svg,
 .bot-reply-context .bot-avatar-image[data-avatar-animated='true'][data-avatar-mood='thinking'] {
   animation: bot-thinking-hop 1.05s ease-in-out infinite;
 }
@@ -1485,6 +1483,12 @@
   line-height: 1.4;
 }
 .bot-message-author .bot-avatar { width: var(--space-8); height: var(--space-8); flex-basis: var(--space-8); }
+.bot-message-author .bot-avatar-generated {
+  --bot-message-avatar-size: calc(var(--space-8) - var(--space-1));
+  width: var(--bot-message-avatar-size);
+  height: var(--bot-message-avatar-size);
+  flex-basis: var(--bot-message-avatar-size);
+}
 .bot-message-author > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 /* The user bubble is fit-content. A nowrap excerpt must not become that width:
    cap the preview at the same column fraction as the bubble, then ellipsize. */

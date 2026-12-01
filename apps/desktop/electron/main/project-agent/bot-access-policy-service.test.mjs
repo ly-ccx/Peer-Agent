@@ -20,10 +20,9 @@ test('only a persisted policy receipt is published; invalid reads and disabled w
   enabled = false; assert.equal(service.update(input).code, 'PROJECT_AGENT_DISABLED'); assert.equal(writes.length, 2);
 });
 
-test('Bot access mutation remains restricted to the local main window and is absent from Quick Chat', () => {
+test('Bot access mutation remains restricted to the local main window', () => {
   const entry = getDesktopIpcPolicy('project-agent:update-access-policy');
-  assert.ok(entry);
-  assert.equal(JSON.stringify(entry).includes('quick-chat'), false);
+  assert.deepEqual(entry.allowedWindowRoles, ['main']);
 });
 
 test('recovery approval cannot reuse a previous Bot policy revision, while plan approval stays separate', async () => {

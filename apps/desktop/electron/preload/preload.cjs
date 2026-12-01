@@ -44,15 +44,6 @@ function readInitialSettings() {
   return {};
 }
 
-function getSettings() {
-  // Quick Chat already owns the sync snapshot channel, never settings:get.
-  const href = globalThis.location?.href;
-  if (href && new URL(href).searchParams.get('window') === 'quick-chat') {
-    return Promise.resolve(readInitialSettings());
-  }
-  return ipcRenderer.invoke('settings:get');
-}
-
 contextBridge.exposeInMainWorld('peerAgent', {
   resourceEdits: Object.freeze({
     onChanged: listener => {
@@ -129,7 +120,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
     return () => ipcRenderer.removeListener('resource-window:return-target', handler);
   },
   initialSettings: readInitialSettings(),
-  getSettings,
+  getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (partial) => ipcRenderer.invoke('settings:update', partial),
   // Remote access (ADR 75 M1). Each returns { ok, status } or { ok:false, error }.
   getRemoteAccess: () => ipcRenderer.invoke('remote-access:status'),
@@ -289,7 +280,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGet: (params) => ipcRenderer.invoke('project-agent:get', params),
   projectAgentReadAccessPolicy: (params) => ipcRenderer.invoke('project-agent:read-access-policy', params),
   projectAgentUpdateAccessPolicy: (params) => ipcRenderer.invoke('project-agent:update-access-policy', params),
-  projectAgentUpdateModelSelection: (params) => ipcRenderer.invoke('project-agent:update-model-selection', params),
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
   projectAgentCreate: (params) => ipcRenderer.invoke('project-agent:create', params),
   projectAgentUpdateProfile: (params) => ipcRenderer.invoke('project-agent:update-profile', params),
@@ -374,33 +364,6 @@ contextBridge.exposeInMainWorld('peerAgent', {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('project-agent:activity', handler);
     return () => ipcRenderer.removeListener('project-agent:activity', handler);
-  },
-  quickChatHide: () => ipcRenderer.invoke('quick-chat:hide'),
-  quickChatSetTaskCardVisible: (visible) => ipcRenderer.invoke('quick-chat:set-task-card-visible', { visible }),
-  quickChatSetContentHeight: (height) => ipcRenderer.invoke('quick-chat:set-content-height', { height }),
-  quickChatShowPopover: (payload) => ipcRenderer.invoke('quick-chat-popover:show', payload),
-  quickChatHidePopover: () => ipcRenderer.invoke('quick-chat-popover:hide'),
-  quickChatSelectPopoverValue: (value) => ipcRenderer.invoke('quick-chat-popover:select', value),
-  quickChatSubmit: (params) => ipcRenderer.invoke('quick-chat:submit', params),
-  onQuickChatShown: (listener) => {
-    const handler = () => listener();
-    ipcRenderer.on('quick-chat:shown', handler);
-    return () => ipcRenderer.removeListener('quick-chat:shown', handler);
-  },
-  onQuickChatPopoverState: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('quick-chat-popover:state', handler);
-    return () => ipcRenderer.removeListener('quick-chat-popover:state', handler);
-  },
-  onQuickChatPopoverSelected: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('quick-chat:popover-selected', handler);
-    return () => ipcRenderer.removeListener('quick-chat:popover-selected', handler);
-  },
-  onQuickChatPopoverClosed: (listener) => {
-    const handler = () => listener();
-    ipcRenderer.on('quick-chat:popover-closed', handler);
-    return () => ipcRenderer.removeListener('quick-chat:popover-closed', handler);
   },
   workspaceEnsureDefault: () => ipcRenderer.invoke('workspace:ensure-default'),
   workspacePreviewDefault: () => ipcRenderer.invoke('workspace:preview-default'),
@@ -705,12 +668,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.on('updater:event', handler);
     return () => ipcRenderer.removeListener('updater:event', handler);
   },
-  onQuickChatConversationCreated: (listener) => {
-    const handler = (_event, payload) => listener(payload);
-    ipcRenderer.on('quick-chat:conversation-created', handler);
-    return () => ipcRenderer.removeListener('quick-chat:conversation-created', handler);
-  },
-  onQuickChatOpenConversation: (listener) => {
+  onOpenConversationFromNotification: (listener) => {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('quick-chat:open-conversation', handler);
     return () => ipcRenderer.removeListener('quick-chat:open-conversation', handler);

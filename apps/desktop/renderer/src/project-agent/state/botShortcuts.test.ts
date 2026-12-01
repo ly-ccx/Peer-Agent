@@ -24,5 +24,10 @@ test('bot shortcuts switch, create, search, and toggle the profile', () => {
   assert.deepEqual(resolveBotShortcut({ ...base, key: '3' }), { action: 'switch-bot', index: 2 });
   assert.equal(resolveBotShortcut({ ...base, key: '3', palette: true }), null);
   assert.equal(resolveBotShortcut({ ...base, key: 'k' }), null);
-  assert.equal(BOT_SHORTCUT_TABLE.some((row) => row.combo === '⌘⇧N'), true);
+});
+
+test('the former Quick Chat accelerator is free on both keyboard platforms', () => {
+  assert.equal(resolveBotShortcut({ ...base, shift: true, key: 'n' }), null);
+  assert.equal(resolveBotShortcut({ ...base, meta: false, ctrl: true, shift: true, key: 'n' }), null);
+  assert.doesNotMatch(BOT_SHORTCUT_TABLE.map(row => row.combo).join(' '), /⌘⇧N/);
 });

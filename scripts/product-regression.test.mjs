@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sourceFingerprint, verifyReview, continuousReplyPresencePassed, completedReplyActionsPassed } from './product-regression.mjs';
+import { sourceFingerprint, verifyReview, continuousReplyPresencePassed, completedReplyActionsPassed, quickChatRetirementPassed } from './product-regression.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-product-gate-'));
@@ -91,5 +91,20 @@ test('completed reply actions stay hidden until hover in both themes', () => {
       ? { ...row, visibleAtRest: true } : row) }), false);
     assert.equal(completedReplyActionsPassed({ themes: themes.map(row => row.theme === theme
       ? { ...row, afterCapture: { opacity: '0' } } : row) }), false);
+  }
+});
+
+test('Quick Chat retirement requires host, renderer, window, and Settings evidence', () => {
+  const retirement = {
+    globalAcceleratorReleased: true,
+    rendererAcceleratorReleased: true,
+    windowsAbsent: true,
+    settingsEntryAbsent: true,
+  };
+  assert.equal(quickChatRetirementPassed(retirement), true);
+  assert.equal(quickChatRetirementPassed(), false);
+  for (const check of Object.keys(retirement)) {
+    assert.equal(quickChatRetirementPassed({ ...retirement, [check]: false }), false);
+    assert.equal(quickChatRetirementPassed({ ...retirement, [check]: undefined }), false);
   }
 });

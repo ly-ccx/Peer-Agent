@@ -38,5 +38,4 @@ export const BOT_SHORTCUT_TABLE = [
   { combo: '⌘⇧P', action: '开关当前机器人的档案', note: '设置里的快捷键表没有占用这个组合' },
   { combo: '⌘F', action: '聚焦机器人列表搜索', note: '经典界面仍是会话内查找' },
   { combo: '⌘K', action: '搜索机器人、消息、任务、记忆', note: '经典界面仍是搜索会话' },
-  { combo: '⌘⇧N', action: '打开快速会话', note: '两种界面都保留' },
 ] as const;

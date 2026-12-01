@@ -5,8 +5,17 @@ import { writeFileSync } from 'node:fs';
 import { checkEffortStability } from './bot-effort-stability-checks.mjs';
 import { checkModelSwitch, chooseModelInPanel, openModelProvider } from './bot-model-switch-checks.mjs';
 
+export async function checkQuickChatShortcutSettingsAbsent({ page, report }) {
+  await page.locator('.settings-nav').getByRole('button', { name: /^(快捷键|Keyboard shortcuts)$/ }).click();
+  const shortcuts = page.locator('.shortcuts-panel');
+  await shortcuts.locator('[data-action="newTask"]').waitFor();
+  assert.equal(await shortcuts.locator('.shortcut-row').count(), 1);
+  assert.equal(await shortcuts.getByText(/Quick Chat|快速会话|全局快捷键/).count(), 0);
+  report.quickChatRetirement = { ...report.quickChatRetirement, settingsEntryAbsent: true };
+}
+
 /** Actual production DOM, keyboard and persistence; no replacement of product results. */
-export async function checkBotShellAccessibility({ page, app, quickNative, until, report, captureDirectory, effortCommandFile, fixtureBot }) {
+export async function checkBotShellAccessibility({ page, app, until, report, captureDirectory, effortCommandFile, fixtureBot }) {
   const checks = report.accessibility = [];
   const focused = locator => locator.evaluate(node => node === document.activeElement);
   const list = page.getByRole('listbox', { name: 'Peer', exact: true });
@@ -168,14 +177,14 @@ export async function checkBotShellAccessibility({ page, app, quickNative, until
   assert.equal(await englishTrigger.getAttribute('title'), 'Bot settings');
   await englishTrigger.click(); await page.getByRole('tab', { name: 'Settings', exact: true }).click();
   await page.locator(BOT_DETAIL_CLOSE).click();
-  const quick = app.windows().find(window => new URL(window.url()).searchParams.get('window') === 'quick-chat');
-  await quickNative('open');
-  await quick.getByRole('button', { name: 'Choose bot', exact: true }).waitFor();
-  await quick.getByLabel('Quick Chat message', { exact: true }).waitFor();
-  assert.equal(await quick.locator('select').count(), 0);
-  checks.push('English settings/drawer/Quick Chat labels refresh from persisted locale; bot picker is custom');
+  checks.push('English settings and drawer labels refresh from persisted locale');
+  assert.equal(app.windows().some(window =>
+    ['quick-chat', 'quick-chat-popover'].includes(new URL(window.url()).searchParams.get('window'))), false);
   await page.bringToFront(); await page.locator('.bot-app-menu-button').click();
   await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await checkQuickChatShortcutSettingsAbsent({ page, report });
+  checks.push('shortcut settings expose only the existing app-local New Task shortcut');
+  await page.locator('.settings-nav').getByRole('button', { name: 'General', exact: true }).click();
   await choose('Language', '简体中文');
   await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
   await page.emulateMedia({ reducedMotion: 'no-preference' });

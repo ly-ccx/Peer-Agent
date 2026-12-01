@@ -11,7 +11,7 @@ import { createResourceFeedbackPreparation } from './resource-feedback-preparati
 import { createResourceFeedbackIpcRegistrations } from './ipc/register-resource-feedback-ipc.mjs';
 import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
-import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, globalShortcut, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
+import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -86,10 +86,6 @@ import { createShortcutService } from './shortcut-service.mjs';
 import { createAppshotService } from './appshot-service.mjs';
 import { buildAppshotPermissionPreflight, openScreenRecordingSettings } from './appshot-permission-preflight.mjs';
 import { completeAppshotHotkey, deliverAppshot } from './appshot-delivery.mjs';
-import {
-  createQuickChatWindowController,
-  DEFAULT_SIZE as QUICK_CHAT_SIZE,
-} from './quick-chat-window.mjs';
 import { getOAuthWindowWebContents } from './window-routing.mjs';
 import { createMcpRegistry } from './mcp-registry.mjs';
 import { createMcpCredentialResolver, createMcpCredentialStore } from './mcp-credential-store.mjs';
@@ -331,7 +327,6 @@ function getDesktopIconPath() {
 }
 function applyNativeThemeSource(appearance = settingsStore.getAll().appearance) {
   // Keep Electron/nativeTheme (and thus vibrancy materials) aligned with app appearance.
-  // Without this, Quick Chat vibrancy can stay system-light while renderer is dark (or vice versa).
   const mode = appearance?.mode;
   if (mode === 'dark') nativeTheme.themeSource = 'dark';
   else if (mode === 'light') nativeTheme.themeSource = 'light';
@@ -1302,106 +1297,13 @@ function getTrustedRendererLocation() {
     : pathToFileURL(getRendererIndexPath()).toString();
 }
 
-function loadRendererWindow(targetWindow, query = {}) {
+function loadRendererWindow(targetWindow) {
   if (isDev) {
-    const url = new URL(getTrustedRendererLocation());
-    Object.entries(query).forEach(([key, value]) => url.searchParams.set(key, value));
-    void targetWindow.loadURL(url.toString());
+    void targetWindow.loadURL(getTrustedRendererLocation());
   } else {
-    void targetWindow.loadFile(getRendererIndexPath(), { query });
+    void targetWindow.loadFile(getRendererIndexPath());
   }
 }
-
-function createQuickChatWindow() {
-  // macOS：透明 + vibrancy，让 renderer glass-popover 透出桌面材质；非 darwin 仅 transparent。
-  const isMac = process.platform === 'darwin';
-  const quickWindow = new BrowserWindow({
-    ...QUICK_CHAT_SIZE,
-    minWidth: QUICK_CHAT_SIZE.width,
-    maxWidth: QUICK_CHAT_SIZE.width,
-    minHeight: QUICK_CHAT_SIZE.height,
-    useContentSize: true,
-    backgroundColor: '#00000000',
-    transparent: true,
-    ...(isMac
-      ? {
-          // HUD/popover material reads closer to native floating capsules.
-          vibrancy: 'hud',
-          visualEffectState: 'active',
-        }
-      : {}),
-    show: false,
-    frame: false,
-    roundedCorners: true,
-    resizable: false,
-    hasShadow: true,
-    webPreferences: {
-      preload: path.join(__dirname, '../preload/preload.cjs'),
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: true,
-      // 隐藏态不节流 renderer，避免再次唤醒时先“醒进程”再出首帧。
-      backgroundThrottling: false,
-    },
-  });
-  trustedWindowRegistry.registerWindow({
-    window: quickWindow,
-    role: 'quick-chat',
-    allowedLocations: [getTrustedRendererLocation()],
-  });
-  loadRendererWindow(quickWindow, { window: 'quick-chat' });
-  return quickWindow;
-}
-
-/** Independent menu host — never shares bounds with the Quick Chat bar (ADR 60). */
-function createQuickChatPopoverWindow() {
-  const isMac = process.platform === 'darwin';
-  const popoverWindow = new BrowserWindow({
-    width: 280,
-    height: 160,
-    minWidth: 120,
-    minHeight: 72,
-    maxWidth: 360,
-    maxHeight: 360,
-    useContentSize: true,
-    backgroundColor: '#00000000',
-    transparent: true,
-    ...(isMac
-      ? {
-          vibrancy: 'popover',
-          visualEffectState: 'active',
-        }
-      : {}),
-    show: false,
-    frame: false,
-    roundedCorners: true,
-    resizable: false,
-    hasShadow: true,
-    skipTaskbar: true,
-    focusable: true,
-    webPreferences: {
-      preload: path.join(__dirname, '../preload/preload.cjs'),
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: true,
-      backgroundThrottling: false,
-    },
-  });
-  trustedWindowRegistry.registerWindow({
-    window: popoverWindow,
-    role: 'quick-chat-popover',
-    allowedLocations: [getTrustedRendererLocation()],
-  });
-  loadRendererWindow(popoverWindow, { window: 'quick-chat-popover' });
-  return popoverWindow;
-}
-
-const quickChatWindowController = createQuickChatWindowController({
-  screen,
-  createWindow: createQuickChatWindow,
-  createPopoverWindow: createQuickChatPopoverWindow,
-  Menu,
-});
 
 // Appshots P0a (ADR 59): user-gesture-only capture; never exposed as a model tool.
 const appshotService = createAppshotService({
@@ -1495,22 +1397,12 @@ function notifyAppshotOutcome(source, outcome) {
   }
 }
 
-const shortcutService = createShortcutService({
-  globalShortcut,
-  settingsStore,
-  onQuickChat: () => quickChatWindowController.toggle(),
-  // Appshot: no global accelerator while double-⌘ is deferred (do not occupy ⌘⇧A).
-  // Capture remains available via settings "Test capture" / appshot:capture IPC.
-});
+const shortcutService = createShortcutService({ settingsStore });
 
 const settingsApplicationService = createSettingsApplicationService({
   getSettings: () => settingsStore.getAll(),
   mergeSettings: (partial) => settingsStore.merge(partial),
-  applyAppearance: (appearance) => {
-    const quickWindow = quickChatWindowController.getWindow();
-    setDockIcon(appearance);
-    quickWindow?.webContents.send('appearance:changed', appearance);
-  },
+  applyAppearance: setDockIcon,
   normalizeSystemInstructions,
   recordInstructionBaseline,
   resolveLocalAccessLevel,
@@ -2243,28 +2135,9 @@ function registerDesktopIpcHost() {
     },
     shortcuts: {
       status: () => shortcutService.status(),
-      update: (actionOrAccelerator, accelerator) =>
-        shortcutService.update(actionOrAccelerator, accelerator),
+      update: (action, accelerator) =>
+        shortcutService.update(action, accelerator),
       reset: (action) => shortcutService.reset(action),
-    },
-    quickChat: {
-      hide: () => quickChatWindowController.hide(),
-      showPopover: (payload) => quickChatWindowController.showPopover(payload),
-      setTaskCardVisible: (visible) => quickChatWindowController.setTaskCardVisible(visible),
-      setContentHeight: (height) => quickChatWindowController.setContentHeight(height),
-      hidePopover: () => quickChatWindowController.hidePopover({ restoreFocus: true }),
-      selectPopover: (value) => quickChatWindowController.selectPopoverValue(value),
-      submit: (payload) => {
-        quickChatWindowController.hide();
-        const mainWindow = getPeerAgentMainWindow();
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        mainWindow.webContents.send('quick-chat:conversation-created', payload);
-        if (payload.openMainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-          mainWindow.webContents.send('quick-chat:open-conversation', payload);
-        }
-      },
     },
     bootstrap: {
       getBootstrap: async () => ({
@@ -3925,7 +3798,6 @@ async function startRecoveryAndAppearance() {
     const appearance = settingsStore.getAll().appearance;
     if (appearance?.mode !== 'system') return;
     setDockIcon(appearance);
-    quickChatWindowController.getWindow()?.webContents.send('appearance:changed', appearance);
   };
   nativeTheme.on('updated', onNativeThemeUpdated);
   return {
@@ -4050,10 +3922,8 @@ function startDesktopAffordances() {
       const failures = [];
       for (const dispose of [
         () => stopAutoUpdater(),
-        () => shortcutService.dispose(),
         () => trayController?.destroy?.(),
         () => { projectAgentNotifier = null; },
-        () => quickChatWindowController.destroy(),
       ]) {
         try {
           dispose();
@@ -4118,16 +3988,6 @@ function startDesktopAffordances() {
     projectAgentNotifier = null;
   }
 
-  // 启动后预热 Quick 窗口（隐藏态创建 + 加载 renderer），避免首次快捷键唤醒冷创建。
-  try {
-    quickChatWindowController.prewarm();
-  } catch (err) {
-    console.warn('[quick-chat] prewarm failed:', err);
-  }
-  const shortcutRegistration = shortcutService.register();
-  if (!shortcutRegistration.success) {
-    console.warn('[shortcuts] Quick Chat global shortcut unavailable:', shortcutRegistration.error);
-  }
   // Drop any previously persisted Appshot accelerator so it cannot re-occupy ⌘⇧A
   // after the double-⌘ deferral (user decision 2026-07-30).
   try {
@@ -4349,7 +4209,7 @@ desktopLifecycleBinding = hasSingleInstanceLock ? bindDesktopAppLifecycle({
   platform: process.platform,
   logger: console,
   onActivate: () => {
-    // Quick Chat 等隐藏窗口不能代表主窗口存在；按主窗口角色决定唤起或重建。
+    // 以主窗口角色为准，避免辅助窗口影响主窗口唤起或重建。
     showOrCreateMainWindow();
   },
   onFatalStartupError: (error) => {

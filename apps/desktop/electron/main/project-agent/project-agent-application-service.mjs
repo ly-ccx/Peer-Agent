@@ -1,6 +1,5 @@
 import { createAttentionExpiry } from './attention-expiry.mjs';
 import { createBotAccessPolicyService } from './bot-access-policy-service.mjs';
-import { createBotModelSelectionUpdater } from './bot-model-selection.mjs';
 /**
  * 项目代理应用服务。渲染层的数据和动作都从这里过。
  * 开关关闭时直接拒绝，不调用会写盘的依赖。
@@ -1616,7 +1615,6 @@ export function createProjectAgentApplicationService({
     create,
     updateProfile,
     rebindFolder,
-    updateModelSelection: createBotModelSelectionUpdater({ get, updateProfile }),
     deleteBot,
     submitInput,
     readInputDraft: payload => draftRequest(payload, 'read'),
