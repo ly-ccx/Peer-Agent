@@ -23,7 +23,8 @@ function hooks() {
 function load(file: string, react: object, extra: Record<string, unknown> = {}) {
   const exports: Record<string, any> = {}, modules: Record<string, unknown> = {
     react, 'react/jsx-runtime': jsx, '../../ui/icons': { PeerIcon: () => null },
-    './presentationBudget': budgets, './rasterImageState': raster, './diffLines': diff, './diffPresentationState': presentation, ...extra,
+    './presentationBudget': budgets, './rasterImageState': raster, './diffLines': diff, './diffPresentationState': presentation,
+    './DocumentCopyButton': { DocumentCopyButton: () => null }, ...extra,
   };
   runInNewContext(ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },

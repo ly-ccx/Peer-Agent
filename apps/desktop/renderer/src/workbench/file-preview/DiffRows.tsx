@@ -2,7 +2,7 @@ import type { DiffLine } from './diffLines';
 
 export function DiffLines({ lines }: { readonly lines: readonly DiffLine[] }) {
   return (
-    <pre className="workbench-diff-pre">
+    <pre data-document-horizontal-scroll className="workbench-diff-pre">
       <code>
         {lines.map((line, i) => (
           <span key={i} className={`diff-line diff-line--${line.kind}`}>

@@ -71,7 +71,7 @@ test('a changed version keeps the accepted body and limits adoption feedback to 
     './OpenResourceWindowButton': { OpenResourceWindowButton: 'open-native-window' },
     react: { useId: () => 'document-modes', useMemo: (read: () => unknown) => read(), useCallback: (read: unknown) => read, useState: (value: unknown) => [value, () => {}], useRef: (value: unknown) => ({ current: value }) },
     '../ui/icons': { PeerIcon: 'peer-icon' }, '../app/hooks/useMotionAllowed': { useMotionAllowed: () => false },
-    './ResourceDocumentHeader': { ResourceDocumentHeader: 'document-header' }, './ResourceReadState': { ResourceReadState: 'read-state' }, './document-reading.css': {},
+    './ResourceDocumentMetadata': { ResourceDocumentMetadata: 'document-metadata' }, './ResourceDocumentHeader': { ResourceDocumentHeader: 'document-header' }, './ResourceReadState': { ResourceReadState: 'read-state' }, './document-reading.css': {},
     'react/jsx-runtime': { jsx: (type: unknown, props: object) => ({ type, props }), jsxs: (type: unknown, props: object) => ({ type, props }) },
     '../clientApi': { clientApi: {} }, '../ui/resources/useResourceState': { useResourceRead: () => ({ value: null, loaded: false, loading: false, snapshot: () => ({}) }) },
     './useObservedDocument': { useObservedDocument: () => reading },
