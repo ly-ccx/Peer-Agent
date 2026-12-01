@@ -256,7 +256,7 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const children = await until(async () => {
     const result = await page.evaluate(workspaceId => window.peerAgent.projectAgentListSessions({ workspaceId }), bot.workspaceId);
     assert.equal(result.ok, true, JSON.stringify(result));
-    return result.sessions.filter(session => session.anchorMessageIds?.includes(input.id));
+    return result.sessions.filter(session => session.origin?.anchorMessageIds?.includes(input.id));
   }, sessions => sessions.some(session => session.title === '核对项目说明'));
   assert.equal(children.length, 1, 'one child session for the durable user input');
   const [child] = children;
