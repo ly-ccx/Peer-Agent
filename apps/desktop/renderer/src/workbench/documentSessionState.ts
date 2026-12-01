@@ -214,12 +214,8 @@ export function normalizeDocumentSessionMap(raw: unknown): DocumentSessionMap {
   return sessions;
 }
 
-export function openDocumentTab(
-  session: DocumentSessionState,
-  tab: DocumentTabSession,
-  options: { readonly replaceMode?: boolean } = {},
-): DocumentSessionState {
-  const index = session.tabs.findIndex((candidate) => candidate.absPath === tab.absPath
+export function findDocumentTab(tabs: readonly DocumentTabSession[], tab: DocumentTabSession): DocumentTabSession | undefined {
+  return tabs.find((candidate) => candidate.absPath === tab.absPath
     && candidate.draftId === tab.draftId
     && candidate.reference?.workspaceId === tab.reference?.workspaceId
     && candidate.reference?.relativeTo === tab.reference?.relativeTo
@@ -227,9 +223,15 @@ export function openDocumentTab(
     && documentRevisionKey(candidate.reference?.revision) === documentRevisionKey(tab.reference?.revision)
     && deliveryBindingKey(candidate.delivery) === deliveryBindingKey(tab.delivery)
     && JSON.stringify(candidate.comparison) === JSON.stringify(tab.comparison));
-  if (index < 0) return { tabs: [...session.tabs, tab], activeTabId: tab.id };
+}
 
-  const current = session.tabs[index];
+export function openDocumentTab(
+  session: DocumentSessionState,
+  tab: DocumentTabSession,
+  options: { readonly replaceMode?: boolean } = {},
+): DocumentSessionState {
+  const current = findDocumentTab(session.tabs, tab);
+  if (!current) return { tabs: [...session.tabs, tab], activeTabId: tab.id };
   const next = {
     ...current,
     ...(tab.reference ? { reference: tab.reference } : {}),
@@ -246,7 +248,7 @@ export function openDocumentTab(
     next.mode !== current.mode;
   if (!changed && session.activeTabId === current.id) return session;
   const tabs = changed
-    ? session.tabs.map((candidate, candidateIndex) => (candidateIndex === index ? next : candidate))
+    ? session.tabs.map(candidate => candidate === current ? next : candidate)
     : session.tabs;
   return { tabs, activeTabId: current.id };
 }

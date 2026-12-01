@@ -6,13 +6,21 @@ export type ResourceDetailRef = { readonly workspaceId: string } & (
   | { readonly kind: 'evidence'; readonly evidenceRef: string; readonly replyId?: string }
   | { readonly kind: 'process'; readonly replyId?: string }
 );
-export interface ResourceDetailDescriptor { readonly target: ResourceDetailRef; readonly title: string }
+export interface ResourceDetailDescriptor {
+  readonly target: ResourceDetailRef;
+  readonly title: string;
+  readonly restore?: () => void;
+}
 export function resourceDetailKey(ref: ResourceDetailRef): string {
   return JSON.stringify([ref.workspaceId, ref.kind, ref.kind === 'task' ? ref.sessionId
     : ref.kind === 'reply' ? ref.replyId : ref.kind === 'evidence' ? ref.evidenceRef : ref.kind === 'process' ? ref.replyId ?? '' : '', ref.kind === 'evidence' ? ref.replyId ?? '' : '']);
 }
 export function sameResourceDetail(left: ResourceDetailRef | null | undefined, right: ResourceDetailRef | null | undefined): boolean {
   return !!left && !!right && resourceDetailKey(left) === resourceDetailKey(right);
+}
+export function descendResourceDetail(trail: readonly ResourceDetailDescriptor[], next: ResourceDetailDescriptor): readonly ResourceDetailDescriptor[] {
+  const index = trail.findIndex(entry => sameResourceDetail(entry.target, next.target));
+  return [...(index < 0 ? trail : trail.slice(0, index)), next];
 }
 export function resourceDetailReturnLabel(target: ResourceDetailRef, isZh: boolean): string {
   const labels = { bot: ['返回机器人信息', 'Return to Bot information'], task: ['返回任务', 'Return to task'],

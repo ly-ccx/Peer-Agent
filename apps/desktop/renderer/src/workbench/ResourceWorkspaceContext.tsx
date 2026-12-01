@@ -15,6 +15,7 @@ import { documentReferenceLocation } from '../chat/components/markdown/documentR
 import { createDocumentTabSession, openDocumentTab, normalizeDocumentComparison, type DocumentComparison } from './documentSessionState';
 import './resource-workspace.css';
 import { useResourceDetails } from './useResourceDetails';
+import type { ResourceDetailRef } from './resourceDetailState';
 import { useResourceConversations } from './useResourceConversations';
 import { useInteractiveResources } from './interactive/useInteractiveResources';
 import { useMotionAllowed } from '../app/hooks/useMotionAllowed';
@@ -35,11 +36,11 @@ interface ResourceWorkspaceAdapter extends ReturnType<typeof useResourceDetails>
   readonly revealPrimary: () => void;
   readonly searchIntent: { readonly query: string; readonly candidates: readonly string[]; readonly id: number } | null;
   readonly locate: (query: string, candidates?: readonly string[]) => void;
-  readonly openReference: (reference: BotDocumentReference, options?: { literalPath?: boolean }) => void;
+  readonly openReference: (reference: BotDocumentReference, options?: { literalPath?: boolean; fromDetail?: ResourceDetailRef }) => void;
   readonly openDraft: (draft: Pick<ResourceEditDraftInfo, 'id' | 'target'>) => void;
-  readonly openDelivery: (delivery: EvidenceDelivery) => void;
+  readonly openDelivery: (delivery: EvidenceDelivery, fromDetail?: ResourceDetailRef) => void;
   readonly openComparison: (reference: BotDocumentReference, comparison: DocumentComparison) => void;
-  readonly openUrl: (url: string) => void;
+  readonly openUrl: (url: string, fromDetail?: ResourceDetailRef) => void;
   readonly launch: () => void;
   readonly close: () => void;
 }
@@ -156,7 +157,8 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
       if (document.activeElement === previous) return;
     }
     const target = focusArea === 'resource'
-      ? root.current?.querySelector<HTMLElement>('.resource-workspace [aria-selected="true"]') ?? root.current?.querySelector<HTMLElement>('.resource-workspace button')
+      ? root.current?.querySelector<HTMLElement>('.resource-workspace-header [aria-selected="true"], .resource-detail-heading > span')
+        ?? root.current?.querySelector<HTMLElement>('.resource-workspace button')
       : root.current?.querySelector<HTMLElement>('.bot-main textarea, .bot-main button');
     target?.focus({ preventScroll: true });
   }, [focusRequest, focusArea, workbench.open, compact]);
@@ -166,11 +168,13 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     if (!workbench.open) workbench.setMaximized(false);
     focusAfterIntent.current = true; setFocusRequest(value => value + 1); setFocusArea('resource'); workbench.setOpen(true);
   };
-  const details = useResourceDetails({ workspaceId: owner?.workspaceId ?? null, ready, visible: active && workbench.open,
+  const details = useResourceDetails({
+    workspaceId: owner?.workspaceId ?? null, conversationId: owner?.conversationId ?? null, ready, visible: active && workbench.open,
+    sessions: { documents: workbench.documentSession, directories: workbench.directoryTabs, browser: workbench.browserSession },
     activeTab: workbench.activeTab, setTab: workbench.setActiveTab, reveal });
   const conversations = useResourceConversations({ workspaceId: owner?.workspaceId ?? null, ready, setTab: workbench.setActiveTab, reveal });
   const interactive = useInteractiveResources({ owner, ready, setTab: workbench.setActiveTab, reveal });
-  const launch = () => { details.rememberDetailSource(); if (ready) { workbench.setActiveTab('launcher'); reveal(); } };
+  const launch = () => { if (ready) { workbench.setActiveTab('launcher'); reveal(); } };
   const adapter: ResourceWorkspaceAdapter = {
     ...details, ...conversations, ...interactive,
     owner, ready, reserveProfileWidth, revealPrimary, open: ready && active && workbench.open,
@@ -178,7 +182,6 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     searchIntent: search?.owner === owner?.conversationId ? search : null,
     locate: (query, candidates = []) => {
       if (!ready || !owner?.conversationId || !query.trim()) return;
-      details.rememberDetailSource();
       setSearch(previous => ({ owner: owner.conversationId!, query: query.slice(0, 256), candidates: candidates.slice(0, 256), id: (previous?.id ?? 0) + 1 }));
       workbench.setActiveTab('launcher'); reveal();
     },
@@ -201,14 +204,15 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     },
     openReference: (reference, options) => {
       if (ready && reference.workspaceId === owner?.workspaceId) {
-        details.rememberDetailSource();
         if (reference.kind === 'directory') {
           // ADR 125：聊天目录引用打开目录标签，不再顶替辅助导航面板。
-          workbench.openDirectoryTab({ kind: 'directory', workspaceId: reference.workspaceId, path: reference.path,
+          const tab = workbench.openDirectoryTab({ kind: 'directory', workspaceId: reference.workspaceId, path: reference.path,
             ...(reference.task ? { task: reference.task } : {}), ...(reference.relativeTo ? { relativeTo: reference.relativeTo } : {}) });
+          details.bindResourceReturn({ mode: 'directories', tab }, options?.fromDetail);
         } else {
           const location = options?.literalPath ? null : documentReferenceLocation(reference.path);
-          workbench.openDocumentReference({ ...reference, path: location?.path ?? reference.path }, location?.line);
+          const tab = workbench.openDocumentReference({ ...reference, path: location?.path ?? reference.path }, location?.line);
+          details.bindResourceReturn({ mode: 'documents', tab }, options?.fromDetail);
         }
         reveal();
       }
@@ -219,29 +223,29 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
       workbench.setDocumentSession(current => openDocumentTab(current, createDocumentTabSession(reference.path, { reference, draftId: draft.id, mode: 'source' })));
       workbench.setActiveTab('documents'); reveal();
     },
-    openDelivery: delivery => {
+    openDelivery: (delivery, fromDetail) => {
       if (delivery.kind === 'interactive') {
         if (ready) interactive.openInteractive(delivery.interactiveReference, delivery.label);
         return;
       }
       const binding = normalizeDeliveryBinding(delivery), reference = delivery.reference;
       if (!ready || !binding || !reference || reference.workspaceId !== owner?.workspaceId || reference.revision || reference.kind === 'directory') return;
-      details.rememberDetailSource();
-      workbench.openFile(reference.path, undefined, undefined, { reference, delivery: binding, preferredMode: 'preview' });
+      const tab = workbench.openFile(reference.path, undefined, undefined, { reference, delivery: binding, preferredMode: 'preview' });
+      details.bindResourceReturn({ mode: 'documents', tab }, fromDetail);
       reveal();
     },
     openComparison: (reference, comparison) => {
       const value = normalizeDocumentComparison(comparison);
       if (!ready || reference.workspaceId !== owner?.workspaceId || !value) return;
-      details.rememberDetailSource();
       workbench.openFile(reference.path, undefined, undefined, { reference: { ...reference, kind: 'directory' }, comparison: value, preferredMode: 'diff' });
       reveal();
     },
-    openUrl: input => {
+    openUrl: (input, fromDetail) => {
       const url = resourceWebUrl(input);
       if (!ready || !url) return;
-      details.rememberDetailSource();
-      workbench.setBrowserSession(current => addBrowserTab(current, createBrowserTabSession(undefined, url)));
+      const tab = createBrowserTabSession(undefined, url);
+      workbench.setBrowserSession(current => addBrowserTab(current, tab));
+      details.bindResourceReturn({ mode: 'browser', id: tab.id }, fromDetail);
       workbench.setActiveTab('browser'); reveal();
     },
   };

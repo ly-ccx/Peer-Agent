@@ -27,6 +27,9 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
 }) {
   const workbench = useWorkbench();
   const workspace = useResourceWorkspace();
+  const parent = workspace?.detailParent;
+  const backLabel = parent?.kind === 'reply' ? (isZh ? '返回回复详情' : 'Back to reply details')
+    : parent ? resourceDetailReturnLabel(parent, isZh) : undefined;
   const items = presentation.resources.map(item => ({
     id: item.key,
     label: item.label,
@@ -45,9 +48,9 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
   }
   return <header className="resource-workspace-header">
     {workspace?.detailActive && workspace.detail ? <div className="resource-detail-heading">
-      <button className="ui-button" type="button" onClick={workspace.returnToResources}
-        aria-label={isZh ? '返回资源' : 'Return to resources'} title={isZh ? '返回资源' : 'Return to resources'}><PeerIcon name="back" size={16} /></button>
-      <span>{workspace.detail.title}</span>
+      {parent ? <button className="ui-button" type="button" onClick={workspace.back}
+        aria-label={backLabel} title={backLabel}><PeerIcon name="arrowLeft" size={16} /></button> : null}
+      <span tabIndex={-1}>{workspace.detail.title}</span>
     </div> : <ResourceTabStrip ensureActiveVisible idPrefix={idPrefix} ariaLabel={isZh ? '资源标签' : 'Resource tabs'} items={items}
       activeId={presentation.active} closeLabel={isZh ? '关闭标签' : 'Close tab'}
       onActivate={presentation.activate} onClose={key => {
@@ -55,8 +58,8 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       }}
       action={{ label: isZh ? '新标签页' : 'New tab', icon: <PeerIcon name="plus" size={16} />, onClick: presentation.launch }} />}
     {!workspace?.detailActive && workspace?.returnDetail ? <button className="ui-button resource-return-detail" type="button"
-      onClick={workspace.returnToDetail} title={resourceDetailReturnLabel(workspace.returnDetail, isZh)}>
-      <PeerIcon name="back" size={14} /><span>{resourceDetailReturnLabel(workspace.returnDetail, isZh)}</span>
+      onClick={workspace.back} title={resourceDetailReturnLabel(workspace.returnDetail, isZh)}>
+      <PeerIcon name="arrowLeft" size={13} /><span>{resourceDetailReturnLabel(workspace.returnDetail, isZh)}</span>
     </button> : null}
     <div className="resource-workspace-controls">
       <button type="button" className="ui-button" onClick={() => workbench.setMaximized(!workbench.maximized)} aria-pressed={workbench.maximized}

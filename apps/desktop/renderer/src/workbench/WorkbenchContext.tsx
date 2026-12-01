@@ -39,6 +39,7 @@ import {
   openDocumentTab,
   type DocumentSessionMap,
   type DocumentSessionState,
+  type DocumentTabSession,
   type WorkbenchFileMode,
 } from './documentSessionState';
 import { defaultModeForKind, detectFileKind } from './file-preview/fileTypes';
@@ -148,7 +149,7 @@ type DocumentSessionUpdater =
   | ((current: DocumentSessionState) => DocumentSessionState);
 
 interface WorkbenchActions {
-  openDocumentReference: (reference: import('@peer-agent/protocol').BotDocumentReference, line?: number) => void;
+  openDocumentReference: (reference: import('@peer-agent/protocol').BotDocumentReference, line?: number) => DocumentTabSession;
   setOpen: (open: boolean) => void;
   toggleOpen: () => void;
   setActiveTab: (tab: WorkbenchTabId) => void;
@@ -167,7 +168,7 @@ interface WorkbenchActions {
     workspaceRoot?: string,
     relPath?: string,
     options?: { readonly preferredMode?: WorkbenchFileMode; readonly reference?: import('@peer-agent/protocol').BotDocumentReference; readonly line?: number; readonly comparison?: import('./documentSessionState').DocumentComparison; readonly delivery?: import('@peer-agent/protocol').EvidenceDeliveryBinding },
-  ) => void;
+  ) => DocumentTabSession;
   openDiff: (absPath: string, workspaceRoot?: string, relPath?: string) => void;
   revealInFiles: (absPath: string, workspaceRoot?: string, relPath?: string) => void;
 
@@ -178,7 +179,7 @@ interface WorkbenchActions {
   setDirectorySession: (workspaceId: string, update: (current: DirectorySession) => DirectorySession) => void;
   setDirectoryTabSession: (next: ((current: DirectoryTabState) => DirectoryTabState)) => void;
   /** 打开（或激活既有）目录标签并切到 directories 视图；引用去重见 directoryTabKey。 */
-  openDirectoryTab: (reference: import('./directoryTabSessionState').BotDirectoryReference) => void;
+  openDirectoryTab: (reference: import('./directoryTabSessionState').BotDirectoryReference) => DirectoryTabSession;
 }
 
 type WorkbenchContextValue = WorkbenchState & WorkbenchActions & { conversationId: string | null };
@@ -510,6 +511,7 @@ export function WorkbenchProvider({
     ));
     setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, true));
     schedulePersist();
+    return tab;
   }, [conversationId, schedulePersist, setDirectoryTabSession]);
 
   const openFile = useCallback((
@@ -538,6 +540,7 @@ export function WorkbenchProvider({
     ));
     setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, true));
     schedulePersist();
+    return tab;
   }, [conversationId, schedulePersist, setDocumentSession]);
 
   const openDiff = useCallback((absPath: string, workspaceRoot?: string, relPath?: string) => {
@@ -546,7 +549,7 @@ export function WorkbenchProvider({
 
   const openDocumentReference = useCallback((reference: import('@peer-agent/protocol').BotDocumentReference, line?: number) => {
     const sourceLine = detectFileKind(reference.path) === 'image' ? undefined : line;
-    openFile(reference.path, undefined, undefined, { reference, ...(sourceLine ? { line: sourceLine, preferredMode: 'source' as const } : {}) });
+    return openFile(reference.path, undefined, undefined, { reference, ...(sourceLine ? { line: sourceLine, preferredMode: 'source' as const } : {}) });
   }, [openFile]);
 
   const revealInFiles = useCallback((absPath: string, workspaceRoot?: string, relPath?: string) => {

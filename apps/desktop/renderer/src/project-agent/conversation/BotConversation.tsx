@@ -10,6 +10,7 @@ import { quoteRefsFor } from '../state/botConversationState';
 import { replyDetailsRow } from '../state/botActivityState';
 import { useReplyDetailsRow } from '../state/useReplyDetailsRow';
 import { ReplyDetails } from './ReplyDetails';
+import { BotDocumentPreview } from './BotDocumentPreview';
 import { useBotConversation } from '../state/useBotConversation';
 import type { BotModelsControlState } from '../state/useBotModels';
 import type { BotWorkIndex } from '../state/botWorkState';
@@ -148,7 +149,7 @@ export function BotConversation({
       [detailsKey]: { main: true, ...current[detailsKey], [key]: value },
     });
   } };
-  const openEvidence = (evidenceRef: string) => onInspect?.({ replyId: replyDetailsId ?? undefined,
+  const openEvidence = (evidenceRef: string) => onInspect?.({ replyId: replyDetailsId ?? undefined, fromReplyId: replyDetailsId ?? undefined,
     evidence: { ok: false, evidenceRef, kind: 'observation', summary: '', truncated: false, code: '' }, rounds: null });
 
   const obligations = useObligationGrants(workspaceId, profile.agentConversationId, onRefreshWork);
@@ -175,11 +176,12 @@ export function BotConversation({
     <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace)} style={{
       '--bot-message-accent': botAvatarDisplayColor(avatar.kind === 'generated' ? avatar.color : generateAvatar(workspaceId).color),
     } as CSSProperties}>
-      {replyDetailsId && replyDetailsTarget ? createPortal(<ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
+      {replyDetailsId && replyDetailsTarget ? createPortal(<BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
+        fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
         workspaceId={workspaceId} botName={label} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
-        relatedTurns={relatedTurns} onOpenRelatedReply={id => onInspect?.({ replyId: id, evidence: null, rounds: null })}
-        onOpenEvidence={openEvidence} onOpenWork={onLocateSession} />, replyDetailsTarget) : null}
+        relatedTurns={relatedTurns} onOpenRelatedReply={id => onInspect?.({ replyId: id, fromReplyId: replyDetailsId, evidence: null, rounds: null })}
+        onOpenEvidence={openEvidence} onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
       {recoveryShown ? <BotRecoveryControl key={workspaceId} workspaceId={workspaceId} status={conversation.runtimeRecovery} settled={!recoveryNeeded}
         i18n={i18n} onRetry={conversation.reload} onClosed={() => setRecoveryShown(false)} /> : null}
       {conversation.status === 'ready' && (conversation.cardsError && !conversation.runtimeRecovery || conversation.refreshError || conversation.catchUpRequired) ? <div className="bot-thread-feedback" role="status">

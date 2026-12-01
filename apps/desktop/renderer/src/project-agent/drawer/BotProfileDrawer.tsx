@@ -68,6 +68,7 @@ export function BotProfileDrawer({
   memory,
   locateSessionId,
   inspect = null,
+  onRestoreInspect,
   onReplyDetailsTarget,
   sessions,
   sessionsAvailable,
@@ -94,6 +95,7 @@ export function BotProfileDrawer({
   readonly memory: DrawerMemory;
   readonly locateSessionId: string | null;
   readonly inspect?: BotInspect | null;
+  readonly onRestoreInspect: (inspect: BotInspect) => void;
   readonly onReplyDetailsTarget?: (node: HTMLDivElement | null) => void;
   readonly sessions: readonly DrawerSession[];
   readonly sessionsAvailable: boolean;
@@ -114,7 +116,7 @@ export function BotProfileDrawer({
   readonly replayEntrance?: boolean;
 }) {
   const detailTitle = inspect ? i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess') : profile.displayName;
-  const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle);
+  const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect);
   const resources = useResourceWorkspace();
   const independent = !!resources && !inspect;
   const embedded = !!workspace;
@@ -343,7 +345,7 @@ export function BotProfileDrawer({
             <PeerIcon name="close" size={16} />
           </button>
         </header> : null}
-        {inspect && (inspect.evidence || !inspect.replyId) ? (
+        {inspect && (inspect.evidence || !inspect.replyId) && !workspace?.detailParent ? (
           <button className="bot-inspect-back" type="button" onClick={onCloseInspect}>
             {i18n.t(inspect.replyId ? 'projectAgent.chat.context.back' : 'projectAgent.drawer.inspectBack')}
           </button>
@@ -368,7 +370,7 @@ export function BotProfileDrawer({
           </div>
         ) : null}
       </div>
-      {inspect?.evidence ? <EvidenceView evidence={inspect.evidence} i18n={i18n} workspaceId={workspaceId} /> : null}
+      {inspect?.evidence ? <EvidenceView evidence={inspect.evidence} i18n={i18n} workspaceId={workspaceId} fromDetail={workspace?.detail?.target} /> : null}
       {inspect?.rounds ? <AgentProcessView rounds={inspect.rounds} i18n={i18n} /> : null}
       {inspect?.replyId ? <div className="bot-reply-details-slot" hidden={Boolean(inspect.evidence)} ref={onReplyDetailsTarget} /> : null}
       {!inspect ? <div ref={paneRef} key={memory.tab} id={`bot-pane-${workspaceId}`} role="tabpanel" aria-labelledby={`bot-tab-${workspaceId}-${memory.tab}`} tabIndex={0} className={`bot-drawer-pane${paneSettled ? '' : ' motion-enter-fade'}`}>
@@ -526,7 +528,7 @@ export function BotProfileDrawer({
   );
 
   if (embedded) return workspace.detailTarget ? createPortal(
-    <BotDocumentPreview workspaceId={workspaceId} i18n={i18n}>{body()}</BotDocumentPreview>, workspace.detailTarget,
+    <BotDocumentPreview workspaceId={workspaceId} i18n={i18n} fromDetail={workspace.detail?.target}>{body()}</BotDocumentPreview>, workspace.detailTarget,
   ) : null;
 
   if (!independent && layout === 'cover') {
