@@ -108,6 +108,7 @@ test('connects to real peer core --stdio, registers external capabilities, and l
       'project.profile',
       'project.access',
       'project.bot',
+      'project.matter',
     ]);
     assert.equal(caps.externalCapabilities.length, 2);
     assert.equal(caps.externalCapabilities[1].capabilityId, 'local.preview.capture');
