@@ -1,10 +1,28 @@
 import type { BotRowState } from '@peer-agent/protocol';
 
-export type BotAvatarMood = 'idle' | 'working' | 'thinking' | 'waiting_provider' | 'needs_you' | 'error' | 'reply';
+export type BotAvatarMood = 'idle' | 'working' | 'thinking' | 'waiting_provider' | 'needs_you' | 'error' | 'reply' | 'sleeping' | 'paused';
 
-/** Motion belongs to the current identity, never to every historical occurrence. */
-export function botAvatarMotion(mood: BotAvatarMood, requested = false): boolean {
-  return requested && ['working', 'thinking', 'waiting_provider', 'needs_you', 'reply'].includes(mood);
+const EXPRESSION_BY_MOOD = {
+  idle: 'round',
+  working: 'gaze',
+  thinking: 'gaze',
+  waiting_provider: 'alert',
+  needs_you: 'alert',
+  error: 'alert',
+  reply: 'smile',
+  sleeping: 'asleep',
+  paused: 'asleep',
+} as const satisfies Record<BotAvatarMood, string>;
+
+export function botAvatarExpression(mood: BotAvatarMood) {
+  return EXPRESSION_BY_MOOD[mood];
+}
+
+/** Only the visible identity expressing active work can animate. */
+export function botAvatarMotion(mood: BotAvatarMood, requested = false, image = false): boolean {
+  return requested && (image
+    ? mood === 'thinking' || mood === 'waiting_provider'
+    : botAvatarExpression(mood) === 'gaze');
 }
 
 /** The expression is a view of known facts; no renderer timer invents agent activity. */

@@ -156,7 +156,7 @@ export function BotConversation({
     <BotInputContext.Provider value={conversation.answer}>
     <BotWorkPanel workspaceId={workspaceId} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n} botName={label}
-      avatar={<BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} interactive={false} />}
+      avatar={<BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} />}
       obligationGrants={obligations.grants} onOpenHistory={onOpenHistory} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}

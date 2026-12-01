@@ -2,7 +2,7 @@ import { BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { BOT_AVATAR_COLORS } from '@peer-agent/protocol';
-import { resolveCatPalette } from '../renderer/src/project-agent/botCatParts.ts';
+import { resolveCatAvatarConfig } from '../renderer/src/project-agent/botCatParts.ts';
 
 /** Change the real isolated bot profile, then inspect production message paint. */
 export async function checkBotMessageColors({ page, until, report, captureDirectory }) {
@@ -12,6 +12,7 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
     theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette,
     reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
   }), workspaceId);
+  const { coat } = resolveCatAvatarConfig(original.avatar, workspaceId);
   const reply = page.locator('#bot-msg-rc-message-9999');
   const changeColor = async color => {
     await page.getByRole('button', { name: '机器人设置', exact: true }).click();
@@ -50,8 +51,10 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
           };
           const user = document.querySelector('.bot-user-content');
           const body = bubble.getBoundingClientRect(), column = node.getBoundingClientRect();
+          const avatar = node.closest('.bot-thread-row').querySelector('.bot-message-author .bot-avatar');
           return { accent: node.closest('.bot-convo').style.getPropertyValue('--bot-message-accent'),
-            avatar: node.closest('.bot-thread-row').querySelector('.bot-avatar').style.getPropertyValue('--cat-ring-light'),
+            avatarBreed: avatar.dataset.avatarBreed,
+            avatarBackground: getComputedStyle(avatar.querySelector('.bot-avatar-backdrop')).fill,
             background: style.backgroundColor, bodyColor: style.color,
             quoteColor: getComputedStyle(node.querySelector('.bot-reply-bar-excerpt')).color,
             secondaryColor: style.getPropertyValue('--bot-reply-secondary'), bodyContrast: contrast(style.color),
@@ -61,7 +64,10 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
             fits: body.left >= column.left && body.right <= column.right };
         });
         assert.equal(sample.accent, color);
-        assert.equal(sample.avatar, resolveCatPalette(color).ringLight);
+        assert.equal(sample.avatarBreed, coat.id);
+        const background = theme === 'dark' ? coat.bgDark : coat.bgLight;
+        const rgb = background.match(/[0-9a-f]{2}/gi).map(channel => parseInt(channel, 16));
+        assert.equal(sample.avatarBackground, `rgb(${rgb.join(', ')})`);
         assert.ok(sample.bodyContrast >= 4.5 && sample.quoteContrast >= 4.5, JSON.stringify({ color, palette, theme, ...sample }));
         assert.ok(sample.fits);
         if (sample.userBackground) assert.deepEqual(sample.userBackground, sample.neutralBackground);
@@ -75,12 +81,15 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
     const firstColor = await page.locator('.bot-convo').evaluate(node => node.style.getPropertyValue('--bot-message-accent'));
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-001' }) }).click();
     await until(() => page.locator('.bot-main-title').innerText(), name => name === 'project-001');
-    const switched = await page.locator('.bot-convo').evaluate(node => ({
+    const switchedId = (await page.locator('.bot-row.is-open').getAttribute('id')).slice('bot-row-'.length);
+    const switched = await page.locator('.bot-convo').evaluate(async (node, workspaceId) => ({
       accent: node.style.getPropertyValue('--bot-message-accent'),
-      avatar: document.querySelector('.bot-main-head .bot-avatar').style.getPropertyValue('--cat-ring-light'),
-    }));
-    assert.ok(BOT_AVATAR_COLORS.includes(switched.accent));
-    assert.equal(switched.avatar, resolveCatPalette(switched.accent).ringLight);
+      avatar: (await window.peerAgent.projectAgentGet({ workspaceId })).item.profile.avatar,
+      breed: document.querySelector('.bot-main-head .bot-avatar').dataset.avatarBreed,
+    }), switchedId);
+    const expected = resolveCatAvatarConfig(switched.avatar, switchedId);
+    assert.equal(switched.accent, expected.color);
+    assert.equal(switched.breed, expected.coat.id);
     await page.locator(`#bot-row-${workspaceId}`).click();
     await until(() => page.locator('.bot-convo').evaluate(node => node.style.getPropertyValue('--bot-message-accent')), color => color === firstColor);
     report.botMessageColors = { cases, identitySwitch: true, savedColorApplied: true };

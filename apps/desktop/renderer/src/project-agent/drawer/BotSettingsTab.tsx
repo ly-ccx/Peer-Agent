@@ -7,11 +7,7 @@ import { BotModelFeedback } from '../BotModelFeedback';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import {
   BOT_AVATAR_COLORS,
-  BOT_AVATAR_HEADS,
-  BOT_AVATAR_NECKS,
   type BotAvatar,
-  type BotAvatarHead,
-  type BotAvatarNeck,
   type BotAvatarPartsPatch,
   type BotProfile,
   type BotProfileCommunicationStyle,
@@ -27,8 +23,7 @@ import { BotApprovalFields, BotPolicyFields } from './BotPolicyFields';
 import { PeerIcon } from '../../ui/icons/PeerIcon';
 import { BotAvatar as BotAvatarView, botAvatarDisplayColor } from '../BotAvatar';
 import {
-  CAT_COATS,
-  createRandomCatParts,
+  CAT_COAT_PICKER_ORDER,
   resolveCatAvatarConfig,
   type BotAvatarShape,
 } from '../botCatParts';
@@ -47,14 +42,6 @@ const COLOR_NAME_KEYS: readonly TranslationKey[] = [
   'projectAgent.drawer.settings.avatarColor.7',
 ];
 
-type StudioTab = 'coat' | 'head' | 'neck';
-
-const STUDIO_TABS: readonly { readonly id: StudioTab; readonly labelKey: TranslationKey }[] = [
-  { id: 'coat', labelKey: 'projectAgent.drawer.settings.avatarTab.coat' },
-  { id: 'head', labelKey: 'projectAgent.drawer.settings.avatarTab.head' },
-  { id: 'neck', labelKey: 'projectAgent.drawer.settings.avatarTab.neck' },
-];
-
 const COAT_LABEL_KEYS: Readonly<Record<BotAvatarShape, TranslationKey>> = {
   circle: 'projectAgent.drawer.settings.avatarCoat.circle',
   square: 'projectAgent.drawer.settings.avatarCoat.square',
@@ -64,26 +51,6 @@ const COAT_LABEL_KEYS: Readonly<Record<BotAvatarShape, TranslationKey>> = {
   diamond: 'projectAgent.drawer.settings.avatarCoat.diamond',
   triangle: 'projectAgent.drawer.settings.avatarCoat.triangle',
   star: 'projectAgent.drawer.settings.avatarCoat.star',
-};
-
-const HEAD_LABEL_KEYS: Readonly<Record<BotAvatarHead, TranslationKey>> = {
-  none: 'projectAgent.drawer.settings.avatarHead.none',
-  beret: 'projectAgent.drawer.settings.avatarHead.beret',
-  glasses: 'projectAgent.drawer.settings.avatarHead.glasses',
-  beanie: 'projectAgent.drawer.settings.avatarHead.beanie',
-  vermeer: 'projectAgent.drawer.settings.avatarHead.vermeer',
-  straw: 'projectAgent.drawer.settings.avatarHead.straw',
-  headphones: 'projectAgent.drawer.settings.avatarHead.headphones',
-  crown: 'projectAgent.drawer.settings.avatarHead.crown',
-};
-
-const NECK_LABEL_KEYS: Readonly<Record<BotAvatarNeck, TranslationKey>> = {
-  bowtie: 'projectAgent.drawer.settings.avatarNeck.bowtie',
-  scarf: 'projectAgent.drawer.settings.avatarNeck.scarf',
-  sweater: 'projectAgent.drawer.settings.avatarNeck.sweater',
-  moon: 'projectAgent.drawer.settings.avatarNeck.moon',
-  sailor: 'projectAgent.drawer.settings.avatarNeck.sailor',
-  cape: 'projectAgent.drawer.settings.avatarNeck.cape',
 };
 
 function isProactivityLevel(value: string): value is ProactivityLevel {
@@ -115,7 +82,6 @@ export function BotSettingsTab({
 }) {
   const nameId = useId();
   const action = useSettingsAction();
-  const [studioTab, setStudioTab] = useState<StudioTab>('coat');
   const nameForm = useEditableResource(`bot.${workspaceId}.name`, profile.displayName, {
     read: async () => { const got = await readBotDetails(workspaceId); if (!got.ok || !got.profile) throw Error('read'); return got.profile.displayName; },
     write: async draft => { const displayName = draft.trim(); if (!displayName) throw Error('name'); const got = await clientApi.projectAgentUpdateProfile({ workspaceId, displayName }); if (!got.ok || !got.profile) throw Error('save'); onProfile(got.profile); return got.profile.displayName; },
@@ -134,15 +100,11 @@ export function BotSettingsTab({
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const resolvedCat = resolveCatAvatarConfig(profile.avatar, workspaceId);
-  const activeColorIndex = Math.max(0, BOT_AVATAR_COLORS.indexOf(resolvedCat.color));
   const previewBaseAvatar: Extract<BotAvatar, { kind: 'generated' }> = {
     kind: 'generated',
     shape: resolvedCat.shape,
     color: resolvedCat.color,
     variant: resolvedCat.variant,
-    head: resolvedCat.head,
-    neck: resolvedCat.neck,
-    backdrop: resolvedCat.backdrop,
   };
 
   const saveConcurrency = async (value: string) => { concurrencyForm.edit(value); await concurrencyForm.save(); };
@@ -181,14 +143,12 @@ export function BotSettingsTab({
     });
   }
   async function shuffleAvatar() {
-    await updateAvatarParts(createRandomCatParts(resolvedCat));
+    const otherCoats = CAT_COAT_PICKER_ORDER.filter(shape => shape !== resolvedCat.shape);
+    await updateAvatarParts({ shape: otherCoats[Math.floor(Math.random() * otherCoats.length)] });
   }
   async function changeAvatarColor(color: string) {
     if (busy || (profile.avatar.kind === 'generated' && botAvatarDisplayColor(profile.avatar.color) === color)) return;
-    await updateAvatarParts({ color });
-  }
-  async function toggleBackdrop() {
-    await updateAvatarParts({ backdrop: !resolvedCat.backdrop });
+    await updateAvatarParts({ color, shape: resolvedCat.shape });
   }
   async function remove() {
     if (busy) return;
@@ -222,35 +182,19 @@ export function BotSettingsTab({
           <div className="bot-avatar-settings bot-cat-studio-hero">
             <BotAvatarView avatar={profile.avatar} label={profile.displayName} workspaceId={workspaceId} />
             <div className="bot-cat-studio-meta">
-              <strong className="bot-cat-studio-title">
-                {`${i18n.t(COAT_LABEL_KEYS[resolvedCat.shape])} · ${i18n.t(COLOR_NAME_KEYS[activeColorIndex]!)}`}
-              </strong>
-              <div className="bot-cat-studio-tags">
-                <span>{i18n.t(HEAD_LABEL_KEYS[resolvedCat.head])}</span>
-                <span>{i18n.t(NECK_LABEL_KEYS[resolvedCat.neck])}</span>
-              </div>
+              {profile.avatar.kind === 'generated' ? (
+                <strong className="bot-cat-studio-title">{i18n.t(COAT_LABEL_KEYS[resolvedCat.shape])}</strong>
+              ) : null}
               <div className="bot-avatar-settings-actions">
                 <button type="button" className="ui-button bot-cat-studio-action" disabled={busy} onClick={() => { void shuffleAvatar(); }}>
                   {i18n.t('projectAgent.drawer.settings.avatarNew')}
-                </button>
-                <button
-                  type="button"
-                  className="ui-button bot-cat-studio-action bot-cat-studio-backdrop-toggle"
-                  aria-pressed={resolvedCat.backdrop}
-                  disabled={busy}
-                  onClick={() => { void toggleBackdrop(); }}
-                >
-                  {i18n.t('projectAgent.drawer.settings.avatarBackdrop')}
                 </button>
               </div>
             </div>
           </div>
 
           <div className="bot-avatar-colors" role="group" aria-label={i18n.t('projectAgent.drawer.settings.avatarColor')}>
-            <div className="bot-avatar-colors-head">
-              <span>{i18n.t('projectAgent.drawer.settings.avatarColor')}</span>
-              <small>{i18n.t('projectAgent.drawer.settings.avatarColorSyncHint')}</small>
-            </div>
+            <span className="bot-avatar-colors-head">{i18n.t('projectAgent.drawer.settings.avatarColor')}</span>
             <div className="bot-avatar-color-grid">
               {BOT_AVATAR_COLORS.map((color, index) => (
                 <button
@@ -268,97 +212,27 @@ export function BotSettingsTab({
             {profile.avatar.kind === 'image' ? <p className="bot-drawer-note">{i18n.t('projectAgent.drawer.settings.avatarColorImageHint')}</p> : null}
           </div>
 
-          <div className="bot-cat-builder">
-            <div className="bot-cat-tabs" role="tablist" aria-label={i18n.t('projectAgent.drawer.settings.avatar')}>
-              {STUDIO_TABS.map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  className={`bot-cat-tab${studioTab === tab.id ? ' is-active' : ''}`}
-                  aria-selected={studioTab === tab.id}
-                  onClick={() => setStudioTab(tab.id)}
-                >
-                  {i18n.t(tab.labelKey)}
-                </button>
-              ))}
-            </div>
-
-            <div className="bot-cat-part-grid" role="tabpanel">
-              {studioTab === 'coat'
-                ? CAT_COATS.map((coat) => {
-                  const selected = profile.avatar.kind === 'generated' && resolvedCat.shape === coat.shape;
-                  const label = i18n.t(COAT_LABEL_KEYS[coat.shape]);
-                  return (
-                    <button
-                      key={coat.shape}
-                      type="button"
-                      className={`bot-cat-part-tile${selected ? ' is-active' : ''}`}
-                      aria-pressed={selected}
-                      disabled={busy}
-                      onClick={() => { void updateAvatarParts({ shape: coat.shape }); }}
-                    >
-                      <BotAvatarView
-                        avatar={{ ...previewBaseAvatar, shape: coat.shape }}
-                        label={label}
-                        workspaceId={workspaceId}
-                        interactive={false}
-                      />
-                      <span>{label}</span>
-                    </button>
-                  );
-                })
-                : null}
-
-              {studioTab === 'head'
-                ? BOT_AVATAR_HEADS.map((head) => {
-                  const selected = profile.avatar.kind === 'generated' && resolvedCat.head === head;
-                  const label = i18n.t(HEAD_LABEL_KEYS[head]);
-                  return (
-                    <button
-                      key={head}
-                      type="button"
-                      className={`bot-cat-part-tile${selected ? ' is-active' : ''}`}
-                      aria-pressed={selected}
-                      disabled={busy}
-                      onClick={() => { void updateAvatarParts({ head }); }}
-                    >
-                      <BotAvatarView
-                        avatar={{ ...previewBaseAvatar, head }}
-                        label={label}
-                        workspaceId={workspaceId}
-                        interactive={false}
-                      />
-                      <span>{label}</span>
-                    </button>
-                  );
-                })
-                : null}
-
-              {studioTab === 'neck'
-                ? BOT_AVATAR_NECKS.map((neck) => {
-                  const selected = profile.avatar.kind === 'generated' && resolvedCat.neck === neck;
-                  const label = i18n.t(NECK_LABEL_KEYS[neck]);
-                  return (
-                    <button
-                      key={neck}
-                      type="button"
-                      className={`bot-cat-part-tile${selected ? ' is-active' : ''}`}
-                      aria-pressed={selected}
-                      disabled={busy}
-                      onClick={() => { void updateAvatarParts({ neck }); }}
-                    >
-                      <BotAvatarView
-                        avatar={{ ...previewBaseAvatar, neck }}
-                        label={label}
-                        workspaceId={workspaceId}
-                        interactive={false}
-                      />
-                      <span>{label}</span>
-                    </button>
-                  );
-                })
-                : null}
+          <div className="bot-cat-builder" role="group" aria-label={i18n.t('projectAgent.drawer.settings.avatarTab.coat')}>
+            <span className="bot-avatar-colors-head">{i18n.t('projectAgent.drawer.settings.avatarTab.coat')}</span>
+            <div className="bot-cat-part-grid">
+              {CAT_COAT_PICKER_ORDER.map(shape => {
+                const selected = profile.avatar.kind === 'generated' && resolvedCat.shape === shape;
+                const label = i18n.t(COAT_LABEL_KEYS[shape]);
+                return (
+                  <button
+                    key={shape}
+                    type="button"
+                    className={`bot-cat-part-tile${selected ? ' is-active' : ''}`}
+                    aria-label={label}
+                    aria-pressed={selected}
+                    disabled={busy}
+                    onClick={() => { void updateAvatarParts({ shape }); }}
+                  >
+                    <BotAvatarView avatar={{ ...previewBaseAvatar, shape }} label={label} workspaceId={workspaceId} />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
