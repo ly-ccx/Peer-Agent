@@ -302,3 +302,35 @@ fn matter_cancellation_waits_for_run_settlement() {
         "run-id"
     );
 }
+
+#[test]
+fn project_worker_runtime_projection_excludes_all_matter_writes() {
+    use peer_runtime::providers::{ProviderRegistry, RuntimeMode};
+    use std::sync::{Arc, Mutex};
+    let home = tempfile::tempdir().unwrap();
+    let supervisor = Arc::new(SessionSupervisor::new(home.path(), None));
+    let mut provider = ProviderRegistry::for_project_agent();
+    provider.register(Box::new(crate::provider::ProjectCapabilityProvider::new(
+        home.path(),
+        supervisor,
+        Arc::new(Mutex::new(crate::provider::TurnExecutionState::default())),
+    )));
+    let worker = provider.project_for_mode(RuntimeMode::Chat, None).unwrap();
+    let bot = provider
+        .project_for_mode(RuntimeMode::ProjectAgent, None)
+        .unwrap();
+    for name in [
+        "create_matter",
+        "update_matter",
+        "comment_matter",
+        "dispatch_matter_run",
+    ] {
+        assert!(worker.capability(name).is_none());
+        assert!(
+            provider
+                .prepare(&worker, name, json!({}), home.path(), home.path())
+                .is_err()
+        );
+        assert!(bot.capability(name).is_some());
+    }
+}

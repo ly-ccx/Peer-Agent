@@ -2973,6 +2973,10 @@ impl ProjectAgentRunner {
         let interactive_catalog_prompt = interactive_bridge
             .as_ref()
             .and_then(|bridge| bridge.catalog_prompt());
+        let index_content: Vec<_> = managed_indexes
+            .iter()
+            .map(|item| item.index.clone())
+            .collect();
         let context_id = format!(
             "{}:{}:{}",
             opts.conversation_id,
@@ -3007,17 +3011,21 @@ impl ProjectAgentRunner {
                     interactive_catalog_prompt: interactive_catalog_prompt.as_deref(),
                 },
                 &prior,
-                if include_memory {
-                    &managed_indexes
-                } else {
-                    &[]
-                },
+                if include_memory { &index_content } else { &[] },
             )
         };
-        let memory_refs: Vec<_> = managed_indexes
+        let mut memory_refs: Vec<_> = managed_indexes
             .iter()
-            .map(|(reference, _)| reference.clone())
+            .flat_map(|item| item.refs.iter().cloned())
+            .chain(
+                memories
+                    .iter()
+                    .take(64)
+                    .filter_map(crate::matter::memory::legacy_ref),
+            )
             .collect();
+        memory_refs.sort_unstable();
+        memory_refs.dedup();
         let memory_is_current = || {
             let current =
                 crate::memory::policy::effective_memory_policy(&self.data_home, opts.workspace_id);

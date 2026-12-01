@@ -519,16 +519,50 @@ impl MatterService {
         versions: MatterVersions,
         answer: Answer,
     ) -> Result<MatterCommit> {
-        let decision = self.read(scope, |read| {
-            let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
-            Ok(doc["needsYouDecision"].clone())
+        validate_key(operation)?;
+        let fingerprint = json!([
+            "answer",
+            id,
+            versions.revision,
+            versions.brief_revision,
+            answer
+        ]);
+        let (prior, decision) = self.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            let doc = read.get(id)?;
+            Ok((
+                read.replay(operation, &json!(["user", fingerprint]))?,
+                doc["needsYouDecision"].clone(),
+            ))
         })?;
+        if let Some(prior) = prior {
+            return Ok(prior);
+        }
         if decision["linkedCoordinationRequestId"] != answer.request_id {
             return self.answer_decision(scope, operation, id, versions, answer);
         }
-        let mut host_receipt = if decision["settledAt"].is_null() {
+        let canonical = supervisor
+            .matter_coordination_decisions(scope)
+            .map_err(|error| MatterError::Rejected(error.code))?;
+        let receipt = canonical
+            .iter()
+            .find(|row| row["matterId"] == id && row["requestId"] == answer.request_id)
+            .map(|row| &row["receipt"]);
+        let receipt_id = if let Some(receipt) = receipt.filter(|receipt| receipt.is_object()) {
+            let same = receipt["inputId"] == operation
+                && receipt["chosenOption"]["id"].as_str() == answer.option_id.as_deref()
+                && receipt["freeText"].as_str() == answer.text.as_deref().map(str::trim);
+            if !same {
+                return Err(MatterError::Rejected("DECISION_CLOSED"));
+            }
+            receipt["receiptId"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .to_owned()
+        } else {
             self.read(scope, |read| {
-                checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)
+                let doc = checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)?;
+                require_active(&doc)
             })?;
             let input = peer_protocol::SubmitCoordinationDecision {
                 workspace_id: scope.to_owned(),
@@ -542,28 +576,24 @@ impl MatterService {
                 actor_ref: "local-user".to_owned(),
                 input_id: operation.to_owned(),
             };
-            let saved = supervisor
+            supervisor
                 .submit_coordination_decision(input)
-                .map_err(|error| MatterError::Rejected(error.code))?;
-            self.reconcile_coordination(supervisor, scope)?
-                .into_iter()
-                .find(|receipt| receipt["matterId"] == id)
-                .unwrap_or_else(
-                    || json!({"ok":true,"version":VERSION,"workspaceId":scope,"matterId":id}),
-                )
-                .as_object()
-                .ok_or_else(invalid)?
-                .clone()
-                .into_iter()
-                .chain([("answerReceiptId".to_owned(), json!(saved.receipt_id))])
-                .collect::<serde_json::Map<_, _>>()
-        } else {
-            return Err(MatterError::Rejected("DECISION_CLOSED"));
+                .map_err(|error| MatterError::Rejected(error.code))?
+                .receipt_id
         };
-        host_receipt.insert("requestId".to_owned(), json!(answer.request_id));
-        Ok(MatterCommit {
-            receipt: Value::Object(host_receipt),
-            replay: false,
+        self.reconcile_coordination(supervisor, scope)?;
+        let op = Operation {
+            scope,
+            id: operation,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.mutate(&op, &fingerprint, |tx| {
+            let doc = tx.get(id)?;
+            Ok(json!({"ok":true,"version":VERSION,"workspaceId":scope,"matterId":id,
+                "number":doc["number"],"revision":doc["revision"],"briefRevision":doc["briefRevision"],
+                "status":doc["status"], "requestId":answer.request_id,"answerReceiptId":receipt_id,
+            }))
         })
     }
 }

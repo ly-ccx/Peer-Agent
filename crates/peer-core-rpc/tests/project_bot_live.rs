@@ -3762,8 +3762,64 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+    let ask = client.call("project.matter.update", json!({
+        "workspaceId":ws,"matterId":ids[1],"operationId":"ask-b","revision":1,
+        "patch":{"decision":{"context":"Choose next step","question":"Which option should we use?",
+            "options":[{"id":"left","label":"Left"},{"id":"right","label":"Right"}]}},
+    })).await;
+    assert_eq!(ask["status"], "waiting", "{ask}");
+    let detail = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":ws,"matterId":ids[1]}),
+        )
+        .await;
+    let answered = client.call("project.matter.answer_decision", json!({
+        "workspaceId":ws,"matterId":ids[1],"operationId":"answer-b","revision":2,
+        "answer":{"requestId":detail["matter"]["needsYouDecision"]["requestId"],"text":"Please keep the default"},
+    })).await;
+    assert_eq!(answered["ok"], true, "{answered}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let store = peer_store::matter::MatterStore::new(&home);
+    loop {
+        let done = store
+            .read(
+                ws,
+                |read| -> Result<_, peer_store::matter::MatterStoreError> {
+                    Ok(read
+                        .unwrap()
+                        .outbox(10)?
+                        .iter()
+                        .all(|intent| intent.kind != "wake_matter_thread"))
+                },
+            )
+            .unwrap();
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Matter quiet wake did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let quiet = client
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":ws,"matterId":ids[1]}),
+        )
+        .await;
+    assert_eq!(
+        quiet["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "agent_reply")
+            .count(),
+        1
+    );
     let rows = recorded.lock().await;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     let systems: Vec<_> = rows
         .iter()
         .map(|request| {
@@ -3789,6 +3845,8 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     assert!(!requests[2].contains("A first reply"));
     assert!(!requests[3].contains("B first reply"));
     assert!(requests[3].contains("A-only comment marker"));
+    assert!(requests[4].contains("Please keep the default"));
+    assert!(!requests[4].contains("A-only comment marker"));
     drop(rows);
     client.shutdown(handle).await;
     stop.cancel();

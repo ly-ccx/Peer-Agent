@@ -33,7 +33,10 @@ impl MatterService {
             _ => return Err(denied()),
         }
         let key = crate::memory::migration::read_purge_key(&self.home).map_err(|_| denied())?;
-        if MemoryGovernance::existing_references_admitted(&self.home, &key, refs)
+        let legacy = crate::memory::migration::read_memory_format(&self.home)
+            .map_err(|_| denied())?
+            .is_none();
+        if MemoryGovernance::existing_references_admitted(&self.home, &key, refs, legacy)
             .map_err(|_| denied())?
             != Some(true)
         {
@@ -54,12 +57,13 @@ impl MatterService {
 }
 
 /// Collect the canonical, governed index at the common Bot context seam.
+/// A topic stays in the visible index only while its exact source is admitted.
 pub(crate) fn managed_prompt_indexes(
     home: &Path,
     workspace: &str,
     workspace_path: &Path,
     now_ms: i64,
-) -> Vec<(MemoryRef, String)> {
+) -> Vec<ManagedPromptIndex> {
     use crate::memory::migration::{MemoryRootStatus, memory_root_status, open_memory_governance};
     use peer_store::memory_markdown::MemoryMarkdown;
     if memory_root_status(home) != MemoryRootStatus::Published {
@@ -79,10 +83,66 @@ pub(crate) fn managed_prompt_indexes(
     .filter_map(|(scope, path)| {
         let source = MemoryMarkdown::open(home, scope, path, &governance).ok()?;
         let index = source.admit("MEMORY.md", None, now_ms).ok()?;
-        let text: String = index.body().chars().take(4_000).collect();
-        Some((index.reference, text))
+        let mut refs = Vec::new();
+        let text = index
+            .body()
+            .lines()
+            .take(80)
+            .filter(|line| {
+                let Some((_, link)) = line.split_once("](topics/") else {
+                    return true;
+                };
+                let Some((filename, _)) = link.split_once(')') else {
+                    return false;
+                };
+                if refs.len() >= 20 {
+                    return false;
+                }
+                match source.admit(filename, None, now_ms) {
+                    Ok(document) => {
+                        refs.push(document.reference);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+            .chars()
+            .take(4000)
+            .collect();
+        refs.push(index.reference.clone());
+        Some(ManagedPromptIndex {
+            index: (index.reference, text),
+            refs,
+        })
     })
     .collect()
+}
+
+pub(crate) struct ManagedPromptIndex {
+    pub(crate) index: (MemoryRef, String),
+    pub(crate) refs: Vec<MemoryRef>,
+}
+
+pub(crate) fn legacy_ref(item: &crate::MemoryItem) -> Option<MemoryRef> {
+    use peer_protocol::memory::MemoryRevision;
+    if !peer_protocol::memory::valid_memory_id(&item.id) {
+        return None;
+    }
+    let scope_key = match item.workspace_id.as_deref() {
+        Some(workspace) => MemoryScopeKey::project(workspace).ok()?,
+        None if item.scope == "user" => MemoryScopeKey::global(),
+        None => return None,
+    };
+    Some(MemoryRef {
+        scope_key,
+        id: item.id.clone(),
+        revision: MemoryRevision::from_bytes(item.text.as_bytes()),
+    })
 }
 
 impl MatterService {

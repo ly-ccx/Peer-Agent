@@ -288,6 +288,27 @@ pub enum MatterGroup {
 }
 
 impl MatterRead<'_> {
+    pub fn replay(
+        &self,
+        operation: &str,
+        request: &Value,
+    ) -> MatterStoreResult<Option<MatterCommit>> {
+        let row: Option<(Vec<u8>, String)> = self.db.query_row(
+            "SELECT fingerprint,receipt_json FROM matter_idempotency WHERE scope=?1 AND operation_id=?2",
+            params![self.scope,operation], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?;
+        if let Some((stored, receipt)) = row {
+            if stored != fingerprint(request)? {
+                return Err(MatterStoreError::OperationConflict);
+            }
+            return Ok(Some(MatterCommit {
+                receipt: decode(&receipt)?,
+                replay: true,
+            }));
+        }
+        Ok(None)
+    }
+
     pub fn get(&self, id: &str) -> MatterStoreResult<Value> {
         let doc: String = self
             .db
