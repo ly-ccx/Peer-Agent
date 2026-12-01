@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { readPreviewBytes, samePreviewFile } from './document-preview-path.mjs';
 
@@ -38,6 +38,7 @@ export function createDocumentPreviewAccess({ resolveScoped, currentContext, has
       if (isProtected(target, taskRoot)) return { ok: false, status: 'sensitive_path' };
       const identity = statSync(target);
       if (!identity.isFile()) return { ok: false, status: 'not_file' };
+      accessSync(target, constants.R_OK);
       return { ok: true, target, identity };
     } catch (error) {
       return { ok: false, status: ['ENOENT', 'ENOTDIR'].includes(error?.code) ? 'not_found'

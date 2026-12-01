@@ -45,7 +45,7 @@ execFileSync('git', ['-C', project, 'branch', 'moving-base', baseCommit]);
 writeFileSync(path.join(project, 'staged.md'), '# STAGED_CHANGE_OK\n');
 execFileSync('git', ['-C', project, 'add', 'staged.md']);
 writeFileSync(path.join(project, 'guide.md'), '# DOCUMENT_BODY_OK\n\nDIFF_CHANGE_OK\n');
-const outside = path.join(home, 'private.txt'); writeFileSync(outside, 'OUTSIDE_SECRET_MUST_NOT_RENDER');
+const outside = path.join(root, 'outside.txt'); writeFileSync(outside, 'OUTSIDE_SECRET_MUST_NOT_RENDER');
 const now = new Date().toISOString();
 const taskTree = path.join(home, 'internal-task-worktrees', 'fixture');
 mkdirSync(path.dirname(taskTree), { recursive: true });

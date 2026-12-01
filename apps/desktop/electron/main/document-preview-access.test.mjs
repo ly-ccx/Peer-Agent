@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
   rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -172,6 +172,10 @@ test('sensitive lexical and physical paths never offer confirmation, including o
   assert.equal((await f.request(path.join(f.repo, 'escape.md'))).canRequestSingleFilePreview, undefined);
   assert.equal((await f.request(path.join(f.base, 'missing.md'))).status, 'not_found');
   assert.equal((await f.request(path.join(f.base, 'Documents'))).status, 'not_file');
+  if (process.getuid?.() > 0) {
+    chmodSync(f.temporary, 0o000);
+    assert.deepEqual(await f.request(f.temporary), { ok: false, status: 'permission_denied' });
+  }
 });
 
 test('approval and subsequent reads fail when the file is replaced and retain binary and size bounds', async t => {

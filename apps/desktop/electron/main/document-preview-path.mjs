@@ -37,15 +37,17 @@ export function samePreviewFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
+function previewChanged() {
+  return Object.assign(new Error('source_changed'), { code: 'PREVIEW_SOURCE_CHANGED' });
+}
+
 /** Read a bounded snapshot from the same regular file that the host authorized. */
 export function readPreviewBytes(target, expected, limit) {
   const fd = openSync(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || !samePreviewFile(info, expected) || realpathSync(target) !== target
-      || !samePreviewFile(statSync(target), expected)) {
-      throw Object.assign(new Error('source_changed'), { code: 'PREVIEW_SOURCE_CHANGED' });
-    }
+      || !samePreviewFile(statSync(target), expected)) throw previewChanged();
     const buffer = Buffer.alloc(Math.min(info.size, limit) + 1);
     let offset = 0;
     while (offset < buffer.length) {
@@ -53,6 +55,8 @@ export function readPreviewBytes(target, expected, limit) {
       if (count === 0) break;
       offset += count;
     }
+    const after = fstatSync(fd);
+    if (offset <= limit && (after.size !== offset || after.mtimeMs !== info.mtimeMs)) throw previewChanged();
     return buffer.subarray(0, offset);
   } finally {
     closeSync(fd);
