@@ -36,6 +36,7 @@ const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
 });
 const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
+  '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
 });
 const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
@@ -45,6 +46,7 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../state/drawerState': await import('../state/drawerState.ts'),
   '../state/TaskCancellation': { useTaskCancellation: nothing },
   '../state/taskCancellationFocus': {},
+  '../state/botWorkState': await import('../state/botWorkState.ts'),
   '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
   '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
@@ -73,12 +75,15 @@ function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', de
   }));
 }
 
-test('the task stage has no second header and docks the current plan before the Touch Bar', () => {
+test('the task stage floats a current plan over the composer and retains the Touch Bar for a stale plan', () => {
   const markup = render();
   assert.match(markup, /aria-labelledby="task-title"/);
   assert.doesNotMatch(markup, /bot-task-strip|View task brief|class="bot-task-notice-action"[^>]*>Brief<\/button>/);
-  assert.match(markup, /bot-task-conversation-stage.*bot-composer-unit"><section class="bot-working-plan".*bot-working-plan-preview" title="Verify">Verify<\/span>.*bot-touchbar-strip/s);
-  assert.doesNotMatch(render(2), /bot-working-plan/);
+  assert.match(markup, /bot-task-conversation-stage.*bot-composer-shell"><section class="bot-working-plan".*bot-working-plan-preview" title="Verify">Verify<\/span>.*bot-composer-unit/s);
+  assert.doesNotMatch(markup, /bot-touchbar-strip/);
+  const stalePlan = render(2);
+  assert.doesNotMatch(stalePlan, /bot-working-plan/);
+  assert.match(stalePlan, /bot-touchbar-strip/);
 });
 
 test('the composer and inspector use the same frozen model name and localized effort', () => {

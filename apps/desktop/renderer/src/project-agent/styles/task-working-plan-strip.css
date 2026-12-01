@@ -1,56 +1,41 @@
 .bot-working-plan {
-  flex: none;
+  position: relative;
+  display: grid;
+  justify-items: center;
   min-width: 0;
-  border-bottom: 1px solid var(--chrome-hairline);
-  color: var(--graphite-soft);
-  font-size: var(--ui-font-meta);
+  margin-block-end: var(--space-2);
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
   line-height: var(--ui-line-control);
 }
 
 .bot-working-plan-strip {
+  --peer-corner: round;
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  width: 100%;
+  width: min(90%, 36rem);
+  min-width: 0;
   min-height: var(--space-8);
   padding: var(--space-1) var(--space-3);
-  border: 0;
-  border-radius: calc(var(--ui-radius-composer) - 1px) calc(var(--ui-radius-composer) - 1px) 0 0;
-  background: transparent;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-surface-elevated);
   color: inherit;
+  box-shadow: var(--shadow-popover);
   font: inherit;
   text-align: start;
   cursor: pointer;
 }
 
-.bot-working-plan-strip[aria-expanded="true"] {
-  border-top: 1px solid var(--chrome-hairline);
-  border-radius: 0;
-}
-
-.bot-working-plan-strip:hover {
+.bot-working-plan-strip:is(:hover, [aria-expanded="true"]) {
   background: var(--ui-surface-hover);
 }
 
 .bot-working-plan-strip:focus-visible,
-.bot-working-plan-details:focus-visible {
+.bot-working-plan-scroll:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: calc(-1 * var(--ui-focus-width));
-}
-
-.bot-working-plan-strip > svg {
-  flex: none;
-}
-
-.bot-working-plan + .bot-touchbar-strip {
-  border-radius: 0;
-}
-
-.bot-working-plan-count {
-  flex: none;
-  color: var(--graphite-base);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
 }
 
 .bot-working-plan-preview {
@@ -61,13 +46,92 @@
   text-overflow: ellipsis;
 }
 
+.bot-working-plan-chevron {
+  flex: none;
+  color: var(--graphite-soft);
+  transition: transform var(--za-motion-medium) var(--za-ease-standard);
+}
+
+.bot-working-plan-strip[aria-expanded="true"] .bot-working-plan-chevron {
+  transform: rotate(180deg);
+}
+
+.bot-working-plan-count {
+  flex: none;
+  color: var(--graphite-soft);
+  font-family: var(--font-mono);
+  font-size: var(--ui-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+
 .bot-working-plan-details {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: calc(100% + var(--space-2));
+  display: grid;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-surface-elevated);
+  box-shadow: var(--shadow-popover);
+  transform-origin: center bottom;
+  transform: translateY(var(--za-motion-shift-sm)) scale(0.985);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    transform var(--za-motion-medium) var(--za-ease-standard),
+    opacity var(--za-motion-medium) var(--za-ease-standard),
+    visibility 0s linear var(--za-motion-medium);
+}
+
+.bot-working-plan-details[data-open="true"] {
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+
+/* Keep hover ownership while crossing the gap from pill to panel. */
+.bot-working-plan-details::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: 100%;
+  block-size: calc(var(--space-2) + 2px);
+}
+
+.bot-working-plan-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font-weight: 500;
+}
+
+.bot-working-plan-track {
+  height: 2px;
+  margin-inline: var(--space-3);
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-border-subtle);
+  overflow: hidden;
+}
+
+.bot-working-plan-fill {
+  height: 100%;
+  background: var(--graphite-soft);
+  border-radius: inherit;
+  transform-origin: left center;
+  transition: transform var(--za-motion-medium) var(--za-ease-standard);
+}
+
+.bot-working-plan-scroll {
+  min-width: 0;
   max-height: min(240px, 34vh);
   overflow: auto;
   overscroll-behavior: contain;
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--ui-radius-composer) var(--ui-radius-composer) 0 0;
-  overflow-wrap: anywhere;
+  padding: var(--space-2);
+  border-radius: 0 0 var(--ui-radius-panel) var(--ui-radius-panel);
 }
 
 .bot-working-plan-steps {
@@ -83,20 +147,81 @@
   grid-template-columns: auto minmax(0, 1fr);
   align-items: start;
   gap: var(--space-2);
-}
-
-.bot-working-plan-steps small,
-.bot-working-plan-invariants {
-  display: block;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--ui-radius-control-compact);
   color: var(--graphite-soft);
-  font-size: var(--ui-font-caption);
+}
+
+.bot-working-plan-steps > li[data-status="in_progress"] {
+  background: var(--ui-surface-hover);
+  color: var(--graphite-base);
+  font-weight: 600;
+  padding-block: var(--space-2);
+}
+
+.bot-working-plan-step-title {
+  overflow-wrap: anywhere;
+}
+
+.bot-working-plan-step-status {
+  margin-inline-end: var(--space-2);
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+}
+
+.bot-working-plan-steps > li[data-status="blocked"] .bot-working-plan-step-status {
+  color: var(--state-danger);
+}
+
+.bot-working-plan-note {
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  display: block;
+  margin-block-start: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-working-plan-steps > li[data-status="in_progress"] .bot-working-plan-note {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .bot-working-plan-invariants {
-  margin-top: var(--space-2);
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  margin: var(--space-2) var(--space-2) var(--space-1);
+  overflow-wrap: anywhere;
 }
 
 .bot-working-plan-invariants ul {
   margin-block: 0;
   padding-inline-start: var(--space-4);
+}
+
+.bot-working-plan-indicator {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  min-height: 1lh;
+}
+
+.bot-working-plan-indicator[data-status="completed"] { color: var(--state-success); }
+.bot-working-plan-indicator[data-status="pending"] { color: var(--graphite-fade); }
+.bot-working-plan-indicator:is([data-status="failed"], [data-status="blocked"]) { color: var(--state-danger); }
+
+.bot-working-plan-spinner-track {
+  opacity: 0.24;
+}
+
+.bot-working-plan-spinner {
+  transform-origin: center;
+  --motion-spin-duration: var(--za-motion-progress-spin);
+  transform-box: view-box;
 }

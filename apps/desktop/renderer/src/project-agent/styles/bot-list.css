@@ -589,6 +589,15 @@
   align-items: flex-end;
 }
 
+.bot-row-side:has(.bot-unread) {
+  display: grid;
+  align-self: stretch;
+  grid-template-rows: 1fr 1fr;
+  align-items: center;
+  justify-items: end;
+  gap: 2px;
+}
+
 .bot-row-time {
   font-size: 11px;
   color: var(--graphite-soft);
@@ -611,17 +620,18 @@
   min-width: 18px;
   height: 18px;
   padding: 0 6px;
-  color: var(--chrome-canvas);
+  color: var(--bot-tone-amber);
   font-size: 10.5px;
   font-weight: 600;
-  background: var(--graphite-base);
+  background: color-mix(in srgb, var(--bot-tone-amber) 12%, transparent);
   border-radius: var(--ui-radius-pill);
 }
 
 .bot-unread {
-  width: 8px;
-  height: 8px;
-  background: var(--graphite-base);
+  --peer-corner: round;
+  width: 7px;
+  height: 7px;
+  background: var(--azure-seal);
   border-radius: var(--ui-radius-circle);
 }
 
@@ -853,39 +863,40 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 2px 4px 6px 32px;
+  --bot-task-guide-inset: 22px;
+  padding: 2px var(--space-1) 6px calc(var(--bot-task-guide-inset) + 2px);
 }
 .bot-sidebar-tasks::before {
   content: '';
   position: absolute;
-  left: 24px;
+  inset-inline-start: var(--bot-task-guide-inset);
   top: 2px;
   bottom: 10px;
   width: 1px;
-  background: color-mix(in srgb, var(--graphite-base) 8%, transparent);
+  background: var(--ui-border-subtle);
   pointer-events: none;
 }
 
 .bot-sidebar-task {
   display: grid;
-  grid-template-columns: 15px minmax(0, 1fr);
+  grid-template-columns: 14px minmax(0, 1fr);
   align-items: center;
   gap: 6px;
   width: 100%;
   min-height: 28px;
-  padding: 4px 8px;
+  padding: var(--space-1) var(--space-1) var(--space-1) 3px;
   border: 0;
-  border-radius: var(--ui-radius-row);
+  border-radius: var(--ui-radius-control-compact);
   background: transparent;
   color: var(--graphite-soft);
   font: inherit;
   font-size: 12.2px;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: background var(--za-motion-fast) ease, color var(--za-motion-fast) ease;
 }
 .bot-sidebar-task:has(> .bot-sidebar-task-duration) {
-  grid-template-columns: 15px minmax(0, 1fr) max-content;
+  grid-template-columns: 14px minmax(0, 1fr) max-content;
 }
 
 .bot-sidebar-task-duration {
@@ -919,8 +930,8 @@
 
 .bot-sidebar-task:focus-visible,
 .bot-sidebar-task-more:focus-visible {
-  outline: 1.5px solid var(--azure-seal);
-  outline-offset: -1px;
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
 }
 
 .bot-sidebar-task[data-task-tone="warn"] {

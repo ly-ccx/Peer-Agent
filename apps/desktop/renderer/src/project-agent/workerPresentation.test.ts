@@ -92,6 +92,7 @@ const { TouchBarTray } = loadComponent<typeof import('./conversation/TouchBarTra
   '../state/workerStatus': status,
 });
 const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorkingPlanStrip')>('./task-workspace/TaskWorkingPlanStrip.tsx', {
+  '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
   '../../ui/icons': icons,
   '../styles/task-working-plan-strip.css': {},
 });
@@ -104,6 +105,7 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../state/drawerState': drawerState,
   '../state/TaskCancellation': { useTaskCancellation: () => ({ states: {}, cancel() {} }) },
   '../state/taskCancellationFocus': {},
+  '../state/botWorkState': { canCancelTask },
   '../conversation/ComposerTouchBar': { ComposerTouchBar },
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
@@ -338,7 +340,7 @@ test('task workspace Touch Bar animates only real execution or verification and 
     total: 1, completed: 1, blocked: 0, steps: [{ title: 'Prepare report', status: 'completed' }],
   };
   const awaiting = renderWorkspace({ status: 'result_ready', verificationActive: false, followUp, workingPlan });
-  assert.match(awaiting, /aria-label="工作计划"/);
+  assert.match(awaiting, /aria-label="执行计划"/);
   assert.match(awaiting, /bot-tb-status-text">等待主 Bot 汇报结果/);
   assert.match(awaiting, /title="撤回任务" aria-label="撤回任务"><svg data-icon="close"><\/svg><span>撤回<\/span>/);
   assert.doesNotMatch(awaiting, /motion-spin|>停止</);
@@ -349,7 +351,7 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.match(awaitingEnglish, /title="Withdraw task" aria-label="Withdraw task"/);
 
   const verifying = renderWorkspace({ status: 'verifying', conversationId: 'live-verifier', verificationActive: true, followUp, workingPlan });
-  assert.match(verifying, /aria-label="工作计划"/);
+  assert.match(verifying, /aria-label="执行计划"/);
   assert.equal((verifying.match(/data-icon="loader" class="motion-spin"/g) ?? []).length, 1);
   assert.match(verifying, /bot-tb-status-text">正在核对结果/);
   assert.match(verifying, /data-icon="stop"><\/svg><span>停止<\/span>/);

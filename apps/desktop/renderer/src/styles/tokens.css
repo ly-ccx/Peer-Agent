@@ -338,6 +338,7 @@
   --za-motion-fast: 120ms;
   --za-motion-medium: 200ms;
   --za-motion-slow: 320ms;
+  --za-motion-progress-spin: 1s; /* Sustained progress uses a slower cadence than transitions. */
   --za-motion-iridescent-flow: 3.2s;
   /* 位移上限（克制原则：位移类基元 ≤ 24px，见动效规范准入纪律 §4.3）
    * 语义基元的入场上移 / 退场下移统一引用，禁止在组件里写 magic number。 */

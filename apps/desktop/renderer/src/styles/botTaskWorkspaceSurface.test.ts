@@ -37,13 +37,14 @@ test('standalone chat and its composer backing keep the shared chrome canvas', (
   assert.doesNotMatch(workspaceCss, /^\.chat-(?:surface|composer-wrap)\b/m);
 });
 
-test('the docked plan shares the composer surface and bounds its scrollable details', () => {
+test('the floating plan leaves composer layout fixed and bounds its scrollable details', () => {
   const planCss = readFileSync(new URL('../project-agent/styles/task-working-plan-strip.css', import.meta.url), 'utf8');
   assert.doesNotMatch(workspaceCss, /\.bot-task-strip/);
-  assert.match(ruleBody(planCss, '.bot-working-plan'), /border-bottom: 1px solid var\(--chrome-hairline\)/);
-  assert.match(ruleBody(planCss, '.bot-working-plan-strip'), /background: transparent/);
-  assert.match(ruleBody(planCss, '.bot-working-plan-details'), /max-height: min\(240px, 34vh\)[^}]+overflow: auto/);
-  assert.match(ruleBody(planCss, '.bot-working-plan + .bot-touchbar-strip'), /border-radius: 0/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-strip'), /border-radius: var\(--ui-radius-pill\)/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-details'), /position: absolute;[^}]+inset-block-end: calc\(100%/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-scroll'), /max-height: min\(240px, 34vh\)[^}]+overflow: auto/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-note'), /text-overflow: ellipsis;[^}]+white-space: nowrap/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-steps > li[data-status="in_progress"] .bot-working-plan-note'), /-webkit-line-clamp: 2/);
 });
 
 test('a narrow task composer gives the frozen model room to wrap beside access controls', () => {

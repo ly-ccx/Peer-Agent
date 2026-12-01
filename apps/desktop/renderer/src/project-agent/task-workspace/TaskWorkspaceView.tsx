@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotProfile, InputDraftTaskRef, ModelRoutingMenuOption } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -9,6 +9,7 @@ import { formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, is
 import type { TaskReportRead } from '../state/taskDetailState';
 import { useTaskCancellation } from '../state/TaskCancellation';
 import { taskCancellationFocus } from '../state/taskCancellationFocus';
+import { canCancelTask } from '../state/botWorkState';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
@@ -113,6 +114,8 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   i18n,
   isZh,
   onFeedback,
+  onCancel,
+  cancelBusy,
 }: {
   readonly workspaceId: string;
   readonly sessionId: string;
@@ -123,6 +126,8 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   readonly i18n: I18nRuntime;
   readonly isZh: boolean;
   readonly onFeedback: (feedback: TaskFollowUpFeedback | null) => void;
+  readonly onCancel?: MouseEventHandler<HTMLButtonElement>;
+  readonly cancelBusy?: boolean;
 }) {
   const [followUpText, setFollowUpText] = useState('');
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
@@ -205,15 +210,25 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
             {isZh ? `围绕当前任务发送给 ${botDisplayName}` : `Sends to ${botDisplayName} with task context`}
           </span>
         </div>
-        <button
-          type="submit"
-          className="bot-task-send-btn"
-          disabled={sendingFollowUp || permissionSaving || !followUpText.trim()}
-          aria-label={i18n.t('projectAgent.chat.send')}
-          title={i18n.t('projectAgent.chat.send')}
-        >
-          <PeerIcon name="send" size={16} />
-        </button>
+        <div className="bot-task-followup-actions">
+          {onCancel ? (
+            <button type="button" className="bot-task-send-btn bot-task-stop-btn"
+              disabled={cancelBusy} onClick={onCancel}
+              aria-label={i18n.t(cancelBusy ? 'projectAgent.task.stopping' : 'chat.thread.stop')}
+              title={i18n.t(cancelBusy ? 'projectAgent.task.stopping' : 'chat.thread.stop')}>
+              <PeerIcon name="stop" size={14} />
+            </button>
+          ) : null}
+          <button
+            type="submit"
+            className="bot-task-send-btn"
+            disabled={sendingFollowUp || permissionSaving || !followUpText.trim()}
+            aria-label={i18n.t('projectAgent.chat.send')}
+            title={i18n.t('projectAgent.chat.send')}
+          >
+            <PeerIcon name="send" size={16} />
+          </button>
+        </div>
       </div>
     </form>
   );
@@ -428,6 +443,22 @@ export function TaskWorkspaceView({
     : '';
   const workingPlan = session.followUpEpoch === undefined || session.workingPlan?.epoch === session.followUpEpoch
     ? session.workingPlan : undefined;
+  const blockedExecution = Boolean(pendingApproval || session.coordinationDecision || session.blockedReason
+    || session.resourceBlocker || followUp?.owner === 'user');
+  const stopping = session.status === 'stopping' || session.coordination?.phase === 'stopping';
+  const running = session.status === 'running' && !ended && !verifying && !stopping
+    && !blockedExecution && !session.queueReason && !session.queuedBehind?.length;
+  const executionState = session.status === 'failed' || isVerificationFailed(session) ? 'failed'
+    : stopping || session.status === 'paused' || session.status === 'cancelled' ? 'stopped'
+      : blockedExecution ? 'blocked' : running ? 'running' : 'inactive';
+  // The plan can replace plain running copy. Actionable lifecycle states still
+  // use the touch bar, and the same cancel action stays available beside Send.
+  const showInlinePlan = Boolean(running && workingPlan?.steps.length);
+  const cancelBusy = Boolean(cancelState?.pending || session.status === 'stopping');
+  const onCancel: MouseEventHandler<HTMLButtonElement> | undefined = cancellation ? event => {
+    const finishFocus = taskCancellationFocus(event.currentTarget);
+    void cancellation.cancel({ ...session, title }, i18n).then(finishFocus, () => finishFocus(false));
+  } : undefined;
   const model = frozenTaskModel(session, models, i18n);
 
   return (
@@ -536,31 +567,33 @@ export function TaskWorkspaceView({
 
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">
+          <TaskWorkingPlanStrip
+            key={`${session.sessionId}:${session.followUpEpoch ?? 0}`}
+            workingPlan={workingPlan}
+            isZh={isZh}
+            executionState={executionState}
+          />
           <div className="bot-composer-unit">
-            <TaskWorkingPlanStrip key={`${session.sessionId}:${session.followUpEpoch ?? 0}`} workingPlan={workingPlan} isZh={isZh} />
-            <ComposerTouchBar
+            {!showInlinePlan ? <ComposerTouchBar
               kind="task"
               session={session}
               scopeOpen={inspectorTab === 'coordination'}
               hasPendingApproval={Boolean(pendingApproval)}
               approvalBusy={approvalBusy}
               verifyBusy={verifyBusy}
-              cancelBusy={Boolean(cancelState?.pending || session.status === 'stopping')}
+              cancelBusy={cancelBusy}
               i18n={i18n}
               onOpenScope={() => onOpenInspectorTab('coordination')}
               onApprove={pendingApproval ? () => void handleApprovalDecision('approve') : undefined}
               onReject={pendingApproval ? () => void handleApprovalDecision('reject') : undefined}
               onVerify={() => void handleReverify()}
-              onCancel={cancellation ? event => {
-                const finishFocus = taskCancellationFocus(event.currentTarget);
-                void cancellation.cancel({ ...session, title }, i18n).then(finishFocus, () => finishFocus(false));
-              } : undefined}
+              onCancel={onCancel}
               onCiteToBot={() => onCiteToBot(taskRefPayload)}
               onRerunDraft={() => onCiteToBot(
                 taskRefPayload,
                 isZh ? `请基于「${title}」的范围与验收标准重新执行。` : `Please re-run based on "${title}".`,
               )}
-            />
+            /> : null}
             <TaskFollowUpComposer
               workspaceId={workspaceId}
               sessionId={sessionId}
@@ -571,6 +604,8 @@ export function TaskWorkspaceView({
               i18n={i18n}
               isZh={isZh}
               onFeedback={setFeedback}
+              onCancel={showInlinePlan && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
+              cancelBusy={cancelBusy}
             />
           </div>
         </div>
