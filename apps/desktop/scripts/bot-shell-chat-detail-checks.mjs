@@ -46,6 +46,10 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   let questionCount = 0;
   const ask = async () => {
     await composer.fill(`RC_DETAIL_QUESTION_${++questionCount}`); await composer.press('Enter');
+    // The preceding history case can leave the viewport on an older reply.
+    // Follow the latest conversation explicitly before looking for the new card.
+    const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
+    if (await latest.isVisible()) await latest.click();
     const card = page.locator('.bot-reply .bot-question');
     await card.waitFor();
     assert.equal(await page.locator('.bot-system .bot-question').count(), 0);

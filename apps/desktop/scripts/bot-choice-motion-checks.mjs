@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { wheelBotConversation } from './bot-reply-details-checks.mjs';
 
 /** Frame evidence comes from the actual button, receipt, DOM identity and scroll position. */
 export async function checkBotChoiceMotion({ page, ask, canonical, until, report, captureDirectory }) {
@@ -12,6 +13,10 @@ export async function checkBotChoiceMotion({ page, ask, canonical, until, report
       await page.emulateMedia({ reducedMotion: reduced ? 'reduce' : 'no-preference' });
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
       const { card, replyId } = await ask();
+      // The scroll assertion measures a person reading the card, including
+      // while a new reply arrives below. Enter that mode through a real gesture.
+      await wheelBotConversation(page, -1);
+      await page.getByRole('button', { name: '回到最新消息', exact: true }).waitFor();
       await card.scrollIntoViewIfNeeded();
       await page.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
       const button = card.getByRole('button', { name: '其它工具里的工作记录', exact: true });
