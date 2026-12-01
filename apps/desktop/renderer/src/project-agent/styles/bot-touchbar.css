@@ -15,6 +15,10 @@
   position: relative;
   display: flex;
   flex-direction: column;
+}
+
+.bot-composer-unit:not(.bot-task-composer-unit),
+.bot-task-composer-frame {
   border-radius: var(--ui-radius-composer);
   border: 1px solid var(--chrome-hairline);
   background: var(--control-composer);
@@ -23,7 +27,8 @@
     box-shadow var(--za-motion-fast, 120ms) var(--za-ease-standard, ease);
 }
 
-.bot-composer-unit:focus-within {
+.bot-composer-unit:not(.bot-task-composer-unit):focus-within,
+.bot-task-composer-frame:focus-within {
   border-color: color-mix(in srgb, var(--graphite-base) 28%, var(--chrome-hairline));
 }
 
