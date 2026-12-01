@@ -236,6 +236,149 @@ async fn user_turn_no_reply_after_spawn_synthesizes_natural_ack() {
 }
 
 #[tokio::test]
+async fn memory_policy_change_preserves_dispatch_receipt_and_delivers_one_result() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    fs::write(ws.path().join("README.md"), "# Demo").unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("Readme")).unwrap();
+    let workspace = &entry.workspace_id;
+    let parent = profile.agent_conversation_id.unwrap();
+    let input = "readme-once";
+    let anchor = input_message_id(input).unwrap();
+    host.submit_user_input(workspace, input, "Inspect the README", None)
+        .unwrap();
+
+    let settings = home.path().join("settings.json");
+    let disable_memory = std::sync::Once::new();
+    host.runner()
+        .set_activity_listener(Some(Arc::new(move |activity, _| {
+            if activity
+                .segments
+                .iter()
+                .any(|segment| segment["name"] == "spawn_session" && segment["status"] == "done")
+            {
+                disable_memory.call_once(|| {
+                    fs::write(&settings, r#"{"memory":{"enabled":false}}"#).unwrap();
+                });
+            }
+        })));
+    let server = start_mock_server(vec![
+        Box::new(|req| {
+            assert!(
+                req["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| { tool["function"]["name"] == "memory_search" })
+            );
+            spawn_readme_for_natural_reply()
+        }),
+        Box::new(|req| {
+            if extract_spawned_session_id(req).is_none() {
+                return spawn_readme_for_natural_reply();
+            }
+            sse_text("I’ll share the result when the review is ready.")
+        }),
+        Box::new(|req| {
+            if extract_spawned_session_id(req).is_some() {
+                return sse_text("I’ll share the result when the review is ready.");
+            }
+            sse_text("The README exists.")
+        }),
+    ]);
+    let model = mock_model(&server.endpoint);
+    let cancel = CancellationToken::new();
+    let tick = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(tick.bot_turns_run, 1);
+    assert!(!host.inputs().has_pending(workspace));
+    assert_eq!(
+        host.inputs().read_cursor(workspace).unwrap().as_deref(),
+        Some(input)
+    );
+    let sessions = host.supervisor().list_sessions(workspace);
+    assert_eq!(sessions.len(), 1, "one child per replayed dispatch");
+    let [child] = sessions.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(child.anchor_message_ids, std::slice::from_ref(&anchor));
+    assert_eq!(
+        tick.promoted_session_ids,
+        std::slice::from_ref(&child.session_id)
+    );
+    assert_eq!(tick.last_turn.unwrap().tool_calls, 1);
+    {
+        let requests = server.requests.lock().unwrap();
+        let follow_up = &requests[1];
+        assert!(
+            !follow_up["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| { tool["function"]["name"] == "memory_search" })
+        );
+        let messages = follow_up["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[messages.len() - 2]["tool_calls"][0]["function"]["arguments"],
+            "{}"
+        );
+        assert_eq!(
+            extract_spawned_session_id(follow_up).as_deref(),
+            Some(child.session_id.as_str())
+        );
+        assert!(!follow_up.to_string().contains("Read README.md"));
+    }
+
+    let worker = start_mock_server(vec![Box::new(|_| {
+        sse_text("I confirmed the README exists.")
+    })]);
+    host.run_promoted_session(
+        workspace,
+        &child.session_id,
+        &mock_model(&worker.endpoint),
+        None,
+        &mut AutoAllowPermission,
+        8,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let terminal = host.inbox().take_batch(workspace, i64::MAX, true).events;
+    let ended: Vec<_> = terminal
+        .iter()
+        .filter(|event| event["kind"] == "session_ended")
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["sessionId"], child.session_id);
+    let tick = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!((tick.bot_turns_run, tick.wake_turns_run), (0, 1));
+    let tick = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!((tick.bot_turns_run, tick.wake_turns_run), (0, 0));
+    let messages = host
+        .conversations()
+        .read_committed(&parent, None, 1024 * 1024)
+        .unwrap()
+        .history
+        .messages;
+    let deliveries: Vec<_> = messages
+        .iter()
+        .filter(|row| row["kind"] == "agent_reply" && row["content"] == "The README exists.")
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["sources"], json!([child.session_id]));
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn natural_user_retry_auto_cites_unreported_result_ready_session_for_anchor() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
