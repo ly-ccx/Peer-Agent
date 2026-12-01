@@ -228,7 +228,9 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
       ...session.workingPlan, revision: 2, completed: 3,
       steps: session.workingPlan.steps.map(step => ({ ...step, status: 'completed' })),
     } };
-    change(finished);
+    const verification = { sessionId, outcome: 'passed', checks: [{ name: 'independent_verifier', result: 'passed', evidenceRefs: [] }],
+      outputs: [], reviewAttempts: [], sameSource: false };
+    change(finished, verification);
     const complete = summary.locator('.bot-working-plan-indicator[data-status="completed"] svg');
     await complete.waitFor();
     motion.completed = await readMotion(complete);
@@ -237,9 +239,6 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
     assert.equal(await plan.locator('.motion-spin').count(), 0);
     writeFileSync(path.join(captureDirectory, 'motion-audit.json'), JSON.stringify(motion, null, 2));
 
-    const verification = { sessionId, outcome: 'passed', checks: [{ name: 'independent_verifier', result: 'passed', evidenceRefs: [] }],
-      outputs: [], reviewAttempts: [], sameSource: false };
-    change(finished, verification);
     const verdict = header.getByRole('button', { name: '核验通过', exact: true });
     await verdict.click();
     await until(() => inspector.getByRole('tab', { name: '核验' }).getAttribute('aria-selected'), value => value === 'true');
