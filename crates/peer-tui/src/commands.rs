@@ -132,7 +132,7 @@ pub fn parse_project_command(input: &str) -> ProjectCommand {
             "model" => ProjectCommand::Model,
             "theme" => ProjectCommand::Theme(None),
             "language" | "lang" => ProjectCommand::Language(None),
-            "older" => ProjectCommand::Older,
+            "older" | "history" => ProjectCommand::Older,
             "latest" => ProjectCommand::Latest,
             "help" => ProjectCommand::Help,
             "version" => ProjectCommand::Version,

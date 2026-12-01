@@ -918,11 +918,13 @@ impl NativeConversationRuntime {
 
     /// Run a delegated worker with host-mounted extra capability providers and
     /// trusted context extensions (e.g. OpenUI interactive results catalog/provider).
-    pub async fn execute_delegated_with_extensions(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_delegated_with_extensions<'a>(
         &self,
         options: &ConversationOptions<'_>,
-        model: &NativeModel,
-        permission: &mut dyn PermissionInput,
+        model: &'a NativeModel,
+        permission: &'a mut dyn PermissionInput,
+        output: Option<&'a mut dyn ConversationOutput>,
         external: &CancellationToken,
         extra_providers: Vec<Box<dyn crate::providers::CapabilityProvider>>,
         context_extensions: Vec<Value>,
@@ -931,7 +933,7 @@ impl NativeConversationRuntime {
             options,
             model,
             permission,
-            None,
+            output,
             external,
             ExecutionSurface::DelegatedWork,
             extra_providers,

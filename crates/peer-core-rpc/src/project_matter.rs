@@ -5,13 +5,13 @@ use crate::{
     project_bot_live::ensure_lease_for_mutation, protocol::RpcError, server::ServerContext,
 };
 use peer_project_agent::{
-    BotProfile, is_valid_workspace_id,
+    BotProfile, LeaseStatus, NativeProjectHost, is_valid_workspace_id,
     matter::{
         Answer, Brief, ClaimSession, DetailPage, ListPage, MatterError, MatterService, Update,
         VERSION,
     },
 };
-use peer_store::matter::{MatterStoreError, MatterVersions};
+use peer_store::matter::{MatterCommit, MatterStoreError, MatterVersions};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -74,19 +74,64 @@ fn versions(params: &Value) -> Result<MatterVersions, MatterError> {
 }
 
 pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result<Value, RpcError> {
+    Ok(dispatch(
+        ctx.project_host.host(),
+        method,
+        params,
+        |workspace| ensure_lease_for_mutation(ctx, workspace),
+        |workspace, receipt| {
+            ctx.project_host.emit_matter_changed(
+                workspace,
+                receipt["matterId"].as_str().unwrap_or_default(),
+                receipt["revision"].as_u64().unwrap_or_default(),
+            );
+            ctx.project_host.wake_workspace(workspace);
+        },
+    ))
+}
+
+/// In-process adapter for the Native CLI host. Uses its existing writer identity
+/// and the same parameter, authorization, and transaction logic as wire RPC.
+pub fn request_local_project_matter(
+    host: &NativeProjectHost,
+    method: &str,
+    params: Value,
+) -> Value {
+    let Some(method) = method.strip_prefix("project.matter.") else {
+        return failure("INVALID_INPUT");
+    };
+    dispatch(
+        host,
+        method,
+        params,
+        |workspace| match host.ensure_lease(workspace) {
+            Ok(LeaseStatus::Acquired { .. }) => Ok(()),
+            Ok(LeaseStatus::HeldByOther(_)) => Err(failure("LEASE_HELD_BY_OTHER")),
+            Err(err) => Err(failure(err.code)),
+        },
+        |_, _| {},
+    )
+}
+
+fn dispatch(
+    host: &NativeProjectHost,
+    method: &str,
+    params: Value,
+    authorize: impl FnOnce(&str) -> Result<(), Value>,
+    committed: impl FnOnce(&str, &Value),
+) -> Value {
     let Some(workspace) = params["workspaceId"]
         .as_str()
         .filter(|id| is_valid_workspace_id(id))
     else {
-        return Ok(failure("INVALID_WORKSPACE"));
+        return failure("INVALID_WORKSPACE");
     };
     if params.get("version").is_some() && params["version"].as_u64() != Some(u64::from(VERSION)) {
-        return Ok(failure("UNSUPPORTED_VERSION"));
+        return failure("UNSUPPORTED_VERSION");
     }
     if params.get("actorKind").is_some() || params.get("role").is_some() {
-        return Ok(failure("INVALID_INPUT"));
+        return failure("INVALID_INPUT");
     }
-    let host = ctx.project_host.host();
     if host.registry().get(workspace).ok().flatten().is_none()
         || host
             .profiles()
@@ -94,9 +139,9 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             .filter(BotProfile::is_active)
             .is_none()
     {
-        return Ok(failure("NOT_FOUND"));
+        return failure("NOT_FOUND");
     }
-    let service = MatterService::new(&ctx.config.data_home);
+    let service = MatterService::new(host.data_home());
     let read = || match method {
         "list" => {
             let page = if params["page"].is_null() {
@@ -124,13 +169,13 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
         _ => unreachable!("read methods are dispatched explicitly"),
     };
     if matches!(method, "list" | "get" | "export_markdown") {
-        return Ok(read().unwrap_or_else(error));
+        return read().unwrap_or_else(error);
     }
-    if let Err(mut denied) = ensure_lease_for_mutation(ctx, workspace) {
+    if let Err(mut denied) = authorize(workspace) {
         denied["version"] = json!(VERSION);
-        return Ok(denied);
+        return denied;
     }
-    let mutate = || {
+    let mutate = || -> Result<MatterCommit, MatterError> {
         let operation = string(&params, "operationId")?;
         let id = || string(&params, "matterId");
         match method {
@@ -176,21 +221,16 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                 operation,
                 parse::<ClaimSession>(&params["claim"])?,
             ),
-            _ => unreachable!("write methods are dispatched explicitly"),
+            _ => Err(MatterError::Rejected("INVALID_INPUT")),
         }
     };
     match mutate() {
         Ok(commit) => {
             if !commit.replay {
-                ctx.project_host.emit_matter_changed(
-                    workspace,
-                    commit.receipt["matterId"].as_str().unwrap_or_default(),
-                    commit.receipt["revision"].as_u64().unwrap_or_default(),
-                );
-                ctx.project_host.wake_workspace(workspace);
+                committed(workspace, &commit.receipt);
             }
-            Ok(commit.receipt)
+            commit.receipt
         }
-        Err(err) => Ok(error(err)),
+        Err(err) => error(err),
     }
 }

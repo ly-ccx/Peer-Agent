@@ -33,6 +33,7 @@ pub use daemon::{
     DaemonDescriptor, DaemonOptions, DaemonReadyCallback, cleanup_stale_descriptor,
     daemon_descriptor_path, read_daemon_descriptor, resolve_daemon_endpoint, serve_daemon,
 };
+pub use project_matter::request_local_project_matter;
 pub use protocol::{
     CODE_UNAUTHORIZED, ClientInfo, CoreCapabilitiesSummary, DEFAULT_REVERSE_TIMEOUT,
     DaemonStatusResult, ExternalCapabilityManifest, InitializeParams, InitializeResult,

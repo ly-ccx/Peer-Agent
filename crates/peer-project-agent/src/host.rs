@@ -1661,6 +1661,32 @@ impl NativeProjectHost {
         max_turns: usize,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        Box::pin(self.run_promoted_session_with_output(
+            workspace_id,
+            session_id,
+            worker_model,
+            verifier_model,
+            worker_permission,
+            None,
+            max_turns,
+            cancel,
+        ))
+        .await
+    }
+
+    /// Observe the worker's native conversation events while it holds the host lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_promoted_session_with_output(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        worker_model: &NativeModel,
+        verifier_model: Option<&NativeModel>,
+        worker_permission: &mut impl PermissionInput,
+        output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
+        max_turns: usize,
+        cancel: &CancellationToken,
+    ) -> Result<EpisodeOutcome, ProjectError> {
         if !self.holds_lease(workspace_id) {
             match self.ensure_lease(workspace_id)? {
                 LeaseStatus::Acquired { .. } => {}
@@ -1683,6 +1709,7 @@ impl NativeProjectHost {
             worker_model,
             verifier_model,
             worker_permission,
+            output,
             max_turns,
             cancel,
             || {

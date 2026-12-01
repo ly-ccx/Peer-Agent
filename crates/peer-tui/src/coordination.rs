@@ -409,11 +409,27 @@ pub(crate) fn render_coordination(
     locale: TuiLocale,
     palette: &TuiPalette,
 ) -> u16 {
+    render_coordination_with_hint(frame, area, view, locale, palette, "F5")
+}
+
+pub(crate) fn render_coordination_with_hint(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &CoordinationView,
+    locale: TuiLocale,
+    palette: &TuiPalette,
+    shortcut: &str,
+) -> u16 {
     let zh = locale.is_zh();
     let label = |en, cn| if zh { cn } else { en };
     let disclosure = if view.expanded { "▾" } else { "▸" };
+    let count = if shortcut == "c" && !view.records.is_empty() {
+        format!(" ({})", view.records.len())
+    } else {
+        String::new()
+    };
     let heading = format!(
-        "{disclosure} {}  [F5]",
+        "{disclosure} {}{count}  [{shortcut}]",
         label("Coordination Log", "协同记录")
     );
     let mut lines = vec![Line::styled(

@@ -11,6 +11,7 @@ import pty
 import re
 import select
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -204,10 +205,10 @@ class PtyRunner:
         os.close(self.slave)
 
 
-def seed_matter(binary, home, workspace):
-    env = {**os.environ, 'PEER_AGENT_HOME': str(home)}
+def matter_core(binary, home, operation):
+    env = {**os.environ, 'HOME': str(home), 'PEER_AGENT_HOME': str(home)}
     with subprocess.Popen([str(binary), 'core', '--stdio'], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, text=True, env=env) as core:
+                          stdout=subprocess.PIPE, text=True, env=env, cwd=home) as core:
         request_id = 0
 
         def call(method, params):
@@ -223,20 +224,176 @@ def seed_matter(binary, home, workspace):
             raise AssertionError(f'Core closed before {method} responded')
 
         call('core.initialize', {'protocolVersion': 1, 'client': {'name': 'matter-pty', 'version': '1'}})
+        try:
+            return operation(call)
+        finally:
+            call('core.shutdown', {})
+
+
+def seed_matter(binary, home, workspace, project):
+    def seed(call):
         assert call('project.bot.hostConfigure', {'enabled': True})['ok']
+        scope = {'workspaceId': workspace}
+        parent = call('project.bot.get', scope)['profile']['agentConversationId']
+        original = {
+            'planId': 'pty-settings-plan', 'conversationId': 'pty-worker-thread',
+            'title': 'R3 implement settings', 'goal': 'Preserve older settings',
+            'status': 'completed', 'targetWorkspacePath': str(project),
+            'updatedAt': '2026-11-30T12:00:00.000Z', 'createdAt': '2026-11-30T12:00:00.000Z',
+            'delegationOrigin': {
+                'workspaceId': workspace, 'sessionId': 'ac03e57c-frost-implementation',
+                'parentConversationId': parent, 'workerConversationId': 'pty-worker-thread',
+                'phase': 'completed', 'followUpEpoch': 2, 'lastWorkerOutput': 'Worker output from the saved Run.',
+                'modelSelection': {'worker': {'modelId': 'gpt-6.2-sol', 'reasoningEffort': 'high'}},
+            },
+            'resultAcceptance': {'acceptedBy': 'user', 'acceptedAt': '2026-11-30T12:00:00.000Z'},
+        }
+        plans = home / 'goal-plans'
+        plans.mkdir(exist_ok=True)
+        (plans / 'pty-settings-plan.json').write_text(json.dumps(original) + '\n')
+        with (plans / 'index.jsonl').open('a') as index:
+            index.write(json.dumps({key: original[key] for key in (
+                'planId', 'conversationId', 'title', 'status', 'createdAt', 'updatedAt',
+            )}) + '\n')
         created = call('project.matter.create', {
-            'workspaceId': workspace, 'operationId': 'pty-create',
-            'brief': {'title': 'Check persistence', 'goal': 'Retain settings after restart', 'doneMeans': 'Settings survive restart'},
+            **scope, 'operationId': 'pty-create',
+            'brief': {'title': 'Check persistence', 'goal': 'Retain settings after restart',
+                      'doneMeans': [{'id': 'restart', 'status': 'open', 'text': 'Settings survive restart'}]},
         })
         assert created['ok'], created
+        matter = {**scope, 'matterId': created['matterId']}
+        claimed = call('project.matter.claim_session', {
+            **scope, 'operationId': 'pty-claim',
+            'claim': {'sessionId': original['delegationOrigin']['sessionId'], 'matterId': created['matterId'],
+                      'revision': created['revision']},
+        })
+        assert claimed['ok'], claimed
         asked = call('project.matter.update', {
-            'workspaceId': workspace, 'operationId': 'pty-wait', 'matterId': created['matterId'],
-            'revision': created['revision'], 'briefRevision': created['briefRevision'],
+            **matter, 'operationId': 'pty-wait',
+            'revision': claimed['revision'], 'briefRevision': claimed['briefRevision'],
             'patch': {'decision': {'context': 'Old settings exist', 'question': 'Keep both fields?',
-                                   'options': [{'id': 'keep', 'label': 'Keep both'}, {'id': 'trim', 'label': 'Keep one'}]}},
+                                   'options': [{'id': 'keep', 'label': 'Keep both', 'recommended': True},
+                                               {'id': 'trim', 'label': 'Keep one'}]}},
         })
         assert asked['ok'], asked
-        call('core.shutdown', {})
+        extra = call('project.matter.create', {
+            **scope, 'operationId': 'pty-second-matter',
+            'brief': {'title': 'Review CI', 'goal': 'Verify all platforms', 'doneMeans': 'CI is green'},
+        })
+        assert extra['ok'], extra
+        return matter, asked['seq'] + 1
+    return matter_core(binary, home, seed)
+
+
+def run_frost(binary, output, env, c1_ws, c1_home):
+    # Case 6: the live TUI uses the same SQLite decisions, comments and Runs as Core.
+    c6_ws = output / 'second-frost-bot'
+    c6_ws.mkdir()
+    second = PtyRunner(binary, c6_ws, c1_home, [], extra_env=env)
+    try:
+        second.wait_text('把这个目录绑定为机器人')
+        second.send(b'\r')
+        second.wait_text('·second-frost-bot')
+        second.send(b'\x03')
+        assert second.wait_exit() == 0
+    finally:
+        second.close()
+    registry = json.loads((c1_home / 'projects/registry.json').read_text())
+    first_id = next(row['workspaceId'] for row in registry['projects'] if Path(row['path']) == c1_ws)
+    scope, decision_seq = seed_matter(binary, c1_home, first_id, c1_ws)
+    matter = PtyRunner(binary, c1_ws, c1_home, [], extra_env={**env, 'COLORTERM': 'truecolor'}, size=(34, 120))
+    try:
+        matter.wait_text('·case1-ws')
+        matter.wait_text('工作现场')
+        matter.send(b'Main chat draft')
+        matter.wait_text('Mainchatdraft')
+        matter.send(b'\x1b[14~')  # F4 closes the default dock.
+        matter.drain(0.2)
+        since = len(matter.captured)
+        matter.send(b'\x1b[17~')  # F6 opens and focuses the same dock.
+        matter.wait_text('工作现场', since=since)
+        matter.wait_text('⚑需你处理(1)', since=since)
+        matter.send(b'\x1b[B\x1b[A\r')
+        matter.wait_text('①约定与产物')
+        matter.wait_text('Settingssurviverestart')
+        matter.wait_text('Keepbothfields?')
+        matter.wait_text('到#1·Checkpersistence')
+        since = len(matter.captured)
+        matter.send(b'1')
+        matter.wait_text(f'#{decision_seq}你·已决定', since=since)
+        matter.drain(0.15)
+        (output / 'frost-settled.ansi').write_bytes(matter.captured)
+        matter.send(b'\tMatter thread only\r')  # Tab focuses the independent composer.
+        matter.wait_text(f'#{decision_seq + 1}你·评论')
+        matter.send(b'\t\r')
+        matter.wait_text('›🐱R3implementsettings')
+        matter.wait_text('fromthesavedRun.')
+        since = len(matter.captured)
+        matter.send(b'c')
+        matter.wait_text('▾', since=since)
+        matter.wait_text('暂无协同记录', since=since)
+        matter.send(b'\x1b')
+        matter.drain(0.2)
+        since = len(matter.captured)
+        matter.send(b'\x1b')
+        matter.wait_text('Mainchatdraft', since=since)
+        matter.send(b'\x02')  # Ctrl+B
+        matter.wait_text('切换Bot')
+        matter.send(b'second\r')
+        matter.wait_text('发给second-frost-bot')
+        since = len(matter.captured)
+        matter.send(b'\x02case1\r')
+        matter.wait_text('Mainchatdraft', since=since)
+        matter.send(b'\x03')
+        matter.drain(0.2)
+        if matter.proc.poll() is None:
+            matter.send(b'\x03')
+        assert matter.wait_exit() == 0
+    finally:
+        matter.close()
+
+    with sqlite3.connect(c1_home / 'project-runtime/matters.sqlite') as db:
+        document = json.loads(db.execute('SELECT document FROM matters WHERE matter_id = ?', (scope['matterId'],)).fetchone()[0])
+        assert document['needsYou'] is False, document
+        assert document['lastDecisionReceipt']['answerOptionId'] == 'keep', document
+        activities = db.execute(
+            'SELECT seq,kind,actor_kind,body,operation_id FROM matter_activities WHERE matter_id=? ORDER BY seq',
+            (scope['matterId'],),
+        ).fetchall()
+        assert [(seq, kind, actor, body) for seq, kind, actor, body, _ in activities[-2:]] == [
+            (decision_seq, 'decision_answered', 'user', 'Keep both'),
+            (decision_seq + 1, 'comment', 'user', 'Matter thread only'),
+        ], activities
+        assert len({row[4] for row in activities}) == len(activities), activities
+
+    def verify_threads(call):
+        main = call('project.bot.readConversation', {'workspaceId': first_id})
+        thread = call('project.matter.get', scope)
+        assert main['ok'] and thread['ok'], (main, thread)
+        assert 'Matter thread only' not in json.dumps(main), main
+        assert any(item['seq'] == decision_seq + 1 and item['kind'] == 'comment' and
+                   item['body'] == 'Matter thread only' for item in thread['activities']), thread
+    matter_core(binary, c1_home, verify_threads)
+    return {'case': 'matter-pty-keyboard-run-bot-and-sqlite-settlement', 'passed': True}
+
+
+def run_frost_only(binary, output):
+    output.mkdir(parents=True, exist_ok=True)
+    root, home = output / 'case1-ws', output / 'case1-home'
+    root.mkdir()
+    home.mkdir()
+    first = PtyRunner(binary, root, home, [])
+    try:
+        first.wait_text('把这个目录绑定为机器人')
+        first.send(b'\r')
+        first.wait_text('·case1-ws')
+        first.send(b'\x03')
+        assert first.wait_exit() == 0
+    finally:
+        first.close()
+    result = run_frost(binary, output, {}, root, home)
+    (output / 'results.json').write_text(json.dumps([result], indent=2) + '\n')
+    print(json.dumps(result))
 
 
 def run_all(binary: Path, output: Path):
@@ -335,7 +492,7 @@ def run_all(binary: Path, output: Path):
         finally:
             r2.close()
 
-        # Case 3: F2 Bot <-> Classic live switch without writing any files to disk
+        # Case 3: F2 opens the Bot picker. The command palette preserves live Classic switching.
         c3_ws = output / 'case3-ws'
         c3_home = output / 'case3-home'
         c3_ws.mkdir(); c3_home.mkdir()
@@ -343,6 +500,12 @@ def run_all(binary: Path, output: Path):
         try:
             r3.wait_text('暂无已绑定的项目机器人')
             r3.send(b'\x1bOQ')  # F2
+            r3.wait_text('切换Bot')
+            r3.send(b'\x1b')
+            r3.drain(0.15)
+            r3.send(b'\x10')  # Ctrl+P
+            r3.wait_text('命令与快捷键')
+            r3.send(b'\x1b[B' * 4 + b'\r')  # /classic
             r3.wait_text('◆Peer')
             r3.wait_text('modeagent')
             r3.send(b'/bots\r')
@@ -351,7 +514,7 @@ def run_all(binary: Path, output: Path):
             code = r3.wait_exit()
             assert code == 0, f'case3 exit={code}'
             assert not list(c3_home.rglob('*')), 'F2 switch created unexpected persistent files'
-            results.append({'case': 'f2-bot-classic-roundtrip', 'passed': True})
+            results.append({'case': 'f2-bot-picker-and-classic-command-roundtrip', 'passed': True})
         finally:
             r3.close()
 
@@ -477,25 +640,7 @@ def run_all(binary: Path, output: Path):
             r5b.close()
         results.append({'case': 'bind-refusal-enters-classic-without-writing', 'passed': True})
 
-        # Case 6: the native read-only Matter panel queries the same Core database.
-        registry = json.loads((c1_home / 'projects/registry.json').read_text())
-        seed_matter(binary, c1_home, registry['projects'][0]['workspaceId'])
-        matter = PtyRunner(binary, c1_ws, c1_home, [], extra_env=env)
-        try:
-            matter.wait_text('·case1-ws')
-            matter.send(b'\x1b[17~')  # F6
-            matter.wait_text('NEEDSYOU')
-            matter.wait_text('Checkpersistence')
-            matter.send(b'\r')
-            matter.wait_text('Donemeans')
-            matter.wait_text('Settingssurviverestart')
-            matter.wait_text('Keepbothfields?')
-            matter.send(b'\x1b[17~')
-            matter.send(b'\x03')
-            assert matter.wait_exit() == 0
-        finally:
-            matter.close()
-        results.append({'case': 'matter-list-detail-read-only', 'passed': True})
+        results.append(run_frost(binary, output, env, c1_ws, c1_home))
 
         assert not model.errors, f'Mock model server errors: {model.errors}'
         (output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
@@ -508,5 +653,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--frost-only', action='store_true')
     args = parser.parse_args()
-    run_all(args.binary.resolve(), args.output.resolve())
+    run = run_frost_only if args.frost_only else run_all
+    run(args.binary.resolve(), args.output.resolve())
