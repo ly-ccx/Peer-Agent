@@ -142,7 +142,15 @@ test('BotWorkPanel nests Git inside outputs and retains scoped resource and hist
   const git = elements(folds[0]).find(node => node.type === view.BotWorkGitSection)!;
   (git.props.onOpen as (path: string, kind: string) => void)('report.md#L7', 'file');
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [[{ workspaceId: 'bot', path: 'report.md#L7', kind: 'file' }, { literalPath: true }]]);
-  (all.find(node => String(node.props.className).includes('bot-work-panel-history'))!.props.onClick as () => void)();
+  const [historyButton] = headerButtons;
+  assert.ok(historyButton);
+  assert.equal(historyButton.props.className, 'matter-ghost bot-work-panel-history');
+  const historyIcon = elements(historyButton).find(node => node.type === icons.PeerIcon);
+  assert.ok(historyIcon);
+  assert.equal(historyIcon.props.name, 'historyLog');
+  assert.equal(historyIcon.props.size, 13);
+  assert.match(renderToStaticMarkup(historyButton), /<\/svg>历史<\/button>/);
+  (historyButton.props.onClick as () => void)();
   assert.equal(history, 1);
   showRepositories();
   const outputs = elements(BotWorkPanel(props)).find(node => node.type === 'details')!;

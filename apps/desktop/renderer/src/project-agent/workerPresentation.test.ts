@@ -75,13 +75,14 @@ const { BotWorkSessionRow } = loadComponent<{ BotWorkSessionRow: typeof WorkPane
   '../state/drawerState': drawerState,
   '../state/botWorkPanelState': workPanelState,
 });
-const { ComposerTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', {
+const composerImports = {
   '../../ui/icons': icons,
   '../ExecutorIcon': executors,
   '../state/drawerState': drawerState,
   '../state/botWorkState': { canCancelTask },
   '../state/botNavigationState': { summarizeActiveSessions },
-});
+};
+const { ComposerTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', composerImports);
 const { TouchBarTray } = loadComponent<typeof import('./conversation/TouchBarTray')>('./conversation/TouchBarTray.tsx', {
   '../../clientApi': { clientApi: {} },
   '../ExecutorIcon': executors,
@@ -322,6 +323,45 @@ test('a compact row preserves the host reason for a human decision gate', () => 
     assert.ok(markup.includes(`aria-label="待处理 · ${statusLabel}"`));
     assert.ok(markup.includes(`title="待处理\n${statusLabel}"`));
   }
+});
+
+test('Bot Touch Bar keeps the compact history log and a separate disclosure glyph', () => {
+  const historyIcons = loadComponent<typeof import('../ui/icons/PeerIcon')>('../ui/icons/PeerIcon.tsx', {
+    './LUCIDE-LICENSE?raw': { default: '' },
+  });
+  const { ComposerTouchBar: HistoryTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', {
+    ...composerImports,
+    '../../ui/icons': historyIcons,
+  });
+  type TouchBarProps = import('./conversation/ComposerTouchBar').ComposerTouchBarProps;
+  const render = (HistoryTouchBar as react.MemoExoticComponent<(props: TouchBarProps) => react.ReactElement<
+    { children: react.ReactNode }
+  >>).type;
+  let trayMode: null | 'history' = null;
+  const toggles: string[] = [];
+  const props = {
+    kind: 'bot', activeTasks: [], historyTotal: 158, i18n,
+    activeTriggerRef: { current: null }, historyTriggerRef: { current: null },
+    onToggleTray(mode: 'active' | 'history') {
+      toggles.push(mode);
+      trayMode = trayMode === 'history' ? null : 'history';
+    },
+  } satisfies Omit<import('./conversation/ComposerTouchBar').BotChatTouchBarProps, 'trayMode'>;
+  const markupFor = (props: Parameters<typeof historyIcons.PeerIcon>[0]) => renderToStaticMarkup(createElement(historyIcons.PeerIcon, props));
+  const log = markupFor({ name: 'historyLog', size: 13, strokeWidth: 1.85 });
+  assert.ok(log.includes('d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10"'));
+  assert.notEqual(log, markupFor({ name: 'history', size: 13, strokeWidth: 1.85 }));
+  for (const [expanded, chevron] of [[false, 'chevronUp'], [true, 'chevronDown']] as const) {
+    const [, right] = react.Children.toArray(render({ ...props, trayMode }).props.children);
+    assert.ok(react.isValidElement<{ children: react.ReactNode }>(right));
+    const button = right.props.children;
+    assert.ok(react.isValidElement<{ onClick: () => void }>(button));
+    const contents = `${log}<span>历史任务</span><span class="bot-tb-count">158</span>${markupFor({ name: chevron, size: 12 })}`;
+    assert.ok(renderToStaticMarkup(button).includes(`aria-expanded="${expanded}">${contents}</button>`));
+    button.props.onClick();
+  }
+  assert.deepEqual(toggles, ['history', 'history']);
+  assert.equal(trayMode, null);
 });
 
 test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
