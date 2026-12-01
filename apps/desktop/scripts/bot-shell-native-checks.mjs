@@ -246,13 +246,26 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
 export async function checkNativeBotWork({ page, model, until, report, bot, home, captureDirectory }) {
   await selectBotByName(page, 'project-002');
   const composer = tray(page);
+  const completion = '项目说明已核对，找到 RC_FIXTURE_OK。';
   await submit(page, WORK_INPUT);
-  await thread(page).getByText('项目说明已核对，找到 RC_FIXTURE_OK。', { exact: true }).waitFor({ timeout: 40_000 });
-  const child = await until(async () => {
+  await thread(page).getByText(completion, { exact: true }).waitFor({ timeout: 40_000 });
+  const parent = history(home, bot);
+  const inputs = parent.filter(row => row.kind === 'user_input' && row.content === WORK_INPUT);
+  assert.equal(inputs.length, 1);
+  const [input] = inputs;
+  const children = await until(async () => {
     const result = await page.evaluate(workspaceId => window.peerAgent.projectAgentListSessions({ workspaceId }), bot.workspaceId);
     assert.equal(result.ok, true, JSON.stringify(result));
-    return result.sessions.find(session => session.title === '核对项目说明');
-  }, Boolean);
+    return result.sessions.filter(session => session.anchorMessageIds?.includes(input.id));
+  }, sessions => sessions.some(session => session.title === '核对项目说明'));
+  assert.equal(children.length, 1, 'one child session for the durable user input');
+  const [child] = children;
+  const terminalEvents = jsonLines(path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl'))
+    .filter(event => event.kind === 'session_ended' && event.sessionId === child.sessionId);
+  assert.equal(terminalEvents.length, 1);
+  const deliveries = parent.filter(row => row.kind === 'agent_reply' && row.content === completion);
+  assert.equal(deliveries.length, 1, 'one durable completion reply');
+  assert.deepEqual(deliveries[0].sources, [child.sessionId]);
   const workerRequest = model.requests.find(request => request.scenario.startsWith('Delegated Task: 核对项目说明'));
   assert.ok(workerRequest);
   const plan = JSON.parse(readFileSync(path.join(home, 'goal-plans', child.planId + '.json')));
@@ -281,7 +294,8 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   assert.equal(await composer.inputValue(), original);
   await composer.fill('');
   await selectBotByName(page, 'project-000');
-  report.nativeWork = { sessionId: child.sessionId, evidenceRef: evidence.evidenceRef, grantId: grant.grantId,
+  report.nativeWork = { inputId: input.inputId, anchor: input.id, sessionId: child.sessionId, terminalEventId: terminalEvents[0].eventId,
+    deliveryId: deliveries[0].id, evidenceRef: evidence.evidenceRef, grantId: grant.grantId,
     realRead: true, reported: true, openedOriginalTask: true, draftPreserved: true };
   report.checks.push('a real delegated worker reads the fixture file, reports through a host wake and opens its original task surface');
 }

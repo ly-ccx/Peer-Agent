@@ -781,13 +781,8 @@ const fullSuites = [
   { id: 'native-work-panel', enabled: workSurfaces, run: async () => {
     await checkNativeBotWork({ page, model, until, report, bot: fixture.bots[2], home, captureDirectory: root });
     // Reach the older work reply by scrolling through the actual virtual list.
-    const thread = page.locator('.bot-thread'), workReply = page.locator('#bot-msg-rc-message-9999');
-    await thread.hover();
-    for (let step = 0; step < 40 && await workReply.count() === 0; step++) {
-      const before = await thread.evaluate(node => node.scrollTop);
-      await page.mouse.wheel(0, -300);
-      await until(async () => ({ top: await thread.evaluate(node => node.scrollTop), mounted: await workReply.count() }), state => state.mounted > 0 || state.top !== before);
-    }
+    const workReply = page.locator('#bot-msg-rc-message-9999');
+    await scrollToBotMessage(page, workReply);
     await workReply.waitFor();
     report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
