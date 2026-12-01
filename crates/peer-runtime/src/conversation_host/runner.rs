@@ -291,7 +291,7 @@ impl Host<'_> {
                             .filter(|t| t.stop == turn_loop::LoopStop::MaxTurns)
                             .map(|_| "agent_loop_exhausted")
                     });
-                    self.finalize_prepared_assistant(tick_err);
+                    self.finalize_prepared_assistant(tick_err, None);
                     let cancelled = owned.is_cancelled()
                         || external.is_cancelled()
                         || tick_err == Some("CANCELLED");

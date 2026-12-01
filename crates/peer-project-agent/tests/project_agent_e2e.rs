@@ -8425,6 +8425,326 @@ fn latest_autonomy_tool_result(req: &Value) -> &str {
         .unwrap()
 }
 
+fn spawn_shell_diagnostic_worker(
+    host: &NativeProjectHost,
+    workspace_id: &str,
+    parent: &str,
+    workspace: &std::path::Path,
+) -> peer_project_agent::WorkSessionSummary {
+    fs::write(workspace.join("README.md"), "Shell checks fixture.\n").unwrap();
+    host.submit_user_input(
+        workspace_id,
+        "shell-diagnostic",
+        "Check the shell workflow",
+        None,
+    )
+    .unwrap();
+    host.inputs()
+        .consume(workspace_id, parent, host.conversations(), true)
+        .unwrap();
+    host.inputs()
+        .mark_executed(workspace_id, &["shell-diagnostic".into()], &[], true)
+        .unwrap();
+    let worker = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: workspace_id.into(),
+                workspace_path: workspace.into(),
+                parent_conversation_id: parent.into(),
+                anchor_message_ids: vec![input_message_id("shell-diagnostic").unwrap()],
+                input_id: "shell-diagnostic".into(),
+                surface: "desktop".into(),
+                title: "Check the shell workflow".into(),
+                brief: "Run the approved fixture check.".into(),
+                kind: "code".into(),
+                read_only: false,
+                required_capabilities: vec!["local.shell.exec".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("fixture".into()),
+                    kind: "file-exists".into(),
+                    description: "README.md exists".into(),
+                    path: Some("README.md".into()),
+                    expect: None,
+                    command: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                isolation: "none".into(),
+                objective_id: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        host.supervisor()
+            .promote_queued(workspace_id, true)
+            .unwrap()
+            .start
+            .as_slice(),
+        std::slice::from_ref(&worker.session_id)
+    );
+    worker
+}
+
+struct NoShellApproval;
+impl PermissionInput for NoShellApproval {
+    fn decide<'a>(
+        &'a mut self,
+        _prompt: Value,
+        _cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalPermissionDecision> + 'a>> {
+        panic!("rejected input and inert fixture commands must not request user approval");
+    }
+}
+
+#[tokio::test]
+async fn delegated_worker_corrects_oversized_shell_input_inside_the_same_episode() {
+    const SECRET: &str = "unlabelled-sensitive-fixture-must-not-be-stored";
+    const MARKER: &str = "rejected-command-ran.txt";
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(ws.path(), Some("Shell Diagnostics"))
+        .unwrap();
+    let workspace_id = entry.workspace_id;
+    host.ensure_lease(&workspace_id).unwrap();
+    peer_store::PolicyStore::new(home.path())
+        .initialize(
+            peer_protocol::LocalAccessLevel::FullLocal,
+            &peer_project_agent::now_iso(),
+            None,
+        )
+        .unwrap();
+    let worker = spawn_shell_diagnostic_worker(
+        &host,
+        &workspace_id,
+        &profile.agent_conversation_id.unwrap(),
+        ws.path(),
+    );
+    let start = format!("echo unexpected > {MARKER}; # {SECRET} ");
+    let command = format!("{start}{}", "x".repeat(16_385 - start.len()));
+    let marker = ws.path().join(MARKER);
+    let marker_before_retry = marker.clone();
+    let shell_artifacts = home.path().join("shell-artifacts");
+    let home_before_retry = home.path().to_owned();
+    let active_plan = home
+        .path()
+        .join("goal-plans")
+        .join(format!("{}.json", worker.plan_id));
+    let server = start_mock_server(vec![
+        Box::new(move |req| {
+            assert!(tool_names_from_request(req).contains(&"bash".to_owned()));
+            sse_tool_call("oversized", "bash", &json!({"command":command}))
+        }),
+        Box::new(move |req| {
+            assert!(!marker_before_retry.exists());
+            assert!(
+                !shell_artifacts.exists(),
+                "no native Shell attempt before the retry"
+            );
+            let active: Value = serde_json::from_slice(&fs::read(&active_plan).unwrap()).unwrap();
+            let conversation = active["delegationOrigin"]["workerConversationId"]
+                .as_str()
+                .unwrap();
+            let run = peer_store::ConversationStore::new(&home_before_retry)
+                .read_conversation_execution(conversation)
+                .unwrap()
+                .unwrap();
+            assert!(run.pending_tools.is_empty());
+            assert!(run.handles.is_empty());
+            assert!(!req.to_string().contains(SECRET));
+            let result = last_tool_result_json(req).unwrap();
+            assert_eq!(result["dispatchOutcome"], "not_dispatched");
+            assert_eq!(result["error"]["code"], "invalid_command");
+            assert_eq!(result["error"]["reasonCode"], "command_too_large");
+            assert_eq!(result["error"]["observedBytes"], 16_385);
+            assert_eq!(result["error"]["limitBytes"], 16_384);
+            assert_eq!(result["error"]["recoverable"], true);
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("batches")
+            );
+            sse_tool_call("batch-one", "bash", &json!({"command":"echo batch-one"}))
+        }),
+        Box::new(|req| {
+            assert!(latest_autonomy_tool_result(req).contains("batch-one"));
+            sse_tool_call("batch-two", "bash", &json!({"command":"echo batch-two"}))
+        }),
+        Box::new(|req| {
+            assert!(latest_autonomy_tool_result(req).contains("batch-two"));
+            assert!(!req.to_string().contains(SECRET));
+            sse_text("Both batches completed.")
+        }),
+    ]);
+    let episode = host
+        .run_promoted_session(
+            &workspace_id,
+            &worker.session_id,
+            &mock_model(&server.endpoint),
+            None,
+            &mut NoShellApproval,
+            4,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(episode.status, "completed");
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    assert!(!marker.exists());
+    let plan = host.supervisor().read_plan(&worker.plan_id).unwrap();
+    let conversation = plan["delegationOrigin"]["workerConversationId"]
+        .as_str()
+        .unwrap();
+    let messages = host
+        .conversations()
+        .read_committed(conversation, None, 1024 * 1024)
+        .unwrap()
+        .history
+        .messages;
+    assert!(!json!(&messages).to_string().contains(SECRET));
+    let calls: Vec<_> = messages
+        .iter()
+        .flat_map(|row| {
+            row["segments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |segment| {
+                    (segment["type"] == "tool-call").then_some((row, segment))
+                })
+        })
+        .collect();
+    let [(rejected_row, rejected), (_, first), (_, second)] = calls.as_slice() else {
+        panic!("expected two real Shell calls and one pre-dispatch rejection");
+    };
+    let call_id = rejected["toolCallId"].as_str().unwrap();
+    assert_eq!(rejected["args"], json!({"inputOmitted":true}));
+    assert_eq!(rejected["result"]["toolCallId"], call_id);
+    assert_eq!(
+        rejected["result"]["evidence"]["dispatchOutcome"],
+        "not_dispatched"
+    );
+    assert!(
+        rejected["result"]["evidence"]
+            .get("nativeProcess")
+            .is_none()
+    );
+    assert!(rejected["result"]["evidence"].get("shellSession").is_none());
+    assert_eq!(
+        rejected_row["permissionGrants"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(rejected_row["permissionGrants"][0]["granted"], false);
+    assert_eq!(first["result"]["status"], "success");
+    assert_eq!(second["result"]["status"], "success");
+    let registered = EvidenceIndexStore::new(home.path())
+        .find(&[format!("tool-result://{call_id}")], None)
+        .unwrap();
+    assert_eq!(registered[0]["conversationId"], conversation);
+    assert_eq!(registered[0]["toolCallId"], call_id);
+}
+
+#[tokio::test]
+async fn delegated_shell_policy_refusal_preserves_terminal_detail_through_parent_reports() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(ws.path(), Some("Policy Diagnostics"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+    host.ensure_lease(&workspace).unwrap();
+    let worker = spawn_shell_diagnostic_worker(
+        &host,
+        &workspace,
+        &profile.agent_conversation_id.unwrap(),
+        ws.path(),
+    );
+    let server = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "blocked",
+            "bash",
+            &json!({"command":"rm -rf fixture-never-exists"}),
+        )
+    })]);
+    let cancel = CancellationToken::new();
+    let outcome = host
+        .run_promoted_session(
+            &workspace,
+            &worker.session_id,
+            &mock_model(&server.endpoint),
+            None,
+            &mut NoShellApproval,
+            4,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.stop["error"], "destructive_command");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert!(!home.path().join("shell-artifacts").exists());
+    let report = host
+        .supervisor()
+        .read_report(&workspace, &worker.session_id)
+        .unwrap();
+    let detail = "The shell policy blocked a command classified as destructive.";
+    assert_eq!(report.failure_code.as_deref(), Some("destructive_command"));
+    assert_eq!(report.failure_detail.as_deref(), Some(detail));
+    let inbox = host.inbox().take_batch(&workspace, i64::MAX, true).events;
+    let terminal = inbox
+        .iter()
+        .find(|event| event["sessionId"] == worker.session_id && event["kind"] == "session_ended")
+        .unwrap();
+    assert_eq!(terminal["payload"]["failureCode"], "destructive_command");
+    assert!(
+        terminal["payload"]["failureSummary"]
+            .as_str()
+            .unwrap()
+            .contains(detail)
+    );
+    let sid = worker.session_id;
+    let parent = start_mock_server(vec![
+        Box::new(move |req| {
+            assert!(req["messages"].to_string().contains(detail));
+            assert!(req["messages"].to_string().contains("destructive_command"));
+            sse_tool_call(
+                "session-ops",
+                "activate_skill_pack",
+                &json!({"pack":"session_ops"}),
+            )
+        }),
+        Box::new(move |_| {
+            sse_tool_call(
+                "report",
+                "get_session",
+                &json!({"sessionId":sid,"detail":"report"}),
+            )
+        }),
+        Box::new(move |req| {
+            let report = last_tool_result_json(req).unwrap();
+            assert_eq!(report["report"]["failureCode"], "destructive_command");
+            assert_eq!(report["report"]["failureDetail"], detail);
+            sse_text("NO_REPLY")
+        }),
+    ]);
+    host.tick_foreground(
+        &workspace,
+        &mock_model(&parent.endpoint),
+        json!({}),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent.requests.lock().unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn autonomy_wake_retry_inherits_scope_retires_predecessor_and_promotes_immediately() {
     let home = tempdir().unwrap();

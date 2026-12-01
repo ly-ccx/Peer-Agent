@@ -980,6 +980,7 @@ impl PreparedEffect for PreparedProjectEffect {
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: true,
                 };
             }
@@ -1039,6 +1040,7 @@ impl PreparedEffect for PreparedProjectEffect {
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: false,
                 },
                 Err(failure) => {
@@ -1061,6 +1063,7 @@ impl PreparedEffect for PreparedProjectEffect {
                         artifacts: vec![],
                         ended: true,
                         materialization: None,
+                        input_diagnostic: None,
                         not_dispatched: false,
                     }
                 }

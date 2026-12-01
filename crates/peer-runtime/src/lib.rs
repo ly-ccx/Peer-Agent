@@ -3,6 +3,7 @@ pub mod capability;
 mod cognition;
 pub mod conversation_host;
 mod effect_admission;
+pub mod input_diagnostic;
 mod mcp;
 mod mcp_auth;
 pub mod mcp_oauth;

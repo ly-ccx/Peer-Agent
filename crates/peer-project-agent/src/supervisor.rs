@@ -2752,8 +2752,14 @@ impl SessionSupervisor {
                     if cancel.is_cancelled() {
                         let _ = self.cancel_session_on_abort(workspace_id, session_id);
                     } else {
-                        let _ =
-                            self.fail_session(workspace_id, session_id, err.0, err.0, holds_lease);
+                        let _ = self.fail_session(
+                            workspace_id,
+                            session_id,
+                            err.0,
+                            err.failure_message()
+                                .unwrap_or("The host could not run the delegated task."),
+                            holds_lease,
+                        );
                     }
                     return Err(err.into());
                 }
@@ -3137,13 +3143,20 @@ impl SessionSupervisor {
                     if cancel.is_cancelled() || err.0 == "CANCELLED" {
                         let _ = self.cancel_session_on_abort(workspace_id, session_id);
                     } else {
-                        let _ =
-                            self.fail_session(workspace_id, session_id, err.0, err.0, holds_lease);
+                        let _ = self.fail_session(
+                            workspace_id,
+                            session_id,
+                            err.0,
+                            err.failure_message()
+                                .unwrap_or("The host could not run the delegated task."),
+                            holds_lease,
+                        );
                     }
                     return Err(err.into());
                 }
             };
             if conv_out.error == Some("agent_loop_exhausted")
+                && !conv_out.exhausted_after_input_rejection
                 && !cancel.is_cancelled()
                 && effective_max_turns >= 2
             {
@@ -3174,6 +3187,7 @@ impl SessionSupervisor {
                     if wrap_out.error.is_none() && !cleaned.trim().is_empty() {
                         conv_out.content = cleaned.trim().to_owned();
                         conv_out.error = None;
+                        conv_out.failure_detail = None;
                         conv_out.turns = conv_out.turns.saturating_add(wrap_out.turns);
                         if wrap_out.lifetime_usage.is_some() {
                             conv_out.lifetime_usage = wrap_out.lifetime_usage;
@@ -3196,6 +3210,7 @@ impl SessionSupervisor {
                     stop: json!({"status": status, "error": conv_out.error, "parentQuestion": question.map(|q| {
                         json!({"id": q.call_id, "text": q.question, "payload":q.payload})
                     })}),
+                    failure_detail: conv_out.failure_detail,
                     usage: conv_out.usage,
                     lifetime_usage: conv_out.lifetime_usage,
                     context_accounting: json!({}),
@@ -3392,10 +3407,14 @@ impl SessionSupervisor {
                         .as_str()
                         .unwrap_or("WORKER_FAILED")
                         .to_owned();
+                    let detail = outcome.failure_detail.as_deref().unwrap_or(
+                        "The delegated task ended before the host could confirm completion.",
+                    );
                     updated["delegationOrigin"]["error"] = json!(err_code);
+                    updated["delegationOrigin"]["errorDetail"] = json!(detail);
                     updated["failure"] = json!({
                         "code": err_code,
-                        "message": err_code,
+                        "message": detail,
                         "at": at,
                     });
                 }
@@ -5207,6 +5226,16 @@ mod tests {
         let report = sup.read_report("ws-rep", &spawned.session_id).unwrap();
         assert_eq!(report.failure_code.as_deref(), Some("tool_not_projected"));
         assert_eq!(report.failure_detail.as_deref(), Some("tool_not_projected"));
+
+        let mut legacy = sup.read_plan(&spawned.plan_id).unwrap();
+        legacy["failure"] = json!({
+            "code":"invalid_command",
+            "at":legacy["failure"]["at"],
+        });
+        sup.write_plan(&legacy).unwrap();
+        let report = sup.read_report("ws-rep", &spawned.session_id).unwrap();
+        assert_eq!(report.failure_code.as_deref(), Some("invalid_command"));
+        assert!(report.failure_detail.is_none());
     }
 
     #[test]

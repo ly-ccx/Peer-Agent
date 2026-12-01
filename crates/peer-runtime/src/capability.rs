@@ -2,6 +2,41 @@
 //! permission classification; these types never constitute a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilityError(pub &'static str);
+impl CapabilityError {
+    /// Fixed host text. Compatibility codes remain the Display representation.
+    pub fn failure_message(self) -> Option<&'static str> {
+        Self::failure_message_for(self.0)
+    }
+
+    pub fn failure_message_for(code: &str) -> Option<&'static str> {
+        Some(match code {
+            "permission_denied" => "The local permission policy or user denied the tool call.",
+            "hook_denied" => "A local tool hook denied the call.",
+            "tool_not_projected" => {
+                "The requested tool is unavailable in this session's runtime projection."
+            }
+            "privileged_command" => {
+                "The shell policy blocked a command requiring elevated privileges."
+            }
+            "destructive_command" => {
+                "The shell policy blocked a command classified as destructive."
+            }
+            "invalid_cwd" => "The shell host could not use the working directory.",
+            "automation_high_risk_blocked" => {
+                "The automation policy blocked the high-risk shell call."
+            }
+            "permission_policy_changed" => {
+                "The local permission policy changed before execution could continue."
+            }
+            "execution_outcome_unknown" => "The host could not confirm the tool's outcome.",
+            "execution_revision_stale" => {
+                "The task changed before the host could continue executing it."
+            }
+            "agent_loop_exhausted" => "The turn reached its tool-turn limit.",
+            _ => return None,
+        })
+    }
+}
 impl std::fmt::Display for CapabilityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)

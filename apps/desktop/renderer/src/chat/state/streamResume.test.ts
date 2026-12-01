@@ -189,4 +189,12 @@ describe('restoreStreamErrorFromInterrupted', () => {
       null,
     );
   });
+
+  it('restores an old interrupted Shell turn using its recorded code alone', () => {
+    const history = [message('old', 'assistant', 'Interrupted', {
+      interrupted: true,
+      streamFailure: { code: 'invalid_command' },
+    })];
+    assert.equal(restoreStreamErrorFromInterrupted(history, null), 'invalid_command');
+  });
 });

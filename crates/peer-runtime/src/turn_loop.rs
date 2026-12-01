@@ -3,6 +3,7 @@
 use crate::{
     CancellationToken,
     capability::CapabilityError,
+    input_diagnostic::InputDiagnostic,
     model::{ModelContinuation, ModelError, ModelToolCall, ModelTurn},
 };
 
@@ -24,6 +25,12 @@ impl TurnError {
         match self {
             Self::Inference(error) => Some(error),
             Self::Host(_) => None,
+        }
+    }
+    pub(crate) fn failure_detail(&self) -> Option<String> {
+        match self {
+            Self::Host(error) => error.failure_message().map(str::to_owned),
+            Self::Inference(error) => error.format_diagnostic(),
         }
     }
 }
@@ -78,6 +85,7 @@ pub(crate) trait TurnHost {
 
 pub(crate) enum ToolStep {
     Continue(String),
+    RejectedInput(String, InputDiagnostic),
     UserInputUnavailable,
     RequestedUserInput,
     RequestedParentInput {
@@ -112,6 +120,20 @@ pub(crate) struct LoopOutcome {
     pub stop: LoopStop,
     pub content: String,
     pub tool_calls: usize,
+    pub input_rejection: Option<InputDiagnostic>,
+}
+impl LoopOutcome {
+    pub(crate) fn exhausted_input_detail(&self) -> Option<String> {
+        if self.stop != LoopStop::MaxTurns {
+            return None;
+        }
+        self.input_rejection.map(|input| {
+            format!(
+                "The turn reached its tool-turn limit after an input rejection. {}",
+                input.message()
+            )
+        })
+    }
 }
 fn current(owned: &CancellationToken, external: &CancellationToken) -> Result<(), CapabilityError> {
     if owned.is_cancelled() || external.is_cancelled() {
@@ -132,6 +154,7 @@ pub(crate) async fn run(
     let mut turns = 0usize;
     let mut tool_calls = 0usize;
     let mut content = String::new();
+    let mut input_rejection = None;
     while max_turns.is_none_or(|limit| turns < limit) {
         current(owned, external)?;
         let mut turn = host.request().await?;
@@ -154,6 +177,7 @@ pub(crate) async fn run(
                 stop: LoopStop::Replied,
                 content,
                 tool_calls,
+                input_rejection: None,
             });
         }
         // ADR 88: reject the whole oversized batch before dispatching any part of it.
@@ -163,6 +187,7 @@ pub(crate) async fn run(
             return Err(CapabilityError("verifier_tool_budget_exhausted").into());
         }
         let mut ids = Vec::with_capacity(turn.calls.len());
+        input_rejection = None;
         for call in std::mem::take(&mut turn.calls) {
             current(owned, external)?;
             let step = host.execute_call(call).await?;
@@ -171,11 +196,16 @@ pub(crate) async fn run(
                 .ok_or(CapabilityError("runtime_counter_limit"))?;
             match step {
                 ToolStep::Continue(id) => ids.push(id),
+                ToolStep::RejectedInput(id, diagnostic) => {
+                    input_rejection = Some(diagnostic);
+                    ids.push(id);
+                }
                 ToolStep::UserInputUnavailable => {
                     return Ok(LoopOutcome {
                         stop: LoopStop::UserInputUnavailable,
                         content,
                         tool_calls,
+                        input_rejection: None,
                     });
                 }
                 ToolStep::RequestedParentInput { call_id, payload } => {
@@ -183,6 +213,7 @@ pub(crate) async fn run(
                         stop: LoopStop::RequestedParentInput { call_id, payload },
                         content,
                         tool_calls,
+                        input_rejection: None,
                     });
                 }
                 ToolStep::RequestedUserInput => {
@@ -190,16 +221,23 @@ pub(crate) async fn run(
                         stop: LoopStop::RequestedUserInput,
                         content,
                         tool_calls,
+                        input_rejection: None,
                     });
                 }
             }
         }
-        host.completed(turn.continuation, &ids).await?;
+        // A signed Gemini function-call block embeds the original arguments.
+        // Its unsigned historical encoder can carry the safe canonical pair.
+        let continuation = turn.continuation.filter(|native| {
+            input_rejection.is_none() || native.wire != crate::model::wire::Wire::Gemini
+        });
+        host.completed(continuation, &ids).await?;
     }
     Ok(LoopOutcome {
         stop: LoopStop::MaxTurns,
         content,
         tool_calls,
+        input_rejection,
     })
 }
 

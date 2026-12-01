@@ -225,6 +225,19 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
       return;
     }
 
+    if (prompt.includes('shell_diagnostic_test')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (!lastTool) {
+        const start = 'echo fixture-command-must-not-be-stored; # ';
+        res.end(sseToolCall('shell-invalid', 'bash', {
+          command: start + 'x'.repeat(16_385 - start.length),
+        }));
+      } else {
+        res.end(sseToolCall('shell-policy', 'bash', { command: 'rm -rf fixture-never-exists' }));
+      }
+      return;
+    }
+
     if (prompt.includes('external_tool_test')) {
       if (!lastTool) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -394,6 +407,43 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
     assert.equal(externalExecutions.length, 1);
     assert.equal(externalExecutions[0].request.call.capabilityId, 'local.web.control.openPanel');
     assert.equal(externalExecutions[0].request.call.arguments.url, 'https://example.org');
+
+    // A safe validation receipt survives the live port and the stored conversation.
+    sentEvents.length = 0;
+    seedPreparedConversation({
+      dataHome,
+      workspace,
+      conversationId: 'conv-e2e-shell-diagnostic',
+      userText: 'shell_diagnostic_test',
+      assistantMessageId: 'msg-a-shell',
+    });
+    const shell = await bridge.send({
+      conversationId: 'conv-e2e-shell-diagnostic',
+      streamId: 'stream-e2e-shell-diagnostic',
+      assistantMessageId: 'msg-a-shell',
+      workspacePath: workspace,
+      mode: 'chat',
+    }, mockWebContents);
+    assert.equal(shell.ok, false);
+    assert.equal(shell.streamFailure.code, 'destructive_command');
+    assert.match(shell.error, /shell policy blocked a command classified as destructive/);
+    assert.ok(!sentEvents.some((e) => e.channel === 'chat:stream:permission-request'));
+    assert.doesNotMatch(JSON.stringify(sentEvents), /fixture-command-must-not-be-stored/);
+    const settled = sentEvents.find((event) => event.channel === 'chat:stream:tool-result');
+    assert.ok(settled);
+    const liveReceipt = JSON.parse(settled.payload.result);
+    assert.equal(liveReceipt.error.code, 'invalid_command');
+    assert.equal(liveReceipt.error.reasonCode, 'command_too_large');
+    assert.equal(liveReceipt.error.observedBytes, 16_385);
+    assert.equal(liveReceipt.error.limitBytes, 16_384);
+    assert.equal(liveReceipt.evidence.dispatchOutcome, 'not_dispatched');
+    const savedPage = await bridge.getConversation({ id: 'conv-e2e-shell-diagnostic', limit: 10 });
+    const savedReply = savedPage.window.find((row) => row.id === 'msg-a-shell');
+    assert.doesNotMatch(JSON.stringify(savedReply), /fixture-command-must-not-be-stored/);
+    const savedCall = savedReply.segments.find((segment) => segment.type === 'tool-call');
+    assert.deepEqual(savedCall.args, { inputOmitted: true });
+    assert.deepEqual(savedCall.result.error, liveReceipt.error);
+    assert.equal(savedReply.streamFailure.code, 'destructive_command');
 
     // 4. Reattach + abort
     seedPreparedConversation({

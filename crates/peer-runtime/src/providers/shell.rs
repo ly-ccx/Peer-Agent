@@ -1,4 +1,11 @@
 use super::*;
+use crate::input_diagnostic::{
+    InputDiagnostic,
+    shell::{
+        COMMAND_MISSING, COMMAND_NOT_STRING, CWD_NOT_STRING, CWD_UNAVAILABLE, INVALID_BACKGROUND,
+        INVALID_TIMEOUT, TIMEOUT_DETAIL, validate_command,
+    },
+};
 use crate::recorder::stop_owned_group;
 use peer_store::ShellArtifacts;
 use std::{process::Stdio, time::Duration};
@@ -6,10 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
-pub(crate) const INVALID_TIMEOUT: &str = "invalid_timeout";
-pub(crate) const TIMEOUT_DETAIL: &str = "`timeoutMs` must be an integer from 1 to 600000 milliseconds; omit it or use null for the 120000 ms default.";
-
-fn shell_timeout(args: &Value) -> Result<Duration, HostError> {
+fn shell_timeout(args: &Value) -> Result<Duration, InputDiagnostic> {
     let Some(value) = args.get("timeoutMs").filter(|value| !value.is_null()) else {
         return Ok(Duration::from_millis(DEFAULT_TIMEOUT_MS));
     };
@@ -17,7 +21,7 @@ fn shell_timeout(args: &Value) -> Result<Duration, HostError> {
     let millis = value
         .as_f64()
         .filter(|n| (1.0..=MAX_TIMEOUT_MS as f64).contains(n) && n.fract() == 0.0)
-        .ok_or(HostError(INVALID_TIMEOUT))?;
+        .ok_or(INVALID_TIMEOUT)?;
     Ok(Duration::from_millis(millis as u64))
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -78,26 +82,40 @@ impl CapabilityProvider for ShellProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        self.prepare_with_diagnostic(capability, args, workspace, home)
+            .map_err(|err| err.error)
+    }
+
+    fn prepare_with_diagnostic(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         if self.background && capability == "local.shell.stop" {
-            return ShellStop::prepare(args, workspace);
+            return ShellStop::prepare(args, workspace).map_err(Into::into);
         }
         if capability != "local.shell.exec" {
-            return Err(HostError("tool_not_projected"));
+            return Err(HostError("tool_not_projected").into());
         }
         validate_shape(&args, &["command", "cwd", "timeoutMs", "background"])?;
         let timeout = shell_timeout(&args)?;
         let background = args
             .get("background")
-            .map(|value| value.as_bool().ok_or(HostError("invalid_background")))
+            .map(|value| value.as_bool().ok_or(INVALID_BACKGROUND))
             .transpose()?
             .unwrap_or(false);
         if background && !self.background {
-            return Err(HostError("native_background_shell_unsupported"));
+            return Err(HostError("native_background_shell_unsupported").into());
         }
-        let command = string(&args, "command")?.trim().to_owned();
-        if command.is_empty() || command.len() > 16384 || command.contains('\0') {
-            return Err(HostError("invalid_command"));
-        }
+        let command = validate_command(
+            args.get("command")
+                .ok_or(COMMAND_MISSING)?
+                .as_str()
+                .ok_or(COMMAND_NOT_STRING)?,
+        )?
+        .to_owned();
         let risk = shell_risk::classify(&command).map_err(HostError)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let foreground = if background {
@@ -108,8 +126,9 @@ impl CapabilityProvider for ShellProvider {
                 .filter(|shell| !shell.is_retired())
                 .cloned()
         };
-        let cwd = if let Some(c) = args.get("cwd").filter(|value| !value.is_null()) {
-            resolve(workspace, c.as_str().ok_or(HostError("invalid_cwd"))?)?
+        let explicit_cwd = args.get("cwd").filter(|value| !value.is_null());
+        let cwd = if let Some(c) = explicit_cwd {
+            resolve(workspace, c.as_str().ok_or(CWD_NOT_STRING)?)?
         } else {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let remembered = self
@@ -120,12 +139,19 @@ impl CapabilityProvider for ShellProvider {
             let remembered: Option<PathBuf> = None;
             remembered.unwrap_or_else(|| workspace.to_owned())
         };
+        let invalid_cwd = || -> PrepareError {
+            if explicit_cwd.is_some() {
+                CWD_UNAVAILABLE.into()
+            } else {
+                HostError("invalid_cwd").into()
+            }
+        };
         if !cwd.is_dir() {
-            return Err(HostError("invalid_cwd"));
+            return Err(invalid_cwd());
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let cwd = if foreground.is_some() {
-            std::fs::canonicalize(cwd).map_err(|_| HostError("invalid_cwd"))?
+            std::fs::canonicalize(cwd).map_err(|_| invalid_cwd())?
         } else {
             cwd
         };
@@ -321,6 +347,7 @@ impl ShellEffect {
                 artifacts,
                 ended: false,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             })
             .await
@@ -386,6 +413,7 @@ impl ShellEffect {
                 artifacts: vec![],
                 ended,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             },
             Ok(_) => {
@@ -620,6 +648,7 @@ pub(crate) fn shell_stop_outcome(
         artifacts: outcome.artifacts.clone(),
         ended: true,
         materialization: None,
+        input_diagnostic: None,
         not_dispatched: false,
     })
 }
@@ -683,7 +712,7 @@ mod tests {
             json!({}),
         ] {
             assert_eq!(
-                shell_timeout(&json!({"timeoutMs": value})).unwrap_err().0,
+                shell_timeout(&json!({"timeoutMs": value})).unwrap_err(),
                 INVALID_TIMEOUT
             );
         }
@@ -702,6 +731,90 @@ mod tests {
                 manifest["inputSchema"]["properties"]["timeoutMs"][key]
             );
         }
+    }
+
+    #[test]
+    fn prepare_preserves_validation_codes_and_supplies_fixed_field_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let provider = &mut ShellProvider::new(ShellHostMode::OneShot);
+        for (args, code, reason, field) in [
+            (
+                json!({}),
+                "tool_arguments_invalid",
+                "command_missing",
+                "command",
+            ),
+            (
+                json!({"command":["secret"]}),
+                "tool_arguments_invalid",
+                "command_not_string",
+                "command",
+            ),
+            (
+                json!({"unrecognized":"secret"}),
+                "tool_arguments_invalid",
+                "arguments_shape_invalid",
+                "arguments",
+            ),
+            (
+                json!({"command":"echo hi", "cwd": 7}),
+                "invalid_cwd",
+                "cwd_not_string",
+                "cwd",
+            ),
+            (
+                json!({"command":"echo hi", "cwd": "nonexistent-private-directory"}),
+                "invalid_cwd",
+                "cwd_unavailable",
+                "cwd",
+            ),
+            (
+                json!({"command":"echo hi", "background": "yes"}),
+                "invalid_background",
+                "background_not_boolean",
+                "background",
+            ),
+            (
+                json!({"command":"echo hi", "timeoutMs": 0}),
+                "invalid_timeout",
+                "timeout_out_of_range",
+                "timeoutMs",
+            ),
+        ] {
+            let error = provider
+                .prepare_with_diagnostic("local.shell.exec", args.clone(), workspace, workspace)
+                .err()
+                .expect("invalid arguments");
+            assert_eq!(error.error.to_string(), code);
+            assert_eq!(
+                provider
+                    .prepare("local.shell.exec", args, workspace, workspace)
+                    .err(),
+                Some(error.error)
+            );
+            let diagnostic = error.input.unwrap().tool_error();
+            assert_eq!(diagnostic["code"], code);
+            assert_eq!(diagnostic["reasonCode"], reason);
+            assert_eq!(diagnostic["field"], field);
+            assert!(!diagnostic.to_string().contains("secret"));
+            assert!(
+                !diagnostic
+                    .to_string()
+                    .contains("nonexistent-private-directory")
+            );
+        }
+        let destructive = provider
+            .prepare_with_diagnostic(
+                "local.shell.exec",
+                json!({"command":"rm -rf safe-test-nonexistent"}),
+                workspace,
+                workspace,
+            )
+            .err()
+            .expect("destructive command blocked");
+        assert_eq!(destructive.error.0, "destructive_command");
+        assert!(destructive.input.is_none());
     }
 
     #[test]

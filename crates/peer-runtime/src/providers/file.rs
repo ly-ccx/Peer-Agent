@@ -450,6 +450,7 @@ impl PreparedEffect for FileEffect {
                         artifacts: vec![],
                         ended: true,
                         materialization,
+                        input_diagnostic: None,
                         not_dispatched: false,
                     },
                     Err(e) => {

@@ -251,7 +251,11 @@ impl ForegroundShell {
                 {
                     *remembered = Some(actual);
                 }
-                (EffectOutcome::not_dispatched(error.code), false)
+                let outcome = error.input_diagnostic.map_or_else(
+                    || EffectOutcome::not_dispatched(error.code),
+                    EffectOutcome::invalid_input,
+                );
+                (outcome, false)
             }
         };
         let (stdout, stderr) = output.previews().await;
