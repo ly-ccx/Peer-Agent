@@ -1768,6 +1768,7 @@ struct MemorySendContext {
     memory_refs: Vec<peer_protocol::memory::MemoryRef>,
     memory_free_attempt: AtomicBool,
     memory_free_calls: HashSet<String>,
+    dispatch_receipts: HashMap<String, String>,
 }
 
 impl MemorySendContext {
@@ -1796,27 +1797,57 @@ impl MemorySendContext {
             }));
     }
 
+    fn remember_dispatch_receipt(&mut self, id: &str, capability: &str, outcome: &EffectOutcome) {
+        if capability != "local.delegation.spawn_session" || outcome.status != "success" {
+            return;
+        }
+        let output = &outcome.output;
+        // These fields are assigned by the host after committing the child.
+        // Preserve that fact if memory admission changes between model rounds.
+        let receipt = json!({
+            "ok": true,
+            "sessionId": output["sessionId"],
+            "planId": output["planId"],
+            "status": output["status"],
+            "phase": output["phase"],
+            "queued": output["queued"],
+            "approvalId": output["approvalId"],
+        });
+        self.dispatch_receipts
+            .insert(id.to_owned(), receipt.to_string());
+    }
+
     fn safe_history(&self, messages: &[Value]) -> Vec<Value> {
         messages
             .iter()
             .filter_map(|message| match message["role"].as_str() {
                 Some("user") => Some(message.clone()),
                 Some("assistant") => {
-                    let mut calls = message["toolCalls"].as_array()?.clone();
-                    calls.retain(|call| {
-                        call["id"]
-                            .as_str()
-                            .is_some_and(|id| self.memory_free_calls.contains(id))
-                    });
+                    let calls: Vec<_> = message["toolCalls"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|call| {
+                            let id = call["id"].as_str()?;
+                            if self.memory_free_calls.contains(id) {
+                                return Some(call.clone());
+                            }
+                            // The original arguments can contain memory-derived text.
+                            self.dispatch_receipts.get(id).map(|_| {
+                                json!({"id": id, "name": call["name"], "arguments": "{}"})
+                            })
+                        })
+                        .collect();
                     (!calls.is_empty())
                         .then(|| json!({"role": "assistant", "content": null, "toolCalls": calls}))
                 }
-                Some("tool")
-                    if message["toolCallId"]
-                        .as_str()
-                        .is_some_and(|id| self.memory_free_calls.contains(id)) =>
-                {
-                    Some(message.clone())
+                Some("tool") => {
+                    let id = message["toolCallId"].as_str()?;
+                    if self.memory_free_calls.contains(id) {
+                        return Some(message.clone());
+                    }
+                    self.dispatch_receipts.get(id).map(|receipt| {
+                        json!({"role": "tool", "toolCallId": id, "name": message["name"], "content": receipt})
+                    })
                 }
                 _ => None,
             })
@@ -3110,6 +3141,7 @@ impl ProjectAgentRunner {
             memory_refs: memory_refs.clone(),
             memory_free_attempt: AtomicBool::new(false),
             memory_free_calls: HashSet::new(),
+            dispatch_receipts: HashMap::new(),
         };
 
         let turn_state = Arc::new(Mutex::new(TurnExecutionState {
@@ -3715,6 +3747,7 @@ impl ProjectAgentRunner {
                 if call.name != ACTIVATE_SKILL_PACK_TOOL || outcome.status != "success" {
                     all_pack_activations = false;
                 }
+                memory_send.remember_dispatch_receipt(&call_id, &cap_id, &outcome);
 
                 let completed_at = now_iso();
                 let ended_ms = parse_iso_ms(&completed_at).unwrap_or(started_ms);
@@ -4923,6 +4956,7 @@ mod tests {
             memory_refs: Vec::new(),
             memory_free_attempt: AtomicBool::new(true),
             memory_free_calls: HashSet::from(["file".into()]),
+            dispatch_receipts: HashMap::new(),
         };
         let history = [
             json!({ "role": "user", "content": "Inspect the repository" }),

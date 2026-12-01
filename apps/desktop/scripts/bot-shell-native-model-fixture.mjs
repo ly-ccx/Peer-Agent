@@ -83,9 +83,7 @@ export async function startBotShellModelFixture() {
       active.set(scenario, { record, text: content => send({ content }, null), finish });
       return;
     }
-    // The scripted user requests one worker. The runtime can append context
-    // after tool results, so the last role does not say whether it was spawned.
-    if (scenario === WORK_INPUT && round === 1) {
+    if (scenario === WORK_INPUT && messages.at(-1)?.role !== 'tool') {
       assert.ok(body.tools.some(tool => tool.function?.name === 'spawn_session'), 'the real Bot runtime must project spawn_session');
       const args = {
         title: '核对项目说明',
