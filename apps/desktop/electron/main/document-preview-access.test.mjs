@@ -73,7 +73,7 @@ test('reply click previews a report above peer-dev and a temporary Markdown file
     assert.equal(metadata.resolvedPath, realpathSync(file));
     assert.equal(metadata.content, '');
     assert.equal((await f.read(metadata.resolvedPath, allowed.token)).content, content);
-    assert.equal((await f.read(file, allowed.token, f.cite(file), new EventEmitter())).status, 'scope_denied');
+    assert.deepEqual(await f.read(file, allowed.token, f.cite(file), new EventEmitter()), { ok: false, status: 'scope_denied', content: '' });
     assert.equal((await f.read(inside, allowed.token)).status, 'scope_denied');
   }
 });

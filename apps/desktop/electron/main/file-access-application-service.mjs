@@ -661,7 +661,7 @@ export function createFileAccessApplicationService(options = {}) {
       if (documentReference !== undefined) {
         if (!validExpectedObservation(documentReference?.expectedObservation)) return { ok: false, status: 'invalid_path', content: '' };
         const resolved = await resolvePreview(documentReference, preview);
-        if (!resolved?.ok) return resolved ?? { ok: false, status: 'workspace_unavailable', content: '' };
+        if (!resolved?.ok) return { ...resolved, ok: false, status: resolved?.status ?? 'workspace_unavailable', content: '' };
         if (documentReference.metadataOnly === true) return { ok: true, status: 'ok', content: '', metadataOnly: true,
           ...(documentReference.kind !== 'directory' ? { identity: documentIdentity(documentReference, resolved) } : {}),
           resolvedPath: resolved.target, resolvedFrom: resolved.previewSource ? undefined : resolved.root };
