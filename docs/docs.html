@@ -53,15 +53,15 @@ peer</code></pre><p data-i18n="docs.install.compat" class="callout">Upgrade Desk
 <li data-i18n="docs.bot.5" >Keep using the main conversation for additions and decisions. Open the task details, report or workspace when you want the supporting material.</li>
 </ol><h3 data-i18n="docs.bot.request" >A useful first request</h3>
 <p data-i18n="docs.bot.sample" class="callout">Read this project and explain its structure. Propose a plan for the README update; wait for my decision before broadening the scope.</p>
-<p data-i18n="docs.bot.workspace">In RC47, the work panel groups tasks in a compact feed with collapsible sections. Delivered work starts with the five most recent entries, and you can expand the list or open the full history. Expand workspace automations to see its current list. The separate resource workspace holds web pages, files, diffs and read-only child conversations. Opening Bot settings leaves the resource workspace in place.</p>
-<p data-i18n="docs.bot.memory">In RC47, open the Bot drawer and choose Memory to manage global memory, memory for this project, automatic curation and cross-project preference learning. The panel shows the effective policy and its revision. Turning off memory use preserves the saved archive.</p>
+<p data-i18n="docs.bot.workspace">In the v0.1.0-rc.48 candidate, open a Matter from the Work Panel to read its brief, activity and Worker runs, and delivery with evidence. Use the breadcrumb to return from a read-only run. When a Matter needs your decision, use its Needs You card or write a reply. The separate resource workspace holds files, diffs and web pages.</p>
+<p data-i18n="docs.bot.memory">Open the Bot drawer and choose Memory to manage global memory, memory for this project, automatic curation and cross-project preference learning. The panel shows the effective policy and its revision. Turning off memory use preserves the saved archive.</p>
 <p data-i18n="docs.bot.suggestions">Smart input suggestions use one switch and a dedicated model in General settings. Requests require a selected model; adjacent disclosure explains use of the current conversation and unsent draft. Accepting a suggestion only edits the draft and does not send it.</p>
 <p data-i18n="docs.bot.screenshot" class="reference-note">The website screenshot uses fictional project data in the actual 0.1 Desktop renderer. It shows the interaction surface, not evidence that a model completed the example work.</p>
 </article>
 
 <article class="doc-page" id="working"><h2 data-i18n="docs.working" >Follow the work</h2>
 <p data-i18n="docs.working.body" >The project Bot remains your point of contact while work is delegated. Independent work may run in parallel; a new message can add context, correct direction or stop scoped work.</p>
-<p data-i18n="docs.working.branches">In RC47, use the branch control below the Bot composer to switch branches or create one from a chosen base. If the workspace holds several repositories in immediate subfolders, choose which repository to manage. The task workspace shows the base commit, development branch and Worktree location when available. Open the plan strip above the task composer to see the steps and the task’s frozen model and reasoning effort next to the input.</p>
+<p data-i18n="docs.working.branches">Use the branch control below the Bot composer to switch branches or create one from a chosen base. If the workspace holds several repositories in immediate subfolders, choose which repository to manage. The task workspace shows the base commit, development branch and Worktree location when available. Open the plan strip above the task composer to see the steps and the task’s frozen model and reasoning effort next to the input.</p>
 <h3 data-i18n="docs.working.questions" >Work questions and human decisions</h3>
 <p data-i18n="docs.working.questions.body" >Workers can report progress or ask the Main Bot a question during a task. Routine coordination can happen quietly. Open the task’s Coordination log to review reports and decisions. When your input is required, use the decision card. Permission approvals remain yours.</p>
 <h3 data-i18n="docs.working.states" >Read the kind of interruption</h3>
@@ -106,7 +106,7 @@ peer</code></pre><p data-i18n="docs.install.compat" class="callout">Upgrade Desk
             <li data-ref-key="model.s4">Pick a default model + reasoning effort for new threads.</li>
             <li data-ref-key="model.s5">Send a trivial prompt to validate connectivity before real work.</li>
           </ol>
-          <p data-i18n="docs.model.geminiBudget">In RC47, expand a Gemini API key service in Settings → Providers to show its monthly spend budget. Set a limit or calibrate with the selected project’s AI Studio spend in the separate billing window. You can also open AI Studio in your browser and enter the amount manually. The estimate combines the calibration with subsequent local usage and resets at the start of each Pacific Time month.</p>
+          <p data-i18n="docs.model.geminiBudget">Expand a Gemini API key service in Settings → Providers to show its monthly spend budget. Set a limit or calibrate with the selected project’s AI Studio spend in the separate billing window. You can also open AI Studio in your browser and enter the amount manually. The estimate combines the calibration with subsequent local usage and resets at the start of each Pacific Time month.</p>
           <h3 id="model-cli" data-ref-key="model.cliTitle">CLI</h3>
           <p data-ref-key="model.cliBody">
             In TUI, use <code>/model</code> to choose model and reasoning effort, and <code>/language</code> if you need Chinese/English reply policy changes.
@@ -161,8 +161,9 @@ peer export &lt;id&gt;</code></pre>
             <code>peer export</code> writes a reading copy, not Evidence.
           </p>
 
+          <p data-i18n="docs.cli.matter">Use peer bots matter list to find Matters, peer bots matter show &lt;id|#N&gt; to read one, and peer bots matter comment &lt;id|#N&gt; --text &lt;text&gt; to leave a comment. Use --workspace &lt;id&gt; to select a workspace and --json for structured output. Native TUI offers a read-only Matter view.</p>
           <p data-i18n="docs.cli.coordination">Use <code>peer bots session show &lt;id&gt; --coordination</code> to read the shared log. Use <code>peer bots session decide --help</code> for the request ID, revision and answer options. In TUI, expand the coordination log from the task view.</p>
-          <p data-i18n="docs.cli.memoryPolicy">In RC47, use peer bots --json to find the workspace ID and peer bots memory-policy --workspace ID --json to read the effective memory policy. Add --set KEY true or --set KEY false to update globalEnabled, projectEnabled, autoCurate or learnPreferences.</p>
+          <p data-i18n="docs.cli.memoryPolicy">Use peer bots --json to find the workspace ID and peer bots memory-policy --workspace ID --json to read the effective memory policy. Add --set KEY true or --set KEY false to update globalEnabled, projectEnabled, autoCurate or learnPreferences.</p>
           <h3 id="cli-status" data-ref-key="cli.statusTitle">Status bar (what to read)</h3>
           <p data-ref-key="cli.statusBody">
             The TUI status row is meant to stay as governable as the GUI chips: mode, access/permission policy, model,

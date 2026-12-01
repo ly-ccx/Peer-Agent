@@ -23,7 +23,7 @@ export const copy = {
   'hero.spec1': ['MIT Open Source', 'MIT 完全开源'],
   'hero.spec2': ['Desktop + peer TUI', 'Desktop 与 peer TUI 共用内核'],
   'hero.spec3': ['macOS · Windows · Linux', '支持 macOS · Windows · Linux'],
-  'hero.spec4': ['v0.1.0-rc.40 preview · v0.0.18 stable', '0.1.0-rc.40 预览线 · 0.0.18 正式版'],
+  'hero.spec4': ['v0.1.0-rc.48 release candidate · v0.0.18 stable', 'v0.1.0-rc.48 发布候选 · 0.0.18 正式版'],
 
   'stage.tab.desktop': ['Desktop · Project Bot', 'Desktop · 项目 Bot'],
   'stage.tab.cli': ['CLI · peer TUI', '终端 · peer TUI'],
@@ -112,7 +112,7 @@ export const copy = {
 
   'bento.wt.kicker': ['Parallelism · ADR 80', '并发与隔离 · Worktree 机制'],
   'bento.wt.title': ['Isolated Git worktrees per write task.', '写代码自动进独立 Worktree，互不污染。'],
-  'bento.wt.body': ['Independent write tasks can run in separate worktrees. In RC47, the Bot shows the active branch and task details show where each branch started. Git integration has its own explicit handoff.', '独立写任务可在各自的工作树运行。RC47 的 Bot 显示当前分支，任务详情会标明分支起点。Git 合回保留明确的交回步骤。'],
+  'bento.wt.body': ['Independent write tasks can run in separate worktrees. The Bot shows the active branch and task details show where each branch started. Git integration has its own explicit handoff.', '独立写任务可在各自的工作树运行。Bot 显示当前分支，任务详情会标明分支起点。Git 合回保留明确的交回步骤。'],
 
   'bento.route.kicker': ['Model Routing · ADR 83', '模型分工 · 档位与角色'],
   'bento.route.title': ['Right model per role. Cross-source review.', '对话、执行、复核各用所长，支持异源交叉核验。'],
@@ -132,7 +132,7 @@ export const copy = {
 
   'bento.mem.kicker': ['Memory & Objectives · ADR 81/82', '项目记忆与目标 · 越用越顺'],
   'bento.mem.title': ['Context that compounds across days.', '围绕项目沉淀事实，按变化主动提醒。'],
-  'bento.mem.body': ['Project memory keeps verified facts and preferences with their sources. In RC47, manage memory and preference learning from the Bot drawer. Objectives can track changes on a schedule, in Git or in CI.', '项目记忆为已核对的事实与偏好保留来源。RC47 可从 Bot 抽屉管理记忆与偏好学习。项目目标可以按计划或 Git、CI 的变化进行跟踪。'],
+  'bento.mem.body': ['Project memory keeps verified facts and preferences with their sources. Manage memory and preference learning from the Bot drawer. Objectives can track changes on a schedule, in Git or in CI.', '项目记忆为已核对的事实与偏好保留来源。可从 Bot 抽屉管理记忆与偏好学习。项目目标可以按计划或 Git、CI 的变化进行跟踪。'],
 
   'cases.eyebrow': ['What you can delegate', '首批打透的委托场景'],
   'cases.title': ['Give it the outcome you need.', '交代你要的结果，带着证据交回。'],
@@ -184,8 +184,8 @@ export const copy = {
   'download.title': ['Start a working relationship.', '从你的下一个项目开始。'],
   'download.body': ['Try the 0.1 Project Bot preview across Desktop and TUI, or pick the classic 0.0.18 stable release. Always back up ~/.peer-agent before upgrading.', '体验 Desktop 与 TUI 统一的 0.1 项目 Bot 预览版，或继续使用经典 0.0.18 正式版。升级前请备份完整数据目录。'],
   'release.preview': ['Project Bot preview · Recommended', '项目 Bot 预览版 · 推荐'],
-  'release.preview.ver': ['0.1.0-rc.40 line', '0.1.0-rc.40 预览线'],
-  'release.preview.body': ['Includes Project Bots, the Attention Radar, Work Panel, delegated-task coordination, isolated worktrees, role-based model routing, project memory, objectives and the fourth-pane Workspace.', '包含项目 Bot、跨项目注意力角标、工作现场面板、委派任务协同、Worktree 并发隔离、按角色模型分工、项目记忆、项目目标与第四栏阅读工作区。'],
+  'release.preview.ver': ['v0.1.0-rc.48 candidate', 'v0.1.0-rc.48 发布候选'],
+  'release.preview.body': ['Open a Matter from the Work Panel to see the brief, Worker runs and delivery evidence. The Desktop preview also includes decision cards, updated Bot avatars and a compact document reader.', '从工作现场打开任务书，查看任务约定、子 Agent 执行和交付证据。Desktop 预览版还提供快捷决策卡、更新后的 Bot 头像和紧凑文档阅读界面。'],
   'release.preview.action': ['Open preview downloads', '下载 0.1 预览版'],
   'release.preview.note': ['Back up ~/.peer-agent before upgrading. Read the release notes for format compatibility.', '升级前请完整备份 ~/.peer-agent，并阅读对应版本的兼容性说明。'],
   'release.stable': ['Classic stable release', '经典正式版'],
