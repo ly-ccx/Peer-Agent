@@ -1,5 +1,7 @@
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import { documentIdentity, observeDocumentRead, validExpectedObservation } from './document-observation.mjs';
+import { readPreviewDiff } from './document-preview-diff.mjs';
 import { createGitDocumentReader } from './git-document-reader.mjs';
 import { isSkippedFileTreeDirName, isSkippedFileTreePath, searchWorkspaceFiles } from './workspace-file-search.mjs';
 
@@ -68,6 +70,18 @@ export function createFileAccessApplicationService(options = {}) {
     maxTextFileBytes, maxImageFileBytes: DEFAULT_MAX_IMAGE_FILE_BYTES, imageMimeFromPath });
   const watchersBySender = new Map();
 
+  function resolvePreview(reference, context) {
+    return context?.token === undefined
+      ? options.resolveBotDocument?.(reference)
+      : options.resolveDocumentPreview?.(context.sender, reference, context.token);
+  }
+
+  function protectedTarget(target) {
+    if (!options.isProtected) return false;
+    if (options.isProtected(target)) return true;
+    try { return options.isProtected(realpathSync(target)); } catch { return false; }
+  }
+
   function recoverPath(absPath, relPath, workspaceRoot, includeWorkspaceRoot = true) {
     let target = path.normalize(absPath);
     if (pathExists(target)) return { target, resolvedFrom: undefined };
@@ -118,16 +132,27 @@ export function createFileAccessApplicationService(options = {}) {
     return null;
   }
 
-  async function getGitDiff({ absPath, workspaceRoot, relPath, documentReference, comparison } = {}) {
+  async function getGitDiff({ absPath, workspaceRoot, relPath, documentReference, comparison } = {}, preview, checked) {
     try {
       if (documentReference?.revision !== undefined) return { ok: false, status: 'invalid_path', diffText: '', error: 'historical_document_not_live_diff' };
       if (comparison !== undefined && !['working', 'staged'].includes(comparison)) return { ok: false, status: 'invalid_path', diffText: '', error: 'invalid_comparison' };
       if (documentReference !== undefined) {
-        const resolved = await options.resolveBotDocument?.({ ...documentReference, kind: 'file' });
+        const resolved = await resolvePreview({ ...documentReference, kind: 'file' }, preview);
         if (!resolved?.ok) return { ...resolved, ok: false, status: resolved?.status ?? 'invalid_path', diffText: '' };
+        if (resolved.previewSource) {
+          const working = resolved.readBytes(maxTextFileBytes);
+          if (working.length > maxTextFileBytes) return { ok: false, status: 'too_large', diffText: '' };
+          if (working.subarray(0, 8192).includes(0) || PACKAGED_DOCUMENT_EXTENSIONS.has(path.extname(resolved.target).toLowerCase())) {
+            return { ok: false, status: 'binary', diffText: '' };
+          }
+          const result = await readPreviewDiff({ target: resolved.target, working, comparison, maxBytes: maxTextFileBytes, executeGit });
+          const current = await resolvePreview({ ...documentReference, kind: 'file' }, preview);
+          if (!current?.ok) return { ok: false, status: current?.status ?? 'scope_denied', diffText: '' };
+          return { ...result, resolvedPath: resolved.target };
+        }
         // Start Git at the checked file's directory so a parent workspace can contain nested repositories.
-        const result = await getGitDiff({ absPath: resolved.target, workspaceRoot: path.dirname(resolved.target), comparison });
-        return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.root };
+        const result = await getGitDiff({ absPath: resolved.target, workspaceRoot: path.dirname(resolved.target), comparison }, undefined, resolved);
+        return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.previewSource ? undefined : resolved.root };
       }
       if (!absPath || typeof absPath !== 'string') {
         return { ok: false, status: 'invalid_path', diffText: '', error: 'invalid_path' };
@@ -141,6 +166,7 @@ export function createFileAccessApplicationService(options = {}) {
         return { ok: false, status: 'not_found', diffText: '', error: 'file_not_found' };
       }
       const { target, resolvedFrom } = recovered;
+      if (!checked && protectedTarget(target)) return { ok: false, status: 'sensitive_path', diffText: '' };
       const cwd = resolvedFrom || (
         workspaceRoot && typeof workspaceRoot === 'string' && pathExists(workspaceRoot)
           ? workspaceRoot
@@ -629,22 +655,22 @@ export function createFileAccessApplicationService(options = {}) {
     return { ok: true, watching: [...current.keys()] };
   }
 
-  async function readFile({ absPath, workspaceRoot, relPath, documentReference } = {}, observationContext) {
+  async function readFile({ absPath, workspaceRoot, relPath, documentReference } = {}, observationContext, preview) {
     try {
-      if (documentReference?.revision !== undefined) return await readGitDocument(documentReference);
+      if (documentReference?.revision !== undefined && preview?.token === undefined) return await readGitDocument(documentReference);
       if (documentReference !== undefined) {
         if (!validExpectedObservation(documentReference?.expectedObservation)) return { ok: false, status: 'invalid_path', content: '' };
-        const resolved = await options.resolveBotDocument?.(documentReference);
-        if (!resolved?.ok) return resolved ?? { ok: false, status: 'workspace_unavailable', content: '' };
+        const resolved = await resolvePreview(documentReference, preview);
+        if (!resolved?.ok) return { ...resolved, ok: false, status: resolved?.status ?? 'workspace_unavailable', content: '' };
         if (documentReference.metadataOnly === true) return { ok: true, status: 'ok', content: '', metadataOnly: true,
           ...(documentReference.kind !== 'directory' ? { identity: documentIdentity(documentReference, resolved) } : {}),
-          resolvedPath: resolved.target, resolvedFrom: resolved.root };
+          resolvedPath: resolved.target, resolvedFrom: resolved.previewSource ? undefined : resolved.root };
         if (documentReference.kind === 'directory') return { ok: false, status: 'not_file', content: '' };
         if (documentReference.expectedObservation && documentReference.expectedObservation.resourceId !== documentIdentity(documentReference, resolved).resourceId) {
           return { ok: false, status: 'source_changed', content: '', identity: documentIdentity(documentReference, resolved) };
         }
         const result = await readFile({ absPath: resolved.target, workspaceRoot: resolved.root }, { reference: documentReference, resolved });
-        return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.root };
+        return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.previewSource ? undefined : resolved.root };
       }
       if (!absPath || typeof absPath !== 'string') {
         return { ok: false, status: 'invalid_path', content: '', error: 'invalid_path' };
@@ -658,6 +684,7 @@ export function createFileAccessApplicationService(options = {}) {
         return { ok: false, status: 'not_found', content: '', error: 'file_not_found' };
       }
       const { target, resolvedFrom } = recovered;
+      if (!observationContext && protectedTarget(target)) return { ok: false, status: 'sensitive_path', content: '' };
       let stat;
       try {
         stat = statPath(target);
@@ -686,7 +713,7 @@ export function createFileAccessApplicationService(options = {}) {
           error: 'file_too_large',
         };
       }
-      const buffer = readFileBuffer(target);
+      const buffer = observationContext?.resolved.readBytes?.(maxTextFileBytes) ?? readFileBuffer(target);
       if (buffer.length > maxTextFileBytes) return { ok: false, status: 'too_large', content: '', size: buffer.length, resolvedFrom };
       const observed = observationContext ? observeDocumentRead(observationContext.reference, observationContext.resolved, buffer) : undefined;
       if (observed && !observed.ok) return { ...observed, content: '', size: buffer.length, resolvedFrom };
@@ -714,7 +741,8 @@ export function createFileAccessApplicationService(options = {}) {
     } catch (error) {
       return {
         ok: false,
-        status: ['EACCES', 'EPERM'].includes(error?.code) ? 'permission_denied' : 'error',
+        status: error?.code === 'PREVIEW_SOURCE_CHANGED' ? 'source_changed'
+          : ['EACCES', 'EPERM'].includes(error?.code) ? 'permission_denied' : 'error',
         content: '',
         error: error?.message || 'read_failed',
       };
@@ -844,17 +872,17 @@ export function createFileAccessApplicationService(options = {}) {
     }
   }
 
-  function readImageDataUrl({ absPath, workspaceRoot, relPath, documentReference } = {}, observationContext) {
-    if (documentReference?.revision !== undefined) return readGitDocument(documentReference, true);
+  function readImageDataUrl({ absPath, workspaceRoot, relPath, documentReference } = {}, observationContext, preview) {
+    if (documentReference?.revision !== undefined && preview?.token === undefined) return readGitDocument(documentReference, true);
     if (documentReference !== undefined) {
       if (!validExpectedObservation(documentReference?.expectedObservation)) return Promise.resolve({ ok: false, status: 'invalid_path', dataUrl: '' });
-      return Promise.resolve(options.resolveBotDocument?.({ ...documentReference, kind: 'file' })).then(resolved => {
+      return Promise.resolve(resolvePreview({ ...documentReference, kind: 'file' }, preview)).then(resolved => {
         if (!resolved?.ok) return { ...resolved, ok: false, status: resolved?.status ?? 'workspace_unavailable', dataUrl: '' };
         if (documentReference.expectedObservation && documentReference.expectedObservation.resourceId !== documentIdentity(documentReference, resolved).resourceId) {
           return { ok: false, status: 'source_changed', dataUrl: '', identity: documentIdentity(documentReference, resolved) };
         }
         const result = readImageDataUrl({ absPath: resolved.target, workspaceRoot: resolved.root }, { reference: documentReference, resolved });
-        return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.root };
+        return { ...result, resolvedPath: resolved.target, resolvedFrom: resolved.previewSource ? undefined : resolved.root };
       }).catch(() => ({ ok: false, status: 'error', dataUrl: '', error: 'resolve_failed' }));
     }
     try {
@@ -870,6 +898,7 @@ export function createFileAccessApplicationService(options = {}) {
         return { ok: false, status: 'not_found', dataUrl: '', error: 'file_not_found' };
       }
       const { target, resolvedFrom } = resolved;
+      if (!observationContext && protectedTarget(target)) return { ok: false, status: 'sensitive_path', dataUrl: '' };
       let stat;
       try {
         stat = statPath(target);
@@ -905,7 +934,7 @@ export function createFileAccessApplicationService(options = {}) {
           resolvedFrom,
         };
       }
-      const buffer = readFileBuffer(target);
+      const buffer = observationContext?.resolved.readBytes?.(DEFAULT_MAX_IMAGE_FILE_BYTES) ?? readFileBuffer(target);
       if (buffer.length > DEFAULT_MAX_IMAGE_FILE_BYTES) return { ok: false, status: 'too_large', dataUrl: '', size: buffer.length };
       const observed = observationContext ? observeDocumentRead(observationContext.reference, observationContext.resolved, buffer) : undefined;
       if (observed && !observed.ok) return { ...observed, dataUrl: '', size: buffer.length, resolvedFrom };

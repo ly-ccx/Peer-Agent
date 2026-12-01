@@ -174,6 +174,32 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
     return matches.slice(0, REPO_LIMIT);
   }
 
+  async function containsDocumentWorktree(workspaceId, target) {
+    const { root, assertCurrent } = await scope({ workspaceId });
+    const repos = await discover(root);
+    const lists = await Promise.allSettled(repos.map(repo =>
+      runGit(repo.directory, ['worktree', 'list', '--porcelain', '-z'], repo)));
+    await assertCurrent();
+    for (const [index, result] of lists.entries()) {
+      if (result.status !== 'fulfilled') continue;
+      const repo = repos[index];
+      for (const field of result.value.split('\0')) {
+        if (!field.startsWith('worktree ')) continue;
+        try {
+          const candidate = await realpath(field.slice(9));
+          if (candidate === repo.directory || !inside(candidate, target)) continue;
+          const marker = await lstat(join(candidate, '.git'));
+          if (!marker.isFile() || marker.isSymbolicLink()) continue;
+          const [top, gitDir, common] = (await runGit(candidate, ['rev-parse', '--path-format=absolute',
+            '--show-toplevel', '--absolute-git-dir', '--git-common-dir'])).split(/\r?\n/);
+          if (await realpath(top) === candidate && await realpath(common) === repo.commonDir
+            && inside(join(repo.commonDir, 'worktrees'), await realpath(gitDir))) return true;
+        } catch { /* Removed or unavailable worktree. */ }
+      }
+    }
+    return false;
+  }
+
   async function repository(root, repoKey) {
     if (repoKey !== '.' && !isChildRepoKey(repoKey)) throw fail('invalid_repository');
     const repo = (await discover(root)).find(item => item.repoKey === repoKey);
@@ -290,5 +316,5 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
-  return { overview, branches, switchBranch: payload => mutate(payload, false), createBranch: payload => mutate(payload, true) };
+  return { overview, branches, containsDocumentWorktree, switchBranch: payload => mutate(payload, false), createBranch: payload => mutate(payload, true) };
 }

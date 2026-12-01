@@ -56,3 +56,55 @@
   .resource-document-location > summary, .resource-document-modes, .resource-read-state { outline: 1px solid CanvasText; }
   .resource-document-modes > .ui-button[aria-selected='true'] { border-color: Highlight; }
 }
+
+.resource-document-external {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-surface-hover);
+  color: var(--graphite-soft);
+  font-size: 11px;
+}
+
+.resource-preview-gate {
+  display: flex;
+  justify-content: center;
+  padding: 24px 20px;
+}
+
+.resource-preview-gate-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 16px;
+  border: 1px solid var(--ui-border-subtle);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-surface-elevated);
+  color: inherit;
+}
+
+.resource-preview-gate-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.resource-preview-gate-card p {
+  margin: 8px 0;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.resource-preview-gate-card code {
+  display: block;
+  margin-bottom: 12px;
+  padding: 6px 8px;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--ui-surface-hover);
+  color: inherit;
+  overflow-wrap: anywhere;
+}

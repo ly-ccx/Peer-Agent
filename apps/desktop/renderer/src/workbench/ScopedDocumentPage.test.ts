@@ -65,6 +65,7 @@ test('a changed version keeps the accepted body and limits adoption feedback to 
     failure: { ok: false, status: 'version_changed' }, loading: false, loadCurrent() { adopts++; } };
   const modules: Record<string, unknown> = {
     './documentReadError': documentErrors,
+    './ExternalPreviewGate': { ExternalPreviewGate: 'external-preview-gate' },
     './editing/EditDraftButton': { EditDraftButton: 'edit-draft-button' },
     './feedback/ResourceSelectionFeedback': { ResourceSelectionFeedback: 'resource-selection-feedback' },
     './OpenResourceWindowButton': { OpenResourceWindowButton: 'open-native-window' },
@@ -79,7 +80,7 @@ test('a changed version keeps the accepted body and limits adoption feedback to 
     './file-preview/MarkdownDocument': { MarkdownDocument: 'markdown' }, './file-preview/SourceViewer': { SourceViewer: 'source' }, './file-preview/DiffViewer': { DiffViewer: 'diff' },
     './file-preview/RasterImageView': { RasterImageView: 'raster' }, './file-preview/documentAdapterState': adapterState,
     './file-preview/ExternalDocumentActions': { ExternalDocumentActions: 'external-open' },
-    './file-preview/fileTypes': fileTypes, './ResourceWorkspaceContext': { useResourceWorkspace: () => ({}) },
+    './file-preview/fileTypes': fileTypes, './ResourceWorkspaceContext': { useResourceWorkspace: () => ({ documentPreviewAccess: { get: () => undefined } }) },
     './useDocumentReadingPosition': { useDocumentReadingPosition: () => ({ ref: {}, onScroll() {}, restore() {} }) },
   };
   const page = moduleFrom('./ScopedDocumentPage.tsx', modules);

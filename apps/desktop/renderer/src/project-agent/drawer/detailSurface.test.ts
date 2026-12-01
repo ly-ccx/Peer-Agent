@@ -75,13 +75,26 @@ test('task file navigation carries exact structured provenance and does not turn
     react: { useMemo: (factory: () => any) => factory() }, 'react/jsx-runtime': jsx,
     '../../chat/components/markdown/DocumentPreviewContext': { DocumentPreviewContext: { Provider: 'provider' } },
     '../state/botResourceReference': { resolveBotResourceDisplay: (value: string) => value },
-    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ openReference: (value: any) => opened.push(value), locate: (value: any) => searched.push(value) }) },
+    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({
+      documentPreviewAccess: {},
+      openReference: (reference: unknown, options: unknown) => opened.push({ reference, options }),
+      locate: (value: unknown) => searched.push(value),
+    }) },
   });
   const task = { sessionId: 'work', planId: 'plan' };
-  const tree = preview.BotDocumentPreview({ workspaceId: 'A', task, i18n: { locale: 'en' }, children: null });
-  tree.props.value.open('guide.md', null); tree.props.value.locate('guide.md');
+  const fromDetail = { workspaceId: 'A', kind: 'reply', replyId: 'reply-id' };
+  const tree = preview.BotDocumentPreview({ workspaceId: 'A', task, fromDetail, i18n: { locale: 'en' }, children: null });
+  const adapter = tree.props.value;
+  assert.equal(adapter.explicitFilePreview, true);
+  adapter.open('guide.md', { hasAttribute: (name: string) => name === 'data-document-preview-open' }, 'reply-id');
+  adapter.locate('guide.md');
   assert.equal(opened.length, 2); assert.equal(searched.length, 0);
-  assert.deepEqual(opened[0].task, task); assert.equal(opened[1].workspaceId, 'A');
+  assert.deepEqual(opened[0].reference.task, task);
+  assert.equal(opened[0].options.fromDetail, fromDetail);
+  assert.equal(opened[0].options.fileClick.messageId, 'reply-id');
+  assert.equal(opened[1].reference.workspaceId, 'A');
+  assert.equal(opened[1].options.fromDetail, fromDetail);
+  assert.equal(opened[1].options.fileClick, undefined);
 });
 
 test('only explicit inspection navigates the drawer, and restoring a parent does not push it again', () => {

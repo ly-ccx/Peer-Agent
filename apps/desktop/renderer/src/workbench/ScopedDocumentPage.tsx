@@ -1,3 +1,4 @@
+import { ExternalPreviewGate } from './ExternalPreviewGate';
 import { EditDraftButton } from './editing/EditDraftButton';
 import { ResourceSelectionFeedback } from './feedback/ResourceSelectionFeedback';
 import { documentReadError } from './documentReadError';
@@ -43,24 +44,31 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
     ...(tab.reference?.revision ? { revision: tab.reference.revision } : {}),
     ...(tab.reference?.task ? { task: tab.reference.task } : {}),
     ...(tab.reference?.relativeTo ? { relativeTo: tab.reference.relativeTo } : {}) }), [workspaceId, tab.reference, tab.absPath]);
-  const identity = JSON.stringify([workspaceId, tab.id, reference]);
+  const access = workspace?.documentPreviewAccess.get(reference);
+  const authorization = access?.result;
+  const authorized = authorization?.status === 'allowed' ? authorization : undefined;
+  const challenge = authorization?.ok === false && authorization.canRequestSingleFilePreview ? authorization : undefined;
+  const accessFailure = authorization && !authorization.ok && !challenge ? authorization.status : undefined;
+  const blocked = Boolean(access && (!authorization || !authorization.ok));
+  const external = Boolean(authorized || challenge);
+  const identity = JSON.stringify([workspaceId, tab.id, reference, authorized?.token]);
   const rememberObservation = useCallback((value: LocalDocumentObservation) => onObservation?.(tab.id, value), [tab.id, onObservation]);
   const rememberPosition = useCallback((key: string, point: DocumentReadPosition) => onReadingChange?.(tab.id, key, point), [tab.id, onReadingChange]);
-  const document = useObservedDocument(identity, reference, active && tab.mode !== 'diff', tab.observation, rememberObservation);
+  const document = useObservedDocument(identity, reference, active && !blocked && tab.mode !== 'diff', authorized ? undefined : tab.observation, authorized ? undefined : rememberObservation, authorized?.token);
   const loaded = document.value;
-  const metadata = useResourceRead(`meta:${identity}`, () => clientApi.readFile('', undefined, undefined, { ...reference, metadataOnly: true }), active && tab.mode === 'diff');
+  const metadata = useResourceRead(`meta:${identity}`, () => clientApi.readFile('', undefined, undefined, { ...reference, metadataOnly: true }, authorized?.token), active && !blocked && tab.mode === 'diff');
   const resolved = metadata.value?.ok && metadata.value.metadataOnly && metadata.value.resolvedPath ? { ...reference, path: metadata.value.resolvedPath } : null;
-  const diff = useResourceRead(`diff:${identity}:${resolved?.path}:${comparison}`, () => clientApi.gitDiff('', undefined, undefined, resolved!, comparison), active && tab.mode === 'diff' && !!resolved);
-  const path = tab.mode === 'diff' ? resolved?.path ?? reference.path : loaded?.resolvedPath ?? reference.path;
+  const diff = useResourceRead(`diff:${identity}:${resolved?.path}:${comparison}`, () => clientApi.gitDiff('', undefined, undefined, resolved!, comparison, authorized?.token), active && !blocked && tab.mode === 'diff' && !!resolved);
+  const path = authorized?.path ?? challenge?.path ?? (tab.mode === 'diff' ? resolved?.path ?? reference.path : loaded?.resolvedPath ?? reference.path);
   const kind = detectFileKind(path);
   const formattedJson = useMemo(() => kind === 'json' && tab.mode === 'preview' && loaded?.media === 'text'
     ? formatJsonForPreview(loaded.content ?? '') : null, [kind, tab.mode, loaded?.media, loaded?.content]);
-  const ready = tab.mode === 'diff' ? !!diff.value?.ok : !!loaded?.ok;
+  const ready = !blocked && (tab.mode === 'diff' ? !!diff.value?.ok : !!loaded?.ok);
   const reading = useDocumentReadingPosition(identity, tab.mode === 'diff' ? `diff:${comparison}` : tab.mode, active, ready, tab.navigation, {
     key: tab.mode === 'diff' ? `diff:${comparison}` : `${loaded?.observation?.contentVersion ?? 'unconfirmed'}:${tab.mode}`,
     initial: tab.readingPositions, onRemember: rememberPosition,
   });
-  const busy = tab.mode === 'diff' ? metadata.loading || diff.loading : document.loading;
+  const busy = Boolean(access && !authorization) || (!blocked && (tab.mode === 'diff' ? metadata.loading || diff.loading : document.loading));
   const refreshKey = `${identity}:${tab.mode}:${comparison}`;
   const latestRefresh = useRef(refreshKey); latestRefresh.current = refreshKey;
   const nested = useMemo(() => ({ label: isZh ? '打开文档' : 'Open document',
@@ -75,12 +83,13 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
     const next = metadata.snapshot().value;
     if (next?.ok && next.metadataOnly && next.resolvedPath === previous) await diff.reload();
   };
-  const failure = document.failure;
+  const failure = blocked ? undefined : document.failure;
   return <section className="document-page resource-document" data-active={active} inert={!active} aria-hidden={!active} aria-label={path}>
-    <ResourceDocumentHeader path={path} relativePath={loaded?.resolvedPath === path ? loaded?.observation?.relativePath : undefined} historical={Boolean(reference.revision)}
+    <ResourceDocumentHeader path={path} relativePath={loaded?.resolvedPath === path ? loaded?.observation?.relativePath : undefined} historical={Boolean(reference.revision)} external={external}
       mode={tab.mode} idPrefix={modeId} isZh={isZh} onModeChange={mode => onModeChange(tab.id, mode)}
-      history={<DocumentHistoryTools reference={reference} path={path} confirmed={loaded?.revision} isZh={isZh} hidden={tab.mode === 'diff'} />}
+      history={!external && !blocked ? <DocumentHistoryTools reference={reference} path={path} confirmed={loaded?.revision} isZh={isZh} hidden={tab.mode === 'diff'} /> : null}
       actions={<>
+      {!external && !blocked ? <>
       <EditDraftButton iconOnly active={active && ready && !busy} isZh={isZh} text={loaded?.media === 'text' ? loaded.content : undefined}
         source={tab.mode !== 'diff' && !reference.revision && loaded?.ok && loaded.media === 'text' && loaded.observation ? { kind: 'document', reference: { ...reference, path, relativeTo: undefined }, observed: { resourceId: loaded.observation.resourceId, contentVersion: loaded.observation.contentVersion } } : null}
         onOpen={session => { const draft = session.snapshot().view?.draft; if (draft) workspace?.openDraft(draft); }} />
@@ -88,22 +97,23 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
         ...(loaded?.observation && tab.mode !== 'diff' ? { expectedObservation: { resourceId: loaded.observation.resourceId, contentVersion: loaded.observation.contentVersion } } : {}) },
         ...(tab.mode === 'diff' ? { mode: 'diff', comparison } : { mode: tab.mode }), ...(tab.navigation?.line && !reading.ref.current ? { line: tab.navigation.line } : {}), ...(tab.delivery ? { delivery: tab.delivery } : {}) },
         ...(reading.ref.current ? { navigation: { top: reading.ref.current.scrollTop, left: reading.ref.current.scrollLeft } } : {}) })} />
-      <button className="ui-button is-icon" type="button" disabled={busy} onClick={refresh} aria-label={isZh ? '刷新' : 'Refresh'} title={isZh ? '刷新' : 'Refresh'}>
+      </> : null}
+      <button className="ui-button is-icon" type="button" disabled={busy || blocked} onClick={refresh} aria-label={isZh ? '刷新' : 'Refresh'} title={isZh ? '刷新' : 'Refresh'}>
         <PeerIcon name={busy ? 'loader' : 'repeat'} size={16} className={busy && active && motionAllowed ? 'motion-spin' : undefined} /></button>
     </>} />
-    <ResourceSelectionFeedback container={reading.ref} isZh={isZh} active={active && ready && !busy}
+    {!external && !blocked ? <ResourceSelectionFeedback container={reading.ref} isZh={isZh} active={active && ready && !busy}
       resource={ready && (tab.mode === 'diff' || loaded?.media === 'text' && (loaded.observation || loaded.revision)) ? { kind: 'document', reference: { ...reference, path }, ...(tab.mode === 'diff' ? { mode: 'diff', comparison } : { mode: tab.mode }) } : null}
       version={tab.mode !== 'diff' && loaded?.media === 'text' ? loaded.revision ? { kind: 'git', commit: loaded.revision.commit }
         : loaded.observation ? { kind: 'content', resourceId: loaded.observation.resourceId, contentVersion: loaded.observation.contentVersion } : undefined : undefined}
       digestText={tab.mode === 'diff' && diff.value?.ok ? diff.value.diffText : undefined}
-      sourceContent={tab.mode === 'source' && loaded?.media === 'text' ? loaded.content : undefined} />
-    {tab.mode !== 'diff' && !isPackagedDocument(path) && documentAdapterNotice(path, isZh) ? <p className="resource-adapter-notice" role="status">{documentAdapterNotice(path, isZh)}</p> : null}
+      sourceContent={tab.mode === 'source' && loaded?.media === 'text' ? loaded.content : undefined} /> : null}
+    {!blocked && tab.mode !== 'diff' && !isPackagedDocument(path) && documentAdapterNotice(path, isZh) ? <p className="resource-adapter-notice" role="status">{documentAdapterNotice(path, isZh)}</p> : null}
     {loaded?.ok && loaded.media === 'text' && tab.mode === 'preview' && kind === 'json' && formattedJson === null ? <p className="resource-adapter-notice" role="status">{isZh ? '未应用 JSON 排版，按原始文本显示。' : 'JSON formatting was not applied. Original source text is shown.'}</p> : null}
     {tab.delivery ? <DocumentDeliveryTools binding={tab.delivery} reference={reference} active={active} isZh={isZh} /> : null}
     {tab.mode !== 'diff' && failure ? <div className="resource-document-notice" role={loaded || failure.status === 'version_changed' ? 'status' : 'alert'}>
       {failure.status === 'binary' && isPackagedDocument(failure.resolvedPath || path) ? <>
         <span>{isZh ? '此格式不能在这里预览正文。' : 'This format cannot be previewed here.'}</span>
-        {failure.resolvedPath ? <ExternalDocumentActions path={failure.resolvedPath} workspaceRoot={failure.resolvedFrom} isZh={isZh} /> : null}
+        {failure.resolvedPath && !external ? <ExternalDocumentActions path={failure.resolvedPath} workspaceRoot={failure.resolvedFrom} isZh={isZh} /> : null}
       </> : failure.status === 'not_found' && !reference.revision ? <>
         <span>{failure.attemptedRoot
           ? (isZh ? `未能按此引用定位文件。已在这个项目根查找：${failure.attemptedRoot}` : `The reference could not locate the file. Looked in this project root: ${failure.attemptedRoot}`)
@@ -120,7 +130,11 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
     {ready && tab.mode === 'source' && reading.missingLine ? <p className="resource-document-notice" role="status">{isZh ? '引用的行号不在当前已显示范围，已保留正常阅读位置。' : 'The referenced line is outside the currently displayed range. The reading position is preserved.'}</p> : null}
     <div ref={reading.ref} onScroll={reading.onScroll} className="resource-document-body" aria-busy={busy}
       id={`${modeId}-panel`} role="tabpanel" aria-labelledby={`${modeId}-tab-${tab.mode}`}>
-      {tab.mode === 'diff' ? <>
+      {challenge ? <ExternalPreviewGate path={challenge.path} challenge={challenge.challenge} isZh={isZh}
+        onConfirm={() => workspace?.documentPreviewAccess.request(reference, { challenge: challenge.challenge })} />
+        : accessFailure ? <p className="resource-document-notice" role="alert">{documentReadError(accessFailure, isZh)}</p>
+        : blocked ? <ResourceReadState active={active} title={isZh ? '正在核对文件来源' : 'Checking file source'} />
+        : tab.mode === 'diff' ? <>
         <label className="resource-document-comparison">{isZh ? '比较范围' : 'Compare'}<select className="ui-input" value={comparison} aria-label={isZh ? '比较基准' : 'Comparison base'} onChange={event => setComparison(event.target.value as 'working' | 'staged')}>
           <option value="working">{isZh ? '暂存区 → 工作树' : 'Index → working tree'}</option><option value="staged">{isZh ? 'HEAD → 暂存区' : 'HEAD → index'}</option>
         </select></label>
@@ -139,7 +153,7 @@ export function ScopedDocumentPage({ tab, active, workspaceId, isZh, onModeChang
           : <SourceViewer isZh={isZh} content={kind === 'json' && tab.mode === 'preview' ? formattedJson ?? loaded.content ?? '' : loaded.content ?? ''} language={highlightLanguageForPath(path)} emptyLabel={isZh ? '文件为空。' : 'The file is empty.'} />}</DocumentPreviewContext.Provider>
         : !failure && !document.error ? <ResourceReadState active={active} title={isZh ? '正在读取文件' : 'Reading file'}
           detail={isZh ? '正在核对文件来源与内容。' : 'Checking the file source and content.'} /> : null}
-      {(tab.mode === 'diff' ? metadata.error || diff.error : document.error) ? <p className="resource-document-notice" role="alert">{isZh ? '读取未确认，已有阅读内容保留。可重试。' : 'The read was not confirmed. Existing reading is preserved. Retry.'}</p> : null}
+      {!blocked && (tab.mode === 'diff' ? metadata.error || diff.error : document.error) ? <p className="resource-document-notice" role="alert">{isZh ? '读取未确认，已有阅读内容保留。可重试。' : 'The read was not confirmed. Existing reading is preserved. Retry.'}</p> : null}
     </div>
   </section>;
 }

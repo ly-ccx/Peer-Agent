@@ -21,10 +21,18 @@ test('saved summaries remain literal and explicitly incomplete; an empty deliver
   const tree = history.DeliveryHistory({ delivery, isZh: true }); assert.ok(text(tree).includes('+saved')); assert.ok(text(tree).includes('未保存完整历史正文'));
   const opened: any[] = [];
   const list = load('../project-agent/drawer/EvidenceDeliveries.tsx', { '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': { PeerIcon: 'icon' },
-    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ ready: true, openDelivery: (value: any) => opened.push(value) }) }, '../../workbench/DeliveryHistory': { DeliveryHistory: 'history' } });
+    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ ready: true, openDelivery: (value: any, options: any) => opened.push({ value, options }) }) }, '../../workbench/DeliveryHistory': { DeliveryHistory: 'history' } });
   assert.equal(list.EvidenceDeliveries({ deliveries: [], isZh: true }), null);
-  const rendered = list.EvidenceDeliveries({ deliveries: [delivery], isZh: true }); assert.equal(opened.length, 0);
-  find(rendered, node => node.type === 'button').props.onClick(); assert.equal(opened[0], delivery); assert.deepEqual(opened[0].reference.task, reference.task);
+  const fromDetail = { workspaceId: 'bot', kind: 'evidence', evidenceRef: binding.evidenceRef };
+  const rendered = list.EvidenceDeliveries({ deliveries: [delivery], isZh: true, fromDetail });
+  const button = find(rendered, node => node.type === 'button');
+  assert.equal(opened.length, 0);
+  assert.equal(button.props['data-document-preview-open'], reference.path);
+  button.props.onClick();
+  assert.equal(opened[0].value, delivery);
+  assert.deepEqual(opened[0].value.reference.task, reference.task);
+  assert.equal(opened[0].options.fromDetail, fromDetail);
+  assert.equal(opened[0].options.explicit, true);
 });
 test('document association reads with original task context and fails visibly on stale or foreign metadata', async () => {
   const calls: any[] = [], reads: (() => unknown)[] = [];
@@ -48,6 +56,7 @@ test('an interactive card names the fixed result and opens the domain reference 
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ ready: true, openDelivery: (value: any) => opened.push(value) }) }, '../../workbench/DeliveryHistory': { DeliveryHistory: 'history' } });
   const tree = list.EvidenceDeliveries({ deliveries: [result], isZh: true }), button = find(tree, node => node.type === 'button');
   assert.equal(button.props.disabled, false); assert.equal(text(button), '打开交互结果');
+  assert.equal(button.props['data-document-preview-open'], undefined);
   button.props.onClick(); assert.equal(opened[0], result);
   assert.equal('reference' in opened[0], false); assert.equal(text(tree).includes('未保存可核对的文件位置'), false);
 });

@@ -2,7 +2,8 @@ import { createContext } from 'react';
 
 /** Optional human preview adapter. Does not resolve paths or access the filesystem. */
 export const DocumentPreviewContext = createContext<{
-  readonly open: (path: string, trigger: HTMLElement) => void;
+  readonly open: (path: string, trigger: HTMLElement, messageId?: string) => void;
+  readonly explicitFilePreview?: boolean;
   readonly label: string;
   /** Resolve display text using exact source metadata; null leaves it as ordinary text. */
   readonly resolve?: (path: string) => string | null;

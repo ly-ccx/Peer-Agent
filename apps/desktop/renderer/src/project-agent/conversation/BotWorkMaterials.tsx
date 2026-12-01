@@ -4,6 +4,7 @@ import { Overlay } from '../../app/components/Overlay';
 import { PeerIcon } from '../../ui/icons';
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import { DiffViewer } from '../../workbench/file-preview/DiffViewer';
+import type { BotDocumentReference } from '@peer-agent/protocol';
 import type { BotWorkMaterial } from '../state/botWorkPanelState';
 
 export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
@@ -16,15 +17,17 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
   const trigger = useRef<HTMLElement | null>(null);
   const canOpen = (material: BotWorkMaterial) => Boolean(material.reference && workspace?.ready
     && workspace.owner?.workspaceId === material.reference.workspaceId);
+  const openFile = (reference: BotDocumentReference) => workspace?.openReference(reference, { literalPath: true, fileClick: {} });
   const open = (material: BotWorkMaterial, element: HTMLButtonElement) => {
     trigger.current = element;
-    if (material.reference && !material.preview && canOpen(material)) workspace!.openReference(material.reference);
+    if (material.reference && !material.preview && canOpen(material)) openFile(material.reference);
     else setPreview(material);
   };
   return <>
     <ul className="bot-work-panel-materials">
       {materials.map(material => <li key={material.id}><button type="button" className="bot-work-panel-material"
         title={material.reference?.path ?? material.label}
+        data-document-preview-open={material.preview ? undefined : material.reference?.path}
         onClick={event => open(material, event.currentTarget)}>
         {material.preview?.kind === 'image' ? <img className="bot-work-panel-thumbnail" src={material.preview.dataUrl} alt="" loading="lazy" />
           : <span className="bot-work-panel-material-icon"><PeerIcon name={material.kind === 'image' ? 'image' : material.kind === 'code' ? 'terminal' : 'fileText'} size={18} /></span>}
@@ -47,7 +50,7 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
           : <p role="status">{i18n.t(preview.reference && !canOpen(preview) ? 'projectAgent.workPanel.scopeUnavailable' : 'projectAgent.workPanel.previewMissing')}</p>}
         <p>{i18n.t(preview.preview?.kind === 'code' ? 'projectAgent.workPanel.savedCodeHint' : 'resources.previewOnly')}</p>
         <footer>
-          {preview.reference && canOpen(preview) ? <button type="button" className="ui-button" onClick={() => { workspace!.openReference(preview.reference!); setPreview(null); }}>{i18n.t('projectAgent.workPanel.currentFile')}</button> : null}
+          {preview.reference && canOpen(preview) ? <button type="button" className="ui-button" data-document-preview-open={preview.reference.path} onClick={() => { openFile(preview.reference!); setPreview(null); }}>{i18n.t('projectAgent.workPanel.currentFile')}</button> : null}
           {preview.sessionId ? <button type="button" className="ui-button" onClick={() => { onOpenTask(preview.sessionId!); setPreview(null); }}>{i18n.t('projectAgent.workPanel.sourceTask')}</button> : null}
         </footer>
       </>}
