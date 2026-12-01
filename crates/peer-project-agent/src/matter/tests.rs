@@ -150,6 +150,176 @@ fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
 }
 
 #[test]
+fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
+    use peer_store::{
+        EvidenceIndexStore, HostToolEvidence,
+        memory_governance::{CandidateChannel, CandidateState},
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let scope = "matter-candidate";
+    let created = service.create_user(scope, "create", brief()).unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    service
+        .comment_user(scope, "comment", id, "Unverified working note")
+        .unwrap();
+    assert!(service.outbox(scope).unwrap().is_empty());
+    let at = now();
+    let evidence = EvidenceIndexStore::new(home.path())
+        .register(
+            &HostToolEvidence {
+                conversation_id: "worker-delivery",
+                plan_id: Some("matter-verified-plan"),
+                stream_id: None,
+                tool_name: "check",
+                capability_id: "local.shell.exec",
+                tool_call_id: "verification",
+                grant: &json!({"toolCallId":"verification","grantId":"grant",
+                    "granted":true,"duration":"once","decidedAt":at}),
+                result: &json!({"toolCallId":"verification","status":"success","completedAt":at,
+                    "outputPreview":{},"evidence":{"toolCallId":"verification",
+                    "evidenceId":"matter-evidence","summary":"Compatibility verified",
+                    "artifactRefs":["artifact:test-report"]}}),
+            },
+            None,
+        )
+        .unwrap();
+    let evidence_ref = evidence[0]["evidenceRef"].as_str().unwrap();
+    supervisor
+        .save_plan_json(&json!({
+            "planId":"matter-verified-plan","conversationId":"worker-delivery","title":"Verify",
+            "goal":"Check persistence","status":"completed","updatedAt":at,"createdAt":at,
+            "delegationOrigin":{"workspaceId":scope,"sessionId":"run-id","phase":"completed",
+                "independentVerifier":"passed","followUpEpoch":1},
+            "tasks":[{"taskId":"compatibility","status":"completed","evidenceRefs":[evidence_ref]}],
+            "successCriteria":[{"id":"old","kind":"model_review","description":"Old files remain readable"}],
+            "verificationReport":{"passed":true,"evidenceRefs":[evidence_ref]},
+            "resultAcceptance":{"acceptedBy":"policy","acceptedAt":at},
+        }))
+        .unwrap();
+    let mut run = json!({"sessionId":"run-id","followUpEpoch":1,"executionMode":"write",
+        "role":"worker","state":"running","briefRevision":1});
+    service
+        .store
+        .write(scope, |tx| tx.link_run(id, "run-id", 1, &run))
+        .unwrap();
+    let delivery = || {
+        parse(
+            json!({"status":"delivered","delivery":{"summary":"Compatibility verified",
+            "sessionId":"run-id","followUpEpoch":1}}),
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        service.update_user(
+            &supervisor,
+            scope,
+            "deliver",
+            id,
+            versions(2, 1),
+            delivery()
+        ),
+        Err(MatterError::Rejected("SETTLEMENT_PENDING"))
+    ));
+    run["state"] = "settled".into();
+    service
+        .store
+        .write(scope, |tx| tx.link_run(id, "run-id", 1, &run))
+        .unwrap();
+    let apply = || {
+        service.update_user(
+            &supervisor,
+            scope,
+            "deliver",
+            id,
+            versions(2, 1),
+            delivery(),
+        )
+    };
+    let delivered = apply().unwrap();
+    assert_eq!(delivered.receipt["status"], "delivered");
+    assert!(apply().unwrap().replay);
+    let intents = service.outbox(scope).unwrap();
+    assert_eq!(intents.len(), 2);
+    let candidate = intents
+        .iter()
+        .find(|intent| intent.kind == "memory_delivery_candidate")
+        .unwrap();
+    assert!(service.store_candidate(scope, candidate).unwrap());
+    assert!(service.store_candidate(scope, candidate).unwrap());
+    let governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
+    let candidate = governance
+        .candidate(
+            &MemoryScopeKey::project(scope).unwrap(),
+            &format!("matter-{}", candidate.activity_id),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.channel, CandidateChannel::Verification);
+    assert_eq!(candidate.state, CandidateState::Queued);
+    assert_eq!(
+        candidate.payload.unwrap(),
+        json!({"sourceKind":"matter_delivery","matterId":id,
+            "activityId":delivered.receipt["activityId"],"trust":"verified",
+            "summary":"Compatibility verified","evidenceRefs":[evidence_ref],
+            "sessionId":"run-id","followUpEpoch":1,"briefRevision":1,"targetVersion":at})
+    );
+}
+
+#[test]
+fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let scope = "legacy-matter";
+    let at = now();
+    let original = json!({
+        "planId":"historic-plan","conversationId":"historic-worker","title":"Historic work",
+        "goal":"Preserve the original receipt","status":"completed","updatedAt":at,"createdAt":at,
+        "delegationOrigin":{"workspaceId":scope,"sessionId":"historic-run","phase":"completed",
+            "followUpEpoch":2,"anchorMessageId":"historic-message"},
+        "resultAcceptance":{"acceptedBy":"user","acceptedAt":at},
+    });
+    supervisor.save_plan_json(&original).unwrap();
+    let preserved = supervisor.read_plan("historic-plan").unwrap();
+    assert_eq!(
+        service.list(scope, &ListPage::default()).unwrap()["activeCount"],
+        0
+    );
+    let claim = || ClaimSession {
+        session_id: "historic-run".into(),
+        matter_id: None,
+        brief: Some(brief()),
+        revision: None,
+    };
+    let claimed = service
+        .claim_legacy_session(&supervisor, scope, "claim", claim())
+        .unwrap();
+    assert_eq!(claimed.receipt["number"], 1);
+    assert!(
+        service
+            .claim_legacy_session(&supervisor, scope, "claim", claim())
+            .unwrap()
+            .replay
+    );
+    assert!(matches!(
+        service.claim_legacy_session(&supervisor, scope, "duplicate", claim()),
+        Err(MatterError::Store(MatterStoreError::SessionOwned))
+    ));
+    let id = claimed.receipt["matterId"].as_str().unwrap();
+    let read = service.get(scope, id, &DetailPage::default()).unwrap();
+    assert_eq!(read["runs"][0]["followUpEpoch"], 2);
+    assert_eq!(read["runs"][0]["git"]["repo"], Value::Null);
+    assert_eq!(
+        read["activities"][1]["payload"]["originalSource"],
+        "historic-message"
+    );
+    assert_eq!(supervisor.read_plan("historic-plan").unwrap(), preserved);
+}
+
+#[test]
 fn matter_read_export_and_recovery_fence_revoked_and_erased_memory() {
     let home = tempfile::tempdir().unwrap();
     let service = MatterService::new(home.path());

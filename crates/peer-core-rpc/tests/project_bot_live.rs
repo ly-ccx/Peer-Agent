@@ -3683,6 +3683,7 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     let ws_dir = temp.path().join("workspace");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
+    peer_project_agent::memory::migration::migrate_rc46(&home, &|_| Ok(())).unwrap();
     let (endpoint, recorded, stop) = spawn_mock_sse_queue(
         [
             "Root reply",
@@ -3711,6 +3712,14 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
         )
         .await;
     let ws = bot["profile"]["workspaceId"].as_str().unwrap();
+    assert!(peer_project_agent::memory::policy::effective_memory_policy(&home, ws).use_memory);
+    let memory_dir = home.join("projects").join(ws).join("memory");
+    fs::create_dir_all(memory_dir.join("topics")).unwrap();
+    fs::write(
+        memory_dir.join("MEMORY.md"),
+        "---\nid: default-handbook\ntitle: Shared handbook\nkind: decision\ntrust: stated\nstatus: active\npinned: false\nupdated_at: 2026-01-01T00:00:00Z\n---\nA shared managed index marker.",
+    )
+    .unwrap();
     let mut ids = Vec::new();
     for title in ["Alpha Matter", "Beta Matter"] {
         let matter = client.call("project.matter.create",json!({
@@ -3735,6 +3744,12 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             read["matterId"] = json!(target);
         }
         if n == 3 {
+            let revised = client.call("project.matter.update",json!({
+                "workspaceId":ws,"matterId":ids[0],"operationId":"revise-alpha","revision":1,
+                "briefRevision":1,
+                "patch":{"brief":{"title":"Alpha Matter","goal":"Revised Alpha exclusive goal","doneMeans":"Evidence is checked"}},
+            })).await;
+            assert_eq!(revised["briefRevision"], 2, "{revised}");
             let note = client.call("project.matter.comment",json!({
                 "workspaceId":ws,"matterId":ids[0],"operationId":"activity-marker","body":"A-only comment marker",
             })).await;
@@ -3838,12 +3853,14 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             .iter()
             .all(|system| system.as_bytes() == systems[0].as_bytes())
     );
+    assert!(systems[0].contains("A shared managed index marker."));
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
     assert!(!requests[0].contains("exclusive goal"));
     assert!(requests[1].contains("Alpha Matter exclusive goal"));
     assert!(!requests[1].contains("Beta Matter exclusive goal"));
     assert!(!requests[2].contains("A first reply"));
     assert!(!requests[3].contains("B first reply"));
+    assert!(requests[3].contains("Revised Alpha exclusive goal"));
     assert!(requests[3].contains("A-only comment marker"));
     assert!(requests[4].contains("Please keep the default"));
     assert!(!requests[4].contains("A-only comment marker"));
