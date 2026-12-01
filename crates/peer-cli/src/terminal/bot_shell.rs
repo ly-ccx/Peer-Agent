@@ -11,13 +11,14 @@
 //!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Classic switch + `F3` ModelPicker.
 
 mod coordination;
+mod frost;
 mod matter;
 
 use self::coordination::TaskCoordination;
 use super::{
     ShellOutcome, TerminalGuard,
     model_picker_adapter::load_picker_groups,
-    resumed::ports::{Approval, Display, PermissionPort},
+    resumed::ports::{Approval, Display, OutputPort, PermissionPort},
     theme_store::{self, TerminalPreferences},
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -35,15 +36,15 @@ use peer_runtime::{
 };
 use peer_tui::{
     Action, BOT_SLASH_ITEMS, BotCardRow, BotMessageView, BotRowView, BotScreen, BotShellView,
-    BotSubView, BotTaskRow, BotWorkMaterialItem, BotWorkPanelView, BotWorkTaskItem, ByteBudgetLru,
-    CardNumbers, CardOperation, ClassicOverlay, Composer, Effect, MARKDOWN_WRAP_CACHE_BYTES,
-    ModelPickerEvent, ModelPickerState, ProjectCommand, ReadingAnchor, RenderedBlock, ThemeMode,
-    TuiLocale, WORDMARK_ANIMATION_TICK_MS, WORKING_ANIMATION_INTERVAL_MS, WrapCacheKey,
-    action_for_event, filter_slash_items, goal_side_panel_width, parse_project_command,
-    render_bot_shell_with_links, terminal_text,
+    BotSubView, BotTaskRow, ByteBudgetLru, CardNumbers, CardOperation, ClassicOverlay, Composer,
+    Effect, MARKDOWN_WRAP_CACHE_BYTES, ModelPickerEvent, ModelPickerState, ProjectCommand,
+    ReadingAnchor, RenderedBlock, ThemeMode, TuiLocale, WORDMARK_ANIMATION_TICK_MS,
+    WORKING_ANIMATION_INTERVAL_MS, WrapCacheKey, action_for_event, filter_slash_items,
+    frost::{frost_ansi, frost_palette, human_output, terminal_supports_truecolor},
+    parse_project_command, render_bot_shell_with_links, terminal_text,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     path::PathBuf,
     sync::Arc,
@@ -55,11 +56,14 @@ use tokio::{
 };
 
 struct ActiveTick {
+    workspace_id: String,
     cancel: CancellationToken,
     task: JoinHandle<Result<ForegroundTickReport, String>>,
 }
 
 struct ActiveWorker {
+    workspace_id: String,
+    display: watch::Receiver<Display>,
     cancel: CancellationToken,
     task: JoinHandle<Result<(), String>>,
 }
@@ -127,97 +131,6 @@ fn is_transient_nav_command(raw: &str) -> bool {
     )
 }
 
-fn push_plan_leaf_stats(
-    tasks: &[serde_json::Value],
-    completed: &mut usize,
-    total: &mut usize,
-    active_step: &mut Option<String>,
-    pending_step: &mut Option<String>,
-    blocked: &mut bool,
-) {
-    for task in tasks {
-        if let Some(subs) = task["subtasks"].as_array().filter(|a| !a.is_empty()) {
-            push_plan_leaf_stats(subs, completed, total, active_step, pending_step, blocked);
-            continue;
-        }
-        *total += 1;
-        let status = task["status"].as_str().unwrap_or("pending");
-        if status == "completed" {
-            *completed += 1;
-        }
-        if matches!(status, "failed" | "blocked" | "waiting_user") {
-            *blocked = true;
-        }
-        let title = task["title"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if active_step.is_none()
-            && matches!(
-                status,
-                "running" | "executing" | "waiting_user" | "blocked" | "failed"
-            )
-        {
-            *active_step = title;
-        } else if pending_step.is_none() && status == "pending" {
-            *pending_step = title;
-        }
-    }
-}
-
-fn extract_plan_step_progress(plan: &serde_json::Value) -> (usize, usize, Option<String>, bool) {
-    let mut completed = 0usize;
-    let mut total = 0usize;
-    let mut active_step = None;
-    let mut pending_step = None;
-    let mut blocked = plan["delegationOrigin"]["phase"] == "awaiting_approval"
-        || plan["runner"]["status"] == "blocked";
-    if let Some(tasks) = plan["tasks"].as_array() {
-        push_plan_leaf_stats(
-            tasks,
-            &mut completed,
-            &mut total,
-            &mut active_step,
-            &mut pending_step,
-            &mut blocked,
-        );
-    }
-    (completed, total, active_step.or(pending_step), blocked)
-}
-
-fn is_follow_up_panel_session(status: &str, accepted: bool) -> bool {
-    if status == "result_ready" {
-        return !accepted;
-    }
-    matches!(
-        status,
-        "waiting_user"
-            | "waiting_agent"
-            | "running"
-            | "starting"
-            | "stopping"
-            | "awaiting_outcome"
-            | "verifying"
-            | "queued"
-    )
-}
-
-fn panel_attention_rank(status: &str) -> usize {
-    match status {
-        "waiting_user" => 0,
-        "waiting_agent" => 1,
-        "result_ready" => 2,
-        "running" => 3,
-        "starting" => 4,
-        "stopping" => 5,
-        "awaiting_outcome" => 6,
-        "verifying" => 7,
-        "queued" => 8,
-        _ => 9,
-    }
-}
-
 struct BotShellState<'a> {
     home: PathBuf,
     workspace: PathBuf,
@@ -266,7 +179,7 @@ struct BotShellState<'a> {
     worker_prompt_rx: mpsc::Receiver<Approval>,
     worker_display_tx: watch::Sender<Display>,
     worker_display_rx: watch::Receiver<Display>,
-    pending_tick_retrigger: bool,
+    queued_ticks: VecDeque<String>,
     takeover_pending_since: Option<Instant>,
     last_activity_revision: u64,
     last_refresh: Instant,
@@ -275,8 +188,9 @@ struct BotShellState<'a> {
     active_task_results: Vec<(String, String)>,
     coordination: TaskCoordination,
     matter_panel: matter::MatterPanel,
-    work_panel_open: bool,
-    work_panel: BotWorkPanelView,
+    truecolor: bool,
+    bot_drafts: HashMap<String, (Composer, ReadingAnchor)>,
+    terminal_cols: u16,
 }
 
 impl<'a> BotShellState<'a> {
@@ -388,7 +302,7 @@ impl<'a> BotShellState<'a> {
             worker_prompt_rx,
             worker_display_tx,
             worker_display_rx,
-            pending_tick_retrigger: false,
+            queued_ticks: VecDeque::new(),
             takeover_pending_since: None,
             last_activity_revision: 0,
             last_refresh: Instant::now(),
@@ -397,9 +311,16 @@ impl<'a> BotShellState<'a> {
             active_task_results: Vec::new(),
             coordination: TaskCoordination::default(),
             matter_panel: matter::MatterPanel::default(),
-            work_panel_open: true,
-            work_panel: BotWorkPanelView::default(),
+            truecolor: terminal_supports_truecolor(std::env::var("COLORTERM").ok().as_deref()),
+            bot_drafts: HashMap::new(),
+            terminal_cols: crossterm::terminal::size()
+                .map(|(cols, _)| cols)
+                .unwrap_or(120),
         };
+        state.matter_panel.resize(state.terminal_cols);
+        if state.active_workspace_id.is_some() {
+            state.matter_panel.set_branch(&state.workspace);
+        }
         if !matches!(state.screen, BotScreen::BindWorkspace { .. }) {
             state.refresh_snapshot(true);
         }
@@ -407,7 +328,18 @@ impl<'a> BotShellState<'a> {
     }
 
     fn resolve_role_selection(&self, role: &str) -> Result<ExecSelection, ExecSelectionError> {
-        let (p, m, e) = if role == "project_agent" && self.user_pinned_model {
+        self.resolve_role_selection_for(self.active_workspace_id.as_deref(), role)
+    }
+
+    fn resolve_role_selection_for(
+        &self,
+        workspace: Option<&str>,
+        role: &str,
+    ) -> Result<ExecSelection, ExecSelectionError> {
+        let (p, m, e) = if role == "project_agent"
+            && self.user_pinned_model
+            && workspace == self.active_workspace_id.as_deref()
+        {
             (
                 self.selected_provider.as_deref(),
                 self.selected_model.as_deref(),
@@ -416,7 +348,7 @@ impl<'a> BotShellState<'a> {
         } else {
             (None, None, None)
         };
-        match self.active_workspace_id.as_deref() {
+        match workspace {
             Some(ws_id) => self
                 .host
                 .resolve_bot_model_selection(ws_id, role, p, m, e, false),
@@ -438,30 +370,34 @@ impl<'a> BotShellState<'a> {
         }
     }
 
+    fn refresh_bots(&mut self) {
+        let by_ws = self.host.supervisor().list_all_bot_sessions();
+        let listed = self.host.directory().list(&by_ws);
+        self.bots = listed.into_iter().map(|item| {
+            let matters = peer_core_rpc::request_local_project_matter(
+                &self.host,
+                "project.matter.list",
+                serde_json::json!({"version":1,"workspaceId":item.workspace_id,"page":{"limit":100,"deliveredLimit":1}}),
+            );
+            BotRowView {
+                workspace_id: item.workspace_id,
+                display_name: item.profile.display_name,
+                last_activity: (!item.last_active_at.is_empty()).then_some(item.last_active_at),
+                needs_you: matters["needsYou"].as_array().map_or(item.state.needs_you, Vec::len),
+                running: matters["activeCount"].as_u64().map_or(item.state.running, |n| n as usize),
+                unread: item.state.unread,
+                preview: (!item.preview.is_empty()).then_some(item.preview),
+            }
+        }).collect();
+        self.selected_bot = self.selected_bot.min(self.bots.len().saturating_sub(1));
+    }
+
     fn refresh_snapshot(&mut self, load_draft: bool) {
         self.last_refresh = Instant::now();
         match &self.screen {
             BotScreen::BindWorkspace { .. } => return,
             BotScreen::BotList => {
-                // Refresh full bot directory list only when browsing `/bots` (single supervisor scan).
-                let by_ws = self.host.supervisor().list_all_bot_sessions();
-                let listed = self.host.directory().list(&by_ws);
-                self.bots = listed
-                    .into_iter()
-                    .map(|item| BotRowView {
-                        workspace_id: item.workspace_id,
-                        display_name: item.profile.display_name,
-                        last_activity: (!item.last_active_at.is_empty())
-                            .then_some(item.last_active_at),
-                        needs_you: item.state.needs_you,
-                        running: item.state.running,
-                        unread: item.state.unread,
-                        preview: (!item.preview.is_empty()).then_some(item.preview),
-                    })
-                    .collect();
-                if self.selected_bot >= self.bots.len() && !self.bots.is_empty() {
-                    self.selected_bot = self.bots.len() - 1;
-                }
+                self.refresh_bots();
                 return;
             }
             _ => {}
@@ -473,10 +409,14 @@ impl<'a> BotShellState<'a> {
 
         // Check lease status passively (only inspect; never steal lease unless user runs /takeover or sends input).
         self.lease_banner = match self.host.leases_status_readonly(&ws_id) {
-            Some(owner) if !self.host.holds_lease(&ws_id) => Some(format!(
-                "另一宿主（{}）当前持有执行权 · 仍可发送消息，输入 `/takeover` 接管",
-                terminal_text(&owner)
-            )),
+            Some(owner) if !self.host.holds_lease(&ws_id) => Some(
+                if owner.starts_with("desktop-") {
+                    "desktop"
+                } else {
+                    "remote"
+                }
+                .to_owned(),
+            ),
             _ => None,
         };
 
@@ -513,6 +453,8 @@ impl<'a> BotShellState<'a> {
         {
             familiarize_offer = page.familiarize_offer;
             raw_messages = page.messages;
+            self.matter_panel
+                .refresh_deliveries(&self.host, &ws_id, &raw_messages);
             let by_id: HashMap<String, String> = raw_messages
                 .iter()
                 .filter_map(|m| {
@@ -551,6 +493,7 @@ impl<'a> BotShellState<'a> {
                     let card_number = m["cards"]
                         .as_array()
                         .and_then(|arr| arr.first())
+                        .filter(|c| c["kind"] != "matter_delivery")
                         .and_then(|c| c["cardId"].as_str())
                         .map(|cid| self.card_numbers.assign(&ws_id, cid));
                     let card_summary = m["cards"]
@@ -972,10 +915,6 @@ impl<'a> BotShellState<'a> {
             };
         }
         let all_objectives = self.host.objectives().list(&ws_id).unwrap_or_default();
-        let active_objectives_count = all_objectives
-            .iter()
-            .filter(|o| o.status == "active")
-            .count();
         if self.screen == BotScreen::Objectives {
             self.objectives = all_objectives
                 .into_iter()
@@ -984,50 +923,13 @@ impl<'a> BotShellState<'a> {
                 .collect();
         }
 
-        // Work panel snapshot (aligned with Desktop BotWorkPanel)
-        let mut ranked_sessions: Vec<(usize, &_)> = sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| is_follow_up_panel_session(&s.status, s.accepted))
-            .collect();
-        ranked_sessions.sort_by_key(|(idx, s)| (panel_attention_rank(&s.status), *idx));
-        let mut panel_tasks = Vec::new();
-        for (idx, s) in ranked_sessions.into_iter().take(8) {
-            let (completed_steps, total_steps, current_step, plan_blocked) =
-                if !s.plan_id.is_empty() {
-                    self.host
-                        .supervisor()
-                        .read_plan(&s.plan_id)
-                        .map(|p| extract_plan_step_progress(&p))
-                        .unwrap_or((0, 0, None, false))
-                } else {
-                    (0, 0, None, false)
-                };
-            let needs_user =
-                s.status == "waiting_user" || (s.status == "result_ready" && !s.accepted);
-            let blocked = needs_user || plan_blocked;
-            panel_tasks.push(BotWorkTaskItem {
-                number: idx + 1,
-                session_id: s.session_id.clone(),
-                title: s.title.clone(),
-                status: s.status.clone(),
-                accepted: s.accepted,
-                needs_user,
-                blocked,
-                completed_steps,
-                total_steps,
-                current_step,
-                read_only: s.read_only,
-            });
-        }
-        let blocker_count = panel_tasks
-            .iter()
-            .filter(|t| t.needs_user || t.blocked)
-            .count();
+        self.matter_panel
+            .refresh_list(&self.host, &ws_id, &self.tasks, zh);
+        self.matter_panel.refresh_detail(&self.host, &ws_id);
 
-        let mut materials = Vec::new();
-        let mut seen_materials: HashSet<(String, String)> = HashSet::new();
-        if let Some(conv_id) = self
+        let mut outputs = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(conversation_id) = self
             .host
             .profiles()
             .read(&ws_id)
@@ -1035,78 +937,47 @@ impl<'a> BotShellState<'a> {
         {
             let owner = InteractiveOwner {
                 workspace_id: ws_id.clone(),
-                conversation_id: conv_id,
+                conversation_id,
             };
-            if let Ok(ir_items) = self.host.interactive_results().list_for_owner(&owner) {
-                for item in ir_items.into_iter().take(4) {
-                    if item["cleaned"] == true {
-                        continue;
-                    }
-                    let title = item["title"].as_str().unwrap_or("").trim();
-                    if title.is_empty() {
-                        continue;
-                    }
-                    if seen_materials.insert(("result".to_owned(), title.to_owned())) {
-                        materials.push(BotWorkMaterialItem {
-                            label: title.to_owned(),
-                            kind: "result".to_owned(),
-                            detail: None,
-                        });
+            if let Ok(items) = self.host.interactive_results().list_for_owner(&owner) {
+                for item in items
+                    .into_iter()
+                    .filter(|item| item["cleaned"] != true)
+                    .take(4)
+                {
+                    if let Some(title) = item["title"].as_str()
+                        && human_output(title)
+                        && seen.insert(title.to_owned())
+                    {
+                        outputs.push(title.to_owned());
                     }
                 }
             }
         }
-        for s in sessions.iter().take(3) {
-            if materials.len() >= 8 {
-                break;
-            }
-            if let Ok(rep) = self.host.supervisor().read_report(&ws_id, &s.session_id) {
-                for path in rep.changed_files {
-                    if materials.len() >= 8 {
-                        break;
-                    }
-                    if seen_materials.insert(("output".to_owned(), path.clone())) {
-                        materials.push(BotWorkMaterialItem {
-                            label: path,
-                            kind: "output".to_owned(),
-                            detail: None,
-                        });
-                    }
-                }
-                for ev in rep.evidence_refs {
-                    if materials.len() >= 8 {
-                        break;
-                    }
-                    if ev.starts_with("interactive-result://") {
-                        continue;
-                    }
-                    if seen_materials.insert(("artifact".to_owned(), ev.clone())) {
-                        materials.push(BotWorkMaterialItem {
-                            label: ev,
-                            kind: "artifact".to_owned(),
-                            detail: None,
-                        });
+        for session in sessions.iter().take(3) {
+            if let Ok(report) = self
+                .host
+                .supervisor()
+                .read_report(&ws_id, &session.session_id)
+            {
+                for path in report
+                    .changed_files
+                    .into_iter()
+                    .filter(|path| human_output(path))
+                {
+                    if seen.insert(path.clone()) {
+                        outputs.push(path);
                     }
                 }
             }
         }
-        let obligation_count = obligation_titles.len();
-        self.work_panel = BotWorkPanelView {
-            attention_label: self.work_panel.attention_label.clone(),
-            attention_detail: self.work_panel.attention_detail.clone(),
-            recovering: self.lease_banner.is_some(),
-            obligation_count,
-            obligation_titles,
-            pending_cards_count: self.cards.len(),
-            tasks: panel_tasks,
-            blocker_count,
-            materials,
-            total_tasks_count: self.tasks.len(),
-            active_objectives_count,
-        };
+        self.matter_panel.work.outputs = outputs;
 
         // Mark read when viewing latest conversation messages.
-        if self.screen == BotScreen::Conversation && self.anchor.is_following() {
+        if self.screen == BotScreen::Conversation
+            && self.matter_panel.is_chat()
+            && self.anchor.is_following()
+        {
             let _ = self.host.directory().mark_read(&ws_id, None);
         }
     }
@@ -1362,25 +1233,48 @@ impl<'a> BotShellState<'a> {
     }
 
     fn trigger_background_tick(&mut self) {
-        if self.active_tick.is_some() {
-            self.pending_tick_retrigger = true;
-            return;
+        if let Some(workspace) = self.active_workspace_id.clone() {
+            self.enqueue_tick(&workspace);
+            self.start_next_tick();
         }
-        self.pending_tick_retrigger = false;
-        let Some(ws_id) = self.active_workspace_id.clone() else {
-            return;
-        };
-        let resolved = match self.resolve_role_selection("project_agent") {
+    }
+
+    fn enqueue_tick(&mut self, workspace: &str) {
+        if !self.queued_ticks.iter().any(|queued| queued == workspace) {
+            self.queued_ticks.push_back(workspace.to_owned());
+        }
+    }
+
+    fn start_next_tick(&mut self) {
+        while self.active_tick.is_none() {
+            let Some(workspace) = self.queued_ticks.pop_front() else {
+                break;
+            };
+            let selected = self.active_workspace_id.as_deref() == Some(&workspace);
+            if selected || self.host.holds_lease(&workspace) {
+                self.start_workspace_tick(workspace.clone());
+            }
+            if !selected {
+                self.release_idle_workspace(&workspace);
+            }
+        }
+    }
+
+    fn start_workspace_tick(&mut self, ws_id: String) {
+        let selected = self.active_workspace_id.as_deref() == Some(&ws_id);
+        let resolved = match self.resolve_role_selection_for(Some(&ws_id), "project_agent") {
             Ok(s) => s,
             Err(err) => {
-                self.notice = Some(format!(
-                    "已持久提交输入，但当前未配置模型（{}）；可按 `/model` 配置或由其他宿主处理。",
-                    err.detail
-                ));
+                if selected {
+                    self.notice = Some(format!(
+                        "已持久提交输入，但当前未配置模型（{}）；可按 `/model` 配置或由其他宿主处理。",
+                        err.detail
+                    ));
+                }
                 return;
             }
         };
-        if !self.user_pinned_model {
+        if selected && !self.user_pinned_model {
             self.selected_provider = Some(resolved.entry.provider_id.clone());
             self.selected_model = Some(resolved.entry.model_id.clone());
             self.selected_display_name = Some(resolved.entry.display_name.clone());
@@ -1389,7 +1283,7 @@ impl<'a> BotShellState<'a> {
                 .map(str::to_owned);
         }
         let worker_selection = self
-            .resolve_role_selection("session_worker")
+            .resolve_role_selection_for(Some(&ws_id), "session_worker")
             .map(|r| r.selection)
             .unwrap_or_else(|_| resolved.selection.clone());
         let profile = self.host.profiles().read(&ws_id);
@@ -1398,7 +1292,10 @@ impl<'a> BotShellState<'a> {
             "verifier",
             profile.as_ref().and_then(|p| p.model_policy.as_ref()),
         )
-        .then(|| self.resolve_role_selection("verifier").ok())
+        .then(|| {
+            self.resolve_role_selection_for(Some(&ws_id), "verifier")
+                .ok()
+        })
         .flatten()
         .map(|r| r.selection);
         let home = self.home.clone();
@@ -1406,6 +1303,7 @@ impl<'a> BotShellState<'a> {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let selection = resolved.selection;
+        let workspace_id = ws_id.clone();
         let task = tokio::task::spawn_local(async move {
             let model = peer_runtime::model_config::load_model(&home, &selection, &task_cancel)
                 .await
@@ -1427,7 +1325,11 @@ impl<'a> BotShellState<'a> {
             .await
             .map_err(|e| e.to_string())
         });
-        self.active_tick = Some(ActiveTick { cancel, task });
+        self.active_tick = Some(ActiveTick {
+            workspace_id,
+            cancel,
+            task,
+        });
     }
 
     fn spawn_background_worker(&mut self, ws_id: String, session_id: String) {
@@ -1446,8 +1348,8 @@ impl<'a> BotShellState<'a> {
         ) {
             Some(selection) => selection.clone(),
             None => match self
-                .resolve_role_selection("session_worker")
-                .or_else(|_| self.resolve_role_selection("project_agent"))
+                .resolve_role_selection_for(Some(&ws_id), "session_worker")
+                .or_else(|_| self.resolve_role_selection_for(Some(&ws_id), "project_agent"))
             {
                 Ok(resolved) => resolved.selection,
                 Err(err) => {
@@ -1460,7 +1362,7 @@ impl<'a> BotShellState<'a> {
             },
         };
         let verifier_selection = self
-            .resolve_role_selection("verifier")
+            .resolve_role_selection_for(Some(&ws_id), "verifier")
             .ok()
             .map(|r| r.selection)
             .filter(|verifier| {
@@ -1486,7 +1388,9 @@ impl<'a> BotShellState<'a> {
         let task_cancel = cancel.clone();
         let prompt_tx = self.worker_prompt_tx.clone();
         let display_tx = self.worker_display_tx.clone();
+        let (worker_output, display) = watch::channel(Display::default());
         let sid = session_id.clone();
+        let workspace_id = ws_id.clone();
         let task = tokio::task::spawn_local(async move {
             let worker_model =
                 peer_runtime::model_config::load_model(&home, &worker_selection, &task_cancel)
@@ -1502,12 +1406,14 @@ impl<'a> BotShellState<'a> {
                 requests: prompt_tx,
                 display: display_tx,
             };
-            Box::pin(host.run_promoted_session(
+            let mut output = OutputPort(worker_output);
+            Box::pin(host.run_promoted_session_with_output(
                 &ws_id,
                 &sid,
                 &worker_model,
                 verifier_model.as_ref(),
                 &mut perm,
+                Some(&mut output),
                 peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
                 &task_cancel,
             ))
@@ -1515,12 +1421,20 @@ impl<'a> BotShellState<'a> {
             .map(|_| ())
             .map_err(|e| e.to_string())
         });
-        self.active_workers
-            .insert(session_id, ActiveWorker { cancel, task });
+        self.active_workers.insert(
+            session_id,
+            ActiveWorker {
+                workspace_id,
+                display,
+                cancel,
+                task,
+            },
+        );
     }
 
     async fn shutdown_background_tasks(&mut self) {
         self.approval = None;
+        self.queued_ticks.clear();
         if let Some(active) = self.active_tick.take() {
             active.cancel.cancel();
             let _ = active.task.await;
@@ -1529,6 +1443,88 @@ impl<'a> BotShellState<'a> {
         for worker in workers {
             worker.cancel.cancel();
             let _ = worker.task.await;
+        }
+    }
+
+    async fn yield_workspace(&mut self, workspace: &str) {
+        self.queued_ticks.retain(|queued| queued != workspace);
+        if self
+            .active_tick
+            .as_ref()
+            .is_some_and(|tick| tick.workspace_id == workspace)
+            && let Some(tick) = self.active_tick.take()
+        {
+            tick.cancel.cancel();
+            let _ = tick.task.await;
+        }
+        let sessions: Vec<_> = self
+            .active_workers
+            .iter()
+            .filter(|(_, worker)| worker.workspace_id == workspace)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in sessions {
+            if let Some(worker) = self.active_workers.remove(&id) {
+                worker.cancel.cancel();
+                let _ = worker.task.await;
+            }
+        }
+        let _ = self.host.release_lease(workspace);
+        if self.active_workers.is_empty() {
+            self.approval = None;
+        }
+    }
+
+    async fn finish_tick(&mut self, done: ActiveTick) {
+        let workspace = done.workspace_id;
+        let selected = self.active_workspace_id.as_deref() == Some(&workspace);
+        let issue = match done.task.await {
+            Ok(Ok(report)) if report.held_lease => {
+                for session in &report.promoted_session_ids {
+                    self.spawn_background_worker(workspace.clone(), session.clone());
+                }
+                let issue = match report.last_turn.as_ref().map(|turn| &turn.end) {
+                    Some(TurnEndKind::Failed { code }) => Some(format!(
+                        "回复未完成（{}）；可检查 /model 或重新发送重试。",
+                        terminal_text(code)
+                    )),
+                    Some(TurnEndKind::CircuitOpen) => {
+                        Some("代理连续失败，已暂停自动推进；可稍后再试。".to_owned())
+                    }
+                    Some(TurnEndKind::UserStopped) => Some("已停止本轮回复。".to_owned()),
+                    _ => None,
+                };
+                let made_progress = report.inputs_consumed > 0
+                    || report.bot_turns_run > 0
+                    || !report.promoted_session_ids.is_empty()
+                    || report.wake_turns_run > 0;
+                if report.continue_user_inputs || (issue.is_none() && made_progress) {
+                    self.queue_owned_work(&workspace);
+                    None
+                } else {
+                    issue
+                }
+            }
+            Ok(Ok(_)) => {
+                Some("已提交消息，但另一宿主持有执行权；可输入 /takeover 接管。".to_owned())
+            }
+            Ok(Err(error)) => Some(format!("推进暂停（{}）。", terminal_text(&error))),
+            Err(_) => Some("后台推进任务中断。".to_owned()),
+        };
+        if issue.is_some() {
+            self.queued_ticks.retain(|queued| queued != &workspace);
+        }
+        if selected {
+            self.notice = issue;
+            self.refresh_snapshot(false);
+        } else {
+            self.release_idle_workspace(&workspace);
+        }
+    }
+
+    fn queue_owned_work(&mut self, workspace: &str) {
+        if self.host.holds_lease(workspace) && self.host.has_pending_work(workspace) {
+            self.enqueue_tick(workspace);
         }
     }
 
@@ -1944,7 +1940,7 @@ impl<'a> BotShellState<'a> {
             ProjectCommand::Help => {
                 self.composer.accepted();
                 self.clear_persisted_draft();
-                self.composer.apply(Action::Insert("/".to_owned()));
+                self.matter_panel.command_picker();
                 self.slash_selected = 0;
                 self.screen = BotScreen::Conversation;
                 None
@@ -2032,19 +2028,6 @@ impl<'a> BotShellState<'a> {
             }
         }
         None
-    }
-
-    fn toggle_work_panel(&mut self) {
-        self.work_panel_open = !self.work_panel_open;
-        let cols = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(120);
-        if !self.work_panel_open {
-            self.notice = Some("已收起右侧工作现场面板（按 F4 或 /panel 重新展开）。".to_owned());
-        } else if goal_side_panel_width(cols) == 0 {
-            self.notice =
-                Some("已开启工作现场面板（终端宽度需 ≥ 120 列才会在右侧展示）。".to_owned());
-        } else {
-            self.notice = Some("已展开右侧工作现场面板（按 F4 或 /panel 收起）。".to_owned());
-        }
     }
 
     fn apply_theme_mode(&mut self, next_mode: ThemeMode) {
@@ -2160,11 +2143,10 @@ impl<'a> BotShellState<'a> {
 
     fn draw(&mut self, terminal: &mut TerminalGuard) -> io::Result<()> {
         let zh = self.prefs.locale.is_zh();
-        let active_act = self
-            .host
-            .runner()
-            .current_activity()
-            .filter(|act| act.finished_at.is_none());
+        let active_act = self.host.runner().current_activity().filter(|act| {
+            act.finished_at.is_none()
+                && self.active_workspace_id.as_deref() == Some(act.workspace_id.as_str())
+        });
         let phase_label = |phase: &str| -> String {
             match (phase, zh) {
                 ("thinking", true) => "思考中…".to_owned(),
@@ -2185,18 +2167,6 @@ impl<'a> BotShellState<'a> {
                 phase_label(&act.phase)
             }
         });
-        let mut live_panel = self.work_panel.clone();
-        if let Some(ref act) = active_act {
-            live_panel.attention_label = Some(phase_label(&act.phase));
-            let trimmed = peer_project_agent::without_growing_quiet_marker(&act.reply_text).trim();
-            live_panel.attention_detail =
-                (!trimmed.is_empty()).then(|| trimmed.chars().take(120).collect());
-        } else {
-            live_panel.attention_label = None;
-            live_panel.attention_detail = None;
-        }
-        live_panel.recovering = self.lease_banner.is_some();
-        let work_panel_ref = self.work_panel_open.then_some(&live_panel);
         let is_host = self.lease_banner.is_none();
         let is_running = self.is_running_activity();
         let model_badge = self
@@ -2206,7 +2176,7 @@ impl<'a> BotShellState<'a> {
             .unwrap_or("");
         let effort_badge = self.selected_effort.as_deref().unwrap_or("default");
         let ws_str = self.workspace.to_string_lossy();
-        let palette = self.prefs.palette();
+        let palette = frost_palette(self.prefs.scheme);
         let scheme_id = self.prefs.scheme.cache_id();
         let locale = self.prefs.locale;
         let wordmark_elapsed_ms = (self.screen == BotScreen::Conversation
@@ -2215,6 +2185,24 @@ impl<'a> BotShellState<'a> {
         .then(|| self.wordmark_started_at.elapsed().as_millis() as u64);
         let approval_view = self.approval.as_ref().map(|a| (&a.card, a.selected));
         let coordination = self.coordination.view(locale.is_zh());
+        let worker = self
+            .matter_panel
+            .run_id()
+            .and_then(|id| self.active_workers.get_mut(id));
+        let can_stop_run = worker.is_some();
+        let live = worker.map(|worker| worker.display.borrow_and_update());
+        let live = live
+            .as_ref()
+            .map(|display| display.live.as_str())
+            .filter(|text| !text.is_empty());
+        let mut frost = self.matter_panel.view(live, can_stop_run);
+        let mut composer = &self.composer;
+        if self.screen == BotScreen::Conversation {
+            composer = self.matter_panel.composer().unwrap_or(composer);
+        } else {
+            frost.page = peer_tui::frost::FrostPage::Chat;
+            frost.input_focused = true;
+        }
         let mut shown_size = None;
         terminal.draw_frame_with_links(&self.workspace, |frame, links| {
             shown_size = Some((frame.area().width, frame.area().height));
@@ -2249,25 +2237,21 @@ impl<'a> BotShellState<'a> {
                     slash_selected: self.slash_selected,
                     animation_frame: self.animation_frame,
                     anchor: &self.anchor,
-                    composer: &self.composer,
+                    composer,
                     draft_warning: self.draft_warning.as_deref(),
                     notice: self.notice.as_deref(),
                     model_picker: &self.model_picker,
                     approval: approval_view,
                     overlay: Some(&self.overlay),
-                    work_panel: work_panel_ref,
+                    work_panel: None,
+                    frost: Some(&frost),
                     wordmark_elapsed_ms,
                     wrap_cache: &mut self.wrap_cache,
                 },
                 links,
             );
-            if self.matter_panel.open
-                && self.approval.is_none()
-                && !self.model_picker.open
-                && !self.overlay.is_open()
-            {
-                self.matter_panel
-                    .render(frame, palette.panel, palette.text, palette.border);
+            if !self.truecolor {
+                frost_ansi(frame.buffer_mut(), self.prefs.scheme);
             }
         })?;
         if let (Some(approval), Some(size)) = (self.approval.as_mut(), shown_size) {
@@ -2399,10 +2383,18 @@ impl<'a> BotShellState<'a> {
                 return Ok(ShellOutcome::Quit);
             }
 
-            if !matches!(self.screen, BotScreen::TaskDetail { .. }) {
+            if !matches!(self.screen, BotScreen::TaskDetail { .. }) && !self.matter_panel.is_run() {
                 self.coordination.leave();
             }
             let mut dirty = self.coordination.receive(&self.home).await;
+            if self
+                .matter_panel
+                .run_id()
+                .and_then(|id| self.active_workers.get(id))
+                .is_some_and(|worker| worker.display.has_changed().unwrap_or(false))
+            {
+                dirty = true;
+            }
 
             if self.worker_display_rx.has_changed().unwrap_or(false)
                 && let Some(n) = self.worker_display_rx.borrow_and_update().notice
@@ -2425,66 +2417,7 @@ impl<'a> BotShellState<'a> {
                 if self.active_workers.is_empty() {
                     self.approval = None;
                 }
-                match done.task.await {
-                    Ok(Ok(report)) => {
-                        for sid in &report.promoted_session_ids {
-                            self.spawn_background_worker(report.workspace_id.clone(), sid.clone());
-                        }
-                        self.refresh_snapshot(false);
-                        if !report.held_lease {
-                            self.pending_tick_retrigger = false;
-                            self.notice = Some(
-                                "已提交消息，但另一宿主持有执行权；可输入 /takeover 接管。"
-                                    .to_owned(),
-                            );
-                        } else {
-                            match report.last_turn.as_ref().map(|t| &t.end) {
-                                Some(TurnEndKind::Failed { code }) => {
-                                    self.pending_tick_retrigger = false;
-                                    self.notice = Some(format!(
-                                        "回复未完成（{}）；可检查 /model 或重新发送重试。",
-                                        terminal_text(code)
-                                    ));
-                                }
-                                Some(TurnEndKind::CircuitOpen) => {
-                                    self.pending_tick_retrigger = false;
-                                    self.notice = Some(
-                                        "代理连续失败，已暂停自动推进；可稍后再试。".to_owned(),
-                                    );
-                                }
-                                Some(TurnEndKind::UserStopped) => {
-                                    self.pending_tick_retrigger = false;
-                                    self.notice = Some("已停止本轮回复。".to_owned());
-                                }
-                                _ => {
-                                    self.notice = None;
-                                    let made_progress = report.inputs_consumed > 0
-                                        || report.bot_turns_run > 0
-                                        || !report.promoted_session_ids.is_empty()
-                                        || report.wake_turns_run > 0;
-                                    let has_more = self
-                                        .active_workspace_id
-                                        .as_deref()
-                                        .is_some_and(|ws| self.host.has_pending_work(ws));
-                                    if self.pending_tick_retrigger || (made_progress && has_more) {
-                                        self.pending_tick_retrigger = false;
-                                        self.trigger_background_tick();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        self.pending_tick_retrigger = false;
-                        self.notice = Some(format!("推进暂停（{}）。", terminal_text(&err)));
-                        self.refresh_snapshot(false);
-                    }
-                    Err(_) => {
-                        self.pending_tick_retrigger = false;
-                        self.notice = Some("后台推进任务中断。".to_owned());
-                        self.refresh_snapshot(false);
-                    }
-                }
+                self.finish_tick(done).await;
                 dirty = true;
             }
 
@@ -2498,10 +2431,18 @@ impl<'a> BotShellState<'a> {
                 let mut any_error: Option<String> = None;
                 for sid in finished_sids {
                     if let Some(worker) = self.active_workers.remove(&sid) {
-                        match worker.task.await {
-                            Ok(Err(err)) if err != "CANCELLED" => any_error = Some(err),
-                            Err(_) => any_error = Some("worker_panicked".to_owned()),
-                            _ => {}
+                        let selected = self.active_workspace_id.as_deref()
+                            == Some(worker.workspace_id.as_str());
+                        let result = worker.task.await;
+                        self.queue_owned_work(&worker.workspace_id);
+                        if selected {
+                            match result {
+                                Ok(Err(err)) if err != "CANCELLED" => any_error = Some(err),
+                                Err(_) => any_error = Some("worker_panicked".to_owned()),
+                                _ => {}
+                            }
+                        } else {
+                            self.release_idle_workspace(&worker.workspace_id);
                         }
                     }
                 }
@@ -2515,6 +2456,7 @@ impl<'a> BotShellState<'a> {
                 self.trigger_if_pending();
                 dirty = true;
             }
+            self.start_next_tick();
 
             if self.approval.as_ref().is_some_and(Approval::expired) {
                 self.approval = None;
@@ -2542,11 +2484,27 @@ impl<'a> BotShellState<'a> {
                 Duration::from_secs(1)
             };
             if self.last_refresh.elapsed() >= refresh_interval {
+                let other_workspaces: HashSet<_> = self
+                    .active_workers
+                    .values()
+                    .map(|worker| worker.workspace_id.clone())
+                    .chain(
+                        self.active_tick
+                            .iter()
+                            .map(|tick| tick.workspace_id.clone()),
+                    )
+                    .filter(|id| Some(id.as_str()) != self.active_workspace_id.as_deref())
+                    .collect();
+                for workspace in other_workspaces {
+                    if self.host.holds_lease(&workspace) && self.host.takeover_requested(&workspace)
+                    {
+                        self.yield_workspace(&workspace).await;
+                        dirty = true;
+                    }
+                }
                 if let Some(ws_id) = self.active_workspace_id.clone() {
                     if self.host.holds_lease(&ws_id) && self.host.takeover_requested(&ws_id) {
-                        self.pending_tick_retrigger = false;
-                        self.shutdown_background_tasks().await;
-                        let _ = self.host.release_lease(&ws_id);
+                        self.yield_workspace(&ws_id).await;
                         self.refresh_snapshot(false);
                         self.notice = Some(
                             "另一宿主请求接管，本终端已让出执行权（已切换为客户端模式）。"
@@ -2576,6 +2534,7 @@ impl<'a> BotShellState<'a> {
                     }
                 }
                 if self.screen == BotScreen::Conversation {
+                    self.coordination.refresh(&self.home);
                     self.refresh_snapshot(false);
                     dirty = true;
                 } else {
@@ -2605,7 +2564,13 @@ impl<'a> BotShellState<'a> {
             }
 
             if self.screen == BotScreen::Conversation
-                && self.is_running_activity()
+                && (self.is_running_activity()
+                    || self.matter_panel.work.groups.iter().any(|group| {
+                        group
+                            .rows
+                            .iter()
+                            .any(|row| matches!(row.status.as_str(), "running" | "in_progress"))
+                    }))
                 && self.last_anim_tick.elapsed()
                     >= Duration::from_millis(WORKING_ANIMATION_INTERVAL_MS)
             {
@@ -2632,7 +2597,9 @@ impl<'a> BotShellState<'a> {
             };
             if event::poll(Duration::from_millis(poll_ms))? {
                 match event::read()? {
-                    Event::Resize(_, _) => {
+                    Event::Resize(cols, _) => {
+                        self.terminal_cols = cols;
+                        self.matter_panel.resize(cols);
                         dirty = true;
                     }
                     Event::Paste(pasted) => {
@@ -2644,7 +2611,14 @@ impl<'a> BotShellState<'a> {
                                 BotScreen::BotList | BotScreen::BindWorkspace { .. }
                             )
                         {
-                            self.composer.apply(Action::Insert(pasted));
+                            if self.matter_panel.uses_composer() {
+                                self.matter_panel
+                                    .composer_mut()
+                                    .apply(Action::Insert(pasted));
+                            } else if self.matter_panel.is_chat() && !self.matter_panel.is_picking()
+                            {
+                                self.composer.apply(Action::Insert(pasted));
+                            }
                             dirty = true;
                         }
                     }
@@ -2681,12 +2655,14 @@ impl<'a> BotShellState<'a> {
                             if self.handle_overlay_key(key.code) {
                                 dirty = true;
                             }
-                        } else if key.code == KeyCode::F(2) {
-                            self.shutdown_background_tasks().await;
-                            self.host.close();
-                            return Ok(ShellOutcome::SwitchToClassic);
+                        } else if let (true, outcome) = self.handle_frost_key(key) {
+                            if let Some(outcome) = outcome {
+                                self.shutdown_background_tasks().await;
+                                self.host.close();
+                                return Ok(outcome);
+                            }
+                            dirty = true;
                         } else if key.code == KeyCode::F(3) {
-                            self.matter_panel.open = false;
                             if let Ok(groups) = load_picker_groups(&self.home) {
                                 self.model_picker.open_with(
                                     groups,
@@ -2696,20 +2672,6 @@ impl<'a> BotShellState<'a> {
                                 );
                                 dirty = true;
                             }
-                        } else if key.code == KeyCode::F(6)
-                            && let Some(workspace) = self.active_workspace_id.as_deref()
-                        {
-                            self.matter_panel.toggle(&self.home, workspace).await;
-                            dirty = true;
-                        } else if key.modifiers.is_empty()
-                            && let Some(workspace) = self.active_workspace_id.as_deref()
-                            && self.matter_panel.key(key.code, &self.home, workspace).await
-                        {
-                            dirty = true;
-                        } else if key.code == KeyCode::F(4) {
-                            self.matter_panel.open = false;
-                            self.toggle_work_panel();
-                            dirty = true;
                         } else if key.code == KeyCode::Char('d')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                             && self.composer.draft().is_empty()
@@ -2751,6 +2713,7 @@ impl<'a> BotShellState<'a> {
                                                 self.active_workspace_id = Some(entry.workspace_id);
                                                 self.active_bot_name = Some(profile.display_name);
                                                 self.screen = BotScreen::Conversation;
+                                                self.matter_panel.set_branch(&self.workspace);
                                                 self.sync_role_model_badge();
                                                 self.refresh_snapshot(true);
                                             }
@@ -2782,17 +2745,8 @@ impl<'a> BotShellState<'a> {
                                         dirty = true;
                                     }
                                     KeyCode::Enter => {
-                                        if let Some(row) = self.bots.get(self.selected_bot).cloned()
-                                        {
-                                            self.active_workspace_id = Some(row.workspace_id);
-                                            self.active_bot_name = Some(row.display_name);
-                                            self.anchor.jump_to_latest();
-                                            self.screen = BotScreen::Conversation;
-                                            self.sync_role_model_badge();
-                                            self.refresh_snapshot(true);
-                                            self.trigger_if_pending();
-                                            dirty = true;
-                                        }
+                                        self.switch_bot(self.selected_bot);
+                                        dirty = true;
                                     }
                                     KeyCode::Esc => {
                                         if self.active_workspace_id.is_some() {
@@ -3047,14 +3001,32 @@ impl<'a> BotShellState<'a> {
                                         dirty = true;
                                     } else if key.code == KeyCode::Char('c')
                                         && key.modifiers.contains(KeyModifiers::CONTROL)
-                                        && (self.active_tick.is_some()
-                                            || !self.active_workers.is_empty())
+                                        && self.active_workspace_id.as_deref().is_some_and(
+                                            |workspace| {
+                                                self.active_tick.as_ref().is_some_and(|tick| {
+                                                    tick.workspace_id == workspace
+                                                }) || self
+                                                    .active_workers
+                                                    .values()
+                                                    .any(|worker| worker.workspace_id == workspace)
+                                            },
+                                        )
                                     {
-                                        if let Some(active) = self.active_tick.as_ref() {
+                                        let workspace =
+                                            self.active_workspace_id.as_deref().unwrap_or_default();
+                                        if let Some(active) = self
+                                            .active_tick
+                                            .as_ref()
+                                            .filter(|tick| tick.workspace_id == workspace)
+                                        {
                                             active.cancel.cancel();
                                             self.notice = Some("正在停止本轮回复…".to_owned());
                                         } else {
-                                            for worker in self.active_workers.values() {
+                                            for worker in self
+                                                .active_workers
+                                                .values()
+                                                .filter(|worker| worker.workspace_id == workspace)
+                                            {
                                                 worker.cancel.cancel();
                                             }
                                             self.notice = Some("正在停止后台任务…".to_owned());
@@ -3125,8 +3097,57 @@ pub(super) async fn run_bot_shell(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_plan_step_progress, is_transient_nav_command};
-    use serde_json::json;
+    use super::{
+        ActiveTick, BotShellState, CancellationToken, ForegroundTickReport,
+        is_transient_nav_command, theme_store,
+    };
+
+    #[tokio::test]
+    async fn background_tick_keeps_the_lease_until_queued_work_can_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let mut prefs = theme_store::load_preferences(&home);
+        let mut shell = BotShellState::open(home, b.clone(), true, &mut prefs).unwrap();
+        let (a, _) = shell.host.bind_workspace(&a, Some("Background")).unwrap();
+        let (b, _) = shell.host.bind_workspace(&b, Some("Selected")).unwrap();
+        shell.active_workspace_id = Some(b.workspace_id.clone());
+        let workspace = a.workspace_id;
+        shell.host.ensure_lease(&workspace).unwrap();
+        shell
+            .host
+            .submit_user_input(&workspace, "pending", "Finish this task", None)
+            .unwrap();
+        let report = ForegroundTickReport {
+            workspace_id: workspace.clone(),
+            held_lease: true,
+            inputs_consumed: 0,
+            bot_turns_run: 0,
+            promoted_session_ids: Vec::new(),
+            wake_turns_run: 1,
+            last_turn: None,
+            continue_user_inputs: false,
+        };
+        shell
+            .finish_tick(ActiveTick {
+                workspace_id: workspace.clone(),
+                cancel: CancellationToken::new(),
+                task: tokio::spawn(async move { Ok(report) }),
+            })
+            .await;
+        // Both a foreground slice and a worker completion can observe pending work.
+        shell.queue_owned_work(&workspace);
+        assert_eq!(shell.queued_ticks.iter().collect::<Vec<_>>(), [&workspace]);
+        assert!(shell.host.holds_lease(&workspace));
+        assert_eq!(
+            shell.active_workspace_id.as_deref(),
+            Some(b.workspace_id.as_str())
+        );
+        shell.host.close();
+    }
 
     #[test]
     fn transient_nav_commands_are_not_restored_as_composer_drafts() {
@@ -3139,28 +3160,5 @@ mod tests {
         assert!(!is_transient_nav_command("/answer 1 好的"));
         assert!(!is_transient_nav_command("/approve 1"));
         assert!(!is_transient_nav_command("/action 1 1"));
-    }
-
-    #[test]
-    fn extract_plan_step_progress_counts_nested_leaves_and_active_step() {
-        let plan = json!({
-            "delegationOrigin": { "phase": "running" },
-            "tasks": [
-                {
-                    "taskId": "p1",
-                    "title": "Parent",
-                    "subtasks": [
-                        { "taskId": "s1", "title": "Done step", "status": "completed" },
-                        { "taskId": "s2", "title": "Active step", "status": "running" }
-                    ]
-                },
-                { "taskId": "p2", "title": "Blocked step", "status": "waiting_user" }
-            ]
-        });
-        let (done, total, cur, blocked) = extract_plan_step_progress(&plan);
-        assert_eq!(done, 1);
-        assert_eq!(total, 3);
-        assert_eq!(cur.as_deref(), Some("Active step"));
-        assert!(blocked);
     }
 }

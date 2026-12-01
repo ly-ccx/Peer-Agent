@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoordinationLoad {
     Decision,
+    Preview,
     Latest,
     Older,
     Refresh,
@@ -67,6 +68,8 @@ pub struct CoordinationState<T, D> {
     newer: bool,
     focus: Option<u64>,
     line_offset: u16,
+    preview_enabled: bool,
+    preview_count: Option<(usize, bool)>,
 }
 
 impl<T, D> Default for CoordinationState<T, D> {
@@ -85,6 +88,8 @@ impl<T, D> Default for CoordinationState<T, D> {
             newer: false,
             focus: None,
             line_offset: 0,
+            preview_enabled: false,
+            preview_count: None,
         }
     }
 }
@@ -94,6 +99,17 @@ impl<T, D> CoordinationState<T, D> {
         self.leave();
         self.scope = Some((workspace.into(), session.into()));
         self.request(CoordinationLoad::Decision)
+    }
+
+    pub fn select_preview(
+        &mut self,
+        workspace: &str,
+        session: &str,
+    ) -> Option<CoordinationRequest> {
+        self.leave();
+        self.scope = Some((workspace.into(), session.into()));
+        self.preview_enabled = true;
+        self.request(CoordinationLoad::Preview)
     }
 
     pub fn leave(&mut self) {
@@ -131,7 +147,15 @@ impl<T, D> CoordinationState<T, D> {
         if self.pending.is_some() {
             return None;
         }
-        if !self.expanded || self.error.is_some() {
+        if !self.expanded {
+            let load = if self.preview_enabled {
+                CoordinationLoad::Preview
+            } else {
+                CoordinationLoad::Decision
+            };
+            return self.request(load);
+        }
+        if self.error.is_some() {
             return self.request(CoordinationLoad::Decision);
         }
         self.request(CoordinationLoad::Refresh)
@@ -240,6 +264,7 @@ impl<T, D> CoordinationState<T, D> {
             Ok(decision) => self.decision = decision,
             Err(error) => {
                 self.decision = None;
+                self.preview_count = None;
                 if self.expanded {
                     self.clear_page();
                     self.error = Some(error);
@@ -251,8 +276,17 @@ impl<T, D> CoordinationState<T, D> {
             return true;
         };
         match page.and_then(validate_page) {
-            Ok(page) => self.apply_page(request, page),
+            Ok(page) if request.load == CoordinationLoad::Preview => {
+                self.preview_count = Some((page.items.len(), page.next_cursor.is_some()));
+            }
+            Ok(page) => {
+                if self.preview_enabled && request.load == CoordinationLoad::Latest {
+                    self.preview_count = Some((page.items.len(), page.next_cursor.is_some()));
+                }
+                self.apply_page(request, page);
+            }
             Err(error) => {
+                self.preview_count = None;
                 self.clear_page();
                 self.error = Some(error);
             }
@@ -356,6 +390,10 @@ impl<T, D> CoordinationState<T, D> {
                     .is_some()
             }),
             line_offset: self.line_offset,
+            disclosure_count: self.preview_count.or_else(|| {
+                self.expanded
+                    .then_some((self.items.len(), self.next_cursor.is_some()))
+            }),
         })
     }
 }
@@ -394,6 +432,7 @@ pub struct CoordinationView {
     has_earlier: bool,
     has_later: bool,
     line_offset: u16,
+    disclosure_count: Option<(usize, bool)>,
 }
 
 impl CoordinationView {
@@ -409,11 +448,30 @@ pub(crate) fn render_coordination(
     locale: TuiLocale,
     palette: &TuiPalette,
 ) -> u16 {
+    render_coordination_with_hint(frame, area, view, locale, palette, "F5")
+}
+
+pub(crate) fn render_coordination_with_hint(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &CoordinationView,
+    locale: TuiLocale,
+    palette: &TuiPalette,
+    shortcut: &str,
+) -> u16 {
     let zh = locale.is_zh();
     let label = |en, cn| if zh { cn } else { en };
     let disclosure = if view.expanded { "▾" } else { "▸" };
+    let count = if shortcut == "c" {
+        view.disclosure_count
+            .map_or_else(String::new, |(count, more)| {
+                format!(" ({count}{})", if more { "+" } else { "" })
+            })
+    } else {
+        String::new()
+    };
     let heading = format!(
-        "{disclosure} {}  [F5]",
+        "{disclosure} {}{count}  [{shortcut}]",
         label("Coordination Log", "协同记录")
     );
     let mut lines = vec![Line::styled(
