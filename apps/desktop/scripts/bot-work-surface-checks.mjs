@@ -246,17 +246,24 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await until(() => context.evaluate(node => node.contains(document.activeElement)), Boolean);
   report.replyEvidenceReturn = { sameReply: true, focusInDetails: true };
   assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
-  // Move the real conversation viewport until the original opener leaves the virtual list.
-  await wheelBotConversation(page, -5000);
-  await until(() => replyOpener.evaluate(node => !node.isConnected), Boolean);
-  await replyOpener.dispose();
   const thread = page.locator('.bot-thread');
+  const viewportHeight = await thread.evaluate(node => node.clientHeight);
+  // Read upward one viewport at a time so history prepends can settle between gestures.
+  let wheelSteps = 0;
+  do {
+    await wheelBotConversation(page, -viewportHeight);
+    await page.locator('.bot-thread[aria-busy="false"]').waitFor();
+    wheelSteps++;
+  } while (wheelSteps < 20 && await reply.count());
+  await reply.waitFor({ state: 'detached' });
+  assert.equal(await replyOpener.evaluate(node => node.isConnected), false);
+  await replyOpener.dispose();
   const scrollTopBeforeClose = await thread.evaluate(node => node.scrollTop);
   await closeReplyDetails(page);
   const afterClose = await thread.evaluate(node => ({ scrollTop: node.scrollTop, focused: node.ownerDocument.activeElement === node }));
   assert.equal(afterClose.focused, true, 'closing an unmounted reply restores focus to the conversation');
   assert.equal(afterClose.scrollTop, scrollTopBeforeClose, 'closing an unmounted reply preserves its reading position');
-  report.virtualizedReplyClose = { openerDisconnected: true, scrollTopBeforeClose, ...afterClose };
+  report.virtualizedReplyClose = { openerDisconnected: true, wheelSteps, scrollTopBeforeClose, ...afterClose };
   checks.push('a reply detail closes to the conversation without scrolling after its opener is virtualized away');
   await scrollToBotMessage(page, reply);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
