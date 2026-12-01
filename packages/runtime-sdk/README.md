@@ -9,6 +9,7 @@ npm install @peer-agent/runtime-sdk
 ```
 
 The SDK depends on the matching public `@peer-agent/protocol` and `@peer-agent/runtime-core` versions.
+Use `npm install @peer-agent/runtime-sdk@rc` for the preview channel.
 
 ## Main APIs
 
@@ -32,7 +33,7 @@ Your host implements environment-specific ports (provider execution, authorizati
 
 - Desktop / Electron
 - `@peer-agent/cli` or the `peer` binary
-- TUI / OpenTUI
+- Peer’s terminal interface
 - `@peer-agent/runtime-node`
 
 A runnable external-host example lives at [`examples/external-host`](../../examples/external-host). It shows provider hot-replace and packing already-admitted Evidence refs into an export document.
@@ -44,8 +45,6 @@ A runnable external-host example lives at [`examples/external-host`](../../examp
 | Run terminal product | `npm i -g @peer-agent/cli` |
 | Embed runtime | `npm i @peer-agent/runtime-sdk` |
 | Desktop GUI | Desktop release |
-
-These are parallel product surfaces, not dependency chains.
 
 ## Version policy
 
