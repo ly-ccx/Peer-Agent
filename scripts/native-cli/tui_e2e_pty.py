@@ -18,6 +18,7 @@ import sys
 import termios
 import threading
 import time
+import unicodedata
 
 
 def frame(delta, stop=None):
@@ -27,6 +28,55 @@ def frame(delta, stop=None):
 def visible_text(raw: bytes) -> str:
     text = re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', raw).decode('utf-8', 'replace')
     return ''.join(text.split())
+
+
+# Ratatui draws incremental screen diffs. Reassemble cursor-addressed text when
+# asserting the current route instead of matching text anywhere in the output log.
+def current_screen(raw, rows, cols):
+    stream = raw.decode('utf-8', 'replace')
+    screen = [[' '] * cols for _ in range(rows)]
+    x = y = 0
+    escapes = re.compile(r'\x1b\[(?P<csi>[0-?]*[ -/]*)(?P<cmd>[@-~])|\x1b\][^\x07]*?(?:\x07|\x1b\\)|\x1b.')
+    index = 0
+    while index < len(stream):
+        char = stream[index]
+        index += 1
+        if char == '\x1b':
+            match = escapes.match(stream, index - 1)
+            if not match:
+                continue
+            index = match.end()
+            params, cmd = match.group('csi', 'cmd')
+            if params is None or re.search('[^0-9;]', params):
+                continue
+            values = [int(item or 0) for item in params.split(';')]
+            first = values[0] or 1
+            if cmd in ('H', 'f'):
+                y, x = first - 1, (values[1] or 1) - 1 if len(values) > 1 else 0
+            elif cmd == 'G':
+                x = first - 1
+            elif cmd == 'J' and values[0] in (2, 3):
+                screen = [[' '] * cols for _ in range(rows)]
+            elif cmd == 'K' and 0 <= y < rows:
+                start = 0 if values[0] in (1, 2) else x
+                end = x + 1 if values[0] == 1 else cols
+                screen[y][start:end] = [' '] * max(0, end - start)
+            continue
+        if char == '\r':
+            x = 0
+        elif char == '\n':
+            y += 1
+        elif char >= ' ' and char != '\x7f' and 0 <= y < rows and 0 <= x < cols:
+            if unicodedata.combining(char):
+                if x > 0:
+                    screen[y][x - 1] += char
+                continue
+            width = 2 if unicodedata.east_asian_width(char) in ('F', 'W') else 1
+            screen[y][x] = char
+            if width == 2 and x + 1 < cols:
+                screen[y][x + 1] = ''
+            x += width
+    return '\n'.join(''.join(line) for line in screen)
 
 
 class MockModelServer:
@@ -128,6 +178,7 @@ class MockModelServer:
 class PtyRunner:
     def __init__(self, binary: Path, cwd: Path, data_home: Path, args, extra_env=None, size=(40, 120)):
         self.master, self.slave = pty.openpty()
+        self.size = size
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', *size, 0, 0))
         self.original = termios.tcgetattr(self.slave)
         env = {
@@ -177,6 +228,17 @@ class PtyRunner:
             f'Timed out waiting for {needle!r}; exit={self.proc.poll()}; '
             f'tail={visible_text(bytes(self.captured[since:]))[-600:]!r}'
         )
+
+    def wait_screen(self, needle, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.drain(0.04)
+            screen = current_screen(bytes(self.captured), *self.size)
+            if needle in ''.join(screen.split()):
+                return screen
+            if self.proc.poll() is not None:
+                break
+        raise AssertionError(f'Current frame missing {needle!r}; exit={self.proc.poll()}\n{screen}')
 
     def send(self, data: bytes):
         os.write(self.master, data)
@@ -300,50 +362,68 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         second.close()
     registry = json.loads((c1_home / 'projects/registry.json').read_text())
     first_id = next(row['workspaceId'] for row in registry['projects'] if Path(row['path']) == c1_ws)
+    second_id = next(row['workspaceId'] for row in registry['projects'] if Path(row['path']) == c6_ws)
+
+    def verify_takeover(call):
+        assert call('project.bot.hostConfigure', {'enabled': True})['ok']
+        created = call('project.matter.create', {
+            'workspaceId': second_id, 'operationId': 'pty-host-lease',
+            'brief': {'title': 'Check host handoff', 'goal': 'Test takeover', 'doneMeans': 'Terminal owns lease'},
+        })
+        assert created['ok'], created
+        held = PtyRunner(binary, c6_ws, c1_home, [], extra_env=env, size=(24, 80))
+        try:
+            hosted = held.wait_screen('●Desktop托管')
+            assert 'Ctrl+T' in hosted.splitlines()[1], hosted
+            assert not re.search(r'desktop-[0-9a-f-]{36}', hosted), hosted
+            held.send(b'\x14')  # Ctrl+T, using the existing /takeover request.
+            local = held.wait_screen('●本机执行', timeout=12)
+            assert '当前持有执行权' not in local, local
+            held.send(b'\x03')
+            assert held.wait_exit() == 0
+        finally:
+            held.close()
+
+    matter_core(binary, c1_home, verify_takeover)
     scope, decision_seq = seed_matter(binary, c1_home, first_id, c1_ws)
     matter = PtyRunner(binary, c1_ws, c1_home, [], extra_env={**env, 'COLORTERM': 'truecolor'}, size=(34, 120))
     try:
-        matter.wait_text('·case1-ws')
-        matter.wait_text('工作现场')
-        matter.send(b'Main chat draft')
-        matter.wait_text('Mainchatdraft')
+        matter.wait_screen('·case1-ws')
+        matter.wait_screen('工作现场')
+        matter.send(b'\x1b[200~Main chat draft\x1b[201~')
+        matter.wait_screen('Mainchatdraft')
         matter.send(b'\x1b[14~')  # F4 closes the default dock.
         matter.drain(0.2)
-        since = len(matter.captured)
+        assert all('工作现场' not in row for row in current_screen(bytes(matter.captured), *matter.size).splitlines()[1:4])
         matter.send(b'\x1b[17~')  # F6 opens and focuses the same dock.
-        matter.wait_text('工作现场', since=since)
-        matter.wait_text('⚑需你处理(1)', since=since)
+        matter.wait_screen('⚑需你处理(1)')
         matter.send(b'\x1b[B\x1b[A\r')
-        matter.wait_text('①约定与产物')
-        matter.wait_text('Settingssurviverestart')
-        matter.wait_text('Keepbothfields?')
-        matter.wait_text('到#1·Checkpersistence')
-        since = len(matter.captured)
+        matter.wait_screen('①约定与产物')
+        matter.wait_screen('Settingssurviverestart')
+        matter.wait_screen('Keepbothfields?')
+        matter.wait_screen('发到#1·Checkpersistence')
         matter.send(b'1')
-        matter.wait_text(f'#{decision_seq}你·已决定', since=since)
-        matter.drain(0.15)
+        settled = matter.wait_screen(f'#{decision_seq}你·已决定')
+        assert '快捷决策' not in settled and '⚑ 需你处理 (1)' not in settled
         (output / 'frost-settled.ansi').write_bytes(matter.captured)
         matter.send(b'\tMatter thread only\r')  # Tab focuses the independent composer.
-        matter.wait_text(f'#{decision_seq + 1}你·评论')
+        matter.wait_screen(f'#{decision_seq + 1}你·评论')
         matter.send(b'\t\r')
-        matter.wait_text('›🐱R3implementsettings')
-        matter.wait_text('fromthesavedRun.')
-        since = len(matter.captured)
+        matter.wait_screen('›🐱R3implementsettings')
+        matter.wait_screen('WorkeroutputfromthesavedRun.')
         matter.send(b'c')
-        matter.wait_text('▾', since=since)
-        matter.wait_text('暂无协同记录', since=since)
+        matter.wait_screen('▾协同记录')
+        matter.wait_screen('暂无协同记录')
         matter.send(b'\x1b')
-        matter.drain(0.2)
-        since = len(matter.captured)
+        matter.wait_screen('①约定与产物')
         matter.send(b'\x1b')
-        matter.wait_text('Mainchatdraft', since=since)
+        matter.wait_screen('Mainchatdraft')
         matter.send(b'\x02')  # Ctrl+B
-        matter.wait_text('切换Bot')
+        matter.wait_screen('切换Bot')
         matter.send(b'second\r')
-        matter.wait_text('发给second-frost-bot')
-        since = len(matter.captured)
+        matter.wait_screen('发给second-frost-bot')
         matter.send(b'\x02case1\r')
-        matter.wait_text('Mainchatdraft', since=since)
+        matter.wait_screen('Mainchatdraft')
         matter.send(b'\x03')
         matter.drain(0.2)
         if matter.proc.poll() is None:

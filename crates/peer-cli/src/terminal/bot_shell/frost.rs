@@ -178,7 +178,7 @@ impl BotShellState<'_> {
             }
             FrostEvent::Open(WorkTarget::Group(_)) => {}
             FrostEvent::Run(id) => {
-                self.coordination.select(&self.home, workspace, &id);
+                self.coordination.select_run(&self.home, workspace, &id);
                 self.matter_panel.refresh_detail(&self.host, workspace);
             }
             FrostEvent::LeaveRun => self.coordination.leave(),
