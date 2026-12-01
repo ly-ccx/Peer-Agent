@@ -137,6 +137,7 @@ impl PreparedEffect for UserInput {
                 artifacts: vec![],
                 ended: true,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             }
         }))
@@ -332,6 +333,7 @@ impl PreparedEffect for ParentInput {
                 // The local effect has settled. Episode termination is independent.
                 ended: true,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             }
         }))

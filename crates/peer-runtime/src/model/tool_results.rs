@@ -296,6 +296,9 @@ fn view(result: &Value, name: &Value) -> Result<Value, ModelError> {
             out["resultError"] = e.clone();
         }
     }
+    if result["evidence"]["dispatchOutcome"] == "not_dispatched" {
+        out["dispatchOutcome"] = json!("not_dispatched");
+    }
     Ok(out)
 }
 fn result_object(raw: &str) -> Option<Value> {

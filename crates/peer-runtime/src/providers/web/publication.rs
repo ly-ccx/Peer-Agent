@@ -72,6 +72,7 @@ pub(super) fn save(
             artifacts,
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         },
         Err(code) => {

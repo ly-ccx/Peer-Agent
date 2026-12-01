@@ -155,6 +155,7 @@ impl PreparedEffect for UpdatePlanEffect {
                         artifacts: vec![],
                         ended: true,
                         materialization: None,
+                        input_diagnostic: None,
                         not_dispatched: false,
                     }
                 }

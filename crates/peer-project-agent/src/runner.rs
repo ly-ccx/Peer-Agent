@@ -38,7 +38,9 @@ use crate::{
 use peer_protocol::{UsagePurpose, build_compaction_marker, interactive_result::InteractiveOwner};
 use peer_runtime::{
     CancellationToken, build_compaction_summary_input, build_structural_compaction_summary,
+    capability::CapabilityError,
     compaction_summary_prompts,
+    input_diagnostic::InputDiagnostic,
     model::{
         LiveHistory, ModelDelta, ModelError, ModelTurn, NativeModel, SAME_PROVIDER_RETRY_DELAYS_MS,
         SameProviderRetryPolicy,
@@ -711,6 +713,12 @@ fn format_tool_outcome_output(outcome: &EffectOutcome) -> Value {
     if outcome.status == "success" {
         return outcome.output.clone();
     }
+    if let Some(input) = outcome.input_diagnostic.as_deref() {
+        return json!({
+            "ok": false, "status": outcome.status, "error": input.tool_error(),
+            "dispatchOutcome": "not_dispatched",
+        });
+    }
     if let Some(obj) = outcome.output.as_object()
         && !obj.is_empty()
     {
@@ -731,6 +739,28 @@ fn format_tool_outcome_output(outcome: &EffectOutcome) -> Value {
     })
 }
 
+fn tool_result_record(call: &str, name: &str, time: &str, outcome: &EffectOutcome) -> Value {
+    let mut record = json!({
+        "toolCallId": call,
+        "status": outcome.status,
+        "completedAt": time,
+        "outputPreview": {"summary": outcome.status},
+        "evidence": {
+            "evidenceId": format!("ev-{call}"),
+            "toolCallId": call,
+            "summary": format!("{name} ({})", outcome.status),
+            "artifactRefs": outcome.artifacts,
+        }
+    });
+    if let Some(error) = outcome.tool_error() {
+        record["error"] = error;
+    }
+    if outcome.not_dispatched {
+        record["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+    }
+    record
+}
+
 fn redact_continuity_text(text: &str, max_chars: usize) -> String {
     let stripped = strip_literal_tool_call_blocks(text);
     let trimmed = stripped.trim();
@@ -741,6 +771,30 @@ fn redact_continuity_text(text: &str, max_chars: usize) -> String {
         return "[REDACTED]".to_owned();
     }
     trimmed.chars().take(max_chars).collect()
+}
+
+fn tool_continuity_summary(result: &Value, ok: bool) -> String {
+    let error = result.get("resultError").unwrap_or(&result["error"]);
+    if let Some(code) = error["code"].as_str() {
+        let safe_code = redact_continuity_text(code, 100);
+        // Tool payloads can contain arbitrary provider text. Rebuild the
+        // recognized diagnostics from fixed messages and measured counts.
+        if let Some(input) = InputDiagnostic::from_recorded_error(error) {
+            return redact_continuity_text(
+                &format!("{safe_code} ({}): {}", input.reason_code(), input.message()),
+                200,
+            );
+        }
+        if let Some(message) = CapabilityError::failure_message_for(code) {
+            return redact_continuity_text(&format!("{safe_code}: {message}"), 200);
+        }
+        return safe_code;
+    }
+    let raw = error
+        .as_str()
+        .or_else(|| result["status"].as_str())
+        .unwrap_or(if ok { "ok" } else { "failed" });
+    redact_continuity_text(raw, 200)
 }
 
 fn is_safe_turn_trace_id(turn_id: &str) -> bool {
@@ -1020,14 +1074,10 @@ fn read_retry_continuity_in(
                 continue;
             }
             let ok = tc["result"]["ok"] == true;
-            let raw_summary = tc["result"]["error"]
-                .as_str()
-                .or_else(|| tc["result"]["status"].as_str())
-                .unwrap_or(if ok { "ok" } else { "failed" });
             completed_tools.push(json!({
                 "name": name,
                 "ok": ok,
-                "summary": redact_continuity_text(raw_summary, 200),
+                "summary": tool_continuity_summary(&tc["result"], ok),
             }));
         }
     }
@@ -3551,18 +3601,8 @@ impl ProjectAgentRunner {
                     "scope": cap_id,
                     "decidedAt": completed_at,
                 });
-                let result_record = json!({
-                    "toolCallId": call_id,
-                    "status": outcome.status,
-                    "completedAt": completed_at,
-                    "outputPreview": {"summary": outcome.status},
-                    "evidence": {
-                        "evidenceId": format!("ev-{call_id}"),
-                        "toolCallId": call_id,
-                        "summary": format!("{} ({})", call.name, outcome.status),
-                        "artifactRefs": outcome.artifacts,
-                    }
-                });
+                let result_record =
+                    tool_result_record(&call_id, &call.name, &completed_at, &outcome);
                 let _ = evidence_store.register(
                     &HostToolEvidence {
                         conversation_id: opts.conversation_id,
@@ -4210,14 +4250,10 @@ impl ProjectAgentRunner {
                     }
                     let ok = tc["result"]["ok"] != false
                         && tc["result"].get("error").is_none_or(Value::is_null);
-                    let raw_summary = tc["result"]["error"]
-                        .as_str()
-                        .or_else(|| tc["result"]["status"].as_str())
-                        .unwrap_or(if ok { "ok" } else { "failed" });
                     completed_tools_summary.push(json!({
                         "name": name,
                         "ok": ok,
-                        "summary": redact_continuity_text(raw_summary, 200),
+                        "summary": tool_continuity_summary(&tc["result"], ok),
                     }));
                 }
             }
@@ -4619,6 +4655,7 @@ mod tests {
             artifacts: vec![],
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         };
         assert_eq!(
@@ -4845,12 +4882,39 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws_id = "ws-trace";
         let turn_id = "turn-offload-1";
+        let diagnostic = InputDiagnostic::from_recorded_error(&json!({
+            "code":"invalid_command","reasonCode":"command_too_large","field":"command",
+            "observedBytes":16385,"limitBytes":16384,
+        }))
+        .unwrap();
+        let rejected = EffectOutcome::invalid_input(diagnostic);
+        let record = tool_result_record(
+            "call-rejected",
+            "bash",
+            "2026-11-22T00:00:00.000Z",
+            &rejected,
+        );
+        assert_eq!(record["error"], diagnostic.tool_error());
+        assert_eq!(record["evidence"]["dispatchOutcome"], "not_dispatched");
+        let ordinary = tool_result_record(
+            "call-failed",
+            "read_file",
+            "2026-11-22T00:00:00.000Z",
+            &EffectOutcome::failed("file_unavailable"),
+        );
+        assert_eq!(ordinary["error"]["code"], "file_unavailable");
+        let mut rejected_preview = format_tool_outcome_output(&rejected);
+        rejected_preview["error"]["message"] = json!("fixture-secret from original result");
         let rounds = vec![json!({
             "text": "Checking workspace layout",
             "toolCalls": [{
                 "name": "list_files",
                 "input": { "path": "." },
                 "result": { "ok": true, "entries": ["README.md"] }
+            }, {
+                "name": "bash",
+                "input": { "inputOmitted":true },
+                "result": rejected_preview,
             }]
         })];
         let updates = vec![json!({ "text": "Checking workspace layout" })];
@@ -4911,8 +4975,17 @@ mod tests {
         assert_eq!(continuity["previousTurnId"], turn_id);
         assert_eq!(continuity["partialReply"], "Checking workspace layout");
         let tools = continuity["completedTools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"], "list_files");
+        assert_eq!(tools[1]["ok"], false);
+        let summary = tools[1]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("invalid_command") && summary.contains("16385 trimmed UTF-8 bytes")
+        );
+        assert!(summary.contains("16384 bytes") && summary.contains("batches"));
+        assert!(summary.contains("command_too_large") && summary.contains("temporary script"));
+        assert!(summary.chars().count() <= 200);
+        assert!(!summary.contains("fixture-secret"));
     }
 
     #[test]

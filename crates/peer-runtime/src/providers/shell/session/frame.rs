@@ -1,6 +1,10 @@
 //! Bounded byte fences on both output streams and a separate control packet.
 use super::{CONTROL, ERROR_FENCE, OUTPUT_FENCE};
-use crate::providers::shell::CapturedStream;
+use crate::{
+    capability::CapabilityError,
+    input_diagnostic::{PrepareError, shell::validate_command},
+    providers::shell::CapturedStream,
+};
 use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt};
 
@@ -10,12 +14,11 @@ pub(super) struct CommandFrame {
 }
 
 impl CommandFrame {
-    pub(super) fn new(command: &str, out: &Path, err: &Path) -> Result<Self, &'static str> {
-        if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
-            return Err("invalid_command");
-        }
-        let out = quote(out.to_str().ok_or("shell_session_output_path_invalid")?);
-        let err = quote(err.to_str().ok_or("shell_session_output_path_invalid")?);
+    pub(super) fn new(command: &str, out: &Path, err: &Path) -> Result<Self, PrepareError> {
+        let command = validate_command(command)?;
+        let invalid_path = CapabilityError("shell_session_output_path_invalid");
+        let out = quote(out.to_str().ok_or(invalid_path)?);
+        let err = quote(err.to_str().ok_or(invalid_path)?);
         let isolated = needs_subshell_isolation(command);
         Ok(Self::encode(
             &format!("command eval {}", quote(command)),
@@ -260,4 +263,28 @@ pub(super) async fn exit_code(
         .ok()
         .and_then(|value| value.parse().ok())
         .ok_or("shell_session_control_invalid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_frame_enforces_the_provider_validation_rules() {
+        let output = Path::new("out");
+        let error = Path::new("err");
+        let border = format!(" {}a\n", "中".repeat(5_461));
+        assert!(CommandFrame::new(&border, output, error).is_ok());
+        assert!(CommandFrame::new(r"echo \0", output, error).is_ok());
+        for rejected in [
+            " \n".to_owned(),
+            "echo\0hidden".to_owned(),
+            "x".repeat(16_385),
+        ] {
+            let input = validate_command(&rejected).unwrap_err();
+            let frame = CommandFrame::new(&rejected, output, error).err().unwrap();
+            assert_eq!(frame.error.0, "invalid_command");
+            assert_eq!(frame.input, Some(input));
+        }
+    }
 }

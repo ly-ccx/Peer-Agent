@@ -75,6 +75,30 @@ test('shell classifier preserves allow, ask, deny, and allows cwd outside worksp
   assert.ok(outside.cwd.endsWith(`${path.sep}outside`) || outside.cwd.endsWith('/outside'));
 });
 
+test('shell provider explains missing, non-string, and blank command without approval', async (t) => {
+  const provider = createProvider(t, {
+    workspaceRoot: path.resolve('/workspace'),
+    requestApproval() {
+      assert.fail('Invalid input must not reach approval');
+    },
+  });
+  for (const [input, reasonCode, explanation] of [
+    [{}, 'command_missing', /required/],
+    [{ command: ['fixture-sensitive-value'] }, 'command_not_string', /must be a string/],
+    [{ command: ' \t\n' }, 'command_blank', /blank after trimming/],
+  ] as const) {
+    const call = request('validate');
+    const result = await provider.execute({ ...call, input }, context());
+    assert.equal(result.status, 'failed');
+    assert.equal(result.permissionGrant?.decision, 'deny');
+    assert.equal(result.error?.code, 'invalid_command');
+    assert.deepEqual(result.error?.details, { reasonCode, field: 'command' });
+    assert.match(result.error?.message ?? '', explanation);
+    assert.equal(result.error?.recoverable, true);
+    assert.doesNotMatch(JSON.stringify(result), /fixture-sensitive-value/);
+  }
+});
+
 test('shell provider auto-allows read-only commands and records Evidence', async (t) => {
   const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), 'peer-runtime-node-shell-'));
   t.after(() => import('node:fs/promises').then(({ rm }) => rm(workspaceRoot, { recursive: true, force: true })));

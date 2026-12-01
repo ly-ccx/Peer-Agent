@@ -8,6 +8,7 @@ mod tests;
 
 use super::{group_absent, terminate};
 use crate::CancellationToken;
+use crate::input_diagnostic::InputDiagnostic;
 use output::{CommandPipes, OutputCapture};
 pub(super) use output::{OutputStatus, SessionOutput};
 use std::{
@@ -51,6 +52,7 @@ pub(super) struct Exit {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ExchangeError {
     pub(super) code: &'static str,
+    pub(super) input_diagnostic: Option<InputDiagnostic>,
     // A partial pipe write might already have submitted a command.
     pub(super) may_have_dispatched: bool,
 }
@@ -139,6 +141,7 @@ impl ShellSession {
     ) -> Result<Exit, ExchangeError> {
         let before_write = |code| ExchangeError {
             code,
+            input_diagnostic: None,
             may_have_dispatched: false,
         };
         if !self.ready {
@@ -155,7 +158,13 @@ impl ShellSession {
         let pipes =
             CommandPipes::new().map_err(|_| before_write("shell_session_output_unavailable"))?;
         let (stdout, stderr) = pipes.paths();
-        let frame = frame::CommandFrame::new(call.command, stdout, stderr).map_err(before_write)?;
+        let frame = frame::CommandFrame::new(call.command, stdout, stderr).map_err(|error| {
+            ExchangeError {
+                code: error.error.0,
+                input_diagnostic: error.input,
+                may_have_dispatched: false,
+            }
+        })?;
         let deadline = tokio::time::Instant::now() + ADMISSION_LIMIT;
         let admitted_cwd = if call.change_cwd && original != call.cwd {
             let change = frame::CommandFrame::change_directory(call.cwd).map_err(before_write)?;
@@ -211,6 +220,7 @@ impl ShellSession {
         capture.finish(result.is_ok());
         result.map_err(|code| ExchangeError {
             code,
+            input_diagnostic: None,
             may_have_dispatched: true,
         })
     }

@@ -4,6 +4,7 @@ use super::*;
 use crate::turn_loop::TurnHost;
 use crate::{
     capability::ProviderPermission,
+    input_diagnostic::{InputDiagnostic, PrepareError},
     providers::{EffectOutcome, interaction},
     tool_result_content::{ArchivePolicy, archive},
     turn_loop::ToolStep,
@@ -11,6 +12,39 @@ use crate::{
 use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool};
 use peer_store::{EvidenceIndexStore, HostToolEvidence};
 use sha2::{Digest, Sha256};
+
+struct UnpreparedRejection<'a> {
+    code: &'static str,
+    risk_error: Option<&'static str>,
+    message: Option<&'a str>,
+    input: Option<InputDiagnostic>,
+}
+
+impl UnpreparedRejection<'_> {
+    fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            risk_error: None,
+            message: None,
+            input: None,
+        }
+    }
+
+    fn invalid_input(input: InputDiagnostic) -> Self {
+        Self {
+            input: Some(input),
+            ..Self::new(input.code)
+        }
+    }
+
+    fn tool_error(&self) -> Value {
+        self.input.map_or_else(
+            || json!({"code":self.code,"message":self.message.unwrap_or(self.code),"recoverable":true}),
+            InputDiagnostic::tool_error,
+        )
+    }
+}
+
 impl Host<'_> {
     pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
         self.check_delegated_action_gate()?;
@@ -62,13 +96,11 @@ impl Host<'_> {
                     &call.name,
                     coordination.as_deref().unwrap_or("local.unprojected"),
                     json!({}),
-                    crate::parent_coordination::SENSITIVE,
-                    None,
-                    None,
+                    UnpreparedRejection::new(crate::parent_coordination::SENSITIVE),
                 )
                 .await;
         }
-        let effect = match self.providers.prepare(
+        let effect = match self.providers.prepare_with_diagnostic(
             projection,
             &call.name,
             call.arguments.clone(),
@@ -76,20 +108,9 @@ impl Host<'_> {
             &self.home,
         ) {
             Ok(effect) => effect,
-            Err(HostError(crate::providers::INVALID_TIMEOUT)) => {
-                return self
-                    .deny_unprepared_tool(
-                        &call.name,
-                        "local.shell.exec",
-                        call.arguments,
-                        crate::providers::INVALID_TIMEOUT,
-                        None,
-                        Some(crate::providers::TIMEOUT_DETAIL),
-                    )
-                    .await;
-            }
-            Err(HostError(risk_error @ ("privileged_command" | "destructive_command")))
+            Err(error)
                 if raw_args_for_automation.is_some()
+                    && matches!(error.error.0, "privileged_command" | "destructive_command")
                     && self.projection.capability(&call.name) == Some("local.shell.exec") =>
             {
                 return self
@@ -97,43 +118,46 @@ impl Host<'_> {
                         &call.name,
                         "local.shell.exec",
                         raw_args_for_automation.expect("checked raw_args_for_automation"),
-                        "automation_high_risk_blocked",
-                        Some(risk_error),
-                        None,
+                        UnpreparedRejection {
+                            risk_error: Some(error.error.0),
+                            ..UnpreparedRejection::new("automation_high_risk_blocked")
+                        },
                     )
                     .await;
             }
-            Err(HostError(reason)) if coordination.is_some() => {
+            Err(error) if coordination.is_some() => {
+                let rejection = error.input.map_or_else(
+                    || UnpreparedRejection::new(error.error.0),
+                    UnpreparedRejection::invalid_input,
+                );
                 return self
                     .deny_unprepared_tool(
                         &call.name,
                         coordination.as_deref().unwrap(),
                         json!({}),
-                        reason,
-                        None,
-                        None,
+                        rejection,
                     )
                     .await;
             }
-            Err(HostError("tool_arguments_invalid"))
-                if delegated_args.is_some()
-                    && let Some(capability) = projection.capability(&call.name) =>
-            {
-                let args = delegated_args.expect("checked delegated_args");
-                let capability = capability.to_owned();
+            Err(PrepareError {
+                input: Some(input), ..
+            }) => {
+                let capability = projection
+                    .capability(&call.name)
+                    .ok_or(HostError("tool_not_projected"))?
+                    .to_owned();
                 return self
                     .deny_unprepared_tool(
                         &call.name,
                         &capability,
-                        args,
-                        "tool_arguments_invalid",
-                        None,
-                        None,
+                        input.arguments_preview(),
+                        UnpreparedRejection::invalid_input(input),
                     )
                     .await;
             }
-            Err(HostError("tool_not_projected"))
-                if delegated_args.is_some()
+            Err(error)
+                if error.error.0 == "tool_not_projected"
+                    && delegated_args.is_some()
                     && !call.name.trim().is_empty()
                     && call.name.len() <= 200 =>
             {
@@ -147,23 +171,27 @@ impl Host<'_> {
                         &call.name,
                         &capability,
                         args,
-                        "tool_not_projected",
-                        None,
-                        unprojected_detail.as_deref(),
+                        UnpreparedRejection {
+                            message: unprojected_detail.as_deref(),
+                            ..UnpreparedRejection::new("tool_not_projected")
+                        },
                     )
                     .await;
             }
-            Err(HostError(
-                argument_error @ ("tool_arguments_invalid"
-                | "invalid_line_range"
-                | "invalid_path"
-                | "file_parent_unavailable"
-                | "artifact_invalid"
-                | "git_query_invalid_input"
-                | "git_query_path_limit"),
-            )) if verification_args.is_some()
-                && let Some(capability) = projection.capability(&call.name) =>
+            Err(error)
+                if verification_args.is_some()
+                    && matches!(
+                        error.error.0,
+                        "invalid_line_range"
+                            | "invalid_path"
+                            | "file_parent_unavailable"
+                            | "artifact_invalid"
+                            | "git_query_invalid_input"
+                            | "git_query_path_limit"
+                    )
+                    && let Some(capability) = projection.capability(&call.name) =>
             {
+                let argument_error = error.error.0;
                 let args = verification_args.expect("checked verification_args");
                 let capability = capability.to_owned();
                 let detail = (argument_error == "invalid_line_range").then_some(
@@ -174,13 +202,14 @@ impl Host<'_> {
                         &call.name,
                         &capability,
                         args,
-                        argument_error,
-                        None,
-                        detail,
+                        UnpreparedRejection {
+                            message: detail,
+                            ..UnpreparedRejection::new(argument_error)
+                        },
                     )
                     .await;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.error),
         };
         let capability = projection
             .capability(&call.name)
@@ -336,6 +365,7 @@ impl Host<'_> {
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: true,
                 },
                 None,
@@ -397,8 +427,8 @@ impl Host<'_> {
             result["evidence"]["shellSession"] = binding;
             result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         }
-        if let Some(error) = outcome.error {
-            result["error"] = json!({"code":error,"message":error,"recoverable":true});
+        if let Some(error) = outcome.tool_error() {
+            result["error"] = error;
         }
         let mut hook_interrupted = None;
         let mut hook_unproven = None;
@@ -658,6 +688,8 @@ impl Host<'_> {
         args: &Value,
         declared_scopes: Vec<Value>,
     ) -> Result<(String, String, String), HostError> {
+        let args_digest = peer_protocol::approval_args_digest(args)
+            .map_err(|_| HostError("permission_arguments_invalid"))?;
         let call_id = format!("call-{}", uuid::Uuid::new_v4());
         let dispatch = format!("dispatch-{}", uuid::Uuid::new_v4());
         let started_at_ms = crate::capability::milliseconds(&now()).unwrap_or(0);
@@ -716,8 +748,7 @@ impl Host<'_> {
                 dispatch_id: dispatch.clone(),
                 message_id: message_id.clone(),
                 capability_id: capability.to_owned(),
-                args_digest: peer_protocol::approval_args_digest(args)
-                    .map_err(|_| HostError("permission_arguments_invalid"))?,
+                args_digest,
                 phase: ConversationDispatchPhase::Prepared,
                 declared_scopes,
                 native_process: None,
@@ -740,12 +771,9 @@ impl Host<'_> {
         tool_name: &str,
         capability: &str,
         args: Value,
-        reason: &'static str,
-        risk_error: Option<&'static str>,
-        detail_message: Option<&str>,
+        rejection: UnpreparedRejection<'_>,
     ) -> Result<ToolStep, HostError> {
-        let _args_digest = peer_protocol::approval_args_digest(&args)
-            .map_err(|_| HostError("permission_arguments_invalid"))?;
+        let reason = rejection.code;
         let (call_id, _dispatch, message_id) = self
             .prepare_tool_intent(tool_name, capability, &args, vec![])
             .await?;
@@ -762,7 +790,7 @@ impl Host<'_> {
                 "policyRevision": self.access.policy_revision(&self.identity.stream_id, revision)?,
             },
         });
-        if let Some(risk_error) = risk_error {
+        if let Some(risk_error) = rejection.risk_error {
             grant_facts["metadata"]["shellRiskError"] = json!(risk_error);
         }
         let result = json!({
@@ -774,11 +802,7 @@ impl Host<'_> {
             } else { json!({}) },
             "outputPreview": { "kind": "json" },
             "completedAt": now(),
-            "error": {
-                "code": reason,
-                "message": detail_message.unwrap_or(reason),
-                "recoverable": true,
-            },
+            "error": rejection.tool_error(),
             "evidence": {
                 "evidenceId": format!("evidence-{}", uuid::Uuid::new_v4()),
                 "toolCallId": call_id,
@@ -829,6 +853,9 @@ impl Host<'_> {
         if self.owned.is_cancelled() || self.external.is_cancelled() {
             return Err(HostError("CANCELLED"));
         }
-        Ok(ToolStep::Continue(call_id))
+        Ok(match rejection.input {
+            Some(input) => ToolStep::RejectedInput(call_id, input),
+            None => ToolStep::Continue(call_id),
+        })
     }
 }
