@@ -3,6 +3,7 @@
 use crate::{
     CancellationToken,
     capability::{CapabilityError as HostError, ProviderPermission, ShellRisk as HostShellRisk},
+    input_diagnostic::{InputDiagnostic, PrepareError},
 };
 use peer_protocol::ExecutionResourceScope;
 use serde_json::{Value, json};
@@ -30,8 +31,7 @@ pub(crate) use crate::recorder::group_absent;
 #[cfg(windows)]
 pub(crate) use shell::windows_shell_command;
 pub(crate) use shell::{
-    INVALID_TIMEOUT, TIMEOUT_DETAIL, background_start_fields, restore_background_start_fields,
-    shell_stop_outcome,
+    background_start_fields, restore_background_start_fields, shell_stop_outcome,
 };
 pub(crate) mod interaction;
 mod shell_risk;
@@ -41,6 +41,7 @@ pub struct EffectOutcome {
     pub status: &'static str,
     pub output: Value,
     pub error: Option<&'static str>,
+    pub input_diagnostic: Option<Box<InputDiagnostic>>,
     pub artifacts: Vec<String>,
     pub ended: bool,
     pub materialization: Option<peer_store::ResourceIdentity>,
@@ -49,6 +50,21 @@ pub struct EffectOutcome {
     pub not_dispatched: bool,
 }
 impl EffectOutcome {
+    pub fn invalid_input(diagnostic: InputDiagnostic) -> Self {
+        let mut outcome = Self::not_dispatched(diagnostic.code);
+        outcome.input_diagnostic = Some(Box::new(diagnostic));
+        outcome
+    }
+
+    pub fn tool_error(&self) -> Option<Value> {
+        self.error.map(|code| {
+            self.input_diagnostic.as_deref().copied().map_or_else(
+                || json!({"code":code,"message":HostError::failure_message_for(code).unwrap_or(code),"recoverable":true}),
+                InputDiagnostic::tool_error,
+            )
+        })
+    }
+
     pub fn not_dispatched(code: &'static str) -> Self {
         let mut result = Self::failed(code);
         result.not_dispatched = true;
@@ -65,6 +81,7 @@ impl EffectOutcome {
             artifacts: vec![],
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         }
     }
@@ -160,6 +177,17 @@ pub trait CapabilityProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError>;
+
+    fn prepare_with_diagnostic(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
+        self.prepare(capability, args, workspace, home)
+            .map_err(Into::into)
+    }
 }
 pub struct ProjectedTool {
     pub alias: String,
@@ -304,6 +332,18 @@ impl ProviderRegistry {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        self.prepare_with_diagnostic(projection, alias, args, workspace, home)
+            .map_err(|err| err.error)
+    }
+
+    pub fn prepare_with_diagnostic(
+        &mut self,
+        projection: &RuntimeProjection,
+        alias: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         let tool = projection
             .tools
             .iter()
@@ -313,7 +353,8 @@ impl ProviderRegistry {
             .providers
             .get_mut(tool.provider)
             .ok_or(HostError("tool_not_projected"))?;
-        let mut effect = provider.prepare(&tool.capability, args, workspace, home)?;
+        let mut effect =
+            provider.prepare_with_diagnostic(&tool.capability, args, workspace, home)?;
         effect.projection(&projection.id);
         Ok(effect)
     }

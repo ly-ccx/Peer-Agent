@@ -261,6 +261,8 @@ pub struct ConversationOutcome {
     pub usage: UsageSnapshot,
     pub lifetime_usage: Option<Value>,
     pub error: Option<&'static str>,
+    pub failure_detail: Option<String>,
+    pub exhausted_after_input_rejection: bool,
     /// Runtime-only provider diagnosis for the terminal inference failure.
     pub model_error: Option<ModelError>,
     pub goal: Option<Value>,
@@ -1287,6 +1289,8 @@ impl NativeConversationRuntime {
                     cleanup.close_unstarted(&store, &now())?;
                     return Ok(ConversationOutcome {
                         model_error: None,
+                        failure_detail: None,
+                        exhausted_after_input_rejection: false,
                         session_id: conversation,
                         content: String::new(),
                         turns: 0,
@@ -1446,6 +1450,21 @@ impl NativeConversationRuntime {
             .unwrap_or_default();
         let stop_reason = result.as_ref().ok().map(|r| r.stop.as_str());
         let error_code = error.map(|e| e.0);
+        let exhausted_input_detail = (error_code == Some("agent_loop_exhausted"))
+            .then(|| result.as_ref().ok()?.exhausted_input_detail())
+            .flatten();
+        let exhausted_after_input_rejection = exhausted_input_detail.is_some();
+        let failure_detail = result
+            .as_ref()
+            .err()
+            .filter(|err| Some(err.code()) == error_code)
+            .and_then(TurnError::failure_detail)
+            .or(exhausted_input_detail)
+            .or_else(|| {
+                error
+                    .and_then(HostError::failure_message)
+                    .map(str::to_owned)
+            });
         let (parent_question, model_error) = match result {
             Ok(out) => (
                 match out.stop {
@@ -1476,6 +1495,8 @@ impl NativeConversationRuntime {
             usage: host.usage.snapshot(),
             lifetime_usage: cleanup.ok().flatten(),
             error: error_code,
+            failure_detail,
+            exhausted_after_input_rejection,
             model_error,
             goal: goal.ok().flatten().filter(|_| error.is_none()),
             context_accounting: None,
@@ -1665,6 +1686,8 @@ impl NativeConversationRuntime {
                     cleanup.close_unstarted(&store, &now())?;
                     return Ok(ConversationOutcome {
                         model_error: None,
+                        failure_detail: None,
+                        exhausted_after_input_rejection: false,
                         session_id: conversation,
                         content: String::new(),
                         turns: 0,
@@ -1852,7 +1875,11 @@ impl NativeConversationRuntime {
                 .map(|_| "agent_loop_exhausted")
         });
 
-        host.finalize_prepared_assistant(err_code);
+        let failure_detail = result.as_ref().map_or_else(
+            TurnError::failure_detail,
+            crate::turn_loop::LoopOutcome::exhausted_input_detail,
+        );
+        host.finalize_prepared_assistant(err_code, failure_detail.as_deref());
 
         if err_code.is_none()
             && result
@@ -1894,6 +1921,15 @@ impl NativeConversationRuntime {
             None
         };
         let error = final_error.map(|e| e.0);
+        let exhausted_after_input_rejection = error == Some("agent_loop_exhausted")
+            && result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.input_rejection.is_some());
+        let failure_detail = failure_detail.filter(|_| err_code == error).or_else(|| {
+            final_error
+                .and_then(HostError::failure_message)
+                .map(str::to_owned)
+        });
         let model_error = result
             .err()
             .and_then(TurnError::into_inference)
@@ -1905,6 +1941,8 @@ impl NativeConversationRuntime {
             usage: host.usage.snapshot(),
             lifetime_usage: cleanup.ok().flatten(),
             error,
+            failure_detail,
+            exhausted_after_input_rejection,
             model_error,
             goal: None,
             context_accounting,
@@ -2178,7 +2216,11 @@ impl NativeConversationRuntime {
             .advance_goal(&goal_store, &lease, options.max_turns)
             .await;
 
-        host.finalize_prepared_assistant(run_result.as_ref().err().map(|e| e.0));
+        let failure = run_result.as_ref().err();
+        host.finalize_prepared_assistant(
+            failure.map(|e| e.0),
+            failure.and_then(|e| e.failure_message()),
+        );
 
         if run_result.is_ok()
             && host.turns > 0
@@ -2333,7 +2375,11 @@ struct CognitionSource {
     content_revision: u64,
 }
 impl Host<'_> {
-    pub(super) fn finalize_prepared_assistant(&mut self, err_code: Option<&str>) {
+    pub(super) fn finalize_prepared_assistant(
+        &mut self,
+        err_code: Option<&str>,
+        failure_detail: Option<&str>,
+    ) {
         let Some(mut pa) = self.prepared_assistant.take() else {
             return;
         };
@@ -2353,7 +2399,7 @@ impl Host<'_> {
                         "toolCallId": tc_id,
                         "status": status,
                         "output": {},
-                        "error": { "code": code, "message": code, "recoverable": true },
+                        "error": { "code": code, "message": failure_detail.unwrap_or(code), "recoverable": true },
                         "completedAt": now(),
                     });
                 } else {

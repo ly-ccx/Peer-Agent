@@ -180,6 +180,7 @@ fn goal_mutation(
                 artifacts: vec![],
                 ended: true,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             },
             Ok(Err(GoalError::Store(StoreError::CommitUncertain))) | Err(_) => {
@@ -255,6 +256,7 @@ impl PreparedEffect for ReadGoal {
                         artifacts: vec![],
                         ended: true,
                         materialization: None,
+                        input_diagnostic: None,
                         not_dispatched: false,
                     }
                 }

@@ -3,6 +3,7 @@ use super::hook_message::HookMessage;
 use super::hooks::{HookResults, SelectedHooks, WorkHookCall, run_hooks};
 use super::*;
 use crate::cognition::ContextPipeline;
+use crate::input_diagnostic::{InputDiagnostic, PrepareError};
 use crate::model::{ModelContinuation, ModelToolCall, ModelTurn};
 use crate::session_host::cognition_host::GoalRequestFrame;
 use crate::turn_loop::{ToolStep, TurnError, TurnHost};
@@ -26,12 +27,12 @@ pub(super) struct GoalTurnHost<'a, 'f> {
     pub system: Option<Value>,
 }
 impl GoalTurnHost<'_, '_> {
-    fn reject_invalid_timeout(
+    fn reject_invalid_input(
         &mut self,
         call: &ModelToolCall,
         capability: &str,
+        input: InputDiagnostic,
     ) -> Result<ToolStep, HostError> {
-        use crate::providers::{INVALID_TIMEOUT, TIMEOUT_DETAIL};
         use crate::session_host::tool_authorization::ToolAuthorization;
 
         let frame = self.frame;
@@ -50,7 +51,7 @@ impl GoalTurnHost<'_, '_> {
             },
             &at,
         )?;
-        let grant = ToolAuthorization::not_dispatched(HostError(INVALID_TIMEOUT))
+        let grant = ToolAuthorization::not_dispatched(HostError(input.code))
             .denied_facts(&call_id, capability);
         let result = json!({
             "toolCallId": call_id,
@@ -59,11 +60,11 @@ impl GoalTurnHost<'_, '_> {
             "output": {},
             "outputPreview": {"kind": "json"},
             "completedAt": at,
-            "error": {"code": INVALID_TIMEOUT, "message": TIMEOUT_DETAIL, "recoverable": true},
+            "error": input.tool_error(),
             "evidence": {
                 "evidenceId": format!("evidence-{}", uuid::Uuid::new_v4()),
                 "toolCallId": call_id,
-                "summary": format!("{}: invalid timeout", call.name),
+                "summary": format!("{}: invalid arguments", call.name),
                 "artifactRefs": [],
                 "dispatchOutcome": "not_dispatched",
             },
@@ -71,7 +72,7 @@ impl GoalTurnHost<'_, '_> {
         self.host.append_episode_message(conversation, &json!({
             "id": uuid::Uuid::new_v4().to_string(), "role": "assistant", "content": "",
             "createdAt": at, "streamId": self.stream,
-            "segments": [{"type": "tool-call", "tool": call.name, "toolCallId": call_id, "args": call.arguments, "result": result}],
+            "segments": [{"type": "tool-call", "tool": call.name, "toolCallId": call_id, "args": input.arguments_preview(), "result": result}],
             "permissionGrants": [&grant],
         }))?;
         EvidenceIndexStore::new(&self.host.home).register(
@@ -90,7 +91,7 @@ impl GoalTurnHost<'_, '_> {
         frame
             .budget
             .settle(self.host, &call_id, &dispatch, &result, &now())?;
-        Ok(ToolStep::Continue(call_id))
+        Ok(ToolStep::RejectedInput(call_id, input))
     }
 }
 
@@ -168,7 +169,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             .capability(&call.name)
             .ok_or(HostError("tool_not_projected"))?
             .to_owned();
-        let effect = match providers.prepare(
+        let effect = match providers.prepare_with_diagnostic(
             projection,
             &call.name,
             call.arguments.clone(),
@@ -176,10 +177,12 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             &host.home,
         ) {
             Ok(effect) => effect,
-            Err(HostError(crate::providers::INVALID_TIMEOUT)) => {
-                return self.reject_invalid_timeout(&call, &capability);
+            Err(PrepareError {
+                input: Some(input), ..
+            }) => {
+                return self.reject_invalid_input(&call, &capability, input);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.error),
         };
         let call_id = format!("call-{}", uuid::Uuid::new_v4());
         let args = effect.args().clone();
@@ -368,6 +371,7 @@ impl TurnHost for GoalTurnHost<'_, '_> {
                 artifacts: vec![],
                 ended: true,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: true,
             }
         };
@@ -429,8 +433,8 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             result["evidence"]["shellSession"] = binding;
             result["evidence"]["permissionGrantId"] = grant_facts["grantId"].clone();
         }
-        if let Some(error) = outcome.error {
-            result["error"] = json!({"code":error,"message":error,"recoverable":true})
+        if let Some(error) = outcome.tool_error() {
+            result["error"] = error;
         }
         let all_grants = std::iter::once(grant_facts.clone())
             .chain(additional)

@@ -27,6 +27,7 @@ pub struct EpisodeOutcome {
     pub usage: UsageSnapshot,
     pub lifetime_usage: Option<Value>,
     pub context_accounting: Value,
+    pub failure_detail: Option<String>,
 }
 pub(crate) use crate::capability::now;
 pub(super) mod hook_message;
@@ -371,6 +372,7 @@ impl NativeSessionHost {
         context_pipeline.finish(&self.home)?;
         Ok(EpisodeOutcome {
             status: outcome.stop.as_str(),
+            failure_detail: outcome.exhausted_input_detail(),
             content: outcome.content,
             tool_calls: outcome.tool_calls,
             stop,

@@ -75,11 +75,28 @@ function normalizeTimeout(value: unknown, fallback: number, max: number): number
   return Math.max(1, Math.min(max, Math.floor(value as number)));
 }
 
-function requireCommand(input: Record<string, unknown>): string {
-  if (typeof input.command !== 'string' || !input.command.trim()) {
-    throw new Error('invalid_command');
+class CommandInputError extends Error {
+  readonly code = 'invalid_command';
+  readonly reasonCode: 'command_missing' | 'command_not_string' | 'command_blank';
+
+  constructor(reasonCode: CommandInputError['reasonCode'], message: string) {
+    super(message);
+    this.reasonCode = reasonCode;
   }
-  return input.command.trim();
+}
+
+function requireCommand(input: Record<string, unknown>): string {
+  if (!Object.hasOwn(input, 'command')) {
+    throw new CommandInputError('command_missing', '`command` is required. Supply a single non-empty shell command string.');
+  }
+  if (typeof input.command !== 'string') {
+    throw new CommandInputError('command_not_string', '`command` must be a string. Supply a single non-empty shell command string.');
+  }
+  const command = input.command.trim();
+  if (!command) {
+    throw new CommandInputError('command_blank', '`command` is blank after trimming. Supply a single non-empty shell command string.');
+  }
+  return command;
 }
 
 function requireTaskId(input: Record<string, unknown>): string {
@@ -569,14 +586,20 @@ export function createNodeShellProvider(options: NodeShellProviderOptions): Node
           },
         });
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const invalidCommand = error instanceof CommandInputError ? error : undefined;
+        const reason = invalidCommand?.code ?? (error instanceof Error ? error.message : String(error));
         return createNodeToolResult({
           clock,
           call,
           status: reason === 'aborted' ? 'cancelled' : reason === 'permission_policy_changed' ? 'denied' : 'failed',
           summary: `Shell capability failed: ${reason}.`,
           grant: createNodePermissionGrant({ clock, call, decision: 'deny', reason }),
-          error: { code: reason, message: reason, recoverable: true },
+          error: {
+            code: reason,
+            message: invalidCommand?.message ?? reason,
+            recoverable: true,
+            ...(invalidCommand ? { details: { reasonCode: invalidCommand.reasonCode, field: 'command' } } : {}),
+          },
         });
       }
     },

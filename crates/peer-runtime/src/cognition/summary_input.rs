@@ -1,6 +1,7 @@
 //! Request-local facts for summary cognition. Canonical history and the
 //! provider's governed Tool Result views remain the original sources.
 use crate::capability::CapabilityError as HostError;
+use crate::input_diagnostic::InputDiagnostic;
 use peer_protocol::javascript_json_string;
 use serde_json::{Value, json};
 
@@ -221,16 +222,27 @@ fn structural_result(content: &mut Value, limit: usize) -> Result<(), HostError>
         "artifactRefs",
         "evidenceRefs",
         "nativeContentRef",
+        "dispatchOutcome",
     ] {
         if let Some(value) = result.get_mut(key) {
             view[key] = value.take();
         }
     }
-    if let Some(code) = result["resultError"]["code"]
-        .as_str()
-        .or(result["error"]["code"].as_str())
-    {
+    let error = result.get("resultError").or_else(|| result.get("error"));
+    let code = error.and_then(|error| error["code"].as_str().or_else(|| error.as_str()));
+    if let Some(code) = code.filter(|code| {
+        !code.is_empty()
+            && code.len() <= 100
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }) {
         view["errorCode"] = json!(code);
+        if let Some(input) = error.and_then(InputDiagnostic::from_recorded_error) {
+            view["error"] = input.tool_error();
+        } else if let Some(message) = HostError::failure_message_for(code) {
+            view["error"] = json!({"code": code, "message":message});
+        }
     }
     let mut preview = ["preview", "stdoutPreview", "output"]
         .into_iter()
@@ -238,7 +250,7 @@ fn structural_result(content: &mut Value, limit: usize) -> Result<(), HostError>
         .next()
         .map(|value| json!(value))
         .unwrap_or(Value::Null);
-    if !preview.is_null() {
+    if view.get("error").is_none() && !preview.is_null() {
         preview_text(&mut preview, limit, "tool result");
         view["preview"] = preview;
     }
@@ -343,5 +355,40 @@ mod tests {
         assert_eq!(observed["status"], "failed");
         assert_eq!(observed["contentOmitted"], true);
         assert_eq!(observed["evidenceRefs"], result["evidenceRefs"]);
+    }
+
+    #[test]
+    fn structural_handoff_keeps_measured_input_diagnostic_without_free_form_payload() {
+        const SECRET: &str = "fixture-secret /private/path";
+        let result = json!({
+            "status":"denied",
+            "dispatchOutcome":"not_dispatched",
+            "output":SECRET.repeat(100),
+            "error":{
+                "code":"invalid_command","reasonCode":"command_too_large","field":"command",
+                "observedBytes":16385,"limitBytes":16384,"message":SECRET,
+            },
+        });
+        let initial = build(None, vec![
+            json!({"role":"assistant","toolCalls":[{"id":"saved-call","name":"bash","arguments":"{\"inputOmitted\":true}"}]}),
+            json!({"role":"tool","toolCallId":"saved-call","name":"bash","content":result.to_string()}),
+        ]).unwrap();
+        let short = structural_fallback(&initial).unwrap();
+        assert!(!short.contains(SECRET));
+        assert!(short.len() < 1_000);
+        let saved: Value = serde_json::from_str(short.lines().last().unwrap()).unwrap();
+        let observed: Value =
+            serde_json::from_str(saved["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(observed["errorCode"], "invalid_command");
+        assert_eq!(observed["error"]["reasonCode"], "command_too_large");
+        assert_eq!(observed["error"]["observedBytes"], 16_385);
+        assert_eq!(observed["error"]["limitBytes"], 16_384);
+        assert!(
+            observed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("temporary script")
+        );
+        assert_eq!(observed["dispatchOutcome"], "not_dispatched");
     }
 }

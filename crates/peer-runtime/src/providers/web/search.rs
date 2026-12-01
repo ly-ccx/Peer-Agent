@@ -1120,6 +1120,7 @@ async fn execute_with_backends(
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: false,
                 };
             }
@@ -1161,6 +1162,7 @@ async fn execute_with_backends(
             artifacts: vec![],
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         };
     }

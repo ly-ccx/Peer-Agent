@@ -515,6 +515,7 @@ fn failed_publish_outcome(
         artifacts: vec![],
         ended: true,
         materialization: None,
+        input_diagnostic: None,
         not_dispatched: false,
     }
 }
@@ -1024,6 +1025,7 @@ async fn run_publish(
                 artifacts: vec![],
                 ended: true,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             }
         }
@@ -1042,6 +1044,7 @@ async fn run_publish(
             artifacts: vec![],
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         },
     }
@@ -1103,6 +1106,7 @@ fn build_published_outcome(
         artifacts: vec![],
         ended: true,
         materialization: None,
+        input_diagnostic: None,
         not_dispatched: false,
     }
 }
@@ -1132,6 +1136,7 @@ async fn run_inspect(
                 artifacts: vec![],
                 ended: true,
                 materialization: None,
+                input_diagnostic: None,
                 not_dispatched: false,
             };
         }
@@ -1145,6 +1150,7 @@ async fn run_inspect(
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: false,
                 };
             }
@@ -1176,6 +1182,7 @@ async fn run_inspect(
                             artifacts: vec![],
                             ended: true,
                             materialization: None,
+                            input_diagnostic: None,
                             not_dispatched: false,
                         };
                     }
@@ -1203,6 +1210,7 @@ async fn run_inspect(
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: false,
                 };
             }
@@ -1218,6 +1226,7 @@ async fn run_inspect(
                     artifacts: vec![],
                     ended: true,
                     materialization: None,
+                    input_diagnostic: None,
                     not_dispatched: false,
                 };
             }
@@ -1232,6 +1241,7 @@ async fn run_inspect(
             artifacts: vec![],
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         },
         Err(e) => EffectOutcome {
@@ -1241,6 +1251,7 @@ async fn run_inspect(
             artifacts: vec![],
             ended: true,
             materialization: None,
+            input_diagnostic: None,
             not_dispatched: false,
         },
     }

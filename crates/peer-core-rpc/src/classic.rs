@@ -554,7 +554,9 @@ async fn deliver_terminal_outcome(
             let mut payload = json!({
                 "streamId": stream_id,
                 "conversationId": conversation_id,
-                "error": err_code,
+                "error": if outcome.model_error.is_some() { err_code } else {
+                    outcome.failure_detail.as_deref().unwrap_or(err_code)
+                },
                 "streamFailure": { "code": err_code },
                 "usage": usage_json,
             });

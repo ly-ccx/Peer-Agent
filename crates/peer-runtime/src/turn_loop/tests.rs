@@ -11,6 +11,8 @@ struct Host {
     request_cancel: Option<CancellationToken>,
     call_cancel: Option<CancellationToken>,
     call_error: Option<&'static str>,
+    input_rejection: Option<InputDiagnostic>,
+    continued_with_native: bool,
     assistant_error: Option<&'static str>,
     complete_error: Option<&'static str>,
 }
@@ -57,15 +59,20 @@ impl TurnHost for Host {
         if let Some(error) = self.call_error {
             return Err(CapabilityError(error));
         }
-        Ok(ToolStep::Continue(format!("committed:{}", call.name)))
+        let id = format!("committed:{}", call.name);
+        Ok(match self.input_rejection {
+            Some(diagnostic) => ToolStep::RejectedInput(id, diagnostic),
+            None => ToolStep::Continue(id),
+        })
     }
     async fn completed(
         &mut self,
-        _continuation: Option<ModelContinuation>,
+        continuation: Option<ModelContinuation>,
         ids: &[String],
     ) -> Result<(), CapabilityError> {
         self.events.push("completed".into());
         self.completed.push(ids.to_vec());
+        self.continued_with_native = continuation.is_some();
         self.complete_error
             .map_or(Ok(()), |e| Err(CapabilityError(e)))
     }
@@ -125,6 +132,43 @@ async fn an_explicit_cap_stops_after_settlement_without_another_request() {
     assert_eq!(result.content, "partial");
     assert_eq!(result.tool_calls, 1);
     assert_eq!(h.events.last().unwrap(), "completed");
+}
+
+#[tokio::test]
+async fn input_rejection_settles_before_budget_stop_without_replaying_signed_arguments() {
+    use crate::model::wire::Wire;
+    for wire in [Wire::Gemini, Wire::Chat] {
+        let mut first = turn("", &["bash"]);
+        first.continuation = Some(ModelContinuation {
+            binding: "fixture".into(),
+            text: String::new(),
+            wire,
+            blocks: vec![json!({"functionCall":{"args":{"command":"rejected secret"}}})],
+        });
+        let mut host = Host {
+            turns: [Ok(first)].into(),
+            input_rejection: Some(
+                crate::input_diagnostic::shell::validate_command(" ").unwrap_err(),
+            ),
+            ..Host::default()
+        };
+        let result = run(
+            &mut host,
+            Some(1),
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.completed, vec![vec!["committed:bash"]]);
+        assert_eq!(host.continued_with_native, wire == Wire::Chat);
+        assert!(
+            result
+                .exhausted_input_detail()
+                .unwrap()
+                .contains("blank after trimming")
+        );
+    }
 }
 #[tokio::test]
 async fn an_unset_cap_does_not_introduce_a_hidden_sixty_four_turn_limit() {

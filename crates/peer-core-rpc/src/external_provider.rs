@@ -219,6 +219,7 @@ impl PreparedEffect for ExternalRpcEffect {
                         artifacts: vec![],
                         ended: true,
                         materialization: None,
+                        input_diagnostic: None,
                         not_dispatched: false,
                     }
                 }
@@ -278,6 +279,7 @@ fn map_host_result(val: Value) -> EffectOutcome {
         artifacts,
         ended: true,
         materialization: None,
+        input_diagnostic: None,
         not_dispatched: false,
     }
 }

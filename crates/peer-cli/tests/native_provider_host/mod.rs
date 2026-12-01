@@ -2,12 +2,15 @@
 use super::*;
 
 #[test]
-fn invalid_shell_timeout_returns_a_tool_error_without_dispatch_and_allows_retry() {
+fn invalid_shell_parameters_return_tool_errors_without_dispatch_and_allow_retry() {
+    const PRIVATE: &str = "synthetic-secret-that-must-not-be-saved";
+    let overlong = format!("echo never; # {PRIVATE}{}", "x".repeat(16_384));
     let server = Server::new(vec![
         reply_tool(
             "bash",
             json!({"command":"touch should-not-exist","timeoutMs":600_001}),
         ),
+        reply_tool("bash", json!({"command":overlong})),
         reply_tool(
             "bash",
             json!({"command":"printf recovered","timeoutMs":null,"cwd":null}),
@@ -28,8 +31,21 @@ fn invalid_shell_timeout_returns_a_tool_error_without_dispatch_and_allows_retry(
     assert_eq!(result["error"]["recoverable"], true);
     assert_eq!(result["evidence"]["dispatchOutcome"], "not_dispatched");
     assert_eq!(history[1]["permissionGrants"][0]["granted"], false);
+    let oversized = &history[2]["segments"][0];
+    assert_eq!(oversized["args"], json!({"inputOmitted":true}));
     assert_eq!(
-        history[2]["segments"][0]["result"]["output"]["stdout"],
+        oversized["result"]["error"]["reasonCode"],
+        "command_too_large"
+    );
+    assert_eq!(oversized["result"]["error"]["limitBytes"], 16_384);
+    assert_eq!(
+        oversized["result"]["evidence"]["dispatchOutcome"],
+        "not_dispatched"
+    );
+    assert_eq!(history[2]["permissionGrants"][0]["granted"], false);
+    assert!(!json!(&history).to_string().contains(PRIVATE));
+    assert_eq!(
+        history[3]["segments"][0]["result"]["output"]["stdout"],
         "recovered"
     );
     assert!(!f.root.path().join("workspace/should-not-exist").exists());
@@ -40,8 +56,10 @@ fn invalid_shell_timeout_returns_a_tool_error_without_dispatch_and_allows_retry(
             .is_empty()
     );
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(requests[1].to_string().contains("invalid_timeout"));
+    assert!(requests[2].to_string().contains("command_too_large"));
+    assert!(!requests[2].to_string().contains(PRIVATE));
 }
 
 #[test]

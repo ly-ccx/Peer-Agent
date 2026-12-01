@@ -198,6 +198,7 @@ async fn fresh_authority_after_kernel_cwd_transition_blocks_the_user_pipe_write(
         denied,
         Err(ExchangeError {
             code: "permission_policy_changed",
+            input_diagnostic: None,
             may_have_dispatched: false
         })
     );
@@ -208,6 +209,7 @@ async fn fresh_authority_after_kernel_cwd_transition_blocks_the_user_pipe_write(
         stale,
         Err(ExchangeError {
             code: "shell_session_cwd_changed",
+            input_diagnostic: None,
             may_have_dispatched: false
         })
     );
@@ -305,6 +307,7 @@ async fn timeout_and_missing_frame_require_retiring_the_actual_process_group() {
             later,
             Err(ExchangeError {
                 code: "shell_session_closed",
+                input_diagnostic: None,
                 may_have_dispatched: false
             })
         );
@@ -364,6 +367,7 @@ async fn cancellation_after_a_real_pipe_write_preserves_uncertainty_until_owned_
         result,
         Err(ExchangeError {
             code: "CANCELLED",
+            input_diagnostic: None,
             may_have_dispatched: true
         })
     );
