@@ -304,8 +304,11 @@ async fn memory_policy_change_preserves_dispatch_receipt_and_delivers_one_result
     let [child] = sessions.as_slice() else {
         unreachable!()
     };
-    assert_eq!(child.anchor_message_ids, [anchor.clone()]);
-    assert_eq!(tick.promoted_session_ids, [child.session_id.clone()]);
+    assert_eq!(child.anchor_message_ids, std::slice::from_ref(&anchor));
+    assert_eq!(
+        tick.promoted_session_ids,
+        std::slice::from_ref(&child.session_id)
+    );
     assert_eq!(tick.last_turn.unwrap().tool_calls, 1);
     {
         let requests = server.requests.lock().unwrap();
