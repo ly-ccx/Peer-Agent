@@ -227,6 +227,9 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await until(() => page.locator('.bot-work-panel-feedback').innerText(), text => /暂时|不可用/.test(text));
   assert.equal(await page.locator('.bot-work-panel-feedback button').count(), 1);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'work-panel-unavailable.png') });
+  // Finish the work panel visit before measuring the reply drawer's reading position.
+  await page.locator('.bot-work-panel[aria-hidden="false"] .matter-icon-button').click();
+  await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
   await openReplyDetails(page, reply);
   change(initial.sessions);
   await until(() => work.getAttribute('data-status'), value => value === 'running');
