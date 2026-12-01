@@ -134,6 +134,10 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   await quote.press('Enter');
   await page.locator('#bot-msg-rc-message-9500.is-anchored').waitFor();
   await page.getByRole('button', { name: '回到最新消息', exact: true }).click();
+  // Return to Latest pins the tail. Wheel upward as a reader before locating
+  // the older reply, which can stay mounted in the virtual list's overscan.
+  await wheelBotConversation(page, -180);
+  await page.locator('.bot-thread-latest').waitFor({ state: 'visible' });
   await scrollToBotMessage(page, reply);
   await quote.focus();
   await quote.press('Tab');
@@ -155,6 +159,10 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   await page.getByRole('button', { name: '机器人设置', exact: true }).hover();
   await process.evaluate(async node => { await Promise.all(node.getAnimations().map(animation => animation.finished.catch(() => {}))); });
   const normal = await process.evaluate(node => getComputedStyle(node).color);
+  await until(() => process.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  }), Boolean);
   await process.hover();
   await until(() => process.evaluate(node => getComputedStyle(node).color), color => color !== normal);
   await process.press('Enter');
