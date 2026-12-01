@@ -582,6 +582,7 @@ export interface BootstrapPreloadApi {
     relPath?: string,
     documentReference?: import('@peer-agent/protocol').BotDocumentReference,
     comparison?: 'working' | 'staged',
+    previewToken?: string,
   ) => Promise<{
     readonly ok: boolean;
     readonly status:
@@ -594,8 +595,8 @@ export interface BootstrapPreloadApi {
       | 'not_file'
       | 'not_found'
       | 'invalid_path'
-      | 'permission_denied' | 'scope_denied' | 'workspace_unavailable' | 'ambiguous_path' | 'relative_base_required'
-      | 'error';
+      | 'sensitive_path' | 'permission_denied' | 'scope_denied' | 'workspace_unavailable' | 'ambiguous_path' | 'relative_base_required'
+      | 'too_large' | 'binary' | 'source_changed' | 'unsupported_entry' | 'error';
     readonly diffText: string;
     readonly error?: string;
     /**
@@ -674,12 +675,15 @@ export interface BootstrapPreloadApi {
    *   binary（检测到二进制内容，不预览）、invalid_path / error（异常）。
    * - content 为 UTF-8 文本（仅 status=ok 时有内容，其余为空串）；size 为字节数；resolvedFrom 标注跨仓库命中的仓库根。
    */
+  readonly requestDocumentPreview: (request: import('@peer-agent/protocol').DocumentPreviewRequest) =>
+    Promise<import('@peer-agent/protocol').DocumentPreviewAccessResult>;
   readonly readFile: (
     absPath: string,
     workspaceRoot?: string,
     relPath?: string,
     /** Human-clicked Bot references are scoped by the host, never by a renderer root. */
     documentReference?: import('@peer-agent/protocol').BotDocumentReference,
+    previewToken?: string,
   ) => Promise<import('@peer-agent/protocol').LocalDocumentReadResult>;
   /**
    * 按需读取本地图片为 dataUrl，供聊天气泡缩略图/放大预览。
@@ -690,6 +694,7 @@ export interface BootstrapPreloadApi {
     workspaceRoot?: string,
     relPath?: string,
     documentReference?: import('@peer-agent/protocol').BotDocumentReference,
+    previewToken?: string,
   ) => Promise<{
     readonly ok: boolean;
     readonly status:
@@ -700,7 +705,7 @@ export interface BootstrapPreloadApi {
       | 'unsupported_type'
       | 'invalid_path'
       | 'error'
-      | 'permission_denied' | 'scope_denied' | 'ambiguous_path' | 'workspace_unavailable' | 'relative_base_required'
+      | 'sensitive_path' | 'permission_denied' | 'scope_denied' | 'ambiguous_path' | 'workspace_unavailable' | 'relative_base_required'
       | 'version_changed' | 'source_changed' | 'version_unavailable'
       | 'not_git_repo' | 'invalid_ref' | 'revision_unavailable' | 'unsupported_entry';
     readonly dataUrl: string;

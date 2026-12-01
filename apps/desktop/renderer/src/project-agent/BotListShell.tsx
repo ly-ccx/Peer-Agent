@@ -1130,6 +1130,7 @@ export function BotListShell({
           memory={currentDrawerMemory}
           locateSessionId={null}
           inspect={inspect}
+          onRestoreInspect={setInspect}
           onReplyDetailsTarget={setReplyDetailsTarget}
           sessions={work.available ? work.sessions : []}
           sessionsAvailable={work.available}

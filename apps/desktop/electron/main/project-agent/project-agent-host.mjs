@@ -766,6 +766,16 @@ export function registerDesktopProjectAgent({
       return parts.join('|');
     },
   });
+  const resolveBotWorkspaceRoot = workspaceId => {
+    const workspace = registry.get(workspaceId);
+    if (!workspace) return undefined;
+    const profile = profileStore.read(workspace.workspaceId);
+    return profile && profile.status !== 'archived' ? workspace.realPath : undefined;
+  };
+  const botGit = createBotGitService({
+    resolveWorkspaceRoot: resolveBotWorkspaceRoot,
+    withUserDirectoryMutation: executionScheduler.withUserDirectoryMutation,
+  });
   if (typeof onReady === 'function') {
     const readInteractiveResult = createInteractiveTextReader({ resultStore: interactive.resultStore, assertOwner: owner => {
       const profile = profileStore.read(owner.workspaceId);
@@ -827,6 +837,9 @@ export function registerDesktopProjectAgent({
         directory: classicCoreBridge ? remoteDirectory : directory,
         inputQueue: classicCoreBridge ? remoteInputQueue : inputQueue,
         readInteractiveResult,
+        readAccessPolicy: projectAgent.readAccessPolicy,
+        readEvidence: projectAgent.readEvidence,
+        containsDocumentWorktree: botGit.containsDocumentWorktree,
         getSession: (sessionId) => supervisor.get({ sessionId, detail: 'report' }),
         ...(classicCoreBridge ? {
           getSessionAsync: async (sessionId) => {
@@ -892,19 +905,10 @@ export function registerDesktopProjectAgent({
       return dialog.showSaveDialog(parent, options);
     },
   });
-  const resolveBotWorkspaceRoot = workspaceId => {
-    const workspace = registry.get(workspaceId);
-    if (!workspace) return undefined;
-    const profile = profileStore.read(workspace.workspaceId);
-    return profile && profile.status !== 'archived' ? workspace.realPath : undefined;
-  };
   return [
     ...createProjectAgentIpcRegistrations({ projectAgent,
       readGitStatus: createWorkPanelGitStatus({ resolveWorkspacePath: resolveBotWorkspaceRoot, scopeToWorkspace: true }),
-      botGit: createBotGitService({
-        resolveWorkspaceRoot: resolveBotWorkspaceRoot,
-        withUserDirectoryMutation: executionScheduler.withUserDirectoryMutation,
-      }),
+      botGit,
     }),
     ...createProjectMemoryIpcRegistrations({ memory }),
     ...createProjectObjectivesIpcRegistrations({ objectives }),

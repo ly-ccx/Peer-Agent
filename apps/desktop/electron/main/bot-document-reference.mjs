@@ -1,10 +1,10 @@
 import path from 'node:path';
 import { lstatSync, realpathSync, readFileSync, statSync } from 'node:fs';
+import { createDocumentPathPolicy, insideDocumentRoot as inside } from './document-preview-path.mjs';
 import { checkedHistoricalDocumentPath, historicalAliasTarget, isGitDocumentRevision } from './historical-document-path.mjs';
 
 const KNOWLEDGE_NAMES = ['Peer-Knowledge', 'peer-knowledge'];
 const isKnowledgeName = name => name?.toLowerCase() === 'peer-knowledge';
-const inside = (root, target) => { const rel = path.relative(root, target); return rel === '' || rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel); };
 const failure = (status, extra) => ({ ok: false, status, content: '', error: status, ...extra });
 const permission = error => ['EACCES', 'EPERM'].includes(error?.code);
 const identity = remote => /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)ly-ccx\/peer-knowledge(?:\.git)?\/?$/i.test(String(remote).trim());
@@ -13,7 +13,7 @@ const mostSpecificRoot = (roots, target, ceiling) => roots.reduce((best, root) =
 
 /** Bounded resource resolution for the existing file:read service; never a model tool. */
 export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => [], readGitOrigin,
-  getTaskSession, getTaskPlan,
+  getTaskSession, getTaskPlan, isProtected = createDocumentPathPolicy(),
   environment = process.env, realpath = realpathSync, stat = statSync, lstat = lstatSync, readFile = readFileSync } = {}) {
   function knowledgeConfiguration(root) {
     const configured = environment.PEER_KNOWLEDGE_ROOT;
@@ -25,7 +25,9 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
       return error?.code === 'ENOENT' ? null : failure(permission(error) ? 'permission_denied' : 'invalid_path');
     }
     try {
-      const value = JSON.parse(readFile(configPath, 'utf8'));
+      const physicalConfig = realpath(configPath);
+      if (!inside(root, physicalConfig) || isProtected(physicalConfig)) return failure('permission_denied');
+      const value = JSON.parse(readFile(physicalConfig, 'utf8'));
       if (!value || typeof value !== 'object' || Array.isArray(value)) return failure('invalid_path');
       const hint = value.peerKnowledgeRoot;
       if (hint === undefined || hint === '') return null;
@@ -58,11 +60,12 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
     return optional && !configuration ? null : failure('workspace_unavailable');
   }
 
-  function checkedFile(target, scope, kind = 'file') {
+  function checkedFile(target, scope, kind = 'file', taskRoot) {
     if (!scope || !inside(scope, target)) return failure('scope_denied');
     try {
       const canonical = realpath(target);
-      if (!inside(scope, canonical)) return failure('scope_denied');
+      if (isProtected(canonical, taskRoot)) return failure('sensitive_path');
+      if (!inside(scope, canonical)) return failure('scope_denied', { error: 'symlink_escape' });
       const info = stat(canonical);
       if (kind === 'directory' ? !info.isDirectory() : !info.isFile()) return failure('not_file');
       return { ok: true, target: canonical, root: scope };
@@ -71,9 +74,15 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
     }
   }
 
-  function checkedTarget(target, scope, reference) {
-    return reference.revision !== undefined ? checkedHistoricalDocumentPath(target, scope, { realpath, stat })
-      : checkedFile(target, scope, reference.kind);
+  function checkedTarget(target, scope, reference, taskRoot) {
+    if (isProtected(target, taskRoot) || isProtected(path.normalize(target), taskRoot)) return failure('sensitive_path');
+    if (reference.revision === undefined) return checkedFile(target, scope, reference.kind, taskRoot);
+    const checked = checkedHistoricalDocumentPath(target, scope, { stat, realpath: candidate => {
+      const physical = realpath(candidate);
+      if (isProtected(physical, taskRoot)) throw Object.assign(new Error('sensitive_path'), { code: 'EACCES' });
+      return physical;
+    } });
+    return checked;
   }
 
   function scopedTarget(target, scope, reference, known) {
@@ -99,13 +108,9 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
     return target;
   }
 
-  function relativeOrigin(origin, scope, historical) {
-    if (historical) {
-      const checked = checkedHistoricalDocumentPath(origin, scope, { realpath, stat });
-      return checked.ok ? checked.target : null;
-    }
-    const canonical = realpath(origin);
-    return inside(scope, canonical) && stat(canonical).isFile() ? canonical : null;
+  function relativeOrigin(origin, scope, historical, taskRoot) {
+    const checked = checkedTarget(origin, scope, historical ? { revision: true } : {}, taskRoot);
+    return checked.ok ? checked.target : null;
   }
 
   async function resolveTask(reference) {
@@ -126,21 +131,22 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
     if (!stat(scope).isDirectory()) return failure('workspace_unavailable');
     let base = scope;
     if (reference.relativeTo) {
-      const origin = relativeOrigin(reference.relativeTo, scope, reference.revision !== undefined);
+      const origin = relativeOrigin(reference.relativeTo, scope, reference.revision !== undefined, scope);
       if (!origin) return failure('scope_denied');
       base = path.dirname(origin);
     }
     const raw = reference.path.replace(/\\/g, '/');
     if (!path.isAbsolute(raw)) {
       const target = relativeTarget(base, raw, scope);
-      return target ? checkedTarget(target, scope, reference) : failure('scope_denied');
+      return target ? checkedTarget(target, scope, reference, scope) : failure('scope_denied');
     }
     if (raw.split('/').includes('..')) return failure('scope_denied');
+    if (isProtected(raw, scope) && !inside(recorded, raw)) return failure('sensitive_path');
     let target = raw;
     if (!inside(scope, target)) {
       try { target = reference.revision !== undefined ? historicalAliasTarget(target, realpath) : realpath(target); } catch { return failure('scope_denied'); }
     }
-    return checkedTarget(target, scope, reference);
+    return checkedTarget(target, scope, reference, scope);
   }
 
   async function otherRelativeLocations(raw, root, known, registered) {
@@ -183,6 +189,7 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
       })])];
       const raw = reference.path.replace(/\\/g, '/');
       const absolute = path.isAbsolute(raw);
+      if (absolute && (isProtected(raw) || isProtected(path.normalize(raw)))) return failure('sensitive_path');
       const parts = raw.split('/').filter(part => part && part !== '.');
       const qualifiedKnowledge = !absolute && isKnowledgeName(parts[0]);
       const configuration = qualifiedKnowledge ? knowledgeConfiguration(root) : undefined;
@@ -200,10 +207,22 @@ export function createBotDocumentResolver({ getWorkspace, getKnownRoots = () => 
         if (parts.includes('..')) return failure('scope_denied');
         let scope = mostSpecificRoot(known, raw);
         let target = raw;
+        // Match a registered OS alias without letting a symlink inside it switch roots.
+        if (!scope) {
+          const lexicalRoot = mostSpecificRoot([workspace.path, ...registered], raw);
+          if (lexicalRoot) {
+            const physicalRoot = realpath(lexicalRoot);
+            if (known.includes(physicalRoot)) {
+              scope = physicalRoot;
+              target = path.join(physicalRoot, path.relative(lexicalRoot, raw));
+            }
+          }
+        }
         if (!scope) {
           // Native tools may retain a physical root's OS alias (e.g. /var vs /private/var).
           // Resolve this exact target only; aliases never add an allowed root.
           try { target = reference.revision !== undefined ? historicalAliasTarget(raw, realpath) : realpath(raw); } catch { return failure('scope_denied'); }
+          if (isProtected(target)) return failure('sensitive_path');
           scope = mostSpecificRoot(known, target);
         }
         return scopedTarget(target, scope, reference, known);

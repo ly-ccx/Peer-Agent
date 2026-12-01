@@ -74,6 +74,9 @@ importers:
       adm-zip:
         specifier: ^0.5.17
         version: 0.5.17
+      diff:
+        specifier: 9.0.0
+        version: 9.0.0
       electron-updater:
         specifier: ^6.8.9
         version: 6.8.9

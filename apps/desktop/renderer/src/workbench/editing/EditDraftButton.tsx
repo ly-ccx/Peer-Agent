@@ -32,6 +32,6 @@ export function EditDraftButton({ source, text, active, isZh, onOpen, iconOnly =
     if (document.activeElement !== button) { if (!registry.list().some(entry => entry.session === session && entry.uses > 0)) void session.close(); return; }
     latest.current.onOpen(session);
     void session.claim(false);
-  }}><PeerIcon name="fileText" size={14} />{iconOnly ? null : label}</button>
+  }}><PeerIcon name="pencil" size={iconOnly ? 13.5 : 14} strokeWidth={1.5} />{iconOnly ? null : label}</button>
   {error ? <span className="resource-source-label" role="alert">{error}</span> : null}</>;
 }

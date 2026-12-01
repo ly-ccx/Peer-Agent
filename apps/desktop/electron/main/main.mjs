@@ -267,6 +267,9 @@ import { createFileAccessApplicationService } from './file-access-application-se
 import { readBoundedDirectoryEntries } from './workspace-file-search.mjs';
 import { createBotDocumentResolver } from './bot-document-reference.mjs';
 import { createBotDocumentSources } from './bot-document-sources.mjs';
+import { createDocumentPreviewAccess } from './document-preview-access.mjs';
+import { createDocumentPreviewSources } from './document-preview-sources.mjs';
+import { createDocumentPathPolicy } from './document-preview-path.mjs';
 import { createGoalApplicationService } from './goal-application-service.mjs';
 import { createOpenPathApplicationService } from './open-path-application-service.mjs';
 import { createEditorLaunchService } from './editor-launch-service.mjs';
@@ -1949,7 +1952,9 @@ const workspaceApplicationService = createWorkspaceApplicationService({
   readProjectIndex: (options) => readProjectIndex(options),
 });
 
+const isProtectedDocumentPath = createDocumentPathPolicy({ dataHome });
 const resolveBotDocumentReference = createBotDocumentResolver({
+  isProtected: isProtectedDocumentPath,
   ...createBotDocumentSources({ getSettings: () => settingsStore.getAll(), getProjectAccess: () => projectAgentDirectory.projectAccess }),
   getTaskPlan: planId => goalPlanStore.getPlan(planId),
   readGitOrigin: async root => {
@@ -1960,7 +1965,17 @@ const resolveBotDocumentReference = createBotDocumentResolver({
     return realpathSync(location.stdout.trim()) === root ? remote.stdout : '';
   },
 });
+const documentPreviewAccess = createDocumentPreviewAccess({
+  resolveScoped: resolveBotDocumentReference,
+  isProtected: isProtectedDocumentPath,
+  ...createDocumentPreviewSources({
+    getProjectAccess: () => projectAgentDirectory.projectAccess, goalPlans: goalPlanStore, conversations: conversationStore, dataHome,
+    getViewingWorkspace: () => viewingBotWorkspaceId,
+  }),
+});
 const fileAccessApplicationService = createFileAccessApplicationService({
+  isProtected: isProtectedDocumentPath,
+  resolveDocumentPreview: documentPreviewAccess.resolve,
   resolveBotDocument: resolveBotDocumentReference,
   getSettings: () => settingsStore.getAll(),
   pathExists: (candidate) => existsSync(candidate),
@@ -2774,7 +2789,7 @@ function registerDesktopIpcHost() {
       saveBudget: classicCoreBridge.saveChannelBudget,
     }),
     ...createWorkspaceIpcRegistrations({ workspace: workspaceApplicationService, searchFiles: fileAccessApplicationService.searchWorkspaceFiles }),
-    ...createFileAccessIpcRegistrations({ fileAccess: fileAccessApplicationService }),
+    ...createFileAccessIpcRegistrations({ fileAccess: fileAccessApplicationService, requestDocumentPreview: documentPreviewAccess.request }),
     ...createResourceWindowIpcRegistrations({ resourceWindows: resourceWindowController }),
     ...createInteractiveResultsIpcRegistrations({ interactiveResults: interactiveResultsApplication }),
     ...createResourceEditIpcRegistrations({ edits: resourceEdits, submissions: resourceEditSubmissionHost.submissions }),

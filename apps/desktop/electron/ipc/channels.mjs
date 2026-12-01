@@ -192,6 +192,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'developer-settings:get',
   'developer-settings:reset',
   'developer-settings:update',
+  'file:request-preview',
   'file:read',
   'file:read-image-data-url',
   'file:write',
@@ -539,6 +540,7 @@ const PROVIDER_ACCESS_CHANNELS = new Set([
   'llm:quota',
 ]);
 const FILE_ACCESS_CHANNELS = new Set([
+  'file:request-preview',
   'file:read',
   'file:read-image-data-url',
   'file:write',

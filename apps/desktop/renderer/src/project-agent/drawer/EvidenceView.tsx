@@ -9,6 +9,7 @@ import { toolPresentation, type BotEvidenceInspect } from './agentProcess';
 import type { BotDocumentReference, ProjectAgentEvidenceReadResult } from '@peer-agent/protocol';
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import { EvidenceDeliveries } from './EvidenceDeliveries';
+import type { ResourceDetailRef } from '../../workbench/resourceDetailState';
 
 export function evidenceLabel(source: EvidenceSourceDescription | undefined, i18n: I18nRuntime) {
   const key = source?.toolName ? toolPresentation(source.toolName).labelKey : 'projectAgent.evidence.record';
@@ -21,7 +22,10 @@ export function evidenceTime(value: string | undefined, i18n: I18nRuntime) {
 }
 
 /** Historical content and source metadata have separate, honest empty states. */
-export function EvidenceView({ evidence: target, i18n, workspaceId: requestedOwner, task }: { readonly evidence: Pick<BotEvidenceInspect, 'evidenceRef'>; readonly i18n: I18nRuntime; readonly workspaceId?: string; readonly task?: BotDocumentReference['task'] }) {
+export function EvidenceView({ evidence: target, i18n, workspaceId: requestedOwner, task, fromDetail }: {
+  readonly evidence: Pick<BotEvidenceInspect, 'evidenceRef'>; readonly i18n: I18nRuntime;
+  readonly workspaceId?: string; readonly task?: BotDocumentReference['task']; readonly fromDetail?: ResourceDetailRef;
+}) {
   const workspace = useResourceWorkspace(), workspaceId = requestedOwner ?? workspace?.owner?.workspaceId;
   const context = workspaceId ? { workspaceId, ...(task ? { task } : {}) } : undefined;
   const resource = useResourceRead(JSON.stringify([target.evidenceRef, context]), async () => {
@@ -49,7 +53,7 @@ export function EvidenceView({ evidence: target, i18n, workspaceId: requestedOwn
     <ResourceFeedback i18n={i18n} loading={resource.loading} error={resource.error} onReload={resource.reload} />
     {context && resource.loaded && evidence.deliveryStatus === undefined ? <p role="status" className="bot-evidence-help">{i18n.locale.startsWith('zh') ? '交付关联尚未确认。' : 'The delivery association has not been confirmed.'}</p> : null}
     {evidence.deliveryStatus === 'scope_denied' ? <p role="alert">{i18n.locale.startsWith('zh') ? '此证据不属于当前机器人或任务。' : 'This evidence does not belong to the current Bot or task.'}</p> : null}
-    {evidence.deliveryStatus === 'available' && evidence.deliveries?.length ? <EvidenceDeliveries deliveries={evidence.deliveries} isZh={i18n.locale.startsWith('zh')} /> : null}
+    {evidence.deliveryStatus === 'available' && evidence.deliveries?.length ? <EvidenceDeliveries deliveries={evidence.deliveries} isZh={i18n.locale.startsWith('zh')} fromDetail={fromDetail} /> : null}
     {resource.loaded && evidence.ok ? <>
       {evidence.interactiveAvailability === 'origin_only' ? <p className="bot-evidence-help" role="status">{i18n.locale.startsWith('zh')
         ? '结果保存在原设备。此处显示已保存的模型摘要，未验证。' : 'The result is stored on the original device. Showing the saved, unverified model summary.'}</p>

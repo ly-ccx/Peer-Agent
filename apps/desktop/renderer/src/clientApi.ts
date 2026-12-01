@@ -48,6 +48,7 @@ const unavailableApi: ClientApi = {
   gitListBranches: unavailableMethod('gitListBranches'),
   gitCreateBranch: unavailableMethod('gitCreateBranch'),
   fileExists: unavailableMethod('fileExists'),
+  requestDocumentPreview: unavailableMethod('requestDocumentPreview'),
   readFile: unavailableMethod('readFile'),
   readImageDataUrl: unavailableMethod('readImageDataUrl'),
   writeFile: unavailableMethod('writeFile'),

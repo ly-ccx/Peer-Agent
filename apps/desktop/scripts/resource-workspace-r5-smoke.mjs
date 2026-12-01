@@ -113,7 +113,7 @@ try {
   await active().getByRole('button', { name: '刷新', exact: true }).click();
   await until(() => active().getByRole('status').filter({ hasText: '未能按此引用定位文件' }).count(), value => value === 0, 'retry clears error');
   report.checks.push('missing-file refresh gives a local reason and retains accepted body; retry recovers');
-  const outside = path.join(home, 'private.txt'); writeFileSync(outside, 'R5_OUTSIDE_SECRET');
+  const outside = path.join(root, 'outside.txt'); writeFileSync(outside, 'R5_OUTSIDE_SECRET');
   const denied = await read({ workspaceId: reference.workspaceId, path: outside });
   assert.equal(denied.status, 'scope_denied'); assert.equal(denied.content || '', '');
   const otherBot = await read({ workspaceId: fixture.bots[1].workspaceId, path: file, expectedObservation: first.observation });

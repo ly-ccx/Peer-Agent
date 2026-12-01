@@ -17,6 +17,19 @@ const ipcRenderer = Object.freeze({
   },
 });
 
+// Only a trusted activation on the matching control can mint or approve a preview.
+let previewActivation;
+function capturePreviewActivation(event) {
+  if (!event.isTrusted || event.type === 'keydown' && (event.repeat || !['Enter', ' '].includes(event.key))) return;
+  const target = event.composedPath().find(node => node.hasAttribute?.('data-document-preview-open')
+    || node.hasAttribute?.('data-document-preview-confirm'));
+  if (!target) return;
+  previewActivation = { event, path: target.getAttribute('data-document-preview-open'),
+    challenge: target.getAttribute('data-document-preview-confirm') };
+}
+globalThis.addEventListener?.('click', capturePreviewActivation, true);
+globalThis.addEventListener?.('keydown', capturePreviewActivation, true);
+
 function readInitialSettings() {
   // Electron can preload the initial empty document before loadURL/loadFile.
   // It has no trusted location yet; do not issue a privileged sync request.
@@ -153,13 +166,24 @@ contextBridge.exposeInMainWorld('peerAgent', {
     ipcRenderer.invoke('shell:open-path', { absPath, workspaceRoot, ...(options || {}) }),
   listEditors: () => ipcRenderer.invoke('shell:editors:list'),
   setDefaultEditor: (editorId) => ipcRenderer.invoke('shell:editors:set-default', { editorId }),
-  gitDiff: (absPath, workspaceRoot, relPath, documentReference, comparison) => ipcRenderer.invoke('git:diff', { absPath, workspaceRoot, relPath, ...(documentReference ? { documentReference } : {}), ...(comparison ? { comparison } : {}) }),
+  gitDiff: (absPath, workspaceRoot, relPath, documentReference, comparison, previewToken) => ipcRenderer.invoke('git:diff', { absPath, workspaceRoot, relPath, ...(previewToken ? { previewToken } : {}), ...(documentReference ? { documentReference } : {}), ...(comparison ? { comparison } : {}) }),
   gitDiffRange: (params) => ipcRenderer.invoke('git:diff-range', params),
   gitListBranches: (params) => ipcRenderer.invoke('git:list-branches', params),
   gitCreateBranch: (params) => ipcRenderer.invoke('git:create-branch', params),
   fileExists: (absPath, workspaceRoot, relPath) => ipcRenderer.invoke('fs:exists', { absPath, workspaceRoot, relPath }),
-  readFile: (absPath, workspaceRoot, relPath, documentReference) => ipcRenderer.invoke('file:read', { absPath, workspaceRoot, relPath, ...(documentReference ? { documentReference } : {}) }),
-  readImageDataUrl: (absPath, workspaceRoot, relPath, documentReference) => ipcRenderer.invoke('file:read-image-data-url', { absPath, workspaceRoot, relPath, ...(documentReference ? { documentReference } : {}) }),
+  requestDocumentPreview: (request) => {
+    const activation = previewActivation;
+    const matches = request?.challenge === undefined
+      ? activation?.path && activation.path === request?.reference?.path
+      : activation?.challenge && activation.challenge === request.challenge;
+    if (!matches || activation.event.eventPhase === 0 || !globalThis.navigator?.userActivation?.isActive) {
+      return Promise.resolve({ ok: false, status: 'scope_denied' });
+    }
+    previewActivation = undefined;
+    return ipcRenderer.invoke('file:request-preview', request);
+  },
+  readFile: (absPath, workspaceRoot, relPath, documentReference, previewToken) => ipcRenderer.invoke('file:read', { absPath, workspaceRoot, relPath, ...(previewToken ? { previewToken } : {}), ...(documentReference ? { documentReference } : {}) }),
+  readImageDataUrl: (absPath, workspaceRoot, relPath, documentReference, previewToken) => ipcRenderer.invoke('file:read-image-data-url', { absPath, workspaceRoot, relPath, ...(previewToken ? { previewToken } : {}), ...(documentReference ? { documentReference } : {}) }),
   writeFile: (absPath, workspaceRoot, relPath, content) => ipcRenderer.invoke('file:write', { absPath, workspaceRoot, relPath, content }),
   mkdir: (absPath, workspaceRoot, relPath) => ipcRenderer.invoke('fs:mkdir', { absPath, workspaceRoot, relPath }),
   readDir: (absPath, workspaceRoot, relPath, documentReference) => ipcRenderer.invoke('fs:read-dir', { absPath, workspaceRoot, relPath, ...(documentReference ? { documentReference } : {}) }),

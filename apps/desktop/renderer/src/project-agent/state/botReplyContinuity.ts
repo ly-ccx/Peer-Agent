@@ -70,6 +70,21 @@ export function awaitingInputAnswered(messages: readonly BotChatMessage[], input
   return anchorAnswered(answered, aliases, inputId) || anchorAnswered(answered, aliases, `input-${inputId}`);
 }
 
+/** Related turns use the same detail ID as the chat footer once a reply exists. */
+export function relatedReplyDetailIds(reply: BotReplyRow, currentTurnId: string): readonly string[] {
+  const targets = new Map<string, string>();
+  for (const message of reply.messages) {
+    const turnId = message.turnId || message.id;
+    if (message.kind !== 'agent_turn' || !targets.has(turnId)) {
+      targets.set(turnId, message.kind === 'agent_turn' ? turnId : message.id);
+    }
+  }
+  const live = reply.activity?.turnId;
+  if (live && !targets.has(live)) targets.set(live, live);
+  targets.delete(currentTurnId);
+  return [...targets.values()];
+}
+
 /** Display identity only. Original messages, execution attempts and detail records stay intact. */
 export function continuousReplyRows(rows: readonly ConversationDisplayRow[], messages: readonly BotChatMessage[],
   awaiting: readonly AwaitingBotInput[], pending: readonly PendingBotInput[], identityCache = new Map<string, string>(), stoppingTurnId?: string): BotConversationViewRow[] {

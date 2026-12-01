@@ -18,7 +18,7 @@ export function createDocumentReadingMemory(initial?: DocumentReadPositions) {
 /** Per-document, per-mode reading geometry. No persisted execution or permission facts. */
 export function useDocumentReadingPosition(identity: string, mode: string, active: boolean, ready: boolean,
   navigation?: { readonly line: number; readonly requestId: string }, persistence?: {
-    readonly key: string; readonly initial?: DocumentReadPositions;
+    readonly key: string; readonly initial?: DocumentReadPositions; readonly horizontalSelector?: string;
     readonly onRemember?: (key: string, point: DocumentReadPosition) => void;
   }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -28,9 +28,13 @@ export function useDocumentReadingPosition(identity: string, mode: string, activ
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   const applied = useRef('');
   const [lineResult, setLineResult] = useState<{ key: string; missing: boolean } | null>(null);
+  const horizontal = useCallback((node: HTMLDivElement) =>
+    (persistence?.horizontalSelector ? node.querySelector<HTMLElement>(persistence.horizontalSelector) : null) ?? node,
+  [persistence?.horizontalSelector]);
   const remember = useCallback(() => {
     if (active && ready && ref.current) {
-      const { scrollTop, scrollLeft } = ref.current;
+      const { scrollTop } = ref.current;
+      const { scrollLeft } = horizontal(ref.current);
       const point = memory.read(key);
       if (scrollTop !== point.top || scrollLeft !== point.left) reading.moved = true;
       memory.remember(key, scrollTop, scrollLeft);
@@ -39,7 +43,7 @@ export function useDocumentReadingPosition(identity: string, mode: string, activ
         pending.current = setTimeout(() => { pending.current = null; persistence.onRemember?.(key, memory.read(key)); }, 250);
       }
     }
-  }, [active, ready, memory, key, reading, persistence?.onRemember]);
+  }, [active, ready, memory, key, reading, horizontal, persistence?.onRemember]);
   useLayoutEffect(() => () => {
     if (pending.current) {
       clearTimeout(pending.current); pending.current = null;
@@ -56,24 +60,24 @@ export function useDocumentReadingPosition(identity: string, mode: string, activ
       setLineResult({ key: requested, missing: !target });
       if (target) {
         node.scrollTop += target.getBoundingClientRect().top - node.getBoundingClientRect().top;
-        node.scrollLeft = 0;
-        memory.remember(key, node.scrollTop, node.scrollLeft);
+        horizontal(node).scrollLeft = 0;
+        memory.remember(key, node.scrollTop, 0);
         persistence?.onRemember?.(key, memory.read(key));
         return;
       }
     }
     const point = memory.read(key);
-    node.scrollTop = point.top; node.scrollLeft = point.left;
-  }, [active, ready, identity, memory, mode, key, navigation?.line, navigation?.requestId, persistence?.onRemember]);
+    node.scrollTop = point.top; horizontal(node).scrollLeft = point.left;
+  }, [active, ready, identity, memory, mode, key, navigation?.line, navigation?.requestId, horizontal, persistence?.onRemember]);
   useLayoutEffect(restore, [restore]);
   const restoreUnvisited = useCallback((point: DocumentReadPosition) => {
     if (reading.moved) return;
     const node = ref.current, current = memory.read(key);
     // The browser may have scrolled before it dispatches the scroll event.
-    if (active && ready && node && (node.scrollTop !== current.top || node.scrollLeft !== current.left)) return;
+    if (active && ready && node && (node.scrollTop !== current.top || horizontal(node).scrollLeft !== current.left)) return;
     memory.remember(key, point.top, point.left);
     restore();
-  }, [active, ready, key, memory, reading, restore]);
+  }, [active, ready, key, memory, reading, horizontal, restore]);
   return { ref, onScroll: remember, restore, restoreUnvisited, snapshot: memory.snapshot,
     capture: () => { remember(); return memory.read(key); },
     missingLine: !!navigation && lineResult?.key === `${identity}:${navigation.requestId}` && lineResult.missing };
