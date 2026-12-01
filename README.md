@@ -9,7 +9,7 @@ Bind a repository or working folder to a **Project Bot**. It keeps the projectâ€
 
 Tell the Bot what you want to achieve and where it should stop for your input. It scopes the work, delegates execution and follows up in the background. Keep using the main conversation to steer. Open the **Work Panel** to see the details, and expect a compact delivery card in the main conversation when the work is verified and delivered.
 
-> This guide follows the 0.1 Project Bot development line. Stable `0.0.18` uses the classic interface. Check the notes for your installed build. [Published releases](https://github.com/ly-ccx/Peer-Agent/releases)
+> This guide follows the 0.1 Project Bot development line. This release candidate targets beta channel **`0.1.0-rc.48`**. Stable `0.0.18` uses the classic interface. Check the notes for your installed build. [Published releases](https://github.com/ly-ccx/Peer-Agent/releases)
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 

@@ -2,6 +2,34 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.48 - 2026-12-01
+
+### 新增、改进与修复
+
+- #411 · ADR 141 第二阶段。工作现场新增任务书，详情展示任务约定、活动与执行、交付与证据。「需要你」卡片支持快捷决策和文字答复，单顶栏面包屑串起任务书与只读执行详情。Native CLI 提供 `peer bots matter list/show/comment`。
+- #423 · Peer TUI 2.0（Peer Frost v2 Terminal Edition）。F4/F6 打开统一五态工作现场，提供三段式任务书、快捷决策、独立线程评论与 Run 协同记录。Ctrl+B 切 Bot，超宽屏三栏、窄屏浮层、Obsidian/Paper 与 ANSI-256 降级，改善 CJK 顶栏和通过/失败标记。
+- #422。Desktop 窄屏工作现场收进 Bot 主区并使用轻淡罩，侧栏和顶栏可直接操作。主区宽度达到 720px 时保持 344px 停靠。
+- #418、#416、#412。新增八款从左下角以 19° 倾角探头的绘本猫头像，保留既有头像配置。Frost v2 文档预览缩紧阅读与文件控件，工作计划弹层和 Bot 侧栏状态提示更清楚。
+- #413、#414。可明确批准工作区外单个文件的只读预览，从证据返回时恢复原回复详情和焦点。
+- #421。旧回复滚出虚拟列表后，关闭回复详情会将焦点交还对话滚动区，并保留当前阅读位置。
+- #415、#419。为无效 Shell 命令提供诊断，允许委派 Worker 在同一轮次修正。记忆写入降级时保留已提交的委派回执，防止重复派工。
+- #417。移除 Desktop Quick Chat 与全局 `Cmd+Shift+N`，旧 `quickChat` 设置仍可加载。
+- #408、#407。增量更新 Bot 搜索索引，复用收件箱游标。方案 A 按变更范围分流日常检查，发版候选运行三端集中门禁、并行 Electron 烟测与 200-Bot 目录覆盖。
+- #424。重写官网、README 和用户指南，围绕项目 Bot、任务书与执行记录、协同决策和原生终端组织内容，区分 0.1 开发线与 0.0.18 经典稳定版。同步站点更新日志。
+
+### Highlights (English)
+
+- #411 · ADR 141 Phase 2. The Work Panel adds Matters with the brief, activity and runs, and delivery with evidence. Needs You cards accept quick decisions and written replies. One breadcrumb header links Matter detail and read-only runs. Native CLI adds `peer bots matter list/show/comment`.
+- #423 · Peer TUI 2.0 (Peer Frost v2 Terminal Edition). F4 and F6 open the shared five-state Work Panel, with three-part Matter details, quick decisions, thread comments and Run coordination records. Ctrl+B switches Bots. The redesign adds three columns on very wide terminals, a narrow overlay, Obsidian and Paper with ANSI-256 fallback, and clearer CJK headers and pass/fail markers.
+- #422. On narrow Desktop layouts the Work Panel floats inside the Bot’s main area with a subtle overlay. The sidebar and header stay usable. The panel docks at 344px when the main area reaches 720px.
+- #418, #416, #412. Eight storybook cats peek in at 19° from the lower left and reuse existing avatar settings. Frost v2 document previews use compact reading and file controls. The Working Plan popover and Bot sidebar indicators are clearer.
+- #413, #414. Explicitly approve read-only preview of a single file outside the workspace. Returning from evidence restores the original reply detail and focus.
+- #421. Closing an older reply’s details after it scrolls out of the virtualized list returns focus to the conversation scroller and preserves the reading position.
+- #415, #419. Invalid Shell input gives Workers a reason they can act on in the same turn. Memory fallback preserves committed delegation receipts and prevents duplicate dispatches.
+- #417. Desktop Quick Chat and the global `Cmd+Shift+N` shortcut are retired. Legacy `quickChat` settings still load.
+- #408, #407. Update the Bot search index incrementally and reuse inbox cursors. Plan A scopes routine checks and runs a three-platform release gate with parallel Electron smoke tests and 200-Bot catalog coverage.
+- #424. Reorganize the website, README and user guide around Project Bots, Matters and Runs, coordination decisions, and the native terminal. Distinguish the 0.1 development line from the classic 0.0.18 stable release and update the website changelog.
+
 ## 0.1.0-rc.47 - 2026-11-30
 
 ### 新增与改进
