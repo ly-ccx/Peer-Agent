@@ -11,7 +11,7 @@ use crate::{
 use peer_runtime::CancellationToken;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, io, path::Path, pin::Pin, sync::Arc, time::Duration};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub type HostRequestHandler =
     Arc<dyn Fn(&str, &Value) -> Result<Value, RpcError> + Send + Sync + 'static>;
@@ -59,8 +59,20 @@ impl RawDaemonConnection {
             (Box::pin(r), FrameWriterHandle::spawn(w))
         };
 
+        Ok(Self::from_transport(read_half, writer_handle))
+    }
+
+    pub fn from_io<R, W>(reader: R, writer: W) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_transport(Box::pin(reader), FrameWriterHandle::spawn(writer))
+    }
+
+    fn from_transport(read_half: BoxedReadHalf, writer_handle: FrameWriterHandle) -> Self {
         let writer = writer_handle.writer();
-        Ok(Self {
+        Self {
             reader: BoundedLineReader::new(read_half),
             writer_handle: Some(writer_handle),
             writer,
@@ -68,7 +80,7 @@ impl RawDaemonConnection {
             shutdown: CancellationToken::new(),
             notifications: VecDeque::new(),
             host_handler: None,
-        })
+        }
     }
 
     pub fn set_host_handler(&mut self, handler: HostRequestHandler) {

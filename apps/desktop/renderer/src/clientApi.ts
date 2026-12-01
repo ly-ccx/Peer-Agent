@@ -135,6 +135,8 @@ const unavailableApi: ClientApi = {
   projectAgentSubmitInput: unavailableMethod('projectAgentSubmitInput'),
   projectAgentReadInputDraft: unavailableMethod('projectAgentReadInputDraft'),
   projectAgentWriteInputDraft: unavailableMethod('projectAgentWriteInputDraft'),
+  projectMatter: unavailableMethod('projectMatter'),
+  onProjectMatterChanged: () => () => {},
   projectAgentReadConversation: unavailableMethod('projectAgentReadConversation'),
   projectAgentReadInputImage: unavailableMethod('projectAgentReadInputImage'),
   projectAgentReadEvidence: unavailableMethod('projectAgentReadEvidence'),

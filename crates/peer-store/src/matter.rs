@@ -322,6 +322,27 @@ impl MatterRead<'_> {
         decode(&doc)
     }
 
+    pub fn last_activity_seq(&self, id: &str) -> MatterStoreResult<u64> {
+        Ok(self.db.query_row(
+            "SELECT activity_seq FROM matters WHERE scope=?1 AND matter_id=?2",
+            params![self.scope, id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn get_by_number(&self, number: u64) -> MatterStoreResult<Value> {
+        let doc: String = self
+            .db
+            .query_row(
+                "SELECT document FROM matters WHERE scope=?1 AND number=?2",
+                params![self.scope, number],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(MatterStoreError::NotFound)?;
+        decode(&doc)
+    }
+
     pub fn counts(&self) -> MatterStoreResult<(u64, u64)> {
         Ok(self.db.query_row(
             "SELECT count(*) FILTER(WHERE status NOT IN ('delivered','cancelled')),

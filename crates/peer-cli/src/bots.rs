@@ -1,5 +1,6 @@
 //! Native `peer bots --json` machine-readable Bot roster listing (ADR 80, ADR 122, ADR 129, ADR 133).
 
+pub mod matter;
 pub mod session;
 
 use peer_core_rpc::DaemonClient;

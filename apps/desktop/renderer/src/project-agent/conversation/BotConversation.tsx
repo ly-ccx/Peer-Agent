@@ -15,12 +15,12 @@ import type { BotModelsControlState } from '../state/useBotModels';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { BotWorkPanel } from './BotWorkPanel';
 import { BotConversationComposer, type CiteTaskRequest } from './BotConversationComposer';
-import type { SidebarTaskEntry } from '../state/botNavigationState';
+import type { SidebarTaskEntry, MatterTarget } from '../state/botNavigationState';
 import { BotMessageList } from './BotMessageList';
 import { ObligationGrantList } from './ObligationGrantCard';
 import { useObligationGrants } from '../state/useObligationGrants';
 import { BotRecoveryControl } from './BotRecoveryControl';
-import { BotAvatar, botAvatarDisplayColor } from '../BotAvatar';
+import { botAvatarDisplayColor } from '../BotAvatar';
 import { BotInputContext } from './BotInputContext';
 import '../styles/bot-conversation.css';
 import { taskConversationContext, type TaskConversationContext, type TaskConversationRequest } from '../state/taskConversationState';
@@ -51,6 +51,10 @@ export function BotConversation({
   replyDetailsTarget = null,
   workPanelTarget = null,
   taskWorkspace,
+  matterPane,
+  selectedMatterId,
+  onOpenMatter,
+  onOpenLegacy,
   activeTasks = [],
   historyTotal = 0,
   citeRequest = null,
@@ -81,6 +85,10 @@ export function BotConversation({
   readonly replyDetailsTarget?: HTMLElement | null;
   readonly workPanelTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
+  readonly matterPane?: ReactNode;
+  readonly selectedMatterId: string | null;
+  readonly onOpenMatter: (target: MatterTarget) => void;
+  readonly onOpenLegacy: (sessionId: string) => void;
   readonly activeTasks?: readonly SidebarTaskEntry[];
   readonly historyTotal?: number;
   readonly citeRequest?: CiteTaskRequest | null;
@@ -156,8 +164,8 @@ export function BotConversation({
   return (
     <BotInputContext.Provider value={conversation.answer}>
     <BotWorkPanel workspaceId={workspaceId} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
-      recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n} botName={label}
-      avatar={<BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} interactive={false} />}
+      recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
+      selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} onOpenLegacy={onOpenLegacy}
       obligationGrants={obligations.grants} onOpenHistory={onOpenHistory} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
@@ -172,7 +180,7 @@ export function BotConversation({
         grant?.scrollIntoView({ block: 'nearest' });
         grant?.focus({ preventScroll: true });
       }}>
-    <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace)} style={{
+    <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace || matterPane)} style={{
       '--bot-message-accent': botAvatarDisplayColor(avatar.kind === 'generated' ? avatar.color : generateAvatar(workspaceId).color),
     } as CSSProperties}>
       {replyDetailsId && replyDetailsTarget ? createPortal(<ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
@@ -229,6 +237,8 @@ export function BotConversation({
             return result;
           }}
           onLocateSession={onLocateSession}
+          onOpenMatter={onOpenMatter}
+          onOpenMatterEvidence={openEvidence}
           onOpenDetails={(replyId) => {
             onInspect?.({
               replyId,
@@ -246,6 +256,7 @@ export function BotConversation({
         activeTasks={activeTasks} historyTotal={historyTotal} citeRequest={citeRequest} onOpenTask={onLocateSession}
         onJump={messageId => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }} />
     </div>
+    {matterPane}
     {taskWorkspace}
     </BotWorkPanel>
     </BotInputContext.Provider>

@@ -430,6 +430,15 @@
   --ui-surface-selected: var(--za-hover);
   --ui-surface-raised: var(--za-surface-0);
   --ui-surface-elevated: var(--za-popover-bg);
+  --ui-surface-panel: var(--paper-raised);
+  --ui-surface-inset: var(--paper-base);
+  --ui-keycap-bg: var(--chrome-keycap-bg);
+  --ui-keycap-fg: var(--chrome-keycap-fg);
+  --ui-work-panel-scrim: rgba(15, 15, 18, 0.22);
+  --ui-matter-row-surface: var(--paper-sunken);
+  --state-warning: var(--bot-tone-amber);
+  --state-warning-soft: color-mix(in srgb, var(--state-warning) 13%, transparent);
+  --state-warning-line: color-mix(in srgb, var(--state-warning) 35%, transparent);
   /* 轻浮层：列表项 / 计划卡共用——极浅边框、几乎无阴影，不过度卡片化。 */
   --ui-surface-float-bg: var(--ui-surface-raised);
   --ui-surface-float-border: var(--ui-border-subtle);
@@ -478,6 +487,9 @@
  *  红线：dark 不是 invert，独立调色，冰面/纸/凹槽三层关系单独验证
  * ───────────────────────────────────────────────────────────── */
 [data-theme="dark"] {
+  --ui-surface-panel: var(--paper-sheet);
+  --ui-matter-row-surface: var(--paper-raised);
+  --ui-work-panel-scrim: rgba(0, 0, 0, 0.48);
   color-scheme: dark;
   /* A × G 黄金分层：深邃黑曜石毛玻璃壳层 + 微亮悬浮纸面，彻底消除发灰发雾与藏青串色 */
   --glass-chrome: hsla(240, 6%, 9%, 0.78);

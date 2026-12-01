@@ -639,6 +639,12 @@ export function createProjectAgentApplicationService({
     return inputDrafts[operation](payload);
   }
 
+  function matter(payload) {
+    if (!open()) return disabled();
+    if (!classicCoreBridge?.isAvailable?.()) return { ok: false, code: 'MATTER_UNAVAILABLE' };
+    return classicCoreBridge.projectMatter(payload);
+  }
+
   async function submitInput(payload = {}) {
     if (!open()) return disabled();
     try {
@@ -646,9 +652,14 @@ export function createProjectAgentApplicationService({
       const taskRefs = Array.isArray(payload.taskRefs)
         ? [...new Set(payload.taskRefs.map(item => (typeof item === 'string' ? item : item?.sessionId || '').trim()).filter(Boolean))].slice(0, 16)
         : [];
+      if (payload.matterId !== undefined) {
+        if (typeof payload.matterId !== 'string' || !payload.matterId.trim()) return { ok: false, code: 'INVALID_INPUT' };
+        if (!rustBotHostActive()) return { ok: false, code: 'MATTER_UNAVAILABLE' };
+      }
       if (rustBotHostActive()) {
         if (
-          Array.isArray(payload.resourceFeedback)
+          payload.matterId === undefined
+          && Array.isArray(payload.resourceFeedback)
           && payload.resourceFeedback.length > 0
           && typeof inputQueue?.submitInput === 'function'
         ) {
@@ -708,6 +719,7 @@ export function createProjectAgentApplicationService({
         return classicCoreBridge.projectBotSubmitInput({
           workspaceId: payload.workspaceId,
           ...(payload.inputId ? { inputId: payload.inputId } : {}),
+          ...(payload.matterId === undefined ? {} : { matterId: payload.matterId }),
           surface: rpcSurface,
           text: payload.text,
           ...(payload.anchorRefs ? { anchorRefs: payload.anchorRefs } : {}),
@@ -787,6 +799,11 @@ export function createProjectAgentApplicationService({
 
   function readConversation(payload = {}) {
     if (!open()) return disabled();
+    if (payload.matterId !== undefined) {
+      if (typeof payload.matterId !== 'string' || !payload.matterId.trim()) return { ok: false, code: 'INVALID_INPUT' };
+      if (!classicCoreBridge?.isAvailable?.()) return { ok: false, code: 'MATTER_UNAVAILABLE' };
+      return classicCoreBridge.projectBotReadConversation(payload);
+    }
     const result = classicCoreBridge?.isAvailable?.()
       ? classicCoreBridge.projectBotReadConversation(payload)
       : payload.processFor && typeof directory.readProcess === 'function' ? directory.readProcess(payload.workspaceId, payload)
@@ -1605,6 +1622,7 @@ export function createProjectAgentApplicationService({
     readInputDraft: payload => draftRequest(payload, 'read'),
     writeInputDraft: payload => draftRequest(payload, 'write'),
     readConversation,
+    matter,
     readInputImage,
     stopResponse,
     listSessions,

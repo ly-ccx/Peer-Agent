@@ -52,6 +52,8 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   './TaskEvidenceInspector': { TaskEvidenceInspector },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
   '../coordination/CoordinationLog': { CoordinationLog: () => null },
+  '../matter/MatterPrimitives': { MatterLineage: nothing },
+  '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
   './frozenTaskModel': { frozenTaskModel },

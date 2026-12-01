@@ -887,14 +887,21 @@ async function runL1Smoke() {
   assert.equal(await reply.count(), 1);
   assert.equal(model.requests.filter(request => request.scenario === STREAM_INPUT).length, 1);
 
+  const workspaceId = fixture.bots[0].workspaceId;
+  const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({
+    method: 'create', workspaceId, operationId: 'l1-matter-create',
+    brief: { title: '核查历史任务完成情况', goal: '整理可核验的交付记录', doneMeans: '历史结果可追溯' },
+  }), workspaceId);
+  assert.equal(created.ok, true, JSON.stringify(created));
   await page.setViewportSize({ width: 760, height: 780 });
   await openWorkPanel(page);
-  await page.locator('.bot-work-layout[data-work-panel-wide="false"] .bot-work-panel[aria-hidden="false"]')
-    .getByText('核查历史任务完成情况', { exact: true }).waitFor();
-  await page.locator('.bot-work-panel-toggle').click();
+  const panel = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
+  await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
+  await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
+  await page.locator('.matter-breadcrumb-button').click();
   await composer.waitFor();
-  report.checks.push('five real Bot rows, one incremental Rust reply, compact work panel opens and closes');
+  report.checks.push('five real Bot rows, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
 
 try {

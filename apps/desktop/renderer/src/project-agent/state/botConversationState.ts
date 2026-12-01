@@ -48,6 +48,7 @@ export interface BotChatCard {
   readonly cardId: string;
   readonly kind: string;
   readonly content: string;
+  readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
   readonly actions?: readonly BotChatCardAction[];
@@ -249,8 +250,17 @@ function readImages(value: unknown): { id: string; name: string; dataUrl: string
 export function visibleBotMessages(messages: readonly BotChatMessage[]): BotChatMessage[] {
   const deliveredTurns = new Set(messages.filter(message => ['agent_reply', 'system_card'].includes(message.kind))
     .map(message => message.turnId).filter(Boolean));
-  return coalesceAgentActivity(messages.filter(message => VISIBLE_KINDS.has(message.kind) || message.kind === 'agent_turn'
-    && Boolean(message.publicUpdates?.some(update => update.text.trim())) && !deliveredTurns.has(message.id)));
+  const seenDeliveries = new Set<string>();
+  return coalesceAgentActivity(messages.filter(message => {
+    const delivery = message.kind === 'system_card' ? message.cards[0]?.matterDelivery : undefined;
+    if (delivery) {
+      const key = `${delivery.matterId}:${delivery.activityId}`;
+      if (seenDeliveries.has(key)) return false;
+      seenDeliveries.add(key);
+    }
+    return VISIBLE_KINDS.has(message.kind) || message.kind === 'agent_turn'
+      && Boolean(message.publicUpdates?.some(update => update.text.trim())) && !deliveredTurns.has(message.id);
+  }));
 }
 
 /**
@@ -717,6 +727,8 @@ export function readBotCards(value: unknown): BotChatCard[] {
       cardId,
       kind: readString(record.kind) || 'card',
       content: readString(record.content),
+      ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
+        ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
       ...(readCompletionReview(record.completionReview) ? { completionReview: readCompletionReview(record.completionReview)! } : {}),
       ...(resolved ? { resolvedState: resolved } : {}),
       ...(readRecovery(record.recovery) ? { recovery: readRecovery(record.recovery)! } : {}),

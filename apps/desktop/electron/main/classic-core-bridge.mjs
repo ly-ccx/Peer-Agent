@@ -301,6 +301,14 @@ export function createClassicCoreBridge({
   }
 
   function handleNotification(method, params) {
+    if (method === 'project.matter.changed') {
+      const { workspaceId, matterId, revision } = params ?? {};
+      if (typeof workspaceId === 'string' && workspaceId && typeof matterId === 'string' && matterId
+        && Number.isSafeInteger(revision) && revision > 0) {
+        broadcast?.('project-agent:matter-changed', { workspaceId, matterId, revision });
+      }
+      return;
+    }
     if (method === 'project.bot.changed') {
       const workspaceIds = Array.isArray(params?.workspaceIds)
         ? params.workspaceIds.filter((id) => typeof id === 'string' && id)
@@ -1281,6 +1289,18 @@ export function createClassicCoreBridge({
     return requireClient().request('project.bot.listObligationGrants', params || {});
   }
 
+  async function projectMatter(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { ok: false, code: 'INVALID_INPUT' };
+    const { method, ...params } = payload;
+    switch (method) {
+      case 'list': case 'get': case 'create': case 'update': case 'comment':
+      case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
+        return requireClient().request(`project.matter.${method}`, { version: 1, ...params });
+      default:
+        return { ok: false, code: 'INVALID_INPUT' };
+    }
+  }
+
   async function projectBotReadConversation(params = {}) {
     return requireClient().request('project.bot.readConversation', params || {});
   }
@@ -1553,6 +1573,7 @@ export function createClassicCoreBridge({
     projectBotGet,
     projectBotListObligationGrants,
     projectBotReadConversation,
+    projectMatter,
     projectBotListSessions,
     projectBotGetSession,
     projectSessionCoordinationLog,

@@ -204,6 +204,41 @@ class PtyRunner:
         os.close(self.slave)
 
 
+def seed_matter(binary, home, workspace):
+    env = {**os.environ, 'PEER_AGENT_HOME': str(home)}
+    with subprocess.Popen([str(binary), 'core', '--stdio'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True, env=env) as core:
+        request_id = 0
+
+        def call(method, params):
+            nonlocal request_id
+            request_id += 1
+            core.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params}) + '\n')
+            core.stdin.flush()
+            for line in core.stdout:
+                frame = json.loads(line)
+                if frame.get('id') == request_id:
+                    assert 'error' not in frame, frame
+                    return frame['result']
+            raise AssertionError(f'Core closed before {method} responded')
+
+        call('core.initialize', {'protocolVersion': 1, 'client': {'name': 'matter-pty', 'version': '1'}})
+        assert call('project.bot.hostConfigure', {'enabled': True})['ok']
+        created = call('project.matter.create', {
+            'workspaceId': workspace, 'operationId': 'pty-create',
+            'brief': {'title': 'Check persistence', 'goal': 'Retain settings after restart', 'doneMeans': 'Settings survive restart'},
+        })
+        assert created['ok'], created
+        asked = call('project.matter.update', {
+            'workspaceId': workspace, 'operationId': 'pty-wait', 'matterId': created['matterId'],
+            'revision': created['revision'], 'briefRevision': created['briefRevision'],
+            'patch': {'decision': {'context': 'Old settings exist', 'question': 'Keep both fields?',
+                                   'options': [{'id': 'keep', 'label': 'Keep both'}, {'id': 'trim', 'label': 'Keep one'}]}},
+        })
+        assert asked['ok'], asked
+        call('core.shutdown', {})
+
+
 def run_all(binary: Path, output: Path):
     output.mkdir(parents=True, exist_ok=True)
     model = MockModelServer()
@@ -441,6 +476,26 @@ def run_all(binary: Path, output: Path):
         finally:
             r5b.close()
         results.append({'case': 'bind-refusal-enters-classic-without-writing', 'passed': True})
+
+        # Case 6: the native read-only Matter panel queries the same Core database.
+        registry = json.loads((c1_home / 'projects/registry.json').read_text())
+        seed_matter(binary, c1_home, registry['projects'][0]['workspaceId'])
+        matter = PtyRunner(binary, c1_ws, c1_home, [], extra_env=env)
+        try:
+            matter.wait_text('·case1-ws')
+            matter.send(b'\x1b[17~')  # F6
+            matter.wait_text('NEEDS YOU')
+            matter.wait_text('Check persistence')
+            matter.send(b'\r')
+            matter.wait_text('Done means')
+            matter.wait_text('Settings survive restart')
+            matter.wait_text('Keep both fields?')
+            matter.send(b'\x1b[17~')
+            matter.send(b'\x03')
+            assert matter.wait_exit() == 0
+        finally:
+            matter.close()
+        results.append({'case': 'matter-list-detail-read-only', 'passed': True})
 
         assert not model.errors, f'Mock model server errors: {model.errors}'
         (output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')

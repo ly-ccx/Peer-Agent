@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { InputDraftTaskRef } from '@peer-agent/protocol';
+import type { InputDraftTaskRef, MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
 import { useOptionalAppearance } from '../appearance/AppearanceProvider';
@@ -27,6 +27,10 @@ import { BotResourceButton, useResourceWorkspace, useBotResourceOwner, type BotR
 import { BotProfileDrawer } from './drawer/BotProfileDrawer';
 import type { BotInspect } from './drawer/agentProcess';
 import type { TaskConversationContext, TaskConversationRequest } from './state/taskConversationState';
+import { MatterBreadcrumb } from './matter/MatterBreadcrumb';
+import { MatterDetailView, runSession } from './matter/MatterDetailView';
+import { MatterReadOnlyRun } from './matter/MatterReadOnlyRun';
+import { matterRunKey, useMatterDetail } from './matter/matterState';
 import { TaskWorkspaceView } from './task-workspace/TaskWorkspaceView';
 import type { InspectorTab } from './task-workspace/TaskEvidenceInspector';
 import { TaskExecutionDuration } from './TaskExecutionDuration';
@@ -48,6 +52,7 @@ import {
   toggleBotMoreTasks,
   toggleSidebarCollapsed,
   type NavigationState,
+  type MatterTarget,
 } from './state/botNavigationState';
 import {
   BOT_LIST_WIDTH_DEFAULT,
@@ -75,6 +80,7 @@ import { botOnboardingStep } from './onboarding/botShell';
 import { resolveBotShortcut } from './state/botShortcuts';
 import { useBotList } from './state/useBotList';
 import './styles/bot-list.css';
+import './styles/bot-matter.css';
 
 type BotPage = 'chat' | 'home' | 'automations' | 'tools' | 'settings';
 
@@ -187,19 +193,42 @@ export function BotListShell({
     ? activeNavView.sessionId
     : null;
 
+  const scopedView = activeNavView?.workspaceId === opened?.workspaceId ? activeNavView : null;
+  const activeMatter = scopedView?.kind === 'matter' ? scopedView.matter
+    : scopedView?.kind === 'task' ? scopedView.matterRun?.matter ?? null : null;
+  const selectedRun = scopedView?.kind === 'task' ? scopedView.matterRun?.run : undefined;
+  const legacyTask = scopedView?.kind === 'task' && scopedView.legacy === true;
+  const matterRead = useMatterDetail(opened?.workspaceId ?? null, activeMatter?.matterId ?? null);
+  const matterTarget = matterRead.value?.matter ?? activeMatter;
+  const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
+
   const openBotView = useCallback((workspaceId: string) => {
     closeInspector();
     list.openBot(workspaceId);
     setNav((current) => navigateTo(current, { kind: 'bot', workspaceId }));
   }, [list, closeInspector]);
 
-  const openTaskView = useCallback((workspaceId: string, sessionId: string) => {
+  const openMatterView = (workspaceId: string, matter: MatterTarget) => {
+    revealPrimary?.();
+    setInspect(null);
+    closeInspector();
+    setDrawerMemory(current => closeDrawer(current));
+    setNav(current => {
+      const previous = current.stack[current.index - 1];
+      return previous?.kind === 'matter' && previous.workspaceId === workspaceId && previous.matter.matterId === matter.matterId
+        ? navigateBack(current) : navigateTo(current, { kind: 'matter', workspaceId, matter });
+    });
+  };
+
+  const openTaskView = useCallback((workspaceId: string, sessionId: string,
+    context?: { matter: MatterTarget; run: MatterRun } | 'legacy') => {
     revealPrimary?.();
     setInspect(null);
     closeInspector();
     setDrawerMemory((current) => closeDrawer(current));
     list.openBot(workspaceId);
-    setNav((current) => navigateTo(current, { kind: 'task', workspaceId, sessionId }));
+    setNav((current) => navigateTo(current, { kind: 'task', workspaceId, sessionId,
+      ...(context === 'legacy' ? { legacy: true } : context ? { matterRun: context } : {}) }));
   }, [list, revealPrimary, closeInspector]);
 
   const goBack = useCallback(() => {
@@ -271,6 +300,15 @@ export function BotListShell({
     `${liveTaskSession?.sourceRevision ?? ''}:${liveTaskSession?.observationRevision ?? ''}`,
     liveTaskSession?.status === 'running' ? 3_600 : undefined);
   const activeTaskSession = taskWorkspaceSession(liveTaskSession, taskReport, work.available, i18n);
+  const currentRunSession = currentRun ? runSession(currentRun, work.index)
+    ?? (activeTaskSession && (activeTaskSession.followUpEpoch ?? 0) === currentRun.followUpEpoch ? activeTaskSession : undefined) : undefined;
+  const historicalRun = Boolean(currentRun && (!currentRunSession || currentRunSession.status === 'unavailable'));
+  const openMatterEvidence = (evidenceRef: string) => {
+    const trigger = document.activeElement;
+    if (trigger instanceof HTMLElement) drawerTriggerRef.current = trigger;
+    setInspect({ evidence: { ok: false, evidenceRef, kind: 'observation', summary: '', truncated: false, code: '' }, rounds: null });
+    setDrawerMemory(current => openDrawer(current));
+  };
   const taskTitle = activeTaskSession?.title && activeTaskSession.title !== activeTaskSessionId
     ? activeTaskSession.title : openedActive.items.find(t => t.sessionId === activeTaskSessionId)?.title;
   const activeTaskTitle = taskTitle && taskTitle !== activeTaskSessionId ? taskTitle : i18n.t('projectAgent.chat.work.related');
@@ -792,9 +830,14 @@ export function BotListShell({
           </div>
         ) : opened ? (
           <div className="bot-main-thread motion-enter-fade" key={opened.workspaceId}>
-            <header className={`bot-main-head${activeTaskSessionId ? ' is-task' : ''}`}>
+            <header className={`bot-main-head${matterTarget ? ' is-matter' : activeTaskSessionId ? ' is-task' : ''}`}>
               {sidebarExpandButton}
-              {activeTaskSessionId ? (
+              {matterTarget ? <MatterBreadcrumb key={matterTarget.matterId} workspaceId={opened.workspaceId}
+                botName={opened.profile.displayName} matter={matterTarget} run={currentRun} session={currentRunSession}
+                isZh={isZh} titleId={taskTitleId} onBot={() => openBotView(opened.workspaceId)}
+                onMatter={() => openMatterView(opened.workspaceId, matterTarget)}
+                onEvidence={currentRun && !historicalRun ? () => openInspectorTab('verdict') : undefined} />
+              : activeTaskSessionId ? (
                 <>
                   <nav className="bot-main-crumbs" aria-label={isZh ? '当前位置' : 'Breadcrumb'}>
                     <button
@@ -900,6 +943,13 @@ export function BotListShell({
                   workIndex={work.index}
                   onRefreshWork={work.reload}
                   workPanelTarget={workPanelTarget}
+                  selectedMatterId={matterTarget?.matterId ?? null}
+                  onOpenMatter={target => openMatterView(opened.workspaceId, target)}
+                  onOpenLegacy={sessionId => openTaskView(opened.workspaceId, sessionId, 'legacy')}
+                  matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}
+                    matterId={matterTarget.matterId} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
+                    i18n={i18n} isZh={isZh} onEvidence={openMatterEvidence}
+                    onRun={run => openTaskView(opened.workspaceId, run.sessionId, { matter: matterTarget, run })} /> : null}
                   key={opened.workspaceId}
                   workspaceId={opened.workspaceId}
                   profile={opened.profile}
@@ -937,8 +987,12 @@ export function BotListShell({
                   focusMessageId={focusTarget?.workspaceId === opened.workspaceId ? focusTarget.messageId : null}
                   focusRequestId={focusTarget?.workspaceId === opened.workspaceId ? focusTarget.requestId : 0}
                   taskWorkspace={activeTaskSessionId ? (
-                    <TaskWorkspaceView
-                      key={`${opened.workspaceId}:${activeTaskSessionId}`}
+                    legacyTask || historicalRun ? <MatterReadOnlyRun workspaceId={opened.workspaceId} sessionId={activeTaskSessionId}
+                      run={currentRun} session={activeTaskSession} isZh={isZh} i18n={i18n} onEvidence={openMatterEvidence} />
+                    : <TaskWorkspaceView
+                      key={`${opened.workspaceId}:${activeTaskSessionId}:${currentRun?.followUpEpoch ?? ''}`}
+                      matterRun={currentRun}
+                      matterId={matterTarget?.matterId}
                       workspaceId={opened.workspaceId}
                       workspacePath={openedWorkspacePath}
                       profile={opened.profile}
@@ -956,7 +1010,7 @@ export function BotListShell({
                       isZh={isZh}
                       onOpenInspectorTab={openInspectorTab}
                       onCloseInspector={closeInspector}
-                      onBackToBot={handleBackToBotFromTask}
+                      onBackToBot={matterTarget ? () => openMatterView(opened.workspaceId, matterTarget) : handleBackToBotFromTask}
                       onTaskConversation={openTaskConversation}
                       onOpenTask={(nextSessionId) => openTaskView(opened.workspaceId, nextSessionId)}
                       onCiteToBot={handleCiteToBot}

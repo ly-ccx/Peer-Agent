@@ -153,13 +153,31 @@ impl MatterService {
         if !is_valid_workspace_id(scope) {
             return Err(invalid());
         }
-        validate_key(id)?;
+        let number = if let Some(number) = id.strip_prefix('#') {
+            Some(
+                number
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| {
+                        number.bytes().all(|byte| byte.is_ascii_digit())
+                            && (1..=i64::MAX as u64).contains(value)
+                    })
+                    .ok_or_else(invalid)?,
+            )
+        } else {
+            validate_key(id)?;
+            None
+        };
         let activity_limit = page.activity_limit.unwrap_or(30).clamp(1, 100);
         let run_limit = page.run_limit.unwrap_or(20).clamp(1, 100);
         let offset = page.run_offset.unwrap_or(0);
         self.read(scope, |read| {
             let read = read.ok_or(MatterStoreError::NotFound)?;
-            let mut doc = read.get(id)?;
+            let mut doc = match number {
+                Some(number) => read.get_by_number(number)?,
+                None => read.get(id)?,
+            };
+            let id = doc["matterId"].as_str().ok_or_else(invalid)?.to_owned();
             doc.as_object_mut()
                 .ok_or_else(invalid)?
                 .remove("lastDecisionReceipt");
@@ -167,14 +185,14 @@ impl MatterService {
                 doc["needsYouDecision"] = Value::Null;
             }
             let mut activities =
-                read.activities(id, page.after_seq.unwrap_or(0), activity_limit + 1)?;
+                read.activities(&id, page.after_seq.unwrap_or(0), activity_limit + 1)?;
             let next_activity = if activities.len() > activity_limit as usize {
                 activities.pop();
                 activities.last().map(|activity| activity.seq)
             } else {
                 None
             };
-            let mut runs = read.runs(id, offset, run_limit + 1, false)?;
+            let mut runs = read.runs(&id, offset, run_limit + 1, false)?;
             let next_run = if runs.len() > run_limit as usize {
                 runs.pop();
                 Some(offset.saturating_add(run_limit))
@@ -183,8 +201,24 @@ impl MatterService {
             };
             Ok(json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
-                "activities":activities, "nextActivitySeq":next_activity,
+                "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":read.last_activity_seq(&id)?,
             }))
+        })
+    }
+
+    pub fn session_owners(
+        &self,
+        scope: &str,
+        session_ids: &[Value],
+    ) -> Result<Vec<Option<String>>> {
+        self.read(scope, |read| {
+            session_ids
+                .iter()
+                .map(|session| match (read, session["sessionId"].as_str()) {
+                    (Some(read), Some(id)) => Ok(read.session_owner(id)?),
+                    _ => Ok(None),
+                })
+                .collect()
         })
     }
 

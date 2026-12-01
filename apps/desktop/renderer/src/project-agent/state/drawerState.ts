@@ -44,6 +44,7 @@ export interface DrawerStore {
 export interface DrawerSession {
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
+  readonly matterId?: string | null;
   readonly workingPlan?: WorkingPlanView;
   readonly parentSessionId?: string;
   readonly followUp?: import('@peer-agent/protocol').FollowUpProjection;
@@ -353,6 +354,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
   const deliveryBinding = projectWorkSessionDeliveryBinding(record.deliveryBinding);
   return {
     sessionId,
+    ...(record.matterId === null || typeof record.matterId === 'string' ? { matterId: record.matterId } : {}),
     ...(workingPlan ? { workingPlan } : {}),
     ...(deliveryBinding ? { deliveryBinding } : {}),
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),

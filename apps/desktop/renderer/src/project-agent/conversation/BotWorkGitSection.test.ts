@@ -110,8 +110,9 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
   const react = { useId: () => 'board', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
     useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] };
   const panel = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
-    react, 'react-dom': {}, '../../clientApi': {}, '../../ui/resources/useResourceState': {}, './InlineInteractiveReplies': {},
-    '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
+    react, 'react-dom': { createPortal: (node: unknown) => node }, '../../clientApi': {}, '../../ui/resources/useResourceState': {}, './InlineInteractiveReplies': {},
+    '../matter/MatterWorkList': {}, '../matter/matterState': { useMatterList: () => ({ value: null }) },
+    '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ owner: { workspaceId: 'bot', path: '/repo/nested' }, ready: true, openReference: (...args: unknown[]) => opened.push(args) }) },
     '../state/botWorkPanelState': workPanelState, '../state/useBotWorkPanelData': { useBotWorkPanelData: () => ({ items: [] }) },
@@ -120,9 +121,9 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
     './BotWorkGitSection': view, './BotWorkSessionRow': { BotWorkSessionRow: ({ session }: { session: { sessionId: string } }) =>
       jsxRuntime.jsx('button', { 'data-session-id': session.sessionId }) }, './BotWorkMaterials': {}, '../styles/bot-work-panel.css': {},
     ...overrides,
-  });
+  }, { document: { body: {} } });
   const props = { workspaceId: 'bot', workIndex: { byId: new Map(), byAnchor: new Map(), available: true }, rows: [], messages: [], recovering: false,
-    headerTarget: null, i18n, botName: 'Bot', avatar: null, onOpenAutomations: noop, onOpenHistory: noop, onRefreshWork: async () => {},
+    headerTarget: null, i18n, selectedMatterId: null, onOpenMatter: noop, onOpenLegacy: noop, onOpenAutomations: noop, onOpenHistory: noop, onRefreshWork: async () => {},
     obligationGrants: [], children: null, ...actions } satisfies Parameters<typeof panel.BotWorkPanel>[0];
   return { ...panel, props, opened, showRepositories: () => { current = { repos: [repo] }; }, clearGit: () => { current = {}; } };
 }
@@ -134,7 +135,7 @@ test('BotWorkPanel nests Git inside outputs and retains scoped resource and hist
   const head = all.find(node => node.props.className === 'bot-work-panel-head');
   assert.ok(head);
   const headerButtons = elements(head).filter(node => node.type === 'button');
-  assert.deepEqual(headerButtons.map(node => node.props['aria-label']), [i18n.t('projectAgent.workPanel.close')]);
+  assert.deepEqual(headerButtons.map(node => node.props['aria-label']), [undefined, i18n.t('projectAgent.workPanel.close')]);
   const folds = all.filter(node => node.type === 'details');
   assert.equal(folds.length, 2);
   const git = elements(folds[0]).find(node => node.type === view.BotWorkGitSection)!;

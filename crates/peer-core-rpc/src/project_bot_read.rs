@@ -187,7 +187,7 @@ pub fn handle_bot_list_sessions(ctx: &ServerContext, params: Value) -> Result<Va
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok());
 
-    let paged = list_sessions_paged(
+    let mut paged = list_sessions_paged(
         &ctx.config.data_home,
         &ListSessionsQuery {
             workspace_id,
@@ -201,6 +201,21 @@ pub fn handle_bot_list_sessions(ctx: &ServerContext, params: Value) -> Result<Va
             limit,
         },
     );
+    if params["includeMatterOwners"] == true
+        && let Some(workspace_id) = workspace_id.filter(|scope| is_valid_workspace_id(scope))
+        && ctx
+            .project_host
+            .host()
+            .profiles()
+            .read(workspace_id)
+            .is_some_and(|profile| profile.is_active())
+        && let Ok(owners) = peer_project_agent::matter::MatterService::new(&ctx.config.data_home)
+            .session_owners(workspace_id, &paged.sessions)
+    {
+        for (session, owner) in paged.sessions.iter_mut().zip(owners) {
+            session["matterId"] = json!(owner);
+        }
+    }
     Ok(json!({
         "ok": true,
         "sessions": paged.sessions,
