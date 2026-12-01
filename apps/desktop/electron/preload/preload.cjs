@@ -292,6 +292,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   inputPredictionStatus: () => ipcRenderer.invoke('input-prediction:status'),
   projectAgentReadInputDraft: (params) => ipcRenderer.invoke('project-agent:read-input-draft', params),
   projectAgentWriteInputDraft: (params) => ipcRenderer.invoke('project-agent:write-input-draft', params),
+  projectMatter: (params) => ipcRenderer.invoke('project-agent:matter', params),
   projectAgentReadConversation: (params) => ipcRenderer.invoke('project-agent:read-conversation', params),
   projectAgentReadInputImage: (params) => ipcRenderer.invoke('project-agent:read-input-image', params),
   projectAgentReadEvidence: (params) => ipcRenderer.invoke('project-agent:read-evidence', params),
@@ -348,6 +349,11 @@ contextBridge.exposeInMainWorld('peerAgent', {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('project-agent:obligation-grants', handler);
     return () => ipcRenderer.removeListener('project-agent:obligation-grants', handler);
+  },
+  onProjectMatterChanged: (listener) => {
+    const handler = (_event, value) => listener(value);
+    ipcRenderer.on('project-agent:matter-changed', handler);
+    return () => ipcRenderer.removeListener('project-agent:matter-changed', handler);
   },
   onProjectAgentConversationChanged: (listener) => {
     const handler = (_event, payload) => listener(payload);

@@ -47,6 +47,9 @@ pub enum Command {
     BotsJson {
         standalone: bool,
     },
+    BotsMatter(bots::matter::MatterCommand),
+    BotsMatterHelp,
+    BotsMatterInvalidJson,
     BotsMemoryPolicy(bots::MemoryPolicyCommand),
     BotsSession(bots::session::SessionCommand),
     BotsSessionHelp(&'static str),
@@ -199,6 +202,20 @@ pub fn command(argv: &[String]) -> Command {
                     max_turns: n,
                 },
                 _ => Command::Unavailable("exec: invalid max turns".into()),
+            }
+        }
+        Some("bots") if argv.get(1).is_some_and(|name| name == "matter") => {
+            match argv.get(2).map(String::as_str) {
+                None | Some("--help" | "-h") => Command::BotsMatterHelp,
+                _ => bots::matter::MatterCommand::parse(&argv[2..])
+                    .map_or_else(
+                        || if argv[2..].iter().any(|arg| arg == "--json") {
+                            Command::BotsMatterInvalidJson
+                        } else {
+                            Command::Usage(bots::matter::USAGE.into())
+                        },
+                        Command::BotsMatter,
+                    ),
             }
         }
         Some("bots") if argv.get(1).is_some_and(|name| name == "memory-policy") => {

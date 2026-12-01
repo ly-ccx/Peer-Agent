@@ -52,6 +52,11 @@ impl NativeProjectHost {
         let sessions: Vec<_> = sessions
             .into_iter()
             .filter(|session| {
+                self.supervisor
+                    .find_plan_by_session(workspace_id, &session.session_id)
+                    .is_none_or(|plan| plan["delegationOrigin"]["matterId"].is_null())
+            })
+            .filter(|session| {
                 discover_all
                     || previous.contains_key(&session.session_id)
                     || events
@@ -340,6 +345,7 @@ mod tests {
             spawned_session_ids: Vec::new(),
             messaged_session_ids: Vec::new(),
             coordination_event_ids: Vec::new(),
+            matter_changes: Vec::new(),
             tool_calls: 16,
             failure_hold: None,
         };

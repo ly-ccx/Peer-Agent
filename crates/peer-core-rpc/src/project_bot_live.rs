@@ -50,7 +50,10 @@ fn resolve_worker_selection(ctx: &ServerContext, workspace_id: &str) -> Value {
         .unwrap_or_else(|_| json!({}))
 }
 
-fn ensure_lease_for_mutation(ctx: &ServerContext, workspace_id: &str) -> Result<(), Value> {
+pub(crate) fn ensure_lease_for_mutation(
+    ctx: &ServerContext,
+    workspace_id: &str,
+) -> Result<(), Value> {
     if !ctx.project_host.is_enabled() {
         return Err(ok_fail("HOST_OFFLINE"));
     }
@@ -608,7 +611,12 @@ pub async fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<V
         }
     }
 
-    let input = match host.submit_user_input_full(&SubmitInputRequest {
+    let matter_id = match params.get("matterId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        _ => return Ok(ok_fail("INVALID_INPUT")),
+    };
+    let input_request = SubmitInputRequest {
         workspace_id,
         input_id: &input_id,
         surface,
@@ -622,7 +630,12 @@ pub async fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<V
         history_ref: None,
         history_snapshot_id: None,
         history_confirmed: None,
-    }) {
+    };
+    let input_result = match matter_id {
+        Some(id) => host.submit_matter_input(&input_request, id),
+        None => host.submit_user_input_full(&input_request),
+    };
+    let input = match input_result {
         Ok(i) => i,
         Err(err) => {
             if err.code == "QUESTION_CLOSED" {
@@ -706,7 +719,7 @@ pub async fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<V
     }
 
     ctx.project_host
-        .emit_conversation_changed(workspace_id, None);
+        .emit_conversation_changed(workspace_id, matter_id);
     ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
     Ok(json!({
         "ok": true,

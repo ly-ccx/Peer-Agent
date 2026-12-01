@@ -11,6 +11,8 @@ import {
 } from '../state/botConversationState';
 import { BotAvatar } from '../BotAvatar';
 import type { BotAvatarMood } from '../state/botAvatarState';
+import { MatterDeliveryCard } from '../matter/MatterDeliveryCard';
+import type { MatterTarget } from '../state/botNavigationState';
 import { CardView } from './CardView';
 import { ReplyBubble } from './ReplyBubble';
 import { UserBubble } from './UserBubble';
@@ -53,6 +55,8 @@ export function BotMessageList({
   onDiscard,
   onRestoreToDraft,
   onLocateSession,
+  onOpenMatter,
+  onOpenMatterEvidence,
   onOpenDetails,
   followRequestId = 0,
   onReload = () => {},
@@ -81,6 +85,8 @@ export function BotMessageList({
   readonly onDiscard?: (inputId: string) => Promise<import('@peer-agent/protocol').ProjectInputMutationResult> | void;
   readonly onRestoreToDraft?: (inputId: string) => Promise<import('@peer-agent/protocol').ProjectInputMutationResult> | void;
   readonly onLocateSession: (sessionId: string) => void;
+  readonly onOpenMatter?: (matter: MatterTarget) => void;
+  readonly onOpenMatterEvidence?: (reference: string) => void;
   readonly onOpenDetails?: (replyId: string) => void;
   readonly focusTaskRequest?: TaskConversationRequest | null;
   /** Sits with the latest line. Kept inside the thread so the unused scroll area cannot open a gap above it. */
@@ -210,6 +216,9 @@ export function BotMessageList({
           </article>
         ) : row.message.kind === 'agent_activity' ? (
           row.message.agentActivity ? <AgentActivityRow messageId={row.message.id} activity={row.message.agentActivity} workIndex={workIndex} i18n={i18n} onOpen={onLocateSession} /> : null
+        ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (
+          <MatterDeliveryCard workspaceId={workspaceId} anchor={row.message.cards[0].matterDelivery}
+            isZh={Boolean(i18n.locale?.startsWith('zh'))} onOpen={onOpenMatter} onEvidence={onOpenMatterEvidence} />
         ) : row.message.kind === 'system_card' ? (
           <SystemCard
             key={row.message.id}

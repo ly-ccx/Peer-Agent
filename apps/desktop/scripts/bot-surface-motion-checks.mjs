@@ -35,7 +35,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await until(() => page.getByRole('menu').count(), count => count === 0);
   // The task surface is now a workspace panel. Visit it alongside the drawer's current tabs.
   await openWorkPanel(page);
-  await page.locator('.bot-work-panel-toggle').click();
+  await page.locator('.bot-work-panel .matter-icon-button').click();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
   for (const name of ['概况', '目标', '能力', '记忆', '设置']) {

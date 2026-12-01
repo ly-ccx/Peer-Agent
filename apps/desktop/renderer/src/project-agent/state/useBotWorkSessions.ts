@@ -18,7 +18,7 @@ export function useBotWorkSessions(workspaceId: string | null, active = true) {
     let cancelled = false;
     const refresh = createConversationRefresh(async () => {
       try {
-        const result = await clientApi.projectAgentListSessions({ workspaceId });
+        const result = await clientApi.projectAgentListSessions({ workspaceId, includeMatterOwners: true });
         if (cancelled) return;
         if (!result?.ok) throw Error('Session facts unavailable');
         const sessions = (result.sessions ?? []).map(readDrawerSession).filter((session): session is DrawerSession => session !== null);
@@ -38,8 +38,11 @@ export function useBotWorkSessions(workspaceId: string | null, active = true) {
     };
     const offFacts = clientApi.onProjectAgentChanged(changed);
     const offMessages = clientApi.onProjectAgentConversationChanged(changed);
+    const offMatter = clientApi.onProjectMatterChanged?.(event => {
+      if (event.workspaceId === workspaceId) void refresh.request();
+    });
     void refresh.request();
-    return () => { cancelled = true; requestRef.current = null; refreshRef.current = null; refresh.stop(); offFacts?.(); offMessages?.(); };
+    return () => { offMatter?.(); cancelled = true; requestRef.current = null; refreshRef.current = null; refresh.stop(); offFacts?.(); offMessages?.(); };
   }, [workspaceId]);
   useEffect(() => { refreshRef.current?.setActive(active); }, [active]);
   const sessions = useMemo(() => snapshot.workspaceId === workspaceId ? snapshot.sessions : [], [snapshot, workspaceId]);

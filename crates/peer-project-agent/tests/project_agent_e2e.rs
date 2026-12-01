@@ -95,17 +95,24 @@ fn tool_names_from_request(req: &Value) -> Vec<String> {
         .collect()
 }
 
+fn request_text_for_role(req: &Value, role: &str) -> String {
+    req["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == role)
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn extract_session_id_from_wake(req: &Value) -> Option<String> {
-    let sys = req["messages"]
-        .as_array()?
-        .iter()
-        .find(|m| m["role"] == "system")?["content"]
-        .as_str()?;
+    let context = request_text_for_role(req, "user");
+    let (_, events) = context.split_once("Wake events triggering this turn")?;
     let marker = "\"sessionId\":\"";
-    let start = sys.find(marker)? + marker.len();
-    let rest = &sys[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+    let (_, value) = events.split_once(marker)?;
+    let (id, _) = value.split_once('"')?;
+    Some(id.to_owned())
 }
 
 #[tokio::test]
@@ -1861,10 +1868,11 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
                 .and_then(|m| m["content"].as_str())
                 .unwrap_or("");
             assert!(
-                sys.contains("Compacted summary of earlier discussion."),
-                "system prompt must carry compaction continuity summary"
+                !sys.contains("Compacted summary of earlier discussion."),
+                "thread continuity cannot change the shared system prompt"
             );
             let serialized = req["messages"].to_string();
+            assert!(serialized.contains("Compacted summary of earlier discussion."));
             assert!(
                 !serialized.contains("OLD_UNCOMPACTED_DETAIL_SHOULD_BE_SUMMARIZED"),
                 "compacted old assistant message must be omitted from wire history"
@@ -2391,12 +2399,12 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
             cancel1_hook.cancel();
             sse_text("Cancelled mid-turn")
         }),
-        // 3. Turn 2 (retry): verify retry_continuity section in system prompt and complete reply
+        // 3. Turn 2 (retry): verify retry_continuity section in factual thread context and complete reply
         Box::new(move |req| {
-            let sys = req["messages"][0]["content"].as_str().unwrap_or("");
-            if sys.contains("Prior stopped/failed attempt continuity")
-                && sys.contains("list_objectives")
-                && sys.contains("\"outcome\":\"stopped\"")
+            let context = request_text_for_role(req, "user");
+            if context.contains("Prior stopped/failed attempt continuity")
+                && context.contains("list_objectives")
+                && context.contains("\"outcome\":\"stopped\"")
             {
                 *saw_retry_continuity_hook.lock().unwrap() = true;
             }
@@ -4838,18 +4846,12 @@ async fn objective_watch_runner_reconciles_deterministic_and_agent_probes_and_pr
         Box::new(move |_req| sse_text(&probe_reply)),
         // 2. Wake turn reacting to objective_signal inbox event -> propose_objective_action
         Box::new(move |req| {
-            let sys_text: String = req["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|m| m["role"] == "system")
-                .filter_map(|m| m["content"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let context = request_text_for_role(req, "user");
             assert!(
-                sys_text.contains("objective_signal"),
-                "expected objective_signal in wake context:\n{sys_text}"
+                context.contains("objective_signal"),
+                "expected objective_signal in wake context: {context}"
             );
+            assert!(!request_text_for_role(req, "system").contains("objective_signal"));
             let event_id = "obj-sig-e2e-1";
             sse_tool_call(
                 "obj-prop-1",
@@ -6436,27 +6438,32 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
     let anchor_clone = anchor.clone();
 
     let server = start_mock_server(vec![
-        // Round 1: blank workspace starts with 14 Tier-1 core tools + skill pack catalog.
+        // Round 1: the stable tool prefix includes the six Matter capabilities.
         Box::new(move |req| {
-            let sys = req["messages"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|m| m["role"] == "system"))
-                .and_then(|m| m["content"].as_str())
-                .unwrap_or("");
-            assert!(
-                sys.contains("On-Demand Capability Packs"),
-                "Progressive mode must inject compact skill-pack catalog"
-            );
-            assert!(sys.contains("- memory:"));
-            assert!(sys.contains("- objectives:"));
-
+            let context = request_text_for_role(req, "user");
+            assert!(context.contains("On-Demand Capability Packs"));
+            assert!(!request_text_for_role(req, "system").contains("On-Demand Capability Packs"));
+            assert!(context.contains("- memory:"));
+            assert!(context.contains("- objectives:"));
             let tools = tool_names_from_request(req);
             assert_eq!(
                 tools.len(),
-                14,
-                "blank workspace in Progressive mode must project exactly 14 core tools, got {:?}",
-                tools
+                20,
+                "unexpected progressive core tools: {tools:?}"
             );
+            for name in [
+                "create_matter",
+                "update_matter",
+                "comment_matter",
+                "dispatch_matter_run",
+                "list_matters",
+                "read_matter",
+            ] {
+                assert!(
+                    tools.iter().any(|tool| tool == name),
+                    "missing projected Matter tool: {name}"
+                );
+            }
             assert!(tools.iter().any(|t| t == "activate_skill_pack"));
             assert!(!tools.iter().any(|t| t == "memory_remember"));
             assert!(!tools.iter().any(|t| t == "memory_write"));

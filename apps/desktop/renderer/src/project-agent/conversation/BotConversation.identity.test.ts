@@ -47,7 +47,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
       avatar: { kind: 'generated', color: 'lake' }, i18n: { t: (key: string) => key } });
     const panel = tree.props.children;
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
-    const [convo, task] = panel.props.children;
+    const [convo, matter, task] = panel.props.children;
+    assert.equal(matter, undefined);
     assert.equal(task, taskWorkspace);
     assert.equal(convo.type, 'div', 'one stable conversation container owns the thread and composer');
     assert.equal(convo.props.className, 'bot-convo');

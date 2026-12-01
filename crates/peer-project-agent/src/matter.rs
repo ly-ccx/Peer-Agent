@@ -1,0 +1,1012 @@
+//! ADR 141 commands and projections. The store provides the writer transaction;
+//! all domain validation operates on its current snapshot.
+
+use crate::{is_valid_workspace_id, now_iso};
+use peer_store::matter::{
+    Activity, MatterCommit, MatterGroup, MatterRead, MatterStore, MatterStoreError, MatterVersions,
+    MatterWrite,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{collections::HashSet, path::Path};
+
+mod execution;
+mod host;
+pub use execution::ClaimSession;
+pub(crate) use execution::RunBinding;
+pub(crate) mod memory;
+mod projection;
+mod thread;
+pub(crate) mod tools;
+pub use projection::{DetailPage, ListPage};
+
+pub const VERSION: u32 = 1;
+const MAX_TEXT: usize = 4096;
+
+#[derive(Debug)]
+pub enum MatterError {
+    Store(MatterStoreError),
+    Rejected(&'static str),
+}
+
+impl From<MatterStoreError> for MatterError {
+    fn from(value: MatterStoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, MatterError>;
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "matterId", rename_all = "snake_case")]
+pub enum ConversationThreadTarget {
+    #[default]
+    MainChat,
+    Matter(String),
+}
+
+impl ConversationThreadTarget {
+    pub fn is_main(&self) -> bool {
+        matches!(self, Self::MainChat)
+    }
+
+    pub(crate) fn conversation<'a>(&'a self, main: &'a str) -> &'a str {
+        match self {
+            Self::MainChat => main,
+            Self::Matter(id) => id,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Actor<'a> {
+    MainBot(&'a str),
+    User,
+    Host,
+}
+
+impl Actor<'_> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::MainBot(_) => "main_bot",
+            Self::User => "user",
+            Self::Host => "host",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+enum DoneMeans {
+    Text(String),
+    Items(Vec<Criterion>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Criterion {
+    id: String,
+    text: String,
+    #[serde(default)]
+    status: CriterionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiver_receipt_ref: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CriterionStatus {
+    #[default]
+    Open,
+    Met,
+    Waived,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Brief {
+    title: String,
+    goal: String,
+    #[serde(default)]
+    constraints: Vec<String>,
+    done_means: DoneMeans,
+}
+
+impl Brief {
+    fn validate(&self) -> Result<()> {
+        validate_text(&self.title, 240)?;
+        validate_text(&self.goal, MAX_TEXT)?;
+        if self.constraints.len() > 16 {
+            return Err(invalid());
+        }
+        for constraint in &self.constraints {
+            validate_text(constraint, 1000)?;
+        }
+        match &self.done_means {
+            DoneMeans::Text(text) => validate_text(text, 1000),
+            DoneMeans::Items(items) => {
+                if !(1..=16).contains(&items.len()) {
+                    return Err(invalid());
+                }
+                let mut ids = HashSet::new();
+                for item in items {
+                    validate_key(&item.id)?;
+                    validate_text(&item.text, 1000)?;
+                    if !ids.insert(&item.id)
+                        || ((item.status == CriterionStatus::Waived)
+                            != item.waiver_receipt_ref.is_some())
+                    {
+                        return Err(invalid());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Waiting {
+    reason: String,
+    source: WakeSource,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WakeSource {
+    kind: WakeKind,
+    r#ref: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WakeKind {
+    PrCiWatch,
+    Timer,
+    ObjectiveWatch,
+    UserDecision,
+    HostApproval,
+    WorkerCoordination,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionDraft {
+    context: String,
+    question: String,
+    options: Vec<DecisionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approve_done_means: Option<DoneMeans>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DecisionOption {
+    id: String,
+    label: String,
+    #[serde(default)]
+    recommended: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Update {
+    #[serde(default)]
+    brief: Option<Brief>,
+    #[serde(default)]
+    waiting: Option<Waiting>,
+    #[serde(default)]
+    status: Option<Status>,
+    #[serde(default)]
+    decision: Option<DecisionDraft>,
+    #[serde(default)]
+    user_receipt_ref: Option<String>,
+    #[serde(default)]
+    delivery: Option<DeliveryRequest>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Pending,
+    InProgress,
+    Waiting,
+    Delivered,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeliveryRequest {
+    pub summary: String,
+    pub session_id: Option<String>,
+    pub follow_up_epoch: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Answer {
+    pub request_id: String,
+    pub option_id: Option<String>,
+    pub text: Option<String>,
+}
+
+pub struct MatterService {
+    store: MatterStore,
+    home: std::path::PathBuf,
+}
+
+pub(super) fn invalid() -> MatterError {
+    MatterError::Rejected("INVALID_INPUT")
+}
+
+pub(super) fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|_| invalid())
+}
+
+fn validate_text(text: &str, limit: usize) -> Result<()> {
+    if text.trim().is_empty()
+        || text.len() > limit
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        || crate::memory::memory_secret_reason(text).is_some()
+        || crate::redact_shell_output(text) != text
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_key(key: &str) -> Result<()> {
+    if key.is_empty()
+        || key.len() > 160
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn now() -> String {
+    now_iso()
+}
+
+fn bump(doc: &mut Value, effective: bool) {
+    doc["revision"] = json!(doc["revision"].as_u64().unwrap_or_default() + 1);
+    doc["updatedAt"] = json!(now());
+    if effective {
+        doc["lastEffectiveChangeAt"] = doc["updatedAt"].clone();
+    }
+}
+
+fn receipt(doc: &Value, activity: &Activity) -> Value {
+    json!({
+        "ok": true, "version": VERSION, "workspaceId": doc["workspaceId"],
+        "matterId": doc["matterId"], "number": doc["number"], "revision": doc["revision"],
+        "briefRevision": doc["briefRevision"], "activityId": activity.activity_id, "seq": activity.seq,
+        "status": doc["status"],
+    })
+}
+
+struct Operation<'a> {
+    scope: &'a str,
+    id: &'a str,
+    actor: Actor<'a>,
+    memory_refs: &'a [peer_protocol::memory::MemoryRef],
+}
+
+impl Operation<'_> {
+    fn record(
+        &self,
+        tx: &MatterWrite<'_>,
+        doc: &Value,
+        kind: &str,
+        body: &str,
+        payload: Value,
+    ) -> Result<Activity> {
+        let mut payload = payload;
+        if payload.is_object() {
+            if let Actor::MainBot(source) = self.actor {
+                payload["sourceRef"] = source.into();
+            }
+            if !self.memory_refs.is_empty() {
+                payload["memoryRefs"] = json!(self.memory_refs);
+            }
+        }
+        let mut activity = Activity {
+            activity_id: uuid::Uuid::new_v4().to_string(),
+            seq: 0,
+            kind: kind.to_owned(),
+            actor_kind: self.actor.name().to_owned(),
+            body: body.to_owned(),
+            payload,
+            operation_id: self.id.to_owned(),
+            created_at: now(),
+        };
+        tx.activity(matter_id(doc)?, &mut activity)?;
+        Ok(activity)
+    }
+
+    fn create(
+        &self,
+        tx: &MatterWrite<'_>,
+        brief: &Brief,
+        origin: Value,
+    ) -> Result<(Value, Activity)> {
+        brief.validate()?;
+        if let DoneMeans::Items(items) = &brief.done_means
+            && items
+                .iter()
+                .any(|item| item.status != CriterionStatus::Open)
+        {
+            return Err(MatterError::Rejected("UNVERIFIED_CRITERION_STATUS"));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let at = now();
+        let mut doc = json!(brief);
+        doc.as_object_mut().expect("brief object").extend(
+            json!({
+                "origin": origin, "revision": 1, "briefRevision": 1, "status": "pending",
+                "needsYou": false, "needsYouDecision": null, "deliveryHistory": [], "cancelSettling": false,
+                "createdAt": at, "updatedAt": at, "lastEffectiveChangeAt": at,
+            }).as_object().expect("matter defaults").clone(),
+        );
+        let doc = tx.create(&id, doc)?;
+        let activity = self.record(
+            tx,
+            &doc,
+            "created",
+            "",
+            json!({"origin": doc["origin"],"targetRevision":1}),
+        )?;
+        Ok((doc, activity))
+    }
+}
+
+fn matter_id(doc: &Value) -> Result<&str> {
+    doc["matterId"].as_str().ok_or_else(invalid)
+}
+
+fn checked(tx: &MatterRead<'_>, id: &str, versions: MatterVersions) -> Result<Value> {
+    let doc = tx.get(id)?;
+    MatterWrite::verify(&doc, versions)?;
+    Ok(doc)
+}
+
+fn require_active(doc: &Value) -> Result<()> {
+    if matches!(doc["status"].as_str(), Some("delivered" | "cancelled"))
+        || doc["cancelSettling"] == true
+    {
+        return Err(MatterError::Rejected("MATTER_CLOSED"));
+    }
+    Ok(())
+}
+
+fn unresolved_decision(doc: &Value) -> bool {
+    let decision = &doc["needsYouDecision"];
+    decision["requestId"].is_string() && decision["settledAt"].is_null()
+}
+
+fn set_state(doc: &mut Value, state: Status, waiting: Option<&Waiting>) -> Result<()> {
+    if (state == Status::Waiting) != waiting.is_some() {
+        return Err(MatterError::Rejected("WAKE_SOURCE_REQUIRED"));
+    }
+    if let Some(waiting) = waiting {
+        validate_text(&waiting.reason, 1000)?;
+        validate_key(&waiting.source.r#ref)?;
+        if matches!(waiting.source.kind, WakeKind::UserDecision)
+            && doc["needsYouDecision"]["requestId"].as_str() != Some(&waiting.source.r#ref)
+        {
+            return Err(MatterError::Rejected("WAKE_SOURCE_NOT_FOUND"));
+        }
+    }
+    doc["status"] = json!(state);
+    doc["waiting"] = json!(waiting);
+    Ok(())
+}
+
+fn current_versions(doc: &Value) -> MatterVersions {
+    MatterVersions {
+        revision: doc["revision"].as_u64().unwrap_or_default(),
+        brief_revision: doc["briefRevision"].as_u64(),
+    }
+}
+
+impl MatterService {
+    pub fn new(home: &Path) -> Self {
+        Self {
+            store: MatterStore::new(home),
+            home: home.to_owned(),
+        }
+    }
+
+    fn mutate(
+        &self,
+        op: &Operation<'_>,
+        fingerprint: &Value,
+        f: impl FnOnce(&MatterWrite<'_>) -> Result<Value>,
+    ) -> Result<MatterCommit> {
+        if !is_valid_workspace_id(op.scope) {
+            return Err(invalid());
+        }
+        validate_key(op.id)?;
+        self.store.mutate(
+            op.scope,
+            op.id,
+            &json!([op.actor.name(), fingerprint]),
+            |tx| {
+                let result = f(tx)?;
+                tx.link_memory(matter_id(&result)?, op.memory_refs)?;
+                self.admits_memory(op.memory_refs)?;
+                Ok(result)
+            },
+        )
+    }
+
+    pub fn create_user(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        brief: Brief,
+    ) -> Result<MatterCommit> {
+        self.create(scope, operation_id, Actor::User, brief)
+    }
+
+    pub(crate) fn create(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        actor: Actor<'_>,
+        brief: Brief,
+    ) -> Result<MatterCommit> {
+        let op = Operation {
+            scope,
+            id: operation_id,
+            actor,
+            memory_refs: &[],
+        };
+        self.create_with_operation(&op, brief)
+    }
+
+    fn create_with_operation(&self, op: &Operation<'_>, brief: Brief) -> Result<MatterCommit> {
+        let origin = match op.actor {
+            Actor::MainBot(source) => {
+                validate_key(source)?;
+                json!({"kind":"message","ref":source})
+            }
+            _ => json!({"kind":"explicit_user","ref":op.id}),
+        };
+        self.mutate(op, &json!(["create", brief, origin]), |tx| {
+            let (doc, activity) = op.create(tx, &brief, origin)?;
+            Ok(receipt(&doc, &activity))
+        })
+    }
+
+    pub fn update_user(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        operation_id: &str,
+        id: &str,
+        versions: MatterVersions,
+        input: Update,
+    ) -> Result<MatterCommit> {
+        self.update(
+            supervisor,
+            Operation {
+                scope,
+                id: operation_id,
+                actor: Actor::User,
+                memory_refs: &[],
+            },
+            id,
+            versions,
+            input,
+        )
+    }
+
+    fn update(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        op: Operation<'_>,
+        id: &str,
+        versions: MatterVersions,
+        input: Update,
+    ) -> Result<MatterCommit> {
+        if let Some(waiting) = &input.waiting {
+            self.verify_wake_source(op.scope, &waiting.source)?;
+        }
+        let delivery_fact = input
+            .delivery
+            .as_ref()
+            .map(|request| execution::verified_delivery(&self.home, supervisor, op.scope, request));
+        self.mutate(
+            &op,
+            &json!([
+                "update",
+                id,
+                versions.revision,
+                versions.brief_revision,
+                input
+            ]),
+            |tx| {
+                let mut doc = checked(tx, id, versions)?;
+                require_active(&doc)?;
+                if tx.has_dispatch_intent(id)? {
+                    return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
+                }
+                let mut last = None;
+                if let Some(brief) = &input.brief {
+                    if versions.brief_revision.is_none() {
+                        return Err(MatterError::Rejected("BRIEF_REVISION_REQUIRED"));
+                    }
+                    brief.validate()?;
+                    let old: DoneMeans = parse(doc["doneMeans"].clone())?;
+                    verify_brief_change(
+                        &doc,
+                        &old,
+                        &brief.done_means,
+                        input.user_receipt_ref.as_deref(),
+                    )?;
+                    let next = json!(brief);
+                    let fields = next.as_object().expect("brief object");
+                    if fields.iter().any(|(key, value)| doc[key] != *value) {
+                        doc.as_object_mut()
+                            .expect("matter object")
+                            .extend(fields.clone());
+                        doc["briefRevision"] =
+                            json!(doc["briefRevision"].as_u64().unwrap_or_default() + 1);
+                        last = Some(op.record(
+                            tx,
+                            &doc,
+                            "brief_updated",
+                            "",
+                            json!({
+                                "brief": brief, "targetRevision":doc["briefRevision"],
+                                "userReceiptRef":input.user_receipt_ref,
+                            }),
+                        )?);
+                    }
+                }
+                if let Some(draft) = &input.decision {
+                    if unresolved_decision(&doc) {
+                        return Err(MatterError::Rejected("DECISION_PENDING"));
+                    }
+                    let card = prepare_decision(draft, &doc)?;
+                    let request = card["requestId"].as_str().ok_or_else(invalid)?.to_owned();
+                    doc["needsYouDecision"] = card.clone();
+                    doc["needsYou"] = true.into();
+                    if tx.runs(id, 0, 1, true)?.is_empty() {
+                        set_state(
+                            &mut doc,
+                            Status::Waiting,
+                            Some(&Waiting {
+                                reason: draft.question.clone(),
+                                source: WakeSource {
+                                    kind: WakeKind::UserDecision,
+                                    r#ref: request,
+                                },
+                            }),
+                        )?;
+                    }
+                    last = Some(op.record(tx, &doc, "decision_asked", "", card)?);
+                }
+                if let Some(waiting) = &input.waiting {
+                    if input.status != Some(Status::Waiting) {
+                        return Err(invalid());
+                    }
+                    if doc["waiting"]["source"]["kind"] == "user_decision"
+                        && doc["waiting"]["source"] != json!(waiting.source)
+                    {
+                        return Err(MatterError::Rejected("DECISION_PENDING"));
+                    }
+                }
+                if let Some(status) = input.status {
+                    match status {
+                        Status::Cancelled => return Err(MatterError::Rejected("USE_CANCEL")),
+                        Status::InProgress
+                            if tx
+                                .runs(id, 0, 100, true)?
+                                .iter()
+                                .all(|run| run["state"] != "running") =>
+                        {
+                            return Err(MatterError::Rejected("NO_ACTIVE_EXECUTION"));
+                        }
+                        Status::Pending if unresolved_decision(&doc) => {
+                            return Err(MatterError::Rejected("DECISION_PENDING"));
+                        }
+                        Status::Delivered => {
+                            if doc["needsYou"] == true || tx.has_unsettled_execution(id)? {
+                                return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
+                            }
+                            let request = input.delivery.as_ref().ok_or_else(invalid)?;
+                            let fact = delivery_fact
+                                .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
+                            let delivery = execution::authorize_delivery(tx, &doc, request, fact)?;
+                            doc["delivery"] = delivery.clone();
+                            let activity = op.record(
+                                tx,
+                                &doc,
+                                "delivered",
+                                &request.summary,
+                                delivery.clone(),
+                            )?;
+                            tx.enqueue(
+                                id,
+                                &activity.activity_id,
+                                "emit_delivery_light_card",
+                                &delivery,
+                            )?;
+                            if delivery["evidenceRefs"]
+                                .as_array()
+                                .is_some_and(|refs| !refs.is_empty())
+                            {
+                                tx.enqueue(
+                                    id,
+                                    &activity.activity_id,
+                                    "memory_delivery_candidate",
+                                    &delivery,
+                                )?;
+                            }
+                            last = Some(activity);
+                        }
+                        _ => {
+                            last = Some(op.record(
+                                tx,
+                                &doc,
+                                "status_changed",
+                                "",
+                                json!({
+                                    "from": doc["status"], "to": status, "waiting":input.waiting,
+                                }),
+                            )?);
+                        }
+                    }
+                    set_state(&mut doc, status, input.waiting.as_ref())?;
+                } else if input.waiting.is_some() || input.delivery.is_some() {
+                    return Err(invalid());
+                }
+                let activity = last.ok_or(MatterError::Rejected("NO_CHANGE"))?;
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                Ok(receipt(&doc, &activity))
+            },
+        )
+    }
+
+    pub fn comment_user(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        id: &str,
+        body: &str,
+    ) -> Result<MatterCommit> {
+        self.comment(
+            Operation {
+                scope,
+                id: operation_id,
+                actor: Actor::User,
+                memory_refs: &[],
+            },
+            id,
+            None,
+            body,
+        )
+    }
+
+    fn comment(
+        &self,
+        op: Operation<'_>,
+        id: &str,
+        expected: Option<MatterVersions>,
+        body: &str,
+    ) -> Result<MatterCommit> {
+        validate_text(body, MAX_TEXT)?;
+        self.mutate(
+            &op,
+            &json!(["comment", id, expected.map(|v| v.revision), body]),
+            |tx| {
+                let mut doc = tx.get(id)?;
+                if let Some(expected) = expected {
+                    MatterWrite::verify(&doc, expected)?;
+                }
+                let versions = current_versions(&doc);
+                let activity = op.record(
+                    tx,
+                    &doc,
+                    "comment",
+                    body,
+                    json!({"targetRevision":doc["briefRevision"]}),
+                )?;
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                Ok(receipt(&doc, &activity))
+            },
+        )
+    }
+
+    pub fn answer_decision(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        id: &str,
+        versions: MatterVersions,
+        answer: Answer,
+    ) -> Result<MatterCommit> {
+        let op = Operation {
+            scope,
+            id: operation_id,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.mutate(
+            &op,
+            &json!([
+                "answer",
+                id,
+                versions.revision,
+                versions.brief_revision,
+                answer
+            ]),
+            |tx| {
+                let mut doc = checked(tx, id, versions)?;
+                require_active(&doc)?;
+                if !unresolved_decision(&doc)
+                    || doc["needsYouDecision"]["requestId"] != answer.request_id
+                {
+                    return Err(MatterError::Rejected("DECISION_CLOSED"));
+                }
+                let decision = &mut doc["needsYouDecision"];
+                if !decision["linkedCoordinationRequestId"].is_null() {
+                    return Err(MatterError::Rejected("COORDINATION_RECEIPT_REQUIRED"));
+                }
+                let body = match (&answer.option_id, &answer.text) {
+                    (Some(option), None) => decision["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|item| item["id"] == *option)
+                        .and_then(|item| item["label"].as_str())
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                    (None, Some(text)) => {
+                        validate_text(text, 2000)?;
+                        text.to_owned()
+                    }
+                    _ => return Err(invalid()),
+                };
+                let answer_id = uuid::Uuid::new_v4().to_string();
+                decision["settledAt"] = json!(now());
+                decision["answerOptionId"] = json!(answer.option_id);
+                decision["answerText"] = json!(answer.text);
+                decision["answerReceiptId"] = json!(answer_id);
+                let payload = decision.clone();
+                doc["lastDecisionReceipt"] = payload.clone();
+                doc["needsYou"] = Value::Bool(doc["otherHumanGate"] == true);
+                if doc["status"] == "waiting"
+                    && doc["waiting"]["source"]["ref"] == answer.request_id
+                {
+                    set_state(&mut doc, Status::Pending, None)?;
+                }
+                let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
+                tx.enqueue(
+                    id,
+                    &activity.activity_id,
+                    "wake_matter_thread",
+                    &json!({
+                        "requestId":answer.request_id, "receiptId":answer_id, "summary":body,
+                    }),
+                )?;
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                let mut result = receipt(&doc, &activity);
+                result["answerReceiptId"] = json!(answer_id);
+                Ok(result)
+            },
+        )
+    }
+
+    pub fn reopen(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        id: &str,
+        versions: MatterVersions,
+        reason: &str,
+    ) -> Result<MatterCommit> {
+        validate_text(reason, MAX_TEXT)?;
+        let op = Operation {
+            scope,
+            id: operation_id,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.mutate(
+            &op,
+            &json!([
+                "reopen",
+                id,
+                versions.revision,
+                versions.brief_revision,
+                reason
+            ]),
+            |tx| {
+                let mut doc = checked(tx, id, versions)?;
+                if doc["status"] != "delivered" {
+                    return Err(MatterError::Rejected("MATTER_NOT_DELIVERED"));
+                }
+                let delivery = doc["delivery"].take();
+                doc["reopenedAt"] = json!(now());
+                doc["deliveryHistory"]
+                    .as_array_mut()
+                    .ok_or_else(invalid)?
+                    .push(delivery);
+                set_state(&mut doc, Status::Pending, None)?;
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                let activity = op.record(
+                    tx,
+                    &doc,
+                    "reopened",
+                    reason,
+                    json!({"targetRevision":doc["briefRevision"]}),
+                )?;
+                Ok(receipt(&doc, &activity))
+            },
+        )
+    }
+
+    pub fn cancel(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        id: &str,
+        versions: MatterVersions,
+        reason: &str,
+    ) -> Result<MatterCommit> {
+        validate_text(reason, MAX_TEXT)?;
+        let op = Operation {
+            scope,
+            id: operation_id,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.mutate(
+            &op,
+            &json!([
+                "cancel",
+                id,
+                versions.revision,
+                versions.brief_revision,
+                reason
+            ]),
+            |tx| {
+                let mut doc = checked(tx, id, versions)?;
+                require_active(&doc)?;
+                let settling = tx.has_unsettled_execution(id)?;
+                doc["cancelReason"] = json!(reason);
+                doc["cancelSettling"] = json!(settling);
+                let activity = if settling {
+                    let activity = op.record(
+                        tx,
+                        &doc,
+                        "status_changed",
+                        reason,
+                        json!({"cancelSettling":true}),
+                    )?;
+                    tx.enqueue(id, &activity.activity_id, "stop_run", &json!({}))?;
+                    activity
+                } else {
+                    finalize_cancel(&mut doc)?;
+                    op.record(tx, &doc, "cancelled", reason, json!({}))?
+                };
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                Ok(receipt(&doc, &activity))
+            },
+        )
+    }
+}
+
+fn finalize_cancel(doc: &mut Value) -> Result<()> {
+    doc["cancelSettling"] = false.into();
+    doc["needsYou"] = false.into();
+    doc["needsYouDecision"] = Value::Null;
+    set_state(doc, Status::Cancelled, None)
+}
+
+fn prepare_decision(draft: &DecisionDraft, doc: &Value) -> Result<Value> {
+    validate_text(&draft.context, 1000)?;
+    validate_text(&draft.question, 300)?;
+    if draft.question.contains(['\n', '\r'])
+        || !(2..=3).contains(&draft.options.len())
+        || draft.options.iter().filter(|o| o.recommended).count() > 1
+    {
+        return Err(invalid());
+    }
+    let mut ids = HashSet::new();
+    for option in &draft.options {
+        validate_key(&option.id)?;
+        validate_text(&option.label, 160)?;
+        if option.label.contains(['\n', '\r']) || !ids.insert(option.id.as_str()) {
+            return Err(invalid());
+        }
+    }
+    if draft.approve_done_means.is_some() && !ids.contains("approve") {
+        return Err(invalid());
+    }
+    let mut card = json!(draft);
+    let approval = card["approveDoneMeans"].take();
+    card["approveDoneMeans"] = criterion_shape(approval);
+    card["targetBriefRevision"] = doc["briefRevision"].clone();
+    card["requestId"] = json!(uuid::Uuid::new_v4().to_string());
+    card["createdAt"] = json!(now());
+    card["allowFreeText"] = true.into();
+    Ok(card)
+}
+
+fn criterion_shape(mut value: Value) -> Value {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            if let Some(item) = item.as_object_mut() {
+                item.remove("waiverReceiptRef");
+            }
+        }
+    }
+    value
+}
+
+fn verify_brief_change(
+    doc: &Value,
+    old: &DoneMeans,
+    next: &DoneMeans,
+    approval_ref: Option<&str>,
+) -> Result<()> {
+    if old == next {
+        return Ok(());
+    }
+    let potentially_relaxed = match (old, next) {
+        (DoneMeans::Items(old), DoneMeans::Items(next)) => {
+            old.iter().any(|previous| {
+                !next.iter().any(|item| {
+                    previous.id == item.id
+                        && previous.text == item.text
+                        && (item.status != CriterionStatus::Waived || previous == item)
+                })
+            }) || next.iter().any(|item| {
+                item.status == CriterionStatus::Waived
+                    && !old.iter().any(|previous| previous == item)
+            })
+        }
+        _ => true,
+    };
+    if !potentially_relaxed {
+        return Ok(());
+    }
+    let approval = &doc["lastDecisionReceipt"];
+    let valid = approval_ref.is_some()
+        && approval["answerReceiptId"].as_str() == approval_ref
+        && approval["answerOptionId"] == "approve"
+        && approval["targetBriefRevision"] == doc["briefRevision"]
+        && approval["approveDoneMeans"] == criterion_shape(json!(next));
+    let waivers_match = match next {
+        DoneMeans::Items(items) => items.iter().all(|item| {
+            item.status != CriterionStatus::Waived
+                || item.waiver_receipt_ref.as_deref() == approval_ref
+                || matches!(old, DoneMeans::Items(previous) if previous.contains(item))
+        }),
+        DoneMeans::Text(_) => true,
+    };
+    if valid && waivers_match {
+        Ok(())
+    } else {
+        Err(MatterError::Rejected("USER_RECEIPT_REQUIRED"))
+    }
+}
+
+#[cfg(test)]
+mod tests;

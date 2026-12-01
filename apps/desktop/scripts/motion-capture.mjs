@@ -4,13 +4,15 @@
 export function installMotionCapture(node, { kind, expectedClicks }) {
   node.__rcMotionCapture = new Promise(resolve => {
     const samples = [], start = performance.now();
-    const trigger = kind === 'disclosure' ? node.querySelector(':scope > summary') : node;
     const panel = kind === 'panel' ? document.querySelector('.bot-work-panel') : null;
+    const triggers = panel ? [node, panel.querySelector('.matter-icon-button')]
+      : [node.querySelector(':scope > summary')];
     let clicks = 0, lastClick = null, raf = 0, finished = false, deadline;
     const finish = timeoutPhase => {
       if (finished) return;
       finished = true;
-      clearTimeout(deadline); cancelAnimationFrame(raf); trigger.removeEventListener('click', mark);
+      clearTimeout(deadline); cancelAnimationFrame(raf);
+      for (const trigger of triggers) trigger.removeEventListener('click', mark);
       const end = performance.now();
       resolve({ samples, clicks, timedOut: timeoutPhase !== null, timeoutPhase,
         lastClickAt: lastClick === null ? null : lastClick - start,
@@ -39,7 +41,7 @@ export function installMotionCapture(node, { kind, expectedClicks }) {
       else raf = requestAnimationFrame(frame);
     };
     deadline = setTimeout(() => finish('input'), 6000);
-    trigger.addEventListener('click', mark);
+    for (const trigger of triggers) trigger.addEventListener('click', mark);
     raf = requestAnimationFrame(frame);
   });
 }

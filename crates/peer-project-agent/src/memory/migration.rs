@@ -204,7 +204,7 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
     MemoryGovernance::open(root, read_purge_key(root)?).map_err(governance_error)
 }
 
-pub(super) fn read_purge_key(root: &Path) -> Result<[u8; 32]> {
+pub(crate) fn read_purge_key(root: &Path) -> Result<[u8; 32]> {
     let path = checked_path(root, KEY)?;
     let file = open_memory_source(&path).map_err(io_error)?;
     #[cfg(unix)]

@@ -136,13 +136,16 @@ export const BotSelectionQuote = memo(function BotSelectionQuote({ root, label, 
         top: Math.max(8, bounds.top + 8), bottom: Math.min(innerHeight - 8, bounds.bottom - 8) };
       const rect = [...selected.range.getClientRects()].find(box => box.width > 0 && box.height > 0
         && box.bottom > clip.top && box.top < clip.bottom && box.right > clip.left && box.left < clip.right);
-      if (!rect) { dismiss(); return; }
+      // The reading anchor can move for a frame while the sidebar and virtual
+      // rows reflow. Keep the selection while its action is out of view.
+      if (!rect) { setPosition(null); return; }
       const { width, height } = button.getBoundingClientRect();
       const above = rect.top - height - 8;
       setPosition({ left: Math.max(clip.left, Math.min(rect.left + rect.width / 2 - width / 2, clip.right - width)),
         top: Math.max(clip.top, Math.min(above >= clip.top ? above : rect.bottom + 8, clip.bottom - height)) });
     };
     const keydown = (event: KeyboardEvent) => {
+      if (toolbar.current?.inert) return;
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation();
         window.getSelection()?.removeAllRanges(); dismiss();
@@ -168,6 +171,7 @@ export const BotSelectionQuote = memo(function BotSelectionQuote({ root, label, 
 
   if (!portalMounted && !selected) return null;
   return createPortal(<MotionSurface kind="fade">{selected ? (<button ref={toolbar} type="button" className="bot-quote-action bot-selection-quote"
+    inert={!position}
     style={{ left: position?.left ?? 0, top: position?.top ?? 0, visibility: position ? 'visible' : 'hidden' }}
     onMouseDown={event => event.preventDefault()}
     onClick={() => {

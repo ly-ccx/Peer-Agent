@@ -6,6 +6,7 @@ use crate::{
     classic_streams::ClassicStreamRegistry,
     classic_usage, project, project_bot, project_bot_live, project_bot_ops, project_bot_read,
     project_host::ProjectHostRuntime,
+    project_matter,
     protocol::{
         CapabilitiesListResult, CoreCapabilitiesSummary, DEFAULT_REVERSE_TIMEOUT,
         DaemonStatusResult, ExternalCapabilityManifest, InitializeParams, InitializeResult,
@@ -58,6 +59,7 @@ fn classic_domains() -> Vec<String> {
         "project.profile".into(),
         "project.access".into(),
         "project.bot".into(),
+        "project.matter".into(),
     ]
 }
 
@@ -1020,6 +1022,22 @@ impl ServerContext {
                 return Err(error);
             }
         }
+        if (method.starts_with("classic.conversations.") || method.starts_with("classic.chat."))
+            && let Some(id) = params["conversationId"]
+                .as_str()
+                .or_else(|| params["id"].as_str())
+            && peer_store::ConversationStore::new(&self.config.data_home)
+                .read_metadata(id)
+                .is_ok_and(|snapshot| {
+                    snapshot
+                        .metadata
+                        .is_some_and(|meta| meta["role"] == "matter_thread")
+                })
+        {
+            return Err(RpcError::unauthorized(
+                "Use the scoped project Matter thread",
+            ));
+        }
         let external_capabilities = self.snapshot_external_capabilities()?;
         match method {
             "core.ping" => {
@@ -1177,6 +1195,18 @@ impl ServerContext {
             "project.profile.update" => project_bot::handle_profile_update(self, params),
             "project.access.read" => project_bot::handle_access_read(self, params),
             "project.access.update" => project_bot::handle_access_update(self, params),
+            "project.matter.list"
+            | "project.matter.get"
+            | "project.matter.create"
+            | "project.matter.update"
+            | "project.matter.comment"
+            | "project.matter.answer_decision"
+            | "project.matter.reopen"
+            | "project.matter.cancel"
+            | "project.matter.claim_session"
+            | "project.matter.export_markdown" => {
+                project_matter::handle(self, &method["project.matter.".len()..], params)
+            }
             "project.bot.list" => project_bot_read::handle_bot_list(self, params),
             "project.bot.listAttention" => {
                 project_bot_read::handle_bot_list_attention(self, params)

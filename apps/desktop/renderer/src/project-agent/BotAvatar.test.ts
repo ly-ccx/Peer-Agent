@@ -82,9 +82,3 @@ test('uploaded images use the shared corner radius and fall back to the generate
   assert.match(renderToStaticMarkup(PhotoAvatar({ workspaceId, label, avatar })), /class="bot-avatar bot-avatar-image"/);
   assert.match(read('./styles/bot-list.css'), /\.bot-avatar-image\s*\{[^}]*border-radius: var\(--ui-radius-avatar\)/);
 });
-
-test('the work panel status dot anchors to the trailing bottom corner of the avatar', () => {
-  const css = read('./styles/bot-work-panel.css');
-  assert.match(css, /\.bot-work-panel-avatar\s*\{[^}]*position: relative/);
-  assert.match(css, /\.bot-work-panel-live-dot\s*\{[^}]*position: absolute; inset-block-end: 0; inset-inline-end: 0/);
-});

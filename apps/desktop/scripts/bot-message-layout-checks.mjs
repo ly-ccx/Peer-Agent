@@ -95,7 +95,15 @@ export async function checkBotMessageLayout({ page, until, report, captureDirect
         await Promise.all(animations.map(animation => animation.finished.catch(() => {})));
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       });
-      await recoveryMessage.locator(state === 'resolved' ? '.bot-recovery-history' : '.bot-card').scrollIntoViewIfNeeded();
+      const visibleCard = recoveryMessage.locator(state === 'resolved' ? '.bot-recovery-history' : '.bot-card');
+      await visibleCard.scrollIntoViewIfNeeded();
+      // Keep the reading target clear of the floating latest control at the
+      // foot of the thread. A real wheel gesture also settles the virtual anchor.
+      const centerDelta = await visibleCard.evaluate(node => {
+        const view = node.closest('.bot-thread').getBoundingClientRect(), card = node.getBoundingClientRect();
+        return (card.top + card.bottom - view.top - view.bottom) / 2;
+      });
+      if (Math.abs(centerDelta) > 1) await wheelBotConversation(page, centerDelta);
       await until(() => recoveryMessage.evaluate(node => {
         const view = node.closest('.bot-thread').getBoundingClientRect();
         const card = node.querySelector('.bot-recovery-history, .bot-card').getBoundingClientRect();
@@ -112,10 +120,16 @@ export async function checkBotMessageLayout({ page, until, report, captureDirect
       assert.ok(bounds.shellLeft >= -1 && bounds.shellRight <= bounds.viewport + 1 && bounds.bodyLeft >= 0 && bounds.bodyRight <= bounds.viewport,
         `recovery image must use settled page bounds: ${JSON.stringify({ state, width, appearance, ...bounds })}`);
       await page.screenshot({ path: path.join(captureDirectory, `recovery-${state}-${appearance}.png`), animations: 'disabled' });
-      assert.equal(await text.first().evaluate(node => {
-        const rect = node.getBoundingClientRect();
-        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-      }), true, 'captured recovery text remains visible after drawer and virtual-list layout settle');
+      const hits = await text.first().evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0).map(rect => {
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return node.contains(hit) ? null : hit?.className ?? 'outside viewport';
+        });
+      });
+      assert.ok(hits.length && hits.every(hit => hit === null),
+        `captured ${state} recovery text remains visible at ${width}px after settling: ${JSON.stringify(hits)}`);
       recoverySamples.push({ state, width, appearance, exactCopy: true, retryVisible, diagnosticsInDrawer: true, fits: true });
     }
   }
@@ -149,13 +163,20 @@ export async function checkBotMessageLayout({ page, until, report, captureDirect
           const rect = paragraph.getBoundingClientRect();
           const range = document.createRange(); range.selectNodeContents(paragraph);
           const fragments = [...range.getClientRects()].filter(box => box.width > 0);
+          const conversation = document.querySelector('.bot-convo');
+          const conversationBounds = conversation.getBoundingClientRect();
           return {
             textFits: fragments.every(box => box.left >= rect.left - 1 && box.right <= rect.right + 1),
             lines: fragments.length,
             paragraphWidth: rect.width, whiteSpace: getComputedStyle(paragraph).whiteSpace,
             overflowRight: Math.max(0, ...fragments.map(box => box.right - rect.right)),
             cardFits: node.scrollWidth <= node.clientWidth,
-            conversationFits: !document.querySelector('.bot-convo').checkVisibility({ visibilityProperty: true }) || document.querySelector('.bot-convo').scrollWidth <= document.querySelector('.bot-convo').clientWidth,
+            conversationFits: !conversation.checkVisibility({ visibilityProperty: true }) || conversation.scrollWidth <= conversation.clientWidth,
+            conversationWidth: [conversation.clientWidth, conversation.scrollWidth],
+            overflowingControls: [...conversation.querySelectorAll('*')].filter(child => {
+              const box = child.getBoundingClientRect();
+              return box.width > 0 && box.right > conversationBounds.right + 1 && !child.closest('.bot-thread');
+            }).slice(0, 12).map(child => String(child.className)),
             detailFits: node.getBoundingClientRect().left >= 0 && node.getBoundingClientRect().right <= innerWidth,
           };
         });

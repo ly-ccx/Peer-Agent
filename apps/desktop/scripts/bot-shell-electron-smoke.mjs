@@ -380,7 +380,9 @@ if (workSurfaces) {
   observedService = observedService.replace(workSeam, `${workSeam}
     if (payload.workspaceId === globalThis.rcBotWorkWorkspace) {
       if (globalThis.rcBotWorkUnavailable) return {ok:false,code:'CONTROLLED_READ_FAILURE'};
-      const sessions = globalThis.rcBotWorkSessions;
+      const sessions = payload.includeMatterOwners
+        ? globalThis.rcBotWorkSessions.map(session => ({ ...session, matterId: session.matterId ?? null }))
+        : globalThis.rcBotWorkSessions;
       if (payload.scope !== 'history') return {ok:true,sessions};
       const closed = ['accepted','failed','paused','cancelled','superseded'];
       const history = sessions.filter(session => session.followUp
@@ -788,12 +790,8 @@ const fullSuites = [
   }},
   { id: 'native-work-panel', enabled: workSurfaces, run: async () => {
     await checkNativeBotWork({ page, model, until, report, bot: fixture.bots[2], home, captureDirectory: root });
-    // Reach the older work reply by scrolling through the actual virtual list.
-    const workReply = page.locator('#bot-msg-rc-message-9999');
-    await scrollToBotMessage(page, workReply);
-    await workReply.waitFor();
-    report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
+    report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
   }},
   { id: 'task-surfaces', enabled: workSurfaces, run: async () => {
     if (l2Shard) await selectBotByName(page, 'project-000');
@@ -890,14 +888,21 @@ async function runL1Smoke() {
   assert.equal(await reply.count(), 1);
   assert.equal(model.requests.filter(request => request.scenario === STREAM_INPUT).length, 1);
 
+  const workspaceId = fixture.bots[0].workspaceId;
+  const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({
+    method: 'create', workspaceId, operationId: 'l1-matter-create',
+    brief: { title: '核查历史任务完成情况', goal: '整理可核验的交付记录', doneMeans: '历史结果可追溯' },
+  }), workspaceId);
+  assert.equal(created.ok, true, JSON.stringify(created));
   await page.setViewportSize({ width: 760, height: 780 });
   await openWorkPanel(page);
-  await page.locator('.bot-work-layout[data-work-panel-wide="false"] .bot-work-panel[aria-hidden="false"]')
-    .getByText('核查历史任务完成情况', { exact: true }).waitFor();
-  await page.locator('.bot-work-panel-toggle').click();
+  const panel = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
+  await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
+  await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
+  await page.locator('.matter-breadcrumb-button').click();
   await composer.waitFor();
-  report.checks.push('five real Bot rows, one incremental Rust reply, compact work panel opens and closes');
+  report.checks.push('five real Bot rows, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
 
 try {

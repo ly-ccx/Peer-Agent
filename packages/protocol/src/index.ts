@@ -1219,3 +1219,5 @@ export * from './quiet-reply.js';
 export type { WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from './working-plan.ts';
 
 export * from "./parent-coordination.js";
+
+export * from "./project-matter.ts";

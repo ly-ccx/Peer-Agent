@@ -35,7 +35,8 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   await until(async () => (await read(first.workspaceId)).items.filter(item => item.kind === 'question').length, n => n === 1);
   const firstTotal = await count(first.workspaceId);
   const firstRow = page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) });
-  await until(() => firstRow.locator('.bot-badge').textContent(), text => Number.parseInt(text, 10) === firstTotal);
+  await until(() => firstRow.locator('.bot-badge').allTextContents(), badges => badges.length === 1
+    && Number.parseInt(badges[0], 10) === firstTotal);
   await firstRow.locator('.bot-badge').focus(); await page.keyboard.press('Enter');
   const panel = page.getByRole('dialog', { name: '需要你处理', exact: true }); await panel.waitFor();
   await until(() => panel.locator('.bot-attention-item').count(), count => count === firstTotal);

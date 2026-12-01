@@ -1,6 +1,6 @@
-import { checkWorkPanelLayout, checkParallelPanelTasks, openWorkPanel } from './bot-work-panel-checks.mjs';
+import { checkWorkPanelLayout, checkParallelPanelTasks, legacySessionEntry, openWorkPanel } from './bot-work-panel-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
-import { openReplyDetails, closeReplyDetails, scrollToBotMessage } from './bot-reply-details-checks.mjs';
+import { openReplyDetails, closeReplyDetails, hoverBotReply, scrollToBotMessage, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import { checkBotEvidence } from './bot-evidence-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
@@ -11,8 +11,17 @@ import { projectWorkSession } from '@peer-agent/protocol';
 export async function checkBotWorkSurfaces({ page, until, report, captureDirectory, commandFile }) {
   const checks = report.workSurfaces = [];
   const reply = page.locator('#bot-msg-rc-message-9999');
+  // The earlier work reply may be mounted in overscan while the thread still
+  // follows the latest stream. A reading gesture releases the pinned tail.
+  await wheelBotConversation(page, -1);
   await scrollToBotMessage(page, reply);
-  await reply.locator('.bot-reply-body').click();
+  const centerDelta = await reply.evaluate(node => {
+    const thread = node.closest('.bot-thread').getBoundingClientRect();
+    const body = node.querySelector('.bot-reply-body').getBoundingClientRect();
+    return body.top + body.height / 2 - (thread.top + thread.height / 2);
+  });
+  if (Math.abs(centerDelta) > 1) await wheelBotConversation(page, centerDelta);
+  await hoverBotReply(page, reply);
 
   const taskReference = reply.locator('.bot-reply-task-references button[data-session-id]');
   assert.equal(await taskReference.count(), 1);
@@ -40,12 +49,12 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   const work = context.locator('.bot-work-row');
   await work.waitFor({ state: 'attached' });
   await closeReplyDetails(page);
-  await openWorkPanel(page);
-  const compactRows = page.locator('.bot-work-panel .bot-work-panel-session[data-session-id]');
+  await legacySessionEntry(page, { sessionId: referenceSessionId });
+  const compactRows = page.locator('.bot-work-panel [data-group="legacy"] button[data-session-id]');
   assert.equal(await compactRows.count(), 1);
-  assert.equal(await compactRows.locator('.bot-work-panel-row-title').count(), 1);
-  assert.equal(await compactRows.locator('svg.motion-spin').count(), 1);
-  checks.push('work panel unifies root tasks and nested child Agents without duplicating single-layer tasks');
+  assert.match(await compactRows.innerText(), /核查历史任务完成情况/);
+  assert.equal(await page.locator('.bot-work-panel [data-matter-row]').count(), 0);
+  checks.push('an unclaimed session appears once under legacy work and does not create a Matter');
   await checkWorkPanelLayout({ page, report, captureDirectory });
   await openReplyDetails(page, reply);
   assert.match(await work.locator(':scope > summary').textContent(), /核查历史任务完成情况.*正在运行中/);
@@ -131,17 +140,17 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
     : await page.locator('.bot-message-author span').last().innerText();
   assert.ok(followUpHint.includes(botName), 'handoff names the main bot responsible for follow-up');
   await closeReplyDetails(page);
-  await openWorkPanel(page);
+  await legacySessionEntry(page, initial.sessions[0]);
   const panelWork = compactRows;
-  await until(() => panelWork.getAttribute('aria-label'), text => /等待跟进/.test(text ?? ''));
-  assert.notEqual(await panelWork.getAttribute('data-tone'), 'attention');
-  change([{ ...initial.sessions[0], status: 'waiting_user', followUp: { owner: 'user', reason: 'human_request', inCurrentList: true } }]);
-  await until(() => panelWork.getAttribute('data-tone'), value => value === 'attention');
-  assert.equal(await panelWork.locator('xpath=ancestor::details[1]').getAttribute('data-lane'), 'needsYou');
-  assert.equal(await page.locator('.bot-work-panel-toggle').getAttribute('data-needs-user'), 'true');
+  await until(() => panelWork.textContent(), text => /等待跟进/.test(text ?? ''));
+  assert.equal(await page.locator('.bot-work-panel [data-group="needsYou"]').count(), 0);
+  change([{ ...initial.sessions[0], status: 'waiting_user', statusLabel: '等待你的选择',
+    followUp: { owner: 'user', reason: 'human_request', inCurrentList: true } }]);
+  await until(() => panelWork.textContent(), text => text.includes('等待你的选择'));
+  assert.equal(await page.locator('.bot-work-panel [data-group="needsYou"]').count(), 0);
   change([{ ...initial.sessions[0], status: 'waiting_user', followUp: { owner: 'bot', reason: 'technical_block', inCurrentList: true }, report: { summary: '需要确认是否只使用可读取的历史记录。' } }]);
-  await until(() => panelWork.getAttribute('data-tone'), value => value !== null && value !== 'attention');
-  report.workPanelOwnership = { hostOwner: true, botFollowUp: true, userRequest: true };
+  await until(() => panelWork.textContent(), text => text.includes('等待跟进'));
+  report.workPanelOwnership = { hostOwner: true, botFollowUp: true, userRequestLabel: true, unclaimedStaysSeparate: true };
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'work-waiting.png') });
   await openReplyDetails(page, reply);
   const waitingViewport = page.viewportSize();
@@ -202,8 +211,8 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   change([{ ...initial.sessions[0], status: 'accepted' }]);
   await until(() => work.getAttribute('data-status'), value => value === 'accepted');
   assert.match(await work.locator(':scope > summary').textContent(), /已签收/);
-  await page.locator('.bot-work-panel [data-lane="delivered"] .bot-work-panel-session[data-session-id]').waitFor({ state: 'attached' });
-  assert.equal(await page.locator('.bot-work-panel .bot-work-panel-session[data-session-id]').count(), 1);
+  assert.equal(await page.locator('.bot-work-panel [data-group="delivered"] [data-matter-row]').count(), 0);
+  assert.equal(await compactRows.count(), 1);
   change([]);
   await until(() => work.getAttribute('data-status'), value => value === 'unavailable');
   assert.match(await work.innerText(), /状态暂不可用/);

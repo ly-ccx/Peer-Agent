@@ -1,4 +1,5 @@
 import { BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
+import { scrollToBotMessage } from './bot-reply-details-checks.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { BOT_AVATAR_COLORS } from '@peer-agent/protocol';
@@ -7,6 +8,7 @@ import { resolveCatAvatarConfig } from '../renderer/src/project-agent/botCatPart
 /** Change the real isolated bot profile, then inspect production message paint. */
 export async function checkBotMessageColors({ page, until, report, captureDirectory }) {
   const workspaceId = (await page.locator('.bot-row.is-open').getAttribute('id')).slice('bot-row-'.length);
+  const originalRow = page.locator(`#bot-row-${workspaceId}`);
   const original = await page.evaluate(async workspaceId => ({
     avatar: (await window.peerAgent.projectAgentGet({ workspaceId })).item.profile.avatar,
     theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette,
@@ -24,13 +26,13 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
     await until(() => swatch.nth(index).getAttribute('aria-pressed'), value => value === 'true');
     await page.locator(BOT_DETAIL_CLOSE).click();
     await until(() => page.locator('.bot-convo').evaluate(node => node.style.getPropertyValue('--bot-message-accent')), value => value === color);
-    await reply.scrollIntoViewIfNeeded();
   };
   const cases = [];
   try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     for (const color of BOT_AVATAR_COLORS) {
       await changeColor(color);
+      await scrollToBotMessage(page, reply);
       for (const palette of ['frost', 'catppuccin']) for (const theme of ['dark', 'light']) {
         await page.evaluate(async ({ palette, theme }) => {
           document.documentElement.dataset.palette = palette; document.documentElement.dataset.theme = theme;
@@ -90,11 +92,11 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
     const expected = resolveCatAvatarConfig(switched.avatar, switchedId);
     assert.equal(switched.accent, expected.color);
     assert.equal(switched.breed, expected.coat.id);
-    await page.locator(`#bot-row-${workspaceId}`).click();
+    await originalRow.click();
     await until(() => page.locator('.bot-convo').evaluate(node => node.style.getPropertyValue('--bot-message-accent')), color => color === firstColor);
     report.botMessageColors = { cases, identitySwitch: true, savedColorApplied: true };
   } finally {
-    await page.locator(`#bot-row-${workspaceId}`).click();
+    if (!await originalRow.evaluate(node => node.classList.contains('is-open'))) await originalRow.click();
     await changeColor(original.avatar.color);
     await page.getByRole('button', { name: '机器人设置', exact: true }).click();
     await page.getByRole('tab', { name: '概况', exact: true }).click();

@@ -11,6 +11,7 @@
 //!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Classic switch + `F3` ModelPicker.
 
 mod coordination;
+mod matter;
 
 use self::coordination::TaskCoordination;
 use super::{
@@ -273,6 +274,7 @@ struct BotShellState<'a> {
     interaction_limit: usize,
     active_task_results: Vec<(String, String)>,
     coordination: TaskCoordination,
+    matter_panel: matter::MatterPanel,
     work_panel_open: bool,
     work_panel: BotWorkPanelView,
 }
@@ -394,6 +396,7 @@ impl<'a> BotShellState<'a> {
             interaction_limit: 40,
             active_task_results: Vec::new(),
             coordination: TaskCoordination::default(),
+            matter_panel: matter::MatterPanel::default(),
             work_panel_open: true,
             work_panel: BotWorkPanelView::default(),
         };
@@ -2258,6 +2261,14 @@ impl<'a> BotShellState<'a> {
                 },
                 links,
             );
+            if self.matter_panel.open
+                && self.approval.is_none()
+                && !self.model_picker.open
+                && !self.overlay.is_open()
+            {
+                self.matter_panel
+                    .render(frame, palette.panel, palette.text, palette.border);
+            }
         })?;
         if let (Some(approval), Some(size)) = (self.approval.as_mut(), shown_size) {
             approval.shown_at = Some(size);
@@ -2675,6 +2686,7 @@ impl<'a> BotShellState<'a> {
                             self.host.close();
                             return Ok(ShellOutcome::SwitchToClassic);
                         } else if key.code == KeyCode::F(3) {
+                            self.matter_panel.open = false;
                             if let Ok(groups) = load_picker_groups(&self.home) {
                                 self.model_picker.open_with(
                                     groups,
@@ -2684,7 +2696,18 @@ impl<'a> BotShellState<'a> {
                                 );
                                 dirty = true;
                             }
+                        } else if key.code == KeyCode::F(6)
+                            && let Some(workspace) = self.active_workspace_id.as_deref()
+                        {
+                            self.matter_panel.toggle(&self.home, workspace).await;
+                            dirty = true;
+                        } else if key.modifiers.is_empty()
+                            && let Some(workspace) = self.active_workspace_id.as_deref()
+                            && self.matter_panel.key(key.code, &self.home, workspace).await
+                        {
+                            dirty = true;
                         } else if key.code == KeyCode::F(4) {
+                            self.matter_panel.open = false;
                             self.toggle_work_panel();
                             dirty = true;
                         } else if key.code == KeyCode::Char('d')

@@ -45,6 +45,7 @@ export async function checkBotEvidence({ page, until, report, captureDirectory, 
   const open = async index => {
     await list.locator('button').nth(index).click();
     await view.waitFor();
+    await view.locator('.bot-evidence-content, .bot-evidence-empty').waitFor();
     assert.equal(await view.locator('details[open]').count(),0);
     assert.doesNotMatch(await view.innerText(), /tool-result:\/\/|NOT_FOUND|BODY_NOT_SAVED/);
   };

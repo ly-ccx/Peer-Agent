@@ -46,6 +46,10 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   let questionCount = 0;
   const ask = async () => {
     await composer.fill(`RC_DETAIL_QUESTION_${++questionCount}`); await composer.press('Enter');
+    // The preceding history case can leave the viewport on an older reply.
+    // Follow the latest conversation explicitly before looking for the new card.
+    const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
+    if (await latest.isVisible()) await latest.click();
     const card = page.locator('.bot-reply .bot-question');
     await card.waitFor();
     assert.equal(await page.locator('.bot-system .bot-question').count(), 0);
@@ -286,5 +290,5 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   report.questionRetirement = { noImplicitAnswer: true, choicesRetired: true, badgeCleared: true, historyRetained: true, retainedAfterSwitch: true };
   checks.push('a new topic quoting an older reply retires the pending question and needs-you badge without an answer; switching back preserves history without controls');
-  await checkBotChoiceMotion({ page, ask, canonical, report, captureDirectory });
+  await checkBotChoiceMotion({ page, ask, canonical, until, report, captureDirectory });
 }

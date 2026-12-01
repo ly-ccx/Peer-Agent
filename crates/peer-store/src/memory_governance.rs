@@ -170,6 +170,31 @@ impl MemoryGovernance {
         Ok(Some(output))
     }
 
+    /// Check an existing governance fence without opening it for writing.
+    pub fn existing_references_admitted(
+        data_root: &Path,
+        purge_key: &[u8; 32],
+        references: &[MemoryRef],
+        legacy_identities: bool,
+    ) -> Result<Option<bool>> {
+        Self::with_existing_reader(data_root, |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for reference in references {
+                let scope = &reference.scope_key;
+                let key = purge_token(purge_key, scope, &reference.id);
+                let is_revoked = if legacy_identities {
+                    identity_revoked(&tx, scope, &reference.id)?
+                } else {
+                    revoked(&tx, reference)?
+                };
+                if purged(&tx, scope, &key)? || is_revoked {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
     /// Legacy rows cannot prove a canonical Markdown revision. Check their
     /// identities against the same revocation and erase fences as compatibility
     /// import, without provisioning a governance database during search.

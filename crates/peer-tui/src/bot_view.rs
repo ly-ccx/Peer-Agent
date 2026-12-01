@@ -1152,9 +1152,9 @@ fn render_bot_status_bar(frame: &mut Frame<'_>, area: Rect, view: &BotShellView<
     };
     let hint_suffix = if sw >= 112 {
         if zh {
-            " · /classic 普通对话 · / 命令 · F3 模型 · F4 面板"
+            " · /classic 普通对话 · / 命令 · F3 模型 · F4 面板 · F6 任务书"
         } else {
-            " · /classic chat · / cmds · F3 model · F4 panel"
+            " · /classic chat · / cmds · F3 model · F4 panel · F6 Matters"
         }
     } else if sw >= 92 {
         if zh {
@@ -2475,6 +2475,7 @@ pub fn render_bot_shell_with_links(
                 /tasks             查看委派任务\n\
                 /task N            查看第 N 个任务详情与核验依据\n\
                 /panel             展开/收起右侧工作现场面板 (F4)\n\
+                F6                 查看任务书（只读）\n\
                 /cards             查看待处理卡片（对话内 Tab 可直选卡片按钮）\n\
                 /approve N         批准第 N 张卡片\n\
                 /deny N            拒绝第 N 张卡片\n\

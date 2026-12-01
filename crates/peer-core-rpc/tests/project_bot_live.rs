@@ -3675,3 +3675,196 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
     assert_eq!(latest["items"][4]["kind"], "user_decision");
     client.shutdown(handle).await;
 }
+
+#[tokio::test]
+async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_replies() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    peer_project_agent::memory::migration::migrate_rc46(&home, &|_| Ok(())).unwrap();
+    let (endpoint, recorded, stop) = spawn_mock_sse_queue(
+        [
+            "Root reply",
+            "A first reply",
+            "B first reply",
+            "A second reply",
+            "NO_REPLY",
+        ]
+        .into_iter()
+        .map(sse_text_response)
+        .collect(),
+        "Later reply",
+    )
+    .await;
+    let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({"path":ws_dir,"name":"Thread Bot","startFamiliarize":false}),
+        )
+        .await;
+    let ws = bot["profile"]["workspaceId"].as_str().unwrap();
+    assert!(peer_project_agent::memory::policy::effective_memory_policy(&home, ws).use_memory);
+    let memory_dir = home.join("projects").join(ws).join("memory");
+    fs::create_dir_all(memory_dir.join("topics")).unwrap();
+    fs::write(
+        memory_dir.join("MEMORY.md"),
+        "---\nid: default-handbook\ntitle: Shared handbook\nkind: decision\ntrust: stated\nstatus: active\npinned: false\nupdated_at: 2026-01-01T00:00:00Z\n---\nA shared managed index marker.",
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for title in ["Alpha Matter", "Beta Matter"] {
+        let matter = client.call("project.matter.create",json!({
+            "workspaceId":ws,"operationId":title.replace(' ', "-"),
+            "brief":{"title":title,"goal":format!("{title} exclusive goal"),"doneMeans":"Evidence is checked"}
+        })).await;
+        ids.push(matter["matterId"].as_str().unwrap().to_owned());
+    }
+    for (n, (target, needle)) in [
+        (None, "Root reply"),
+        (Some(&ids[0]), "A first reply"),
+        (Some(&ids[1]), "B first reply"),
+        (Some(&ids[0]), "A second reply"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = json!({"workspaceId":ws,"inputId":format!("thread-{n}"),"text":format!("Input marker {n}")});
+        let mut read = json!({"workspaceId":ws});
+        if let Some(target) = target {
+            input["matterId"] = json!(target);
+            read["matterId"] = json!(target);
+        }
+        if n == 3 {
+            let revised = client.call("project.matter.update",json!({
+                "workspaceId":ws,"matterId":ids[0],"operationId":"revise-alpha","revision":1,
+                "briefRevision":1,
+                "patch":{"brief":{"title":"Alpha Matter","goal":"Revised Alpha exclusive goal","doneMeans":"Evidence is checked"}},
+            })).await;
+            assert_eq!(revised["briefRevision"], 2, "{revised}");
+            let note = client.call("project.matter.comment",json!({
+                "workspaceId":ws,"matterId":ids[0],"operationId":"activity-marker","body":"A-only comment marker",
+            })).await;
+            assert_eq!(note["ok"], true, "{note}");
+        }
+        let accepted = client.call("project.bot.submitInput", input.clone()).await;
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let history = client
+                .call("project.bot.readConversation", read.clone())
+                .await;
+            if history["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["content"] == needle)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing {needle}: {history}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let ask = client.call("project.matter.update", json!({
+        "workspaceId":ws,"matterId":ids[1],"operationId":"ask-b","revision":1,
+        "patch":{"decision":{"context":"Choose next step","question":"Which option should we use?",
+            "options":[{"id":"left","label":"Left"},{"id":"right","label":"Right"}]}},
+    })).await;
+    assert_eq!(ask["status"], "waiting", "{ask}");
+    let detail = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":ws,"matterId":ids[1]}),
+        )
+        .await;
+    let answered = client.call("project.matter.answer_decision", json!({
+        "workspaceId":ws,"matterId":ids[1],"operationId":"answer-b","revision":2,
+        "answer":{"requestId":detail["matter"]["needsYouDecision"]["requestId"],"text":"Please keep the default"},
+    })).await;
+    assert_eq!(answered["ok"], true, "{answered}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let store = peer_store::matter::MatterStore::new(&home);
+    loop {
+        let done = store
+            .read(
+                ws,
+                |read| -> Result<_, peer_store::matter::MatterStoreError> {
+                    Ok(read
+                        .unwrap()
+                        .outbox(10)?
+                        .iter()
+                        .all(|intent| intent.kind != "wake_matter_thread"))
+                },
+            )
+            .unwrap();
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Matter quiet wake did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let quiet = client
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":ws,"matterId":ids[1]}),
+        )
+        .await;
+    assert_eq!(
+        quiet["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "agent_reply")
+            .count(),
+        1
+    );
+    let rows = recorded.lock().await;
+    assert_eq!(rows.len(), 5);
+    let systems: Vec<_> = rows
+        .iter()
+        .map(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "system")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        systems
+            .iter()
+            .all(|system| system.as_bytes() == systems[0].as_bytes())
+    );
+    assert!(systems[0].contains("A shared managed index marker."));
+    let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
+    assert!(!requests[0].contains("exclusive goal"));
+    assert!(requests[1].contains("Alpha Matter exclusive goal"));
+    assert!(!requests[1].contains("Beta Matter exclusive goal"));
+    assert!(!requests[2].contains("A first reply"));
+    assert!(!requests[3].contains("B first reply"));
+    assert!(requests[3].contains("Revised Alpha exclusive goal"));
+    assert!(requests[3].contains("A-only comment marker"));
+    assert!(requests[4].contains("Please keep the default"));
+    assert!(!requests[4].contains("A-only comment marker"));
+    drop(rows);
+    client.shutdown(handle).await;
+    stop.cancel();
+}

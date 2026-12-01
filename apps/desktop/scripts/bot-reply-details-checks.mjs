@@ -1,4 +1,5 @@
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE, BOT_DETAIL_TITLE } from './bot-detail-surface-selectors.mjs';
+import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 
 /** Search results can retain the previous snapshot while the new query loads. */
@@ -68,6 +69,7 @@ export async function scrollToBotMessage(page, message) {
 
 /** Enter the actual reply drawer by keyboard, never an inline disclosure. */
 export async function openReplyDetails(page, message) {
+  await closeCompactWorkPanel(page);
   await scrollToBotMessage(page, message);
   const history = message.locator('.bot-recovery-history');
   if (await history.count()) {
@@ -123,6 +125,7 @@ export async function openReplyDetails(page, message) {
 }
 
 export async function closeReplyDetails(page) {
+  await closeCompactWorkPanel(page);
   const replyId = await page.locator(BOT_DETAIL_SURFACE).locator('.bot-reply-details').getAttribute('data-reply-id');
   const mountedTrigger = await page.evaluate(id => {
     const reply = document.getElementById(`bot-msg-${id}`)?.closest('.bot-reply, .bot-system');

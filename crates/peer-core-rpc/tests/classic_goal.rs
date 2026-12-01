@@ -353,7 +353,8 @@ async fn init_client(client: &mut RpcGoalTestClient, next_id: &mut u64) {
             "project.objectives",
             "project.profile",
             "project.access",
-            "project.bot"
+            "project.bot",
+            "project.matter"
         ])
     );
     *next_id += 1;

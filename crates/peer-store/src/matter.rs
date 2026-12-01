@@ -1,0 +1,822 @@
+//! Device-local transactional storage for ADR 141. Domain transitions are
+//! supplied by the project agent and commit together with receipts and intents.
+
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, config::DbConfig, params,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+mod erasure;
+pub use erasure::MatterErasureReceipt;
+
+const SCHEMA_VERSION: i64 = 1;
+pub const MATTER_DATABASE: &str = "project-runtime/matters.sqlite";
+
+#[derive(Debug)]
+pub enum MatterStoreError {
+    Schema { found: i64, supported: i64 },
+    ErasurePending,
+    OperationConflict,
+    NotFound,
+    RevisionConflict { revision: u64, brief_revision: u64 },
+    SessionOwned,
+    Invalid,
+    Unavailable,
+}
+
+impl From<rusqlite::Error> for MatterStoreError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<serde_json::Error> for MatterStoreError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Invalid
+    }
+}
+
+pub type MatterStoreResult<T> = Result<T, MatterStoreError>;
+
+pub struct MatterStore {
+    path: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct MatterCommit {
+    pub receipt: Value,
+    pub replay: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct MatterVersions {
+    pub revision: u64,
+    pub brief_revision: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    pub activity_id: String,
+    pub seq: u64,
+    pub kind: String,
+    pub actor_kind: String,
+    pub body: String,
+    pub payload: Value,
+    pub operation_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug)]
+pub struct OutboxIntent {
+    pub id: i64,
+    pub matter_id: String,
+    pub activity_id: String,
+    pub kind: String,
+    pub state: String,
+    pub payload: Value,
+}
+
+impl MatterStore {
+    pub fn new(data_home: &Path) -> Self {
+        Self {
+            path: data_home.join(MATTER_DATABASE),
+        }
+    }
+
+    fn connect(&self, write: bool) -> MatterStoreResult<Option<Connection>> {
+        if !self.path.exists() {
+            if !write
+                && fs::symlink_metadata(&self.path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            if write {
+                let dir = self.path.parent().ok_or(MatterStoreError::Unavailable)?;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder
+                    .create(dir)
+                    .map_err(|_| MatterStoreError::Unavailable)?;
+                crate::platform::create_new_private_file(&self.path)
+                    .map_err(|_| MatterStoreError::Unavailable)?;
+            }
+        }
+        let parent = self.path.parent().ok_or(MatterStoreError::Unavailable)?;
+        if !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir())
+            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_file())
+        {
+            return Err(MatterStoreError::Unavailable);
+        }
+        let parent = parent
+            .canonicalize()
+            .map_err(|_| MatterStoreError::Unavailable)?;
+        let path = parent.join("matters.sqlite");
+        for suffix in [
+            "matters.sqlite-wal",
+            "matters.sqlite-shm",
+            "matters.sqlite-journal",
+        ] {
+            match fs::symlink_metadata(parent.join(suffix)) {
+                Ok(meta) if meta.file_type().is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(MatterStoreError::Unavailable),
+            }
+        }
+        let mode = if write {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let mut db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        let version = check_version(&db)?;
+        if write {
+            if version == 0 {
+                configure_wal(&db)?;
+            }
+            db.pragma_update(None, "secure_delete", true)?;
+            if version == 0 {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if check_version(&tx)? == 0 {
+                    tx.execute_batch(include_str!("matter/schema.sql"))?;
+                    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                }
+                tx.commit()?;
+            }
+        } else if version == 0 {
+            return Ok(None);
+        }
+        Ok(Some(db))
+    }
+
+    /// Run a scope-bound snapshot. A missing database represents an empty inventory.
+    pub fn read<T, E: From<MatterStoreError>>(
+        &self,
+        scope: &str,
+        query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let Some(mut conn) = self.connect(false)? else {
+            return query(None);
+        };
+        let tx = conn.transaction().map_err(MatterStoreError::from)?;
+        check_version(&tx)?;
+        erasure::check_pending(&tx)?;
+        query(Some(&MatterRead { db: &tx, scope }))
+    }
+
+    /// Use SQLite's cross-process writer lock for sequence allocation, CAS,
+    /// idempotency and all changes attached to one operation.
+    pub fn mutate<E: From<MatterStoreError>>(
+        &self,
+        scope: &str,
+        operation_id: &str,
+        request: &Value,
+        command: impl FnOnce(&MatterWrite<'_>) -> Result<Value, E>,
+    ) -> Result<MatterCommit, E> {
+        if operation_id.is_empty() || operation_id.len() > 160 {
+            return Err(MatterStoreError::Invalid.into());
+        }
+        let fingerprint = fingerprint(request)?;
+        self.write(scope, |tx| {
+            let existing: Option<(Vec<u8>, String)> = tx.read.db.query_row(
+                "SELECT fingerprint, receipt_json FROM matter_idempotency WHERE scope=?1 AND operation_id=?2",
+                params![scope, operation_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(MatterStoreError::from)?;
+            if let Some((hash, json)) = existing {
+                if hash != fingerprint {
+                    return Err(MatterStoreError::OperationConflict.into());
+                }
+                return Ok(MatterCommit { receipt: decode(&json)?, replay: true });
+            }
+            let receipt = command(tx)?;
+            let id = receipt["matterId"].as_str().ok_or(MatterStoreError::Invalid)?;
+            tx.read.db.execute(
+                "INSERT INTO matter_idempotency VALUES (?1,?2,?3,?4,?5)",
+                params![scope, operation_id, id, fingerprint, encode(&receipt)?],
+            ).map_err(MatterStoreError::from)?;
+            Ok(MatterCommit { receipt, replay: false })
+        })
+    }
+
+    pub fn write<T, E: From<MatterStoreError>>(
+        &self,
+        scope: &str,
+        command: impl FnOnce(&MatterWrite<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut db = self.connect(true)?.ok_or(MatterStoreError::Unavailable)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(MatterStoreError::from)?;
+        check_version(&tx)?;
+        erasure::check_pending(&tx)?;
+        let read = MatterRead { db: &tx, scope };
+        let result = command(&MatterWrite { read })?;
+        tx.commit().map_err(MatterStoreError::from)?;
+        Ok(result)
+    }
+}
+
+fn configure_wal(db: &Connection) -> MatterStoreResult<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        match db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => return Err(MatterStoreError::Unavailable),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(error.code, DatabaseBusy | DatabaseLocked)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn check_version(db: &Connection) -> MatterStoreResult<i64> {
+    let found = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&found) {
+        return Err(MatterStoreError::Schema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+fn encode(value: &impl Serialize) -> MatterStoreResult<String> {
+    Ok(serde_json::to_string(value)?)
+}
+fn decode<T: serde::de::DeserializeOwned>(json: &str) -> MatterStoreResult<T> {
+    Ok(serde_json::from_str(json)?)
+}
+fn fingerprint(value: &Value) -> MatterStoreResult<Vec<u8>> {
+    let mut canonical = value.clone();
+    canonical.sort_all_objects();
+    Ok(Sha256::digest(encode(&canonical)?).to_vec())
+}
+
+pub struct MatterRead<'a> {
+    db: &'a Connection,
+    scope: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub enum MatterGroup {
+    NeedsYou,
+    Active,
+    Delivered,
+    Cancelled,
+}
+
+impl MatterRead<'_> {
+    pub fn replay(
+        &self,
+        operation: &str,
+        request: &Value,
+    ) -> MatterStoreResult<Option<MatterCommit>> {
+        let row: Option<(Vec<u8>, String)> = self.db.query_row(
+            "SELECT fingerprint,receipt_json FROM matter_idempotency WHERE scope=?1 AND operation_id=?2",
+            params![self.scope,operation], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?;
+        if let Some((stored, receipt)) = row {
+            if stored != fingerprint(request)? {
+                return Err(MatterStoreError::OperationConflict);
+            }
+            return Ok(Some(MatterCommit {
+                receipt: decode(&receipt)?,
+                replay: true,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn get(&self, id: &str) -> MatterStoreResult<Value> {
+        let doc: String = self
+            .db
+            .query_row(
+                "SELECT document FROM matters WHERE scope=?1 AND matter_id=?2",
+                params![self.scope, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(MatterStoreError::NotFound)?;
+        decode(&doc)
+    }
+
+    pub fn last_activity_seq(&self, id: &str) -> MatterStoreResult<u64> {
+        Ok(self.db.query_row(
+            "SELECT activity_seq FROM matters WHERE scope=?1 AND matter_id=?2",
+            params![self.scope, id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn get_by_number(&self, number: u64) -> MatterStoreResult<Value> {
+        let doc: String = self
+            .db
+            .query_row(
+                "SELECT document FROM matters WHERE scope=?1 AND number=?2",
+                params![self.scope, number],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(MatterStoreError::NotFound)?;
+        decode(&doc)
+    }
+
+    pub fn counts(&self) -> MatterStoreResult<(u64, u64)> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FILTER(WHERE status NOT IN ('delivered','cancelled')),
+                    count(*) FILTER(WHERE status='cancelled') FROM matters WHERE scope=?1",
+            [self.scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    pub fn list(
+        &self,
+        group: MatterGroup,
+        before: Option<(&str, u64)>,
+        limit: u32,
+    ) -> MatterStoreResult<Vec<Value>> {
+        let (filter, clock) = match group {
+            MatterGroup::NeedsYou => (
+                "needs_you=1 AND status NOT IN ('delivered','cancelled')",
+                "last_effective_change_at",
+            ),
+            MatterGroup::Active => (
+                "needs_you=0 AND status NOT IN ('delivered','cancelled')",
+                "last_effective_change_at",
+            ),
+            MatterGroup::Delivered => ("status='delivered'", "delivered_at"),
+            MatterGroup::Cancelled => ("status='cancelled'", "last_effective_change_at"),
+        };
+        let (at, number) = before.unzip();
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT document FROM matters WHERE scope=?1 AND {filter}
+             AND (?2 IS NULL OR ({clock},number) < (?2,?3))
+             ORDER BY {clock} DESC,number DESC LIMIT ?4"
+        ))?;
+        documents(
+            stmt.query_map(params![self.scope, at, number, limit.min(101)], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    pub fn waiting_for(&self, kind: &str, reference: &str) -> MatterStoreResult<Vec<Value>> {
+        let (predicate, key) = if kind == "timer" {
+            (
+                "CAST(wake_source_ref AS INTEGER) <= CAST(?3 AS INTEGER)",
+                "CAST(wake_source_ref AS INTEGER)",
+            )
+        } else {
+            ("wake_source_ref=?3", "number")
+        };
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT document FROM matters WHERE scope=?1 AND status='waiting'
+              AND wake_source_kind=?2 AND {predicate} ORDER BY {key}, number LIMIT 100"
+        ))?;
+        documents(stmt.query_map(params![self.scope, kind, reference], |row| row.get(0))?)
+    }
+
+    pub fn activities(&self, id: &str, after: u64, limit: u32) -> MatterStoreResult<Vec<Activity>> {
+        self.activity_page(id, after, limit, false)
+    }
+
+    pub fn recent_activities(&self, id: &str, limit: u32) -> MatterStoreResult<Vec<Activity>> {
+        self.activity_page(id, 0, limit, true)
+    }
+
+    fn activity_page(
+        &self,
+        id: &str,
+        after: u64,
+        limit: u32,
+        reverse: bool,
+    ) -> MatterStoreResult<Vec<Activity>> {
+        let order = if reverse { "DESC" } else { "ASC" };
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT a.activity_id,a.seq,a.kind,a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
+             FROM matter_activities a JOIN matters m USING(matter_id)
+             WHERE m.scope=?1 AND a.matter_id=?2 AND a.seq>?3 ORDER BY a.seq {order} LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map(params![self.scope, id, after, limit.min(101)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get::<_, String>(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (activity_id, seq, kind, actor_kind, body, payload, operation_id, created_at) =
+                row?;
+            Ok(Activity {
+                activity_id,
+                seq,
+                kind,
+                actor_kind,
+                body,
+                payload: decode(&payload)?,
+                operation_id,
+                created_at,
+            })
+        })
+        .collect()
+    }
+
+    pub fn runs(
+        &self,
+        id: &str,
+        offset: u32,
+        limit: u32,
+        live_only: bool,
+    ) -> MatterStoreResult<Vec<Value>> {
+        let mut stmt = self.db.prepare(
+            "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2
+             AND (?3=0 OR state IN ('queued','running','waiting','stopping','unknown'))
+             ORDER BY rowid DESC LIMIT ?4 OFFSET ?5",
+        )?;
+        documents(stmt.query_map(
+            params![self.scope, id, live_only, limit.min(101), offset],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn run(&self, id: &str, session: &str, epoch: u64) -> MatterStoreResult<Value> {
+        let doc: String = self.db.query_row(
+            "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3 AND follow_up_epoch=?4",
+            params![self.scope, id, session, epoch], |r| r.get(0),
+        ).optional()?.ok_or(MatterStoreError::NotFound)?;
+        decode(&doc)
+    }
+
+    pub fn session_owner(&self, session_id: &str) -> MatterStoreResult<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT matter_id FROM matter_session_owners WHERE scope=?1 AND session_id=?2",
+                params![self.scope, session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn outbox(&self, limit: u32) -> MatterStoreResult<Vec<OutboxIntent>> {
+        let mut stmt = self.db.prepare(
+            "SELECT o.id,o.matter_id,o.activity_id,o.kind,o.state,o.payload_json FROM matter_outbox o
+             JOIN matters m USING (matter_id) WHERE m.scope=?1 AND o.state<>'settled' ORDER BY o.state='unknown', o.id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![self.scope, limit.min(100)], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, matter_id, activity_id, kind, state, payload) = row?;
+            Ok(OutboxIntent {
+                id,
+                matter_id,
+                activity_id,
+                kind,
+                state,
+                payload: decode(&payload)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn dispatch_intent(
+        &self,
+        matter: &str,
+        activity: &str,
+    ) -> MatterStoreResult<Option<OutboxIntent>> {
+        let row: Option<(i64, String, String)> = self.db.query_row(
+            "SELECT o.id,o.state,o.payload_json FROM matter_outbox o JOIN matters m USING(matter_id)
+             WHERE m.scope=?1 AND m.matter_id=?2 AND o.activity_id=?3 AND o.kind='dispatch_run'",
+            params![self.scope,matter,activity], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).optional()?;
+        row.map(|(id, state, payload)| {
+            Ok(OutboxIntent {
+                id,
+                matter_id: matter.to_owned(),
+                activity_id: activity.to_owned(),
+                kind: "dispatch_run".to_owned(),
+                state,
+                payload: decode(&payload)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn has_dispatch_intent(&self, id: &str) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_outbox o JOIN matters m USING(matter_id)
+             WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind='dispatch_run' AND o.state<>'settled')",
+            params![self.scope, id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn has_unsettled_execution(&self, id: &str) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND state IN
+                ('queued','running','waiting','stopping','unknown')) OR EXISTS(
+                SELECT 1 FROM matter_outbox o JOIN matters m USING(matter_id)
+                WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind IN ('dispatch_run','stop_run') AND o.state<>'settled')",
+            params![self.scope, id], |r| r.get(0),
+        )?)
+    }
+}
+
+fn documents(
+    rows: impl Iterator<Item = rusqlite::Result<String>>,
+) -> MatterStoreResult<Vec<Value>> {
+    rows.map(|row| decode(&row?)).collect()
+}
+
+/// Restricted transaction methods keep scope, sequence and CAS in the store.
+pub struct MatterWrite<'a> {
+    read: MatterRead<'a>,
+}
+impl<'a> std::ops::Deref for MatterWrite<'a> {
+    type Target = MatterRead<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.read
+    }
+}
+
+impl MatterWrite<'_> {
+    pub fn create(&self, id: &str, mut document: Value) -> MatterStoreResult<Value> {
+        let number: u64 = self.db.query_row(
+            "INSERT INTO matter_numbers VALUES (?1,1) ON CONFLICT(scope) DO UPDATE
+             SET last_number=last_number+1 RETURNING last_number",
+            [self.scope],
+            |row| row.get(0),
+        )?;
+        document["matterId"] = id.into();
+        document["workspaceId"] = self.scope.into();
+        document["number"] = number.into();
+        self.db.execute(
+            "INSERT INTO matters(matter_id,scope,number,document) VALUES (?1,?2,?3,?4)",
+            params![id, self.scope, number, encode(&document)?],
+        )?;
+        Ok(document)
+    }
+
+    pub fn verify(document: &Value, versions: MatterVersions) -> MatterStoreResult<()> {
+        let revision = document["revision"]
+            .as_u64()
+            .ok_or(MatterStoreError::Invalid)?;
+        let brief_revision = document["briefRevision"]
+            .as_u64()
+            .ok_or(MatterStoreError::Invalid)?;
+        if revision != versions.revision
+            || versions.brief_revision.is_some_and(|v| v != brief_revision)
+        {
+            return Err(MatterStoreError::RevisionConflict {
+                revision,
+                brief_revision,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn replace(
+        &self,
+        id: &str,
+        versions: MatterVersions,
+        document: &Value,
+    ) -> MatterStoreResult<()> {
+        if self.db.execute(
+            "UPDATE matters SET document=?1 WHERE scope=?2 AND matter_id=?3
+             AND revision=?4 AND (?5 IS NULL OR brief_revision=?5)",
+            params![
+                encode(document)?,
+                self.scope,
+                id,
+                versions.revision,
+                versions.brief_revision
+            ],
+        )? != 1
+        {
+            Self::verify(&self.get(id)?, versions)?;
+            return Err(MatterStoreError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub fn activity(&self, id: &str, activity: &mut Activity) -> MatterStoreResult<()> {
+        activity.seq = self.db.query_row(
+            "UPDATE matters SET activity_seq=activity_seq+1 WHERE scope=?1 AND matter_id=?2 RETURNING activity_seq",
+            params![self.scope, id], |r| r.get(0),
+        )?;
+        self.db.execute(
+            "INSERT INTO matter_activities VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                activity.activity_id,
+                id,
+                activity.seq,
+                activity.kind,
+                activity.actor_kind,
+                activity.body,
+                encode(&activity.payload)?,
+                activity.operation_id,
+                activity.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn link_run(
+        &self,
+        id: &str,
+        session: &str,
+        epoch: u64,
+        run: &Value,
+    ) -> MatterStoreResult<()> {
+        self.db.execute(
+            "INSERT INTO matter_session_owners VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+            params![self.scope, session, id],
+        )?;
+        if self.session_owner(session)?.as_deref() != Some(id) {
+            return Err(MatterStoreError::SessionOwned);
+        }
+        self.db.execute(
+            "INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document)
+            VALUES (?1,?2,?3,?4,?5) ON CONFLICT(matter_id,session_id,follow_up_epoch)
+            DO UPDATE SET document=excluded.document",
+            params![id, self.scope, session, epoch, encode(run)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn enqueue(
+        &self,
+        id: &str,
+        activity_id: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> MatterStoreResult<()> {
+        self.db.execute("INSERT INTO matter_outbox(matter_id,activity_id,kind,payload_json)
+            SELECT matter_id,?1,?2,?3 FROM matters WHERE scope=?4 AND matter_id=?5 ON CONFLICT DO NOTHING",
+            params![activity_id,kind,encode(payload)?,self.scope,id])?;
+        Ok(())
+    }
+
+    pub fn replace_operation_receipt(
+        &self,
+        operation: &str,
+        matter: &str,
+        receipt: &Value,
+    ) -> MatterStoreResult<()> {
+        self.db.execute("UPDATE matter_idempotency SET receipt_json=?1 WHERE scope=?2 AND operation_id=?3 AND matter_id=?4",
+            params![encode(receipt)?,self.scope,operation,matter])?;
+        Ok(())
+    }
+
+    pub fn set_intent_state(
+        &self,
+        id: i64,
+        expected: &str,
+        state: &str,
+    ) -> MatterStoreResult<bool> {
+        Ok(self.db.execute(
+            "UPDATE matter_outbox SET state=?1 WHERE id=?2 AND state=?3
+            AND matter_id IN (SELECT matter_id FROM matters WHERE scope=?4)",
+            params![state, id, expected, self.scope],
+        )? == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(super) fn document(title: &str) -> Value {
+        json!({"title":title,"goal":"goal","doneMeans":"done","status":"pending","revision":1,
+            "briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,
+            "cancelSettling":false,"deliveryHistory":[],"createdAt":"2026-12-01T00:00:00Z",
+            "updatedAt":"2026-12-01T00:00:00Z","lastEffectiveChangeAt":"2026-12-01T00:00:00Z"})
+    }
+
+    fn create(store: &MatterStore, id: &str, operation: &str) -> MatterStoreResult<MatterCommit> {
+        store.mutate("scope", operation, &json!({"id":id}), |tx| {
+            tx.create(id, document(id))
+        })
+    }
+
+    #[test]
+    fn matters_concurrent_numbers_idempotency_reopen_and_schema_fence() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(home.path());
+        assert!(
+            store
+                .read("scope", |db| Ok::<_, MatterStoreError>(db.is_none()))
+                .unwrap()
+        );
+        assert!(!home.path().join(MATTER_DATABASE).exists());
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let path = home.path().to_owned();
+                std::thread::spawn(move || {
+                    let store = MatterStore::new(&path);
+                    create(&store, &format!("matter-{n}"), &format!("op-{n}"))
+                        .unwrap()
+                        .receipt["number"]
+                        .as_u64()
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut numbers: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=8).collect::<Vec<_>>());
+        assert!(create(&store, "matter-2", "op-2").unwrap().replay);
+        assert!(matches!(
+            create(&store, "another", "op-2"),
+            Err(MatterStoreError::OperationConflict)
+        ));
+        let mut db = store.connect(true).unwrap().unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(
+            tx.execute("UPDATE matters SET number=1 WHERE number=2", [])
+                .is_err()
+        );
+        tx.execute("DELETE FROM matters WHERE number=8", [])
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            create(&store, "next", "op-next").unwrap().receipt["number"],
+            9
+        );
+        db.pragma_update(None, "user_version", 99).unwrap();
+        assert!(matches!(
+            create(&store, "future", "op-future"),
+            Err(MatterStoreError::Schema {
+                found: 99,
+                supported: 1
+            })
+        ));
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            99
+        );
+    }
+
+    #[test]
+    fn matters_cas_fails_at_each_revision() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(home.path());
+        let row = create(&store, "matter", "op").unwrap().receipt;
+        for check in [
+            MatterVersions {
+                revision: 2,
+                brief_revision: Some(1),
+            },
+            MatterVersions {
+                revision: 1,
+                brief_revision: Some(2),
+            },
+        ] {
+            assert!(matches!(
+                store.write("scope", |tx| tx.replace("matter", check, &row)),
+                Err(MatterStoreError::RevisionConflict {
+                    revision: 1,
+                    brief_revision: 1
+                })
+            ));
+        }
+    }
+}

@@ -3,13 +3,17 @@
  * 严守 ADR 110 / 124：活跃/历史边界唯一消费宿主 followUp.inCurrentList，
  * 隐藏 obligation_indexed，不在前端另建第二套状态过滤白名单。
  */
-import type { BotListItem, BotListSession, FollowUpProjection } from '@peer-agent/protocol';
+import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
+export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'>;
+
 export type ShellView =
   | { readonly kind: 'bot'; readonly workspaceId: string }
-  | { readonly kind: 'task'; readonly workspaceId: string; readonly sessionId: string };
+  | { readonly kind: 'matter'; readonly workspaceId: string; readonly matter: MatterTarget }
+  | { readonly kind: 'task'; readonly workspaceId: string; readonly sessionId: string;
+      readonly matterRun?: { readonly matter: MatterTarget; readonly run: MatterRun }; readonly legacy?: true };
 
 export interface NavigationState {
   readonly stack: readonly ShellView[];
@@ -64,7 +68,13 @@ export function currentNavigationView(state: NavigationState): ShellView | null 
 export function viewsEqual(a: ShellView | null, b: ShellView | null): boolean {
   if (!a || !b) return a === b;
   if (a.kind !== b.kind || a.workspaceId !== b.workspaceId) return false;
-  return a.kind === 'bot' ? true : b.kind === 'task' && a.sessionId === b.sessionId;
+  if (a.kind === 'matter' && b.kind === 'matter') return a.matter.matterId === b.matter.matterId;
+  if (a.kind === 'task' && b.kind === 'task') {
+    return a.sessionId === b.sessionId && a.legacy === b.legacy
+      && a.matterRun?.matter.matterId === b.matterRun?.matter.matterId
+      && a.matterRun?.run.followUpEpoch === b.matterRun?.run.followUpEpoch;
+  }
+  return a.kind === 'bot';
 }
 
 export function canGoBack(state: NavigationState): boolean {

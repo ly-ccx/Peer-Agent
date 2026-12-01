@@ -1,0 +1,822 @@
+//! Settle Matter outbox intents from canonical host facts.
+
+use super::*;
+use crate::{ProjectError, SessionSupervisor};
+use peer_store::{ConversationStore, matter::OutboxIntent};
+
+impl MatterError {
+    pub(crate) fn project_error(self) -> ProjectError {
+        let code = match self {
+            Self::Rejected(code) => code,
+            Self::Store(MatterStoreError::ErasurePending) => "MATTER_ERASURE_PENDING",
+            Self::Store(MatterStoreError::Schema { .. }) => "MATTER_SCHEMA_UNSUPPORTED",
+            Self::Store(_) => "MATTER_UNAVAILABLE",
+        };
+        ProjectError::code(code)
+    }
+}
+
+fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {
+    if unresolved_decision(doc) {
+        let decision = &doc["needsYouDecision"];
+        return Some(Waiting {
+            reason: decision["question"].as_str()?.to_owned(),
+            source: WakeSource {
+                kind: WakeKind::UserDecision,
+                r#ref: decision["requestId"].as_str()?.to_owned(),
+            },
+        });
+    }
+    if let Some(human) = human {
+        return Some(Waiting {
+            reason: "Waiting for a host approval or user input".to_owned(),
+            source: WakeSource {
+                kind: WakeKind::HostApproval,
+                r#ref: human["approvalId"]
+                    .as_str()
+                    .or_else(|| human["sessionId"].as_str())?
+                    .to_owned(),
+            },
+        });
+    }
+    let run = runs.iter().find(|run| run["state"] == "waiting")?;
+    Some(Waiting {
+        reason: "Waiting for the linked Worker to resume".to_owned(),
+        source: WakeSource {
+            kind: WakeKind::WorkerCoordination,
+            r#ref: run["sessionId"].as_str()?.to_owned(),
+        },
+    })
+}
+
+impl MatterService {
+    pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
+        let origin = &plan["delegationOrigin"];
+        if !origin["matterBriefRevision"].is_number() {
+            return true;
+        }
+        let Some(id) = origin["matterId"].as_str() else {
+            return true;
+        };
+        let Some(session) = origin["sessionId"].as_str() else {
+            return false;
+        };
+        self.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            let doc = read.get(id)?;
+            require_active(&doc)?;
+            let run = read.run(
+                id,
+                session,
+                origin["followUpEpoch"].as_u64().unwrap_or_default(),
+            )?;
+            Ok(run["state"] != "settled")
+        })
+        .unwrap_or(false)
+    }
+
+    pub(super) fn outbox(&self, scope: &str) -> Result<Vec<OutboxIntent>> {
+        self.read(scope, |read| match read {
+            Some(read) => Ok(read.outbox(100)?),
+            None => Ok(vec![]),
+        })
+    }
+
+    pub(crate) fn has_work(&self, scope: &str) -> bool {
+        let at = crate::parse_iso_ms(&now()).unwrap_or_default().to_string();
+        if self
+            .read(scope, |read| match read {
+                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()),
+                None => Ok(false),
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.outbox(scope).is_ok_and(|intents| {
+            intents.iter().any(|intent| {
+                intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                    || intent.kind == "dispatch_run"
+                        && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                        && self
+                            .rejected_initial_dispatch(scope, intent)
+                            .unwrap_or(false)
+            })
+        })
+    }
+
+    pub(crate) fn pump(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        main: &str,
+    ) -> Result<Vec<Value>> {
+        let intents = self.outbox(scope)?;
+        let mut changed = Vec::new();
+        for intent in &intents {
+            match intent.kind.as_str() {
+                "dispatch_run" => {
+                    if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, intent)? {
+                        changed.push(receipt);
+                    }
+                }
+                "stop_run" => {
+                    self.stop_runs(supervisor, scope, intent)?;
+                }
+                "emit_delivery_light_card" if intent.state == "pending" => {
+                    // Only the immutable activity link is copied to the chat.
+                    // Reading the actual delivery always passes the Matter fence.
+                    let at = intent.payload["deliveredAt"].as_str().ok_or_else(invalid)?;
+                    ConversationStore::new(&self.home)
+                        .append_message_idempotent(
+                            main,
+                            &json!({"id":format!("matter-delivery-{}",intent.activity_id),
+                            "role":"assistant", "kind":"system_card", "card":"matter_delivery",
+                            "content":"", "createdAt":at,
+                            "matterId":intent.matter_id,"activityId":intent.activity_id,
+                            "cards":[{"cardId":format!("matter-delivery-{}",intent.activity_id),
+                                "kind":"matter_delivery","matterId":intent.matter_id,
+                                "activityId":intent.activity_id}]}),
+                            at,
+                            None,
+                        )
+                        .map_err(|_| MatterStoreError::Unavailable)?;
+                    self.settle(scope, intent)?;
+                }
+                "memory_delivery_candidate"
+                    if intent.state == "pending"
+                        && matches!(self.store_candidate(scope, intent), Ok(true)) =>
+                {
+                    self.settle(scope, intent)?;
+                }
+                _ => {}
+            }
+        }
+        changed.extend(self.reconcile_runs(supervisor, scope)?);
+        changed.extend(self.reconcile_coordination(supervisor, scope)?);
+        Ok(changed)
+    }
+
+    fn rejected_initial_dispatch(&self, scope: &str, intent: &OutboxIntent) -> Result<bool> {
+        self.read(scope, |read| {
+            let doc = read
+                .ok_or(MatterStoreError::NotFound)?
+                .get(&intent.matter_id)?;
+            Ok(execution::rejected_initial_dispatch(&doc, &intent.payload))
+        })
+    }
+
+    fn reconcile_dispatch(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        intent: &OutboxIntent,
+    ) -> Result<Option<Value>> {
+        if intent.state == "pending" {
+            // Pending means the effect was never admitted. Do not replay a write
+            // from a prior cognition turn. That turn's operation keeps its identity.
+            self.settle(scope, intent)?;
+            return Ok(None);
+        }
+        let Some(operation) = intent.payload["operationId"].as_str() else {
+            return Ok(None);
+        };
+        for plan in supervisor.list_workspace_plans(scope) {
+            let origin = &plan["delegationOrigin"];
+            if origin["matterId"] == intent.matter_id
+                && origin["matterDispatchOperation"] == operation
+            {
+                let summary = supervisor.summarize(&plan);
+                let run = execution::run_fact(
+                    &plan,
+                    &summary,
+                    intent.payload["executionMode"]
+                        .as_str()
+                        .ok_or_else(invalid)?,
+                    intent.payload["briefRevision"]
+                        .as_u64()
+                        .ok_or_else(invalid)?,
+                );
+                return self
+                    .finish_dispatch(
+                        scope,
+                        operation,
+                        &intent.matter_id,
+                        intent.id,
+                        &intent.activity_id,
+                        &run,
+                    )
+                    .map(|commit| Some(commit.receipt));
+            }
+        }
+        // Older builds reserved new runs before applying the criterion limit.
+        // Keep unknown effects fenced unless the frozen brief proves this call
+        // could not have reached the supervisor and there is no matching plan.
+        if self.rejected_initial_dispatch(scope, intent)? {
+            return self.settle_rejected_dispatch(scope, operation, intent);
+        }
+        if intent.state == "dispatched" {
+            self.store.write(scope, |tx| -> Result<()> {
+                tx.set_intent_state(intent.id, "dispatched", "unknown")?;
+                Ok(())
+            })?;
+        }
+        Ok(None)
+    }
+
+    fn settle_rejected_dispatch(
+        &self,
+        scope: &str,
+        operation: &str,
+        intent: &OutboxIntent,
+    ) -> Result<Option<Value>> {
+        self.store.write(scope, |tx| {
+            let id = &intent.matter_id;
+            let mut doc = tx.get(id)?;
+            if !execution::rejected_initial_dispatch(&doc, &intent.payload)
+                || !tx.set_intent_state(intent.id, &intent.state, "settled")?
+            {
+                return Ok(None);
+            }
+            let versions = current_versions(&doc);
+            let op = Operation { scope, id: operation, actor: Actor::Host, memory_refs: &[] };
+            let activity = op.record(tx, &doc, "run_dispatched", "", json!({
+                "state":"rejected", "code":"EXECUTION_CRITERIA_LIMIT", "reservationActivityId":intent.activity_id,
+            }))?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            let mut result = receipt(&doc, &activity);
+            result["rejection"] = json!("EXECUTION_CRITERIA_LIMIT");
+            tx.replace_operation_receipt(operation, id, &result)?;
+            Ok(Some(result))
+        })
+    }
+
+    fn stop_runs(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        intent: &OutboxIntent,
+    ) -> Result<()> {
+        let (runs, has_unresolved_dispatch) = self.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            Ok((
+                read.runs(&intent.matter_id, 0, 100, true)?,
+                read.has_dispatch_intent(&intent.matter_id)?,
+            ))
+        })?;
+        if runs.is_empty() && !has_unresolved_dispatch {
+            self.settle(scope, intent)?;
+            return Ok(());
+        }
+        for run in runs {
+            let Some(session) = run["sessionId"].as_str() else {
+                continue;
+            };
+            if matches!(
+                run["state"].as_str(),
+                Some("queued" | "running" | "waiting")
+            ) && supervisor
+                .control_session(scope, session, "cancel", "Matter cancelled", true)
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_runs(&self, supervisor: &SessionSupervisor, scope: &str) -> Result<Vec<Value>> {
+        let mut changes = Vec::new();
+        for plan in supervisor.list_workspace_plans(scope) {
+            let origin = &plan["delegationOrigin"];
+            let Some(id) = origin["matterId"].as_str() else {
+                continue;
+            };
+            let Some(mode) = origin["matterExecutionMode"].as_str() else {
+                continue;
+            };
+            let Some(revision) = origin["matterBriefRevision"].as_u64() else {
+                continue;
+            };
+            let summary = supervisor.summarize(&plan);
+            let epoch = summary.follow_up_epoch.unwrap_or_default();
+            let old = self.read(scope, |read| {
+                let Some(read) = read else { return Ok(None) };
+                match read.run(id, &summary.session_id, epoch) {
+                    Ok(row) => Ok(Some(row)),
+                    Err(MatterStoreError::NotFound) => Ok(None),
+                    Err(error) => Err(error.into()),
+                }
+            })?;
+            let Some(old) = old else { continue };
+            let mut run = execution::run_fact(&plan, &summary, mode, revision);
+            if run["git"]["isolation"] != "worktree" && old["git"]["isolation"] == "worktree" {
+                run["git"] = old["git"].clone();
+                run["liveIsolationLost"] = true.into();
+            }
+            if run == old {
+                continue;
+            }
+            let operation = format!(
+                "run:{}",
+                crate::sha256_hex(
+                    format!("{}:{}:{}", summary.session_id, epoch, summary.updated_at).as_bytes()
+                )
+            );
+            let op = Operation {
+                scope,
+                id: &operation,
+                actor: Actor::Host,
+                memory_refs: &[],
+            };
+            let commit = self.mutate(&op, &run, |tx| {
+                let mut doc = tx.get(id)?;
+                let versions = current_versions(&doc);
+                tx.link_run(id, &summary.session_id, epoch, &run)?;
+                let updated = op.record(tx, &doc, "run_settled", "", run.clone())?;
+                let live = tx.runs(id, 0, 100, true)?;
+                let human_run = live.iter().find(|run| {
+                    matches!(
+                        run["hostStatus"].as_str(),
+                        Some("waiting_user" | "awaiting_approval")
+                    )
+                });
+                let needs_you = human_run.is_some() || unresolved_decision(&doc);
+                doc["otherHumanGate"] = human_run.is_some().into();
+                doc["needsYou"] = needs_you.into();
+                let progressing = live.iter().any(|run| run["state"] == "running");
+                let owned_wait = doc["waiting"]["source"]["kind"]
+                    .as_str()
+                    .is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            "host_approval" | "worker_coordination" | "user_decision"
+                        )
+                    });
+                if !doc["cancelSettling"].as_bool().unwrap_or_default()
+                    && (matches!(doc["status"].as_str(), Some("in_progress" | "pending"))
+                        || owned_wait)
+                {
+                    if progressing {
+                        set_state(&mut doc, Status::InProgress, None)?;
+                    } else if let Some(wait) = run_wait(&doc, human_run, &live) {
+                        set_state(&mut doc, Status::Waiting, Some(&wait))?;
+                    } else {
+                        set_state(&mut doc, Status::Pending, None)?;
+                    }
+                }
+                if run["state"] == "settled"
+                    && old["state"] != "settled"
+                    && doc["cancelSettling"] != true
+                {
+                    tx.enqueue(
+                        id,
+                        &updated.activity_id,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId":summary.session_id, "followUpEpoch":epoch,
+                            "status":summary.status, "wakeKind":"session_ended",
+                        }),
+                    )?;
+                }
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                Ok(receipt(&doc, &updated))
+            })?;
+            if !commit.replay {
+                changes.push(commit.receipt);
+            }
+        }
+        let pending = self.list(
+            scope,
+            &ListPage {
+                limit: Some(100),
+                ..Default::default()
+            },
+        )?;
+        for row in ["needsYou", "active"]
+            .into_iter()
+            .flat_map(|group| pending[group].as_array().into_iter().flatten())
+        {
+            if row["cancelSettling"] == true {
+                let id = matter_id(row)?;
+                if let Some(change) = self.finish_cancellation(scope, id)? {
+                    changes.push(change);
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    pub(super) fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {
+        let operation = format!("cancel-settled:{id}");
+        let op = Operation {
+            scope,
+            id: &operation,
+            actor: Actor::Host,
+            memory_refs: &[],
+        };
+        self.store.write(scope, |tx| {
+            let mut doc = tx.get(id)?;
+            if doc["cancelSettling"] != true || tx.has_unsettled_execution(id)? {
+                return Ok(None);
+            }
+            let versions = current_versions(&doc);
+            finalize_cancel(&mut doc)?;
+            let activity = op.record(tx, &doc, "cancelled", "", json!({"cancelSettled":true}))?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            Ok(Some(receipt(&doc, &activity)))
+        })
+    }
+
+    pub(super) fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {
+        self.store.write(scope, |tx| -> Result<()> {
+            tx.set_intent_state(intent.id, &intent.state, "settled")?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn wake_events(&self, scope: &str) -> Result<Vec<Value>> {
+        Ok(self.outbox(scope)?.into_iter().filter(|intent| {
+            intent.kind == "wake_matter_thread" && intent.state == "pending"
+        }).map(|intent| json!({
+            "eventId":format!("matter-wake-{}", intent.activity_id),
+            "matterOutboxId":intent.id,"targetConversationId":intent.matter_id,
+            "kind":intent.payload["wakeKind"].as_str().unwrap_or("matter_updated"),
+            "workspaceId":scope, "sessionId":intent.payload["sessionId"],"payload":intent.payload
+        })).collect())
+    }
+
+    pub(crate) fn reconcile_wake_receipts(
+        &self,
+        scope: &str,
+        target: &str,
+        events: &mut Vec<Value>,
+    ) -> Result<()> {
+        if !events
+            .iter()
+            .any(|event| event["matterOutboxId"].is_number())
+        {
+            return Ok(());
+        }
+        self.safe_item(scope, target)?;
+        let conversations = ConversationStore::new(&self.home);
+        let history = crate::read_full_conversation_messages(&conversations, target)
+            .map_err(|_| MatterStoreError::Unavailable)?;
+        let observed: HashSet<_> = history
+            .iter()
+            .flat_map(|entry| {
+                entry["meta"]["matterWakeEventIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+            })
+            .collect();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["matterOutboxId"].is_number()
+                    && event["eventId"]
+                        .as_str()
+                        .is_some_and(|id| observed.contains(id))
+            })
+            .cloned()
+            .collect();
+        self.settle_wakes(scope, &completed)?;
+        events.retain(|event| {
+            !event["matterOutboxId"].is_number()
+                || event["eventId"]
+                    .as_str()
+                    .is_none_or(|id| !observed.contains(id))
+        });
+        Ok(())
+    }
+
+    pub(crate) fn settle_wakes(&self, scope: &str, events: &[Value]) -> Result<()> {
+        let ids: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["matterOutboxId"].as_i64())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.store.write(scope, |tx| -> Result<()> {
+            for id in ids {
+                tx.set_intent_state(id, "pending", "settled")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl MatterService {
+    pub(crate) fn reconcile_coordination(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+    ) -> Result<Vec<Value>> {
+        let rows = supervisor
+            .matter_coordination_decisions(scope)
+            .map_err(|error| MatterError::Rejected(error.code))?;
+        let mut result = Vec::new();
+        for row in &rows {
+            let Some(id) = row["matterId"].as_str() else {
+                continue;
+            };
+            let Some(request) = row["requestId"].as_str() else {
+                continue;
+            };
+            let Some(revision) = row["revision"].as_u64() else {
+                continue;
+            };
+            let operation = format!("coordination:{request}:{revision}");
+            let op = Operation {
+                scope,
+                id: &operation,
+                actor: Actor::Host,
+                memory_refs: &[],
+            };
+            let change = self.store.write(scope, |tx| -> Result<Option<_>> {
+                let mut doc = tx.get(id)?;
+                if require_active(&doc).is_err() {
+                    return Ok(None);
+                }
+                let versions = current_versions(&doc);
+                let same = doc["needsYouDecision"]["requestId"] == request;
+                let activity = if row["open"] == true {
+                    if unresolved_decision(&doc) || same || !row["card"].is_object() {
+                        return Ok(None);
+                    }
+                    let mut card = row["card"].clone();
+                    card["linkedCoordinationRequestId"] = request.into();
+                    card["coordinationRevision"] = revision.into();
+                    card["allowFreeText"] = true.into();
+                    card["createdAt"] = json!(now());
+                    doc["needsYouDecision"] = card.clone();
+                    doc["needsYou"] = true.into();
+                    if !tx
+                        .runs(id, 0, 100, true)?
+                        .iter()
+                        .any(|run| run["state"] == "running" && run["hostStatus"] != "waiting_user")
+                    {
+                        let question = card["question"]
+                            .as_str()
+                            .unwrap_or("Worker needs a user decision");
+                        set_state(
+                            &mut doc,
+                            Status::Waiting,
+                            Some(&Waiting {
+                                reason: question.to_owned(),
+                                source: WakeSource {
+                                    kind: WakeKind::UserDecision,
+                                    r#ref: request.to_owned(),
+                                },
+                            }),
+                        )?;
+                    }
+                    op.record(tx, &doc, "decision_asked", "", card)?
+                } else if same
+                    && unresolved_decision(&doc)
+                    && row["receipt"]["receiptId"].is_string()
+                {
+                    let card = &mut doc["needsYouDecision"];
+                    let receipt = &row["receipt"];
+                    card["settledAt"] = receipt["answeredAt"].clone();
+                    card["answerOptionId"] = receipt["chosenOption"]["id"].clone();
+                    card["answerText"] = receipt["freeText"].clone();
+                    card["answerReceiptId"] = receipt["receiptId"].clone();
+                    doc["needsYou"] = Value::Bool(doc["otherHumanGate"] == true);
+                    if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == request {
+                        set_state(&mut doc, Status::Pending, None)?;
+                    }
+                    op.record(tx, &doc, "decision_answered", "", receipt.clone())?
+                } else {
+                    return Ok(None);
+                };
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+                Ok(Some(receipt(&doc, &activity)))
+            });
+            match change {
+                Ok(Some(change)) => result.push(change),
+                Ok(None) | Err(MatterError::Store(MatterStoreError::NotFound)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn answer_user_decision(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        operation: &str,
+        id: &str,
+        versions: MatterVersions,
+        answer: Answer,
+    ) -> Result<MatterCommit> {
+        validate_key(operation)?;
+        let fingerprint = json!([
+            "answer",
+            id,
+            versions.revision,
+            versions.brief_revision,
+            answer
+        ]);
+        let (prior, decision) = self.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            let doc = read.get(id)?;
+            Ok((
+                read.replay(operation, &json!(["user", fingerprint]))?,
+                doc["needsYouDecision"].clone(),
+            ))
+        })?;
+        if let Some(prior) = prior {
+            return Ok(prior);
+        }
+        if decision["linkedCoordinationRequestId"] != answer.request_id {
+            return self.answer_decision(scope, operation, id, versions, answer);
+        }
+        let canonical = supervisor
+            .matter_coordination_decisions(scope)
+            .map_err(|error| MatterError::Rejected(error.code))?;
+        let receipt = canonical
+            .iter()
+            .find(|row| row["matterId"] == id && row["requestId"] == answer.request_id)
+            .map(|row| &row["receipt"]);
+        let receipt_id = if let Some(receipt) = receipt.filter(|receipt| receipt.is_object()) {
+            let same = receipt["inputId"] == operation
+                && receipt["chosenOption"]["id"].as_str() == answer.option_id.as_deref()
+                && receipt["freeText"].as_str() == answer.text.as_deref().map(str::trim);
+            if !same {
+                return Err(MatterError::Rejected("DECISION_CLOSED"));
+            }
+            receipt["receiptId"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .to_owned()
+        } else {
+            self.read(scope, |read| {
+                let doc = checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)?;
+                require_active(&doc)
+            })?;
+            let input = peer_protocol::SubmitCoordinationDecision {
+                workspace_id: scope.to_owned(),
+                request_id: answer.request_id.clone(),
+                expected_revision: decision["coordinationRevision"]
+                    .as_u64()
+                    .ok_or_else(invalid)?,
+                chosen_option_id: answer.option_id.clone(),
+                free_text: answer.text.clone(),
+                action_kind: peer_protocol::CoordinationDecisionAction::Answer,
+                actor_ref: "local-user".to_owned(),
+                input_id: operation.to_owned(),
+            };
+            supervisor
+                .submit_coordination_decision(input)
+                .map_err(|error| MatterError::Rejected(error.code))?
+                .receipt_id
+        };
+        self.reconcile_coordination(supervisor, scope)?;
+        let op = Operation {
+            scope,
+            id: operation,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.mutate(&op, &fingerprint, |tx| {
+            let doc = tx.get(id)?;
+            Ok(json!({"ok":true,"version":VERSION,"workspaceId":scope,"matterId":id,
+                "number":doc["number"],"revision":doc["revision"],"briefRevision":doc["briefRevision"],
+                "status":doc["status"], "requestId":answer.request_id,"answerReceiptId":receipt_id,
+            }))
+        })
+    }
+}
+
+impl MatterService {
+    pub(super) fn verify_wake_source(&self, scope: &str, source: &WakeSource) -> Result<()> {
+        let known = match source.kind {
+            WakeKind::Timer => source
+                .r#ref
+                .parse::<i64>()
+                .is_ok_and(|at| at > crate::parse_iso_ms(&now()).unwrap_or_default()),
+            WakeKind::ObjectiveWatch | WakeKind::PrCiWatch => {
+                crate::ObjectiveStore::new(&self.home)
+                    .list(scope)
+                    .is_ok_and(|items| {
+                        items
+                            .iter()
+                            .filter(|item| {
+                                item.status == "active" && item.pending_confirmation != Some(true)
+                            })
+                            .any(|item| {
+                                item.watches.iter().any(|watch| {
+                                    watch["watchId"].as_str().is_some_and(|watch| {
+                                        format!("{}:{watch}", item.objective_id) == source.r#ref
+                                    })
+                                })
+                            })
+                    })
+            }
+            WakeKind::UserDecision => true,
+            WakeKind::HostApproval | WakeKind::WorkerCoordination => false,
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(MatterError::Rejected("WAKE_SOURCE_NOT_FOUND"))
+        }
+    }
+
+    pub(crate) fn admit_wake_sources(
+        &self,
+        scope: &str,
+        now_ms: i64,
+        events: &[Value],
+    ) -> Result<Vec<Value>> {
+        let mut changes = self.record_source_wake(scope, "timer", &now_ms.to_string(), None)?;
+        for event in events {
+            if event["kind"] != "objective_signal" || event["workspaceId"] != scope {
+                continue;
+            }
+            let (Some(objective), Some(watch)) =
+                (event["objectiveId"].as_str(), event["watchId"].as_str())
+            else {
+                continue;
+            };
+            for kind in ["objective_watch", "pr_ci_watch"] {
+                changes.extend(self.record_source_wake(
+                    scope,
+                    kind,
+                    &format!("{objective}:{watch}"),
+                    Some(event),
+                )?);
+            }
+        }
+        Ok(changes)
+    }
+
+    fn record_source_wake(
+        &self,
+        scope: &str,
+        kind: &str,
+        reference: &str,
+        event: Option<&Value>,
+    ) -> Result<Vec<Value>> {
+        let docs = self.read(scope, |read| match read {
+            Some(read) => Ok(read.waiting_for(kind, reference)?),
+            None => Ok(Vec::new()),
+        })?;
+        let mut receipts = Vec::new();
+        for expected in &docs {
+            let id = matter_id(expected)?;
+            let due_source = &expected["waiting"]["source"];
+            let event_id = event
+                .and_then(|event| event["eventId"].as_str())
+                .or_else(|| due_source["ref"].as_str())
+                .ok_or_else(invalid)?;
+            let operation = format!(
+                "wake:{}",
+                crate::sha256_hex(format!("{id}:{kind}:{event_id}").as_bytes())
+            );
+            let op = Operation {
+                scope,
+                id: &operation,
+                actor: Actor::Host,
+                memory_refs: &[],
+            };
+            let change =
+                self.mutate(&op, &json!([id, due_source, event_id]), |tx| {
+                    let mut doc = tx.get(id)?;
+                    let versions = current_versions(&doc);
+                    if doc["waiting"]["source"] != *due_source || doc["cancelSettling"] == true {
+                        return Err(MatterError::Rejected("WAKE_OBSOLETE"));
+                    }
+                    set_state(&mut doc, Status::Pending, None)?;
+                    let activity = op.record(
+                        tx,
+                        &doc,
+                        "status_changed",
+                        "",
+                        json!({"wakeSource":due_source,"eventId":event_id}),
+                    )?;
+                    tx.enqueue(id,&activity.activity_id,"wake_matter_thread",&json!({
+                    "wakeKind":"matter_wait_source","source":due_source,"hostEventId":event_id,
+                }))?;
+                    bump(&mut doc, true);
+                    tx.replace(id, versions, &doc)?;
+                    Ok(receipt(&doc, &activity))
+                });
+            match change {
+                Ok(commit) if !commit.replay => receipts.push(commit.receipt),
+                Ok(_) | Err(MatterError::Rejected("WAKE_OBSOLETE")) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(receipts)
+    }
+}

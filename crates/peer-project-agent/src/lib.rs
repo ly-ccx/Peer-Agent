@@ -26,6 +26,7 @@ pub mod inherited_background;
 pub mod input_queue;
 pub mod interactive_provider;
 pub mod interactive_results;
+pub mod matter;
 pub mod memory;
 pub mod objectives;
 pub mod obligation;

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { BotProfile, InputDraftTaskRef, ModelRoutingMenuOption } from '@peer-agent/protocol';
+import type { BotProfile, InputDraftTaskRef, MatterRun, ModelRoutingMenuOption } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
@@ -15,6 +15,8 @@ import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
 import { CoordinationDecision } from '../coordination/CoordinationDecision';
 import { CoordinationLog } from '../coordination/CoordinationLog';
+import { MatterLineage } from '../matter/MatterPrimitives';
+import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
@@ -32,6 +34,8 @@ interface PendingTaskApproval {
 }
 
 export interface TaskWorkspaceViewProps {
+  readonly matterRun?: MatterRun;
+  readonly matterId?: string;
   readonly workspaceId: string;
   readonly workspacePath: string;
   readonly profile: BotProfile;
@@ -106,6 +110,7 @@ interface TaskFollowUpFeedback {
 /** Leaf composer owning followUpText so per-keystroke updates never re-render TaskWorkspaceView or ChatSurface. */
 const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   workspaceId,
+  matterId,
   sessionId,
   title,
   botDisplayName,
@@ -118,6 +123,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   cancelBusy,
 }: {
   readonly workspaceId: string;
+  readonly matterId?: string;
   readonly sessionId: string;
   readonly title: string;
   readonly botDisplayName: string;
@@ -129,6 +135,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   readonly onCancel?: MouseEventHandler<HTMLButtonElement>;
   readonly cancelBusy?: boolean;
 }) {
+  const operation = useRef(createMatterOperationIds());
   const [followUpText, setFollowUpText] = useState('');
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [permissionSaving, setPermissionSaving] = useState(false);
@@ -147,7 +154,8 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
     try {
       const result = await clientApi.projectAgentSubmitInput({
         workspaceId,
-        inputId: crypto.randomUUID(),
+        ...(matterId ? { matterId } : {}),
+        inputId: matterId ? operation.current.for({ matterId, sessionId, answerTo, text: trimmed }) : crypto.randomUUID(),
         text: trimmed,
         surface: 'desktop',
         taskRefs: [sessionId],
@@ -159,7 +167,8 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
           error: true,
         });
       } else {
-        setFollowUpText('');
+        operation.current.clear();
+        setFollowUpText(current => current.trim() === trimmed ? '' : current);
         onFeedback({
           text: isZh ? `已发送给 ${botDisplayName}` : `Sent to ${botDisplayName}`,
         });
@@ -235,6 +244,8 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
 });
 
 export function TaskWorkspaceView({
+  matterRun,
+  matterId,
   workspaceId,
   workspacePath,
   profile,
@@ -464,8 +475,9 @@ export function TaskWorkspaceView({
   return (
     <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
-        <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
-          i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />
+        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} /></div>
+          : <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
+            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />}
 
         {pendingApproval ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
@@ -482,7 +494,7 @@ export function TaskWorkspaceView({
         <div className="bot-task-coordination-facts">
           <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
             card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
-          <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} i18n={i18n} />
+          <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} followUpEpoch={matterRun?.followUpEpoch} i18n={i18n} />
         </div>
 
         {context?.question && !session.coordinationDecision ? (
@@ -597,6 +609,7 @@ export function TaskWorkspaceView({
               /> : null}
               <TaskFollowUpComposer
                 workspaceId={workspaceId}
+                matterId={matterId}
                 sessionId={sessionId}
                 title={title}
                 botDisplayName={profile.displayName}

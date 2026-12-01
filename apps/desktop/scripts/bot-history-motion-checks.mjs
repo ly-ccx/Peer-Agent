@@ -130,6 +130,8 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   checks.push('light/dark and 390px large type fit; transient read failure can retry, true empty stays distinct, close/Escape restore the app-menu focus');
 
   await page.evaluate(({ theme, palette }) => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.palette = palette; }, { theme, palette });
+  await page.setViewportSize({ width: 900, height: viewport.height });
+  await page.waitForFunction(() => document.querySelector('.bot-work-layout').dataset.workPanelWide === 'false');
   await openWorkPanel(page);
   const panelToggle = page.locator('.bot-work-panel-toggle');
   const samples = report.disclosureFrames = {};
@@ -149,6 +151,7 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   samples.panelOpen = await recordPanelMotion(page, panelToggle, true);
   await recordPanelMotion(page, panelToggle, false);
   samples.panelReverse = await recordPanelMotion(page, panelToggle, true, true);
+  await page.setViewportSize(viewport);
   const workReply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, workReply); await openReplyDetails(page, workReply);
   const work = page.locator(BOT_DETAIL_SURFACE).locator('.bot-work-row').first();
@@ -237,11 +240,12 @@ export async function recordDisclosure(locator, open, reverse = false, observed,
 
 
 export async function recordPanelMotion(page, toggle, open, reverse = false) {
-  await page.waitForFunction(() => document.querySelector('.bot-work-layout').getAnimations({ subtree: true }).every(a =>
+  await page.waitForFunction(() => document.querySelector('.bot-work-panel').getAnimations().every(a =>
     a.playState !== 'running' || !Number.isFinite(a.effect?.getComputedTiming().endTime)), null, { timeout: 5000 });
   await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1 });
-  await toggle.click();
-  if (reverse) { await new Promise(resolve => setTimeout(resolve, 85)); await toggle.click(); }
+  const close = page.locator('.bot-work-panel .matter-icon-button');
+  await (open ? toggle : close).click();
+  if (reverse) { await new Promise(resolve => setTimeout(resolve, 85)); await close.click({ force: true }); }
   const capture = await toggle.evaluate(button => button.__rcMotionCapture);
   await toggle.evaluate(button => { delete button.__rcMotionCapture; });
   assert.equal(capture.timedOut, false); assert.equal(capture.clicks, reverse ? 2 : 1);

@@ -224,10 +224,14 @@ export async function checkNativeBotInterruptedQueue({ page, model, until, repor
   for (const text of ['RC scripted reply: ?', 'RC scripted reply: 啥情况?']) {
     await thread(page).getByText(text, { exact: true }).waitFor();
   }
-  const rows = history(home, bot);
+  const followups = ['?', '啥情况?'];
+  const rows = await until(() => history(home, bot), messages => followups.every(text => {
+    const input = messages.findLast(row => row.kind === 'user_input' && row.content === text);
+    return input && messages.some(row => row.kind === 'agent_reply' && row.replyTo?.includes(input.id));
+  }));
   const stopped = rows.findLast(row => row.card === 'agent_stopped');
   assert.ok(stopped);
-  for (const text of ['?', '啥情况?']) {
+  for (const text of followups) {
     const input = rows.findLast(row => row.kind === 'user_input' && row.content === text);
     assert.ok(input);
     assert.deepEqual(rows.filter(row => row.kind === 'agent_reply' && row.replyTo?.includes(input.id))

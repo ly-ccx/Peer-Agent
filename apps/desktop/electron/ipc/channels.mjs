@@ -288,6 +288,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:mark-read',
   'project-agent:read-avatar',
   'project-agent:read-conversation',
+  'project-agent:matter',
   'project-agent:read-input-image',
   'project-agent:read-evidence',
   'project-agent:read-git-status',
@@ -447,6 +448,7 @@ const EVENT_CHANNELS = Object.freeze([
   'project-agent:changed',
   'project-agent:obligation-grants',
   'project-agent:conversation-changed',
+  'project-agent:matter-changed',
   'project-agent:activity',
   // Task and Bot notifications still route here. Keep the existing wire name.
   'quick-chat:open-conversation',

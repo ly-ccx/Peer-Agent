@@ -177,7 +177,7 @@ impl ConversationStore {
         log::replace(&file, &log::encode(&index)?, cancel)?;
         Ok(meta)
     }
-    /// Create a canonical `project_agent` or `work_session` conversation in the shared index.
+    /// Create a canonical project conversation in the shared index.
     pub fn create_project_conversation(
         &self,
         input: &NewProjectConversation<'_>,
@@ -191,7 +191,10 @@ impl ConversationStore {
         if input.title.is_empty()
             || input.title.len() > 1024
             || !valid_id(input.workspace_id, true)
-            || !matches!(input.role, "project_agent" | "work_session")
+            || !matches!(
+                input.role,
+                "project_agent" | "work_session" | "matter_thread"
+            )
             || !matches!(input.mode, "chat" | "plan" | "goal" | "project_agent")
             || !timestamp(input.created_at)
             || input.workspace_path.is_some_and(|p| p.len() > 16_384)

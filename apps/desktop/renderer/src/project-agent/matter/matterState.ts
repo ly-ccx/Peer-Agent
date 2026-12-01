@@ -1,0 +1,182 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { MatterActivity, MatterDetail, MatterGroup, MatterList, MatterListPage, MatterRun, MatterSummary } from '@peer-agent/protocol';
+import { clientApi } from '../../clientApi';
+import { createConversationRefresh } from '../state/conversationRefresh';
+
+export const matterGroups = ['needsYou', 'active', 'delivered', 'cancelled'] as const;
+
+export function normalizeMatterList(list: MatterList): MatterList {
+  const seen = new Set<string>();
+  const result = { ...list };
+  for (const group of matterGroups) {
+    result[group] = list[group].filter(row => {
+      const legitimate = group === 'needsYou' ? row.needsYou
+        : !row.needsYou && (group === 'active' ? !['delivered', 'cancelled'].includes(row.status) : row.status === group);
+      if (!legitimate || seen.has(row.matterId)) return false;
+      seen.add(row.matterId);
+      return true;
+    });
+  }
+  result.active = [...result.active].sort((a, b) => b.lastEffectiveChangeAt.localeCompare(a.lastEffectiveChangeAt) || b.number - a.number);
+  return result;
+}
+
+type ListSnapshot = { value: MatterList | null; error: string | null };
+
+export function useMatterList(workspaceId: string, beforeCommit: () => void) {
+  const before = useRef(beforeCommit);
+  before.current = beforeCommit;
+  const [snapshot, setSnapshot] = useState<ListSnapshot>({ value: null, error: null });
+  const [loading, setLoading] = useState(false);
+  const pages = useRef<Partial<Record<MatterGroup, number>>>({});
+  const refresh = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
+  useEffect(() => {
+    let live = true;
+    const reader = createConversationRefresh(async () => {
+      setLoading(true);
+      try {
+        const read = (page?: MatterListPage) => clientApi.projectMatter({ method: 'list', workspaceId, page });
+        const first = await read();
+        if (!first.ok) throw Error(first.code);
+        const list: MatterList = { ...first };
+        const counts = { ...pages.current };
+        await Promise.all(matterGroups.map(async group => {
+          const key = `${group}Cursor` as const;
+          for (let index = 0; index < (counts[group] ?? 0) && list[key] && live; index++) {
+            const next = await read({ [key]: list[key] });
+            if (!next.ok) throw Error(next.code);
+            list[group] = [...list[group], ...next[group]];
+            list[key] = next[key];
+          }
+        }));
+        if (!live) return;
+        before.current();
+        setSnapshot({ value: normalizeMatterList(list), error: null });
+      } catch (error) {
+        if (!live) return;
+        const code = error instanceof Error ? error.message : 'MATTER_UNAVAILABLE';
+        setSnapshot(previous => ({ value: ['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA'].includes(code) ? null : previous.value, error: code }));
+      } finally {
+        if (live) setLoading(false);
+      }
+    }, { delayMs: 25 });
+    refresh.current = reader;
+    const offMatter = clientApi.onProjectMatterChanged?.(event => {
+      if (event.workspaceId === workspaceId) void reader.request();
+    });
+    const offBot = clientApi.onProjectAgentChanged?.(event => {
+      if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
+    });
+    void reader.request();
+    return () => { live = false; reader.stop(); offMatter?.(); offBot?.(); };
+  }, [workspaceId]);
+  const reload = useCallback(() => refresh.current?.request(), []);
+  const loadMore = (group: MatterGroup) => {
+    pages.current[group] = (pages.current[group] ?? 0) + 1;
+    return reload();
+  };
+  return { ...snapshot, loading, reload, loadMore };
+}
+
+export function mergeActivities(current: readonly MatterActivity[], next: readonly MatterActivity[]) {
+  const bySequence = new Map(current.map(activity => [activity.seq, activity]));
+  for (const activity of next) bySequence.set(activity.seq, activity);
+  return [...bySequence.values()].sort((left, right) => left.seq - right.seq);
+}
+
+export const matterRunKey = (run: MatterRun) => `${run.sessionId}:${run.followUpEpoch}`;
+export const matterDisplayTitle = (matter: Pick<MatterSummary, 'number' | 'title'>) => `#${matter.number} ${matter.title}`;
+
+type ThreadMessage = { id: string; kind: string; content: string; createdAt: string };
+type DetailSnapshot = { value: MatterDetail | null; messages: readonly ThreadMessage[]; threadError: string | null; error: string | null };
+
+function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage[] {
+  return rows.flatMap(row => typeof row.id === 'string' && typeof row.content === 'string' && typeof row.createdAt === 'string'
+    && (row.kind === 'agent_reply' || row.kind === 'user_input')
+    ? [{ id: row.id, kind: row.kind, content: row.content, createdAt: row.createdAt }] : []);
+}
+
+export function useMatterDetail(workspaceId: string | null, matterId: string | null) {
+  const [snapshot, setSnapshot] = useState<DetailSnapshot & { matterId: string }>({ matterId: '', value: null, messages: [], error: null, threadError: null });
+  const refresh = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
+  const runPages = useRef(0);
+  useEffect(() => {
+    if (!workspaceId || !matterId) return;
+    let live = true;
+    let current: MatterDetail | null = null;
+    runPages.current = 0;
+    const reader = createConversationRefresh(async () => {
+      try {
+        const previous = current;
+        const afterSeq = previous?.activities.at(-1)?.seq;
+        const count = runPages.current;
+        const result = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: { afterSeq } });
+        if (!result.ok) throw Error(result.code);
+        if (!live) return;
+        const runs = [...result.runs];
+        let nextRunOffset = result.nextRunOffset;
+        for (let page = 0; page < count && nextRunOffset !== null && live; page++) {
+          const next = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: { afterSeq, activityLimit: 1, runOffset: nextRunOffset } });
+          if (!next.ok) throw Error(next.code);
+          runs.push(...next.runs);
+          nextRunOffset = next.nextRunOffset;
+        }
+        if (!live) return;
+        const previousActivities = result.matter.historyWithheld && !previous?.matter.historyWithheld ? [] : previous?.activities ?? [];
+        current = { ...result, runs: [...new Map(runs.map(run => [matterRunKey(run), run])).values()], nextRunOffset,
+          activities: mergeActivities(previousActivities, result.activities) };
+        const value = current;
+        setSnapshot(old => ({ matterId, value, error: null, threadError: old.matterId === matterId ? old.threadError : null,
+          messages: old.matterId === matterId ? old.messages : [] }));
+      } catch (error) {
+        if (!live) return;
+        const code = error instanceof Error ? error.message : 'MATTER_UNAVAILABLE';
+        if (['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA'].includes(code)) current = null;
+        setSnapshot(old => ({ matterId, value: current, error: code, threadError: null, messages: current && old.matterId === matterId ? old.messages : [] }));
+      }
+      if (!live || !current) return;
+      try {
+        const thread = await clientApi.projectAgentReadConversation({ workspaceId, matterId, limit: 30 });
+        if (live) setSnapshot(old => ({ ...old, messages: thread.ok ? threadMessages(thread.messages ?? []) : [],
+          threadError: thread.ok ? null : thread.code ?? 'MATTER_UNAVAILABLE' }));
+      } catch {
+        if (live) setSnapshot(old => ({ ...old, threadError: 'MATTER_UNAVAILABLE' }));
+      }
+    }, { delayMs: 20 });
+    refresh.current = reader;
+    const offMatter = clientApi.onProjectMatterChanged?.(event => {
+      if (event.workspaceId === workspaceId && event.matterId === matterId) void reader.request();
+    });
+    const offBot = clientApi.onProjectAgentChanged?.(event => {
+      if (event.memoryPolicyChanged && event.workspaceIds?.includes(workspaceId)) {
+        current = null;
+        setSnapshot({ matterId, value: null, messages: [], error: null, threadError: null });
+        void reader.request();
+      }
+    });
+    const offThread = clientApi.onProjectAgentConversationChanged?.(event => {
+      if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
+    });
+    void reader.request();
+    return () => { live = false; refresh.current = null; reader.stop(); offMatter?.(); offBot?.(); offThread?.(); };
+  }, [workspaceId, matterId]);
+  const reload = useCallback(() => refresh.current?.request(), []);
+  const loadRuns = () => { runPages.current++; return reload(); };
+  return {
+    ...(snapshot.matterId === matterId ? snapshot : { value: null, messages: [], threadError: null, error: null }),
+    reload, loadActivities: reload, loadRuns,
+  };
+}
+
+/** Keep the same identity on ambiguous transport failures. A changed payload is a new operation. */
+export function createMatterOperationIds(create: () => string = () => crypto.randomUUID()) {
+  let last: { signature: string; id: string } | undefined;
+  return {
+    for(request: unknown) {
+      const signature = JSON.stringify(request);
+      if (last?.signature !== signature) last = { signature, id: create() };
+      return last.id;
+    },
+    clear() { last = undefined; },
+  };
+}

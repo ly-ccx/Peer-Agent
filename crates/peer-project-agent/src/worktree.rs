@@ -78,6 +78,34 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+pub(crate) fn repository_root(path: &Path) -> Option<String> {
+    run_git(path, &["rev-parse", "--show-toplevel"]).ok()
+}
+
+pub(crate) fn verify_bound_worktree(worktree: &Path, target: &Path, branch: Option<&str>) -> bool {
+    let common_dir = |path: &Path| {
+        let common = run_git(path, &["rev-parse", "--git-common-dir"]).ok()?;
+        path.join(common).canonicalize().ok()
+    };
+    let worktree_dir = run_git(worktree, &["rev-parse", "--absolute-git-dir"])
+        .ok()
+        .and_then(|git| PathBuf::from(git).canonicalize().ok());
+    let linked = worktree_dir
+        .as_ref()
+        .zip(common_dir(worktree).as_ref())
+        .is_some_and(|(dir, common)| dir.starts_with(common.join("worktrees")));
+    linked
+        && common_dir(worktree)
+            .zip(common_dir(target))
+            .is_some_and(|(a, b)| a == b)
+        && branch.is_some_and(|branch| {
+            run_git(worktree, &["symbolic-ref", "--short", "HEAD"])
+                .ok()
+                .as_deref()
+                == Some(branch)
+        })
+}
+
 pub struct GoalWorktreeAdapter {
     worktrees_root: PathBuf,
     branch_prefix: String,
@@ -160,6 +188,50 @@ impl GoalWorktreeAdapter {
             branch,
             target_branch,
             baseline_commit: baseline,
+        })
+    }
+
+    pub(crate) fn prepare_frozen_review(
+        &self,
+        plan_id: &str,
+        workspace: &Path,
+        commit: &str,
+    ) -> Result<WorktreeHandle, ProjectError> {
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ProjectError::code("INVALID_REVIEW_COMMIT"));
+        }
+        let repository_root = PathBuf::from(run_git(workspace, &["rev-parse", "--show-toplevel"])?);
+        let baseline_commit = run_git(
+            &repository_root,
+            &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
+        )?;
+        let worktree_path = self.worktree_dir(plan_id);
+        if let Some(parent) = worktree_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+        }
+        let branch = format!(
+            "{}/review/{}",
+            self.branch_prefix,
+            safe_segment(plan_id, "plan")
+        );
+        run_git(
+            &repository_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &worktree_path.to_string_lossy(),
+                &baseline_commit,
+            ],
+        )?;
+        Ok(WorktreeHandle {
+            workspace_path: workspace.to_owned(),
+            worktree_path,
+            repository_root,
+            branch,
+            target_branch: String::new(),
+            baseline_commit,
         })
     }
 

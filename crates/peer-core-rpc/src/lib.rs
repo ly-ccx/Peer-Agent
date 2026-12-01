@@ -22,6 +22,7 @@ mod project_bot_live;
 mod project_bot_ops;
 mod project_bot_read;
 mod project_host;
+mod project_matter;
 pub mod protocol;
 pub mod server;
 mod transport;
@@ -184,7 +185,8 @@ mod tests {
                 "project.objectives",
                 "project.profile",
                 "project.access",
-                "project.bot"
+                "project.bot",
+                "project.matter"
             ])
         );
         assert_eq!(

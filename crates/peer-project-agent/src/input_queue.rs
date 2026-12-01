@@ -7,6 +7,7 @@
 //!   messages to the bot conversation (`id = "input-<inputId>"`), and advances cursor.
 //! - Replay after message append but before cursor advance never duplicates a message.
 
+use crate::matter::ConversationThreadTarget;
 use crate::{ProjectError, atomic_write, is_valid_input_id, is_valid_workspace_id, now_iso};
 use peer_store::{ConversationStore, DirectoryLock};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,8 @@ pub fn input_message_id(input_id: &str) -> Result<String, ProjectError> {
 pub struct ProjectInput {
     pub input_id: String,
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "ConversationThreadTarget::is_main")]
+    pub thread_target: ConversationThreadTarget,
     pub surface: String,
     pub text: String,
     #[serde(default)]
@@ -252,6 +255,14 @@ impl InputQueue {
         &self,
         request: &SubmitInputRequest<'_>,
     ) -> Result<ProjectInput, ProjectError> {
+        self.submit_input_target(request, ConversationThreadTarget::MainChat)
+    }
+
+    pub(crate) fn submit_input_target(
+        &self,
+        request: &SubmitInputRequest<'_>,
+        target: ConversationThreadTarget,
+    ) -> Result<ProjectInput, ProjectError> {
         let ws = request.workspace_id.trim();
         let input_id = request.input_id.trim();
         if !is_valid_workspace_id(ws) {
@@ -267,6 +278,9 @@ impl InputQueue {
         self.with_lock(ws, || {
             let existing = self.read_inputs_unlocked(ws)?;
             if let Some(found) = existing.into_iter().find(|r| r.input_id == input_id) {
+                if found.thread_target != target {
+                    return Err(ProjectError::code("INPUT_THREAD_CONFLICT"));
+                }
                 return Ok(found);
             }
             let normalized_attachments = if request.attachments.is_empty() {
@@ -305,6 +319,7 @@ impl InputQueue {
             let row = ProjectInput {
                 input_id: input_id.to_owned(),
                 workspace_id: ws.to_owned(),
+                thread_target: target,
                 surface: request.surface.to_owned(),
                 text: request.text.to_owned(),
                 anchor_refs: request.anchor_refs.clone(),
@@ -454,6 +469,22 @@ impl InputQueue {
         conversations: &ConversationStore,
         holds_lease: bool,
     ) -> Result<ConsumeOutcome, ProjectError> {
+        self.consume_with_route(workspace_id, conversations, holds_lease, |input| {
+            if input.thread_target.is_main() {
+                Ok(conversation_id.to_owned())
+            } else {
+                Err(ProjectError::code("INPUT_THREAD_REQUIRED"))
+            }
+        })
+    }
+
+    pub(crate) fn consume_with_route(
+        &self,
+        workspace_id: &str,
+        conversations: &ConversationStore,
+        holds_lease: bool,
+        route: impl Fn(&ProjectInput) -> Result<String, ProjectError>,
+    ) -> Result<ConsumeOutcome, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -518,7 +549,7 @@ impl InputQueue {
                     msg["historyConfirmed"] = json!(true);
                 }
                 conversations.append_message_idempotent(
-                    conversation_id,
+                    &route(item)?,
                     &msg,
                     &item.created_at,
                     None,

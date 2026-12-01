@@ -84,6 +84,7 @@ export async function startBotShellModelFixture() {
       return;
     }
     if (scenario === WORK_INPUT && messages.at(-1)?.role !== 'tool') {
+      assert.ok(body.tools.some(tool => tool.function?.name === 'spawn_session'), 'the real Bot runtime must project spawn_session');
       const args = {
         title: '核对项目说明',
         brief: '请读取 README.md 并汇报标记。',

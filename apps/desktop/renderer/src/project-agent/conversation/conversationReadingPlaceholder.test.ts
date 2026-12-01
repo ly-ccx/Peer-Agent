@@ -66,6 +66,8 @@ test('compact reading notes share the sweep without the hero scale', () => {
   assert.doesNotMatch(reply, /bot-reading-shimmer/);
   const hero = block(css, '.bot-thread-empty.is-reading .bot-reading-shimmer');
   assert.doesNotMatch(hero, /bot-work-panel-note|bot-draft-status/);
-  assert.match(panel, /\[data-work-panel-open="true"\]\[data-work-panel-wide="false"\] \.bot-thread\[data-reading="true"\]/);
-  assert.match(panel, /padding-inline-end:/);
+  const drawer = block(panel, '.bot-work-panel[data-work-panel-wide="false"]');
+  assert.match(drawer, /position:\s*fixed/);
+  assert.match(drawer, /inset:\s*0 0 0 auto/);
+  assert.doesNotMatch(panel, /\.bot-thread\[data-reading="true"\]/);
 });

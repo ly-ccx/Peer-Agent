@@ -390,6 +390,11 @@ fn build_with_reports(
             reports.insert(report.summary.session_id.clone(), report);
         }
         message.push_str(&row);
+        if event["matterOutboxId"].is_number()
+            && let Some(id) = event["eventId"].as_str()
+        {
+            coordination_event_ids.push(id.to_owned());
+        }
     }
     if omitted {
         message.push_str(OMITTED);
