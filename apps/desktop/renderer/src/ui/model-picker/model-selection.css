@@ -575,7 +575,6 @@ html[data-window-material=solid] .model-selection-panel { background: var(--pape
 .model-selection-control.is-field .pa-cascading-value { flex: 1; min-width: 0; }
 .model-selection-trigger .pa-cascading-caret { flex: none; width: 14px; height: 14px; color: var(--graphite-soft); }
 .model-selection-panel.is-embedded .model-selection-provider-menu { max-height: min(280px, calc(100% - 52px)); }
-.quick-chat-popover-shell.is-model { overflow: visible; }
 
 .model-selection-control.is-compact .model-selection-trigger {
   height: var(--composer-addon-height, var(--ui-control-height));

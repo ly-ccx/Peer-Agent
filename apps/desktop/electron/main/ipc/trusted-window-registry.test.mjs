@@ -33,26 +33,18 @@ const queryEntry = Object.freeze({
   originPolicy: 'app-origin',
 });
 
-test('Quick Chat may list bots and submit inputs, while administration and popovers remain denied', () => {
+test('retired Quick Chat window roles and their IPC policies cannot be registered', () => {
+  const registry = createTrustedWindowRegistry();
+  const sender = createWebContents();
   for (const role of ['quick-chat', 'quick-chat-popover']) {
-    const sender = createWebContents();
-    const registry = createTrustedWindowRegistry();
-    registry.registerWindow({ window: { webContents: sender }, role, allowedLocations: ['https://app.local/index.html'] });
-    for (const channel of ['project-agent:list', 'project-agent:submit-input', 'project-agent:get', 'project-agent:update-model-selection']) {
-      const entry = getDesktopIpcPolicy(channel);
-      if (role === 'quick-chat') {
-        assert.deepEqual(registry.authorize({ entry, event: createEvent(sender) }), { role });
-        assert.throws(() => registry.authorize({ entry, event: createEvent(createWebContents()) }), DesktopIpcAuthorizationError);
-        assert.throws(() => registry.authorize({ entry, event: createEvent(sender, { url: sender.mainFrame.url, parent: {} }) }), /trusted top frame/);
-        sender.mainFrame.url = 'https://evil.invalid/index.html';
-        assert.throws(() => registry.authorize({ entry, event: createEvent(sender) }), /untrusted location/);
-        sender.mainFrame.url = 'https://app.local/index.html';
-      } else assert.throws(() => registry.authorize({ entry, event: createEvent(sender) }), /not allowed for this window role/);
-    }
-    for (const channel of ['settings:get', 'project-agent:update-profile', 'project-agent:rebind-folder', 'project-agent:delete', 'project-agent:decide-approval', 'project-agent:read-evidence', 'project-agent:diagnostics']) {
-      assert.throws(() => registry.authorize({ entry: getDesktopIpcPolicy(channel), event: createEvent(sender) }), /not allowed for this window role/);
-    }
+    assert.throws(() => registry.registerWindow({
+      window: { webContents: sender }, role, allowedLocations: ['https://app.local/index.html'],
+    }), /Unknown trusted window role/);
   }
+  for (const channel of ['quick-chat:submit', 'quick-chat-popover:show', 'project-agent:update-model-selection']) {
+    assert.equal(getDesktopIpcPolicy(channel), null);
+  }
+  assert.ok(getDesktopIpcPolicy('quick-chat:open-conversation'), 'task notifications still navigate to conversations');
 });
 
 test('diagnostics admits only the registered main window top frame at the exact app location', () => {
@@ -85,7 +77,7 @@ test('trusted window registry fails closed for unknown sender, wrong role, child
   const registry = createTrustedWindowRegistry();
   registry.registerWindow({
     window: { webContents: sender },
-    role: 'quick-chat',
+    role: 'permission-drag-float',
     allowedLocations: ['https://app.local/index.html'],
   });
 
@@ -98,14 +90,14 @@ test('trusted window registry fails closed for unknown sender, wrong role, child
     /not allowed for this window role/,
   );
 
-  const quickEntry = { ...queryEntry, allowedWindowRoles: ['quick-chat'] };
+  const permittedEntry = { ...queryEntry, allowedWindowRoles: ['permission-drag-float'] };
   assert.throws(
-    () => registry.authorize({ entry: quickEntry, event: createEvent(sender, { url: sender.mainFrame.url, parent: {} }) }),
+    () => registry.authorize({ entry: permittedEntry, event: createEvent(sender, { url: sender.mainFrame.url, parent: {} }) }),
     /trusted top frame/,
   );
   sender.mainFrame.url = 'https://evil.invalid/index.html';
   assert.throws(
-    () => registry.authorize({ entry: quickEntry, event: createEvent(sender) }),
+    () => registry.authorize({ entry: permittedEntry, event: createEvent(sender) }),
     /untrusted location/,
   );
 });

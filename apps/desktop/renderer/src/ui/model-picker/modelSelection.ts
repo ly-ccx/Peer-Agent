@@ -82,7 +82,6 @@ export function groupProviderModels(
   return finishGroups(groups);
 }
 
-/** Same grouping for the quick-chat popover payload. */
 export function selectionGroupsFromItems(
   items: readonly SelectionMenuItem[],
 ): readonly SelectionProviderGroup[] {

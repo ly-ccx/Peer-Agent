@@ -1,6 +1,6 @@
 export const L2_SHARDS = [
   ['catalog-scale', 'durable-sends', 'diagnostics'],
-  ['composer-layouts', 'quick-chat', 'archive-paging', 'reply-and-streaming', 'native-work-panel'],
+  ['composer-layouts', 'quick-chat-retirement', 'archive-paging', 'reply-and-streaming', 'native-work-panel'],
   ['task-surfaces', 'history-motion', 'user-receipt', 'attention'],
   ['updater', 'shell-settings'],
 ];

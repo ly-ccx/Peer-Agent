@@ -12,18 +12,18 @@ function windowStub({ main = false, destroyed = false, name }) {
 }
 
 test('routes Goal Runner stream events to the tagged main window when utility windows exist', () => {
-  const quickChat = windowStub({ name: 'quick-chat' });
-  const popover = windowStub({ name: 'popover' });
+  const resource = windowStub({ name: 'resource' });
+  const browser = windowStub({ name: 'browser-resource' });
   const main = windowStub({ main: true, name: 'main' });
 
-  assert.equal(getMainWindowWebContents([quickChat, popover, main]), main.webContents);
+  assert.equal(getMainWindowWebContents([resource, browser, main]), main.webContents);
 });
 
 test('does not fall back to a utility window when the main window is unavailable', () => {
-  const quickChat = windowStub({ name: 'quick-chat' });
+  const resource = windowStub({ name: 'resource' });
   const destroyedMain = windowStub({ main: true, destroyed: true, name: 'main' });
 
-  assert.equal(getMainWindowWebContents([quickChat, destroyedMain]), null);
+  assert.equal(getMainWindowWebContents([resource, destroyedMain]), null);
 });
 
 test('routes OAuth events to the renderer that initiated the IPC request', () => {
@@ -35,8 +35,8 @@ test('routes OAuth events to the renderer that initiated the IPC request', () =>
 
 test('falls back to the tagged main window when the OAuth IPC sender is destroyed', () => {
   const sender = { isDestroyed: () => true, name: 'closed-settings' };
-  const quickChat = windowStub({ name: 'quick-chat' });
+  const resource = windowStub({ name: 'resource' });
   const main = windowStub({ main: true, name: 'main' });
 
-  assert.equal(getOAuthWindowWebContents(sender, [quickChat, main]), main.webContents);
+  assert.equal(getOAuthWindowWebContents(sender, [resource, main]), main.webContents);
 });

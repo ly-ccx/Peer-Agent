@@ -313,7 +313,7 @@ test('interactive IPC policy excludes guests, wrong origins and subframes, and l
   for (const channel of ['resource-presentation:read-layout', 'resource-presentation:write-layout', 'file:write', 'chat:send']) {
     assert.throws(() => f.trusted.authorize({ entry: getDesktopIpcPolicy(channel), event }), { code: 'ERR_PEER_DESKTOP_IPC_UNAUTHORIZED' });
   }
-  const quick = f.sender(); f.trusted.registerWindow({ window: { webContents: quick }, role: 'quick-chat', allowedLocations: [location] });
-  assert.equal((await f.app.open(quick, { reference: f.resource.reference, requestId: 'guest' })).code, 'interactive_scope_denied');
+  const utility = f.sender(); f.trusted.registerWindow({ window: { webContents: utility }, role: 'permission-drag-float', allowedLocations: [location] });
+  assert.equal((await f.app.open(utility, { reference: f.resource.reference, requestId: 'guest' })).code, 'interactive_scope_denied');
   f.app.dispose(); assert.equal((await f.app.open(f.main, { reference: f.resource.reference, requestId: 'after-dispose' })).code, 'interactive_scope_denied');
 });

@@ -62,6 +62,5 @@ test('stateful Desktop owners are admitted to deterministic cleanup', () => {
   }
   assert.match(mainSource, /unsubscribeRuntimeEvents/);
   assert.match(mainSource, /nativeTheme\.removeListener\(['"]updated['"]/);
-  assert.match(mainSource, /quickChatWindowController\.destroy\(\)/);
   assert.match(mainSource, /stopAutoUpdater\(\)/);
 });

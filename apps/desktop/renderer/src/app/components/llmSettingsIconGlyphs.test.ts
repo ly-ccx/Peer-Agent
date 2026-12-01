@@ -23,8 +23,6 @@ const remainingFiles = [
   '../../settings/UsageStatsPanel.tsx',
   '../../workbench/views/FilesView.tsx',
   'FallbackComposer.tsx',
-  'QuickChatPopover.tsx',
-  'QuickChatTaskCard.tsx',
   '../pages/TaskOverviewPage.tsx',
 ] as const;
 

@@ -787,8 +787,7 @@
   color: var(--state-success);
 }
 
-.shortcut-state.is-error,
-.shortcut-warning {
+.shortcut-state.is-error {
   color: var(--state-danger);
 }
 
@@ -813,7 +812,6 @@
   cursor: default;
 }
 
-.shortcut-warning,
 .shortcut-feedback {
   min-height: 18px;
   margin: 0;
@@ -826,8 +824,7 @@
   color: var(--graphite-soft);
 }
 
-.shortcut-feedback:empty,
-.shortcut-warning + .shortcut-feedback:empty {
+.shortcut-feedback:empty {
   display: none;
 }
 

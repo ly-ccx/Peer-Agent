@@ -62,22 +62,6 @@ export type TranslationKey =
   | 'developer.ipcUnavailable'
   | "projectAgent.chat.taskFallback"
   | "projectAgent.chat.inputTooLong"
-  | "projectAgent.quick.title"
-  | "projectAgent.quick.content"
-  | "projectAgent.quick.placeholder"
-  | "projectAgent.quick.chooseBot"
-  | "projectAgent.quick.effort"
-  | "projectAgent.quick.loadFailed"
-  | "projectAgent.quick.noBots"
-  | "projectAgent.quick.textOnly"
-  | "projectAgent.quick.empty"
-  | "projectAgent.quick.workspace"
-  | "projectAgent.quick.attach"
-  | "projectAgent.quick.attachmentLimit"
-  | "projectAgent.quick.imageLimit"
-  | "projectAgent.quick.fileLimit"
-  | "projectAgent.quick.sending"
-  | "projectAgent.quick.failed"
   | "projectAgent.background.title"
   | "projectAgent.background.device"
   | "projectAgent.background.close"
@@ -1636,22 +1620,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
   'zh-CN': {
     "projectAgent.chat.taskFallback": "这个任务",
     "projectAgent.chat.inputTooLong": "消息最多支持 100000 个 UTF-16 单元，请缩短后发送。",
-    "projectAgent.quick.title": "快速会话",
-    "projectAgent.quick.content": "快速会话内容",
-    "projectAgent.quick.placeholder": "向 Peer Agent 发起任务…",
-    "projectAgent.quick.chooseBot": "选择机器人",
-    "projectAgent.quick.effort": "思考强度",
-    "projectAgent.quick.loadFailed": "暂时无法读取机器人配置，请重新打开。",
-    "projectAgent.quick.noBots": "还没有机器人",
-    "projectAgent.quick.textOnly": "机器人快捷对话先只发送文字",
-    "projectAgent.quick.empty": "先写一句话",
-    "projectAgent.quick.workspace": "选择工作区",
-    "projectAgent.quick.attach": "添加附件",
-    "projectAgent.quick.attachmentLimit": "最多只能添加 {count} 个附件",
-    "projectAgent.quick.imageLimit": "图片 {name} 超过 32 MB",
-    "projectAgent.quick.fileLimit": "文件 {name} 超过 512 KB",
-    "projectAgent.quick.sending": "正在发送",
-    "projectAgent.quick.failed": "发送失败",
     "projectAgent.background.title": "后台运行",
     "projectAgent.background.device": "本机",
     "projectAgent.background.close": "关闭",
@@ -3257,22 +3225,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
   'en-US': {
     "projectAgent.chat.taskFallback": "that task",
     "projectAgent.chat.inputTooLong": "Messages support up to 100000 UTF-16 units. Shorten the draft before sending.",
-    "projectAgent.quick.title": "Quick Chat",
-    "projectAgent.quick.content": "Quick Chat message",
-    "projectAgent.quick.placeholder": "Ask Peer Agent to help…",
-    "projectAgent.quick.chooseBot": "Choose bot",
-    "projectAgent.quick.effort": "Reasoning effort",
-    "projectAgent.quick.loadFailed": "Could not load bot settings. Please reopen Quick Chat.",
-    "projectAgent.quick.noBots": "No bots yet",
-    "projectAgent.quick.textOnly": "Bot Quick Chat currently supports text only",
-    "projectAgent.quick.empty": "Write a message first",
-    "projectAgent.quick.workspace": "Choose workspace",
-    "projectAgent.quick.attach": "Add attachment",
-    "projectAgent.quick.attachmentLimit": "Add up to {count} attachments",
-    "projectAgent.quick.imageLimit": "Image {name} exceeds 32 MB",
-    "projectAgent.quick.fileLimit": "File {name} exceeds 512 KB",
-    "projectAgent.quick.sending": "Sending",
-    "projectAgent.quick.failed": "Send failed",
     "projectAgent.background.title": "Background runs",
     "projectAgent.background.device": "This device",
     "projectAgent.background.close": "Close",

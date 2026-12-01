@@ -131,7 +131,6 @@ export function resolveModelSwitchState({
 /**
  * 主聊天「当前/上次」模型的共享记忆键。
  * Quick 漂浮窗与主聊天共用：主聊天切换或恢复会话模型时写入，Quick 优先读取，
- * 不再使用独立的 quick-chat:model-provider 覆盖。
  */
 export const LAST_MODEL_PROVIDER_KEY = 'peer-agent:last-model-provider';
 

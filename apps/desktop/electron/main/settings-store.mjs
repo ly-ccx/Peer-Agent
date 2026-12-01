@@ -73,6 +73,17 @@ function hasValidMemoryFields(document) {
       !Object.hasOwn(memory, key) || typeof memory[key] === 'boolean');
 }
 
+function withoutRetiredShortcutSettings(settings) {
+  const { quickChat: _quickChat, 'quick-chat': _legacyQuickChat, ...supported } = settings;
+  const { shortcuts } = supported;
+  if (shortcuts && typeof shortcuts === 'object' && !Array.isArray(shortcuts)) {
+    const { quickChat: _shortcut, 'quick-chat': _legacyShortcut, ...rest } = shortcuts;
+    if (Object.keys(rest).length > 0) supported.shortcuts = rest;
+    else if (Object.keys(shortcuts).length > 0) delete supported.shortcuts;
+  }
+  return supported;
+}
+
 export function createSettingsStore({ settingsFile = pathOf('settings'), onChange = null } = {}) {
   // The native policy writer uses the same mkdir lock for settings.json CAS.
   function withSettingsLock(run) {
@@ -108,8 +119,8 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
       try { stored = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { return {}; }
       if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
       // Preserve invalid settings for Core diagnostics and explicit repair.
-      if (!hasValidMemoryFields(stored)) return stored;
-      return loadMigratedSettings(settingsFile);
+      if (!hasValidMemoryFields(stored)) return withoutRetiredShortcutSettings(stored);
+      return withoutRetiredShortcutSettings(loadMigratedSettings(settingsFile));
     });
   }
 
@@ -135,7 +146,7 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
     if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
       return getAll();
     }
-    const { memory: _nativePolicy, ...update } = partial;
+    const { memory: _nativePolicy, ...update } = withoutRetiredShortcutSettings(partial);
     mkdirSync(path.dirname(settingsFile), { recursive: true });
     const next = withSettingsLock(() => {
       if (existsSync(settingsFile)) {
@@ -144,7 +155,7 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
           throw Error('invalid_memory_settings');
         }
       }
-      const merged = { ...loadMigratedSettings(settingsFile), ...update };
+      const merged = { ...withoutRetiredShortcutSettings(loadMigratedSettings(settingsFile)), ...update };
       writeAll(merged);
       return merged;
     });

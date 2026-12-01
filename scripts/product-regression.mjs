@@ -28,7 +28,7 @@ const verificationShots = [[1280, 'dark'], [760, 'light']].flatMap(([width, them
 ]);
 const startupShots = [1280, 760].flatMap(width => ['dark', 'light'].map(theme => `startup-${width}-${theme}.png`)).concat('startup-error-760-light.png');
 const settingsFloatingShots = [[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => ['glass', 'solid'].map(material => `settings-floating-${material}-${width}-${theme}.png`)).concat('settings-floating-reduced-760-light.png');
-const requiredShots = [...recoveryShots, ...settingsFloatingShots, ...startupShots, ...verificationShots, 'window-material-drawer-1280-dark.png', 'window-material-settings-1280.png', 'window-material-reduced-760-light.png', ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => ['glass', 'solid'].map(material => `window-material-${material}-${width}-${theme}.png`)), 'conversation-cards-failed-dark.png','conversation-refresh-failed-dark.png','conversation-initial-failed-light.png','conversation-recovered-light.png','bot-access-1280-dark.png', 'bot-access-760-light.png', 'bot-access-child-1280-dark.png', 'bot-access-child-760-light.png', ...sharedUiShots, ...[[1280,'dark'],[760,'light']].flatMap(([width,theme])=>['stopping','awaiting_outcome','cancelled','handoff'].map(state=>`coordination-${state}-${width}-${theme}.png`)), ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => [`agent-activity-${width}-${theme}.png`, `agent-activity-detail-${width}-${theme}.png`]), 'quick-chat-bots-dark.png', 'quick-chat-bots-light.png', 'evidence-list-dark.png', 'evidence-file-dark.png', 'evidence-history-dark.png', 'evidence-missing-dark.png', 'evidence-missing-760-light.png', 'pending-reply-1600-dark.png', 'pending-reply-docked-light.png', 'pending-reply-760-light.png',
+const requiredShots = [...recoveryShots, ...settingsFloatingShots, ...startupShots, ...verificationShots, 'window-material-drawer-1280-dark.png', 'window-material-settings-1280.png', 'window-material-reduced-760-light.png', ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => ['glass', 'solid'].map(material => `window-material-${material}-${width}-${theme}.png`)), 'conversation-cards-failed-dark.png','conversation-refresh-failed-dark.png','conversation-initial-failed-light.png','conversation-recovered-light.png','bot-access-1280-dark.png', 'bot-access-760-light.png', 'bot-access-child-1280-dark.png', 'bot-access-child-760-light.png', ...sharedUiShots, ...[[1280,'dark'],[760,'light']].flatMap(([width,theme])=>['stopping','awaiting_outcome','cancelled','handoff'].map(state=>`coordination-${state}-${width}-${theme}.png`)), ...[[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) => [`agent-activity-${width}-${theme}.png`, `agent-activity-detail-${width}-${theme}.png`]), 'evidence-list-dark.png', 'evidence-file-dark.png', 'evidence-history-dark.png', 'evidence-missing-dark.png', 'evidence-missing-760-light.png', 'pending-reply-1600-dark.png', 'pending-reply-docked-light.png', 'pending-reply-760-light.png',
   'history-dark.png', 'history-light.png', 'history-preview.png', 'history-narrow-large.png',
   'choice-send-1280-dark-before.png', 'choice-send-1280-dark-after.png', 'choice-send-760-light-before.png', 'choice-send-760-light-after.png',
   'updater-minimize-1280-dark-before.png', 'updater-minimize-1280-dark-after.png',
@@ -72,6 +72,11 @@ export function continuousReplyPresencePassed(presence) {
 export function completedReplyActionsPassed(entry) {
   return ['dark', 'light'].every(theme => entry?.themes?.some(item =>
     item.theme === theme && item.visibleAtRest === false && item.afterCapture?.opacity === '1'));
+}
+
+export function quickChatRetirementPassed(retirement) {
+  return ['globalAcceleratorReleased', 'rendererAcceleratorReleased', 'windowsAbsent', 'settingsEntryAbsent']
+    .every(check => retirement?.[check] === true);
 }
 
 export function createReviewPacket({ root, output, artifactRoot, machine }) {
@@ -155,7 +160,7 @@ export function createReviewPacket({ root, output, artifactRoot, machine }) {
     || !['panelTaskAction', 'keyboard', 'detailAction', 'sharedPending', 'failureRetry', 'failureVisible', 'latestReceipt', 'noDuplicate', 'unrelatedPreserved', 'narrowFits', 'focusReturned', 'deferredStopReceipt', 'focusPreserved'].every(check => machine.taskCancellation?.[check] === true)
     || !['internalInstructionsHidden', 'relatedNoteLocated', 'followUpDraftFocused', 'existingDraftPreserved', 'concreteQuestionLocated', 'noAutomaticExecution']
       .every(check => machine.taskDetails?.[check] === true)
-    || !['compactControls','persistedModel','persistedEffort','perBot','failedSaveRetained','keyboardTrigger','aligned','sentSelection'].every(check => machine.quickChatBots?.[check] === true)
+    || !quickChatRetirementPassed(machine.quickChatRetirement)
     || !machine.replyEvidenceReturn?.sameReply || !machine.replyEvidenceReturn?.focusInDetails
     || !['namedSources','savedFile','exactHistory','missingBodyExplained','unknownRefDistinct','diagnosticsCollapsed','commandReadable','narrowFits'].every(check=>machine.evidenceSources?.[check]===true)
     || !['hostOwner', 'botFollowUp', 'userRequest'].every(key => machine.workPanelOwnership?.[key] === true)
@@ -192,7 +197,7 @@ export function createReviewPacket({ root, output, artifactRoot, machine }) {
     sourceFingerprint: sourceFingerprint(root), sourceHead: machine.sourceHead, platform: machine.platform,
     status: 'awaiting-ai-review', machineScope: machine.scope, screenshots,
     checks: { startupSurface: machine.startupSurface, conversationTypography: machine.conversationTypography, userReceipt: machine.userReceipt, attention: machine.attention, historyRegression: machine.historyRegression, disclosureFrames: machine.disclosureFrames,
-      quickChatBots: machine.quickChatBots, taskDetails: machine.taskDetails, autonomousCoordination: machine.autonomousCoordination, modelSwitch: machine.modelSwitch, messageLayout: machine.messageLayout, workSurfaces: machine.workSurfaces, windowMaterial: machine.windowMaterial,
+      quickChatRetirement: machine.quickChatRetirement, taskDetails: machine.taskDetails, autonomousCoordination: machine.autonomousCoordination, modelSwitch: machine.modelSwitch, messageLayout: machine.messageLayout, workSurfaces: machine.workSurfaces, windowMaterial: machine.windowMaterial,
       botAccessPolicy: machine.botAccessPolicy, chatDetails: machine.chatDetails, imagePermissionLifecycle: machine.imagePermissionLifecycle, imageFullAccess: machine.imageFullAccess, conversationFlow: machine.conversationFlow, composerLayout: machine.composerLayout, botMessageColors: machine.botMessageColors, accessibility: machine.accessibility, fallbackVision: machine.fallbackVision,
       workPanelLayout: machine.workPanelLayout, workPanelOwnership: machine.workPanelOwnership, parallelWork: machine.parallelWork, pendingReplyLayout: machine.pendingReplyLayout, evidenceSources: machine.evidenceSources,
       delegatedWorkHandoff: machine.delegatedWorkHandoff, taskCancellation: machine.taskCancellation, completionReview: machine.completionReview,

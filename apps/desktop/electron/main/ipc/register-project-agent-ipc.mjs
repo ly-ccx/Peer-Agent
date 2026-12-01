@@ -18,7 +18,6 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
     create: assertFunction(projectAgent?.create, 'projectAgent.create'),
     updateProfile: assertFunction(projectAgent?.updateProfile, 'projectAgent.updateProfile'),
     rebindFolder: assertFunction(projectAgent?.rebindFolder, 'projectAgent.rebindFolder'),
-    updateModelSelection: assertFunction(projectAgent?.updateModelSelection, 'projectAgent.updateModelSelection'),
     deleteBot: assertFunction(projectAgent?.deleteBot, 'projectAgent.deleteBot'),
     submitInput: assertFunction(projectAgent?.submitInput, 'projectAgent.submitInput'),
     readInputDraft: assertFunction(projectAgent?.readInputDraft, 'projectAgent.readInputDraft'),
@@ -65,7 +64,6 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:create', (event, payload) => ports.create(payload, event.sender));
       ipc.handle('project-agent:update-profile', (event, payload) => ports.updateProfile(payload, event.sender));
       ipc.handle('project-agent:rebind-folder', (event, payload) => ports.rebindFolder(payload, event.sender));
-      ipc.handle('project-agent:update-model-selection', (_event, payload) => ports.updateModelSelection(payload));
       ipc.handle('project-agent:delete', (_event, payload) => ports.deleteBot(payload));
       ipc.handle('project-agent:submit-input', (_event, payload) => ports.submitInput(payload));
       ipc.handle('project-agent:read-input-draft', (_event, payload) => ports.readInputDraft(payload));
