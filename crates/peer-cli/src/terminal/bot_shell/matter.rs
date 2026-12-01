@@ -60,6 +60,10 @@ impl MatterPanel {
                     self.scroll = 0;
                 }
             }
+            KeyCode::Char(_) | KeyCode::F(_) => {
+                self.open = false;
+                return false;
+            }
             _ => return false,
         }
         true

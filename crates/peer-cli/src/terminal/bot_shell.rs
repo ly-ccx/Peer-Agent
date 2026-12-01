@@ -2686,6 +2686,7 @@ impl<'a> BotShellState<'a> {
                             self.host.close();
                             return Ok(ShellOutcome::SwitchToClassic);
                         } else if key.code == KeyCode::F(3) {
+                            self.matter_panel.open = false;
                             if let Ok(groups) = load_picker_groups(&self.home) {
                                 self.model_picker.open_with(
                                     groups,
@@ -2700,7 +2701,8 @@ impl<'a> BotShellState<'a> {
                         {
                             self.matter_panel.toggle(&self.home, workspace).await;
                             dirty = true;
-                        } else if let Some(workspace) = self.active_workspace_id.as_deref()
+                        } else if key.modifiers.is_empty()
+                            && let Some(workspace) = self.active_workspace_id.as_deref()
                             && self.matter_panel.key(key.code, &self.home, workspace).await
                         {
                             dirty = true;

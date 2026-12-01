@@ -65,7 +65,7 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
       if (event.workspaceId === workspaceId) void reader.request();
     });
     const offBot = clientApi.onProjectAgentChanged?.(event => {
-      if (event.workspaceIds?.includes(workspaceId)) void reader.request();
+      if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
     });
     void reader.request();
     return () => { live = false; reader.stop(); offMatter?.(); offBot?.(); };
@@ -155,7 +155,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       }
     });
     const offThread = clientApi.onProjectAgentConversationChanged?.(event => {
-      if (event.workspaceIds?.includes(workspaceId)) void reader.request();
+      if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
     });
     void reader.request();
     return () => { live = false; refresh.current = null; reader.stop(); offMatter?.(); offBot?.(); offThread?.(); };
@@ -169,7 +169,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
 }
 
 /** Keep the same identity on ambiguous transport failures. A changed payload is a new operation. */
-export function createMatterOperationIds(create = () => crypto.randomUUID()) {
+export function createMatterOperationIds(create: () => string = () => crypto.randomUUID()) {
   let last: { signature: string; id: string } | undefined;
   return {
     for(request: unknown) {
