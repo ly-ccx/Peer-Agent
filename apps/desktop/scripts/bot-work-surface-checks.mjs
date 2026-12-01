@@ -1,6 +1,6 @@
 import { checkWorkPanelLayout, checkParallelPanelTasks, legacySessionEntry, openWorkPanel } from './bot-work-panel-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
-import { openReplyDetails, closeReplyDetails, hoverBotReply, scrollToBotMessage } from './bot-reply-details-checks.mjs';
+import { openReplyDetails, closeReplyDetails, hoverBotReply, scrollToBotMessage, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import { checkBotEvidence } from './bot-evidence-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
@@ -11,7 +11,16 @@ import { projectWorkSession } from '@peer-agent/protocol';
 export async function checkBotWorkSurfaces({ page, until, report, captureDirectory, commandFile }) {
   const checks = report.workSurfaces = [];
   const reply = page.locator('#bot-msg-rc-message-9999');
+  // The earlier work reply may be mounted in overscan while the thread still
+  // follows the latest stream. A reading gesture releases the pinned tail.
+  await wheelBotConversation(page, -1);
   await scrollToBotMessage(page, reply);
+  const centerDelta = await reply.evaluate(node => {
+    const thread = node.closest('.bot-thread').getBoundingClientRect();
+    const body = node.querySelector('.bot-reply-body').getBoundingClientRect();
+    return body.top + body.height / 2 - (thread.top + thread.height / 2);
+  });
+  if (Math.abs(centerDelta) > 1) await wheelBotConversation(page, centerDelta);
   await hoverBotReply(page, reply);
 
   const taskReference = reply.locator('.bot-reply-task-references button[data-session-id]');

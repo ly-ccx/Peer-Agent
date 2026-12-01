@@ -782,10 +782,8 @@ const fullSuites = [
   }},
   { id: 'native-work-panel', enabled: workSurfaces, run: async () => {
     await checkNativeBotWork({ page, model, until, report, bot: fixture.bots[2], home, captureDirectory: root });
-    // The user's restored reading anchor can precede or follow this reply.
-    await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9999'));
-    report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
+    report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
   }},
   { id: 'task-surfaces', enabled: workSurfaces, run: async () => {
     if (l2Shard) await selectBotByName(page, 'project-000');
