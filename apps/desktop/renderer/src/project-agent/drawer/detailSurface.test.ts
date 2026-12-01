@@ -84,35 +84,46 @@ test('task file navigation carries exact structured provenance and does not turn
   assert.deepEqual(opened[0].task, task); assert.equal(opened[1].workspaceId, 'A');
 });
 
-test('Bot management never reveals resources; explicit reply inspection reveals once and preserves close intent', () => {
-  const slots: (readonly unknown[])[] = []; let index = 0, reveals = 0;
-  let pane = { ready: true, owner: { workspaceId: 'A' }, open: false, detailActive: false,
-    registerDetail() {}, showDetails() { reveals++; pane.open = true; pane.detailActive = true; } };
+test('only explicit inspection navigates the drawer, and restoring a parent does not push it again', () => {
+  const slots: unknown[] = []; let index = 0;
+  const calls: any[] = [];
+  const pane = { ready: true, owner: { workspaceId: 'A' },
+    showDetails: (next: unknown, source: unknown) => calls.push({ next, source }) };
   const effects: (() => void)[] = [];
   function enqueueEffect(effect: () => void, deps: readonly unknown[]) {
-    const slot = index++, previous = slots[slot];
+    const slot = index++, previous = slots[slot] as readonly unknown[] | undefined;
     if (!previous || deps.some((value, i) => !Object.is(value, previous[i]))) effects.push(effect);
     slots[slot] = deps;
   }
   const hooks = moduleFrom('./useBotDetailWorkspace.ts', {
-    react: { useEffect: enqueueEffect, useLayoutEffect: enqueueEffect },
+    react: { useEffect: enqueueEffect, useLayoutEffect: enqueueEffect, useRef(initial: unknown) {
+      const slot = index++; return slots[slot] ??= { current: initial };
+    } },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => pane },
     './botDetailReference': { botDetailReference: (workspaceId: string, _memory: unknown, inspect: unknown) => ({ workspaceId, inspect }) },
     '../../workbench/resourceDetailState': { resourceDetailKey: JSON.stringify },
   });
+  let restored: unknown;
+  const restore = (value: unknown) => { restored = value; };
   const render = (open: boolean, inspect: unknown) => {
-    index = 0; const result = hooks.useBotDetailWorkspace('A', { open }, inspect, 'Detail');
+    index = 0; const result = hooks.useBotDetailWorkspace('A', { open }, inspect, 'Detail', restore);
     effects.splice(0).forEach(effect => effect());
     return result;
   };
-  render(false, null); assert.equal(reveals, 0);
-  assert.equal(render(true, null), null); assert.equal(reveals, 0, 'opening settings does not open resources');
-  render(true, { replyId: 'r' }); assert.equal(reveals, 1);
-  render(true, { replyId: 'r', evidence: 'e' });
-  const sameReply = { replyId: 'r' };
-  render(true, sameReply); assert.equal(reveals, 1, 'the reply owns its local return focus');
-  pane.open = false; render(true, sameReply); assert.equal(reveals, 1, 'closing is not a new navigation intent');
-  render(true, { ...sameReply }); assert.equal(reveals, 2, 'a fresh click can reopen the same reply');
-  pane.open = false; render(true, { sessionId: 'new-task' }); assert.equal(reveals, 3);
-  pane.detailActive = false; render(true, { replyId: 'new-reply' }); assert.equal(reveals, 4);
+  render(false, null);
+  assert.equal(render(true, null), null);
+  assert.equal(calls.length, 0);
+  const reply = { replyId: 'r' };
+  render(true, reply);
+  render(true, reply);
+  assert.equal(calls.length, 1, 'workspace visibility alone is not an inspection intent');
+  render(true, { replyId: 'r', fromReplyId: 'r', evidence: 'e' });
+  assert.equal(calls[1].source.replyId, 'r');
+  calls[0].next.restore();
+  assert.equal(restored, reply);
+  render(true, restored);
+  assert.equal(calls.length, 2, 'restoring the parent leaves the popped trail intact');
+  render(true, { ...reply });
+  assert.equal(calls.length, 3, 'a fresh click can reopen the same reply as a root');
+  assert.equal(calls[2].source, undefined);
 });

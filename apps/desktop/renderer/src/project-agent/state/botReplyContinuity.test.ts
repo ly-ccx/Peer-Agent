@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { ProjectAgentActivity } from '@peer-agent/protocol';
 import { applyOptimistic, conversationRows, normalizeBotMessage, type BotChatMessage, type ConversationDisplayRow, type PendingBotInput } from './botConversationState.ts';
 import { attachBotProcesses, visibleBotActivity } from './botActivityState.ts';
-import { awaitingInputAnswered, continuousReplyRows, conversationRowShowsAuthor, replyRowContains, replyRowMood, replyRowRunning, type BotReplyRow } from './botReplyContinuity.ts';
+import { awaitingInputAnswered, continuousReplyRows, conversationRowShowsAuthor, relatedReplyDetailIds, replyRowContains, replyRowMood, replyRowRunning, type BotReplyRow } from './botReplyContinuity.ts';
 import { conversationRowKey } from './conversationWindow.ts';
 import { userReceipt } from './userReceiptState.ts';
 import { replyReferencesForRows } from './replyReferenceState.ts';
@@ -24,6 +24,15 @@ const userRow = (rows: ReturnType<typeof continuousReplyRows>, id: string) => {
   return input;
 };
 const replies = (rows: ReturnType<typeof continuousReplyRows>) => rows.filter((r): r is BotReplyRow => r.type === 'reply');
+test('related details point to the same reply ID as the footer even when that reply has a different turn ID', () => {
+  const stopped = message('stopped-message', 'system_card', { turnId: 'stopped-turn' });
+  const turn = message('final-turn', 'agent_turn');
+  const final = message('final-message', 'agent_reply', { turnId: turn.id });
+  const reply = { type: 'reply', id: 'group', replyTo: [], aliases: [], messages: [stopped, turn, final], paragraphs: [] } satisfies BotReplyRow;
+  assert.deepEqual(relatedReplyDetailIds(reply, turn.id), [stopped.id]);
+  assert.deepEqual(relatedReplyDetailIds(reply, stopped.turnId!), [final.id]);
+});
+
 test('dispatch, completion and follow-up share the original inline task row', () => {
   const makeReply = (id: string, sources: string[]) => {
     const reply = message(id, 'agent_reply', { content: id, sources });
