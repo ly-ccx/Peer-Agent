@@ -14,7 +14,9 @@ function browser(kind,expectedClicks) {
       removeEventListener: (_, listener) => listeners.delete(listener), querySelector: () => ({}) };
   };
   const trigger = control(), close = control();
-  const panel={dataset:{motionOpen:'true'},inert:false,querySelector:()=>close};
+  const panel={dataset:{motionOpen:'true'},inert:false,querySelector:()=>close,
+    parentElement:{querySelector:()=>null,getBoundingClientRect:()=>({right:800})},
+    getBoundingClientRect:()=>({right:800,width:352})};
   const node={...trigger,open:true,querySelector:()=>trigger,getBoundingClientRect:()=>({height:100})};
   const context=vm.createContext({performance:{now:()=>now},setTimeout:schedule,clearTimeout:id=>tasks.delete(id),
     requestAnimationFrame:f=>frames?schedule(()=>f(now),16):0,cancelAnimationFrame:id=>tasks.delete(id),

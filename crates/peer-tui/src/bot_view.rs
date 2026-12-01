@@ -13,6 +13,7 @@ use crate::{
     bounded_cache::{ByteBudgetLru, ReadingAnchor},
     classic_view::{ApprovalCard, approval_dock_height, render_approval_dock},
     commands::{clip_bot_line, format_bot_when},
+    frost::{self, FrostPage, FrostView},
     goal_panel::goal_side_panel_width,
     markdown::{
         LineLink, RenderedBlock, ScreenHyperlink, WrapCacheKey, project_line_links,
@@ -139,6 +140,7 @@ pub struct BotShellView<'a> {
     pub approval: Option<(&'a ApprovalCard, usize)>,
     pub overlay: Option<&'a ClassicOverlay>,
     pub work_panel: Option<&'a BotWorkPanelView>,
+    pub frost: Option<&'a FrostView<'a>>,
     pub wordmark_elapsed_ms: Option<u64>,
     pub wrap_cache: &'a mut ByteBudgetLru<WrapCacheKey, RenderedBlock>,
 }
@@ -1223,6 +1225,8 @@ fn render_conversation_body(
     scheme_id: u8,
     locale: TuiLocale,
     wordmark_elapsed_ms: Option<u64>,
+    frost: Option<&FrostView<'_>>,
+    animation_frame: usize,
     out_links: &mut Vec<ScreenHyperlink>,
 ) {
     let width = usize::from(area.width).max(1);
@@ -1423,14 +1427,47 @@ fn render_conversation_body(
 
     // Active conversation stream with Crush/Frost 2.0 left rail when width permits.
     let use_rail = width >= 44;
-    let body_indent = if use_rail { 6usize } else { 0usize };
+    let body_indent = if frost.is_some() {
+        2
+    } else if use_rail {
+        6usize
+    } else {
+        0usize
+    };
     let mut rendered_card_ids = Vec::new();
     let mut all_lines: Vec<(Line<'static>, Vec<LineLink>)> = Vec::new();
 
     for (msg_idx, msg) in messages.iter().enumerate() {
+        if let Some(frost) = frost {
+            if let Some((_, delivery)) = frost.deliveries.iter().find(|(id, _)| id == &msg.id) {
+                all_lines.extend(
+                    frost::delivery_lines(delivery, area.width, palette, zh)
+                        .into_iter()
+                        .map(|line| (line, Vec::new())),
+                );
+                all_lines.push((Line::raw(""), Vec::new()));
+                continue;
+            }
+            if msg.content.trim().is_empty()
+                && msg.card_number.is_none()
+                && msg
+                    .card_summary
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+                && msg
+                    .reply_to_echo
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+                && msg.marks.is_empty()
+            {
+                continue;
+            }
+        }
         let is_system_card = msg.kind == "system_card";
         let is_user = msg.role == "user";
-        let rail_cols: usize = if !use_rail || is_system_card {
+        let rail_cols: usize = if frost.is_some() {
+            2.min(width.saturating_sub(1))
+        } else if !use_rail || is_system_card {
             0
         } else if is_user {
             8
@@ -1445,6 +1482,10 @@ fn render_conversation_body(
         let mut emitted_first_rail = false;
 
         let push_rail_prefix = |spans: &mut Vec<Span<'static>>, is_first: bool| {
+            if frost.is_some() {
+                spans.push(Span::raw(" ".repeat(rail_cols)));
+                return;
+            }
             if !use_rail || is_system_card {
                 return;
             }
@@ -1477,7 +1518,37 @@ fn render_conversation_body(
             }
         };
 
-        if !use_rail && !is_system_card {
+        if frost.is_some() {
+            let sender = if is_user {
+                "YOU"
+            } else {
+                active_bot_name.unwrap_or("Peer")
+            };
+            let identity = clip_bot_line(
+                &terminal_text(sender),
+                width.saturating_sub(3 + stamp.width()),
+            );
+            let label_width = 2 + identity.width();
+            let mut spans = vec![
+                Span::styled(
+                    if is_user { "▎ " } else { "● " },
+                    Style::new().fg(if is_user {
+                        palette.info
+                    } else {
+                        palette.accent
+                    }),
+                ),
+                Span::styled(
+                    identity,
+                    Style::new().fg(palette.text).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !stamp.is_empty() && label_width + stamp.width() < width {
+                spans.push(Span::raw(" ".repeat(width - label_width - stamp.width())));
+                spans.push(Span::styled(stamp.clone(), Style::new().fg(palette.muted)));
+            }
+            all_lines.push((Line::from(spans), Vec::new()));
+        } else if !use_rail && !is_system_card {
             let (prefix, header_style) = if is_user {
                 (
                     "YOU",
@@ -1514,26 +1585,44 @@ fn render_conversation_body(
             let is_first = !emitted_first_rail;
             emitted_first_rail = true;
             push_rail_prefix(&mut spans, is_first);
-            spans.push(Span::styled(
-                if zh { "回复: " } else { "Reply: " },
-                Style::new().fg(palette.muted).bg(palette.background),
-            ));
-            spans.push(Span::styled(
-                QUOTE_PREFIX,
-                Style::new().fg(palette.border_focus).bg(palette.background),
-            ));
-            spans.push(Span::styled(
-                clip_bot_line(echo, content_w),
-                Style::new().fg(palette.text_soft).bg(palette.background),
-            ));
-            all_lines.push((Line::from(spans), Vec::new()));
+            if frost.is_some() {
+                spans.push(Span::styled(
+                    clip_bot_line(
+                        &format!(
+                            "↳ {}「{}」",
+                            if zh { "引用" } else { "Reply " },
+                            terminal_text(echo)
+                        ),
+                        width.saturating_sub(rail_cols),
+                    ),
+                    Style::new().fg(palette.muted),
+                ));
+                all_lines.push((Line::from(spans), Vec::new()));
+            } else {
+                spans.push(Span::styled(
+                    if zh { "回复: " } else { "Reply: " },
+                    Style::new().fg(palette.muted).bg(palette.background),
+                ));
+                spans.push(Span::styled(
+                    QUOTE_PREFIX,
+                    Style::new().fg(palette.border_focus).bg(palette.background),
+                ));
+                spans.push(Span::styled(
+                    clip_bot_line(echo, content_w),
+                    Style::new().fg(palette.text_soft).bg(palette.background),
+                ));
+                all_lines.push((Line::from(spans), Vec::new()));
+            }
         }
 
-        let body_text = msg
-            .card_summary
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(msg.content.as_str());
+        let body_text = if frost.is_some() {
+            &msg.content
+        } else {
+            msg.card_summary
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(msg.content.as_str())
+        };
         if !body_text.is_empty() && !(is_system_card && msg.card_number.is_some()) {
             let content_w = width.saturating_sub(rail_cols).max(12);
             let body_style = Style::new().fg(palette.text).bg(palette.background);
@@ -1568,12 +1657,16 @@ fn render_conversation_body(
                     })
                     .collect();
                 let mut line = styled.to_ratatui_line();
-                if use_rail && !is_system_card {
+                if frost.is_some() || (use_rail && !is_system_card) {
                     let line_w = rail_cols + line.width();
                     let mut spans = Vec::with_capacity(line.spans.len() + 4);
                     push_rail_prefix(&mut spans, is_first);
                     spans.extend(line.spans);
-                    if is_first && !stamp.is_empty() && line_w + 2 + stamp.width() <= width {
+                    if frost.is_none()
+                        && is_first
+                        && !stamp.is_empty()
+                        && line_w + 2 + stamp.width() <= width
+                    {
                         spans.push(Span::styled(" ".repeat(width - line_w - stamp.width()), bg));
                         spans.push(Span::styled(
                             stamp.clone(),
@@ -1586,34 +1679,62 @@ fn render_conversation_body(
             }
         }
 
-        if use_rail && !is_system_card && !emitted_first_rail {
+        if frost.is_none() && use_rail && !is_system_card && !emitted_first_rail {
             let mut spans = Vec::new();
             push_rail_prefix(&mut spans, true);
             all_lines.push((Line::from(spans), Vec::new()));
         }
 
-        if !msg.marks.is_empty() {
-            let mark_indent = if is_system_card { 0 } else { body_indent };
+        for mark in &msg.marks {
+            let (glyph, color) = frost::animation_status(mark, animation_frame, palette);
+            let indent = if is_system_card { 0 } else { body_indent };
             let mark_text = clip_bot_line(
                 &format!(
-                    "✓ {}: {}",
+                    "{glyph} {}: {}",
                     if zh { "结果" } else { "Result" },
-                    msg.marks.join(" · ")
+                    terminal_text(mark)
                 ),
-                width.saturating_sub(mark_indent).max(8),
+                width.saturating_sub(indent),
             );
-            let mut spans = Vec::new();
-            if mark_indent > 0 {
-                spans.push(Span::styled(" ".repeat(mark_indent), bg));
-            }
-            spans.push(Span::styled(
-                mark_text,
-                Style::new().fg(palette.success).bg(palette.background),
+            all_lines.push((
+                Line::styled(
+                    format!("{}{mark_text}", " ".repeat(indent)),
+                    Style::new().fg(color).bg(palette.background),
+                ),
+                Vec::new(),
             ));
-            all_lines.push((Line::from(spans), Vec::new()));
         }
 
         if let Some(cnum) = msg.card_number
+            && frost.is_some()
+            && !(card_focus && focused_card_num == Some(cnum))
+        {
+            rendered_card_ids.push(cnum);
+            let summary = cards
+                .iter()
+                .find(|card| card.number == cnum)
+                .map(|card| card.title.as_str())
+                .or(msg.card_summary.as_deref())
+                .unwrap_or(if zh {
+                    "按编号查看"
+                } else {
+                    "View by number"
+                });
+            all_lines.push((
+                Line::styled(
+                    clip_bot_line(
+                        &format!(
+                            "  [◫ {} #{cnum} · {}]",
+                            if zh { "卡片" } else { "Card" },
+                            terminal_text(summary)
+                        ),
+                        width,
+                    ),
+                    Style::new().fg(palette.text_soft).bg(palette.panel_raised),
+                ),
+                Vec::new(),
+            ));
+        } else if let Some(cnum) = msg.card_number
             && let Some(card) = cards.iter().find(|c| c.number == cnum)
         {
             rendered_card_ids.push(cnum);
@@ -1648,6 +1769,24 @@ fn render_conversation_body(
     // Remaining active cards not attached to a visible message
     for card in cards {
         if !rendered_card_ids.contains(&card.number) {
+            if frost.is_some() && !(card_focus && focused_card_num == Some(card.number)) {
+                all_lines.push((
+                    Line::styled(
+                        clip_bot_line(
+                            &format!(
+                                "  [◫ {} #{} · {}]",
+                                if zh { "卡片" } else { "Card" },
+                                card.number,
+                                terminal_text(&card.title)
+                            ),
+                            width,
+                        ),
+                        Style::new().fg(palette.text_soft).bg(palette.panel_raised),
+                    ),
+                    Vec::new(),
+                ));
+                continue;
+            }
             let is_focused = card_focus && focused_card_num == Some(card.number);
             let card_max_w = width.saturating_sub(body_indent).max(12);
             push_rounded_card_lines(
@@ -1691,6 +1830,18 @@ fn render_conversation_body(
             48,
             palette,
         );
+        if frost.is_some() {
+            all_lines.push((
+                Line::styled(
+                    format!(
+                        "● {}",
+                        clip_bot_line(active_bot_name.unwrap_or("Peer"), width.saturating_sub(2))
+                    ),
+                    Style::new().fg(palette.info).add_modifier(Modifier::BOLD),
+                ),
+                Vec::new(),
+            ));
+        }
         for (line_idx, styled) in rendered.lines.iter().enumerate() {
             let links: Vec<LineLink> = styled
                 .links
@@ -1704,7 +1855,9 @@ fn render_conversation_body(
                 })
                 .collect();
             let mut line = styled.to_ratatui_line();
-            if use_rail {
+            if frost.is_some() {
+                line.spans.insert(0, Span::raw(" ".repeat(body_indent)));
+            } else if use_rail {
                 let mut spans = Vec::with_capacity(line.spans.len() + 2);
                 if line_idx == 0 {
                     spans.push(Span::styled(
@@ -1760,7 +1913,7 @@ pub fn render_bot_shell_with_links(
     fill_canvas(frame, full_area, palette.background);
 
     // Match ProjectApp outer padding=1 when viewport allows
-    let pad: u16 = if full_area.width >= 16 && full_area.height >= 10 {
+    let pad: u16 = if view.frost.is_none() && full_area.width >= 16 && full_area.height >= 10 {
         1
     } else {
         0
@@ -2008,7 +2161,8 @@ pub fn render_bot_shell_with_links(
     }
 
     let is_list = matches!(view.screen, BotScreen::BotList);
-    let has_header_divider = !is_list && area.height >= 10;
+    let frost = view.frost.filter(|_| !is_list);
+    let has_header_divider = frost.is_none() && !is_list && area.height >= 10;
     let has_lease_banner = !is_list && view.lease_banner.is_some();
     let show_composer = !is_list;
 
@@ -2045,6 +2199,17 @@ pub fn render_bot_shell_with_links(
             )),
             header_area,
         );
+    } else if let Some(frost) = frost {
+        frost::topbar(
+            frame,
+            Rect {
+                x: header_area.x + u16::from(header_area.width > 2),
+                width: header_area.width.saturating_sub(2),
+                ..header_area
+            },
+            &view,
+            frost,
+        );
     } else {
         render_bot_topbar(frame, header_area, header_divider_area, &view);
     }
@@ -2052,18 +2217,58 @@ pub fn render_bot_shell_with_links(
     if let Some(banner) = view.lease_banner
         && has_lease_banner
     {
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                clip_bot_line(banner, usize::from(top_areas[tslot].width)),
-                Style::new().fg(palette.warning).bg(palette.background),
-            )),
-            top_areas[tslot],
-        );
+        if frost.is_some() {
+            frost::lease_notice(frame, top_areas[tslot], &view);
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    clip_bot_line(banner, usize::from(top_areas[tslot].width)),
+                    Style::new().fg(palette.warning).bg(palette.background),
+                )),
+                top_areas[tslot],
+            );
+        }
         tslot += 1;
     }
 
     let main_area = top_areas[tslot];
-    let side_w = if matches!(view.screen, BotScreen::Conversation) && view.work_panel.is_some() {
+    let (main_area, sidebar_area, frost_dock) = if let Some(frost) = frost {
+        let sidebar_w = if frost.sidebar && full_area.width >= 144 {
+            24
+        } else {
+            0
+        };
+        let dock_w = if frost.work.visible && full_area.width >= 104 {
+            if full_area.width >= 144 {
+                38
+            } else {
+                main_area.width.saturating_sub(66).clamp(34, 38)
+            }
+        } else {
+            0
+        };
+        let cols = Layout::horizontal([
+            Constraint::Length(sidebar_w),
+            Constraint::Min(0),
+            Constraint::Length(dock_w),
+        ])
+        .split(main_area);
+        let dock = Rect {
+            height: cols[2].height.saturating_sub(1),
+            ..cols[2]
+        };
+        (
+            cols[1],
+            (sidebar_w > 0).then_some(cols[0]),
+            (dock_w > 0).then_some(dock),
+        )
+    } else {
+        (main_area, None, None)
+    };
+    let side_w = if frost.is_none()
+        && matches!(view.screen, BotScreen::Conversation)
+        && view.work_panel.is_some()
+    {
         goal_side_panel_width(full_area.width)
     } else {
         0
@@ -2097,6 +2302,7 @@ pub fn render_bot_shell_with_links(
     });
     let draft = view.composer.draft();
     let slash_open = show_composer
+        && frost.is_none_or(|frost| frost.page.is_chat() && frost.input_focused)
         && !view.model_picker.open
         && approval_dock_h == 0
         && active_dock.is_none()
@@ -2133,7 +2339,8 @@ pub fn render_bot_shell_with_links(
             .filter(|s| !s.is_empty())
             .map(|s| (s.to_owned(), palette.info))
     };
-    let running_bar_label: Option<String> = if show_composer && area.height >= 8 {
+    let running_bar_label: Option<String> = if frost.is_none() && show_composer && area.height >= 8
+    {
         if view.approval.is_some() {
             Some(
                 if view.locale.is_zh() {
@@ -2174,7 +2381,9 @@ pub fn render_bot_shell_with_links(
     };
 
     let use_framed_composer = show_composer && area.height >= 12 && conv_main_area.width >= 20;
-    let status_bar_rows: u16 = if !show_composer || area.height < 8 {
+    let status_bar_rows: u16 = if frost.is_some() {
+        1
+    } else if !show_composer || area.height < 8 {
         0
     } else if conv_main_area.width < 56 && area.height >= 12 {
         2
@@ -2186,11 +2395,17 @@ pub fn render_bot_shell_with_links(
     } else {
         usize::from(conv_main_area.width).saturating_sub(2).max(1)
     };
+    let composer_limit = if frost.is_some() { 4 } else { 3 };
     let composer_inner_rows: u16 = if draft.is_empty() {
         1
     } else {
-        let (lines, _) = draft_view_styled(view.composer, composer_inner_w, 3, Style::default());
-        (lines.len() as u16).clamp(1, 3)
+        let (lines, _) = draft_view_styled(
+            view.composer,
+            composer_inner_w,
+            composer_limit,
+            Style::default(),
+        );
+        (lines.len() as u16).clamp(1, composer_limit as u16)
     };
     let composer_rows = if use_framed_composer {
         composer_inner_rows + 2
@@ -2213,6 +2428,9 @@ pub fn render_bot_shell_with_links(
         if running_bar_label.is_some() {
             constraints.push(Constraint::Length(1)); // shared working... sweep bar
         }
+        if frost.is_some() {
+            constraints.push(Constraint::Length(1));
+        }
         if !use_framed_composer {
             constraints.push(Constraint::Length(1)); // compact thin divider
         }
@@ -2228,6 +2446,15 @@ pub fn render_bot_shell_with_links(
     let mut slot = 0usize;
 
     let body_area = areas[slot];
+    let body_area = if frost.is_some() && body_area.width >= 8 {
+        Rect {
+            x: body_area.x + 1,
+            width: body_area.width - 2,
+            ..body_area
+        }
+    } else {
+        body_area
+    };
     slot += 1;
     match view.screen {
         BotScreen::BindWorkspace { .. } => unreachable!(),
@@ -2242,27 +2469,42 @@ pub fn render_bot_shell_with_links(
             );
         }
         BotScreen::Conversation => {
-            render_conversation_body(
-                frame,
-                body_area,
-                view.active_bot_name,
-                view.workspace_path,
-                view.messages,
-                view.cards,
-                view.tasks,
-                side_panel_area.is_none(),
-                view.card_focus,
-                view.selected_card,
-                view.selected_card_option,
-                view.live_activity,
-                view.anchor,
-                view.wrap_cache,
-                palette,
-                view.scheme_id,
-                view.locale,
-                view.wordmark_elapsed_ms,
-                out_links,
-            );
+            if let Some(frost) = frost {
+                match frost.page {
+                    FrostPage::Chat => {}
+                    FrostPage::Matter(detail) => {
+                        frost::render_detail(frame, body_area, &view, frost, detail)
+                    }
+                    FrostPage::Run(_, run) => {
+                        frost::render_run(frame, body_area, &view, frost, run, view.coordination)
+                    }
+                }
+            }
+            if frost.is_none_or(|frost| frost.page.is_chat()) {
+                render_conversation_body(
+                    frame,
+                    body_area,
+                    view.active_bot_name,
+                    view.workspace_path,
+                    view.messages,
+                    view.cards,
+                    view.tasks,
+                    frost.is_none() && side_panel_area.is_none(),
+                    view.card_focus,
+                    view.selected_card,
+                    view.selected_card_option,
+                    view.live_activity,
+                    view.anchor,
+                    view.wrap_cache,
+                    palette,
+                    view.scheme_id,
+                    view.locale,
+                    view.wordmark_elapsed_ms,
+                    frost,
+                    view.animation_frame,
+                    out_links,
+                );
+            }
         }
         BotScreen::Tasks => {
             let mut lines = vec![Line::styled(
@@ -2475,7 +2717,7 @@ pub fn render_bot_shell_with_links(
                 /tasks             查看委派任务\n\
                 /task N            查看第 N 个任务详情与核验依据\n\
                 /panel             展开/收起右侧工作现场面板 (F4)\n\
-                F6                 查看任务书（只读）\n\
+                F6                 打开并聚焦工作现场\n\
                 /cards             查看待处理卡片（对话内 Tab 可直选卡片按钮）\n\
                 /approve N         批准第 N 张卡片\n\
                 /deny N            拒绝第 N 张卡片\n\
@@ -2488,7 +2730,7 @@ pub fn render_bot_shell_with_links(
                 /diagnostics       查看机器人诊断\n\
                 /takeover          接管当前工作区宿主租约\n\
                 /older / /latest   阅读更早历史 / 回到最新\n\
-                /classic           切换到普通任务对话模式 (F2)\n\
+                /classic           切换到普通任务对话模式\n\
                 /save-draft        立即保存草稿\n\
                 /version           显示版本\n\
                 /quit              退出";
@@ -2573,6 +2815,11 @@ pub fn render_bot_shell_with_links(
             slot += 1;
         }
 
+        if let Some(frost) = frost {
+            frost::touch_bar(frame, areas[slot], &view, frost);
+            slot += 1;
+        }
+
         if !use_framed_composer {
             let div_w = usize::from(areas[slot].width);
             frame.render_widget(
@@ -2588,7 +2835,9 @@ pub fn render_bot_shell_with_links(
         let composer_rect = areas[slot];
         slot += 1;
         let (inner_rect, composer_bg) = if use_framed_composer {
-            let actively_editing = !view.card_focus
+            let actively_editing = frost
+                .is_none_or(|frost| frost.input_focused && frost.overlay.is_none())
+                && !view.card_focus
                 && !view.model_picker.open
                 && active_dock.is_none()
                 && approval_dock_h == 0;
@@ -2597,11 +2846,26 @@ pub fn render_bot_shell_with_links(
             } else {
                 palette.border
             };
-            let block = Block::default()
+            let composer_bg = if frost.is_some() {
+                palette.input_bg
+            } else {
+                palette.panel
+            };
+            let mut block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::new().fg(border_fg).bg(palette.background))
-                .style(Style::new().bg(palette.panel));
+                .style(Style::new().bg(composer_bg));
+            if let Some(frost) = frost {
+                block = block.title(Line::styled(
+                    frost::composer_title(&view, frost, composer_rect.width),
+                    Style::new().fg(if actively_editing {
+                        palette.info
+                    } else {
+                        palette.text_soft
+                    }),
+                ));
+            }
             let raw_inner = block.inner(composer_rect);
             frame.render_widget(block, composer_rect);
             let padded = if raw_inner.width >= 10 {
@@ -2614,7 +2878,7 @@ pub fn render_bot_shell_with_links(
             } else {
                 raw_inner
             };
-            (padded, palette.panel)
+            (padded, composer_bg)
         } else {
             (composer_rect, palette.input_bg)
         };
@@ -2653,7 +2917,9 @@ pub fn render_bot_shell_with_links(
                 let (placeholder, placeholder_fg) = match focused_action {
                     Some(act) => (act, palette.accent_soft),
                     None => (
-                        if view.locale.is_zh() {
+                        if frost.is_some() && view.locale.is_zh() {
+                            "输入消息…"
+                        } else if view.locale.is_zh() {
                             "跟机器人说话"
                         } else {
                             "Message this bot"
@@ -2677,7 +2943,8 @@ pub fn render_bot_shell_with_links(
                 )
             };
             frame.render_widget(Paragraph::new(lines), input_area);
-            if !view.model_picker.open
+            if frost.is_none_or(|frost| frost.input_focused && frost.overlay.is_none())
+                && !view.model_picker.open
                 && !view.card_focus
                 && active_dock.is_none()
                 && approval_dock_h == 0
@@ -2687,7 +2954,7 @@ pub fn render_bot_shell_with_links(
                     (input_area.x + x).min(full_area.x + full_area.width - 1),
                     (input_area.y + y).min(full_area.y + full_area.height - 1),
                 ));
-            } else {
+            } else if frost.is_none() {
                 frame.set_cursor_position((input_area.x, input_area.y));
             }
         } else {
@@ -2695,7 +2962,20 @@ pub fn render_bot_shell_with_links(
         }
 
         if status_bar_rows > 0 {
-            render_bot_status_bar(frame, areas[slot], &view);
+            if let Some(frost) = frost {
+                frost::status_bar(
+                    frame,
+                    Rect {
+                        x: full_area.x,
+                        width: full_area.width,
+                        ..areas[slot]
+                    },
+                    &view,
+                    frost,
+                );
+            } else {
+                render_bot_status_bar(frame, areas[slot], &view);
+            }
         }
     } else if !is_list {
         frame.set_cursor_position((conv_main_area.x, conv_main_area.y));
@@ -2703,6 +2983,37 @@ pub fn render_bot_shell_with_links(
 
     if let (Some(side_area), Some(panel)) = (side_panel_area, view.work_panel) {
         render_bot_work_panel(frame, side_area, panel, view.locale, palette);
+    }
+
+    if let Some(frost) = frost {
+        if let Some(area) = sidebar_area {
+            frost::sidebar(
+                frame,
+                Rect {
+                    height: area.height.saturating_sub(1),
+                    ..area
+                },
+                &view,
+                frost.sidebar_selected,
+            );
+        }
+        if let Some(area) = frost_dock {
+            frost::render_work(frame, area, &view, frost.work, false);
+        } else if frost.work.visible && frost.page.is_chat() {
+            let bounds = Rect {
+                height: main_area.height.saturating_sub(1),
+                ..main_area
+            };
+            let panel = frost::panel_rect(bounds);
+            out_links.retain(|link| {
+                !(link.row >= panel.y && link.row < panel.bottom() && link.col_end >= panel.x)
+            });
+            frost::render_work(frame, panel, &view, frost.work, true);
+        }
+    }
+    if let Some(overlay) = view.frost.and_then(|frost| frost.overlay) {
+        out_links.clear();
+        frost::render_overlay(frame, main_area, &view, overlay);
     }
 
     if view.model_picker.open {
@@ -2777,6 +3088,7 @@ mod tests {
                     approval: None,
                     overlay: None,
                     work_panel: None,
+                    frost: None,
                     wordmark_elapsed_ms: None,
                     wrap_cache: &mut cache,
                 },
@@ -2858,6 +3170,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -2941,6 +3254,7 @@ mod tests {
                             approval: None,
                             overlay: None,
                             work_panel: None,
+                            frost: None,
                             wordmark_elapsed_ms: None,
                             wrap_cache: &mut cache,
                         },
@@ -3073,6 +3387,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: cache,
                     },
@@ -3174,6 +3489,7 @@ mod tests {
                             approval: None,
                             overlay: None,
                             work_panel: None,
+                            frost: None,
                             wordmark_elapsed_ms: None,
                             wrap_cache: &mut cache,
                         },
@@ -3269,6 +3585,7 @@ mod tests {
                     approval: None,
                     overlay: None,
                     work_panel: None,
+                    frost: None,
                     wordmark_elapsed_ms: None,
                     wrap_cache: &mut cache,
                 },
@@ -3324,6 +3641,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3388,6 +3706,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3441,6 +3760,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3491,6 +3811,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3549,6 +3870,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3621,6 +3943,7 @@ mod tests {
                     approval: None,
                     overlay: None,
                     work_panel: None,
+                    frost: None,
                     wordmark_elapsed_ms: None,
                     wrap_cache: &mut cache,
                 },
@@ -3691,6 +4014,7 @@ mod tests {
                     approval: None,
                     overlay: None,
                     work_panel: None,
+                    frost: None,
                     wordmark_elapsed_ms: None,
                     wrap_cache: &mut cache,
                 },
@@ -3757,6 +4081,7 @@ mod tests {
                         approval: Some((&card, 1)),
                         overlay: None,
                         work_panel: None,
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3888,6 +4213,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: Some(&panel),
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },
@@ -3953,6 +4279,7 @@ mod tests {
                         approval: None,
                         overlay: None,
                         work_panel: Some(&panel),
+                        frost: None,
                         wordmark_elapsed_ms: None,
                         wrap_cache: &mut cache,
                     },

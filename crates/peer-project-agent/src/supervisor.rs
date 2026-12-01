@@ -2699,6 +2699,7 @@ impl SessionSupervisor {
             worker_model,
             verifier_model,
             permission,
+            None,
             max_turns,
             cancel,
             || holds_lease,
@@ -2714,6 +2715,7 @@ impl SessionSupervisor {
         worker_model: &NativeModel,
         verifier_model: Option<&NativeModel>,
         permission: &mut impl PermissionInput,
+        mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
         max_turns: usize,
         cancel: &CancellationToken,
         owns_lease: impl Fn() -> bool,
@@ -3131,6 +3133,9 @@ impl SessionSupervisor {
                     },
                     worker_model,
                     permission,
+                    output.as_mut().map(|port| {
+                        &mut **port as &mut dyn peer_runtime::conversation_host::ConversationOutput
+                    }),
                     cancel,
                     extra_providers,
                     context_extensions,

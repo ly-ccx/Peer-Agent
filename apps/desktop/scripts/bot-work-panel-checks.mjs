@@ -16,11 +16,12 @@ export async function openWorkPanel(page) {
     });
     throw new Error(error.message + JSON.stringify(state));
   });
+  await waitForWorkPanelMotion(page);
 }
 
 export async function closeCompactWorkPanel(page) {
-  const drawer = page.locator('.bot-work-panel[role="dialog"][aria-hidden="false"]');
-  if (await drawer.count()) await drawer.locator('.matter-icon-button').click();
+  const overlay = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
+  if (await overlay.count()) await overlay.locator('.matter-icon-button').click();
 }
 
 export async function taskEntry(page, session, { source = 'active' } = {}) {
@@ -48,6 +49,136 @@ export async function openTaskInspector(page) {
   const inspector = page.getByRole('complementary', { name: '任务详情', exact: true });
   await inspector.waitFor();
   return inspector;
+}
+
+export async function readWorkPanelGeometry(page) {
+  return page.locator('.bot-work-layout').evaluate(body => {
+    const main = body.closest('.bot-main'), header = main.querySelector('.bot-main-head');
+    const sidebar = main.closest('.bot-shell').querySelector('.bot-column');
+    const panel = body.querySelector('.bot-work-panel'), primary = body.querySelector('.bot-work-primary');
+    const scrim = body.querySelector('.bot-work-panel-scrim'), foundation = panel.querySelector('.bot-work-panel-foundation');
+    const rect = node => node.getBoundingClientRect().toJSON();
+    const style = getComputedStyle(panel), cardStyle = getComputedStyle(main), scrimStyle = scrim && getComputedStyle(scrim);
+    const token = (property, name) => {
+      const probe = document.createElement('span');
+      probe.style.setProperty(property, `var(${name})`);
+      body.append(probe);
+      const value = getComputedStyle(probe).getPropertyValue(property);
+      probe.remove();
+      return value;
+    };
+    const overflows = [document.documentElement, main, body, primary, panel].map(node => node.scrollWidth - node.clientWidth);
+    const card = rect(main);
+    return { panel: rect(panel), body: rect(body), primary: rect(primary), header: rect(header), sidebar: rect(sidebar),
+      card, cardRadius: cardStyle.borderBottomRightRadius, cardOverflow: cardStyle.overflow, bodyOverflow: getComputedStyle(body).overflow,
+      cardInnerRight: card.right - parseFloat(cardStyle.borderRightWidth),
+      cardInnerBottom: card.bottom - parseFloat(cardStyle.borderBottomWidth),
+      panelPosition: style.position, panelZ: style.zIndex, shadow: style.boxShadow, background: style.backgroundColor,
+      expectedBackground: token('background-color', '--ui-surface-panel'), radius: style.borderRadius,
+      border: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
+      borderColor: style.borderLeftColor, expectedBorderColor: token('color', body.dataset.workPanelWide === 'true' ? '--ui-border-subtle' : '--ui-border-default'),
+      panelHeader: rect(panel.querySelector('.bot-work-panel-head')), auxiliaryBottomGap: rect(panel).bottom - rect(foundation).bottom,
+      anchoredToBody: panel.offsetParent === body, scrim: scrimStyle?.display !== 'none' && scrim ? rect(scrim) : null,
+      scrimMounted: Boolean(scrim), scrimPosition: scrimStyle?.position, scrimZ: scrimStyle?.zIndex, scrimColor: scrimStyle?.backgroundColor,
+      scrimAnchoredToBody: scrim?.offsetParent === body, sidebarInert: Boolean(sidebar.closest('[inert]')),
+      headerInert: Boolean(header.closest('[inert]')), modal: Boolean(panel.closest('[aria-modal="true"]')),
+      horizontalOverflow: Math.max(...overflows), wide: body.dataset.workPanelWide === 'true' };
+  });
+}
+
+export function assertWorkPanelGeometry(bounds, appearance) {
+  assert.equal(bounds.wide, bounds.body.width >= 720);
+  assert.equal(bounds.cardOverflow, 'hidden');
+  assert.equal(bounds.bodyOverflow, 'hidden');
+  assert.ok(parseFloat(bounds.cardRadius) > 0);
+  assert.equal(bounds.panel.top, bounds.body.top);
+  assert.ok(bounds.panel.top >= bounds.header.bottom && bounds.panel.top - bounds.header.bottom <= 1);
+  assert.equal(bounds.panel.right, bounds.body.right);
+  assert.equal(bounds.panel.bottom, bounds.body.bottom);
+  assert.equal(bounds.panel.right, bounds.cardInnerRight);
+  assert.equal(bounds.panel.bottom, bounds.cardInnerBottom);
+  assert.equal(bounds.panelHeader.height, 40);
+  assert.equal(bounds.auxiliaryBottomGap, 0);
+  assert.equal(bounds.horizontalOverflow, 0);
+  assert.equal(bounds.background, bounds.expectedBackground);
+  assert.deepEqual(bounds.border, ['0px', '0px', '0px', '1px']);
+  assert.equal(bounds.borderColor, bounds.expectedBorderColor);
+  assert.equal(bounds.radius, '0px');
+  assert.equal(bounds.sidebarInert || bounds.headerInert || bounds.modal, false);
+  const { body, panel, primary, scrim } = bounds;
+  assert.equal(primary.left, body.left);
+  if (bounds.wide) {
+    assert.equal(panel.width, 344);
+    assert.equal(primary.width, body.width - 344);
+    assert.equal(bounds.panelPosition, 'relative');
+    assert.equal(bounds.shadow, 'none');
+    assert.equal(bounds.scrimMounted, false);
+  } else {
+    assert.equal(panel.width, Math.max(Math.min(352, body.width - 24), Math.min(280, body.width)));
+    assert.equal(primary.width, body.width);
+    assert.equal(bounds.panelPosition, 'absolute');
+    assert.equal(bounds.panelZ, '21');
+    assert.equal(bounds.anchoredToBody, true);
+    assert.equal(bounds.scrimAnchoredToBody, true);
+    assert.equal(bounds.scrimPosition, 'absolute');
+    assert.equal(bounds.scrimZ, '20');
+    assert.deepEqual(scrim, body);
+    assert.ok(scrim.left >= bounds.sidebar.right && scrim.top >= bounds.header.bottom);
+    assert.equal(bounds.scrimColor, appearance === 'dark' ? 'rgba(0, 0, 0, 0.24)' : 'rgba(18, 18, 22, 0.08)');
+    assert.equal(bounds.shadow, appearance === 'dark'
+      ? 'rgba(0, 0, 0, 0.36) -10px 0px 28px 0px, rgba(255, 255, 255, 0.04) -1px 0px 0px 0px'
+      : 'rgba(15, 15, 20, 0.08) -8px 0px 24px 0px, rgba(15, 15, 20, 0.04) -1px 0px 0px 0px');
+  }
+}
+
+export async function waitForWorkPanelMotion(page) {
+  await page.waitForFunction(() => ![...document.querySelectorAll('.bot-work-panel, .bot-work-panel-scrim')].some(node =>
+    node.getAnimations().some(animation => animation.playState === 'running')),
+  null, { timeout: 5000 });
+}
+
+export async function checkScopedOverlayDismissal(page) {
+  const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+  const close = page.locator('.bot-work-panel .matter-icon-button');
+  const thread = page.locator('.bot-thread');
+  const getScroll = () => thread.evaluate(node => node.scrollTop);
+  const origin = page.locator('.bot-row.is-open');
+  const originalRow = page.locator(`#${await origin.getAttribute('id')}`);
+  const other = page.locator('.bot-row:not(.is-open)').first();
+  const otherRow = page.locator(`#${await other.getAttribute('id')}`);
+  const cases = {};
+  await page.waitForFunction(() => document.querySelector('.bot-thread')?.scrollTop > 0);
+  for (const action of ['header', 'closeButton', 'escape', 'scrim']) {
+    await openWorkPanel(page);
+    await waitForWorkPanelMotion(page);
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    const before = await getScroll();
+    assert.ok(before > 0, 'focus restoration must preserve a nonzero conversation scroll offset');
+    if (action === 'header') await toggle.click();
+    if (action === 'closeButton') await close.click();
+    if (action === 'escape') await close.press('Escape');
+    if (action === 'scrim') {
+      const bounds = await readWorkPanelGeometry(page);
+      const x = (bounds.scrim.left + bounds.panel.left) / 2, y = (bounds.scrim.top + bounds.scrim.bottom) / 2;
+      assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y).className, { x, y }), 'bot-work-panel-scrim');
+      await page.mouse.click(x, y);
+    }
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await toggle.evaluate(button => document.activeElement === button), true);
+    await waitForWorkPanelMotion(page);
+    await page.locator('.bot-work-panel-scrim').waitFor({ state: 'detached' });
+    const after = await getScroll();
+    assert.equal(after, before, action);
+    cases[action] = { before, after, focusRestored: true };
+  }
+  await openWorkPanel(page);
+  await otherRow.click();
+  await otherRow.and(page.locator('.is-open')).waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  cases.sidebar = { from: await originalRow.getAttribute('id'), to: await otherRow.getAttribute('id'), clicks: 1 };
+  await originalRow.click();
+  await originalRow.and(page.locator('.is-open')).waitFor();
+  return cases;
 }
 
 /** Opening, closing and responsive reflow retain the actual composer node and draft. */
@@ -85,6 +216,10 @@ export async function checkWorkPanelLayout({ page, report, captureDirectory }) {
             && await input.inputValue() === '面板开合和窗口变化应保留这份草稿。';
           assert.ok(bounds.aligned && bounds.contentFits && bounds.panelFits && continuity, JSON.stringify({ width, appearance, expanded, ...bounds }));
           assert.equal(bounds.inert, !expanded);
+          if (expanded) {
+            await waitForWorkPanelMotion(page);
+            assertWorkPanelGeometry(await readWorkPanelGeometry(page), appearance);
+          }
           cases.push({ width, appearance, expanded, ...bounds, continuity });
           if (expanded && (width === 1600 && appearance === 'dark' || width === 760 && appearance === 'light'))
             await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `work-panel-${width}-${appearance}.png`) });

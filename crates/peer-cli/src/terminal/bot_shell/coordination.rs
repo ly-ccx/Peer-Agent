@@ -41,6 +41,12 @@ impl TaskCoordination {
         }
     }
 
+    pub(super) fn select_run(&mut self, home: &Path, workspace: &str, session: &str) {
+        if let Some(request) = self.state.select_preview(workspace, session) {
+            self.schedule(home, request);
+        }
+    }
+
     pub(super) fn leave(&mut self) {
         if self.state.has_scope() {
             self.state.leave();

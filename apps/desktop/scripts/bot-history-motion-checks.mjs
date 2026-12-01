@@ -170,7 +170,7 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   assert.equal(await work.evaluate(node => getComputedStyle(node, '::details-content').transitionDuration), '0s');
   await page.keyboard.press('Enter'); assert.equal(await work.getAttribute('open'), null);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  checks.push('work panel has real intermediate opacity frames and interruptible reversal; task disclosure has intermediate height, SVG and closed Tab behavior; reduced motion switches directly');
+  checks.push('work panel slides while its scoped scrim fades, with real intermediate frames and interruptible reversal; task disclosure has intermediate height, SVG and closed Tab behavior; reduced motion switches directly');
   await closeReplyDetails(page);
 
   await openHistory(); await search.fill('引用'); await sheet.locator('.bot-history-row').click();
@@ -245,12 +245,16 @@ export async function recordPanelMotion(page, toggle, open, reverse = false) {
   await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1 });
   const close = page.locator('.bot-work-panel .matter-icon-button');
   await (open ? toggle : close).click();
-  if (reverse) { await new Promise(resolve => setTimeout(resolve, 85)); await close.click({ force: true }); }
+  if (reverse) { await new Promise(resolve => setTimeout(resolve, 85)); await toggle.click(); }
   const capture = await toggle.evaluate(button => button.__rcMotionCapture);
   await toggle.evaluate(button => { delete button.__rcMotionCapture; });
   assert.equal(capture.timedOut, false); assert.equal(capture.clicks, reverse ? 2 : 1);
-  assert.ok(capture.samples.some(row => row.opacity > 0 && row.opacity < 1), 'work panel has actual intermediate frames');
+  assert.ok(capture.samples.every(row => row.panelOpacity === 1), 'the panel keeps its surface color while sliding');
+  assert.ok(capture.samples.some(row => row.slide > 0 && row.slide < 1), 'the panel has actual intermediate slide frames');
+  assert.ok(capture.samples.some(row => row.scrimOpacity > 0 && row.scrimOpacity < 1), 'the scoped scrim has actual intermediate opacity frames');
   assert.equal(capture.samples.at(-1).open, reverse ? false : open);
   assert.equal(capture.samples.at(-1).inert, reverse || !open);
+  assert.equal(capture.samples.at(-1).slide, open && !reverse ? 0 : 1);
+  assert.equal(capture.samples.at(-1).scrimOpacity, open && !reverse ? 1 : 0);
   return capture;
 }
