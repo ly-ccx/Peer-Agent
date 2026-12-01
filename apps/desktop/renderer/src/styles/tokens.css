@@ -424,6 +424,7 @@
   --ui-selected-bg: color-mix(in srgb, var(--ui-accent) 16%, transparent);
   --ui-selected-border: color-mix(in srgb, var(--ui-accent) 72%, var(--za-line));
   --ui-border-subtle: color-mix(in srgb, var(--za-line) 78%, transparent);
+  --ui-border-default: color-mix(in srgb, var(--chrome-hairline-strong) 65%, transparent);
   --ui-border-strong: var(--za-line-strong);
   --ui-surface-hover: var(--za-hover);
   /* Selected surfaces reuse hover white for a natural light/dark fill. */

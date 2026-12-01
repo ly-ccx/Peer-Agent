@@ -63,6 +63,24 @@ async function sampleOverlayMotion(page, open) {
   return motion;
 }
 
+async function auditOverlayBorder(page) {
+  const paint = await page.locator('.bot-work-panel').evaluate(panel => {
+    const style = getComputedStyle(panel);
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d');
+    context.fillStyle = style.borderLeftColor;
+    context.fillRect(0, 0, 1, 1);
+    return { token: style.getPropertyValue('--ui-border-default').trim(),
+      color: style.borderLeftColor, currentColor: style.color,
+      alpha: context.getImageData(0, 0, 1, 1).data[3] / 255 };
+  });
+  assert.ok(paint.token, '--ui-border-default must resolve to a nonempty Frost token');
+  assert.notEqual(paint.color, paint.currentColor, 'the overlay border must not fall back to currentColor');
+  assert.ok(paint.alpha >= 0.11 && paint.alpha <= 0.12, `expected an 11–12% hairline, measured ${paint.color}`);
+  return paint;
+}
+
 /** Product renderer and native window with real Matter commands through the Rust Bot Host. */
 export async function auditWorkPanel({ page, app, report, directory, workspaceId }) {
   const screenshots = path.join(directory, 'screenshots');
@@ -95,10 +113,11 @@ export async function auditWorkPanel({ page, app, report, directory, workspaceId
     const bounds = await readWorkPanelGeometry(page);
     assert.equal(bounds.wide, wide);
     assertWorkPanelGeometry(bounds, appearance);
+    const borderPaint = wide ? null : await auditOverlayBorder(page);
     const screenshot = `${name}.png`;
     const png = await page.screenshot({ path: path.join(screenshots, screenshot), scale: 'css' });
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [width, height]);
-    audit.cases.push({ screenshot, width, height, appearance, ...bounds });
+    audit.cases.push({ screenshot, width, height, appearance, ...bounds, borderPaint });
   }
 
   await page.setViewportSize({ width: 820, height: 760 });
