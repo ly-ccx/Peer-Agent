@@ -21,6 +21,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   });
   const page = await app.firstWindow();
   page.setDefaultTimeout(15_000);
+  await page.setViewportSize({ width: 1280, height: 900 });
   const chat = page.locator('.bot-convo .obligation-grant-card');
   await chat.first().waitFor();
   assert.equal(await chat.count(), 4);
@@ -48,7 +49,8 @@ test('the authorization card stays in the Bot chat when the matter board is clos
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   } catch { /* evidence copy is optional */ }
 
-  await page.getByRole('button', { name: '收起工作现场' }).first().click();
+  await openWorkPanel(page);
+  await page.locator('.bot-work-panel-toggle').click();
   await four.getByRole('button', { name: '确认', exact: true }).waitFor();
   assert.equal(await page.locator('.bot-work-panel').getAttribute('aria-hidden'), 'true');
   await openWorkPanel(page);
