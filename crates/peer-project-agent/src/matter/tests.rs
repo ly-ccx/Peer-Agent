@@ -266,6 +266,42 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
             "summary":"Compatibility verified","evidenceRefs":[evidence_ref],
             "sessionId":"run-id","followUpEpoch":1,"briefRevision":1,"targetVersion":at})
     );
+
+    service
+        .reopen(scope, "reopen", id, versions(3, 1), "Verify again")
+        .unwrap();
+    let reopened = service.get(scope, id, &DetailPage::default()).unwrap();
+    let opened_at = reopened["matter"]["reopenedAt"].as_str().unwrap();
+    assert!(matches!(
+        service.update_user(
+            &supervisor,
+            scope,
+            "old-delivery",
+            id,
+            versions(4, 1),
+            delivery()
+        ),
+        Err(MatterError::Rejected("DELIVERY_EVIDENCE_STALE"))
+    ));
+
+    let mut plan = supervisor.find_plan_by_session(scope, "run-id").unwrap();
+    plan["createdAt"] = json!("2026-01-01T00:00:00.000Z");
+    plan["updatedAt"] = json!(now());
+    plan["delegationOrigin"]["followUpEpoch"] = json!(2);
+    plan["delegationOrigin"]["followUpHistory"] = json!([{"epoch":1,"archivedAt":opened_at}]);
+    supervisor.save_plan_json(&plan).unwrap();
+    let mut next = execution::run_fact(&plan, &supervisor.summarize(&plan), "write", 1);
+    assert_eq!(next["startedAt"], opened_at);
+    // An existing projected Run can still hold the plan-lifetime timestamp.
+    next["startedAt"] = plan["createdAt"].clone();
+    service
+        .store
+        .write(scope, |tx| tx.link_run(id, "run-id", 2, &next))
+        .unwrap();
+    let delivered = service.update_user(&supervisor, scope, "new-delivery", id, versions(4, 1),
+        parse(json!({"status":"delivered","delivery":{"summary":"Compatibility checked again", "sessionId":"run-id","followUpEpoch":2}})).unwrap()
+    ).unwrap();
+    assert_eq!(delivered.receipt["status"], "delivered");
 }
 
 #[test]

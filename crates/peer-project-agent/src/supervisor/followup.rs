@@ -334,7 +334,7 @@ impl SessionSupervisor {
         status: &str,
         epoch: u64,
         attachments: &[Value],
-        matter: Option<crate::matter::RunBinding>,
+        mut matter: Option<crate::matter::RunBinding>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         let at = now_iso();
         let text = req.text.trim();
@@ -344,8 +344,25 @@ impl SessionSupervisor {
                 anchors.push(anchor);
             }
         }
+        let prior_git = &plan["deliveryBinding"];
+        let frozen_commit = (prior_git["readOnlyReview"] == true)
+            .then(|| prior_git["baselineCommit"].as_str())
+            .flatten();
+        if let Some(binding) = &mut matter
+            && binding.execution_mode == "read_only_review"
+            && binding.review_commit.is_none()
+        {
+            binding.review_commit = frozen_commit.map(str::to_owned);
+        }
+        let compatible_commit = matter
+            .as_ref()
+            .and_then(|binding| binding.review_commit.as_deref())
+            .is_none_or(|requested| {
+                frozen_commit.is_some_and(|prior| prior.eq_ignore_ascii_case(requested))
+            });
         if let Ok(Some(checkpoint)) = self.load_worker_checkpoint(&plan)
             && reusable_workspace(&plan)
+            && compatible_commit
             && model_matches(req.worker_model_selection.as_ref(), &checkpoint.attribution)
         {
             let next_epoch = epoch

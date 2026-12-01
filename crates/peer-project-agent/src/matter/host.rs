@@ -96,6 +96,11 @@ impl MatterService {
         self.outbox(scope).is_ok_and(|intents| {
             intents.iter().any(|intent| {
                 intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                    || intent.kind == "dispatch_run"
+                        && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                        && self
+                            .rejected_initial_dispatch(scope, intent)
+                            .unwrap_or(false)
             })
         })
     }
@@ -152,6 +157,15 @@ impl MatterService {
         Ok(changed)
     }
 
+    fn rejected_initial_dispatch(&self, scope: &str, intent: &OutboxIntent) -> Result<bool> {
+        self.read(scope, |read| {
+            let doc = read
+                .ok_or(MatterStoreError::NotFound)?
+                .get(&intent.matter_id)?;
+            Ok(execution::rejected_initial_dispatch(&doc, &intent.payload))
+        })
+    }
+
     fn reconcile_dispatch(
         &self,
         supervisor: &SessionSupervisor,
@@ -195,6 +209,12 @@ impl MatterService {
                     .map(|commit| Some(commit.receipt));
             }
         }
+        // Older builds reserved new runs before applying the criterion limit.
+        // Keep unknown effects fenced unless the frozen brief proves this call
+        // could not have reached the supervisor and there is no matching plan.
+        if self.rejected_initial_dispatch(scope, intent)? {
+            return self.settle_rejected_dispatch(scope, operation, intent);
+        }
         if intent.state == "dispatched" {
             self.store.write(scope, |tx| -> Result<()> {
                 tx.set_intent_state(intent.id, "dispatched", "unknown")?;
@@ -202,6 +222,34 @@ impl MatterService {
             })?;
         }
         Ok(None)
+    }
+
+    fn settle_rejected_dispatch(
+        &self,
+        scope: &str,
+        operation: &str,
+        intent: &OutboxIntent,
+    ) -> Result<Option<Value>> {
+        self.store.write(scope, |tx| {
+            let id = &intent.matter_id;
+            let mut doc = tx.get(id)?;
+            if !execution::rejected_initial_dispatch(&doc, &intent.payload)
+                || !tx.set_intent_state(intent.id, &intent.state, "settled")?
+            {
+                return Ok(None);
+            }
+            let versions = current_versions(&doc);
+            let op = Operation { scope, id: operation, actor: Actor::Host, memory_refs: &[] };
+            let activity = op.record(tx, &doc, "run_dispatched", "", json!({
+                "state":"rejected", "code":"EXECUTION_CRITERIA_LIMIT", "reservationActivityId":intent.activity_id,
+            }))?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            let mut result = receipt(&doc, &activity);
+            result["rejection"] = json!("EXECUTION_CRITERIA_LIMIT");
+            tx.replace_operation_receipt(operation, id, &result)?;
+            Ok(Some(result))
+        })
     }
 
     fn stop_runs(

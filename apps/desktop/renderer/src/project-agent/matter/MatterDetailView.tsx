@@ -16,7 +16,7 @@ type DecisionAnswer = { optionId: string; text?: never } | { optionId?: never; t
 const actorLabels: Record<string, string> = { user: '你', main_bot: '主 Bot', host: '宿主', worker: '子 Agent' };
 const activityLabels: Record<string, string> = {
   created: '建立任务书', updated: '更新任务书', brief_updated: '更新约定', status_changed: '更新状态',
-  run_dispatched: '派发执行', run_settled: '执行已结算',
+  run_dispatched: '派发执行', run_dispatch_rejected: '派发被拒绝', run_settled: '执行已结算',
   decision_asked: '请求决定', decision_answered: '已决定', comment: '评论',
   delivered: '已交付', reopened: '重开任务书', cancelled: '取消任务书', session_claimed: '认领旧会话',
 };
@@ -61,11 +61,12 @@ export function MatterEvidence({ refs, onOpen }: { refs: readonly string[]; onOp
 function ActivityRow({ activity, isZh, onEvidence, onQuote }: {
   activity: MatterActivity; isZh: boolean; onEvidence: (ref: string) => void; onQuote: (activity: MatterActivity) => void;
 }) {
-  const kind = isZh ? activityLabels[activity.kind] ?? activity.kind : activity.kind.replaceAll('_', ' ');
+  const kind = activity.kind === 'run_dispatched' && activity.payload.state === 'rejected' ? 'run_dispatch_rejected' : activity.kind;
+  const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
   return <li data-matter-seq={activity.seq}>
     <code>#{activity.seq}</code>
     <div><strong>{isZh ? actorLabels[activity.actorKind] ?? activity.actorKind : activity.actorKind}</strong>
-      {' · '}{kind}{activity.body ? <p>{activity.body}</p> : null}
+      {' · '}{label}{activity.body ? <p>{activity.body}</p> : null}
       <MatterEvidence refs={references(activity)} onOpen={onEvidence} />
     </div>
     <div><MatterTime value={activity.createdAt} isZh={isZh} />

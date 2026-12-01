@@ -102,16 +102,19 @@ pub(super) fn authorize_delivery(
             "waiverReceiptRefs":items.iter().filter_map(|item|item.waiver_receipt_ref.as_deref()).collect::<Vec<_>>(),
         }));
     };
+    let epoch = request.follow_up_epoch.ok_or_else(invalid)?;
     let run = tx.run(
         id,
         request.session_id.as_deref().ok_or_else(invalid)?,
-        request.follow_up_epoch.ok_or_else(invalid)?,
+        epoch,
     )?;
     if run["state"] != "settled"
         || run["briefRevision"] != doc["briefRevision"]
         || doc["reopenedAt"]
             .as_str()
-            .is_some_and(|at| run["startedAt"].as_str().is_none_or(|started| started < at))
+            // Older projections stored the lifetime of the plan. The accepted
+            // plan is the authority for the verified epoch, even before refresh.
+            .is_some_and(|at| run_started_at(&fact.plan, epoch).is_none_or(|started| started < at))
     {
         return Err(MatterError::Rejected("DELIVERY_EVIDENCE_STALE"));
     }
@@ -233,7 +236,7 @@ impl MatterService {
                 "sessionId":claim.session_id, "followUpEpoch":epoch, "role":"worker",
                 "state":"settled", "executionMode": if origin["readOnly"] == true { "read_only_review" } else { "write" },
                 "briefRevision":null,
-                "supersedesSessionId":origin["supersedes"],"startedAt":plan["createdAt"],
+                "supersedesSessionId":origin["supersedes"],"startedAt":run_started_at(plan, epoch),
                 "endedAt":plan["updatedAt"], "git":git_lineage(plan),
             });
             tx.link_run(&id, &claim.session_id, epoch, &run)?;
@@ -403,6 +406,7 @@ impl MatterService {
             .ok_or(MatterError::Rejected("NOT_FOUND"))?;
         self.ensure_thread(op.scope, id, parent)
             .map_err(|_| MatterError::Rejected("MATTER_THREAD_UNAVAILABLE"))?;
+        let mut criteria = Vec::new();
         let reserve = self.mutate(op, &json!(["dispatch",id,versions.revision,request]), |tx| {
             let mut doc = checked(tx, id, versions)?;
             require_active(&doc)?;
@@ -416,6 +420,8 @@ impl MatterService {
                 {
                     return Err(MatterError::Rejected("EXECUTION_CONFLICT"));
                 }
+            } else {
+                criteria = criteria_from_brief(&doc)?;
             }
             ensure_concurrency(&tx.runs(id, 0, 100, true)?, &request)?;
             let activity = op.record(tx, &doc, "run_dispatched", "", json!({
@@ -430,6 +436,9 @@ impl MatterService {
             Ok(receipt(&doc, &activity))
         })?;
         if reserve.replay {
+            if reserve.receipt["rejection"] == "EXECUTION_CRITERIA_LIMIT" {
+                return Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"));
+            }
             if reserve.receipt["run"].is_null() {
                 return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
             }
@@ -481,7 +490,6 @@ impl MatterService {
             } else {
                 request.required_capabilities.clone()
             };
-            let criteria = criteria_from_brief(&doc)?;
             supervisor.spawn_matter_session(
                 crate::SpawnSessionRequest {
                     workspace_id: op.scope.to_owned(),
@@ -615,6 +623,30 @@ fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
         .collect())
 }
 
+pub(super) fn rejected_initial_dispatch(doc: &Value, payload: &Value) -> bool {
+    payload.get("sessionId") == Some(&Value::Null)
+        && payload.get("expectedEpoch") == Some(&Value::Null)
+        && payload["briefRevision"].is_number()
+        && doc["briefRevision"] == payload["briefRevision"]
+        && matches!(
+            criteria_from_brief(doc),
+            Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"))
+        )
+}
+
+fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
+    let Some(previous) = epoch.checked_sub(1) else {
+        return plan["createdAt"].as_str();
+    };
+    // Checkpoint reuse archives the previous epoch at the exact instant the
+    // successor is queued. This is recorded even on plans written before Matter.
+    plan["delegationOrigin"]["followUpHistory"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["epoch"].as_u64() == Some(previous))?["archivedAt"]
+        .as_str()
+}
+
 fn worker_brief(doc: &Value, instruction: &str) -> String {
     let text = format!(
         "Matter goal: {}\nConstraints: {}\n\n{instruction}",
@@ -647,11 +679,12 @@ pub(super) fn run_fact(
         (_, "queued") => "queued",
         _ => "running",
     };
+    let epoch = summary.follow_up_epoch.unwrap_or_default();
     json!({
-        "sessionId":summary.session_id,"followUpEpoch":summary.follow_up_epoch.unwrap_or_default(),
+        "sessionId":summary.session_id,"followUpEpoch":epoch,
         "role":"worker","executionMode":mode,"state":state,"hostStatus":summary.status,
         "approvalId":summary.approval_id,
-        "startedAt":plan["createdAt"],"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
+        "startedAt":run_started_at(plan, epoch),"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     })
@@ -661,6 +694,125 @@ pub(super) fn run_fact(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn invalid_execution_criteria_leave_no_reservation_and_recover_old_rejections() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Dispatch"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let parent = profile.agent_conversation_id.as_deref().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create",
+                Brief {
+                    title: "Run a checklist".into(),
+                    goal: "Verify the result".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Items(
+                        (0..9)
+                            .map(|i| Criterion {
+                                id: format!("check-{i}"),
+                                text: format!("Check {i}"),
+                                status: CriterionStatus::Open,
+                                waiver_receipt_ref: None,
+                            })
+                            .collect(),
+                    ),
+                },
+            )
+            .unwrap();
+        let id = matter_id(&opened.receipt).unwrap();
+        let original = MatterVersions {
+            revision: 1,
+            brief_revision: Some(1),
+        };
+        let op = Operation {
+            scope,
+            id: "dispatch",
+            actor: Actor::MainBot("input"),
+            memory_refs: &[],
+        };
+        let request = || Dispatch {
+            execution_mode: ExecutionMode::Write,
+            instruction: "Run the checks".into(),
+            required_capabilities: vec![],
+            session_id: None,
+            expected_epoch: None,
+            review_commit: None,
+        };
+        let reject = || {
+            service.dispatch_run(
+                host.supervisor(),
+                &mut crate::provider::TurnExecutionState {
+                    current_input_anchors: vec!["input".into()],
+                    workspace_path: workspace.path().to_owned(),
+                    ..Default::default()
+                },
+                &op,
+                id,
+                original,
+                request(),
+            )
+        };
+        assert!(matches!(
+            reject(),
+            Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"))
+        ));
+        assert!(service.outbox(scope).unwrap().is_empty());
+        let detail = || service.get(scope, id, &DetailPage::default()).unwrap();
+        assert_eq!(detail()["matter"]["revision"], 1);
+        assert!(host.supervisor().list_workspace_plans(scope).is_empty());
+
+        // Recreate the previously persisted pre-effect reservation, with its original operation receipt.
+        service.mutate(&op, &json!(["dispatch",id,original.revision,request()]), |tx| {
+            let mut doc = tx.get(id)?;
+            let activity = op.record(tx, &doc, "run_dispatched", "", json!({"state":"requested"}))?;
+            tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
+                "briefRevision":1, "executionMode":"write", "operationId":op.id, "sessionId":null, "expectedEpoch":null,
+            }))?;
+            let intent = tx.dispatch_intent(id, &activity.activity_id)?.unwrap();
+            assert!(tx.set_intent_state(intent.id, "pending", "dispatched")?);
+            assert!(tx.set_intent_state(intent.id, "dispatched", "unknown")?);
+            bump(&mut doc, true);
+            tx.replace(id, original, &doc)?;
+            Ok(receipt(&doc, &activity))
+        }).unwrap();
+        assert!(service.has_work(scope));
+        let recovered = service.pump(host.supervisor(), scope, parent).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["rejection"], "EXECUTION_CRITERIA_LIMIT");
+        assert_eq!(
+            detail()["activities"].as_array().unwrap().last().unwrap()["payload"]["state"],
+            "rejected"
+        );
+        assert!(!service.has_work(scope));
+        assert!(
+            service
+                .pump(host.supervisor(), scope, parent)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            reject(),
+            Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"))
+        ));
+        let cancelled = service
+            .cancel(
+                scope,
+                "cancel",
+                id,
+                current_versions(&detail()["matter"]),
+                "Stop",
+            )
+            .unwrap();
+        assert_eq!(cancelled.receipt["status"], "cancelled");
+    }
 
     #[test]
     fn real_worktree_allows_one_write_and_one_frozen_review() {

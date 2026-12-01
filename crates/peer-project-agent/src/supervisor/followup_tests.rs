@@ -5,6 +5,114 @@ use std::{fs, sync::Arc};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
+    use crate::{MessageSessionRequest, matter::RunBinding, worktree::GoalWorktreeAdapter};
+    use std::process::Command;
+
+    for mode in ["same", "changed", "inherited"] {
+        let home = tempdir().unwrap();
+        let ws = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(ws.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init"]);
+        let commit = |version: &str| {
+            fs::write(ws.path().join("readme.md"), version).unwrap();
+            git(&["add", "readme.md"]);
+            git(&[
+                "-c",
+                "user.name=Matter",
+                "-c",
+                "user.email=matter@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                version,
+            ]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let before = commit("before");
+        let after = commit("after");
+        let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("Review")).unwrap();
+        let scope = &entry.workspace_id;
+        let parent = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(scope).unwrap();
+        let original = spawn_autonomy_fixture(&host, scope, &parent, ws.path());
+        let supervisor = host.supervisor();
+        supervisor.promote_queued(scope, true).unwrap();
+        let worker = start_mock_server(vec![Box::new(|_| sse_text("Original review."))]);
+        host.run_promoted_session(
+            scope,
+            &original.session_id,
+            &mock_model(&worker.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            8,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let frozen = GoalWorktreeAdapter::new(home.path(), None)
+            .prepare_frozen_review("prior", ws.path(), &before)
+            .unwrap();
+        let mut plan = supervisor.read_plan(&original.plan_id).unwrap();
+        let binding = |operation: &str, review_commit| RunBinding {
+            matter_id: "matter-review".into(),
+            operation_id: operation.into(),
+            brief_revision: 1,
+            execution_mode: "read_only_review",
+            review_commit,
+        };
+        binding("original", Some(before.clone())).apply(&mut plan["delegationOrigin"]);
+        plan["deliveryBinding"] = json!({"executionIsolation":"worktree", "targetWorkspacePath":ws.path(),
+            "worktreePath":frozen.worktree_path, "branch":frozen.branch, "baselineCommit":before, "readOnlyReview":true});
+        supervisor.save_plan_json(&plan).unwrap();
+        let followup = supervisor.message_matter_session(MessageSessionRequest {
+            workspace_id: scope, session_id: &original.session_id, text: "Review the requested revision.",
+            intent: "followup", expected_epoch: Some(0), anchor_message_ids: vec![], holds_lease: true,
+            worker_model_selection: Some(json!({"providerName":"openai", "modelId": if mode == "inherited" {"new-model"} else {"mock-e2e-model"}})),
+        }, binding("followup", match mode { "same" => Some(before.clone()), "changed" => Some(after.clone()), _ => None })).unwrap();
+        let actual = supervisor.read_plan(&followup.summary.plan_id).unwrap();
+        let git = &actual["deliveryBinding"];
+        assert_eq!(git["readOnlyReview"], true);
+        assert_eq!(
+            git["baselineCommit"].as_str(),
+            Some(if mode == "changed" {
+                after.as_str()
+            } else {
+                before.as_str()
+            })
+        );
+        let checkout = std::path::Path::new(git["worktreePath"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(checkout.join("readme.md")).unwrap(),
+            if mode == "changed" { "after" } else { "before" }
+        );
+        if mode == "same" {
+            assert_eq!(followup.delivery, "resumed_followup");
+            assert_eq!(followup.session_id, original.session_id);
+            assert_eq!(followup.follow_up_epoch, 1);
+        } else {
+            assert_eq!(followup.delivery, "started_fresh");
+            assert_ne!(followup.session_id, original.session_id);
+            assert_ne!(checkout, frozen.worktree_path);
+        }
+    }
+}
+
+#[tokio::test]
 async fn message_session_followup_reuses_checkpoint_and_increments_epoch() {
     use crate::MessageSessionRequest;
     for previous in ["result_ready", "accepted", "failed"] {
