@@ -255,7 +255,9 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const child = await until(async () => {
     const result = await page.evaluate(workspaceId => window.peerAgent.projectAgentListSessions({ workspaceId }), bot.workspaceId);
     assert.equal(result.ok, true, JSON.stringify(result));
-    return result.sessions.find(session => session.title === '核对项目说明');
+    const workers = result.sessions.filter(session => session.title === '核对项目说明');
+    assert.ok(workers.length <= 1, 'the scripted work request creates one worker');
+    return workers[0];
   }, Boolean);
   const workerRequest = model.requests.find(request => request.scenario.startsWith('Delegated Task: 核对项目说明'));
   assert.ok(workerRequest);
