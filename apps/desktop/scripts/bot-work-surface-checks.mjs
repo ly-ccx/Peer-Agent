@@ -234,6 +234,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
 
   await openReplyDetails(page, reply);
   assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
+  const replyOpener = await reply.getByRole('button', { name: '回复详情', exact: true }).elementHandle();
   await checkBotEvidence({page,until,report,captureDirectory,context});
   await context.locator('.bot-evidence-list button').first().click();
   await page.locator('.bot-inspect').waitFor();
@@ -245,7 +246,19 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await until(() => context.evaluate(node => node.contains(document.activeElement)), Boolean);
   report.replyEvidenceReturn = { sameReply: true, focusInDetails: true };
   assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
+  // Move the real conversation viewport until the original opener leaves the virtual list.
+  await wheelBotConversation(page, -5000);
+  await until(() => replyOpener.evaluate(node => !node.isConnected), Boolean);
+  await replyOpener.dispose();
+  const thread = page.locator('.bot-thread');
+  const scrollTopBeforeClose = await thread.evaluate(node => node.scrollTop);
   await closeReplyDetails(page);
+  const afterClose = await thread.evaluate(node => ({ scrollTop: node.scrollTop, focused: node.ownerDocument.activeElement === node }));
+  assert.equal(afterClose.focused, true, 'closing an unmounted reply restores focus to the conversation');
+  assert.equal(afterClose.scrollTop, scrollTopBeforeClose, 'closing an unmounted reply preserves its reading position');
+  report.virtualizedReplyClose = { openerDisconnected: true, scrollTopBeforeClose, ...afterClose };
+  checks.push('a reply detail closes to the conversation without scrolling after its opener is virtualized away');
+  await scrollToBotMessage(page, reply);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
   await page.getByRole('tab', { name: '概况', exact: true }).click();
   await page.locator('.bot-overview-identity').waitFor();
