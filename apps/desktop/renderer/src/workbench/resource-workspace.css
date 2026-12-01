@@ -44,11 +44,79 @@ html[data-vibrancy='true'] .bot-resource-layout {
 .resource-workspace .workbench-view { inset: 0; }
 .resource-workspace .document-view { height: 100%; min-height: 0; }
 .resource-workspace :is(.document-view, .browser-view) { background: var(--paper-sheet); }
-.resource-workspace-header { padding: var(--space-2, 8px); gap: var(--space-2, 8px); background: var(--paper-sheet); display: flex; flex: 0 0 auto; align-items: center; min-width: 0; border-bottom: 1px solid var(--ui-border-subtle, var(--chrome-hairline)); }
-.resource-workspace-header .resource-tab-strip { flex: 0 1 auto; overflow: hidden; border: 0; padding: 0; background: transparent; }
-.resource-workspace-controls { display: flex; flex: none; align-items: center; gap: 2px; padding-inline-start: var(--space-2, 8px); border-inline-start: 1px solid var(--chrome-hairline); }
-.resource-tab-strip + .resource-workspace-controls { margin-inline-start: auto; }
-.resource-workspace-controls .ui-button { display: grid; flex: 0 0 var(--space-8, 32px); place-items: center; box-sizing: border-box; width: var(--space-8, 32px); min-width: var(--space-8, 32px); height: var(--space-8, 32px); min-height: var(--space-8, 32px); padding: 0; line-height: 1; background: transparent; color: var(--graphite-soft); }
+.resource-workspace-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-width: 0;
+  height: 38px;
+  padding: 0 var(--space-2);
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--ui-border-subtle);
+  background: var(--paper-base);
+}
+.resource-workspace-header .resource-tab-strip {
+  flex: 0 1 auto;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  gap: var(--space-1);
+  background: transparent;
+}
+.resource-workspace-header .resource-tabs { gap: 2px; }
+.resource-workspace-header .resource-tab {
+  flex: 0 1 auto;
+  min-width: 88px;
+  max-width: 170px;
+  height: 26px;
+  border-radius: calc(var(--ui-radius-control-compact) - 1px);
+  color: var(--graphite-soft);
+}
+.resource-workspace-header .resource-tab:hover { background: var(--ui-surface-hover); color: var(--graphite-base); }
+.resource-workspace-header .resource-tab--active { flex-shrink: 0; background: var(--ui-surface-elevated); color: var(--graphite-base); }
+.resource-workspace-header .resource-tab-select { padding: 0 28px 0 var(--space-2); gap: 5px; }
+.resource-workspace-header .resource-tab-select:focus-visible { box-shadow: inset 0 0 0 2px var(--ui-focus-ring); }
+.resource-workspace-header .resource-tab-icon svg { width: 13px; height: 13px; stroke-width: 1.5; }
+.resource-workspace-header .resource-tab-label { font-size: var(--ui-font-meta); font-weight: 500; }
+.resource-workspace-header .resource-tab-close {
+  inset: 50% 5px auto auto;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  border-radius: var(--ui-radius-detail);
+  opacity: .55;
+  color: inherit;
+}
+.resource-workspace-header .resource-tab-close:is(:hover, :focus-visible) { opacity: 1; }
+.resource-workspace-header .resource-tab-close svg { width: 12px; height: 12px; }
+.resource-workspace-header .resource-tab-action { border-radius: calc(var(--ui-radius-control-compact) - 2px); color: var(--graphite-soft); }
+.resource-workspace-header .resource-tab-action svg { width: 14px; height: 14px; stroke-width: 1.5; }
+.resource-workspace-header :is(button, .resource-tab) { transition-property: opacity, transform, border-color; }
+.resource-workspace-divider {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  margin-inline: 2px;
+  margin-inline-start: auto;
+  background: var(--ui-border-subtle);
+}
+.resource-return-detail + .resource-workspace-divider { margin-inline-start: 2px; }
+.resource-workspace-controls { display: flex; flex: none; align-items: center; gap: 2px; }
+.resource-workspace-controls .ui-button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--ui-radius-control-compact) - 2px);
+  line-height: 1;
+  background: transparent;
+  color: var(--graphite-soft);
+}
 .resource-workspace-controls .ui-button:hover:not(:disabled) { background: var(--control-fill-hover); color: var(--graphite-base); }
 .resource-launcher { width: 100%; max-width: 640px; height: 100%; overflow: auto; margin-inline: auto; padding: var(--space-6, 24px); min-width: 0; }
 .resource-launcher h2 { margin-block: var(--space-6, 24px) var(--space-2, 8px); font-size: var(--ui-font-meta); font-weight: 500; color: var(--graphite-secondary); }
@@ -100,11 +168,6 @@ html[data-vibrancy='true'] .bot-resource-layout {
 .resource-changes { min-height: 0; overflow: auto; padding: var(--space-3, 12px); }
 .resource-range { display: flex; flex-wrap: wrap; gap: var(--space-2, 8px); padding-block: var(--space-2, 8px); }
 .resource-range input { min-width: 0; max-width: 100%; }
-.resource-document-history { flex: none; padding: var(--space-2, 8px) var(--space-3, 12px); }
-.resource-document-history > summary { display: flex; align-items: center; gap: var(--space-2, 8px); list-style: none; cursor: pointer; color: var(--graphite-secondary); }
-.resource-document-history > summary::-webkit-details-marker { display: none; }
-.resource-document-history[open] > summary svg { transform: rotate(90deg); }
-.resource-document-history label { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: var(--space-1, 4px); }
 .resource-document { display: flex; flex-direction: column; min-height: 0; }
 .resource-document-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-document > .resource-source-label { margin: 0; padding: var(--space-2, 8px) var(--space-3, 12px); }
@@ -122,11 +185,6 @@ html[data-vibrancy='true'] .bot-resource-layout {
 .bot-resource-layout[data-resource-compact='true'][data-resource-open='true'][data-resource-focus='primary'] > .bot-resource-pane,
 .bot-resource-layout[data-resource-compact='true'][data-resource-open='true'][data-resource-focus='resource'] > .bot-resource-primary { position: absolute; visibility: hidden; pointer-events: none; width: 0; height: 0; overflow: hidden; }
 .bot-resource-layout[data-resource-compact='true'] .workbench-resizer { display: none; }
-
-.resource-workspace-header .resource-tab { color: var(--graphite-secondary); }
-.resource-workspace-header .resource-tab--active { color: var(--graphite-base); }
-.resource-workspace-header .resource-tab-close { color: inherit; }
-.resource-workspace-header .resource-tab-action { color: var(--graphite-secondary); }
 
 /* Reuse the conversation shell's single glass tint, gap, radius, border and shadow. */
 html[data-vibrancy='true'] .bot-resource-layout { background: var(--window-chrome-fill); }
@@ -159,14 +217,14 @@ html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resour
   gap: var(--space-1);
   min-inline-size: 0;
   max-inline-size: 40%;
-  block-size: 26px;
-  min-block-size: 26px;
+  block-size: 24px;
+  min-block-size: 24px;
   padding: 0 var(--space-2);
   border: 1px solid var(--ui-border-subtle);
-  border-radius: var(--ui-radius-control-compact);
-  background: var(--ui-surface-hover);
+  border-radius: calc(var(--ui-radius-control-compact) - 2px);
+  background: var(--control-fill);
   color: var(--graphite-base);
-  font-size: var(--ui-font-meta);
+  font-size: 11.5px;
   font-weight: 500;
 }
 .resource-return-detail.ui-button:hover:not(:disabled) { background: var(--control-fill-hover); }
@@ -224,8 +282,7 @@ button.diff-file-index-row { width: 100%; text-align: start; color: inherit; fon
 .resource-evidence-deliveries h4 { display: flex; align-items: center; gap: var(--space-2); overflow-wrap: anywhere; }
 .resource-evidence-deliveries h4 > svg { flex: none; }
 .resource-delivery-history { min-width: 0; }
-.resource-delivery-history pre, .resource-delivery-tools pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-3); background: var(--ui-surface-hover); border-radius: var(--ui-radius-panel); }
-.resource-delivery-tools { max-height: min(40vh, 24rem); overflow: auto; }
+.resource-delivery-history pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-3); background: var(--ui-surface-hover); border-radius: var(--ui-radius-panel); }
 .resource-selection-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; flex: none; }
 .resource-selection-feedback > button { display: inline-flex; align-items: center; gap: var(--space-1); }
 /* Document tabs already own an absolute containing block inside document-stage.

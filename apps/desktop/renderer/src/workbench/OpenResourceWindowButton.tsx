@@ -15,5 +15,5 @@ export function OpenResourceWindowButton({ request, isZh, disabled = false, labe
       if (!result.ok) setFailure(result.status === 'limit_reached' ? (isZh ? '打开的资源窗口已达上限，请先关闭一个。' : 'Resource window limit reached. Close one first.') : (isZh ? '无法打开此来源。原视图已保留，可重试。' : 'Unable to open this source. The original view is preserved. Retry.'));
     } catch { setFailure(isZh ? '暂时无法打开窗口，可重试。' : 'Unable to open this window. Retry.'); }
     finally { setBusy(false); }
-  }}><PeerIcon name="arrowUpRight" size={16} /></button>{failure ? <span className="resource-native-window-error" role="alert">{failure}</span> : null}</span>;
+  }}><PeerIcon name="externalLink" size={13.5} strokeWidth={1.5} /></button>{failure ? <span className="resource-native-window-error" role="alert">{failure}</span> : null}</span>;
 }

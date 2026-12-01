@@ -6,11 +6,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { _electron } from 'playwright-core';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createBotLifecycle, createMemoryStore, createProjectRegistry } from '@peer-agent/runtime-node';
+import { createBotLifecycle, createGoalPlanStore, createMemoryStore, createProjectRegistry } from '@peer-agent/runtime-node';
 import { assertIsolatedHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
+import { captureDocumentFrost, measureFrostPanel, assertFrostTheme } from './file-preview-frost-capture.mjs';
 
-function seedBotFilePreview({ root, workspace, messages }) {
+function seedBotFilePreview({ root, home, workspace, conversationId, messages }) {
   const report = path.join(root, 'Documents', 'Peer-Agent-remote-branch-resume-audit-2026-12-01-final.json');
   const notes = path.join(root, 'report.md');
   const restricted = path.join(root, 'Documents', 'follow-up.md');
@@ -20,6 +21,32 @@ function seedBotFilePreview({ root, workspace, messages }) {
   for (const name of ['Peer-Agent', 'Peer-Knowledge', 'Peer-Site', 'Peer-Plugins', 'Peer-Games']) {
     execFileSync('git', ['init', '--quiet', path.join(workspace, name)], { windowsHide: true });
   }
+  const document = path.join(workspace, 'docs', '验收记录.md');
+  const git = (...args) => execFileSync('git', ['-C', workspace, ...args], { windowsHide: true }).toString().trim();
+  const markdown = [
+    '# 抽屉导航验收记录', '',
+    '本次验收核对了从回复依据下钻到证据文件标签的完整单向返回路径，确保各个视图都能回到正确的阅读位置。', '',
+    '- 新标签页只显示标签与窗口控制。',
+    '- 证据文件激活时，顶栏右侧显示紧凑的 `返回依据` 入口。',
+    '- 点击返回后回到根视图「回复详情」，并消费本次返回记录。', '',
+    '> 420px 默认抽屉和宽展阅读视图均纳入本次验收。', '',
+    '## 关联核验项', '',
+    '切换到其他文档标签时隐藏返回入口。重新打开证据后，仍可回到对应的回复详情。', '',
+  ].join('\n');
+  mkdirSync(path.dirname(document), { recursive: true });
+  git('init', '--quiet');
+  writeFileSync(document, markdown.replace('- 新标签页只显示标签与窗口控制。', '- 新标签页仍显示旧的返回入口。')
+    .replace('- 点击返回后回到根视图「回复详情」，并消费本次返回记录。\n', ''));
+  git('add', '--', 'docs/验收记录.md');
+  git('-c', 'user.name=Preview Fixture', '-c', 'user.email=preview@example.invalid', 'commit', '--quiet', '-m', 'Preview fixture baseline');
+  const commit = git('rev-parse', 'HEAD');
+  writeFileSync(document, markdown);
+  const evidenceRef = 'tool-result://document-frost-fixture';
+  createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') }).recordEvidenceRefs({
+    evidenceRefs: [evidenceRef], conversationId, capabilityId: 'local.file.read', toolName: 'read_file',
+    bodyPreview: { kind: 'file', text: '已核对标签切换、证据返回与工作区外预览。' },
+    userArtifacts: [{ kind: 'file', ref: pathToFileURL(document).href, path: document, label: '验收记录.md' }],
+  });
   writeFileSync(report, JSON.stringify({
     report: 'Peer Agent remote branch resume audit',
     verifiedBranches: 144,
@@ -32,13 +59,13 @@ function seedBotFilePreview({ root, workspace, messages }) {
   messages.push({ id: 'preview-input', role: 'user', kind: 'user_input', content: '核对远端分支，并把逐条结果和清理摘要发给我。', createdAt: new Date().toISOString() });
   const markdownPath = value => value.split(path.sep).join('/');
   messages.push({ id: 'preview-reply', role: 'assistant', kind: 'agent_reply', createdAt: new Date().toISOString(),
-    replyTo: ['preview-input'], content: '已核对 144 条远端分支。完整报告包含每条分支的原提交号和处理结果。\n\n'
+    replyTo: ['preview-input'], meta: { evidenceRefs: [evidenceRef] }, content: '已核对 144 条远端分支。完整报告包含每条分支的原提交号和处理结果。\n\n'
       + `[查看 144 条分支的完整名称、原提交号和逐条结果](<${markdownPath(report)}>) · [查看清理摘要](<${markdownPath(notes)}>)\n\n`
       + `[查看后续记录](<${markdownPath(restricted)}>) · [验证受保护路径](<${markdownPath(protectedPath)}>)` });
-  return { report: markdownPath(report), restricted: markdownPath(restricted) };
+  return { report: markdownPath(report), restricted: markdownPath(restricted), commit };
 }
 
-async function checkBotFilePreview({ page, until, fixture, bot, report, captureDirectory }) {
+async function checkBotFilePreview({ page, until, fixture, bot, report, captureDirectory, auditPath }) {
   const reply = page.locator('#bot-msg-preview-reply');
   const activeDocument = page.locator('.resource-document[data-active="true"]');
   const original = await page.evaluate(() => window.peerAgent.getSettings());
@@ -51,18 +78,13 @@ async function checkBotFilePreview({ page, until, fixture, bot, report, captureD
     assert.equal(result.policy.accessLevel, accessLevel);
   };
   const theme = async mode => {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
-    await page.getByRole('button', { name: '外观', exact: true }).click();
-    await page.getByRole('radio', { name: ({ light: '浅色', dark: '深色', system: '跟随系统' })[mode], exact: true }).click();
-    await page.locator('.settings-nav-header > button').click();
-    await page.locator('.app-settings-page').waitFor({ state: 'detached' });
+    await page.emulateMedia({ colorScheme: mode === 'system' ? null : mode });
     if (mode !== 'system') await until(() => page.locator('html').getAttribute('data-theme'), value => value === mode);
   };
-  const shot = async filename => {
-    if (captureDirectory) await page.screenshot({ path: path.join(captureDirectory, filename), animations: 'disabled' });
-  };
-  if (captureDirectory) mkdirSync(captureDirectory, { recursive: true });
+  const panel = page.locator('.resource-workspace');
+  const shot = filename => panel.screenshot({ path: path.join(captureDirectory, filename), animations: 'disabled', scale: 'css' });
+  mkdirSync(captureDirectory, { recursive: true });
+  const audit = { sourceHead: report.sourceHead, sourceDirty: report.sourceDirty };
   const open = text => reply.getByRole('link', { name: text, exact: true }).click();
   const jsonLink = '查看 144 条分支的完整名称、原提交号和逐条结果';
   const selectMode = name => activeDocument.getByRole('tab', { name, exact: true }).click();
@@ -79,29 +101,42 @@ async function checkBotFilePreview({ page, until, fixture, bot, report, captureD
   assert.equal(scopedBackground.status, 'scope_denied', 'plain scoped reads stay bounded even in full mode');
   await open(jsonLink);
   await activeDocument.getByText('READ_ONLY_PREVIEW_OK', { exact: false }).waitFor();
-  await activeDocument.getByText('工作区外文件', { exact: true }).waitFor();
-  await shot('01-light-preview-opened.png');
+  await activeDocument.getByText('工作区外 · 只读', { exact: true }).waitFor();
   await selectMode('源码');
   await activeDocument.getByText('READ_ONLY_PREVIEW_OK', { exact: false }).waitFor();
   await selectMode('正文');
-  await theme('dark');
+  await captureDocumentFrost({ page, reply, panel, activeDocument, theme, selectMode, shot, audit, commit: fixture.commit });
   await open(jsonLink);
   await activeDocument.getByText('READ_ONLY_PREVIEW_OK', { exact: false }).waitFor();
-  await shot('02-dark-preview-opened.png');
+  await activeDocument.getByText('工作区外 · 只读', { exact: true }).waitFor();
+  assert.equal(await activeDocument.locator('.resource-document-actions button').count(), 1, 'external files only expose refresh');
+  await activeDocument.locator('.hljs-attr').first().waitFor();
+  audit.darkExternalJson = await measureFrostPanel(panel);
+  assert.equal(audit.darkExternalJson.sourceGutterWidth, 38);
+  await shot('05-dark-external-json.png');
   await open('查看清理摘要');
   await activeDocument.getByRole('heading', { name: '清理摘要', exact: true }).waitFor();
 
   await changeMode('ask_before_local');
   await open('查看后续记录');
-  const gate = activeDocument.getByRole('button', { name: '仅预览此文件', exact: true });
+  const gate = activeDocument.getByRole('button', { name: '仅只读预览此文件', exact: true });
   await gate.waitFor();
   await activeDocument.getByText('该文件位于当前工作区外', { exact: true }).waitFor();
   await activeDocument.locator('.resource-preview-gate-card code').filter({ hasText: 'follow-up.md' }).waitFor();
   assert.equal(await activeDocument.getByRole('heading', { name: '确认后已打开' }).count(), 0);
-  await shot('03-restricted-confirm-gate.png');
+  audit.darkGate = await measureFrostPanel(panel);
+  assertFrostTheme(audit.darkGate, 'dark');
+  assert.equal(audit.darkGate.shieldWidth, 32);
+  assert.equal(audit.darkGate.shieldHeight, 32);
+  assert.ok(audit.darkGate.gateWidth <= 348);
+  assert.ok(await gate.getAttribute('data-document-preview-confirm'));
+  await shot('06-dark-restricted-gate.png');
+  await theme('light');
+  audit.lightGate = await measureFrostPanel(panel);
+  assertFrostTheme(audit.lightGate, 'light');
+  await theme('dark');
   await gate.click();
   await activeDocument.getByRole('heading', { name: '确认后已打开', exact: true }).waitFor();
-  await shot('04-restricted-preview-opened.png');
   await selectMode('源码');
   await activeDocument.getByText('确认后已打开', { exact: false }).waitFor();
   await selectMode('Diff');
@@ -111,6 +146,9 @@ async function checkBotFilePreview({ page, until, fixture, bot, report, captureD
   assert.equal(await gate.count(), 0);
   await theme(original.appearance?.mode ?? 'light');
   await page.setViewportSize({ width: 1280, height: 800 });
+  mkdirSync(path.dirname(auditPath), { recursive: true });
+  writeFileSync(auditPath, JSON.stringify(audit, null, 2) + '\n');
+  report.visualAudit = auditPath;
   report.checks.push('trusted Electron reply gestures open JSON and Markdown outside peer-dev, restricted mode confirms an exact file, sensitive files stay denied');
 }
 
@@ -132,10 +170,10 @@ const { ok, profile } = lifecycle.ensureBot(workspaceId);
 assert.equal(ok, true);
 const conversationId = profile.agentConversationId;
 const history = [];
-const fixture = seedBotFilePreview({ root, workspace, messages: history });
+const fixture = seedBotFilePreview({ root, home, workspace, conversationId, messages: history });
 writeBotShellHistory(home, conversationId, history);
 writeFileSync(path.join(home, 'settings.json'), JSON.stringify({
-  schemaVersion: 3, locale: 'zh-CN', appearance: { mode: 'light' }, memory: { enabled: false },
+  schemaVersion: 3, locale: 'zh-CN', appearance: { mode: 'system' }, memory: { enabled: false },
   projectAgent: { shell: 'bots', shellIntroDismissed: true },
   workspaces: [{ id: workspaceId, path: workspace, name: 'peer-dev' }], activeWorkspace: workspace,
 }));
@@ -177,7 +215,8 @@ try {
   await page.locator('.bot-row').filter({ has: page.getByText('peer-dev', { exact: true }) }).click();
   await page.locator('.bot-composer textarea').waitFor();
   await checkBotFilePreview({ page, until, fixture, bot: { workspaceId, conversationId }, report,
-    captureDirectory: process.env.PEER_FILE_PREVIEW_SCREENSHOTS || path.join(root, 'screenshots') });
+    captureDirectory: process.env.PEER_FILE_PREVIEW_SCREENSHOTS || path.join(root, 'screenshots'),
+    auditPath: process.env.PEER_FILE_PREVIEW_AUDIT || path.join(root, 'visual-audit.json') });
   assert.deepEqual(report.pageErrors, []);
   report.ok = true;
 } catch (error) {

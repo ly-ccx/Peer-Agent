@@ -30,12 +30,15 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
   const parent = workspace?.detailParent;
   const backLabel = parent?.kind === 'reply' ? (isZh ? '返回回复详情' : 'Back to reply details')
     : parent ? resourceDetailReturnLabel(parent, isZh) : undefined;
+  const returnTarget = workspace?.returnDetail;
+  const returnTitle = returnTarget ? resourceDetailReturnLabel(returnTarget, isZh) : undefined;
+  const returnLabel = returnTarget?.kind === 'reply' ? (isZh ? '返回依据' : 'Back') : returnTitle;
   const items = presentation.resources.map(item => ({
     id: item.key,
     label: item.label,
     title: item.title,
     controls: `${idPrefix}-content`,
-    icon: <PeerIcon name={tabIconForKind(item.kind)} size={14} />,
+    icon: <PeerIcon name={tabIconForKind(item.kind)} size={13} />,
   }));
   if (workspace?.effectiveTab === 'launcher' || items.length === 0) {
     items.push({
@@ -43,7 +46,7 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       label: isZh ? '新标签页' : 'New tab',
       title: isZh ? '新标签页' : 'New tab',
       controls: `${idPrefix}-content`,
-      icon: <PeerIcon name="plus" size={14} />,
+      icon: <PeerIcon name="plus" size={13} />,
     });
   }
   return <header className="resource-workspace-header">
@@ -56,19 +59,20 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       onActivate={presentation.activate} onClose={key => {
         if (key === LAUNCHER_TAB && presentation.resources.length === 0) workspace?.close(); else presentation.close(key);
       }}
-      action={{ label: isZh ? '新标签页' : 'New tab', icon: <PeerIcon name="plus" size={16} />, onClick: presentation.launch }} />}
-    {!workspace?.detailActive && workspace?.returnDetail ? <button className="ui-button resource-return-detail" type="button"
-      onClick={workspace.back} title={resourceDetailReturnLabel(workspace.returnDetail, isZh)}>
-      <PeerIcon name="arrowLeft" size={13} /><span>{resourceDetailReturnLabel(workspace.returnDetail, isZh)}</span>
+      action={{ label: isZh ? '新标签页' : 'New tab', icon: <PeerIcon name="plus" size={14} />, onClick: presentation.launch }} />}
+    {!workspace?.detailActive && returnTarget ? <button className="ui-button resource-return-detail" type="button"
+      onClick={workspace?.back} title={returnTitle}>
+      <PeerIcon name="arrowLeft" size={12} strokeWidth={1.5} /><span>{returnLabel}</span>
     </button> : null}
+    <span className="resource-workspace-divider" aria-hidden="true" />
     <div className="resource-workspace-controls">
       <button type="button" className="ui-button" onClick={() => workbench.setMaximized(!workbench.maximized)} aria-pressed={workbench.maximized}
         title={workbench.maximized ? (isZh ? '恢复工作区' : 'Restore workspace') : (isZh ? '展开工作区' : 'Expand workspace')}
         aria-label={workbench.maximized ? (isZh ? '恢复工作区' : 'Restore workspace') : (isZh ? '展开工作区' : 'Expand workspace')}>
-        <PeerIcon name={workbench.maximized ? 'restore' : 'maximize'} size={16} /></button>
+        <PeerIcon name={workbench.maximized ? 'restore' : 'maximize'} size={13.5} strokeWidth={1.5} /></button>
       <button type="button" className="ui-button" onClick={() => workspace?.close()}
         title={isZh ? '收起工作区' : 'Collapse workspace'}
-        aria-label={isZh ? '收起工作区' : 'Collapse workspace'}><PeerIcon name="close" size={16} /></button>
+        aria-label={isZh ? '收起工作区' : 'Collapse workspace'}><PeerIcon name="close" size={13.5} strokeWidth={1.5} /></button>
     </div>
   </header>;
 }
