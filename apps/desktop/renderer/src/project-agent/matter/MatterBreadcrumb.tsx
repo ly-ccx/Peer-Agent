@@ -3,6 +3,7 @@ import type { MatterRun } from '@peer-agent/protocol';
 import type { MatterTarget } from '../state/botNavigationState';
 import type { DrawerSession } from '../state/drawerState';
 import { clientApi } from '../../clientApi';
+import { ExecutorIcon } from '../ExecutorIcon';
 import { PeerIcon } from '../../ui/icons';
 import { matterRunModel, matterRunRole } from './MatterDetailView';
 import { matterDisplayTitle } from './matterState';
@@ -29,7 +30,7 @@ export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, i
       {run ? <>
         <button type="button" className="matter-breadcrumb-button" onClick={onMatter} title={label}>{label}</button>
         <PeerIcon name="chevronRight" size={12} />
-        <h1 className="matter-breadcrumb-current" id={titleId} aria-current="page">🐱 {matterRunRole(run, session, isZh)}</h1>
+        <h1 className="matter-breadcrumb-current" id={titleId} aria-current="page"><ExecutorIcon size={14} /> {matterRunRole(run, session, isZh)}</h1>
       </> : <h1 className="matter-breadcrumb-current" id={titleId} aria-current="page" title={label}>{label}</h1>}
     </nav>
     {run ? <>

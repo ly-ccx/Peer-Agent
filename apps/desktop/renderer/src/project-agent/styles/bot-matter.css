@@ -312,3 +312,9 @@ button.matter-chip:hover { border-color: var(--ui-border-strong); }
 .matter-section .matter-error, .matter-composer .matter-error { color: var(--state-danger); }
 .matter-delivery { max-width: 100%; }
 .matter-delivery strong, .matter-heading strong { font-weight: 600; }
+
+
+.matter-breadcrumb-current > svg, .matter-run-head strong > svg, .matter-lineage code > svg {
+  vertical-align: text-bottom;
+}
+.matter-lineage code > svg { margin-inline: 4px; }

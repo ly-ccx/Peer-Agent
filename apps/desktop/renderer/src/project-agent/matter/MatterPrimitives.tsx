@@ -53,6 +53,6 @@ export function MatterLineage({ git, isZh }: { git?: MatterGit | null; isZh: boo
   return <span className="matter-lineage">
     <PeerIcon name="gitBranch" size={13} /> <span>{isZh ? 'Git 血统' : 'Git lineage'}</span>
     <code>{git?.repo || missing} · {git?.baseBranch || missing}@{git?.baseSha?.slice(0, 8) || missing}
-      {' → '}{git?.taskBranch || missing} ({isolation})</code>
+      <PeerIcon name="arrowRight" size={12} />{git?.taskBranch || missing} ({isolation})</code>
   </span>;
 }

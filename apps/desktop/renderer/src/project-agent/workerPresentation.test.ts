@@ -110,6 +110,8 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
   '../coordination/CoordinationLog': { CoordinationLog: () => null },
+  '../matter/MatterPrimitives': { MatterLineage: () => null },
+  '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': { TaskBranchLineage: () => null },
   './TaskEvidenceInspector': { TaskEvidenceInspector: () => null },
   './TaskWorkingPlanStrip': workingPlanStrip,

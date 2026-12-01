@@ -3,6 +3,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
+import { ExecutorIcon } from '../ExecutorIcon';
 import { PeerIcon } from '../../ui/icons';
 import { TaskCancelButton } from '../state/TaskCancellation';
 import { canCancelTask, type BotWorkIndex } from '../state/botWorkState';
@@ -180,7 +181,7 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
                   focusRestore.current = { run: key, top: scroll.current?.scrollTop ?? 0 };
                   onRun(run);
                 }}>
-                  <span className="matter-run-head"><strong>🐱 {matterRunRole(run, session, isZh)}</strong>
+                  <span className="matter-run-head"><strong><ExecutorIcon size={14} /> {matterRunRole(run, session, isZh)}</strong>
                     {runStatus(run, isZh)}<span className="matter-chip">{matterRunModel(session, isZh)}</span>
                     <span className="matter-run-enter">{isZh ? '进入现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span></span>
                   <MatterLineage git={run.git} isZh={isZh} />
