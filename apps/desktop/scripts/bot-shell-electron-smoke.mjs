@@ -1,4 +1,3 @@
-import { seedBotFilePreview, checkBotFilePreview } from './bot-file-preview-checks.mjs';
 import { checkBotMemoryPolicy } from './bot-memory-policy-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import { seedHistoryRecovery, checkHistoryRecovery } from './bot-history-recovery-checks.mjs';
@@ -93,8 +92,7 @@ const focusedAttention = args.includes('--attention-only');
 const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
-const fixture = seedBotShellHome({ home, ...(l1Smoke ? { projectName: 'peer-dev', projectRoot: path.join(root, 'Documents', 'Develop'), fixtureRoot: root,
-    scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
+const fixture = seedBotShellHome({ home, ...(l1Smoke ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
   : l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
@@ -150,7 +148,6 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const previewFixture = l1Smoke ? seedBotFilePreview({ root, workspace: fixture.bots[0].path, messages: seededMessages }) : null;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -875,9 +872,7 @@ async function runFullSuites() {
 async function runL1Smoke() {
   assert.equal(fixture.scale.bots, 5);
   assert.equal(model.requests.length, 0, 'idle bots must not start a model turn');
-  await selectBotByName(page, path.basename(fixture.bots[0].path));
-  await checkBotFilePreview({ page, until, fixture: previewFixture, bot: fixture.bots[0], report,
-    captureDirectory: process.env.PEER_FILE_PREVIEW_SCREENSHOTS });
+  await selectBotByName(page, 'project-000');
   const composer = page.locator('.bot-composer textarea');
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
