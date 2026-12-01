@@ -86,6 +86,7 @@ const focusedInterruptedQueue = args.includes('--interrupted-queue-only');
 const focusedClassicImage = args.includes('--native-classic-image-only');
 const focusedStreaming = args.includes('--streaming-only') || args.includes('--stop-resume-only');
 const focusedQuickChat = args.includes('--quick-chat-bots-only');
+const legacyQuickChatAccelerator = 'CommandOrControl+Shift+Y';
 const focusedAttention = args.includes('--attention-only');
 const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
@@ -247,6 +248,9 @@ const liveMessages = seededMessages.length > 4096 && !recoveryOnly
 writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
 settings.memory = { enabled: false };
+if (focusedQuickChat) {
+  settings.shortcuts = { ...settings.shortcuts, quickChat: legacyQuickChatAccelerator, newTask: 'CommandOrControl+T' };
+}
 if (classicUiFixture) settings.workspaces.push({ id: 'rc-ui-classic-workspace', path: classicUiFixture.workspacePath, name: 'UI 规范回归' });
 if (botModelFixtures.length) settings.fallbackVision = { providerId: botModelFixtures[0].id };
 const isolation = prepareLabIsolation({ sourceRoot: source, labHome: home });
@@ -552,12 +556,12 @@ const until = async (read, predicate, timeout = 30000) => {
   }
   throw Error(`Shell acceptance timed out: ${String(read).slice(0, 220)}`);
 };
-async function checkRetiredQuickChat({ openShortcutSettings = false } = {}) {
-  const shortcuts = await app.evaluate(({ globalShortcut }) => [
-    globalShortcut.isRegistered('CommandOrControl+Shift+N'),
-    globalShortcut.isRegistered('Control+Shift+N'),
-  ]);
-  assert.deepEqual(shortcuts, [false, false], 'the former global accelerator is released');
+async function checkRetiredQuickChat({ legacySettings = false } = {}) {
+  const accelerators = ['CommandOrControl+Shift+N', 'Control+Shift+N'];
+  if (legacySettings) accelerators.push(legacyQuickChatAccelerator);
+  const registered = await app.evaluate(({ globalShortcut }, candidates) =>
+    candidates.filter(accelerator => globalShortcut.isRegistered(accelerator)), accelerators);
+  assert.deepEqual(registered, [], 'no default or previously configured Quick Chat accelerator is registered');
 
   const intercepted = await page.evaluate(() => {
     const target = document.activeElement ?? document.body;
@@ -575,7 +579,11 @@ async function checkRetiredQuickChat({ openShortcutSettings = false } = {}) {
     rendererAcceleratorReleased: true,
     windowsAbsent: true,
   };
-  if (openShortcutSettings) {
+  if (legacySettings) {
+    const shortcuts = await page.evaluate(async () => (await window.peerAgent.getSettings()).shortcuts);
+    assert.equal(Object.hasOwn(shortcuts, 'quickChat'), false);
+    assert.equal(shortcuts.newTask, 'CommandOrControl+T');
+    report.quickChatRetirement.legacySettingsIgnored = true;
     await page.locator('.bot-app-menu-button').click();
     await page.getByRole('menuitem', { name: '设置', exact: true }).click();
     await checkQuickChatShortcutSettingsAbsent({ page, report });
@@ -967,7 +975,7 @@ try {
     await checkSurfaceMotion({ page, fixture, until, report, captureDirectory: root,
       failNext: () => writeFileSync(effortCommand, JSON.stringify({ failNext: true })) });
   } else if (focusedQuickChat) {
-    await checkRetiredQuickChat({ openShortcutSettings: true });
+    await checkRetiredQuickChat({ legacySettings: true });
   } else if (args.includes('--window-material-only') || args.includes('--flat-window-material-only')) {
     // Exercise the non-vibrancy layout on macOS without claiming native Linux coverage.
     if (args.includes('--flat-window-material-only')) await page.evaluate(() => { document.documentElement.dataset.vibrancy = 'false'; });
