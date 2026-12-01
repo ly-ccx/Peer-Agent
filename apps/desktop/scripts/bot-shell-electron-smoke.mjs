@@ -378,7 +378,9 @@ if (workSurfaces) {
   observedService = observedService.replace(workSeam, `${workSeam}
     if (payload.workspaceId === globalThis.rcBotWorkWorkspace) {
       if (globalThis.rcBotWorkUnavailable) return {ok:false,code:'CONTROLLED_READ_FAILURE'};
-      const sessions = globalThis.rcBotWorkSessions;
+      const sessions = payload.includeMatterOwners
+        ? globalThis.rcBotWorkSessions.map(session => ({ ...session, matterId: session.matterId ?? null }))
+        : globalThis.rcBotWorkSessions;
       if (payload.scope !== 'history') return {ok:true,sessions};
       const closed = ['accepted','failed','paused','cancelled','superseded'];
       const history = sessions.filter(session => session.followUp
@@ -780,15 +782,8 @@ const fullSuites = [
   }},
   { id: 'native-work-panel', enabled: workSurfaces, run: async () => {
     await checkNativeBotWork({ page, model, until, report, bot: fixture.bots[2], home, captureDirectory: root });
-    // Reach the older work reply by scrolling through the actual virtual list.
-    const thread = page.locator('.bot-thread'), workReply = page.locator('#bot-msg-rc-message-9999');
-    await thread.hover();
-    for (let step = 0; step < 40 && await workReply.count() === 0; step++) {
-      const before = await thread.evaluate(node => node.scrollTop);
-      await page.mouse.wheel(0, -300);
-      await until(async () => ({ top: await thread.evaluate(node => node.scrollTop), mounted: await workReply.count() }), state => state.mounted > 0 || state.top !== before);
-    }
-    await workReply.waitFor();
+    // The user's restored reading anchor can precede or follow this reply.
+    await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9999'));
     report.checks.push('real scrolling reaches the earlier work reply after streaming and manual retry');
     await checkBotWorkSurfaces({ page, until, report, captureDirectory: root, commandFile: workCommand });
   }},

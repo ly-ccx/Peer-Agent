@@ -54,6 +54,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
   readonly children: ReactNode;
 }) {
   const id = useId();
+  const layout = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const scrollAnchor = useRef<{ id: string; offset: number; focus: boolean } | null>(null);
   const matters = useMatterList(workspaceId, () => {
@@ -92,14 +93,21 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     action();
   };
   useLayoutEffect(() => {
+    const stage = layout.current;
+    if (!stage) return;
     const query = window.matchMedia(`(min-width: ${BOT_WORK_PANEL_MIN_WIDTH}px)`);
     const measure = () => {
-      if (!query.matches && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
-      setWide(query.matches);
+      // A docked diagnostic or resource drawer can reduce a wide window to a
+      // narrow reading stage. Reserve enough room for the thread and composer.
+      const canDock = query.matches && stage.clientWidth >= 700;
+      if (!canDock && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+      setWide(canDock);
     };
     measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(stage);
     query.addEventListener('change', measure);
-    return () => query.removeEventListener('change', measure);
+    return () => { observer.disconnect(); query.removeEventListener('change', measure); };
   }, [choices.compact]);
   useLayoutEffect(() => {
     if (open && explicitFocus.current) { explicitFocus.current = false; closeButton.current?.focus({ preventScroll: true }); }
@@ -156,8 +164,10 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
       </header>
       <div className="bot-work-panel-scroll" ref={scroll}>
         {matters.error ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={() => void matters.reload()} i18n={i18n} /> : null}
+        {matters.value && !workIndex.available && legacy.length ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')}
+          retry={() => void onRefreshWork()} i18n={i18n} /> : null}
         {matters.value ? <MatterWorkList workspaceId={workspaceId} value={matters.value} legacy={legacy}
-          selectedId={selectedMatterId} isZh={isZh} loading={matters.loading} onMore={group => void matters.loadMore(group)}
+          selectedId={selectedMatterId} i18n={i18n} isZh={isZh} loading={matters.loading} onMore={group => void matters.loadMore(group)}
           onOpen={matter => leave(() => onOpenMatter(matter))} onOpenLegacy={sessionId => leave(() => onOpenLegacy(sessionId))}
           onClaimed={() => { void onRefreshWork(); void matters.reload(); }} />
           : matters.error ? <BotWorkMatterList key={workspaceId} groups={groups.filter(group => group.lane !== 'delivered')}
@@ -194,7 +204,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
             onOpen={() => leave(onOpenAutomations)} />
         </div>
     </aside>;
-  return <div className="bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
+  return <div ref={layout} className="bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
     {headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>}
     <div className="bot-work-primary">{children}</div>
     {wide ? panelContent : createPortal(<>

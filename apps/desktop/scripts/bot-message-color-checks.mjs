@@ -1,4 +1,5 @@
 import { BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
+import { scrollToBotMessage } from './bot-reply-details-checks.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { BOT_AVATAR_COLORS } from '@peer-agent/protocol';
@@ -23,7 +24,7 @@ export async function checkBotMessageColors({ page, until, report, captureDirect
     await until(() => swatch.nth(index).getAttribute('aria-pressed'), value => value === 'true');
     await page.locator(BOT_DETAIL_CLOSE).click();
     await until(() => page.locator('.bot-convo').evaluate(node => node.style.getPropertyValue('--bot-message-accent')), value => value === color);
-    await reply.scrollIntoViewIfNeeded();
+    await scrollToBotMessage(page, reply);
   };
   const cases = [];
   try {

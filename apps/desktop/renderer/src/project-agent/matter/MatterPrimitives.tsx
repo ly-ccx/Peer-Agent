@@ -52,7 +52,9 @@ export function MatterLineage({ git, isZh }: { git?: MatterGit | null; isZh: boo
     ? (isZh ? '主工作区' : 'Main workspace') : git?.isolation || missing;
   return <span className="matter-lineage">
     <PeerIcon name="gitBranch" size={13} /> <span>{isZh ? 'Git 血统' : 'Git lineage'}</span>
-    <code>{git?.repo || missing} · {git?.baseBranch || missing}@{git?.baseSha?.slice(0, 8) || missing}
-      <PeerIcon name="arrowRight" size={12} />{git?.taskBranch || missing} ({isolation})</code>
+    <code className="matter-lineage-refs">
+      <span>{git?.repo || missing} · {git?.baseBranch || missing}@{git?.baseSha?.slice(0, 8) || missing}</span>
+      <span className="matter-lineage-target"><PeerIcon name="arrowRight" size={12} /><span>{git?.taskBranch || missing} ({isolation})</span></span>
+    </code>
   </span>;
 }

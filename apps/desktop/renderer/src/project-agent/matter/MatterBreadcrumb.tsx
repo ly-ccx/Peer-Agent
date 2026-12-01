@@ -30,7 +30,7 @@ export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, i
       {run ? <>
         <button type="button" className="matter-breadcrumb-button" onClick={onMatter} title={label}>{label}</button>
         <PeerIcon name="chevronRight" size={12} />
-        <h1 className="matter-breadcrumb-current" id={titleId} aria-current="page"><ExecutorIcon size={14} /> {matterRunRole(run, session, isZh)}</h1>
+        <h1 className="matter-breadcrumb-current matter-role" id={titleId} aria-current="page"><ExecutorIcon size={14} /><span>{matterRunRole(run, session, isZh)}</span></h1>
       </> : <h1 className="matter-breadcrumb-current" id={titleId} aria-current="page" title={label}>{label}</h1>}
     </nav>
     {run ? <>

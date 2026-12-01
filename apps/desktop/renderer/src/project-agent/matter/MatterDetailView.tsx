@@ -181,11 +181,11 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
                   focusRestore.current = { run: key, top: scroll.current?.scrollTop ?? 0 };
                   onRun(run);
                 }}>
-                  <span className="matter-run-head"><strong><ExecutorIcon size={14} /> {matterRunRole(run, session, isZh)}</strong>
+                  <span className="matter-run-head"><strong className="matter-role"><ExecutorIcon size={14} /><span>{matterRunRole(run, session, isZh)}</span></strong>
                     {runStatus(run, isZh)}<span className="matter-chip">{matterRunModel(session, isZh)}</span>
                     <span className="matter-run-enter">{isZh ? '进入现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span></span>
                   <MatterLineage git={run.git} isZh={isZh} />
-                  <code>{run.sessionId} · epoch {run.followUpEpoch}</code>
+                  <code className="matter-run-meta" title={run.sessionId}>{run.sessionId.slice(0, 8)} · epoch {run.followUpEpoch}</code>
                 </button>
                 {session && canCancelTask(session.status, session.cancelable) ? <TaskCancelButton task={session} i18n={i18n} /> : null}
               </div>;

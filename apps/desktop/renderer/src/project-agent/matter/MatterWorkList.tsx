@@ -1,20 +1,22 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { MatterGroup, MatterList, MatterSummary } from '@peer-agent/protocol';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import { WORK_SESSION_STATUSES, type MatterGroup, type MatterList, type MatterSummary } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import { PeerIcon } from '../../ui/icons';
-import type { DrawerSession } from '../state/drawerState';
+import { formatDrawerSessionStatus, type DrawerSession } from '../state/drawerState';
 import { MatterBadge, MatterTime, matterSubline } from './MatterPrimitives';
 import { createMatterOperationIds } from './matterState';
 
 const claimable = new Set(['accepted', 'result_ready', 'cancelled', 'failed', 'superseded']);
 
-export function MatterWorkList({ workspaceId, value, legacy, selectedId, loading, isZh, onMore, onOpen, onOpenLegacy, onClaimed }: {
+export function MatterWorkList({ workspaceId, value, legacy, selectedId, loading, i18n, isZh, onMore, onOpen, onOpenLegacy, onClaimed }: {
   workspaceId: string;
   value: MatterList;
   legacy: readonly DrawerSession[];
   selectedId: string | null;
   loading: boolean;
+  i18n: I18nRuntime;
   isZh: boolean;
   onMore: (group: MatterGroup) => void;
   onOpen: (matter: Pick<MatterSummary, 'matterId' | 'number' | 'title'>) => void;
@@ -56,15 +58,19 @@ export function MatterWorkList({ workspaceId, value, legacy, selectedId, loading
       initiallyOpen={legacy.some(item => item.status === 'failed' || item.status === 'verification_failed')}>
       {legacy.map(session => {
         const failed = session.status === 'failed' || session.status === 'verification_failed';
-        const detail = session.failure?.message || session.statusLabel || session.status;
+        const knownStatus = WORK_SESSION_STATUSES.find(value => value === session.status);
+        const fallback = session.status === 'waiting_user' && session.followUp?.owner === 'bot'
+          ? i18n.t('projectAgent.chat.work.waiting') : session.statusLabel || (knownStatus
+            ? i18n.t(`projectAgent.chat.sessionState.${knownStatus}`) : i18n.t('projectAgent.chat.work.unavailable'));
+        const detail = session.failure?.message || formatDrawerSessionStatus(session, i18n, fallback);
         return <div key={session.sessionId} className="matter-legacy">
-          <button type="button" className="matter-list-row" onClick={() => onOpenLegacy(session.sessionId)}>
+          <button type="button" className="matter-list-row" data-session-id={session.sessionId} onClick={() => onOpenLegacy(session.sessionId)}>
             <span className="matter-row-head">{failed ? <MatterBadge status="failed" isZh={isZh} /> : null}
               <span className="matter-ellipsis" title={session.title}>{session.title}</span></span>
             <span className="matter-row-meta"><span className="matter-ellipsis" title={detail}>{detail}</span>
               <MatterTime value={session.endedAt || session.startedAt || session.spawnedAt} isZh={isZh} /></span>
           </button>
-          {claimable.has(session.status) && claim?.sessionId !== session.sessionId ? <button type="button" className="matter-text-button"
+          {claimable.has(session.status) && claim?.sessionId !== session.sessionId ? <button type="button" className="matter-ghost matter-legacy-claim"
             onClick={() => setClaim(session)}>{isZh ? '认领为任务书' : 'Claim as Matter'}</button> : null}
           {claim?.sessionId === session.sessionId ? <ClaimMatter workspaceId={workspaceId} session={session} isZh={isZh}
             onCancel={() => setClaim(null)} onClaim={matter => { setClaim(null); onClaimed(); onOpen(matter); }} /> : null}
