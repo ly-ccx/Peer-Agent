@@ -44,7 +44,9 @@ Markdown-First 格式在离线迁移后将可读的 `MEMORY.md` 与 `topics/<slu
 1. 在 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) 选择对应平台的安装包。升级前备份完整的 Peer 数据目录。
 2. 在 **设置 → 服务商** 添加云端 API 或本地模型端点。
 3. 绑定目录或创建托管项目 Bot。可以从具体要求开始，例如「找出启动慢的原因。能保留公共 API 就直接修复，并给我看回归检查。」
-4. 打开 **工作现场** 跟进任务书。在 macOS 按 `Cmd+N`，在 Windows 或 Linux 按 `Ctrl+N` 新建任务。
+4. 要在同一项目发起新任务书，直接在当前 Bot 的主对话里交代新目标，再到 **工作现场** 跟进。
+
+在项目 Bot 视图，macOS 按 `Cmd+N`，Windows 和 Linux 按 `Ctrl+N`，可打开新建项目 Bot 面板。
 
 Linux x64 可使用发布页的 `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`。AppImage 按安装渠道检查更新，预览版使用 `beta-linux.yml`，提供 Linux 更新的稳定版使用 `latest-linux.yml`。
 

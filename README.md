@@ -44,7 +44,9 @@ The Markdown-first format stores a readable `MEMORY.md` and `topics/<slug>.md` u
 1. Choose a platform build from [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases). Back up your complete Peer data directory before upgrading.
 2. Add a cloud API or local model endpoint under **Settings → Providers**.
 3. Bind a folder or create a managed project Bot. Start with a concrete request such as “Find why startup is slow. Fix the cause if you can preserve the public API, and show me the regression check.”
-4. Open the **Work Panel** to follow the Matter. Use `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux to start a new task.
+4. To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the **Work Panel** to follow it.
+
+In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux to open the new Project Bot panel.
 
 On Linux x64, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb` from the release. AppImage updates use the feed for that channel, `beta-linux.yml` for preview builds or `latest-linux.yml` for stable builds that provide Linux updates.
 
