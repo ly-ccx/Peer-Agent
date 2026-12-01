@@ -79,7 +79,7 @@ test('the task stage floats a current plan over the composer and retains the Tou
   const markup = render();
   assert.match(markup, /aria-labelledby="task-title"/);
   assert.doesNotMatch(markup, /bot-task-strip|View task brief|class="bot-task-notice-action"[^>]*>Brief<\/button>/);
-  assert.match(markup, /bot-task-conversation-stage.*bot-composer-shell"><section class="bot-working-plan".*bot-working-plan-preview" title="Verify">Verify<\/span>.*bot-composer-unit/s);
+  assert.match(markup, /bot-task-conversation-stage.*bot-composer-unit bot-task-composer-unit"><section class="bot-working-plan".*bot-working-plan-preview" title="Verify">Verify<\/span>.*bot-task-composer-frame/s);
   assert.doesNotMatch(markup, /bot-touchbar-strip/);
   const stalePlan = render(2);
   assert.doesNotMatch(stalePlan, /bot-working-plan/);

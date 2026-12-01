@@ -567,46 +567,48 @@ export function TaskWorkspaceView({
 
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">
-          <TaskWorkingPlanStrip
-            key={`${session.sessionId}:${session.followUpEpoch ?? 0}`}
-            workingPlan={workingPlan}
-            isZh={isZh}
-            executionState={executionState}
-          />
-          <div className="bot-composer-unit">
-            {!showInlinePlan ? <ComposerTouchBar
-              kind="task"
-              session={session}
-              scopeOpen={inspectorTab === 'coordination'}
-              hasPendingApproval={Boolean(pendingApproval)}
-              approvalBusy={approvalBusy}
-              verifyBusy={verifyBusy}
-              cancelBusy={cancelBusy}
-              i18n={i18n}
-              onOpenScope={() => onOpenInspectorTab('coordination')}
-              onApprove={pendingApproval ? () => void handleApprovalDecision('approve') : undefined}
-              onReject={pendingApproval ? () => void handleApprovalDecision('reject') : undefined}
-              onVerify={() => void handleReverify()}
-              onCancel={onCancel}
-              onCiteToBot={() => onCiteToBot(taskRefPayload)}
-              onRerunDraft={() => onCiteToBot(
-                taskRefPayload,
-                isZh ? `请基于「${title}」的范围与验收标准重新执行。` : `Please re-run based on "${title}".`,
-              )}
-            /> : null}
-            <TaskFollowUpComposer
-              workspaceId={workspaceId}
-              sessionId={sessionId}
-              title={title}
-              botDisplayName={profile.displayName}
-              answerTo={context?.question?.cardId}
-              model={model}
-              i18n={i18n}
+          <div className="bot-composer-unit bot-task-composer-unit">
+            <TaskWorkingPlanStrip
+              key={`${session.sessionId}:${session.followUpEpoch ?? 0}`}
+              workingPlan={workingPlan}
               isZh={isZh}
-              onFeedback={setFeedback}
-              onCancel={showInlinePlan && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
-              cancelBusy={cancelBusy}
+              executionState={executionState}
             />
+            <div className="bot-task-composer-frame">
+              {!showInlinePlan ? <ComposerTouchBar
+                kind="task"
+                session={session}
+                scopeOpen={inspectorTab === 'coordination'}
+                hasPendingApproval={Boolean(pendingApproval)}
+                approvalBusy={approvalBusy}
+                verifyBusy={verifyBusy}
+                cancelBusy={cancelBusy}
+                i18n={i18n}
+                onOpenScope={() => onOpenInspectorTab('coordination')}
+                onApprove={pendingApproval ? () => void handleApprovalDecision('approve') : undefined}
+                onReject={pendingApproval ? () => void handleApprovalDecision('reject') : undefined}
+                onVerify={() => void handleReverify()}
+                onCancel={onCancel}
+                onCiteToBot={() => onCiteToBot(taskRefPayload)}
+                onRerunDraft={() => onCiteToBot(
+                  taskRefPayload,
+                  isZh ? `请基于「${title}」的范围与验收标准重新执行。` : `Please re-run based on "${title}".`,
+                )}
+              /> : null}
+              <TaskFollowUpComposer
+                workspaceId={workspaceId}
+                sessionId={sessionId}
+                title={title}
+                botDisplayName={profile.displayName}
+                answerTo={context?.question?.cardId}
+                model={model}
+                i18n={i18n}
+                isZh={isZh}
+                onFeedback={setFeedback}
+                onCancel={showInlinePlan && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
+                cancelBusy={cancelBusy}
+              />
+            </div>
           </div>
         </div>
       </div>

@@ -99,12 +99,6 @@ const fixture = seedBotShellHome({ home, ...(l1Smoke ? { scale: { bots: 5, messa
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
-if (focusedTaskWorkspace) {
-  writeBotShellHistory(home, fixture.bots[1].conversationId, [{
-    id: 'task-workspace-unread', kind: 'agent_reply', role: 'assistant',
-    content: '已核对工作区记录，整理了需要复核的变更。', createdAt: new Date().toISOString(),
-  }]);
-}
 if (focusedInterruptedQueue) {
   const now = Date.now();
   const time = minutesAgo => new Date(now - minutesAgo * 60_000).toISOString();
@@ -1005,7 +999,7 @@ try {
   } else if (focusedTaskWorkspace) {
     await selectBotByName(page, 'project-000');
     await checkBotTaskWorkspace({ page, until, report, captureDirectory: artifactDirectory ?? root, home,
-      bot: fixture.bots[0], unreadBot: fixture.bots[1], model: botModelFixtures[0], commandFile: workCommand });
+      bot: fixture.bots[0], model: botModelFixtures[0], commandFile: workCommand });
   } else if (args.includes('--task-detail-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
