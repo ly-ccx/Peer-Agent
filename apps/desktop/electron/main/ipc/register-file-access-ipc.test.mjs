@@ -9,6 +9,7 @@ function createHarness() {
     return name;
   };
   const [registration] = createFileAccessIpcRegistrations({
+    requestDocumentPreview: port('request-preview'),
     fileAccess: {
       getGitDiff: port('git-diff'),
       getGitRangeDiff: port('git-diff-range'),
@@ -44,6 +45,7 @@ test('file-access-ipc owns the exact governed file channel set', () => {
     'fs:exists',
     'fs:read-dir',
     'fs:watch-dirs',
+    'file:request-preview',
     'file:read',
     'file:read-image-data-url',
     'file:write',
@@ -91,5 +93,23 @@ test('file-access-ipc projects payloads and returns the watcher disposer', async
     ['write-file', payloads.writeFile],
     ['mkdir', payloads.mkdir],
     ['dispose'],
+  ]);
+});
+
+
+test('only the preview IPC associates a request and subsequent token with the actual sender', async () => {
+  const { handlers, calls } = createHarness();
+  const sender = { id: 99 };
+  const payload = { reference: { workspaceId: 'bot', path: '/tmp/result.md' }, conversationId: 'chat' };
+  const read = { documentReference: payload.reference, previewToken: 'token' };
+  await handlers.get('file:request-preview')({ sender }, { ...payload, sender: 123 });
+  await handlers.get('file:read')({ sender }, read);
+  await handlers.get('git:diff')({ sender }, read);
+  await handlers.get('file:read-image-data-url')({ sender }, read);
+  assert.deepEqual(calls, [
+    ['request-preview', sender, { ...payload, sender: 123 }],
+    ['read-file', read, undefined, { sender, token: 'token' }],
+    ['git-diff', read, { sender, token: 'token' }],
+    ['read-image-data-url', read, undefined, { sender, token: 'token' }],
   ]);
 });

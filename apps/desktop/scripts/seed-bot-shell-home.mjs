@@ -53,14 +53,19 @@ export function writeBotShellHistory(home, conversationId, messages) {
   writeFileSync(file, index.join('\n') + '\n');
 }
 
-export function seedBotShellHome({ home, projectRoot = null, scale = RC_SCALE } = {}) {
+export function seedBotShellHome({ home, projectRoot = null, projectName, scale = RC_SCALE, fixtureRoot = home } = {}) {
   const resolved = assertIsolatedHome(home);
   for (const key of Object.keys(RC_SCALE)) assert.ok(Number.isInteger(scale[key]) && scale[key] >= 0, `invalid ${key}`);
   assert.ok(scale.bots > 0 && scale.bots <= RC_SCALE.bots, 'bot count outside fixture bound');
   for (const key of ['messages', 'inboxEvents', 'memories']) assert.ok(scale[key] <= RC_SCALE[key], 'fixture bound exceeded');
   projectRoot = projectRoot || path.join(home, 'fixture-projects');
-  assert.ok(path.resolve(projectRoot).startsWith(resolved + path.sep), 'projects must stay in isolated home');
-  assert.ok(canonicalTarget(projectRoot).startsWith(canonicalTarget(home) + path.sep), 'projects must stay in isolated home');
+  const physicalFixture = canonicalTarget(fixtureRoot);
+  assert.ok(path.resolve(fixtureRoot) === resolved || resolved.startsWith(path.resolve(fixtureRoot) + path.sep) &&
+    physicalFixture.startsWith(canonicalTarget(os.tmpdir()) + path.sep),
+  'fixture root must contain the isolated home and live under the temporary directory');
+  assert.ok(path.resolve(projectRoot).startsWith(path.resolve(fixtureRoot) + path.sep) &&
+    canonicalTarget(projectRoot).startsWith(physicalFixture + path.sep), 'projects must stay in the isolated home or its temporary fixture root');
+  assert.ok(projectName === undefined || /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(projectName), 'project name must be a single directory');
   mkdirSync(home, { recursive: true });
   mkdirSync(projectRoot, { recursive: true });
   const at = new Date().toISOString();
@@ -70,7 +75,7 @@ export function seedBotShellHome({ home, projectRoot = null, scale = RC_SCALE } 
   const lifecycle = createBotLifecycle({ rootDir: home, registry, conversationStore: conversations, memoryStore: memories });
   const bots = [];
   for (let i = 0; i < scale.bots; i++) {
-    const folder = path.join(projectRoot, `project-${String(i).padStart(3, '0')}`);
+    const folder = path.join(projectRoot, i === 0 && projectName ? projectName : `project-${String(i).padStart(3, '0')}`);
     mkdirSync(folder, { recursive: true });
     writeFileSync(path.join(folder, 'README.md'), `RC synthetic project ${i}. Marker RC_FIXTURE_OK.\n`);
     const entry = registry.ensureForPath(folder);

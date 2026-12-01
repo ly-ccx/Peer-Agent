@@ -7,8 +7,8 @@ import { adapterModeUnavailable } from './file-preview/documentAdapterState';
 import { basename, detectFileKind, extension } from './file-preview/fileTypes';
 
 /** Document identity and reading controls; reads, navigation and drafts stay with the owner. */
-export function ResourceDocumentHeader({ path, relativePath, historical, mode, idPrefix, isZh, onModeChange, actions, history }: {
-  readonly path: string; readonly relativePath?: string; readonly historical: boolean;
+export function ResourceDocumentHeader({ path, relativePath, historical, external, mode, idPrefix, isZh, onModeChange, actions, history }: {
+  readonly path: string; readonly relativePath?: string; readonly historical: boolean; readonly external?: boolean;
   readonly mode: WorkbenchFileMode; readonly idPrefix: string; readonly isZh: boolean;
   readonly onModeChange: (mode: WorkbenchFileMode) => void;
   readonly actions: ReactNode; readonly history: ReactNode;
@@ -20,7 +20,7 @@ export function ResourceDocumentHeader({ path, relativePath, historical, mode, i
       <span className="resource-document-file-icon"><PeerIcon name={kind === 'image' ? 'image' : 'fileText'} size={18} /></span>
       <div className="resource-document-title">
         <h2 title={path}>{basename(path)}</h2>
-        <p>{historical ? (isZh ? '历史版本' : 'Historical version') : (isZh ? '当前文件' : 'Current file')}{type ? ` · ${type}` : ''}</p>
+        <p>{historical ? (isZh ? '历史版本' : 'Historical version') : (isZh ? '当前文件' : 'Current file')}{type ? ` · ${type}` : ''}{external ? <span className="resource-document-external">{isZh ? '工作区外文件' : 'Outside workspace'}</span> : null}</p>
       </div>
       <div className="resource-document-actions">{actions}</div>
     </div>

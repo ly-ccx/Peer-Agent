@@ -43,7 +43,7 @@ export interface LocalDocumentReadResult {
   readonly metadataOnly?: boolean;
   readonly ok: boolean;
   readonly status: 'ok' | 'not_found' | 'not_file' | 'too_large' | 'binary' | 'invalid_path' | 'error'
-    | 'permission_denied' | 'scope_denied' | 'ambiguous_path' | 'workspace_unavailable' | 'relative_base_required'
+    | 'permission_denied' | 'sensitive_path' | 'scope_denied' | 'ambiguous_path' | 'workspace_unavailable' | 'relative_base_required'
     | 'version_changed' | 'source_changed' | 'version_unavailable'
     | 'not_git_repo' | 'invalid_ref' | 'revision_unavailable' | 'unsupported_entry';
   readonly content: string;
@@ -78,3 +78,20 @@ export interface BotResourceSearchResult {
   readonly visited?: number;
   readonly error?: string;
 }
+
+/** Renderer click context is a lookup hint. The Desktop host owns the authorization. */
+export interface DocumentPreviewRequest {
+  readonly reference: BotDocumentReference;
+  readonly conversationId: string;
+  readonly messageId?: string;
+  readonly evidenceRef?: string;
+  readonly challenge?: string;
+}
+
+export type DocumentPreviewAccessResult =
+  | { readonly ok: true; readonly status: 'scoped' }
+  | { readonly ok: true; readonly status: 'allowed'; readonly token: string; readonly path: string;
+      readonly source: 'external' | 'conversation' | 'worktree' }
+  | { readonly ok: false; readonly status: 'scope_denied'; readonly canRequestSingleFilePreview: true;
+      readonly path: string; readonly challenge: string }
+  | { readonly ok: false; readonly status: LocalDocumentReadResult['status']; readonly canRequestSingleFilePreview?: never };

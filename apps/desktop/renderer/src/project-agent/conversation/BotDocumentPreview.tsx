@@ -11,11 +11,13 @@ export function BotDocumentPreview({ workspaceId, i18n, children, task }: {
 }) {
   const workspace = useResourceWorkspace();
   const adapter = useMemo(() => ({
+    explicitFilePreview: !!workspace?.documentPreviewAccess,
     resolve: (path: string) => resolveBotResourceDisplay(path, []),
     label: i18n.locale.startsWith('zh') ? '在工作区打开' : 'Open in workspace',
     locateLabel: i18n.locale.startsWith('zh') ? '查找文件位置' : 'Find file location',
     locate: (path: string, candidates?: readonly string[]) => task ? workspace?.openReference({ workspaceId, path, task }) : workspace?.locate(path, candidates),
-    open: (path: string, _trigger: HTMLElement) => workspace?.openReference({ workspaceId, path, ...(task ? { task } : {}) }),
+    open: (path: string, trigger: HTMLElement, messageId?: string) => workspace?.openReference(
+      { workspaceId, path, ...(task ? { task } : {}) }, trigger?.hasAttribute('data-document-preview-open') ? { fileClick: { messageId } } : undefined),
     openUrl: (url: string) => workspace?.openUrl(url),
   }), [workspace, workspaceId, i18n.locale, task?.sessionId, task?.planId]);
   return <DocumentPreviewContext.Provider value={adapter}>{children}</DocumentPreviewContext.Provider>;

@@ -14,6 +14,7 @@ import { resourceLayoutBounds, resourceWebUrl } from './resourceWorkspaceState';
 import { documentReferenceLocation } from '../chat/components/markdown/documentReference';
 import { createDocumentTabSession, openDocumentTab, normalizeDocumentComparison, type DocumentComparison } from './documentSessionState';
 import './resource-workspace.css';
+import { useDocumentPreviewAccess } from './useDocumentPreviewAccess';
 import { useResourceDetails } from './useResourceDetails';
 import { useResourceConversations } from './useResourceConversations';
 import { useInteractiveResources } from './interactive/useInteractiveResources';
@@ -35,9 +36,10 @@ interface ResourceWorkspaceAdapter extends ReturnType<typeof useResourceDetails>
   readonly revealPrimary: () => void;
   readonly searchIntent: { readonly query: string; readonly candidates: readonly string[]; readonly id: number } | null;
   readonly locate: (query: string, candidates?: readonly string[]) => void;
-  readonly openReference: (reference: BotDocumentReference, options?: { literalPath?: boolean }) => void;
+  readonly openReference: (reference: BotDocumentReference, options?: { literalPath?: boolean; fileClick?: { messageId?: string } }) => void;
+  readonly documentPreviewAccess: ReturnType<typeof useDocumentPreviewAccess>;
   readonly openDraft: (draft: Pick<ResourceEditDraftInfo, 'id' | 'target'>) => void;
-  readonly openDelivery: (delivery: EvidenceDelivery) => void;
+  readonly openDelivery: (delivery: EvidenceDelivery, explicit?: boolean) => void;
   readonly openComparison: (reference: BotDocumentReference, comparison: DocumentComparison) => void;
   readonly openUrl: (url: string) => void;
   readonly launch: () => void;
@@ -80,6 +82,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   readonly owner: BotResourceOwner | null; readonly active: boolean; readonly isZh: boolean; readonly children: ReactNode;
 }) {
   const workbench = useWorkbench();
+  const documentPreviewAccess = useDocumentPreviewAccess(owner?.conversationId);
   const root = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLDivElement>(null);
   const motionAllowed = useMotionAllowed();
@@ -173,7 +176,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   const launch = () => { details.rememberDetailSource(); if (ready) { workbench.setActiveTab('launcher'); reveal(); } };
   const adapter: ResourceWorkspaceAdapter = {
     ...details, ...conversations, ...interactive,
-    owner, ready, reserveProfileWidth, revealPrimary, open: ready && active && workbench.open,
+    owner, ready, reserveProfileWidth, revealPrimary, documentPreviewAccess, open: ready && active && workbench.open,
     navigationCollapsed: ready && active && workbench.open && navigationCollapsed,
     searchIntent: search?.owner === owner?.conversationId ? search : null,
     locate: (query, candidates = []) => {
@@ -208,7 +211,9 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
             ...(reference.task ? { task: reference.task } : {}), ...(reference.relativeTo ? { relativeTo: reference.relativeTo } : {}) });
         } else {
           const location = options?.literalPath ? null : documentReferenceLocation(reference.path);
-          workbench.openDocumentReference({ ...reference, path: location?.path ?? reference.path }, location?.line);
+          const target = { ...reference, path: location?.path ?? reference.path };
+          if (options?.fileClick) documentPreviewAccess.request(target, options.fileClick);
+          workbench.openDocumentReference(target, location?.line);
         }
         reveal();
       }
@@ -219,7 +224,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
       workbench.setDocumentSession(current => openDocumentTab(current, createDocumentTabSession(reference.path, { reference, draftId: draft.id, mode: 'source' })));
       workbench.setActiveTab('documents'); reveal();
     },
-    openDelivery: delivery => {
+    openDelivery: (delivery, explicit) => {
       if (delivery.kind === 'interactive') {
         if (ready) interactive.openInteractive(delivery.interactiveReference, delivery.label);
         return;
@@ -227,6 +232,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
       const binding = normalizeDeliveryBinding(delivery), reference = delivery.reference;
       if (!ready || !binding || !reference || reference.workspaceId !== owner?.workspaceId || reference.revision || reference.kind === 'directory') return;
       details.rememberDetailSource();
+      if (explicit) documentPreviewAccess.request(reference, { evidenceRef: binding.evidenceRef });
       workbench.openFile(reference.path, undefined, undefined, { reference, delivery: binding, preferredMode: 'preview' });
       reveal();
     },

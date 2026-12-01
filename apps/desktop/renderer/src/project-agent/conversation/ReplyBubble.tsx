@@ -62,11 +62,11 @@ export function ReplyBubble({
       id={`bot-msg-${message.id}`}
       data-kind="agent_reply"
     >
-      <ReplyResourceContext references={message.resourceReferences}><BotNarration segments={cleanNarration} /></ReplyResourceContext>
+      <ReplyResourceContext references={message.resourceReferences} messageId={message.id}><BotNarration segments={cleanNarration} /></ReplyResourceContext>
       <div className="bot-reply-body">
         <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} />
         <div ref={bodyRef} className="bot-reply-text">
-          <ReplyResourceContext references={message.resourceReferences}><MarkdownMessage content={displayContent} /></ReplyResourceContext>
+          <ReplyResourceContext references={message.resourceReferences} messageId={message.id}><MarkdownMessage content={displayContent} /></ReplyResourceContext>
         </div>
       </div>
       <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={message.meta?.evidenceRefs ?? []} isZh={Boolean(i18n.locale?.startsWith('zh'))} />

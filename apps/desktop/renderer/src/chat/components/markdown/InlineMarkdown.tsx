@@ -164,6 +164,7 @@ function FilePathCode({ raw, alt, children }: { raw: string; alt?: string; child
     const target = line ? `${reference}#L${line}` : reference;
     return <code className="markdown-file-path" role="link" tabIndex={0}
       title={`${preview.label}: ${target}`}
+      data-document-preview-open={preview.explicitFilePreview ? reference : undefined}
       onClick={event => { if (window.getSelection()?.type !== 'Range') preview.open(target, event.currentTarget); }}
       onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); preview.open(target, event.currentTarget); } }}>
       {content}
