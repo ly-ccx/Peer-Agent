@@ -688,6 +688,8 @@ impl Host<'_> {
         args: &Value,
         declared_scopes: Vec<Value>,
     ) -> Result<(String, String, String), HostError> {
+        let args_digest = peer_protocol::approval_args_digest(args)
+            .map_err(|_| HostError("permission_arguments_invalid"))?;
         let call_id = format!("call-{}", uuid::Uuid::new_v4());
         let dispatch = format!("dispatch-{}", uuid::Uuid::new_v4());
         let started_at_ms = crate::capability::milliseconds(&now()).unwrap_or(0);
@@ -746,8 +748,7 @@ impl Host<'_> {
                 dispatch_id: dispatch.clone(),
                 message_id: message_id.clone(),
                 capability_id: capability.to_owned(),
-                args_digest: peer_protocol::approval_args_digest(args)
-                    .map_err(|_| HostError("permission_arguments_invalid"))?,
+                args_digest,
                 phase: ConversationDispatchPhase::Prepared,
                 declared_scopes,
                 native_process: None,
@@ -823,7 +824,7 @@ impl Host<'_> {
             .register(
                 &HostToolEvidence {
                     conversation_id: &self.identity.conversation_id,
-                    plan_id: self.worker.as_ref().map(|worker| worker.lease.plan_id()),
+                    plan_id: None,
                     stream_id: Some(&self.identity.stream_id),
                     tool_name,
                     capability_id: capability,
