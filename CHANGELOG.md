@@ -9,6 +9,7 @@ All notable changes to Peer Agent are tracked here.
 - #411 · ADR 141 第二阶段。工作现场新增任务书，详情展示任务约定、活动与执行、交付与证据。「需要你」卡片支持快捷决策和文字答复，单顶栏面包屑串起任务书与只读执行详情。Native CLI 提供 `peer bots matter list/show/comment`，Native TUI 提供只读视图。
 - #418、#416、#412。新增八款从左下角以 19° 倾角探头的绘本猫头像，保留既有头像配置。Frost v2 文档预览缩紧阅读与文件控件，工作计划弹层和 Bot 侧栏状态提示更清楚。
 - #413、#414。可明确批准工作区外单个文件的只读预览，从证据返回时恢复原回复详情和焦点。
+- #421。旧回复滚出虚拟列表后，关闭回复详情会将焦点交还对话滚动区，并保留当前阅读位置。
 - #415、#419。为无效 Shell 命令提供诊断，允许委派 Worker 在同一轮次修正。记忆写入降级时保留已提交的委派回执，防止重复派工。
 - #417。移除 Desktop Quick Chat 与全局 `Cmd+Shift+N`，旧 `quickChat` 设置仍可加载。
 - #408、#407。增量更新 Bot 搜索索引，复用收件箱游标。方案 A 按变更范围分流日常检查，发版候选运行三端集中门禁、并行 Electron 烟测与 200-Bot 目录覆盖。
@@ -19,6 +20,7 @@ All notable changes to Peer Agent are tracked here.
 - #411 · ADR 141 Phase 2. The Work Panel adds Matters with the brief, activity and runs, and delivery with evidence. Needs You cards accept quick decisions and written replies. One breadcrumb header links Matter detail and read-only runs. Native CLI adds `peer bots matter list/show/comment`, and Native TUI offers a read-only view.
 - #418, #416, #412. Eight storybook cats peek in at 19° from the lower left and reuse existing avatar settings. Frost v2 document previews use compact reading and file controls. The Working Plan popover and Bot sidebar indicators are clearer.
 - #413, #414. Explicitly approve read-only preview of a single file outside the workspace. Returning from evidence restores the original reply detail and focus.
+- #421. Closing an older reply’s details after it scrolls out of the virtualized list returns focus to the conversation scroller and preserves the reading position.
 - #415, #419. Invalid Shell input gives Workers a reason they can act on in the same turn. Memory fallback preserves committed delegation receipts and prevents duplicate dispatches.
 - #417. Desktop Quick Chat and the global `Cmd+Shift+N` shortcut are retired. Legacy `quickChat` settings still load.
 - #408, #407. Update the Bot search index incrementally and reuse inbox cursors. Plan A scopes routine checks and runs a three-platform release gate with parallel Electron smoke tests and 200-Bot catalog coverage.
