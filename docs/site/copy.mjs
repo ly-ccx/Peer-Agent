@@ -194,7 +194,7 @@ export const copy = {
   'release.stable.action': ['Open stable downloads', '下载 0.0.18 正式版'],
   'release.stable.note': ['Stable and rc/beta are separate channels. Switch channels only after backing up local state.', '正式版与 rc/beta 属于不同通道，请按所需体验选择并提前备份。'],
   'cli.title': ['Start from the terminal with peer', '或者直接从终端开始：peer'],
-  'cli.body': ['Same local host, same Bots, same ~/.peer-agent truth. Run TUI interactively or attach as a client when Desktop is open.', '与桌面端共享同一个本地宿主、机器人与 ~/.peer-agent 真值。桌面打开时自动作为客户端协同，也可独立运行。'],
+  'cli.body': ['Peer TUI 2.0 brings the Work Panel, Matter details, Needs You quick decisions and thread comments to the terminal. It shares local Bot state with Desktop.', 'Peer TUI 2.0 在终端提供工作现场、任务书详情、「需要你」快捷决策和线程评论，并与 Desktop 共享本地 Bot 状态。'],
   'cli.preview': ['Preview · @rc', '预览版 · @rc'],
   'cli.stable': ['Stable · @latest', '正式版 · @latest'],
   'cli.guide': ['CLI guide', 'CLI 使用文档'],

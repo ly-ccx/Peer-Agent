@@ -6,7 +6,9 @@ All notable changes to Peer Agent are tracked here.
 
 ### 新增、改进与修复
 
-- #411 · ADR 141 第二阶段。工作现场新增任务书，详情展示任务约定、活动与执行、交付与证据。「需要你」卡片支持快捷决策和文字答复，单顶栏面包屑串起任务书与只读执行详情。Native CLI 提供 `peer bots matter list/show/comment`，Native TUI 提供只读视图。
+- #411 · ADR 141 第二阶段。工作现场新增任务书，详情展示任务约定、活动与执行、交付与证据。「需要你」卡片支持快捷决策和文字答复，单顶栏面包屑串起任务书与只读执行详情。Native CLI 提供 `peer bots matter list/show/comment`。
+- #423 · Peer TUI 2.0（Peer Frost v2 Terminal Edition）。F4/F6 打开统一五态工作现场，提供三段式任务书、快捷决策、独立线程评论与 Run 协同记录。Ctrl+B 切 Bot，超宽屏三栏、窄屏浮层、Obsidian/Paper 与 ANSI-256 降级，改善 CJK 顶栏和通过/失败标记。
+- #422。Desktop 窄屏工作现场收进 Bot 主区并使用轻淡罩，侧栏和顶栏可直接操作。主区宽度达到 720px 时保持 344px 停靠。
 - #418、#416、#412。新增八款从左下角以 19° 倾角探头的绘本猫头像，保留既有头像配置。Frost v2 文档预览缩紧阅读与文件控件，工作计划弹层和 Bot 侧栏状态提示更清楚。
 - #413、#414。可明确批准工作区外单个文件的只读预览，从证据返回时恢复原回复详情和焦点。
 - #421。旧回复滚出虚拟列表后，关闭回复详情会将焦点交还对话滚动区，并保留当前阅读位置。
@@ -17,7 +19,9 @@ All notable changes to Peer Agent are tracked here.
 
 ### Highlights (English)
 
-- #411 · ADR 141 Phase 2. The Work Panel adds Matters with the brief, activity and runs, and delivery with evidence. Needs You cards accept quick decisions and written replies. One breadcrumb header links Matter detail and read-only runs. Native CLI adds `peer bots matter list/show/comment`, and Native TUI offers a read-only view.
+- #411 · ADR 141 Phase 2. The Work Panel adds Matters with the brief, activity and runs, and delivery with evidence. Needs You cards accept quick decisions and written replies. One breadcrumb header links Matter detail and read-only runs. Native CLI adds `peer bots matter list/show/comment`.
+- #423 · Peer TUI 2.0 (Peer Frost v2 Terminal Edition). F4 and F6 open the shared five-state Work Panel, with three-part Matter details, quick decisions, thread comments and Run coordination records. Ctrl+B switches Bots. The redesign adds three columns on very wide terminals, a narrow overlay, Obsidian and Paper with ANSI-256 fallback, and clearer CJK headers and pass/fail markers.
+- #422. On narrow Desktop layouts the Work Panel floats inside the Bot’s main area with a subtle overlay. The sidebar and header stay usable. The panel docks at 344px when the main area reaches 720px.
 - #418, #416, #412. Eight storybook cats peek in at 19° from the lower left and reuse existing avatar settings. Frost v2 document previews use compact reading and file controls. The Working Plan popover and Bot sidebar indicators are clearer.
 - #413, #414. Explicitly approve read-only preview of a single file outside the workspace. Returning from evidence restores the original reply detail and focus.
 - #421. Closing an older reply’s details after it scrolls out of the virtualized list returns focus to the conversation scroller and preserves the reading position.
