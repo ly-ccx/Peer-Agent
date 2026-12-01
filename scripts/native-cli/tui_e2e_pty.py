@@ -58,21 +58,30 @@ class MockModelServer:
                     last_role = body['messages'][-1]['role']
 
                     if 'Project Agent Role Rules' in sys_msg:
-                        # Extract anchor id from L7_CONTINUITY in system prompt
-                        m = re.search(r'"(input-[A-Za-z0-9_.:-]+)"', sys_msg)
-                        anchor = m.group(1) if m else 'input-unknown'
-                        emit(frame({'tool_calls': [{
-                            'index': 0,
-                            'id': 'bot-reply-call',
-                            'type': 'function',
-                            'function': {
-                                'name': 'post_reply',
-                                'arguments': json.dumps({
-                                    'replyTo': [anchor],
-                                    'text': 'Native Bot PTY reply succeeded.'
-                                })
-                            }
-                        }]}, 'tool_calls'))
+                        context = next((
+                            m['content'] for m in body['messages']
+                            if m['role'] == 'user' and m['content'].startswith('Host turn context.')
+                        ), '')
+                        prefix = 'Current input anchors: '
+                        anchors = next((
+                            json.loads(line.removeprefix(prefix))
+                            for line in context.splitlines() if line.startswith(prefix)
+                        ), [])
+                        if anchors:
+                            emit(frame({'tool_calls': [{
+                                'index': 0,
+                                'id': 'bot-reply-call',
+                                'type': 'function',
+                                'function': {
+                                    'name': 'post_reply',
+                                    'arguments': json.dumps({
+                                        'replyTo': [anchors[0]],
+                                        'text': 'Native Bot PTY reply succeeded.'
+                                    })
+                                }
+                            }]}, 'tool_calls'))
+                        else:
+                            emit(frame({'content': 'NO_REPLY'}, 'stop'))
                     elif last_user == 'Stream and cancel':
                         emit(frame({'content': 'Partial classic output'}))
                         parent.stream_started.set()
