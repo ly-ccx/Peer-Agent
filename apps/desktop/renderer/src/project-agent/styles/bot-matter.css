@@ -58,7 +58,7 @@
   .matter-badge .motion-spin { animation: none; }
 }
 
-.matter-work-groups { display: flex; flex-direction: column; gap: 12px; }
+.matter-work-groups { display: flex; flex-direction: column; gap: 10px; }
 .matter-work-group { display: flex; flex-direction: column; gap: 5px; }
 .matter-work-group h3, .matter-work-disclosure > summary {
   margin: 0;

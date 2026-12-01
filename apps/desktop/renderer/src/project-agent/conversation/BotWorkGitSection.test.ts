@@ -114,6 +114,7 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
     '../matter/MatterWorkList': {}, '../matter/matterState': { useMatterList: () => ({ value: null }) },
     '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop },
+    '../../app/state/visualMotion': {},
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ owner: { workspaceId: 'bot', path: '/repo/nested' }, ready: true, openReference: (...args: unknown[]) => opened.push(args) }) },
     '../state/botWorkPanelState': workPanelState, '../state/useBotWorkPanelData': { useBotWorkPanelData: () => ({ items: [] }) },
     '../state/useBotWorkPanelObjectives': { useBotWorkPanelObjectives: () => ({ items: [] }) },

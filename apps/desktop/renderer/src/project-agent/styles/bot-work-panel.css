@@ -1,13 +1,14 @@
 .bot-work-layout {
   position: relative;
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: var(--ui-surface-inset);
 }
 
-.bot-work-primary { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.bot-work-primary { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .bot-work-panel-header-slot { display: flex; align-items: center; -webkit-app-region: no-drag; }
 .bot-work-panel-toggle { position: relative; }
 .bot-work-panel-toggle[aria-expanded="true"] { background: var(--ui-surface-hover); color: var(--graphite-base); }
@@ -15,6 +16,7 @@
 .bot-work-panel-local-trigger { position: absolute; inset-inline-end: var(--space-4); top: var(--space-2); z-index: 2; }
 
 .bot-work-panel {
+  position: relative;
   box-sizing: border-box;
   display: flex;
   flex: 0 0 344px;
@@ -25,49 +27,58 @@
   min-height: 0;
   border: 0;
   border-left: 1px solid var(--ui-border-subtle);
+  border-radius: 0;
   background: var(--ui-surface-panel);
   color: var(--graphite-base);
   overflow: hidden;
   font-size: var(--ui-font-control);
   line-height: var(--ui-line-body);
 }
-.bot-work-panel[data-work-panel-wide="true"] {
-  opacity: 1;
-  transform: none;
-  transition: none;
-}
-.bot-work-panel[data-work-panel-wide="true"][data-motion-open="false"] { display: none; }
+.bot-work-panel[hidden] { display: none; }
 
 .bot-work-panel[data-work-panel-wide="false"] {
-  position: fixed;
-  z-index: 1520;
-  inset: 0 0 0 auto;
-  width: min(380px, 92vw);
-  height: 100dvh;
-  transition: transform var(--za-motion-medium) var(--za-ease-standard), opacity var(--za-motion-medium) var(--za-ease-standard);
+  position: absolute;
+  z-index: 21;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(352px, calc(100% - 24px));
+  min-width: min(280px, 100%);
+  max-width: 100%;
+  height: auto;
+  border-left-color: var(--ui-border-default);
+  box-shadow: var(--ui-work-panel-shadow);
+  transform: translateX(0);
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 .bot-work-panel[data-work-panel-wide="false"][data-motion-open="false"] {
-  visibility: visible;
-  transform: translateX(var(--za-motion-shift-lg));
+  transform: translateX(100%);
 }
-.matter-drawer-scrim {
-  position: fixed;
+.bot-work-panel-scrim {
+  position: absolute;
   inset: 0;
-  z-index: 1519;
+  z-index: 20;
   background: var(--ui-work-panel-scrim);
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--za-motion-medium) var(--za-ease-standard);
+  transition: opacity 160ms ease;
 }
-.matter-drawer-scrim[data-open="true"] { opacity: 1; pointer-events: auto; }
+.bot-work-panel-scrim[data-motion-open="true"] { opacity: 1; pointer-events: auto; }
+@starting-style {
+  .bot-work-panel[data-work-panel-wide="false"][data-motion-open="true"] { transform: translateX(100%); }
+  .bot-work-panel-scrim[data-motion-open="true"] { opacity: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
-  .bot-work-panel[data-work-panel-wide="false"], .matter-drawer-scrim { transition: none; }
+  .bot-work-panel[data-work-panel-wide="false"], .bot-work-panel-scrim {
+    transition: none;
+    transition-duration: 0ms !important;
+  }
 }
 
 .bot-work-panel [hidden] { display: none; }
 .bot-work-panel[aria-hidden="true"] .motion-spin { animation: none; }
 .bot-work-panel button { transition-property: opacity, transform, border-color; }
-.bot-work-panel-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); height: 44px; padding: 0 14px; border-bottom: 1px solid var(--ui-border-subtle); }
+.bot-work-panel-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); height: 40px; padding: 0 12px; border-bottom: 1px solid var(--ui-border-subtle); }
 .bot-work-panel-head h2 { display: flex; align-items: center; gap: var(--space-2); min-width: 0; margin: 0; font-size: 13px; font-weight: 600; }
 .bot-work-panel-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 10px; overflow-anchor: none; }
 /* View changes use the shared fade without retaining an animation fill. */

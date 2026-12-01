@@ -4,7 +4,7 @@ import type { BotWorkIndex } from './botWorkState';
 import { isActivityRunning } from './botActivityState.ts';
 import type { DrawerSession } from './drawerState';
 
-export const BOT_WORK_PANEL_MIN_WIDTH = 1040;
+export const BOT_WORK_PANEL_MIN_WIDTH = 720;
 
 export interface BotWorkMaterial {
   readonly id: string;

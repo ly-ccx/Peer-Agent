@@ -18,6 +18,7 @@ import { checkBotSelectionQuote } from './bot-selection-quote-checks.mjs';
 import { openWorkPanel } from './bot-work-panel-checks.mjs';
 import { parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
 import { checkBotWorkSurfaces } from './bot-work-surface-checks.mjs';
+import { auditWorkPanel } from './bot-work-panel-audit.mjs';
 import { checkBotTaskCancellation } from './bot-task-cancel-checks.mjs';
 import { checkBotHistoryMotion, instrumentHistoryReads, seedHistoryFixtures } from './bot-history-motion-checks.mjs';
 import { checkBotChatDetails } from './bot-shell-chat-detail-checks.mjs';
@@ -66,6 +67,8 @@ const outputIndex = args.indexOf('--output');
 const outputFile = outputIndex < 0 ? null : args[outputIndex + 1];
 assert.ok(outputIndex < 0 || outputFile, '--output requires a report file path');
 const artifactDirectory = outputFile ? path.dirname(outputFile) : null;
+const workPanelAudit = args.includes('--work-panel-audit');
+assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
 const home = path.join(root, 'data'); mkdirSync(home);
@@ -95,6 +98,7 @@ const fixture = seedBotShellHome({ home, ...(l1Smoke ? { scale: { bots: 5, messa
   : l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
+  : workPanelAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
@@ -147,6 +151,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+const interactionFixtures = !l1Smoke && !longHistoryRender && !workPanelAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -154,7 +159,7 @@ const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ er
   endpoint: 'https://example.invalid/api/messages?request=' + '0123456789abcdef'.repeat(10),
   code: 'invalid_request_error', marker: 'RC_LONG_ERROR_END',
 } });
-if (!l1Smoke && !longHistoryRender) {
+if (interactionFixtures) {
   seededMessages[9998] = { ...seededMessages[9998], role: 'assistant', kind: 'system_card', card: 'agent_unavailable',
     content: longErrorText, cards: [{ cardId: 'card:agent_unavailable:rc-long-error', kind: 'agent_unavailable', content: longErrorText, actions: [] }] };
   seedWorkBudgetMessages(seededMessages, fixture.bots[0].workspaceId);
@@ -183,7 +188,7 @@ const recoveryCases = [
   { key: 'cancelled', index: 9967, failureKind: 'fatal', retryable: false, recoveryWorkState: 'cancelled', reason: 'empty_model_response', phase: 'cancelled' },
   { key: 'no-progress', index: 9979, failureKind: 'fatal', retryable: false, recoveryWorkState: 'blocked_system', reason: 'agent_no_progress' },
 ];
-if (!l1Smoke && !longHistoryRender) for (const [offset, entry] of recoveryCases.entries()) {
+if (interactionFixtures) for (const [offset, entry] of recoveryCases.entries()) {
   const { key, index, reason, recoveryWorkState, resolvedState, phase, activeSessionIds = [], ...recovery } = entry;
   const turnId = key === 'scheduled' ? 'rc-recovery-progress-turn' : `rc-recovery-${key}-turn`;
   const content = `代理暂时不可用：${reason}`;
@@ -193,11 +198,11 @@ if (!l1Smoke && !longHistoryRender) for (const [offset, entry] of recoveryCases.
       recovery: { ...recovery, autoAttempts: 2, failedTurnId: turnId, deadlineAt: '2026-10-10T03:05:00.000Z' },
       actions: [{ id: 'retry', channel: 'project-agent:retry', payload: { workspaceId: fixture.bots[0].workspaceId, turnId } }] }] };
 }
-if (!l1Smoke && !longHistoryRender) seededMessages[9990] = { ...seededMessages[9990], id: 'rc-recovery-progress-turn', turnId: 'rc-recovery-progress-turn',
+if (interactionFixtures) seededMessages[9990] = { ...seededMessages[9990], id: 'rc-recovery-progress-turn', turnId: 'rc-recovery-progress-turn',
   kind: 'agent_turn', role: 'assistant', content: '', turnKind: 'user', outcome: 'error',
   publicUpdates: [{ id: 'rc-recovery-public-progress', text: '我已经看过项目结构，正在核对实现位置。' }],
   rounds: [{ text: '', toolCalls: [{ name: 'read_file', input: { path: 'README.md' }, result: { ok: true, content: 'RC_RECOVERY_READ_RESULT' } }] }] };
-if (!l1Smoke && !longHistoryRender) {
+if (interactionFixtures) {
 seededMessages.at(-1).replyTo = ['rc-message-9500'];
 seededMessages[9500].content = '请帮我梳理项目现状，说明已经完成的功能、当前问题和下一步计划。' + '需要逐项核对实际实现和依据。'.repeat(8) + '原文结束标记';
 seededMessages.at(-1).content = '回复交互验收：引用保留上下文，过程按需查看。\n\n- **理解项目**：阅读代码与文档。\n- **讨论方案**：比较方案与取舍。';
@@ -209,6 +214,15 @@ seededMessages[9996] = { ...seededMessages[9996], role: 'assistant', kind: 'agen
     + '2. 开发规则：按已有规则修改，界面只负责呈现。\n'
     + '3. 常用脚本：启动、构建、测试及产品回归都有对应入口。\n'
     + '4. 最近提交：已核对当前分支与提交记录。\n\n要把这些确认过的事实写入项目记忆吗？' };
+}
+if (workPanelAudit) {
+  const exchange = [
+    '请梳理这次交付的验收记录。',
+    '已整理交付清单。每项结果都附有对应的资料和核对记录。',
+    '把交付记录与对应证据逐项核对。',
+    '任务书已建立。核对结果会记录在工作现场，验收通过后再确认交付。',
+  ];
+  for (const [index, content] of exchange.entries()) seededMessages[seededMessages.length - exchange.length + index].content = content;
 }
 // Historical questions keep their body available for quoting after their controls retire.
 if (args.includes('--selection-quote-only')) seededMessages[9996] = { ...seededMessages[9996], role: 'assistant', kind: 'agent_reply',
@@ -261,7 +275,7 @@ let isolatedMain = readFileSync(main, 'utf8');
 // Hosted macOS desktops can be shorter than the fixed smoke viewport. Keep
 // native capture geometry equal to that viewport in the isolated CI window;
 // the production window and the strict native-size assertion stay unchanged.
-const oversizedCiWindow = process.platform === 'darwin' && process.env.CI === 'true';
+const oversizedCiWindow = process.platform === 'darwin' && (process.env.CI === 'true' || workPanelAudit);
 if (oversizedCiWindow) {
   const windowSeam = 'const mainWindow = new BrowserWindow({';
   assert.equal(isolatedMain.split(windowSeam).length, 2, 'exact production main window assembly seam required');
@@ -508,6 +522,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   validationMode: mode.kind, catalogPerfEnforced,
   ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
+if (workPanelAudit) report.consoleErrors = [];
 if (args.includes('--streaming')) {
   // Move these assertions back into this gate once native Bot checkpoint recovery
   // is available. The old TS test remains the specification and never supplies
@@ -909,6 +924,13 @@ try {
   app = await _electron.launch({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
+  if (workPanelAudit) {
+    const observeConsole = window => window.on('console', message => {
+      if (message.type() === 'error') report.consoleErrors.push(message.text());
+    });
+    for (const window of app.windows()) observeConsole(window);
+    app.on('window', observeConsole);
+  }
   // Keep action snapshots for diagnostics without recording a continuous
   // screencast during UI latency measurements. Checks take their own screenshots.
   await app.context().tracing.start({ snapshots: true }); tracing = true;
@@ -965,6 +987,9 @@ try {
   }
   if (l1Smoke) {
     await runL1Smoke();
+  } else if (workPanelAudit) {
+    await selectBotByName(page, 'project-000');
+    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId });
   } else if (memoryPolicyOnly) {
     await selectBotByName(page, path.basename(fixture.bots[0].path));
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });

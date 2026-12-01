@@ -4,6 +4,7 @@ import path from 'node:path';
 import { writeFileSync } from 'node:fs';
 import { checkEffortStability } from './bot-effort-stability-checks.mjs';
 import { checkModelSwitch, chooseModelInPanel, openModelProvider } from './bot-model-switch-checks.mjs';
+import { checkScopedOverlayDismissal } from './bot-work-panel-checks.mjs';
 
 export async function checkQuickChatShortcutSettingsAbsent({ page, report }) {
   await page.locator('.settings-nav').getByRole('button', { name: /^(快捷键|Keyboard shortcuts)$/ }).click();
@@ -36,6 +37,14 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   const fixtureRow = page.locator(`#bot-row-${fixtureBot.workspaceId}`);
   await fixtureRow.click();
   await until(() => fixtureRow.getAttribute('aria-selected'), value => value === 'true');
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 820, height: 760 });
+  try {
+    report.workPanelDismissal = await checkScopedOverlayDismissal(page);
+    checks.push('scoped work panel closes with focus and scroll preserved; the sidebar opens another Bot on the first click');
+  } finally {
+    await page.setViewportSize(viewport);
+  }
   const trigger = page.getByRole('button', { name: '机器人设置', exact: true }); await trigger.focus(); await trigger.press('Enter');
   const tabs = page.locator('.bot-drawer-tabs');
   await until(() => page.locator(BOT_DETAIL_SURFACE).evaluate(node => node.contains(document.activeElement)), Boolean);
