@@ -91,8 +91,60 @@ fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
         )
         .unwrap();
     assert_eq!(accepted.receipt["briefRevision"], 2);
+    let delivery = || {
+        parse(json!({"status":"delivered","delivery":{"summary":"User waived the only criterion"}}))
+            .unwrap()
+    };
+    let delivered = service
+        .update_user(
+            &supervisor,
+            scope,
+            "deliver",
+            id,
+            versions(4, 2),
+            delivery(),
+        )
+        .unwrap();
+    assert_eq!(delivered.receipt["status"], "delivered");
+    assert!(
+        service
+            .update_user(
+                &supervisor,
+                scope,
+                "deliver",
+                id,
+                versions(4, 2),
+                delivery()
+            )
+            .unwrap()
+            .replay
+    );
+    let intents = service.outbox(scope).unwrap();
+    assert_eq!(
+        intents
+            .iter()
+            .filter(|intent| intent.kind == "emit_delivery_light_card")
+            .count(),
+        1
+    );
+    assert_eq!(
+        intents
+            .iter()
+            .filter(|intent| intent.kind == "memory_delivery_candidate")
+            .count(),
+        0
+    );
+    let reopened = service
+        .reopen(scope, "reopen", id, versions(5, 2), "Review a follow-up")
+        .unwrap();
+    assert_eq!(reopened.receipt["status"], "pending");
+    let detail = service.get(scope, id, &DetailPage::default()).unwrap();
+    assert_eq!(
+        detail["matter"]["deliveryHistory"][0]["summary"],
+        "User waived the only criterion"
+    );
     let cancelled = service
-        .cancel(scope, "cancel", id, versions(4, 2), "User stopped")
+        .cancel(scope, "cancel", id, versions(6, 2), "User stopped")
         .unwrap();
     assert_eq!(cancelled.receipt["status"], "cancelled");
 }
@@ -207,5 +259,46 @@ fn matter_model_tools_cannot_switch_a_frozen_target_by_reading() {
     assert_eq!(
         service.get(scope, b_id, &DetailPage::default()).unwrap()["matter"]["revision"],
         1
+    );
+}
+
+#[test]
+fn matter_cancellation_waits_for_run_settlement() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let scope = "cancellation";
+    let created = service.create_user(scope, "create", brief()).unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    let mut run = json!({
+        "sessionId":"run-id","followUpEpoch":0,"executionMode":"write","role":"worker",
+        "state":"running","briefRevision":1,
+    });
+    service
+        .store
+        .write(scope, |tx| tx.link_run(id, "run-id", 0, &run))
+        .unwrap();
+    let cancelled = service
+        .cancel(scope, "stop", id, versions(1, 1), "Stop requested")
+        .unwrap();
+    assert_ne!(cancelled.receipt["status"], "cancelled");
+    assert_eq!(
+        service.get(scope, id, &DetailPage::default()).unwrap()["matter"]["cancelSettling"],
+        true
+    );
+    assert!(service.finish_cancellation(scope, id).unwrap().is_none());
+    run["state"] = "settled".into();
+    let pending_stop = service.outbox(scope).unwrap().pop().unwrap();
+    assert_eq!(pending_stop.kind, "stop_run");
+    service
+        .store
+        .write(scope, |tx| tx.link_run(id, "run-id", 0, &run))
+        .unwrap();
+    assert!(service.finish_cancellation(scope, id).unwrap().is_none());
+    service.settle(scope, &pending_stop).unwrap();
+    let final_state = service.finish_cancellation(scope, id).unwrap().unwrap();
+    assert_eq!(final_state["status"], "cancelled");
+    assert_eq!(
+        service.get(scope, id, &DetailPage::default()).unwrap()["runs"][0]["sessionId"],
+        "run-id"
     );
 }

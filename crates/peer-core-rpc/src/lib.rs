@@ -185,7 +185,8 @@ mod tests {
                 "project.objectives",
                 "project.profile",
                 "project.access",
-                "project.bot"
+                "project.bot",
+                "project.matter"
             ])
         );
         assert_eq!(

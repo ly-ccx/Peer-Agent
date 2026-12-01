@@ -19,6 +19,9 @@ impl MatterError {
 impl MatterService {
     pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
         let origin = &plan["delegationOrigin"];
+        if !origin["matterBriefRevision"].is_number() {
+            return true;
+        }
         let Some(id) = origin["matterId"].as_str() else {
             return true;
         };
@@ -39,7 +42,7 @@ impl MatterService {
         .unwrap_or(false)
     }
 
-    fn outbox(&self, scope: &str) -> Result<Vec<OutboxIntent>> {
+    pub(super) fn outbox(&self, scope: &str) -> Result<Vec<OutboxIntent>> {
         self.read(scope, |read| match read {
             Some(read) => Ok(read.outbox(100)?),
             None => Ok(vec![]),
@@ -103,7 +106,8 @@ impl MatterService {
                     self.settle(scope, intent)?;
                 }
                 "memory_delivery_candidate"
-                    if intent.state == "pending" && self.store_candidate(scope, intent)? =>
+                    if intent.state == "pending"
+                        && matches!(self.store_candidate(scope, intent), Ok(true)) =>
                 {
                     self.settle(scope, intent)?;
                 }
@@ -130,34 +134,32 @@ impl MatterService {
         let Some(operation) = intent.payload["operationId"].as_str() else {
             return Ok(None);
         };
-        if intent.payload["sessionId"].is_null() {
-            for plan in supervisor.list_workspace_plans(scope) {
-                let origin = &plan["delegationOrigin"];
-                if origin["matterId"] == intent.matter_id
-                    && origin["matterDispatchOperation"] == operation
-                {
-                    let summary = supervisor.summarize(&plan);
-                    let run = execution::run_fact(
-                        &plan,
-                        &summary,
-                        intent.payload["executionMode"]
-                            .as_str()
-                            .ok_or_else(invalid)?,
-                        intent.payload["briefRevision"]
-                            .as_u64()
-                            .ok_or_else(invalid)?,
-                    );
-                    return self
-                        .finish_dispatch(
-                            scope,
-                            operation,
-                            &intent.matter_id,
-                            intent.id,
-                            &intent.activity_id,
-                            &run,
-                        )
-                        .map(|commit| Some(commit.receipt));
-                }
+        for plan in supervisor.list_workspace_plans(scope) {
+            let origin = &plan["delegationOrigin"];
+            if origin["matterId"] == intent.matter_id
+                && origin["matterDispatchOperation"] == operation
+            {
+                let summary = supervisor.summarize(&plan);
+                let run = execution::run_fact(
+                    &plan,
+                    &summary,
+                    intent.payload["executionMode"]
+                        .as_str()
+                        .ok_or_else(invalid)?,
+                    intent.payload["briefRevision"]
+                        .as_u64()
+                        .ok_or_else(invalid)?,
+                );
+                return self
+                    .finish_dispatch(
+                        scope,
+                        operation,
+                        &intent.matter_id,
+                        intent.id,
+                        &intent.activity_id,
+                        &run,
+                    )
+                    .map(|commit| Some(commit.receipt));
             }
         }
         if intent.state == "dispatched" {
@@ -308,7 +310,7 @@ impl MatterService {
         Ok(changes)
     }
 
-    fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {
+    pub(super) fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {
         let operation = format!("cancel-settled:{id}");
         let op = Operation {
             scope,
@@ -330,7 +332,7 @@ impl MatterService {
         })
     }
 
-    fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {
+    pub(super) fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {
         self.store.write(scope, |tx| -> Result<()> {
             tx.set_intent_state(intent.id, &intent.state, "settled")?;
             Ok(())
@@ -346,6 +348,52 @@ impl MatterService {
             "kind":intent.payload["wakeKind"].as_str().unwrap_or("matter_updated"),
             "workspaceId":scope, "sessionId":intent.payload["sessionId"],"payload":intent.payload
         })).collect())
+    }
+
+    pub(crate) fn reconcile_wake_receipts(
+        &self,
+        scope: &str,
+        target: &str,
+        events: &mut Vec<Value>,
+    ) -> Result<()> {
+        if !events
+            .iter()
+            .any(|event| event["matterOutboxId"].is_number())
+        {
+            return Ok(());
+        }
+        self.safe_item(scope, target)?;
+        let conversations = ConversationStore::new(&self.home);
+        let history = crate::read_full_conversation_messages(&conversations, target)
+            .map_err(|_| MatterStoreError::Unavailable)?;
+        let observed: HashSet<_> = history
+            .iter()
+            .flat_map(|entry| {
+                entry["meta"]["matterWakeEventIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+            })
+            .collect();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["matterOutboxId"].is_number()
+                    && event["eventId"]
+                        .as_str()
+                        .is_some_and(|id| observed.contains(id))
+            })
+            .cloned()
+            .collect();
+        self.settle_wakes(scope, &completed)?;
+        events.retain(|event| {
+            !event["matterOutboxId"].is_number()
+                || event["eventId"]
+                    .as_str()
+                    .is_none_or(|id| !observed.contains(id))
+        });
+        Ok(())
     }
 
     pub(crate) fn settle_wakes(&self, scope: &str, events: &[Value]) -> Result<()> {

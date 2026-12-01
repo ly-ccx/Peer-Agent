@@ -447,7 +447,7 @@ impl MatterRead<'_> {
     pub fn outbox(&self, limit: u32) -> MatterStoreResult<Vec<OutboxIntent>> {
         let mut stmt = self.db.prepare(
             "SELECT o.id,o.matter_id,o.activity_id,o.kind,o.state,o.payload_json FROM matter_outbox o
-             JOIN matters m USING (matter_id) WHERE m.scope=?1 AND o.state<>'settled' ORDER BY o.id LIMIT ?2",
+             JOIN matters m USING (matter_id) WHERE m.scope=?1 AND o.state<>'settled' ORDER BY o.state='unknown', o.id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![self.scope, limit.min(100)], |r| {
             Ok((

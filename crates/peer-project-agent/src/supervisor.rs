@@ -2374,11 +2374,7 @@ impl SessionSupervisor {
             "modelSelection": model_selection,
         });
         if let Some(binding) = &matter {
-            origin["matterId"] = json!(binding.matter_id);
-            origin["matterThreadConversationId"] = json!(binding.matter_id);
-            origin["matterDispatchOperation"] = json!(binding.operation_id);
-            origin["matterBriefRevision"] = json!(binding.brief_revision);
-            origin["matterExecutionMode"] = json!(binding.execution_mode);
+            binding.apply(&mut origin);
         }
         if let Some(dispatch) = dispatch.as_ref() {
             origin["phase"] = json!("coordination_dispatch_pending");

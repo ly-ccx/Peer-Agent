@@ -1861,10 +1861,11 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
                 .and_then(|m| m["content"].as_str())
                 .unwrap_or("");
             assert!(
-                sys.contains("Compacted summary of earlier discussion."),
-                "system prompt must carry compaction continuity summary"
+                !sys.contains("Compacted summary of earlier discussion."),
+                "thread continuity cannot change the shared system prompt"
             );
             let serialized = req["messages"].to_string();
+            assert!(serialized.contains("Compacted summary of earlier discussion."));
             assert!(
                 !serialized.contains("OLD_UNCOMPACTED_DETAIL_SHOULD_BE_SUMMARIZED"),
                 "compacted old assistant message must be omitted from wire history"

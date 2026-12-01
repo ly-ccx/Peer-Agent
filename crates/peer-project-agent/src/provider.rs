@@ -1947,6 +1947,9 @@ fn spawn_from_args(
     supervisor: &SessionSupervisor,
     coordination: &CoordinationHub,
 ) -> Result<crate::WorkSessionSummary, CapFailure> {
+    if state.matter.target.is_some() {
+        return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+    }
     use peer_runtime::parent_coordination::journal::DispatchSource;
     let dispatch_source = match (args.get("relatedNoticeId"), args.get("relatedRequestId")) {
         (None, None) => None,

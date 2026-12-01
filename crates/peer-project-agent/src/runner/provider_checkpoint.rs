@@ -277,12 +277,12 @@ mod tests {
                     .iter()
                     .any(|m| m["role"] == "tool" || m.get("tool_calls").is_some())
             );
-            assert!(
-                initial[0]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Prior stopped/failed attempt continuity")
-            );
+            assert!(initial.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"].as_str().is_some_and(|text| {
+                        text.contains("Prior stopped/failed attempt continuity")
+                    })
+            }));
             assert!(result.contains(new_text) && !result.contains(old_text));
             assert_eq!(
                 retry_trace["rounds"][0]["toolCalls"][0]["name"],

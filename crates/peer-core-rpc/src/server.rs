@@ -1022,6 +1022,22 @@ impl ServerContext {
                 return Err(error);
             }
         }
+        if (method.starts_with("classic.conversations.") || method.starts_with("classic.chat."))
+            && let Some(id) = params["conversationId"]
+                .as_str()
+                .or_else(|| params["id"].as_str())
+            && peer_store::ConversationStore::new(&self.config.data_home)
+                .read_metadata(id)
+                .is_ok_and(|snapshot| {
+                    snapshot
+                        .metadata
+                        .is_some_and(|meta| meta["role"] == "matter_thread")
+                })
+        {
+            return Err(RpcError::unauthorized(
+                "Use the scoped project Matter thread",
+            ));
+        }
         let external_capabilities = self.snapshot_external_capabilities()?;
         match method {
             "core.ping" => {

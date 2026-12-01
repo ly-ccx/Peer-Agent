@@ -728,15 +728,20 @@ impl NativeProjectHost {
             }
         }
         if has_newly_consumed || recovered {
-            self.clear_failure_hold(workspace_id);
-        }
-        if self.is_wake_held(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
-            && !pending.is_empty()
-        {
-            return Ok(Some((conv_id, ws_path, report, true)));
+            for input in &consumed.consumed {
+                let target = input.thread_target.conversation(&conv_id);
+                self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &conv_id, target));
+            }
+            if recovered {
+                self.clear_failure_hold(workspace_id);
+            }
         }
         for (idx, input) in pending.iter().enumerate() {
             let input_conversation = input.thread_target.conversation(&conv_id);
+            let hold_key = Self::thread_hold_key(workspace_id, &conv_id, input_conversation);
+            if self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0)) {
+                return Ok(Some((conv_id, ws_path, report, true)));
+            }
             let deferred: Vec<_> = pending[idx + 1..]
                 .iter()
                 .filter(|next| next.thread_target == input.thread_target)
@@ -786,11 +791,7 @@ impl NativeProjectHost {
                 cancel,
             ))
             .await?;
-            self.record_failure_hold(
-                workspace_id,
-                &outcome,
-                parse_iso_ms(&now_iso()).unwrap_or(0),
-            );
+            self.record_failure_hold(&hold_key, &outcome, parse_iso_ms(&now_iso()).unwrap_or(0));
             self.publish_matter_changes(workspace_id, &outcome.matter_changes);
             self.pump_matter(workspace_id, &conv_id);
             report.bot_turns_run += 1;
@@ -835,7 +836,7 @@ impl NativeProjectHost {
             {
                 // Hold protects background wakes and repeated attempts. The successor
                 // is a separate user input and can make its own trial.
-                self.clear_failure_hold(workspace_id);
+                self.clear_failure_hold(&hold_key);
                 report.continue_user_inputs = true;
             }
             report.last_turn = Some(outcome);
@@ -1053,6 +1054,18 @@ impl NativeProjectHost {
         Ok(true)
     }
 
+    fn thread_hold_key<'a>(
+        workspace: &'a str,
+        main: &str,
+        target: &str,
+    ) -> std::borrow::Cow<'a, str> {
+        if target == main {
+            workspace.into()
+        } else {
+            format!("{workspace}/matter/{target}").into()
+        }
+    }
+
     pub fn failure_hold(&self, workspace_id: &str) -> Option<FailureHold> {
         self.failure_holds.lock().ok()?.get(workspace_id).cloned()
     }
@@ -1202,29 +1215,48 @@ impl NativeProjectHost {
         });
         let filtered_matter_hints = root_batch.events.len() < original_events;
         let mut target = conv_id.to_owned();
-        if !pending
+        let main_held = self.is_wake_held(workspace_id, now_ms);
+        let main_work = pending
             .iter()
             .any(|event| event["targetConversationId"] == conv_id)
-            && root_batch.events.is_empty()
-            && !self.has_due_delivery(workspace_id, now_ms)
+            || !root_batch.events.is_empty()
+            || self.has_due_delivery(workspace_id, now_ms);
+        if (!main_work || main_held)
             && let Some(thread) = pending
                 .iter()
-                .find_map(|event| event["targetConversationId"].as_str())
+                .filter_map(|event| event["targetConversationId"].as_str())
+                .find(|target| {
+                    *target != conv_id
+                        && !self.is_wake_held(
+                            &Self::thread_hold_key(workspace_id, conv_id, target),
+                            now_ms,
+                        )
+                })
         {
             target = thread.to_owned();
         }
         let matter_thread = target != conv_id;
         let parent_id = conv_id;
-        if matter_thread {
+        if matter_thread
+            && pending.iter().any(|event| {
+                event["targetConversationId"] == target && event["matterOutboxId"].is_number()
+            })
+        {
             self.ensure_matter_thread(workspace_id, &target)?;
         }
         let conv_id = target.as_str();
-        let coordination_events: Vec<_> = pending
+        let mut coordination_events: Vec<_> = pending
             .into_iter()
             .filter(|event| event["targetConversationId"] == conv_id)
             .take(if matter_thread { 4 } else { usize::MAX })
             .collect();
-        if self.is_wake_held(workspace_id, now_ms) {
+        let hold_key = Self::thread_hold_key(workspace_id, parent_id, conv_id);
+        if matter_thread {
+            matter_service
+                .reconcile_wake_receipts(workspace_id, conv_id, &mut coordination_events)
+                .map_err(|error| error.project_error())?;
+        }
+        if self.is_wake_held(&hold_key, now_ms) {
             self.supervisor.settle_coordination_wakes(
                 workspace_id,
                 conv_id,
@@ -1452,7 +1484,7 @@ impl NativeProjectHost {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         self.record_failure_hold(
-            workspace_id,
+            &hold_key,
             &outcome,
             parse_iso_ms(&now_iso()).unwrap_or(now_ms),
         );
@@ -1490,7 +1522,7 @@ impl NativeProjectHost {
         if matter_thread {
             if observed {
                 matter_service
-                    .settle_wakes(workspace_id, &events)
+                    .settle_wakes(workspace_id, &rendered)
                     .map_err(|error| error.project_error())?;
             }
             self.pump_matter(workspace_id, parent_id);

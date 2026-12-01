@@ -5,46 +5,117 @@ use std::path::PathBuf;
 pub(super) struct DeliveryFact {
     report: WorkSessionReport,
     plan: Value,
+    artifacts: Vec<Value>,
 }
 
 pub(super) fn verified_delivery(
+    home: &Path,
     supervisor: &SessionSupervisor,
     scope: &str,
     request: &DeliveryRequest,
-) -> Result<DeliveryFact> {
-    validate_key(&request.session_id)?;
+) -> Result<Option<DeliveryFact>> {
     validate_text(&request.summary, MAX_TEXT)?;
+    let (session, epoch) = match (&request.session_id, request.follow_up_epoch) {
+        (Some(session), Some(epoch)) => (session, epoch),
+        (None, None) => return Ok(None),
+        _ => return Err(invalid()),
+    };
+    validate_key(session)?;
     let unavailable = || MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED");
     let report = supervisor
-        .read_report(scope, &request.session_id)
+        .read_report(scope, session)
         .map_err(|_| unavailable())?;
     let plan = supervisor
-        .find_plan_by_session(scope, &request.session_id)
+        .find_plan_by_session(scope, session)
         .ok_or_else(unavailable)?;
     if !report.summary.accepted
-        || report.summary.follow_up_epoch.unwrap_or_default() != request.follow_up_epoch
+        || report.summary.follow_up_epoch.unwrap_or_default() != epoch
         || plan["updatedAt"] != report.summary.updated_at
         || report.evidence_refs.is_empty()
         || report.evidence_refs.len() > 100
     {
         return Err(unavailable());
     }
-    Ok(DeliveryFact { report, plan })
+    let indexed = peer_store::EvidenceIndexStore::new(home)
+        .find(&report.evidence_refs, None)
+        .map_err(|_| unavailable())?;
+    let mut seen = HashSet::new();
+    let mut artifacts = Vec::new();
+    for row in &indexed {
+        let owner = &row["conversationId"];
+        if row["planId"] != plan["planId"]
+            && ![
+                &plan["conversationId"],
+                &plan["delegationOrigin"]["workerConversationId"],
+                &plan["delegationOrigin"]["verifierConversationId"],
+            ]
+            .contains(&owner)
+        {
+            continue;
+        }
+        for reference in row["artifactRefs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if crate::memory_secret_reason(reference).is_none() && seen.insert(reference) {
+                artifacts.push(json!({"ref":reference,"evidenceRef":row["evidenceRef"]}));
+                if artifacts.len() == 20 {
+                    break;
+                }
+            }
+        }
+        if artifacts.len() == 20 {
+            break;
+        }
+    }
+    Ok(Some(DeliveryFact {
+        report,
+        plan,
+        artifacts,
+    }))
 }
 
 pub(super) fn authorize_delivery(
     tx: &MatterRead<'_>,
     doc: &Value,
     request: &DeliveryRequest,
-    fact: DeliveryFact,
+    fact: Option<DeliveryFact>,
 ) -> Result<Value> {
     let id = matter_id(doc)?;
-    let run = tx.run(id, &request.session_id, request.follow_up_epoch)?;
-    if run["state"] != "settled" || run["briefRevision"] != doc["briefRevision"] {
+    let done: DoneMeans = parse(doc["doneMeans"].clone())?;
+    let Some(fact) = fact else {
+        let DoneMeans::Items(items) = &done else {
+            return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
+        };
+        if items.is_empty()
+            || items.iter().any(|item| {
+                item.status != CriterionStatus::Waived || item.waiver_receipt_ref.is_none()
+            })
+        {
+            return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
+        }
+        return Ok(json!({
+            "summary":request.summary,"deliveredAt":now(),"briefRevision":doc["briefRevision"],
+            "targetVersion":doc["briefRevision"],"commit":null,"evidenceRefs":[],"artifacts":[],
+            "waiverReceiptRefs":items.iter().filter_map(|item|item.waiver_receipt_ref.as_deref()).collect::<Vec<_>>(),
+        }));
+    };
+    let run = tx.run(
+        id,
+        request.session_id.as_deref().ok_or_else(invalid)?,
+        request.follow_up_epoch.ok_or_else(invalid)?,
+    )?;
+    if run["state"] != "settled"
+        || run["briefRevision"] != doc["briefRevision"]
+        || doc["reopenedAt"]
+            .as_str()
+            .is_some_and(|at| run["startedAt"].as_str().is_none_or(|started| started < at))
+    {
         return Err(MatterError::Rejected("DELIVERY_EVIDENCE_STALE"));
     }
     let evidence: HashSet<_> = fact.report.evidence_refs.iter().cloned().collect();
-    let done: DoneMeans = parse(doc["doneMeans"].clone())?;
     let checks: Vec<(&str, &str)> = match &done {
         DoneMeans::Text(text) => vec![("matter", text)],
         DoneMeans::Items(items) => items
@@ -85,11 +156,20 @@ pub(super) fn authorize_delivery(
     {
         return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
     }
+    let artifacts: Vec<_> = fact
+        .artifacts
+        .into_iter()
+        .map(|mut artifact| {
+            artifact["git"] = run["git"].clone();
+            artifact["targetVersion"] = fact.plan["updatedAt"].clone();
+            artifact
+        })
+        .collect();
     Ok(json!({
         "summary":request.summary, "deliveredAt":now(), "sessionId":request.session_id,
         "followUpEpoch":request.follow_up_epoch, "briefRevision":doc["briefRevision"],
         "targetVersion":fact.plan["updatedAt"], "commit":fact.plan["deliveryHandoff"]["commitSha"],
-        "git":run["git"], "evidenceRefs":fact.report.evidence_refs, "artifacts":[],
+        "git":run["git"], "evidenceRefs":fact.report.evidence_refs, "artifacts":artifacts,
         "trust": if matches!(fact.report.verdict_outcome.as_str(), "verified" | "passed") { "verified" } else { "stated" },
         "acceptance":receipt,
     }))
@@ -217,6 +297,14 @@ pub(crate) struct RunBinding {
 }
 
 impl RunBinding {
+    pub(crate) fn apply(&self, origin: &mut Value) {
+        origin["matterId"] = json!(self.matter_id);
+        origin["matterThreadConversationId"] = json!(self.matter_id);
+        origin["matterDispatchOperation"] = json!(self.operation_id);
+        origin["matterBriefRevision"] = json!(self.brief_revision);
+        origin["matterExecutionMode"] = json!(self.execution_mode);
+    }
+
     pub(crate) fn from_previous(origin: &Value, git: &Value) -> Option<Self> {
         let mode: ExecutionMode = parse(origin["matterExecutionMode"].clone()).ok()?;
         Some(Self {
@@ -363,27 +451,30 @@ impl MatterService {
             }
             Ok(intent.id)
         })?;
+        let binding = RunBinding {
+            matter_id: id.to_owned(),
+            operation_id: op.id.to_owned(),
+            brief_revision,
+            execution_mode: request.execution_mode.as_str(),
+            review_commit: request.review_commit.clone(),
+        };
         let effect = if let Some(session) = &request.session_id {
             supervisor
-                .message_session_full(crate::supervisor::MessageSessionRequest {
-                    workspace_id: op.scope,
-                    session_id: session,
-                    text: &request.instruction,
-                    intent: "followup",
-                    expected_epoch: request.expected_epoch,
-                    anchor_message_ids: state.current_input_anchors.clone(),
-                    worker_model_selection: Some(state.worker_model_selection.clone()),
-                    holds_lease: true,
-                })
+                .message_matter_session(
+                    crate::MessageSessionRequest {
+                        workspace_id: op.scope,
+                        session_id: session,
+                        text: &request.instruction,
+                        intent: "followup",
+                        expected_epoch: request.expected_epoch,
+                        anchor_message_ids: state.current_input_anchors.clone(),
+                        worker_model_selection: Some(state.worker_model_selection.clone()),
+                        holds_lease: true,
+                    },
+                    binding,
+                )
                 .map(|sent| sent.summary)
         } else {
-            let binding = RunBinding {
-                matter_id: id.to_owned(),
-                operation_id: op.id.to_owned(),
-                brief_revision,
-                execution_mode: request.execution_mode.as_str(),
-                review_commit: request.review_commit.clone(),
-            };
             let read_only = request.execution_mode != ExecutionMode::Write;
             let capabilities = if request.execution_mode == ExecutionMode::ReadOnlyResearch {
                 vec!["local.web.search".to_owned(), "local.web.fetch".to_owned()]

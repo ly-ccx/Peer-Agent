@@ -218,8 +218,8 @@ enum Status {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryRequest {
     pub summary: String,
-    pub session_id: String,
-    pub follow_up_epoch: u64,
+    pub session_id: Option<String>,
+    pub follow_up_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -306,6 +306,15 @@ impl Operation<'_> {
         body: &str,
         payload: Value,
     ) -> Result<Activity> {
+        let mut payload = payload;
+        if payload.is_object() {
+            if let Actor::MainBot(source) = self.actor {
+                payload["sourceRef"] = source.into();
+            }
+            if !self.memory_refs.is_empty() {
+                payload["memoryRefs"] = json!(self.memory_refs);
+            }
+        }
         let mut activity = Activity {
             activity_id: uuid::Uuid::new_v4().to_string(),
             seq: 0,
@@ -512,7 +521,7 @@ impl MatterService {
         let delivery_fact = input
             .delivery
             .as_ref()
-            .map(|request| execution::verified_delivery(supervisor, op.scope, request));
+            .map(|request| execution::verified_delivery(&self.home, supervisor, op.scope, request));
         self.mutate(
             &op,
             &json!([
@@ -609,12 +618,12 @@ impl MatterService {
                             return Err(MatterError::Rejected("DECISION_PENDING"));
                         }
                         Status::Delivered => {
-                            let fact = delivery_fact
-                                .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
                             if doc["needsYou"] == true || tx.has_unsettled_execution(id)? {
                                 return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
                             }
                             let request = input.delivery.as_ref().ok_or_else(invalid)?;
+                            let fact = delivery_fact
+                                .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
                             let delivery = execution::authorize_delivery(tx, &doc, request, fact)?;
                             doc["delivery"] = delivery.clone();
                             let activity = op.record(
@@ -630,12 +639,17 @@ impl MatterService {
                                 "emit_delivery_light_card",
                                 &delivery,
                             )?;
-                            tx.enqueue(
-                                id,
-                                &activity.activity_id,
-                                "memory_delivery_candidate",
-                                &delivery,
-                            )?;
+                            if delivery["evidenceRefs"]
+                                .as_array()
+                                .is_some_and(|refs| !refs.is_empty())
+                            {
+                                tx.enqueue(
+                                    id,
+                                    &activity.activity_id,
+                                    "memory_delivery_candidate",
+                                    &delivery,
+                                )?;
+                            }
                             last = Some(activity);
                         }
                         _ => {
@@ -824,6 +838,7 @@ impl MatterService {
                     return Err(MatterError::Rejected("MATTER_NOT_DELIVERED"));
                 }
                 let delivery = doc["delivery"].take();
+                doc["reopenedAt"] = json!(now());
                 doc["deliveryHistory"]
                     .as_array_mut()
                     .ok_or_else(invalid)?

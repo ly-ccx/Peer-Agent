@@ -295,6 +295,7 @@ fn conversation_role(meta: &Value) -> &str {
     match meta["role"].as_str() {
         Some("project_agent") => "project_agent",
         Some("work_session") => "work_session",
+        Some("matter_thread") => "matter_thread",
         _ => "default",
     }
 }

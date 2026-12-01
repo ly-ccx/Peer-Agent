@@ -135,6 +135,25 @@ impl SessionSupervisor {
         attachments: &[Value],
         answer: &super::parent_coordination::AnswerIdentity<'_>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
+        self.deliver_session_message_inner(req, parent, attachments, answer, None)
+    }
+
+    pub(crate) fn message_matter_session(
+        &self,
+        req: MessageSessionRequest<'_>,
+        matter: crate::matter::RunBinding,
+    ) -> Result<MessageSessionOutcome, ProjectError> {
+        self.deliver_session_message_inner(req, None, &[], &Default::default(), Some(matter))
+    }
+
+    fn deliver_session_message_inner(
+        &self,
+        req: MessageSessionRequest<'_>,
+        parent: Option<(&str, bool)>,
+        attachments: &[Value],
+        answer: &super::parent_coordination::AnswerIdentity<'_>,
+        matter: Option<crate::matter::RunBinding>,
+    ) -> Result<MessageSessionOutcome, ProjectError> {
         if !req.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -155,6 +174,15 @@ impl SessionSupervisor {
             self.find_plan_by_session(req.workspace_id, req.session_id)
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?
         };
+        let origin = &plan["delegationOrigin"];
+        if origin["matterId"].is_string()
+            && req.intent == "followup"
+            && matter
+                .as_ref()
+                .is_none_or(|binding| origin["matterId"] != binding.matter_id)
+        {
+            return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN"));
+        }
         if let Some(successor) = plan["delegationOrigin"]["supersededBy"].as_str() {
             return Err(ProjectError::new(
                 "session_superseded",
@@ -233,7 +261,7 @@ impl SessionSupervisor {
                 }
                 self.check_recovery_gates(&plan)?;
             }
-            return self.follow_up_finished_session(req, plan, &status, epoch, attachments);
+            return self.follow_up_finished_session(req, plan, &status, epoch, attachments, matter);
         }
         let is_waiting = matches!(status.as_str(), "waiting_user" | "waiting_agent");
         if req.intent == "answer" && !is_waiting {
@@ -306,6 +334,7 @@ impl SessionSupervisor {
         status: &str,
         epoch: u64,
         attachments: &[Value],
+        matter: Option<crate::matter::RunBinding>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         let at = now_iso();
         let text = req.text.trim();
@@ -352,6 +381,9 @@ impl SessionSupervisor {
             history.push(previous);
             history.drain(..history.len().saturating_sub(16));
             origin["followUpHistory"] = json!(history);
+            if let Some(binding) = &matter {
+                binding.apply(origin);
+            }
             origin["followUpEpoch"] = json!(next_epoch);
             origin["parentCoordinationMaxRounds"] =
                 json!(self.parent_question_round_limit(req.workspace_id));
@@ -444,7 +476,9 @@ impl SessionSupervisor {
             None,
             Some(attachments),
             None,
-            crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"]),
+            matter.or_else(|| {
+                crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"])
+            }),
         )?;
         self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
         Ok(outcome(

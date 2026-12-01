@@ -1515,7 +1515,8 @@ fn commit_natural_reply(
     if state.kind == "user" && (parsed.is_pure_quiet || text.is_empty()) {
         let has_work =
             !state.spawned_session_ids.is_empty() || !state.messaged_session_ids.is_empty();
-        if !has_work && state.published_interactive_refs.is_empty() {
+        let has_matter_change = !state.matter_changes.is_empty();
+        if !has_work && !has_matter_change && state.published_interactive_refs.is_empty() {
             return Ok(NaturalReplyOutcome::NeedsRepair(
                 "This is a direct user message; NO_REPLY is only allowed on background wake turns. Please answer the user directly.",
             ));
@@ -1528,11 +1529,13 @@ fn commit_natural_reply(
             .unwrap_or("");
         let is_zh = user_text.chars().any(|ch| matches!(ch, '㐀'..='鿿'));
         generated_receipt = true;
-        text = match (has_work, is_zh) {
-            (true, true) => "已安排后台处理，有结果我第一时间告诉你。",
-            (true, false) => "I’ve started working on this in the background and will share the result when it’s ready.",
-            (false, true) => "已为你整理好下方交互视图。",
-            (false, false) => "I’ve put together the interactive view below.",
+        text = match (has_work, has_matter_change, is_zh) {
+            (true, _, true) => "已安排后台处理，有结果我第一时间告诉你。",
+            (true, _, false) => "I’ve started working on this in the background and will share the result when it’s ready.",
+            (false, true, true) => "已更新任务书。",
+            (false, true, false) => "I’ve updated the Matter.",
+            (false, false, true) => "已为你整理好下方交互视图。",
+            (false, false, false) => "I’ve put together the interactive view below.",
         }.to_owned();
     }
     if text.is_empty() {
@@ -3217,8 +3220,10 @@ impl ProjectAgentRunner {
                 continuity_summary = Some(done.summary);
                 compaction_epoch = done.compaction_epoch;
                 if done.memory_free {
-                    memory_send.safe_prompt =
-                        build_context(continuity_summary.as_deref(), compaction_epoch, false).0;
+                    let (prompt, tail, _) =
+                        build_context(continuity_summary.as_deref(), compaction_epoch, false);
+                    memory_send.safe_prompt = prompt;
+                    memory_send.safe_dynamic = tail;
                 }
                 (system_prompt, memory_send.dynamic, fingerprints) =
                     build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
@@ -3351,12 +3356,13 @@ impl ProjectAgentRunner {
                             continuity_summary = Some(done.summary);
                             compaction_epoch = done.compaction_epoch;
                             if done.memory_free {
-                                memory_send.safe_prompt = build_context(
+                                let (prompt, tail, _) = build_context(
                                     continuity_summary.as_deref(),
                                     compaction_epoch,
                                     false,
-                                )
-                                .0;
+                                );
+                                memory_send.safe_prompt = prompt;
+                                memory_send.safe_dynamic = tail;
                             }
                             (system_prompt, memory_send.dynamic, fingerprints) =
                                 build_system_prompt(
@@ -4357,6 +4363,9 @@ impl ProjectAgentRunner {
         }
         if let Some(code) = usage_write_error {
             meta["usageSettlementError"] = json!(code);
+        }
+        if thread.is_some() && opts.kind == "wake" && outcome_label == "done" {
+            meta["matterWakeEventIds"] = json!(coordination_event_ids);
         }
         let mut agent_turn_msg = json!({
             "id": turn_id,
