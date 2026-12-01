@@ -9,7 +9,14 @@
   background: var(--ui-surface-inset);
 }
 
-.bot-work-primary { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.bot-work-primary {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  /* Keep task inspectors beneath the sibling work surface and its scrim. */
+  isolation: isolate;
+}
 .bot-work-panel-header-slot { display: flex; align-items: center; -webkit-app-region: no-drag; }
 .bot-work-panel-toggle { position: relative; }
 .bot-work-panel-toggle[aria-expanded="true"] { background: var(--ui-surface-hover); color: var(--graphite-base); }
