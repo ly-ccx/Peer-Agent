@@ -174,7 +174,7 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   await retry(page, bot, original.turnId);
   const expected = 'RC scripted reply: ' + STOP_INPUT;
   await thread(page).getByText(expected, { exact: true }).waitFor();
-  const rows = history(home, bot);
+  const rows = await until(() => history(home, bot), messages => messages.some(row => row.kind === 'agent_reply' && row.content === expected));
   const inputs = rows.filter(row => row.kind === 'user_input' && row.content === STOP_INPUT);
   const replies = rows.filter(row => row.kind === 'agent_reply' && row.content === expected);
   assert.equal(inputs.length, 1);
@@ -249,7 +249,7 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const completion = '项目说明已核对，找到 RC_FIXTURE_OK。';
   await submit(page, WORK_INPUT);
   await thread(page).getByText(completion, { exact: true }).waitFor({ timeout: 40_000 });
-  const parent = history(home, bot);
+  const parent = await until(() => history(home, bot), rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
   const inputs = parent.filter(row => row.kind === 'user_input' && row.content === WORK_INPUT);
   assert.equal(inputs.length, 1);
   const [input] = inputs;
