@@ -92,9 +92,9 @@ for (const sourceRole of ['user', 'assistant']) for (const existing of [false, t
   });
 }
 
-for (const action of ['quote', 'create-child']) for (const denied of ['unregistered', 'subframe', 'quick-chat', 'navigated-during-await']) {
+for (const action of ['quote', 'create-child']) for (const denied of ['unregistered', 'subframe', 'permission-drag-float', 'navigated-during-await']) {
   test(`IPC ${action}: rejects ${denied} before returning data or creating a child`, async (t) => {
-    const { invoke, parent, selection, event, sender, store, setAfterRuntime } = setup(t, denied === 'quick-chat' ? 'quick-chat' : 'main');
+    const { invoke, parent, selection, event, sender, store, setAfterRuntime } = setup(t, denied === 'permission-drag-float' ? 'permission-drag-float' : 'main');
     let e = event;
     if (denied === 'unregistered') e = { sender: {}, senderFrame: sender.mainFrame };
     if (denied === 'subframe') e = { ...event, senderFrame: { url: sender.mainFrame.url, parent: sender.mainFrame } };
@@ -102,7 +102,7 @@ for (const action of ['quote', 'create-child']) for (const denied of ['unregiste
     const message = {
       unregistered: 'IPC sender is not a registered application window',
       subframe: 'IPC call did not originate from the trusted top frame',
-      'quick-chat': 'IPC channel is not allowed for this window role',
+      'permission-drag-float': 'IPC channel is not allowed for this window role',
       'navigated-during-await': 'IPC call originated from an untrusted location',
     }[denied];
     await assert.rejects(invoke(action, { conversationId: parent.id, selection, requestId: 'bad' }, e), { name: 'DesktopIpcAuthorizationError', message });

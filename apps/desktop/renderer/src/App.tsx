@@ -14,8 +14,6 @@ import {
   CapabilitiesPanel,
   AutomationCenter,
   WorkbenchPanel,
-  QuickChatWindow,
-  QuickChatPopoverHost,
 } from './app/components/deferredPanels';
 import { Drawer } from './app/components/Drawer';
 import { ConversationResultView } from './app/components/ConversationResultView';
@@ -39,10 +37,7 @@ import { BrandStartupLoader } from './app/components/BrandStartupLoader';
 import { FullDiskAccessStartupGate } from './app/components/FullDiskAccessStartupGate';
 import { displayShortcut } from './app/components/ShortcutsPanel';
 import { useConfirm } from './app/components/ConfirmProvider';
-import {
-  navigateToQuickChatConversation,
-  shouldRefreshQuickChatConversationList,
-} from './app/state/quickChatSubmission';
+import { navigateToNotificationConversation } from './app/state/notificationConversationNavigation';
 import { CONVERSATION_LIST_PAGE_SIZE, useDesktopBootstrap } from './app/state/useDesktopBootstrap';
 import { ResourceFeedback } from './ui/resources/ResourceFeedback';
 import { ChatSurface } from './app/components/deferredPanels';
@@ -149,8 +144,6 @@ export function App() {
   const windowView = new URLSearchParams(window.location.search).get('window');
   if (windowView === 'browser-resource') return <NativeBrowserWindow />;
   if (windowView === 'resource') return <ResourceEditAppFrame><NativeResourceWindow /></ResourceEditAppFrame>;
-  if (windowView === 'quick-chat') return <QuickChatWindow />;
-  if (windowView === 'quick-chat-popover') return <QuickChatPopoverHost />;
 
   return <ResourceEditAppFrame><MainApp /></ResourceEditAppFrame>;
 }
@@ -488,14 +481,8 @@ function MainApp() {
     } catch {}
   }, []);
 
-  useEffect(() => clientApi.onQuickChatConversationCreated(({ workspacePath }) => {
-    if (shouldRefreshQuickChatConversationList(workspacePath, activeWorkspace)) {
-      void refreshConversations(workspacePath, conversationView);
-    }
-  }), [activeWorkspace, conversationView, refreshConversations]);
-
   useEffect(() => {
-    return clientApi.onQuickChatOpenConversation(({ conversationId, workspacePath, planId, messageId, source, workspaceId }) => {
+    return clientApi.onOpenConversationFromNotification(({ conversationId, workspacePath, planId, messageId, source, workspaceId }) => {
       if (source === 'project-agent-notification') {
         if (workspaceId) {
           botNotificationRequestRef.current += 1;
@@ -514,7 +501,7 @@ function MainApp() {
         return;
       }
       void (async () => {
-        await navigateToQuickChatConversation(
+        await navigateToNotificationConversation(
           { conversationId, workspacePath },
           {
             openChatPage: () => {

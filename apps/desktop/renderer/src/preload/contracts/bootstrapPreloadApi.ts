@@ -443,29 +443,6 @@ export interface ActiveStreamProjection {
   readonly originWorkspacePath?: string | null;
 }
 
-export type QuickChatPopoverKind = 'workspace' | 'model' | 'effort' | 'mode' | 'access';
-
-export interface QuickChatPopoverItem {
-  readonly value: string;
-  readonly label: string;
-  readonly detail?: string;
-  /** Optional menu group title (e.g. model provider name → submenu). */
-  readonly group?: string;
-}
-
-export interface QuickChatPopoverState {
-  readonly kind: QuickChatPopoverKind;
-  readonly items: readonly QuickChatPopoverItem[];
-  readonly selectedValue: string;
-}
-
-export interface QuickChatPopoverAnchorRect {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
 /** `settings.json` 的 `developer` 对象。缺省的 projectAgentMode 视为关闭。 */
 export interface DeveloperSettingsView {
   readonly projectAgentMode?: boolean;
@@ -1102,7 +1079,6 @@ export interface BootstrapPreloadApi {
   readonly projectAgentReadAccessPolicy: (params: import('@peer-agent/protocol').BotAccessPolicyReadRequest) => Promise<import('@peer-agent/protocol').BotAccessPolicyResult>;
   readonly projectAgentUpdateAccessPolicy: (params: import('@peer-agent/protocol').BotAccessPolicyUpdateRequest) => Promise<import('@peer-agent/protocol').BotAccessPolicyResult>;
   readonly projectAgentCreate: (params: { kind: 'bind' } | { kind: 'managed'; name: string }) => Promise<{ ok: boolean; code?: string; workspaceId?: string; path?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
-  readonly projectAgentUpdateModelSelection: (params: import('@peer-agent/protocol').BotModelSelectionUpdateRequest) => Promise<import('@peer-agent/protocol').BotModelSelectionUpdateResult>;
   readonly projectAgentUpdateProfile: (params: { workspaceId: string; displayName?: string; proactivity?: 'inherit' | 'quiet' | 'low' | 'standard' | 'high' | 'muted'; communicationStyle?: import('@peer-agent/protocol').BotProfileCommunicationStyle; regenerateAvatar?: boolean; avatarColor?: string; avatarParts?: import('@peer-agent/protocol').BotAvatarPartsPatch; chooseAvatar?: boolean; planApproval?: 'never' | 'writes' | 'always'; acceptancePolicy?: 'auto' | 'confirm'; autoHandoffOnPolicyAccept?: boolean; modelPolicy?: import('@peer-agent/protocol').ProjectModelPolicy | null; capabilityPolicy?: import('@peer-agent/protocol').BotCapabilityPolicy | null }) => Promise<{ ok: boolean; code?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
   readonly projectAgentRebindFolder: (params: { workspaceId: string; workspacePath?: string }) => Promise<{ ok: boolean; code?: string; workspaceId?: string; path?: string; previousPath?: string; pathExists?: boolean; unchanged?: boolean; profile?: import('@peer-agent/protocol').BotProfile }>;
   readonly projectAgentDelete: (params: { workspaceId: string; confirmManaged?: boolean }) => Promise<{ ok: boolean; code?: string }>;
@@ -1208,17 +1184,6 @@ export interface BootstrapPreloadApi {
     }[];
     activeWorkspace: string | null;
   }>;
-  readonly quickChatHide: () => Promise<{ ok: true }>;
-  readonly quickChatSetTaskCardVisible: (visible: boolean) => Promise<{ ok: boolean }>;
-  readonly quickChatSetContentHeight: (height: number) => Promise<{ ok: boolean; height: number }>;
-  readonly quickChatShowPopover: (payload: QuickChatPopoverState & { anchorRect: QuickChatPopoverAnchorRect }) => Promise<{ ok: boolean }>;
-  readonly quickChatHidePopover: () => Promise<{ ok: true }>;
-  readonly quickChatSelectPopoverValue: (value: string) => Promise<{ ok: boolean }>;
-  readonly quickChatSubmit: (params: { conversationId: string; workspacePath: string; openMainWindow: boolean; streamId: string }) => Promise<{ ok: true }>;
-  readonly onQuickChatShown: (listener: () => void) => () => void;
-  readonly onQuickChatPopoverState: (listener: (payload: QuickChatPopoverState) => void) => () => void;
-  readonly onQuickChatPopoverSelected: (listener: (payload: { kind: QuickChatPopoverKind; value: string }) => void) => () => void;
-  readonly onQuickChatPopoverClosed: (listener: () => void) => () => void;
   readonly workspaceEnsureDefault: () => Promise<{ id: string | null; path: string | null; name: string; created: boolean }>;
   readonly workspacePreviewDefault: () => Promise<{ path: string; name: string; exists: boolean }>;
   readonly workspaceAdd: () => Promise<{ id: string; path: string; name: string; existing: boolean } | null>;
@@ -1736,24 +1701,21 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly applyRemoteAccess: () => Promise<RemoteAccessIpcResult>;
   readonly onAppearanceChanged: (listener: (appearance: unknown) => void) => () => void;
   readonly getShortcutStatus: () => Promise<{
-    quickChat: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
     newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
     appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
   }>;
   readonly updateShortcut: (
-    action: 'quickChat' | 'newTask' | 'appshot',
+    action: 'newTask',
     accelerator: string,
   ) => Promise<{
     success?: boolean;
     error?: string | null;
-    quickChat: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
     newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
     appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
   }>;
-  readonly resetShortcut: (action?: 'quickChat' | 'newTask' | 'appshot') => Promise<{
+  readonly resetShortcut: (action: 'newTask') => Promise<{
     success?: boolean;
     error?: string | null;
-    quickChat: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
     newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
     appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
   }>;
@@ -1788,11 +1750,7 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly updaterOpenReleasePage: () => Promise<UpdaterStatus>;
   readonly updaterSetChannel: (preference: UpdateChannelPreference) => Promise<UpdaterStatus>;
   readonly onUpdaterEvent: (listener: (payload: UpdaterEvent) => void) => () => void;
-  readonly onQuickChatConversationCreated: (listener: (payload: {
-    conversationId: string;
-    workspacePath: string;
-  }) => void) => () => void;
-  readonly onQuickChatOpenConversation: (listener: (payload: {
+  readonly onOpenConversationFromNotification: (listener: (payload: {
     conversationId: string;
     workspacePath: string;
     planId?: string | null;

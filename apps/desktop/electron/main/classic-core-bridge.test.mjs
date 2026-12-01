@@ -1702,7 +1702,7 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
   try {
     await client.start();
 
-    // 1. updateProfile (displayName + avatarColor + modelSelection) & chooseAvatar + readAvatar
+    // 1. updateProfile (displayName + avatarColor) & chooseAvatar + readAvatar
     const updated = await appService.updateProfile({
       workspaceId,
       displayName: 'Stripe Guard Bot',
@@ -1718,15 +1718,6 @@ test('E2E: bot profile/avatar, access policy, markRead, approvals, history, and 
     assert.equal(updated.profile.autoHandoffOnPolicyAccept, true);
     assert.equal(updated.profile.planApproval, 'always');
     assert.equal(updated.profile.acceptancePolicy, 'confirm');
-
-    const modelUpdated = await appService.updateModelSelection({
-      workspaceId,
-      modelProviderId: 'anthropic:claude-sonnet-4-5',
-      reasoningEffort: 'high',
-    });
-    assert.equal(modelUpdated.ok, true);
-    assert.equal(modelUpdated.profile.modelPolicy.overrides.project_agent.modelProviderId, 'anthropic:claude-sonnet-4-5');
-    assert.equal(modelUpdated.profile.modelPolicy.overrides.project_agent.reasoningEffort, 'high');
 
     const imgUploaded = await appService.updateProfile({ workspaceId, chooseAvatar: true });
     assert.equal(imgUploaded.ok, true);

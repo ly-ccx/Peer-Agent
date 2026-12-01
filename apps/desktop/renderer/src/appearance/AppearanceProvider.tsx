@@ -113,7 +113,6 @@ export function AppearanceProvider({
     applyAppearance(settings, activeScheme);
   }, [activeScheme, settings]);
 
-  // Main window / settings may change appearance while Quick Chat is open.
   // Main process broadcasts `appearance:changed` to all windows.
   useEffect(() => {
     const api = typeof window !== 'undefined' ? window.peerAgent ?? window.peerResource ?? window.peerBrowserWindow : undefined;

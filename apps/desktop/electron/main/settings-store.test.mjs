@@ -93,6 +93,29 @@ test('merge ignores non-object payloads', () => {
   });
 });
 
+test('ignores retired Quick Chat settings on read and save without losing other shortcuts', () => {
+  const store = createSettingsStore({ settingsFile });
+  const legacy = {
+    schemaVersion: 3,
+    'quick-chat': { draft: 'historical' },
+    quickChat: { enabled: true },
+    shortcuts: { quickChat: 'CommandOrControl+Shift+N', 'quick-chat': 'Control+Shift+N', newTask: 'CommandOrControl+T' },
+    appshots: { enabled: false },
+  };
+  writeFileSync(settingsFile, JSON.stringify(legacy));
+  const read = store.getAll();
+  assert.equal(Object.hasOwn(read, 'quick-chat'), false);
+  assert.equal(Object.hasOwn(read, 'quickChat'), false);
+  assert.deepEqual(read.shortcuts, { newTask: 'CommandOrControl+T' });
+  assert.deepEqual(read.appshots, legacy.appshots);
+
+  const saved = store.merge({ shortcuts: { quickChat: 'Control+Shift+N' }, appMode: 'work' });
+  assert.deepEqual(saved.shortcuts, read.shortcuts);
+  assert.equal(saved.appMode, 'work');
+  assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), saved);
+  assert.deepEqual(store.getAll(), saved);
+});
+
 test('getAll tolerates corrupted file', () => {
   const store = createSettingsStore({ settingsFile });
   store.merge({ appMode: 'work' });

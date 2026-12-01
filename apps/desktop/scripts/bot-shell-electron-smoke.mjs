@@ -8,7 +8,7 @@ import { checkBotLifecycleGates } from './bot-lifecycle-gate-checks.mjs';
 import { checkBotAccessPolicy } from './bot-access-policy-checks.mjs';
 import { checkBotUserReceipt } from './bot-user-receipt-checks.mjs';
 import { checkBotAttention } from './bot-attention-checks.mjs';
-import { checkBotShellAccessibility } from './bot-shell-accessibility-checks.mjs';
+import { checkBotShellAccessibility, checkQuickChatShortcutSettingsAbsent } from './bot-shell-accessibility-checks.mjs';
 import { seedUiAutomation, seedClassicUiFixture, checkSharedUiConventions } from './shared-ui-convention-checks.mjs';
 import { checkBotShellDiagnostics } from './bot-shell-diagnostics-checks.mjs';
 import { checkBotShellUpdater } from './bot-shell-updater-checks.mjs';
@@ -34,8 +34,6 @@ import { checkBotComposerLayout } from './bot-composer-layout-checks.mjs';
 import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
 import { checkConversationTypography } from './bot-conversation-typography-checks.mjs';
 import { seedWorkBudgetMessages } from './work-budget-fixture.mjs';
-import { checkQuickChatBots } from './quick-chat-bot-checks.mjs';
-import { createQuickChatNativeController } from './quick-chat-native-fixture.mjs';
 import { createAttentionNativeController } from './bot-attention-native-fixture.mjs';
 import { FIRST_PARAGRAPH, SECOND_PARAGRAPH, STREAM_INPUT, startBotShellModelFixture } from './bot-shell-native-model-fixture.mjs';
 import { checkNativeBotInterruptedQueue, checkNativeBotRetry, checkNativeBotStop, checkNativeBotStreaming, checkNativeBotWork, checkNativeClassicImage } from './bot-shell-native-checks.mjs';
@@ -411,20 +409,14 @@ const entry = path.join(root, 'entry.mjs');
 const diagnosticsFile = path.join(root, 'exported-diagnostics.json');
 const updaterCommand = path.join(root, 'updater-command.json');
 const updaterReceipt = path.join(root, 'updater-receipt.json');
-const quickCommand = path.join(root, 'quick-command.json');
-const quickReceipt = path.join(root, 'quick-receipt.json');
 const attentionCommand = path.join(root, 'attention-command.json');
 const attentionReceipt = path.join(root, 'attention-receipt.json');
 writeFileSync(attentionCommand, JSON.stringify({ seq: 0 }));
 writeFileSync(attentionReceipt, JSON.stringify({ seq: 0 }));
-writeFileSync(quickCommand, JSON.stringify({ seq: 0 }));
-writeFileSync(quickReceipt, JSON.stringify({ seq: 0 }));
 writeFileSync(updaterCommand, JSON.stringify({ seq: 0 }));
 writeFileSync(updaterReceipt, JSON.stringify({ seq: 0 }));
-writeFileSync(entry, `import {app,dialog,BrowserWindow,Menu,ipcMain,screen} from 'electron';
+writeFileSync(entry, `import {app,dialog,BrowserWindow,ipcMain,screen} from 'electron';
 import {readFileSync,writeFileSync,renameSync} from 'node:fs';
-import {installQuickChatNativeFixture} from ${JSON.stringify(pathToFileURL(path.join(source, 'apps/desktop/scripts/quick-chat-native-fixture.mjs')).href)};
-installQuickChatNativeFixture({BrowserWindow,Menu,commandFile:${JSON.stringify(quickCommand)},receiptFile:${JSON.stringify(quickReceipt)}});
 import {installAttentionNativeFixture} from ${JSON.stringify(pathToFileURL(path.join(source, 'apps/desktop/scripts/bot-attention-native-fixture.mjs')).href)};
 installAttentionNativeFixture({BrowserWindow,commandFile:${JSON.stringify(attentionCommand)},receiptFile:${JSON.stringify(attentionReceipt)}});
 import {startMainThreadProbe} from ${JSON.stringify(pathToFileURL(path.join(source, 'apps/desktop/scripts/lab-main-thread-probe.mjs')).href)};
@@ -560,24 +552,36 @@ const until = async (read, predicate, timeout = 30000) => {
   }
   throw Error(`Shell acceptance timed out: ${String(read).slice(0, 220)}`);
 };
-const quickNative = createQuickChatNativeController({ commandFile: quickCommand, receiptFile: quickReceipt, until });
-const checkQuickChatModel = async quick => {
-  const text = 'RC_QUICK_INPUT';
-  await quick.getByLabel('快速会话内容', { exact: true }).fill(text);
-  await quick.getByRole('button', { name: '发送', exact: true }).click();
-  await page.locator('.bot-thread').getByText('RC scripted reply: ' + text, { exact: true }).waitFor();
-  const execution = model.requests.find(request => request.scenario === text);
-  assert.ok(execution, 'Quick Chat input must reach the actual model wire');
-  assert.equal(execution.model, botModelFixtures[1].model);
-  assert.equal(execution.effort, botModelFixtures[1].reasoningEffortLevels.at(-1));
-  const canonical = readFileSync(path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl'), 'utf8')
-    .trim().split('\n').map(line => JSON.parse(line));
-  const inputs = canonical.filter(row => row.kind === 'user_input' && row.content === text);
-  assert.equal(inputs.length, 1);
-  assert.equal(inputs[0].surface, 'quick_chat');
-  report.quickChatBots.sentSelection = true;
-  report.checks.push('real Quick Chat window lists bots and submits one canonical quick_chat input');
-};
+async function checkRetiredQuickChat({ openShortcutSettings = false } = {}) {
+  const shortcuts = await app.evaluate(({ globalShortcut }) => [
+    globalShortcut.isRegistered('CommandOrControl+Shift+N'),
+    globalShortcut.isRegistered('Control+Shift+N'),
+  ]);
+  assert.deepEqual(shortcuts, [false, false], 'the former global accelerator is released');
+
+  const intercepted = await page.evaluate(() => {
+    const target = document.activeElement ?? document.body;
+    return [{ metaKey: true }, { ctrlKey: true }].some(modifiers =>
+      !target.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'N', shiftKey: true, bubbles: true, cancelable: true, ...modifiers,
+      })));
+  });
+  assert.equal(intercepted, false, 'the renderer leaves the former accelerator available');
+  assert.equal(app.windows().some(window =>
+    ['quick-chat', 'quick-chat-popover'].includes(new URL(window.url()).searchParams.get('window'))), false);
+  report.quickChatRetirement = {
+    ...report.quickChatRetirement,
+    globalAcceleratorReleased: true,
+    rendererAcceleratorReleased: true,
+    windowsAbsent: true,
+  };
+  if (openShortcutSettings) {
+    await page.locator('.bot-app-menu-button').click();
+    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await checkQuickChatShortcutSettingsAbsent({ page, report });
+  }
+  report.checks.push('former Quick Chat accelerator is released and no floating window is created');
+}
 const attentionNative = createAttentionNativeController({ commandFile: attentionCommand, receiptFile: attentionReceipt, until });
 const checkTypography = async () => {
   const initial = JSON.parse(readFileSync(workCommand, 'utf8'));
@@ -717,12 +721,8 @@ const fullSuites = [
     assert.equal(report.metrics.visibleReceived.pass, true, 'visible receipt p50 must stay below 300ms');
     report.checks.push('five real UI sends, visible durable Received under budget, scripted replies');
   }},
-  { id: 'quick-chat', run: async () => {
-    const quick = await until(() => app.windows().find(window => new URL(window.url()).searchParams.get('window') === 'quick-chat'), Boolean);
-    await quickNative('open');
-    await checkQuickChatBots({ app, quick, native: quickNative, fixture, until, report, captureDirectory: root,
-      failNext: args.includes('--effort-stability') ? () => writeFileSync(effortCommand, JSON.stringify({ failNext: true })) : null });
-    await checkQuickChatModel(quick);
+  { id: 'quick-chat-retirement', run: async () => {
+    await checkRetiredQuickChat();
   }},
   { id: 'archive-paging', run: async () => {
     await page.bringToFront();
@@ -844,7 +844,7 @@ const fullSuites = [
     await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
     assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots);
     report.checks.push('bot shell returns with all persisted identities');
-    if (args.includes('--accessibility')) await checkBotShellAccessibility({ page, app, quickNative, until, report,
+    if (args.includes('--accessibility')) await checkBotShellAccessibility({ page, app, until, report,
       captureDirectory: root, fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
   }},
   { id: 'user-receipt', enabled: args.includes('--work-surfaces'), run: async () => {
@@ -967,12 +967,7 @@ try {
     await checkSurfaceMotion({ page, fixture, until, report, captureDirectory: root,
       failNext: () => writeFileSync(effortCommand, JSON.stringify({ failNext: true })) });
   } else if (focusedQuickChat) {
-    await selectBotByName(page, path.basename(fixture.bots[0].path));
-    await quickNative('open');
-    const quick = await until(() => app.windows().find(window => new URL(window.url()).searchParams.get('window') === 'quick-chat'), Boolean);
-    await checkQuickChatBots({ app, quick, native: quickNative, fixture, until, report, captureDirectory: root,
-      failNext: args.includes('--effort-stability') ? () => writeFileSync(effortCommand, JSON.stringify({ failNext: true })) : null });
-    await checkQuickChatModel(quick);
+    await checkRetiredQuickChat({ openShortcutSettings: true });
   } else if (args.includes('--window-material-only') || args.includes('--flat-window-material-only')) {
     // Exercise the non-vibrancy layout on macOS without claiming native Linux coverage.
     if (args.includes('--flat-window-material-only')) await page.evaluate(() => { document.documentElement.dataset.vibrancy = 'false'; });

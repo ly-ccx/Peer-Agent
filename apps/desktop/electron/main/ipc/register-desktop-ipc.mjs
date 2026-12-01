@@ -11,7 +11,6 @@ export function createDesktopIpcRegistrations({
   about,
   appshot,
   shortcuts,
-  quickChat,
   bootstrap,
   updater,
 } = {}) {
@@ -25,20 +24,6 @@ export function createDesktopIpcRegistrations({
   const getShortcutStatus = assertFunction(shortcuts?.status, 'shortcuts.status');
   const updateShortcut = assertFunction(shortcuts?.update, 'shortcuts.update');
   const resetShortcut = assertFunction(shortcuts?.reset, 'shortcuts.reset');
-
-  const hideQuickChat = assertFunction(quickChat?.hide, 'quickChat.hide');
-  const showQuickChatPopover = assertFunction(quickChat?.showPopover, 'quickChat.showPopover');
-  const setQuickChatTaskCardVisible = assertFunction(
-    quickChat?.setTaskCardVisible,
-    'quickChat.setTaskCardVisible',
-  );
-  const setQuickChatContentHeight = assertFunction(
-    quickChat?.setContentHeight,
-    'quickChat.setContentHeight',
-  );
-  const hideQuickChatPopover = assertFunction(quickChat?.hidePopover, 'quickChat.hidePopover');
-  const selectQuickChatPopover = assertFunction(quickChat?.selectPopover, 'quickChat.selectPopover');
-  const submitQuickChat = assertFunction(quickChat?.submit, 'quickChat.submit');
 
   const getBootstrap = assertFunction(bootstrap?.getBootstrap, 'bootstrap.getBootstrap');
   const getSession = assertFunction(bootstrap?.getSession, 'bootstrap.getSession');
@@ -71,36 +56,9 @@ export function createDesktopIpcRegistrations({
     }),
     owner('shortcuts-ipc', (ipc) => {
       ipc.handle('shortcuts:status', () => getShortcutStatus());
-      ipc.handle('shortcuts:update', (_event, actionOrAccelerator, accelerator) =>
-        updateShortcut(actionOrAccelerator, accelerator));
+      ipc.handle('shortcuts:update', (_event, action, accelerator) =>
+        updateShortcut(action, accelerator));
       ipc.handle('shortcuts:reset', (_event, action) => resetShortcut(action));
-    }),
-    owner('quick-chat-ipc', (ipc) => {
-      ipc.handle('quick-chat:hide', () => {
-        hideQuickChat();
-        return { ok: true };
-      });
-      ipc.handle('quick-chat:set-task-card-visible', (_event, payload = {}) => ({
-        ok: setQuickChatTaskCardVisible(payload.visible === true),
-      }));
-      ipc.handle('quick-chat:set-content-height', (_event, payload = {}) =>
-        setQuickChatContentHeight(payload?.height));
-      ipc.handle('quick-chat:submit', (_event, payload = {}) => {
-        submitQuickChat(payload);
-        return { ok: true };
-      });
-    }),
-    owner('quick-chat-popover-ipc', (ipc) => {
-      ipc.handle('quick-chat-popover:show', (_event, payload = {}) => ({
-        ok: showQuickChatPopover(payload),
-      }));
-      ipc.handle('quick-chat-popover:hide', () => {
-        hideQuickChatPopover();
-        return { ok: true };
-      });
-      ipc.handle('quick-chat-popover:select', (_event, value) => ({
-        ok: selectQuickChatPopover(value),
-      }));
     }),
     owner('bootstrap-ipc', (ipc) => {
       ipc.handle('bootstrap:get', () => getBootstrap());

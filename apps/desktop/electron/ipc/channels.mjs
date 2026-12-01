@@ -5,40 +5,7 @@
 const MAIN_WINDOW_ONLY = Object.freeze(['main']);
 const ALL_APP_WINDOW_ROLES = Object.freeze([
   'main',
-  'quick-chat',
-  'quick-chat-popover',
   'permission-drag-float',
-]);
-const QUICK_CHAT_CHANNELS = new Set([
-  'project-agent:get',
-  'project-agent:update-model-selection',
-  'project-agent:list',
-  'project-agent:submit-input',
-  'project-agent:read-input-draft',
-  'project-agent:write-input-draft',
-  'chat:send',
-  'chat:start-task',
-  'conversations:append-message',
-  'conversations:create',
-  'conversations:update-mode',
-  'conversations:update-fast-mode',
-  'conversations:update-preferred-execution-isolation',
-  'conversations:update-model-effort',
-  'llm:list',
-  'quick-chat-popover:hide',
-  'quick-chat-popover:show',
-  'quick-chat:hide',
-  'quick-chat:set-content-height',
-  'quick-chat:submit',
-  'settings:get-sync',
-  'settings:update',
-  'workspace:list',
-  'workspace:set-active',
-]);
-const QUICK_CHAT_POPOVER_CHANNELS = new Set([
-  'quick-chat-popover:hide',
-  'quick-chat-popover:select',
-  'settings:get-sync',
 ]);
 
 function allowedWindowRolesFor(channel, rendererToMain) {
@@ -56,8 +23,6 @@ function allowedWindowRolesFor(channel, rendererToMain) {
   ) {
     roles.push('permission-drag-float');
   }
-  if (QUICK_CHAT_CHANNELS.has(channel)) roles.push('quick-chat');
-  if (QUICK_CHAT_POPOVER_CHANNELS.has(channel)) roles.push('quick-chat-popover');
   return roles.length === 1 ? MAIN_WINDOW_ONLY : Object.freeze(roles);
 }
 
@@ -342,7 +307,6 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:submit-input',
   'project-agent:read-input-draft',
   'project-agent:write-input-draft',
-  'project-agent:update-model-selection',
   'project-agent:update-profile',
   'project-objectives:list',
   'project-objectives:update',
@@ -362,13 +326,6 @@ const INVOKE_CHANNELS = Object.freeze([
   'prompt-context-epochs:list',
   'prompt-snapshots:get',
   'prompt-snapshots:list',
-  'quick-chat-popover:hide',
-  'quick-chat-popover:select',
-  'quick-chat-popover:show',
-  'quick-chat:hide',
-  'quick-chat:set-content-height',
-  'quick-chat:set-task-card-visible',
-  'quick-chat:submit',
   'runtime-projection:get',
   'remote-access:apply',
   'remote-access:status',
@@ -491,12 +448,8 @@ const EVENT_CHANNELS = Object.freeze([
   'project-agent:obligation-grants',
   'project-agent:conversation-changed',
   'project-agent:activity',
-  'quick-chat-popover:state',
-  'quick-chat:conversation-created',
+  // Task and Bot notifications still route here. Keep the existing wire name.
   'quick-chat:open-conversation',
-  'quick-chat:popover-closed',
-  'quick-chat:popover-selected',
-  'quick-chat:shown',
   'runtime:event',
   'tray:more',
   'tray:new-chat',

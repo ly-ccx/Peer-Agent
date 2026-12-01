@@ -780,7 +780,6 @@ function assertDesktopMainCompositionRootIsGoverned() {
     "name: 'first-main-window'",
     'unsubscribeRuntimeEvents',
     "nativeTheme.removeListener('updated'",
-    'quickChatWindowController.destroy()',
     'closeMcpOAuthCallback',
   ]) {
     if (!main.includes(required)) {
