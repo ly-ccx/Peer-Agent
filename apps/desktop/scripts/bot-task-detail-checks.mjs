@@ -1,4 +1,4 @@
-import { legacySessionEntry, openTaskInspector, taskEntry } from './bot-work-panel-checks.mjs';
+import { legacySessionEntry, openTaskInspector, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -139,6 +139,24 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   assert.equal(await scene.getAttribute('role'), null, 'the worker conversation is part of the nonmodal workspace');
   assert.equal(await scene.evaluate(node => Boolean(node.closest('.bot-task-workspace')) && !node.closest('.bot-drawer-dock')), true);
   await page.setViewportSize({ width: 760, height: 900 });
+  await inspector.and(page.locator('.is-overlay')).waitFor();
+  const workToggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+  const overlay = page.locator('.bot-work-panel[data-work-panel-wide="false"]');
+  await overlay.waitFor({ state: 'attached' });
+  await workToggle.press('Enter');
+  await waitForWorkPanelMotion(page);
+  const overlayClose = overlay.locator('.matter-icon-button');
+  const layering = await overlayClose.evaluate(button => {
+    const { left, top, width, height } = button.getBoundingClientRect();
+    const layers = document.elementsFromPoint(left + width / 2, top + height / 2);
+    return { inspectorUnderButton: layers.some(node => node.closest('.bot-task-inspector')),
+      buttonOnTop: button.contains(layers[0]) };
+  });
+  assert.deepEqual(layering, { inspectorUnderButton: true, buttonOnTop: true });
+  await overlayClose.click();
+  assert.equal(await workToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await inspector.isVisible(), true);
+  report.workPanelInspectorLayering = layering;
   await inspector.locator('.bot-inspector-head button').focus(); await page.keyboard.press('Escape');
   await inspector.waitFor({ state: 'hidden' });
   assert.equal(await scene.evaluate((node, previous) => node === previous && node.isConnected, sceneIdentity), true,
