@@ -22,17 +22,16 @@ const plan: WorkingPlanView = {
 };
 
 function component(motionAllowed = true) {
-  let state: boolean[] = [];
-  let index = 0;
+  let disclosure = 'closed';
   const jsx = (type: unknown, props: unknown) => typeof type === 'function' ? type(props) : { type, props };
   const imports: Record<string, unknown> = {
     react: {
       useEffect() {},
+      useLayoutEffect() {},
       useRef: (current: unknown) => ({ current }),
       useId: () => 'working-plan-details',
       useState() {
-        const id = index++;
-        return [state[id] ?? false, (value: boolean) => { state[id] = value; }];
+        return [disclosure, (value: string) => { disclosure = value; }];
       },
     },
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
@@ -45,7 +44,6 @@ function component(motionAllowed = true) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText, { exports, require: (id: string) => imports[id] });
   return (props: Partial<Parameters<typeof exports.TaskWorkingPlanStrip>[0]> = {}) => {
-    index = 0;
     return exports.TaskWorkingPlanStrip({ executionState: 'running', isZh: false, workingPlan: plan, ...props });
   };
 }
@@ -56,7 +54,7 @@ function nodes(tree: any, type: string): any[] {
   return [...(tree.type === type ? [tree] : []), ...nodes(tree.props?.children, type)];
 }
 
-test('native disclosure keeps one trigger and removes the repeated current title when expanded', () => {
+test('native disclosure replaces the pill with the plan and an accessible header close button', () => {
   const render = component();
   const collapsed = render();
   const [toggle] = nodes(collapsed, 'button');
@@ -64,16 +62,21 @@ test('native disclosure keeps one trigger and removes the repeated current title
   assert.equal(toggle.props.type, 'button');
   assert.equal(toggle.props['aria-expanded'], false);
   assert.equal(toggle.props['aria-controls'], region.props.id);
+  assert.equal(toggle.props.inert, false);
   assert.equal(region.props.inert, true);
   assert.match(JSON.stringify(toggle), /Verify the output/);
 
   toggle.props.onClick();
   const expanded = render();
-  const [opened] = nodes(expanded, 'button');
+  const [opened, close] = nodes(expanded, 'button');
   assert.equal(opened.props['aria-expanded'], true);
-  assert.equal(opened.props['aria-label'], 'Collapse working plan');
+  assert.equal(opened.props.inert, true);
+  assert.equal(close.props['aria-label'], 'Collapse working plan');
+  assert.equal(close.props.type, 'button');
   assert.equal(nodes(expanded, 'div').find(node => node.props.id === region.props.id).props.inert, false);
-  assert.equal(JSON.stringify(expanded).match(/Verify the output/g)?.length, 1);
+  assert.equal(nodes(expanded, 'div').find(node => node.props.className === 'bot-working-plan-head')
+    .props.children.at(-1), close);
+  assert.equal(nodes(expanded, 'li').filter(node => JSON.stringify(node).includes('Verify the output')).length, 1);
   assert.equal(nodes(expanded, 'div').find(node => node.props.role === 'progressbar').props['aria-valuenow'], 1);
   const [completed, active, pending, blocked] = nodes(expanded, 'li');
   assert.equal(completed.props['data-status'], 'completed');
@@ -83,7 +86,7 @@ test('native disclosure keeps one trigger and removes the repeated current title
   assert.match(JSON.stringify(blocked), /Blocked.*Waiting for a maintainer/);
   assert.match(JSON.stringify(expanded), /Keep the workspace read-only/);
 
-  opened.props.onClick();
+  close.props.onClick();
   assert.equal(nodes(render(), 'button')[0].props['aria-expanded'], false);
 });
 

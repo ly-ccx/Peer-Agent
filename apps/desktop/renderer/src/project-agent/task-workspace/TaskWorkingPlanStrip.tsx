@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { WorkingPlanStepStatus, WorkingPlanView } from '@peer-agent/protocol';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { PeerIcon, type PeerIconName } from '../../ui/icons';
@@ -35,14 +35,15 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
   readonly isZh: boolean;
   readonly executionState: PlanExecutionState;
 }) {
-  const [hovered, setHovered] = useState(false);
-  const [pinned, setPinned] = useState(false);
+  const [disclosure, setDisclosure] = useState<'closed' | 'preview' | 'pinned'>('closed');
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const root = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const detailsId = useId();
   const motionAllowed = useMotionAllowed();
-  const expanded = hovered || pinned;
+  const expanded = disclosure !== 'closed';
 
   function endHover() {
     if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
@@ -53,25 +54,27 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
     if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
   }, []);
 
+  useLayoutEffect(() => {
+    if (disclosure === 'pinned') closeButton.current?.focus({ preventScroll: true });
+    if (disclosure === 'closed' && restoreFocus.current) {
+      restoreFocus.current = false;
+      trigger.current?.focus({ preventScroll: true });
+    }
+  }, [disclosure]);
+
   useEffect(() => {
     const element = root.current;
     if (!element || !expanded) return;
     const document = element.ownerDocument;
-    function dismiss() {
-      setPinned(false);
-      setHovered(false);
-    }
     const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !element.contains(event.target)) dismiss();
+      if (event.target instanceof Node && !element.contains(event.target)) setDisclosure('closed');
     };
-    function onKeyDown(event: KeyboardEvent) {
+    const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (element?.contains(document.activeElement)) {
-        event.preventDefault();
-        trigger.current?.focus({ preventScroll: true });
-      }
-      dismiss();
-    }
+      restoreFocus.current = element.contains(document.activeElement);
+      if (restoreFocus.current) event.preventDefault();
+      setDisclosure('closed');
+    };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
@@ -108,43 +111,43 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
     <section ref={root} className="bot-working-plan" aria-label={planLabel}
       onPointerLeave={event => {
         endHover();
-        const focus = event.currentTarget.ownerDocument.activeElement;
-        if (!event.currentTarget.contains(focus) || focus === trigger.current) setHovered(false);
+        if (disclosure === 'preview' && !event.currentTarget.contains(event.currentTarget.ownerDocument.activeElement)) {
+          setDisclosure('closed');
+        }
       }}
       onBlur={event => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
           endHover();
-          setHovered(false);
-          setPinned(false);
+          setDisclosure('closed');
         }
       }}
     >
       <button ref={trigger}
         className="bot-working-plan-strip"
         type="button"
-        aria-label={isZh ? (expanded ? '收起执行计划' : '展开执行计划') : (expanded ? 'Collapse working plan' : 'Expand working plan')}
+        aria-label={isZh ? '展开执行计划' : 'Expand working plan'}
         aria-expanded={expanded}
         aria-controls={detailsId}
-        aria-describedby={expanded ? undefined : `${detailsId}-preview ${detailsId}-count`}
+        aria-describedby={`${detailsId}-preview ${detailsId}-count`}
+        inert={expanded}
         onPointerEnter={event => {
           if (event.pointerType !== 'mouse' || expanded) return;
           hoverTimer.current = setTimeout(() => {
             hoverTimer.current = null;
-            setHovered(true);
+            const button = trigger.current;
+            if (button && button.ownerDocument.activeElement !== button) setDisclosure('preview');
           }, 120);
         }}
+        onPointerLeave={endHover}
         onClick={() => {
           endHover();
-          setHovered(false);
-          setPinned(!pinned);
+          setDisclosure('pinned');
         }}
       >
-        {!expanded ? <PlanIndicator status={status} animate={motionAllowed} /> : null}
-        <span id={`${detailsId}-preview`} className="bot-working-plan-preview" title={expanded ? undefined : preview}>
-          {expanded ? planLabel : preview}
-        </span>
-        {!expanded ? <span id={`${detailsId}-count`} className="bot-working-plan-count" aria-label={progressLabel}>{completed}/{total}</span> : null}
-        <PeerIcon name="chevronUp" className="bot-working-plan-chevron" size={14} />
+        <PlanIndicator status={status} animate={!expanded && motionAllowed} />
+        <span id={`${detailsId}-preview`} className="bot-working-plan-preview" title={preview}>{preview}</span>
+        <span id={`${detailsId}-count`} className="bot-working-plan-count" aria-label={progressLabel}>{completed}/{total}</span>
+        <PeerIcon name="chevronUp" className="bot-working-plan-chevron" size={12} />
       </button>
       <div id={detailsId} className="bot-working-plan-details" role="region" inert={!expanded}
         aria-hidden={!expanded} aria-label={isZh ? '计划步骤' : 'Plan steps'} data-open={expanded}>
@@ -152,6 +155,17 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
           <PlanIndicator status={status} animate={expanded && motionAllowed} />
           <span className="bot-working-plan-count" aria-hidden="true">{completed}/{total}</span>
           <span>{statuses[status]}</span>
+          <button ref={closeButton}
+            className="bot-working-plan-close"
+            type="button"
+            aria-label={isZh ? '收起执行计划' : 'Collapse working plan'}
+            onClick={() => {
+              restoreFocus.current = true;
+              setDisclosure('closed');
+            }}
+          >
+            <PeerIcon name="chevronDown" size={14} />
+          </button>
         </div>
         <div className="bot-working-plan-track" role="progressbar" aria-label={planLabel}
           aria-valuemin={0} aria-valuemax={total} aria-valuenow={completed} aria-valuetext={progressLabel}>

@@ -2,6 +2,7 @@
   position: relative;
   display: grid;
   justify-items: center;
+  min-height: var(--space-8);
   min-width: 0;
   margin-block-end: var(--space-2);
   color: var(--graphite-base);
@@ -14,10 +15,11 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  width: min(90%, 36rem);
+  width: fit-content;
+  max-width: min(520px, calc(100% - 2 * var(--space-3)));
   min-width: 0;
   min-height: var(--space-8);
-  padding: var(--space-1) var(--space-3);
+  padding: 6px var(--space-3) 6px 10px;
   border: 1px solid var(--ui-border-subtle);
   border-radius: var(--ui-radius-pill);
   background: var(--ui-surface-elevated);
@@ -26,13 +28,24 @@
   font: inherit;
   text-align: start;
   cursor: pointer;
+  transition: opacity var(--za-motion-fast) var(--za-ease-standard);
 }
 
-.bot-working-plan-strip:is(:hover, [aria-expanded="true"]) {
+.bot-working-plan-strip:hover {
   background: var(--ui-surface-hover);
 }
 
+.bot-working-plan-strip[aria-expanded="true"] {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity var(--za-motion-fast) var(--za-ease-standard),
+    visibility 0s linear var(--za-motion-fast);
+}
+
 .bot-working-plan-strip:focus-visible,
+.bot-working-plan-close:focus-visible,
 .bot-working-plan-scroll:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: calc(-1 * var(--ui-focus-width));
@@ -49,11 +62,6 @@
 .bot-working-plan-chevron {
   flex: none;
   color: var(--graphite-soft);
-  transition: transform var(--za-motion-medium) var(--za-ease-standard);
-}
-
-.bot-working-plan-strip[aria-expanded="true"] .bot-working-plan-chevron {
-  transform: rotate(180deg);
 }
 
 .bot-working-plan-count {
@@ -64,10 +72,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+.bot-working-plan-strip > .bot-working-plan-count {
+  margin-inline-start: var(--space-1);
+}
+
 .bot-working-plan-details {
   position: absolute;
   inset-inline: 0;
-  inset-block-end: calc(100% + var(--space-2));
+  inset-block-end: 0;
   display: grid;
   border: 1px solid var(--ui-border-subtle);
   border-radius: var(--ui-radius-panel);
@@ -92,21 +104,27 @@
   transition-delay: 0s;
 }
 
-/* Keep hover ownership while crossing the gap from pill to panel. */
-.bot-working-plan-details::after {
-  content: '';
-  position: absolute;
-  inset-inline: 0;
-  inset-block-start: 100%;
-  block-size: calc(var(--space-2) + 2px);
-}
-
 .bot-working-plan-head {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-1) var(--space-3);
   font-weight: 500;
+}
+
+.bot-working-plan-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--space-6);
+  height: var(--space-6);
+  margin-inline-start: auto;
+  border-radius: var(--ui-radius-control-compact);
+  color: var(--graphite-soft);
+}
+
+.bot-working-plan-close:hover {
+  background: var(--ui-surface-hover);
 }
 
 .bot-working-plan-track {

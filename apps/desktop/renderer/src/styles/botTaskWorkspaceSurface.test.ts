@@ -40,8 +40,14 @@ test('standalone chat and its composer backing keep the shared chrome canvas', (
 test('the floating plan leaves composer layout fixed and bounds its scrollable details', () => {
   const planCss = readFileSync(new URL('../project-agent/styles/task-working-plan-strip.css', import.meta.url), 'utf8');
   assert.doesNotMatch(workspaceCss, /\.bot-task-strip/);
-  assert.match(ruleBody(planCss, '.bot-working-plan-strip'), /border-radius: var\(--ui-radius-pill\)/);
-  assert.match(ruleBody(planCss, '.bot-working-plan-details'), /position: absolute;[^}]+inset-block-end: calc\(100%/);
+  const pill = ruleBody(planCss, '.bot-working-plan-strip');
+  assert.match(pill, /width: fit-content;/);
+  assert.match(pill, /max-width: min\(520px,/);
+  assert.match(pill, /border-radius: var\(--ui-radius-pill\)/);
+  assert.match(pill, /transition: opacity[^,;]+;/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-strip[aria-expanded="true"]'),
+    /opacity: 0;[^}]+pointer-events: none;[^}]+visibility: hidden;/);
+  assert.match(ruleBody(planCss, '.bot-working-plan-details'), /position: absolute;[^}]+inset-block-end: 0;/);
   assert.match(ruleBody(planCss, '.bot-working-plan-scroll'), /max-height: min\(240px, 34vh\)[^}]+overflow: auto/);
   assert.match(ruleBody(planCss, '.bot-working-plan-note'), /text-overflow: ellipsis;[^}]+white-space: nowrap/);
   assert.match(ruleBody(planCss, '.bot-working-plan-steps > li[data-status="in_progress"] .bot-working-plan-note'), /-webkit-line-clamp: 2/);
