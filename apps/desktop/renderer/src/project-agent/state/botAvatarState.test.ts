@@ -15,9 +15,10 @@ test('头像表情按真实代理状态与需要用户处理投影', () => {
 });
 
 test('historical identities stay still; only explicitly active non-idle identities may animate', () => {
-  for (const mood of ['idle', 'working', 'thinking', 'waiting_provider', 'needs_you', 'error', 'reply'] as BotAvatarMood[]) {
+  for (const mood of ['idle', 'working', 'thinking', 'waiting_provider', 'needs_you', 'error', 'reply', 'sleeping', 'paused'] as BotAvatarMood[]) {
     assert.equal(botAvatarMotion(mood), false);
     assert.equal(botAvatarMotion(mood, false), false);
-    assert.equal(botAvatarMotion(mood, true), !['idle', 'error'].includes(mood));
+    assert.equal(botAvatarMotion(mood, true), ['working', 'thinking'].includes(mood));
+    assert.equal(botAvatarMotion(mood, true, true), ['thinking', 'waiting_provider'].includes(mood));
   }
 });

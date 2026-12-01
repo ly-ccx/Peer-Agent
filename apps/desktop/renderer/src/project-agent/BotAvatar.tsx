@@ -1,18 +1,12 @@
-import { motionAllowed } from '../app/state/motionEnvironment';
-import type { BotAvatar as BotAvatarModel, BotAvatarHead, BotAvatarNeck } from '@peer-agent/protocol';
-import { useEffect, useId, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
+import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { clientApi } from '../clientApi';
-import {
-  botAvatarDisplayColor,
-  resolveCatAvatarConfig,
-  type CatCoatSpec,
-  type CatPalette,
-} from './botCatParts';
+import { CAT_INK, resolveCatAvatarConfig, type CatCoat } from './botCatParts';
 import { ExecutorIcon, type ExecutorKind } from './ExecutorIcon';
 import { useAvatarMotion } from './state/useAvatarMotion';
-import { botAvatarMotion, type BotAvatarMood } from './state/botAvatarState';
+import { botAvatarExpression, botAvatarMotion, type BotAvatarMood } from './state/botAvatarState';
 
-export { botAvatarDisplayColor };
+export { botAvatarDisplayColor } from './botCatParts';
 
 export interface BotAvatarProps {
   readonly avatar: BotAvatarModel;
@@ -20,244 +14,8 @@ export interface BotAvatarProps {
   readonly workspaceId: string;
   readonly mood?: BotAvatarMood;
   readonly animate?: boolean;
-  readonly interactive?: boolean;
   readonly executorKind?: ExecutorKind;
   readonly showExecutorBadge?: boolean;
-}
-
-const CAT_HEAD_PATH =
-  'M15.8 31.4 C15.0 25.4 16.4 18.6 19.3 18.2 C22.2 17.8 25.4 21.6 27.2 23.6 C30.0 23.0 34.2 23.0 37.0 23.6 C38.8 21.6 42.0 17.8 44.9 18.2 C47.8 18.6 49.0 25.4 48.2 31.4 C49.4 33.8 49.8 36.4 49.4 39.2 C48.4 46.0 41.6 50.2 32.0 50.2 C22.4 50.2 15.6 46.0 14.6 39.2 C14.2 36.4 14.6 33.8 15.8 31.4 Z';
-const SOFT_SHOULDERS_PATH =
-  'M20.4 47.4 C22.6 53.8 26.8 56.2 32.0 56.2 C37.2 56.2 41.4 53.8 43.6 47.4 C40.0 49.4 36.2 50.2 32.0 50.2 C27.8 50.2 24.0 49.4 20.4 47.4 Z';
-const LEFT_INNER_EAR = 'M19.0 21.2 C18.3 23.2 18.8 25.4 20.4 26.1 C21.9 25.4 22.5 23.3 21.2 21.4 Z';
-const RIGHT_INNER_EAR = 'M45.0 21.2 C45.7 23.2 45.2 25.4 43.6 26.1 C42.1 25.4 41.5 23.3 42.8 21.4 Z';
-
-function renderCoatMarkings(coat: CatCoatSpec): ReactNode {
-  switch (coat.id) {
-    case 'midnight':
-      return (
-        <>
-          <path d={LEFT_INNER_EAR} fill={coat.earIn} />
-          <path d={RIGHT_INNER_EAR} fill={coat.earIn} />
-          <ellipse cx="30.4" cy="47.2" rx="9.0" ry="4.6" fill="#F4ECE0" />
-        </>
-      );
-    case 'tuxedo':
-      return (
-        <>
-          <path d="M12 15 L52 15 L52 32 C44.5 31.0 38.0 27.6 31.6 28.6 C25.2 29.6 20.5 27.0 13 26.2 Z" fill="#323136" />
-          <path d="M34.5 25 C38.0 29.4 43.2 33.4 49.5 34.4 L52 21 Z" fill="#323136" />
-          <path d="M19.2 21.4 C18.5 23.2 18.9 25.0 20.3 25.7 C21.7 25.0 22.2 23.2 21.1 21.5 Z" fill="#52505A" opacity="0.65" />
-          <path d="M44.8 21.4 C45.5 23.2 45.1 25.0 43.7 25.7 C42.3 25.0 41.8 23.2 42.9 21.5 Z" fill="#52505A" opacity="0.65" />
-        </>
-      );
-    case 'calico':
-      return (
-        <>
-          <path d="M11 15 L31 15 C32.2 22.8 28.8 30.6 21.6 32.5 C17.0 33.7 13.0 31.8 10 28.5 Z" fill="#E18B49" />
-          <path d="M36.5 15 L54 15 L53 35.2 C47.5 34.6 42.0 32.0 39.2 27.0 C37.2 23.2 36.6 19.0 36.5 15 Z" fill="#3B3635" />
-          <ellipse cx="45.2" cy="42.0" rx="6.0" ry="4.5" fill="#E69A5A" opacity="0.9" />
-        </>
-      );
-    case 'ginger':
-      return (
-        <>
-          <path d={LEFT_INNER_EAR} fill={coat.earIn} />
-          <path d={RIGHT_INNER_EAR} fill={coat.earIn} />
-          <path d="M29.4 23.2 L30.6 28.0 M32.8 23.0 L32.4 28.5 M35.8 23.4 L34.6 28.0" stroke="#C87A35" strokeWidth="1.6" strokeLinecap="round" opacity="0.55" />
-          <ellipse cx="30.6" cy="44.8" rx="13.6" ry="7.4" fill="#FCF3E4" />
-        </>
-      );
-    case 'siamese':
-      return (
-        <>
-          <path d="M12 15 L27.2 15 L25.2 28.4 C20.5 28.8 16.0 27.6 12 24.8 Z" fill="#6D5042" />
-          <path d="M36.8 15 L52 15 L52 25.2 C48.0 27.8 43.5 28.8 38.8 28.4 Z" fill="#6D5042" />
-          <ellipse cx="29.4" cy="37.4" rx="10.2" ry="7.2" fill="#B5917A" opacity="0.46" />
-        </>
-      );
-    case 'blue':
-      return (
-        <>
-          <path d={LEFT_INNER_EAR} fill={coat.earIn} />
-          <path d={RIGHT_INNER_EAR} fill={coat.earIn} />
-          <ellipse cx="30.6" cy="46.8" rx="10.4" ry="5.0" fill="#E8EDF2" />
-        </>
-      );
-    case 'cream':
-      return (
-        <>
-          <path d={LEFT_INNER_EAR} fill={coat.earIn} />
-          <path d={RIGHT_INNER_EAR} fill={coat.earIn} />
-        </>
-      );
-    case 'tabby':
-      return (
-        <>
-          <path d="M13 15 L51 15 L51 28.5 C43 27.0 37.0 25.0 32.0 26.8 C27.0 25.0 21.0 27.0 13 28.5 Z" fill="#8E745E" />
-          <ellipse cx="30.4" cy="45.2" rx="12.2" ry="6.4" fill="#F5EDE0" />
-        </>
-      );
-  }
-}
-
-function renderHeadBehind(head: BotAvatarHead, palette: CatPalette): ReactNode {
-  switch (head) {
-    case 'vermeer':
-      return <path d="M40.5 25.0 C49.5 28.0 53.0 38.0 49.6 49.2 C46.0 50.2 42.4 47.8 41.0 43.8 Z" fill={palette.outfitSoft} />;
-    case 'straw':
-      return <ellipse cx="32.2" cy="23.5" rx="21.0" ry="6.2" transform="rotate(-6 32.2 23.5)" fill="#EBB852" />;
-    case 'headphones':
-      return (
-        <path
-          d="M13.5 35.5 C12.5 21.5 20.5 14.2 32.0 14.2 C43.5 14.2 51.5 21.5 50.5 35.5"
-          fill="none"
-          stroke={palette.outfitDark}
-          strokeWidth="2.6"
-          strokeLinecap="round"
-        />
-      );
-    default:
-      return null;
-  }
-}
-
-function renderHeadFront(head: BotAvatarHead, palette: CatPalette, clipId: string): ReactNode {
-  switch (head) {
-    case 'beret':
-      return (
-        <>
-          <path d="M20.2 24.4 C21.8 15.2 35.0 12.8 43.6 18.6 C45.8 20.0 45.0 23.6 41.2 24.4 C35.4 25.8 26.2 25.8 20.2 24.4 Z" fill={palette.outfit} />
-          <path d="M22.2 23.6 C27.5 24.8 35.5 24.6 41.8 23.2" fill="none" stroke={palette.outfitDark} strokeWidth="1.3" strokeLinecap="round" opacity="0.65" />
-          <path d="M33.2 15.6 C33.5 13.4 35.0 12.6 36.2 13.2" fill="none" stroke={palette.outfitDark} strokeWidth="1.8" strokeLinecap="round" />
-        </>
-      );
-    case 'glasses':
-      return (
-        <>
-          <g stroke="#C9A258" strokeWidth="1.2" strokeOpacity="0.92" fill="#FFFFFF" fillOpacity="0.12">
-            <ellipse cx="24.7" cy="36.4" rx="5.1" ry="4.2" />
-            <ellipse cx="33.9" cy="36.4" rx="5.1" ry="4.2" />
-            <path d="M29.8 36.2 H28.8" fill="none" />
-          </g>
-          <path d="M21.6 34.4 Q22.7 33.5 23.9 33.7" fill="none" stroke="#FFFFFF" strokeWidth="0.85" strokeLinecap="round" opacity="0.55" />
-          <path d="M30.8 34.4 Q31.9 33.5 33.1 33.7" fill="none" stroke="#FFFFFF" strokeWidth="0.85" strokeLinecap="round" opacity="0.55" />
-        </>
-      );
-    case 'beanie':
-      return (
-        <>
-          <path d="M18.6 25.8 C19.8 15.8 25.4 13.2 32.0 13.2 C38.6 13.2 44.2 15.8 45.4 25.8 C40.5 23.6 36.2 23.0 32.0 23.0 C27.8 23.0 23.5 23.6 18.6 25.8 Z" fill={palette.outfit} />
-          <path d="M17.8 24.8 C23.8 22.6 40.2 22.6 46.2 24.8 L45.8 27.8 C39.8 25.6 24.2 25.6 18.2 27.8 Z" fill={palette.outfitDark} />
-          <circle cx="32.0" cy="12.5" r="2.6" fill={palette.outfitSoft} />
-        </>
-      );
-    case 'vermeer':
-      return (
-        <>
-          <g clipPath={`url(#${clipId})`}>
-            <path d="M13 29.2 C20.5 21.2 34.5 20.2 47.5 28.2 C49.5 29.6 50.5 33.6 49.5 37.2 C43.0 28.6 28.5 25.6 13.5 32.6 Z" fill={palette.outfit} />
-          </g>
-          <circle cx="43.0" cy="43.2" r="2.3" fill="#FFFFFF" />
-          <circle cx="42.4" cy="42.5" r="0.7" fill="#E6ECF5" />
-        </>
-      );
-    case 'straw':
-      return (
-        <>
-          <path d="M21.0 22.2 C22.2 14.8 27.2 12.6 33.2 13.0 C38.8 13.4 42.8 16.4 43.8 21.4 C37.2 19.8 27.4 20.0 21.0 22.2 Z" fill="#F2C666" />
-          <path d="M20.8 21.4 C27.4 19.0 37.2 18.8 43.8 20.6 L43.4 23.0 C37.0 21.2 27.6 21.4 21.2 23.6 Z" fill={palette.outfit} />
-        </>
-      );
-    case 'headphones':
-      return (
-        <>
-          <rect x="10.8" y="31.5" width="4.8" height="10.2" rx="2.4" fill={palette.outfit} />
-          <rect x="48.4" y="31.5" width="4.8" height="10.2" rx="2.4" fill={palette.outfit} />
-          <rect x="12.0" y="33.5" width="1.2" height="6.2" rx="0.6" fill="#FFFFFF" opacity="0.35" />
-          <rect x="50.8" y="33.5" width="1.2" height="6.2" rx="0.6" fill="#FFFFFF" opacity="0.35" />
-        </>
-      );
-    case 'crown':
-      return (
-        <>
-          <path d="M26.2 23.0 L27.6 15.8 L30.4 19.2 L32.0 14.6 L33.6 19.2 L36.4 15.8 L37.8 23.0 Z" fill="#E9B244" />
-          <path d="M26.4 22.0 H37.6" stroke="#C88E26" strokeWidth="1.3" strokeLinecap="round" />
-          <circle cx="32.0" cy="19.5" r="1.15" fill={palette.outfit} />
-        </>
-      );
-    case 'none':
-      return null;
-  }
-}
-
-function renderNeckwear(neck: BotAvatarNeck, palette: CatPalette): ReactNode {
-  switch (neck) {
-    case 'bowtie':
-      return (
-        <>
-          <path d={SOFT_SHOULDERS_PATH} fill={palette.outfitDark} />
-          <path d="M27.4 49.2 L31.6 54.6 L35.8 49.2 Z" fill="#FAF6EE" />
-          <path d="M27.6 49.6 L31.6 51.6 L27.6 53.6 Z M35.6 49.6 L31.6 51.6 L35.6 53.6 Z" fill={palette.outfit} />
-          <circle cx="31.6" cy="51.6" r="1.4" fill={palette.outfitDark} />
-        </>
-      );
-    case 'scarf':
-      return (
-        <>
-          <path d={SOFT_SHOULDERS_PATH} fill={palette.outfitDark} />
-          <path d="M21.0 47.4 C25.8 50.6 38.2 50.6 43.0 47.4 C43.8 50.8 41.5 53.8 38.4 54.2 C33.6 54.8 28.6 54.8 24.4 53.8 C21.8 53.2 20.2 50.2 21.0 47.4 Z" fill={palette.outfit} />
-          <path d="M34.8 51.4 L38.6 50.8 L39.4 56.4 C37.6 57.0 35.8 56.8 34.8 56.0 Z" fill={palette.outfitSoft} />
-        </>
-      );
-    case 'sweater':
-      return (
-        <>
-          <path d={SOFT_SHOULDERS_PATH} fill={palette.outfit} />
-          <path d="M26.2 49.0 Q32.0 52.8 37.8 49.0 L36.4 53.6 Q32.0 55.6 27.6 53.6 Z" fill="#FAF5EC" />
-          <path d="M24.2 50.4 Q32.0 54.2 39.8 50.4" fill="none" stroke={palette.outfitDark} strokeWidth="1.2" opacity="0.45" />
-        </>
-      );
-    case 'moon':
-      return (
-        <>
-          <path d={SOFT_SHOULDERS_PATH} fill={palette.outfit} />
-          <path d="M27.4 49.2 C29.0 53.4 30.8 55.2 32.0 55.2 C33.2 55.2 35.0 53.4 36.6 49.2 Z" fill="#F6EFE2" />
-          <path d="M23.0 48.2 Q32.0 52.2 41.0 48.2" fill="none" stroke={palette.outfitDark} strokeWidth="2.4" strokeLinecap="round" />
-          <path d="M31.2 51.4 A2.2 2.2 0 1 1 29.6 54.9 A1.75 1.75 0 1 0 31.2 51.4 Z" fill="#F2C75C" />
-        </>
-      );
-    case 'sailor':
-      return (
-        <>
-          <path d={SOFT_SHOULDERS_PATH} fill={palette.outfit} />
-          <path d="M22.8 48.6 L32.0 55.4 L41.2 48.6" fill="none" stroke="#FAF6EE" strokeWidth="1.4" strokeLinecap="round" />
-          <path d="M29.4 50.6 L32.0 55.2 L34.6 50.6 Z" fill={palette.outfitSoft} />
-        </>
-      );
-    case 'cape':
-      return (
-        <>
-          <path d={SOFT_SHOULDERS_PATH} fill={palette.outfit} />
-          <path d="M23.5 48.2 Q32.0 52.0 40.5 48.2" fill="none" stroke={palette.outfitSoft} strokeWidth="2.0" strokeLinecap="round" />
-          <circle cx="32.0" cy="51.2" r="1.5" fill="#F6D06D" />
-        </>
-      );
-  }
-}
-
-function moveEyes(event: PointerEvent<HTMLSpanElement>) {
-  if (!motionAllowed()) return;
-  const rect = event.currentTarget.getBoundingClientRect();
-  const x = ((event.clientX - rect.left) / rect.width - 0.5) * 2;
-  const y = ((event.clientY - rect.top) / rect.height - 0.5) * 2;
-  event.currentTarget.style.setProperty('--bot-gaze-x', `${Math.max(-1.4, Math.min(1.4, x * 1.4)).toFixed(2)}px`);
-  event.currentTarget.style.setProperty('--bot-gaze-y', `${Math.max(-1, Math.min(1, y * 1)).toFixed(2)}px`);
-}
-
-function resetEyes(event: PointerEvent<HTMLSpanElement>) {
-  event.currentTarget.style.removeProperty('--bot-gaze-x');
-  event.currentTarget.style.removeProperty('--bot-gaze-y');
 }
 
 export function BotAvatar({
@@ -266,16 +24,12 @@ export function BotAvatar({
   workspaceId,
   mood = 'idle',
   animate = false,
-  interactive = true,
   executorKind = 'peer',
   showExecutorBadge = false,
 }: BotAvatarProps) {
-  const motion = useAvatarMotion(botAvatarMotion(mood, animate));
-  const clipId = `bot-cat-head-${useId()}`;
   const badge = showExecutorBadge || executorKind !== 'peer'
     ? <ExecutorIcon kind={executorKind} size={14} className="bot-avatar-executor" />
     : null;
-  const sleeping = animate && mood === 'idle';
   const [imageData, setImageData] = useState<{ key: string; dataUrl: string } | null>(null);
   const imageKey = avatar.kind === 'image' ? `${workspaceId}:${avatar.ref}` : '';
   const dataUrl = imageData?.key === imageKey ? imageData.dataUrl : null;
@@ -291,6 +45,9 @@ export function BotAvatar({
     return () => { cancelled = true; };
   }, [imageKey, workspaceId]);
 
+  const hasImage = avatar.kind === 'image' && Boolean(dataUrl);
+  const motion = useAvatarMotion(botAvatarMotion(mood, animate, hasImage));
+
   if (avatar.kind === 'image' && dataUrl) {
     return (
       <span
@@ -299,7 +56,6 @@ export function BotAvatar({
         aria-label={label}
         data-avatar-kind="image"
         data-avatar-mood={mood}
-        data-avatar-sleeping={sleeping}
         ref={motion.ref}
         data-avatar-animated={motion.active}
       >
@@ -309,16 +65,10 @@ export function BotAvatar({
     );
   }
 
-  const resolved = resolveCatAvatarConfig(avatar, workspaceId);
-  const { coat, palette, head, neck, backdrop, shape } = resolved;
-  const eyes = mood === 'error' ? (coat.id === 'midnight' ? '#F4A69E' : '#A83B32') : coat.eye;
-  const eyeY = head === 'beret' || head === 'vermeer' ? 33.8 : 33.4;
-  const glintOpacity = coat.id === 'midnight' ? 0.65 : 0.82;
+  const { shape, coat } = resolveCatAvatarConfig(avatar, workspaceId);
   const style = {
-    '--cat-bg-light': palette.bgLight,
-    '--cat-bg-dark': palette.bgDark,
-    '--cat-ring-light': palette.ringLight,
-    '--cat-ring-dark': palette.ringDark,
+    '--cat-bg-light': coat.bgLight,
+    '--cat-bg-dark': coat.bgDark,
   } as CSSProperties;
 
   return (
@@ -329,55 +79,94 @@ export function BotAvatar({
       data-avatar-kind="generated"
       data-avatar-shape={shape}
       data-avatar-breed={coat.id}
-      data-avatar-head={head}
-      data-avatar-neck={neck}
-      data-avatar-backdrop={String(backdrop)}
       data-avatar-mood={mood}
-      data-avatar-sleeping={sleeping}
+      data-avatar-animated={motion.active}
       style={style}
       ref={motion.ref}
-      data-avatar-animated={motion.active}
-      onPointerMove={!interactive || sleeping ? undefined : moveEyes}
-      onPointerLeave={!interactive ? undefined : resetEyes}
     >
-      <svg className="bot-avatar-portrait" viewBox="0 0 64 64" focusable="false" aria-hidden="true">
-        <defs>
-          <clipPath id={clipId}><path d={CAT_HEAD_PATH} /></clipPath>
-        </defs>
-        {backdrop ? <rect className="bot-avatar-backdrop" x="3" y="3" width="58" height="58" rx="16.24" strokeWidth="1.2" /> : null}
-        {renderHeadBehind(head, palette)}
-        {renderNeckwear(neck, palette)}
-        <ellipse cx="32.0" cy="49.4" rx="8.8" ry="2.2" fill="#1A1512" opacity="0.10" />
-        <path d={CAT_HEAD_PATH} fill={coat.base} />
-        <g clipPath={`url(#${clipId})`}>
-          {renderCoatMarkings(coat)}
-          <path d="M14 42 C20 49.5 44 49.5 50 42 L50 53 L14 53 Z" fill={coat.shade} opacity="0.34" />
-          <ellipse cx="21.0" cy="40.6" rx="2.8" ry="1.4" fill={coat.blush} opacity="0.28" />
-          <ellipse cx="38.2" cy="40.6" rx="2.8" ry="1.4" fill={coat.blush} opacity="0.28" />
-        </g>
-        {!backdrop && coat.lightRim ? <path className="bot-avatar-light-rim" d={CAT_HEAD_PATH} /> : null}
-        {renderHeadFront(head, palette, clipId)}
-        <g className="bot-avatar-face">
-          {sleeping ? (
-            <path
-              d="M22.4 36.2 Q24.6 38.2 26.8 36.2 M31.3 36.2 Q33.5 38.2 35.7 36.2"
-              fill="none"
-              stroke={eyes}
-              strokeWidth="1.8"
-              strokeLinecap="round"
-            />
-          ) : (
-            <g>
-              <rect x="23.2" y={eyeY} width="3.1" height="5.3" rx="1.55" fill={eyes} />
-              <rect x="32.1" y={eyeY} width="3.1" height="5.3" rx="1.55" fill={eyes} />
-              <circle cx="24.2" cy={eyeY + 1.5} r="0.62" fill="#FFFFFF" opacity={glintOpacity} />
-              <circle cx="33.1" cy={eyeY + 1.5} r="0.62" fill="#FFFFFF" opacity={glintOpacity} />
-            </g>
-          )}
-          {coat.nose ? <ellipse cx="29.2" cy={eyeY + 6.9} rx="1.3" ry="0.85" fill={coat.nose} opacity="0.85" /> : null}
-        </g>
-      </svg>
+      <CatPortrait coat={coat} mood={mood} />
       {badge}
     </span>
+  );
+}
+
+function CatMarkings({ coat }: { readonly coat: CatCoat }) {
+  switch (coat.id) {
+    case 'calico':
+      return (
+        <g opacity="0.92">
+          <path d="M52 33 C72 34 86 45 89 60 C74 62 63 54 57 42 Z" fill={coat.rightEar} />
+          <path d="M16 50 C20 38 32 33 44 33 C42 47 30 55 16 56 Z" fill={coat.leftEar} />
+        </g>
+      );
+    case 'ginger':
+      return (
+        <>
+          <path d="M44 34 L48 45 M53 33 L54 45 M62 35 L60 45" stroke="#D97B34" strokeWidth="3.6" />
+          <ellipse cx="48" cy="82" rx="22" ry="14" fill="#FFF6EA" opacity="0.9" />
+        </>
+      );
+    case 'tuxedo':
+      return <path d="M31 66 C39 58 58 58 65 68 C70 84 62 102 45 104 C28 102 25 82 31 66 Z" fill={coat.paw} />;
+    case 'siamese':
+      return <ellipse cx="51" cy="68" rx="18" ry="13" fill={coat.leftEar} opacity="0.88" />;
+    case 'blue':
+      return <path d="M36 74 C44 69 57 69 64 76 C66 86 58 95 48 95 C38 95 33 84 36 74 Z" fill="#D8DEE9" opacity="0.85" />;
+    case 'ragdoll':
+      return <path d="M32 36 Q50 28 70 36 L67 52 Q56 49 50 42 Q44 49 34 52 Z" fill={coat.leftEar} />;
+    case 'silver':
+      return <path d="M35 37 Q38 43 43 47 M49 34 L50 46 M64 36 Q62 43 57 47" fill="none" stroke="#8A94A3" strokeWidth="3" />;
+    case 'black':
+      return null;
+  }
+}
+
+function CatPortrait({ coat, mood }: { readonly coat: CatCoat; readonly mood: BotAvatarMood }) {
+  const expression = botAvatarExpression(mood);
+  const cheekOpacity = expression === 'smile' ? 0.85 : coat.id === 'black' ? 0.45 : 0.65;
+  const closedEyes = {
+    smile: 'M31 63 Q37 56 43 63 M57 63 Q63 56 69 63',
+    asleep: 'M31 63 Q37 68 43 63 M57 63 Q63 68 69 63',
+  };
+  return (
+    <svg className="bot-avatar-portrait" viewBox="0 0 100 100" focusable="false" aria-hidden="true">
+      <rect className="bot-avatar-backdrop" width="100" height="100" />
+      <circle className="bot-avatar-glow" cx="82" cy="18" r="14" fill="#FFFFFF" />
+      <g transform="translate(-8, 12) rotate(19 42 62)" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M18 48 C13 24 22 12 36 22 L46 36 Z" fill={coat.leftEar ?? coat.fur} stroke={CAT_INK} strokeWidth="4.2" />
+        <path d="M23 41 C21 28 25 21 33 27 L38 35 Z" fill={coat.earIn} />
+        <path d="M56 34 L67 16 C80 12 87 24 81 46 Z" fill={coat.rightEar ?? coat.fur} stroke={CAT_INK} strokeWidth="4.2" />
+        <path d="M62 33 L69 22 C76 21 79 28 75 40 Z" fill={coat.earIn} />
+        <path d="M4 102 C2 64 16 32 50 32 C82 32 95 58 88 86 C83 102 68 110 46 110 Z" fill={coat.fur} stroke={CAT_INK} strokeWidth="4.2" />
+        <CatMarkings coat={coat} />
+        <g fill={coat.cheek} opacity={cheekOpacity}>
+          <ellipse cx="29" cy="72" rx="6.5" ry="4" />
+          <ellipse cx="72" cy="72" rx="6.5" ry="4" />
+        </g>
+        <g data-avatar-expression={expression} transform={expression === 'gaze' ? 'translate(1.4 -1.8)' : undefined}>
+          {expression === 'smile' || expression === 'asleep' ? (
+            <path d={closedEyes[expression]} fill="none" stroke={coat.iris ?? CAT_INK} strokeWidth="3.8" />
+          ) : (
+            <g className="bot-avatar-eyes">
+              {[37, 63].map(x => (
+                <g key={x}>
+                  <circle cx={x} cy="62" r={expression === 'alert' ? 6.8 : 6.2} fill={coat.iris ?? CAT_INK} />
+                  {coat.iris && <circle cx={x + 0.6} cy="62" r="3.1" fill={CAT_INK} />}
+                  <circle cx={x + 2.2} cy="59.6" r={expression === 'alert' ? 2.8 : 2.2} fill="#FFFFFF" />
+                </g>
+              ))}
+            </g>
+          )}
+        </g>
+        <path d="M47 68 L53 68 L50 72 Z" fill={coat.nose} />
+        <path d="M43 75 Q46.5 79 50 74 Q53.5 79 57 75" fill="none" stroke={coat.mouth ?? CAT_INK} strokeWidth="2.8" />
+        <path d="M16 66 L26 68 M15 74 L25 74 M75 68 L85 66 M75 74 L86 74" stroke={coat.whiskers ?? CAT_INK} strokeWidth="2.4" opacity="0.7" />
+      </g>
+      {/* Keep the paw on the frame edge. The head transform puts it below the viewport. */}
+      <g transform="rotate(19 75 91)" stroke={CAT_INK} strokeLinecap="round">
+        <ellipse cx="75" cy="91" rx="11" ry="8.5" fill={coat.paw ?? coat.fur} strokeWidth="3.8" />
+        <path d="M72 91 L72 95 M78 90 L78 94" strokeWidth="2.2" />
+      </g>
+    </svg>
   );
 }
