@@ -169,10 +169,6 @@
   font-size: var(--ui-font-meta);
 }
 
-.bot-working-plan-steps > li[data-status="blocked"] .bot-working-plan-step-status {
-  color: var(--state-danger);
-}
-
 .bot-working-plan-note {
   color: var(--graphite-soft);
   font-size: var(--ui-font-meta);
