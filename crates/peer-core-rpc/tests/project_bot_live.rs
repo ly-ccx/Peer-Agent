@@ -3675,3 +3675,121 @@ async fn adr143_coordination_rpc_paginates_and_commits_the_user_receipt() {
     assert_eq!(latest["items"][4]["kind"], "user_decision");
     client.shutdown(handle).await;
 }
+
+#[tokio::test]
+async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_replies() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    let (endpoint, recorded, stop) = spawn_mock_sse_queue(
+        [
+            "Root reply",
+            "A first reply",
+            "B first reply",
+            "A second reply",
+            "NO_REPLY",
+        ]
+        .into_iter()
+        .map(sse_text_response)
+        .collect(),
+        "Later reply",
+    )
+    .await;
+    let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({"path":ws_dir,"name":"Thread Bot","startFamiliarize":false}),
+        )
+        .await;
+    let ws = bot["profile"]["workspaceId"].as_str().unwrap();
+    let mut ids = Vec::new();
+    for title in ["Alpha Matter", "Beta Matter"] {
+        let matter = client.call("project.matter.create",json!({
+            "workspaceId":ws,"operationId":title.replace(' ', "-"),
+            "brief":{"title":title,"goal":format!("{title} exclusive goal"),"doneMeans":"Evidence is checked"}
+        })).await;
+        ids.push(matter["matterId"].as_str().unwrap().to_owned());
+    }
+    for (n, (target, needle)) in [
+        (None, "Root reply"),
+        (Some(&ids[0]), "A first reply"),
+        (Some(&ids[1]), "B first reply"),
+        (Some(&ids[0]), "A second reply"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = json!({"workspaceId":ws,"inputId":format!("thread-{n}"),"text":format!("Input marker {n}")});
+        let mut read = json!({"workspaceId":ws});
+        if let Some(target) = target {
+            input["matterId"] = json!(target);
+            read["matterId"] = json!(target);
+        }
+        if n == 3 {
+            let note = client.call("project.matter.comment",json!({
+                "workspaceId":ws,"matterId":ids[0],"operationId":"activity-marker","body":"A-only comment marker",
+            })).await;
+            assert_eq!(note["ok"], true, "{note}");
+        }
+        let accepted = client.call("project.bot.submitInput", input.clone()).await;
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let history = client
+                .call("project.bot.readConversation", read.clone())
+                .await;
+            if history["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["content"] == needle)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing {needle}: {history}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let rows = recorded.lock().await;
+    assert_eq!(rows.len(), 4);
+    let systems: Vec<_> = rows
+        .iter()
+        .map(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "system")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        systems
+            .iter()
+            .all(|system| system.as_bytes() == systems[0].as_bytes())
+    );
+    let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
+    assert!(!requests[0].contains("exclusive goal"));
+    assert!(requests[1].contains("Alpha Matter exclusive goal"));
+    assert!(!requests[1].contains("Beta Matter exclusive goal"));
+    assert!(!requests[2].contains("A first reply"));
+    assert!(!requests[3].contains("B first reply"));
+    assert!(requests[3].contains("A-only comment marker"));
+    drop(rows);
+    client.shutdown(handle).await;
+    stop.cancel();
+}

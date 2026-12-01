@@ -1,0 +1,133 @@
+use super::*;
+use peer_protocol::memory::{MemoryRef, MemoryScopeKey};
+use peer_store::{matter::MatterErasureReceipt, memory_governance::MemoryGovernance};
+
+impl MatterService {
+    pub(super) fn read<T>(
+        &self,
+        scope: &str,
+        query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T>,
+    ) -> Result<T> {
+        self.store.read(scope, |read| {
+            if let Some(read) = read {
+                let refs = read.memory_refs()?;
+                self.admits_memory(&refs)?;
+                let result = query(Some(read))?;
+                self.admits_memory(&refs)?;
+                Ok(result)
+            } else {
+                query(None)
+            }
+        })
+    }
+
+    pub(crate) fn admits_memory(&self, refs: &[MemoryRef]) -> Result<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let denied = || MatterError::Rejected("MEMORY_REFERENCE_UNAVAILABLE");
+        let path = self.home.join("project-runtime/memory-governance.sqlite");
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Err(denied()),
+        }
+        let key = crate::memory::migration::read_purge_key(&self.home).map_err(|_| denied())?;
+        if MemoryGovernance::existing_references_admitted(&self.home, &key, refs)
+            .map_err(|_| denied())?
+            != Some(true)
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    /// Local G09 domain. The cross-domain purge coordinator can call this
+    /// after installing its governance tombstone and resume after interruption.
+    pub fn erase_memory(&self, scope: &MemoryScopeKey, id: &str) -> Result<MatterErasureReceipt> {
+        Ok(self.store.erase_memory(scope, id)?)
+    }
+
+    pub fn resume_memory_erasure(&self) -> Result<()> {
+        Ok(self.store.resume_memory_erasure()?)
+    }
+}
+
+/// Collect the canonical, governed index at the common Bot context seam.
+pub(crate) fn managed_prompt_indexes(
+    home: &Path,
+    workspace: &str,
+    workspace_path: &Path,
+    now_ms: i64,
+) -> Vec<(MemoryRef, String)> {
+    use crate::memory::migration::{MemoryRootStatus, memory_root_status, open_memory_governance};
+    use peer_store::memory_markdown::MemoryMarkdown;
+    if memory_root_status(home) != MemoryRootStatus::Published {
+        return Vec::new();
+    }
+    let Ok(governance) = open_memory_governance(home) else {
+        return Vec::new();
+    };
+    let Ok(project) = MemoryScopeKey::project(workspace) else {
+        return Vec::new();
+    };
+    [
+        (project, Some(workspace_path)),
+        (MemoryScopeKey::global(), None),
+    ]
+    .into_iter()
+    .filter_map(|(scope, path)| {
+        let source = MemoryMarkdown::open(home, scope, path, &governance).ok()?;
+        let index = source.admit("MEMORY.md", None, now_ms).ok()?;
+        let text: String = index.body().chars().take(4_000).collect();
+        Some((index.reference, text))
+    })
+    .collect()
+}
+
+impl MatterService {
+    pub(super) fn store_candidate(
+        &self,
+        scope: &str,
+        intent: &peer_store::matter::OutboxIntent,
+    ) -> Result<bool> {
+        use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
+        let payload = &intent.payload;
+        if !matches!(payload["trust"].as_str(), Some("verified" | "stated")) {
+            return Ok(true);
+        }
+        let policy = crate::memory::policy::effective_memory_policy(&self.home, scope);
+        if !policy.use_memory {
+            return Ok(true);
+        }
+        let key = MemoryScopeKey::project(scope).map_err(|_| invalid())?;
+        let refs = self.read(scope, |read| {
+            Ok(read
+                .ok_or(MatterStoreError::NotFound)?
+                .memory_refs_for(&intent.matter_id)?)
+        })?;
+        let id = format!("matter-{}", intent.activity_id);
+        let error = || MatterError::Rejected("CHANNEL_B_UNAVAILABLE");
+        let db =
+            crate::memory::migration::open_memory_governance(&self.home).map_err(|_| error())?;
+        if db.candidate(&key, &id).map_err(|_| error())?.is_some() {
+            return Ok(true);
+        }
+        let occurred = payload["deliveredAt"]
+            .as_str()
+            .and_then(crate::parse_iso_ms)
+            .ok_or_else(invalid)?;
+        db.save_candidate(&CandidateRecord {
+            scope:key, id, revision:1, user_key:"local-user".into(), preference_key:None,
+            channel:CandidateChannel::Verification, state:CandidateState::Queued,
+            payload:Some(json!({
+                "sourceKind":"matter_delivery","matterId":intent.matter_id,"activityId":intent.activity_id,
+                "trust":payload["trust"],"summary":payload["summary"], "evidenceRefs":payload["evidenceRefs"],
+                "sessionId":payload["sessionId"], "followUpEpoch":payload["followUpEpoch"],
+                "briefRevision":payload["briefRevision"], "targetVersion":payload["targetVersion"],
+            })),
+            refs, created_ms:occurred, updated_ms:occurred,
+        }, &|| false).map_err(|_| error())?;
+        Ok(true)
+    }
+}

@@ -2133,7 +2133,16 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None, None)
+        self.spawn_session_impl(req, None, None, None, None)
+    }
+
+    pub(crate) fn spawn_matter_session(
+        &self,
+        req: SpawnSessionRequest,
+        binding: crate::matter::RunBinding,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        let _transition = self.transition_lock()?;
+        self.spawn_session_impl(req, None, None, None, Some(binding))
     }
 
     fn spawn_session_impl(
@@ -2142,6 +2151,7 @@ impl SessionSupervisor {
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
+        matter: Option<crate::matter::RunBinding>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
             return Err(ProjectError::new(
@@ -2193,7 +2203,19 @@ impl SessionSupervisor {
             let prefix: String = req.title.chars().take(30).collect();
             format!("retry-{count}-{}-{prefix}", &plan_id[5..13])
         });
-        let delivery_binding = if use_worktree {
+        let delivery_binding = if let Some(commit) = matter
+            .as_ref()
+            .and_then(|binding| binding.review_commit.as_deref())
+        {
+            let handle =
+                self.worktrees
+                    .prepare_frozen_review(&plan_id, &req.workspace_path, commit)?;
+            json!({
+                "executionIsolation":"worktree", "targetWorkspacePath":req.workspace_path,
+                "worktreePath":handle.worktree_path, "branch":handle.branch,
+                "baselineCommit":handle.baseline_commit, "readOnlyReview":true,
+            })
+        } else if use_worktree {
             match self.worktrees.prepare(
                 &plan_id,
                 &req.workspace_path,
@@ -2219,7 +2241,11 @@ impl SessionSupervisor {
                         "baselineCommit": handle.baseline_commit,
                     })
                 }
-                Err(error) if retry.is_some() || fresh_followup_attachments.is_some() => {
+                Err(error)
+                    if retry.is_some()
+                        || fresh_followup_attachments.is_some()
+                        || matter.is_some() =>
+                {
                     return Err(error);
                 }
                 Err(_) => json!({
@@ -2347,6 +2373,13 @@ impl SessionSupervisor {
             "parentCoordinationMaxRounds": self.parent_question_round_limit(&req.workspace_id),
             "modelSelection": model_selection,
         });
+        if let Some(binding) = &matter {
+            origin["matterId"] = json!(binding.matter_id);
+            origin["matterThreadConversationId"] = json!(binding.matter_id);
+            origin["matterDispatchOperation"] = json!(binding.operation_id);
+            origin["matterBriefRevision"] = json!(binding.brief_revision);
+            origin["matterExecutionMode"] = json!(binding.execution_mode);
+        }
         if let Some(dispatch) = dispatch.as_ref() {
             origin["phase"] = json!("coordination_dispatch_pending");
             origin["parentDispatch"] = json!(dispatch);
@@ -2487,7 +2520,15 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        let all_plans = self.list_workspace_plans(workspace_id);
+        let matter = crate::matter::MatterService::new(&self.data_home);
+        let all_plans: Vec<_> = self
+            .list_workspace_plans(workspace_id)
+            .into_iter()
+            .filter(|plan| {
+                plan["delegationOrigin"]["phase"] != "queued"
+                    || matter.execution_admitted(workspace_id, plan)
+            })
+            .collect();
         let outcome = self.scheduler.select(workspace_id, &all_plans)?;
         let at = now_iso();
         for sid in &outcome.start {
@@ -2781,6 +2822,18 @@ impl SessionSupervisor {
                 bot_cap_policy.as_ref(),
                 &mut session_profile,
             );
+            if plan["delegationOrigin"]["matterExecutionMode"] == "read_only_research" {
+                session_profile.allowlist.retain(|cap| {
+                    matches!(
+                        cap.as_str(),
+                        "local.web.search"
+                            | "local.web.fetch"
+                            | "local.tool-result.read"
+                            | "local.delegation.worker_question"
+                            | "local.delegation.worker_notice"
+                    )
+                });
+            }
             let worker_cap_overrides = bot_cap_policy
                 .as_ref()
                 .map(|p| peer_runtime::conversation_host::CapabilityOverrides {

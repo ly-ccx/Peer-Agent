@@ -68,6 +68,8 @@ pub struct TurnExecutionState {
     pub memory_learned: Vec<String>,
     pub memory_used: Vec<String>,
     pub holds_lease: bool,
+    pub(crate) matter: crate::matter::tools::TurnMatterAuthorization,
+    pub(crate) matter_changes: Vec<Value>,
 }
 
 pub(crate) struct CapFailure {
@@ -153,7 +155,7 @@ impl ProjectCapabilityProvider {
 
 impl CapabilityProvider for ProjectCapabilityProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
-        vec![
+        let mut manifests = vec![
             Self::manifest(
                 "spawn_session",
                 "local.delegation.spawn_session",
@@ -904,7 +906,9 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                     "additionalProperties": false
                 }),
             ),
-        ]
+        ];
+        manifests.extend(crate::matter::tools::manifests());
+        manifests
     }
 
     fn prepare(
@@ -918,6 +922,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             && !capability.starts_with("local.memory.")
             && !capability.starts_with("local.objective.")
             && !capability.starts_with("local.continuity.")
+            && !crate::matter::tools::CAPABILITIES.contains(&capability)
             && capability != INTERACTIVE_INSPECT_CAPABILITY
         {
             return Err(HostError("tool_not_projected"));
@@ -978,13 +983,24 @@ impl PreparedEffect for PreparedProjectEffect {
                     not_dispatched: true,
                 };
             }
-            let res = if self.capability.starts_with("local.memory.")
+            let lease_changed = self.capability.starts_with("local.matter.")
+                && self.lease_epoch.as_deref().is_some_and(|epoch| {
+                    self.state.lock().map_or(true, |state| {
+                        !self
+                            .coordination
+                            .holds_generation(&state.workspace_id, epoch)
+                    })
+                });
+            let res = if lease_changed {
+                Err(ProjectError::code("LEASE_REQUIRED").into())
+            } else if self.capability.starts_with("local.memory.")
                 || (self.capability == ACTIVATE_SKILL_PACK_CAPABILITY
                     && self.args["packs"].as_array().is_some_and(|packs| {
                         packs
                             .iter()
                             .any(|pack| pack.as_str().is_some_and(|id| id.trim() == "memory"))
-                    })) {
+                    }))
+            {
                 self.execute_memory(call.tool_call_id())
             } else if self.capability == "local.delegation.verify_session" {
                 self.verify_session(&cancel).await
@@ -2752,7 +2768,24 @@ fn execute_project_capability(
         return Err(ProjectError::code("LEASE_REQUIRED").into());
     }
     match capability {
+        cap if crate::matter::tools::CAPABILITIES.contains(&cap) => {
+            crate::matter::MatterService::new(data_home)
+                .execute_tool(supervisor, &mut state, cap, tool_call_id, args)
+                .map_err(|error| {
+                    let code = match error {
+                        crate::matter::MatterError::Rejected(code) => code,
+                        crate::matter::MatterError::Store(
+                            peer_store::matter::MatterStoreError::RevisionConflict { .. },
+                        ) => "REVISION_CONFLICT",
+                        _ => "MATTER_UNAVAILABLE",
+                    };
+                    ProjectError::code(code).into()
+                })
+        }
         "local.delegation.spawn_session" => {
+            if state.matter.target.is_some() {
+                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+            }
             let related =
                 args.get("relatedNoticeId").is_some() || args.get("relatedRequestId").is_some();
             let (spawned, retry_count) = if state.current_input_anchors.is_empty() && !related {
@@ -3005,6 +3038,14 @@ fn execute_project_capability(
             Ok(json!({ "ok": true, "sessionId": updated.session_id, "priority": updated.priority }))
         }
         "local.delegation.message_session" => {
+            if args["intent"] == "followup"
+                && args["sessionId"]
+                    .as_str()
+                    .and_then(|id| supervisor.find_plan_by_session(&state.workspace_id, id))
+                    .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_string())
+            {
+                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+            }
             let sid = args["sessionId"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;

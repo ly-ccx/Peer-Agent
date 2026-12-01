@@ -273,7 +273,7 @@ impl SessionSupervisor {
         }
         req.anchor_message_ids = dispatch.anchors.clone();
         req.input_id = dispatch.input_id.clone();
-        self.spawn_session_impl(req, None, None, Some(dispatch))
+        self.spawn_session_impl(req, None, None, Some(dispatch), None)
     }
 
     pub(super) fn finish_parent_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
@@ -661,6 +661,30 @@ impl SessionSupervisor {
             result["disposition"] = json!("covered_by_native_gate");
         }
         Ok(result)
+    }
+
+    pub(crate) fn matter_coordination_decisions(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<Value>, ProjectError> {
+        let hub = self.coordination_hub()?;
+        if !hub.holds(workspace) || !hub.has_parent_protocol(workspace) {
+            return Ok(Vec::new());
+        }
+        let state = hub.read_state(workspace)?;
+        Ok(state["agentRequests"].as_object().into_iter().flat_map(|requests| requests.values())
+            .filter(|row| row["binding"]["matterId"].is_string()
+                && (row["decisionCard"].is_object() || row["userDecisionReceipt"].is_object()))
+            .filter_map(|row| {
+                let (binding, plan) = self.checked_plan_for_row(workspace, None, row).ok()?;
+                let safe = crate::coordination_log::safe_coordination_row(&self.data_home, &plan, row);
+                Some(json!({
+                    "matterId":binding.matter_id, "requestId":row["requestId"],"revision":row["revision"],
+                    "open":row["status"] == "open" && row["responder"] == "user",
+                    "card":safe["decisionCard"],"receipt":safe["userDecisionReceipt"],
+                }))
+            })
+            .collect())
     }
 
     pub fn submit_coordination_decision(

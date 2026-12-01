@@ -2382,3 +2382,112 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
     drop(client);
     server_handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let seed = peer_project_agent::NativeProjectHost::new(&home, "test", None).unwrap();
+    let (entry, _) = seed.bind_workspace(&workspace, Some("Matter Bot")).unwrap();
+    let ws = entry.workspace_id;
+    drop(seed);
+    let (mut client, server) = spawn_server(&home).await;
+    let configured = client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    assert_eq!(configured["result"]["ok"], true, "{configured}");
+    let brief = json!({"title":"Fix settings","goal":"Preserve settings","doneMeans":"Restart retains settings"});
+    let create = json!({"workspaceId":ws,"version":1,"operationId":"create-1","brief":brief});
+    let first = client.call("project.matter.create", create.clone()).await;
+    assert_eq!(first["result"]["number"], 1, "{first}");
+    let id = first["result"]["matterId"].as_str().unwrap();
+    let replay = client.call("project.matter.create", create.clone()).await;
+    assert_eq!(replay["result"], first["result"]);
+    let mut conflict = create;
+    conflict["brief"]["title"] = "Other title".into();
+    assert_eq!(
+        client.call("project.matter.create", conflict).await["result"]["code"],
+        "OPERATION_CONFLICT"
+    );
+    let list = client
+        .call("project.matter.list", json!({"workspaceId":ws}))
+        .await;
+    assert_eq!(list["result"]["active"][0]["matterId"], id);
+    let update = client.call("project.matter.update",json!({"workspaceId":ws,"matterId":id,
+        "operationId":"ask-1","revision":1,"briefRevision":1,"patch":{"decision":{
+        "context":"Two options for old settings","question":"How should old settings be migrated?",
+        "options":[{"id":"full","label":"Full migration","recommended":true},{"id":"minimal","label":"Minimal migration"}]}}})).await;
+    assert_eq!(update["result"]["status"], "waiting", "{update}");
+    let detail = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":ws,"matterId":id,"page":{"activityLimit":1}}),
+        )
+        .await;
+    assert_eq!(detail["result"]["nextActivitySeq"], 1);
+    let request = detail["result"]["matter"]["needsYouDecision"]["requestId"]
+        .as_str()
+        .unwrap();
+    let answer = json!({"workspaceId":ws,"matterId":id,"operationId":"answer-1","revision":2,
+        "answer":{"requestId":request,"text":"Keep defaults and migrate old user values."}});
+    let answered = client
+        .call("project.matter.answer_decision", answer.clone())
+        .await;
+    assert_eq!(answered["result"]["status"], "pending", "{answered}");
+    assert_eq!(
+        client.call("project.matter.answer_decision", answer).await["result"],
+        answered["result"]
+    );
+    let comment = client
+        .call(
+            "project.matter.comment",
+            json!({"workspaceId":ws,"matterId":id,"operationId":"comment-1","body":"A note"}),
+        )
+        .await;
+    assert_eq!(comment["result"]["revision"], 4);
+    let stale = client.call("project.matter.update",json!({"workspaceId":ws,"matterId":id,"operationId":"stale","revision":1,"patch":{"status":"pending"}})).await;
+    assert_eq!(stale["result"]["code"], "REVISION_CONFLICT");
+    assert_eq!(stale["result"]["revision"], 4);
+    let exported = client
+        .call(
+            "project.matter.export_markdown",
+            json!({"workspaceId":ws,"matterId":id}),
+        )
+        .await;
+    assert!(
+        exported["result"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("A note")
+    );
+    let claim = client.call("project.matter.claim_session",json!({"workspaceId":ws,"operationId":"claim-1","claim":{"sessionId":"unknown","brief":brief}})).await;
+    assert_eq!(claim["result"]["code"], "NOT_FOUND");
+    let reopen = client.call("project.matter.reopen",json!({"workspaceId":ws,"matterId":id,"operationId":"reopen","revision":4,"reason":"Follow-up"})).await;
+    assert_eq!(reopen["result"]["code"], "MATTER_NOT_DELIVERED");
+    let cancel = client.call("project.matter.cancel",json!({"workspaceId":ws,"matterId":id,"operationId":"cancel","revision":4,"reason":"User cancelled"})).await;
+    assert_eq!(cancel["result"]["status"], "cancelled");
+    let scope = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":"wrong-scope","matterId":id}),
+        )
+        .await;
+    assert_eq!(scope["result"]["code"], "NOT_FOUND");
+    let input = client
+        .call(
+            "project.bot.submitInput",
+            json!({"workspaceId":ws,"matterId":id,"inputId":"thread-a","text":"One last note"}),
+        )
+        .await;
+    assert_eq!(
+        input["result"]["input"]["threadTarget"]["matterId"], id,
+        "{input}"
+    );
+    let shutdown = client.call("core.shutdown", json!({})).await;
+    assert_eq!(shutdown["result"]["ok"], true);
+    drop(client);
+    server.await.unwrap().unwrap();
+}

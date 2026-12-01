@@ -9,8 +9,9 @@
 
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
-    BotDirectory, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
-    get_session_projected, list_persisted_obligation_grants_enriched, list_sessions_paged,
+    BotDirectory, BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
+    get_session_projected, is_valid_workspace_id, list_persisted_obligation_grants_enriched,
+    list_sessions_paged,
 };
 use serde_json::{Value, json};
 
@@ -86,6 +87,27 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         .get("workspaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if let Some(matter) = params.get("matterId").filter(|value| !value.is_null()) {
+        let Some(id) = matter.as_str() else {
+            return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
+        };
+        if !is_valid_workspace_id(workspace_id)
+            || ctx
+                .project_host
+                .host()
+                .profiles()
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+                .is_none()
+        {
+            return Ok(json!({"ok":false,"code":"NOT_FOUND"}));
+        }
+        let service = peer_project_agent::matter::MatterService::new(&ctx.config.data_home);
+        let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+        return Ok(service
+            .thread_history(workspace_id, id, params["before"].as_str(), limit)
+            .unwrap_or_else(crate::project_matter::error));
+    }
     let process_for = match params.get("processFor").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => {

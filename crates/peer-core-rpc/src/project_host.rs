@@ -358,6 +358,14 @@ impl ProjectHostRuntime {
         });
     }
 
+    pub fn emit_matter_changed(&self, workspace: &str, matter: &str, revision: u64) {
+        let peer = self.peer.clone();
+        let payload = json!({"workspaceId":workspace,"matterId":matter,"revision":revision});
+        self.spawner.spawn_send(async move {
+            let _ = peer.notify("project.matter.changed", payload).await;
+        });
+    }
+
     pub fn emit_conversation_changed(&self, workspace_id: &str, conversation_id: Option<&str>) {
         let peer = self.peer.clone();
         let ws = workspace_id.to_owned();
@@ -552,6 +560,15 @@ impl ProjectHostRuntime {
                 if let Some(rt) = rt_consumed.upgrade() {
                     rt.emit_conversation_changed(workspace_id, Some(conv_id));
                     rt.emit_changed(vec![workspace_id.to_owned()]);
+                }
+            },
+        )));
+        let rt_matter = Arc::downgrade(self);
+        self.host.set_matter_changed_listener(Some(Arc::new(
+            move |workspace, matter, revision| {
+                if let Some(runtime) = rt_matter.upgrade() {
+                    runtime.emit_matter_changed(workspace, matter, revision);
+                    runtime.emit_conversation_changed(workspace, Some(matter));
                 }
             },
         )));
@@ -1596,6 +1613,7 @@ impl ProjectHostRuntime {
         self.enabled.store(false, Ordering::SeqCst);
         self.host.runner().set_activity_listener(None);
         self.host.set_inputs_consumed_listener(None);
+        self.host.set_matter_changed_listener(None);
         if let Ok(mut guard) = self.loop_cancel.lock()
             && let Some(token) = guard.take()
         {

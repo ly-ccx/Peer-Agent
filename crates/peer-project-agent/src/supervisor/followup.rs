@@ -444,6 +444,7 @@ impl SessionSupervisor {
             None,
             Some(attachments),
             None,
+            crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"]),
         )?;
         self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;
         Ok(outcome(

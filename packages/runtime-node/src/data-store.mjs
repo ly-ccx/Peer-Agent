@@ -86,7 +86,12 @@ export const DATA_STORE_ENTRIES = {
   // ADR 140 memory format, governance WAL, purge key and upgrade gate are device-local.
   projectRuntime:    { rel: 'project-runtime',         kind: 'dir',  scope: 'device'   },
   executionResources: { rel: 'project-runtime/execution-resources.sqlite', kind: 'file', scope: 'device' },
+  matters:            { rel: 'project-runtime/matters.sqlite', kind: 'file', scope: 'device' },
+  mattersWal:         { rel: 'project-runtime/matters.sqlite-wal', kind: 'file', scope: 'device' },
+  mattersShm:         { rel: 'project-runtime/matters.sqlite-shm', kind: 'file', scope: 'device' },
 };
+
+const MATTER_DATABASE_FILE = /^matters\.sqlite(?:-(?:wal|shm|journal))?$/i;
 
 const MEMORY_FORMAT = 'project-runtime/memory-format.json';
 const MEMORY_LEGACY_FILES = ['items.jsonl', 'episodes.jsonl', 'candidates.jsonl', 'snapshots.jsonl', 'curator-clock.json'];
@@ -185,6 +190,7 @@ function copyEntry(source, target, entry, managedMemory) {
     const parts = path.relative(source, current).split(path.sep);
     if (entry.rel === 'project-runtime') {
       return !/^memory-(?:governance\.sqlite(?:-(?:wal|shm|journal))?|format\.json|purge\.key)$/i.test(parts[0])
+        && !MATTER_DATABASE_FILE.test(parts[0])
         && parts[0] !== '.memory-upgrade';
     }
     if (entry.rel !== 'memory' && entry.rel !== 'projects') return true;
@@ -234,6 +240,7 @@ export function migrateFromLegacy(legacyUserDataPath) {
   const managedMemory = [home, legacyUserDataPath].some((root) => readMemoryWriterGuard(root).readOnly);
   const done = [];
   for (const [key, entry] of Object.entries(DATA_STORE_ENTRIES)) {
+    if (MATTER_DATABASE_FILE.test(path.basename(entry.rel))) continue;
     const from = path.join(legacyUserDataPath, entry.rel);
     const to = path.join(home, entry.rel);
     if (!(managedMemory && key === 'userMemory') && existsSync(from) && !existsSync(to)) {

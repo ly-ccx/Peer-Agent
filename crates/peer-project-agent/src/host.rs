@@ -6,6 +6,7 @@
 
 mod delivery;
 
+use crate::matter::{ConversationThreadTarget, MatterService};
 use crate::{
     AcceptanceDecision, AgentTurnOutcome, BotDirectory, BotProfile, BotProfileStore,
     ConversationSearchHit, ConversationSearchIndex, CoordinationHub, CreateBotProfile, DigestQueue,
@@ -167,6 +168,8 @@ impl Drop for ActiveWakeGuard<'_> {
     }
 }
 
+type MatterChangedListener = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
+
 pub type InputsConsumedListener = Arc<dyn Fn(&str, &str, usize) + Send + Sync>;
 
 pub struct NativeProjectHost {
@@ -198,6 +201,7 @@ pub struct NativeProjectHost {
     digests: DigestQueue,
     interactive_results: InteractiveResultStore,
     inputs_consumed_listener: Mutex<Option<InputsConsumedListener>>,
+    matter_changed_listener: Mutex<Option<MatterChangedListener>>,
 }
 
 impl NativeProjectHost {
@@ -258,6 +262,7 @@ impl NativeProjectHost {
             digests: DigestQueue::new(&home),
             interactive_results: InteractiveResultStore::new(&home),
             inputs_consumed_listener: Mutex::new(None),
+            matter_changed_listener: Mutex::new(None),
             supervisor,
             runner,
             failure_holds: Mutex::new(HashMap::new()),
@@ -371,6 +376,34 @@ impl NativeProjectHost {
             *guard = listener;
         }
     }
+    pub fn set_matter_changed_listener(&self, listener: Option<MatterChangedListener>) {
+        if let Ok(mut slot) = self.matter_changed_listener.lock() {
+            *slot = listener;
+        }
+    }
+
+    fn publish_matter_changes(&self, workspace: &str, receipts: &[Value]) {
+        if let Ok(slot) = self.matter_changed_listener.lock()
+            && let Some(listener) = slot.as_ref()
+        {
+            for receipt in receipts {
+                if let (Some(id), Some(revision)) =
+                    (receipt["matterId"].as_str(), receipt["revision"].as_u64())
+                {
+                    listener(workspace, id, revision);
+                }
+            }
+        }
+    }
+
+    fn pump_matter(&self, workspace: &str, main: &str) {
+        if let Ok(receipts) =
+            MatterService::new(&self.data_home).pump(&self.supervisor, workspace, main)
+        {
+            self.publish_matter_changes(workspace, &receipts);
+        }
+    }
+
     pub fn directory(&self) -> &BotDirectory {
         &self.directory
     }
@@ -474,6 +507,7 @@ impl NativeProjectHost {
                 .iter()
                 .any(|s| s.status == "queued")
             || self.inbox.has_pending(workspace_id)
+            || MatterService::new(&self.data_home).has_work(workspace_id)
             || self
                 .supervisor
                 .has_due_coordination_wakes(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
@@ -635,16 +669,22 @@ impl NativeProjectHost {
             Box::pin(self.recover_workspace_barrier(workspace_id, cancel)).await?;
         }
 
+        self.pump_matter(workspace_id, &conv_id);
+
         // Step 1: Consume pending durable inputs into bot conversation.
-        let consumed = self
-            .inputs
-            .consume(workspace_id, &conv_id, &self.conversations, true)?;
+        let consumed =
+            self.inputs
+                .consume_with_route(workspace_id, &self.conversations, true, |input| {
+                    Ok(input.thread_target.conversation(&conv_id).to_owned())
+                })?;
         report.inputs_consumed = consumed.consumed.len();
         if !consumed.consumed.is_empty()
             && let Ok(guard) = self.inputs_consumed_listener.lock()
             && let Some(listener) = guard.as_ref()
         {
-            listener(workspace_id, &conv_id, consumed.consumed.len());
+            for input in &consumed.consumed {
+                listener(workspace_id, input.thread_target.conversation(&conv_id), 1);
+            }
         }
 
         if self.takeover_requested(workspace_id) {
@@ -661,8 +701,25 @@ impl NativeProjectHost {
         // inputs against their terminal records before any provider or tool can run.
         let mut recovered = false;
         if pending.len() > consumed.consumed.len() {
-            let settled =
-                self.settled_user_inputs(workspace_id, &conv_id, &pending, None, false)?;
+            let threads: HashSet<_> = pending
+                .iter()
+                .map(|input| input.thread_target.conversation(&conv_id))
+                .collect();
+            let mut settled = Vec::new();
+            for thread in threads {
+                let inputs: Vec<_> = pending
+                    .iter()
+                    .filter(|input| input.thread_target.conversation(&conv_id) == thread)
+                    .cloned()
+                    .collect();
+                settled.extend(self.settled_user_inputs(
+                    workspace_id,
+                    thread,
+                    &inputs,
+                    None,
+                    false,
+                )?);
+            }
             if !settled.is_empty() {
                 pending = self
                     .inputs
@@ -679,13 +736,19 @@ impl NativeProjectHost {
             return Ok(Some((conv_id, ws_path, report, true)));
         }
         for (idx, input) in pending.iter().enumerate() {
+            let input_conversation = input.thread_target.conversation(&conv_id);
+            let deferred: Vec<_> = pending[idx + 1..]
+                .iter()
+                .filter(|next| next.thread_target == input.thread_target)
+                .cloned()
+                .collect();
             if cancel.is_cancelled()
                 && !self
                     .runner
                     .activity_for(workspace_id)
                     .is_some_and(|activity| {
                         activity.finished_at.is_none()
-                            && activity.conversation_id == conv_id
+                            && activity.conversation_id == input_conversation
                             && activity.reply_to == [format!("input-{}", input.input_id)]
                     })
             {
@@ -702,7 +765,7 @@ impl NativeProjectHost {
                 &RunTurnOptions {
                     workspace_id,
                     workspace_path: &ws_path,
-                    conversation_id: &conv_id,
+                    conversation_id: input_conversation,
                     kind: "user",
                     user_inputs: std::slice::from_ref(input),
                     wake_events: &[],
@@ -717,7 +780,7 @@ impl NativeProjectHost {
                 verifier_model,
                 TurnAdmission {
                     retry_turn: retry_turn.as_deref(),
-                    deferred_user_inputs: &pending[idx + 1..],
+                    deferred_user_inputs: &deferred,
                     ..Default::default()
                 },
                 cancel,
@@ -728,6 +791,8 @@ impl NativeProjectHost {
                 &outcome,
                 parse_iso_ms(&now_iso()).unwrap_or(0),
             );
+            self.publish_matter_changes(workspace_id, &outcome.matter_changes);
+            self.pump_matter(workspace_id, &conv_id);
             report.bot_turns_run += 1;
             let should_mark_executed = !matches!(
                 outcome.end,
@@ -750,7 +815,7 @@ impl NativeProjectHost {
                 && !self
                     .settled_user_inputs(
                         workspace_id,
-                        &conv_id,
+                        input_conversation,
                         std::slice::from_ref(input),
                         Some(&outcome.turn_id),
                         true,
@@ -897,17 +962,21 @@ impl NativeProjectHost {
         let Some(conv_id) = profile.agent_conversation_id else {
             return Ok(false);
         };
-        let consumed = self
-            .inputs
-            .consume(workspace_id, &conv_id, &self.conversations, true)?;
-        if consumed.pending_execution.is_empty() {
+        let consumed =
+            self.inputs
+                .consume_with_route(workspace_id, &self.conversations, true, |input| {
+                    Ok(input.thread_target.conversation(&conv_id).to_owned())
+                })?;
+        let Some(first) = consumed.pending_execution.first() else {
             return Ok(false);
-        }
+        };
         let anchors: Vec<String> = consumed
             .pending_execution
             .iter()
+            .filter(|input| input.thread_target == first.thread_target)
             .map(|inp| format!("input-{}", inp.input_id))
             .collect();
+        let conv_id = first.thread_target.conversation(&conv_id).to_owned();
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         // Host and loader details may contain provider response bodies or private endpoints.
         let content = if code == "MODEL_UNAVAILABLE" {
@@ -1102,25 +1171,30 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let pending = self
+        let matter_service = MatterService::new(&self.data_home);
+        let mut pending = self
             .supervisor
             .coordination_wakes(workspace_id, None, now_ms)?;
+
         // The compatibility inbox predates Matter. Its per-session hints must
         // never carry a Matter Worker report into the parent Bot's main chat.
         let mut root_batch = self.inbox.take_batch(workspace_id, now_ms, true);
-        let matter_sessions: HashSet<_> = if self.coordination.has_parent_protocol(workspace_id) {
-            self.supervisor
-                .list_workspace_plans(workspace_id)
-                .into_iter()
-                .filter_map(|plan| {
-                    let origin = &plan["delegationOrigin"];
-                    origin["matterId"].as_str()?;
-                    origin["sessionId"].as_str().map(str::to_owned)
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        if let Ok(changes) =
+            matter_service.admit_wake_sources(workspace_id, now_ms, &root_batch.events)
+        {
+            self.publish_matter_changes(workspace_id, &changes);
+        }
+        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
+        let matter_sessions: HashSet<_> = self
+            .supervisor
+            .list_workspace_plans(workspace_id)
+            .into_iter()
+            .filter_map(|plan| {
+                let origin = &plan["delegationOrigin"];
+                origin["matterId"].as_str()?;
+                origin["sessionId"].as_str().map(str::to_owned)
+            })
+            .collect();
         let original_events = root_batch.events.len();
         root_batch.events.retain(|event| {
             crate::wake_envelope::wake_event_session_id(event)
@@ -1140,10 +1214,15 @@ impl NativeProjectHost {
             target = thread.to_owned();
         }
         let matter_thread = target != conv_id;
+        let parent_id = conv_id;
+        if matter_thread {
+            self.ensure_matter_thread(workspace_id, &target)?;
+        }
         let conv_id = target.as_str();
         let coordination_events: Vec<_> = pending
             .into_iter()
             .filter(|event| event["targetConversationId"] == conv_id)
+            .take(if matter_thread { 4 } else { usize::MAX })
             .collect();
         if self.is_wake_held(workspace_id, now_ms) {
             self.supervisor.settle_coordination_wakes(
@@ -1300,7 +1379,8 @@ impl NativeProjectHost {
         if failed.is_none() {
             events.extend(coordination_events);
         }
-        if events.is_empty() || (failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
+        if events.is_empty()
+            || (!matter_thread && failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
         {
             self.inbox
                 .commit_batch(workspace_id, batch.through_seq, true)?;
@@ -1406,7 +1486,14 @@ impl NativeProjectHost {
                 && outcome.messaged_session_ids.is_empty()
                 && outcome.spawned_session_ids.is_empty(),
         )?;
+        self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
+            if observed {
+                matter_service
+                    .settle_wakes(workspace_id, &events)
+                    .map_err(|error| error.project_error())?;
+            }
+            self.pump_matter(workspace_id, parent_id);
             return Ok(Some(outcome));
         }
         let finished_ms = parse_iso_ms(&now_iso()).unwrap_or(now_ms);
@@ -2123,6 +2210,7 @@ impl NativeProjectHost {
                         match phase {
                             "lease" => {
                                 self.supervisor.resume_parent_erasure(workspace_id)?;
+                                let _ = MatterService::new(&self.data_home).resume_memory_erasure();
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
                             "inputs" => {
@@ -2168,6 +2256,7 @@ impl NativeProjectHost {
                                 let _ =
                                     self.obligation_service().suspend_live(workspace_id, &plans);
                                 if let Some(ref conv_id) = conv_id_opt {
+                                    self.pump_matter(workspace_id, conv_id);
                                     self.reconcile_deliveries(
                                         workspace_id,
                                         conv_id,
@@ -2436,6 +2525,7 @@ impl NativeProjectHost {
             })?;
 
         if let Some(conversation_id) = &profile.agent_conversation_id {
+            self.pump_matter(workspace_id, conversation_id);
             report.settled_deliveries = self
                 .reconcile_deliveries(
                     workspace_id,
@@ -2989,6 +3079,37 @@ impl NativeProjectHost {
             }
         }
         self.inputs.submit_input(req)
+    }
+
+    pub fn submit_matter_input(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        matter_id: &str,
+    ) -> Result<ProjectInput, ProjectError> {
+        if req.answer_to.is_some() || req.history_ref.is_some() || req.history_snapshot_id.is_some()
+        {
+            return Err(ProjectError::code("INVALID_INPUT"));
+        }
+        self.ensure_matter_thread(req.workspace_id, matter_id)?;
+        self.inputs
+            .submit_input_target(req, ConversationThreadTarget::Matter(matter_id.to_owned()))
+    }
+
+    pub(crate) fn ensure_matter_thread(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<(), ProjectError> {
+        let profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let parent = profile
+            .agent_conversation_id
+            .as_deref()
+            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        MatterService::new(&self.data_home).ensure_thread(workspace, id, parent)
     }
 
     /// Handle a user reply answering a worktree handoff / merge-conflict question card.
