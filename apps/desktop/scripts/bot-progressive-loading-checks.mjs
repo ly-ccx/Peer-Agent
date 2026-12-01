@@ -40,7 +40,19 @@ export async function checkBotProgressiveLoading({page,until,report,captureDirec
     await Promise.all(button.getAnimations().map(animation=>animation.finished.catch(()=>{})));
   });
   await page.screenshot({path:path.join(captureDirectory,'conversation-initial-failed-light.png')});
-  mode('',true);await until(()=>page.evaluate(workspaceId=>window.peerAgent.projectAgentReadConversation({workspaceId,view:'interactions',limit:1}),original.workspaceId),result=>result.ok);await page.getByRole('button',{name:'重试',exact:true}).click();
+  // Simulate the read service becoming available when the user retries. Until
+  // the real click, background refreshes still see the same controlled fault.
+  let retrySelected = false;
+  await page.exposeBinding('rcRestoreConversationReads', () => {
+    mode('', true);
+    retrySelected = true;
+  });
+  const retry = page.locator('.bot-thread-failed').getByRole('button', { name: '重试', exact: true });
+  await retry.evaluate(button => button.addEventListener('click', event => {
+    if (event.isTrusted) void window.rcRestoreConversationReads();
+  }, { capture: true, once: true }));
+  await retry.click();
+  await until(() => retrySelected, Boolean);
   await until(()=>page.locator('[id^="bot-msg-"]').count(),count=>count>0);
   await until(()=>page.locator('.bot-thread-error, .bot-thread-feedback').count(),count=>count===0);
   await page.screenshot({path:path.join(captureDirectory,'conversation-recovered-light.png')});

@@ -516,6 +516,15 @@ test('the main workspace opens canonical interactive deliveries, restores result
     assert.equal(readingChanged, true, 'the layout guard has a real unsaved reading position');
     await page.locator('.resource-layout-notice').waitFor();
     await electron.evaluate(() => globalThis.workspaceFixture.replaceOwner());
+    // Start the main window's owner reconciliation while its rejected layout
+    // and both fixed views are established. The native windows settle separately.
+    await electron.evaluate(() => globalThis.workspaceFixture.closeSource());
+    const ownerRecovery = page.getByRole('region', { name: 'Previous view input recovery' });
+    const preservedInput = page.getByLabel('Preserved local input', { exact: true });
+    const mainRecovery = ownerRecovery.filter({ has: preservedInput });
+    const remainingView = ownerRecovery.filter({ hasNot: preservedInput });
+    await mainRecovery.getByLabel('Preserved local input', { exact: true }).waitFor();
+    await remainingView.getByRole('button', { name: 'Discard local changes', exact: true }).waitFor();
     await revised.getByRole('button', { name: 'Close this window', exact: true }).click();
     const nativeRecovery = revised.getByRole('region', { name: 'Previous view input recovery' });
     await nativeRecovery.getByRole('button', { name: 'Check previous save', exact: true }).waitFor();
@@ -562,17 +571,11 @@ test('the main workspace opens canonical interactive deliveries, restores result
     await previous.getByRole('button', { name: 'Close this window', exact: true }).click();
     await closedReading;
 
-    await electron.evaluate(() => globalThis.workspaceFixture.closeSource());
-    const mainRecovery = page.getByRole('region', { name: 'Previous view input recovery' })
-      .filter({ has: page.getByLabel('Preserved local input', { exact: true }) });
-    await mainRecovery.getByLabel('Preserved local input', { exact: true }).waitFor();
     assert.ok((await mainRecovery.getByLabel('Preserved local input', { exact: true }).inputValue()).includes('Trial name: Main local recovery'));
     assert.equal(page.isClosed(), false);
     await page.screenshot({ path: path.join(root, 'workspace-owner-replacement.png'), animations: 'disabled' });
     await discard(page, mainRecovery);
     await mainRecovery.waitFor({ state: 'detached' });
-    const remainingView = page.getByRole('region', { name: 'Previous view input recovery' })
-      .filter({ hasNot: page.getByLabel('Preserved local input', { exact: true }) });
     await remainingView.getByRole('button', { name: 'Discard local changes', exact: true }).waitFor();
     assert.equal(await page.getByText('You can close or reload again.', { exact: true }).count(), 0,
       'discarding one replaced view does not release the other view or unblock closing');
