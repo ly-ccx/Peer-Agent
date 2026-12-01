@@ -437,7 +437,7 @@ impl MatterRead<'_> {
     ) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
             "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2
-             AND (?3=0 OR state IN ('queued','running','stopping','unknown'))
+             AND (?3=0 OR state IN ('queued','running','waiting','stopping','unknown'))
              ORDER BY rowid DESC LIMIT ?4 OFFSET ?5",
         )?;
         documents(stmt.query_map(
@@ -529,7 +529,7 @@ impl MatterRead<'_> {
     pub fn has_unsettled_execution(&self, id: &str) -> MatterStoreResult<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND state IN
-                ('queued','running','stopping','unknown')) OR EXISTS(
+                ('queued','running','waiting','stopping','unknown')) OR EXISTS(
                 SELECT 1 FROM matter_outbox o JOIN matters m USING(matter_id)
                 WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind IN ('dispatch_run','stop_run') AND o.state<>'settled')",
             params![self.scope, id], |r| r.get(0),

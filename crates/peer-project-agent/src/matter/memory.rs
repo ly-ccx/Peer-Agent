@@ -107,10 +107,7 @@ pub(crate) fn managed_prompt_indexes(
                 }
             })
             .collect::<Vec<_>>()
-            .join(
-                "
-",
-            )
+            .join("\n")
             .chars()
             .take(4000)
             .collect();

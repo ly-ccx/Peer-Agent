@@ -643,12 +643,14 @@ pub(super) fn run_fact(
             | "verification_failed",
             _,
         ) => "settled",
-        (_, "queued" | "awaiting_approval") => "queued",
+        ("waiting_user" | "waiting_agent" | "awaiting_approval" | "paused", _) => "waiting",
+        (_, "queued") => "queued",
         _ => "running",
     };
     json!({
         "sessionId":summary.session_id,"followUpEpoch":summary.follow_up_epoch.unwrap_or_default(),
         "role":"worker","executionMode":mode,"state":state,"hostStatus":summary.status,
+        "approvalId":summary.approval_id,
         "startedAt":plan["createdAt"],"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,

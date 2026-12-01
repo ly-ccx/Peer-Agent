@@ -1449,7 +1449,12 @@ pub(crate) fn commit_composed_reply(
         .read(&state.workspace_id)
         .and_then(|p| p.proactivity)
         .unwrap_or_else(|| "standard".into());
-    let surfacing = if state.kind == "user" || fallback {
+    let pinned_matter_thread = state
+        .matter
+        .target
+        .as_ref()
+        .is_some_and(|(id, _)| *id == state.conversation_id);
+    let surfacing = if state.kind == "user" || fallback || pinned_matter_thread {
         Surfacing::Message
     } else {
         let cites_user_task = sessions.iter().any(|session| {
@@ -2769,6 +2774,14 @@ fn execute_project_capability(
         .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
     if !state.holds_lease {
         return Err(ProjectError::code("LEASE_REQUIRED").into());
+    }
+    if capability.starts_with("local.delegation.")
+        && let Some(session) = args["sessionId"].as_str()
+        && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, session)
+        && plan["delegationOrigin"]["matterBriefRevision"].is_number()
+        && plan["delegationOrigin"]["matterThreadConversationId"] != state.conversation_id
+    {
+        return Err(ProjectError::code("out_of_scope").into());
     }
     match capability {
         cap if crate::matter::tools::CAPABILITIES.contains(&cap) => {

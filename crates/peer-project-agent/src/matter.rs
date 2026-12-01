@@ -166,6 +166,8 @@ enum WakeKind {
     Timer,
     ObjectiveWatch,
     UserDecision,
+    HostApproval,
+    WorkerCoordination,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -2203,6 +2203,20 @@ impl SessionSupervisor {
             let prefix: String = req.title.chars().take(30).collect();
             format!("retry-{count}-{}-{prefix}", &plan_id[5..13])
         });
+        let research_root = matter
+            .as_ref()
+            .filter(|binding| binding.execution_mode == "read_only_research")
+            .map(|_| {
+                self.data_home
+                    .join("project-runtime")
+                    .join(&req.workspace_id)
+                    .join("matter-research")
+                    .join(&plan_id)
+            });
+        if let Some(path) = &research_root {
+            fs::create_dir_all(path)
+                .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
+        }
         let delivery_binding = if let Some(commit) = matter
             .as_ref()
             .and_then(|binding| binding.review_commit.as_deref())
@@ -2253,6 +2267,8 @@ impl SessionSupervisor {
                     "targetWorkspacePath": req.workspace_path,
                 }),
             }
+        } else if let Some(path) = &research_root {
+            json!({"executionIsolation":"none", "targetWorkspacePath":path})
         } else {
             json!({
                 "executionIsolation": "none",
@@ -2424,6 +2440,7 @@ impl SessionSupervisor {
             "originWorkspacePath": req.workspace_path,
             "targetWorkspacePath": delivery_binding["worktreePath"].as_str()
                 .map(PathBuf::from)
+                .or_else(|| research_root.clone())
                 .unwrap_or_else(|| req.workspace_path.clone()),
             "title": req.title.trim(),
             "goal": req.brief.trim(),

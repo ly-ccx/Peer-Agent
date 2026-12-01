@@ -16,6 +16,39 @@ impl MatterError {
     }
 }
 
+fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {
+    if unresolved_decision(doc) {
+        let decision = &doc["needsYouDecision"];
+        return Some(Waiting {
+            reason: decision["question"].as_str()?.to_owned(),
+            source: WakeSource {
+                kind: WakeKind::UserDecision,
+                r#ref: decision["requestId"].as_str()?.to_owned(),
+            },
+        });
+    }
+    if let Some(human) = human {
+        return Some(Waiting {
+            reason: "Waiting for a host approval or user input".to_owned(),
+            source: WakeSource {
+                kind: WakeKind::HostApproval,
+                r#ref: human["approvalId"]
+                    .as_str()
+                    .or_else(|| human["sessionId"].as_str())?
+                    .to_owned(),
+            },
+        });
+    }
+    let run = runs.iter().find(|run| run["state"] == "waiting")?;
+    Some(Waiting {
+        reason: "Waiting for the linked Worker to resume".to_owned(),
+        source: WakeSource {
+            kind: WakeKind::WorkerCoordination,
+            r#ref: run["sessionId"].as_str()?.to_owned(),
+        },
+    })
+}
+
 impl MatterService {
     pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
         let origin = &plan["delegationOrigin"];
@@ -192,10 +225,12 @@ impl MatterService {
             let Some(session) = run["sessionId"].as_str() else {
                 continue;
             };
-            if matches!(run["state"].as_str(), Some("queued" | "running"))
-                && supervisor
-                    .control_session(scope, session, "cancel", "Matter cancelled", true)
-                    .is_err()
+            if matches!(
+                run["state"].as_str(),
+                Some("queued" | "running" | "waiting")
+            ) && supervisor
+                .control_session(scope, session, "cancel", "Matter cancelled", true)
+                .is_err()
             {
                 return Ok(());
             }
@@ -253,19 +288,35 @@ impl MatterService {
                 tx.link_run(id, &summary.session_id, epoch, &run)?;
                 let updated = op.record(tx, &doc, "run_settled", "", run.clone())?;
                 let live = tx.runs(id, 0, 100, true)?;
-                let waiting = live.iter().any(|run| {
-                    run["hostStatus"] == "waiting_user" || run["hostStatus"] == "awaiting_approval"
+                let human_run = live.iter().find(|run| {
+                    matches!(
+                        run["hostStatus"].as_str(),
+                        Some("waiting_user" | "awaiting_approval")
+                    )
                 });
-                doc["otherHumanGate"] = waiting.into();
-                doc["needsYou"] = (waiting || unresolved_decision(&doc)).into();
-                if doc["status"] == "in_progress"
-                    && !live.iter().any(|run| run["state"] == "running")
+                let needs_you = human_run.is_some() || unresolved_decision(&doc);
+                doc["otherHumanGate"] = human_run.is_some().into();
+                doc["needsYou"] = needs_you.into();
+                let progressing = live.iter().any(|run| run["state"] == "running");
+                let owned_wait = doc["waiting"]["source"]["kind"]
+                    .as_str()
+                    .is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            "host_approval" | "worker_coordination" | "user_decision"
+                        )
+                    });
+                if !doc["cancelSettling"].as_bool().unwrap_or_default()
+                    && (matches!(doc["status"].as_str(), Some("in_progress" | "pending"))
+                        || owned_wait)
                 {
-                    set_state(&mut doc, Status::Pending, None)?;
-                } else if doc["status"] == "pending"
-                    && live.iter().any(|run| run["state"] == "running")
-                {
-                    set_state(&mut doc, Status::InProgress, None)?;
+                    if progressing {
+                        set_state(&mut doc, Status::InProgress, None)?;
+                    } else if let Some(wait) = run_wait(&doc, human_run, &live) {
+                        set_state(&mut doc, Status::Waiting, Some(&wait))?;
+                    } else {
+                        set_state(&mut doc, Status::Pending, None)?;
+                    }
                 }
                 if run["state"] == "settled"
                     && old["state"] != "settled"
@@ -624,6 +675,7 @@ impl MatterService {
                     })
             }
             WakeKind::UserDecision => true,
+            WakeKind::HostApproval | WakeKind::WorkerCoordination => false,
         };
         if known {
             Ok(())
