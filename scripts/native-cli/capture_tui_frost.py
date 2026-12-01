@@ -43,7 +43,9 @@ def pty_frame(path):
     width, height = 120, 34
     screen = pyte.Screen(width, height)
     pyte.ByteStream(screen).feed(path.read_bytes())
-    text = "\n".join(screen.display)
+    text = "\n".join(
+        "".join(screen.buffer[y][x].data for x in range(width)) for y in range(height)
+    )
     assert "已决定" in text and "Needs You · 快捷决策" not in text, text
     cells = []
     for y in range(height):
