@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNod
 import { createPortal } from 'react-dom';
 import type { BotInspect } from '../drawer/agentProcess';
 import type { BotAvatarMood } from '../state/botAvatarState';
-import { replyRowContains, replyRowMood, replyRowRunning, type BotReplyRow } from '../state/botReplyContinuity';
+import { relatedReplyDetailIds, replyRowContains, replyRowMood, replyRowRunning, type BotReplyRow } from '../state/botReplyContinuity';
 import { useLiveToolReveal } from './useLiveToolReveal';
 import { quoteRefsFor } from '../state/botConversationState';
 import { replyDetailsRow } from '../state/botActivityState';
@@ -139,9 +139,7 @@ export function BotConversation({
   const detailsKey = detailsRow?.type === 'activity' ? detailsRow.activity.turnId
     : detailsRow?.type === 'message' ? detailsRow.message.turnId ?? detailsRow.message.id : replyDetailsId ?? '';
   const relatedReply = conversation.viewRows.find(row => row.type === 'reply' && replyRowContains(row, replyDetailsId));
-  const relatedTurns = relatedReply?.type === 'reply' ? [...new Set([
-    ...relatedReply.messages.map(message => message.turnId || message.id), ...(relatedReply.activity ? [relatedReply.activity.turnId] : []),
-  ])].filter(id => id !== detailsKey) : [];
+  const relatedTurns = relatedReply?.type === 'reply' ? relatedReplyDetailIds(relatedReply, detailsKey) : [];
   const [detailsOpen, setDetailsOpen] = useState<Record<string, Record<string, boolean>>>({});
   const detailsDisclosure = { open: detailsOpen[detailsKey] ?? { main: true }, toggle: (key: string, value: boolean) => {
     setDetailsOpen(current => current[detailsKey]?.[key] === value ? current : {
