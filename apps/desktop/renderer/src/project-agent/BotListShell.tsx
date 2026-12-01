@@ -808,7 +808,7 @@ export function BotListShell({
           }}
         />
       </aside>
-      <section className="bot-main" aria-label={opened?.profile.displayName ?? i18n.t('projectAgent.list.mainEmptyTitle')}>
+      <section className="bot-main" tabIndex={-1} aria-label={opened?.profile.displayName ?? i18n.t('projectAgent.list.mainEmptyTitle')}>
         {(pageOverride || !opened) && sidebarExpandButton ? (
           <header className="bot-main-head">{sidebarExpandButton}</header>
         ) : null}

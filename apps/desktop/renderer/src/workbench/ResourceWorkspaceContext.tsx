@@ -11,6 +11,7 @@ import { MAIN_MIN_WIDTH, WORKBENCH_MIN_WIDTH, useWorkbench } from './WorkbenchCo
 import { WorkbenchPanel } from '../app/components/deferredPanels';
 import { addBrowserTab, createBrowserTabSession } from './browserSessionState';
 import { resourceLayoutBounds, resourceWebUrl } from './resourceWorkspaceState';
+import { restoreResourceWorkspaceFocus } from './resourceWorkspaceFocus';
 import { documentReferenceLocation } from '../chat/components/markdown/documentReference';
 import { createDocumentTabSession, openDocumentTab, normalizeDocumentComparison, type DocumentComparison } from './documentSessionState';
 import './resource-workspace.css';
@@ -149,15 +150,10 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   useLayoutEffect(() => {
     if (!focusAfterIntent.current) return;
     focusAfterIntent.current = false;
-    const previous = returnFocus.current;
-    // A task action can already have focused its exact message or Composer in
-    // a child layout effect. That explicit destination outranks close fallback.
-    if (!workbench.open && root.current?.querySelector('.bot-resource-primary')?.contains(document.activeElement)
-      && !document.activeElement?.closest('[inert],[hidden],[aria-hidden="true"]')) return;
-    if (!workbench.open && previous?.isConnected && root.current?.querySelector('.bot-resource-primary')?.contains(previous)
-      && !previous.closest('[inert],[hidden],[aria-hidden="true"]') && previous.getClientRects().length) {
-      previous.focus({ preventScroll: true });
-      if (document.activeElement === previous) return;
+    if (!workbench.open) {
+      const primary = root.current?.querySelector<HTMLElement>('.bot-resource-primary');
+      if (primary) restoreResourceWorkspaceFocus(primary, returnFocus.current);
+      return;
     }
     const target = focusArea === 'resource'
       ? root.current?.querySelector<HTMLElement>('.resource-workspace-header [aria-selected="true"], .resource-detail-heading > span')
