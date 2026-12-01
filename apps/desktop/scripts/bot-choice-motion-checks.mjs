@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 
 /** Frame evidence comes from the actual button, receipt, DOM identity and scroll position. */
-export async function checkBotChoiceMotion({ page, ask, canonical, report, captureDirectory }) {
+export async function checkBotChoiceMotion({ page, ask, canonical, until, report, captureDirectory }) {
   const viewport = page.viewportSize();
   const theme = await page.evaluate(() => document.documentElement.dataset.theme);
   const cases = [];
@@ -57,7 +57,10 @@ export async function checkBotChoiceMotion({ page, ask, canonical, report, captu
       assert.ok(result.continuous, 'provisional input must not remount at durable receipt');
       assert.ok(frames.some(frame => frame.inputId));
       assert.equal(frames.at(-1).height, 0);
-      const inputs = canonical().filter(row => row.kind === 'user_input' && row.answerTo === `card:question:reply:${replyId}`);
+      // The card closes on enqueue. The same operation is written to the
+      // canonical conversation after the host consumes that queued answer.
+      const inputs = await until(() => canonical().filter(row => row.kind === 'user_input'
+        && row.answerTo === `card:question:reply:${replyId}`), rows => rows.length > 0);
       assert.equal(inputs.length, 1);
       assert.equal(inputs[0].content, '其它工具里的工作记录');
       const opacity = frames.filter(frame => frame.opacity !== null).map(frame => frame.opacity);

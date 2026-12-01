@@ -125,6 +125,7 @@ export async function openReplyDetails(page, message) {
 }
 
 export async function closeReplyDetails(page) {
+  await closeCompactWorkPanel(page);
   const replyId = await page.locator(BOT_DETAIL_SURFACE).locator('.bot-reply-details').getAttribute('data-reply-id');
   const mountedTrigger = await page.evaluate(id => {
     const reply = document.getElementById(`bot-msg-${id}`)?.closest('.bot-reply, .bot-system');

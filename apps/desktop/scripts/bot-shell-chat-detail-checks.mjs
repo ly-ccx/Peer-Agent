@@ -286,5 +286,5 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   report.questionRetirement = { noImplicitAnswer: true, choicesRetired: true, badgeCleared: true, historyRetained: true, retainedAfterSwitch: true };
   checks.push('a new topic quoting an older reply retires the pending question and needs-you badge without an answer; switching back preserves history without controls');
-  await checkBotChoiceMotion({ page, ask, canonical, report, captureDirectory });
+  await checkBotChoiceMotion({ page, ask, canonical, until, report, captureDirectory });
 }

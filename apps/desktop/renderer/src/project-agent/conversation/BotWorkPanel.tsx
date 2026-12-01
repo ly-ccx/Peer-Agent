@@ -100,6 +100,9 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
       // A docked diagnostic or resource drawer can reduce a wide window to a
       // narrow reading stage. Reserve enough room for the thread and composer.
       const canDock = query.matches && stage.clientWidth >= 700;
+      // Entering the dock ends the old modal visit. A later diagnostic open
+      // must not reopen that modal over the surface the user just requested.
+      if (canDock) setChoices(current => current.compact ? { ...current, compact: false } : current);
       if (!canDock && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
       setWide(canDock);
     };

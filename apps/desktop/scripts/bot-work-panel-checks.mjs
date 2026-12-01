@@ -36,7 +36,10 @@ export async function legacySessionEntry(page, session) {
   await openWorkPanel(page);
   const group = page.locator('.bot-work-panel [data-group="legacy"]');
   if (await group.getAttribute('open') === null) await group.locator(':scope > summary').click();
-  return group.locator(`button[data-session-id=${JSON.stringify(session.sessionId)}]`);
+  const row = group.locator(`button[data-session-id=${JSON.stringify(session.sessionId)}]`);
+  await row.waitFor();
+  await page.waitForFunction(() => Boolean(document.querySelector('.bot-work-panel [data-group="legacy"][open][data-motion-settled="true"]')));
+  return row;
 }
 
 export async function openTaskInspector(page) {
