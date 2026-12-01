@@ -432,7 +432,7 @@
 }
 
 .motion-spin {
-  animation: motion-spin var(--za-motion-slow) linear infinite;
+  animation: motion-spin var(--motion-spin-duration, var(--za-motion-slow)) linear infinite;
 }
 
 /* Controlled menus/popovers share mount, exit and static end states. */

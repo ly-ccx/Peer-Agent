@@ -254,6 +254,12 @@
   white-space: nowrap;
 }
 
+.bot-task-followup-actions {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+}
+
 .bot-task-send-btn {
   display: inline-flex;
   flex: none;
@@ -422,4 +428,17 @@
 .bot-inspector-meta code {
   font-family: var(--font-mono);
   font-size: 11px;
+}
+
+.bot-task-send-btn.bot-task-stop-btn {
+  background: var(--control-fill);
+  color: var(--graphite-base);
+}
+
+.bot-task-stop-btn:hover:not(:disabled) {
+  background: var(--ui-surface-hover);
+}
+
+.bot-task-stop-btn:disabled {
+  color: var(--graphite-mute);
 }
