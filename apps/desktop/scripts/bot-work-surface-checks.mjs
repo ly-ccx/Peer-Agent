@@ -1,6 +1,6 @@
 import { checkWorkPanelLayout, checkParallelPanelTasks, legacySessionEntry, openWorkPanel } from './bot-work-panel-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
-import { openReplyDetails, closeReplyDetails, scrollToBotMessage } from './bot-reply-details-checks.mjs';
+import { openReplyDetails, closeReplyDetails, hoverBotReply, scrollToBotMessage } from './bot-reply-details-checks.mjs';
 import { checkBotEvidence } from './bot-evidence-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
@@ -12,7 +12,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   const checks = report.workSurfaces = [];
   const reply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, reply);
-  await reply.locator('.bot-reply-body').click();
+  await hoverBotReply(page, reply);
 
   const taskReference = reply.locator('.bot-reply-task-references button[data-session-id]');
   assert.equal(await taskReference.count(), 1);
