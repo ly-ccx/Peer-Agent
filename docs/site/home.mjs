@@ -2,8 +2,7 @@ import { desktopScenarios, stories, t } from './copy.mjs';
 import { currentLanguage, onLanguage } from './site.mjs';
 
 let activeStage = 'desktop';
-let activeScenario = 'approval';
-let activeCapture = 'home';
+let activeScenario = 'decision';
 let selectedStory = 0;
 
 const stageTabs = [...document.querySelectorAll('[data-stage-tab]')];
@@ -11,7 +10,6 @@ const stagePanels = [...document.querySelectorAll('[data-stage-panel]')];
 const scenarioButtons = [...document.querySelectorAll('[data-scenario]')];
 const simBotButtons = [...document.querySelectorAll('[data-sim-bot]')];
 const scenarioWrap = document.getElementById('stage-scenarios');
-const captureButtons = [...document.querySelectorAll('[data-capture-view]')];
 
 function pick(pair, lang) {
   return pair[lang === 'zh' ? 1 : 0];
@@ -35,7 +33,6 @@ function renderStage() {
   }
 
   renderScenario(lang);
-  renderCapture(lang);
 }
 
 function renderScenario(lang) {
@@ -57,24 +54,24 @@ function renderScenario(lang) {
   setText('sim-thread-title', pick(sc.title, lang));
   setText('sim-thread-sub', pick(sc.sub, lang));
   setText('sim-user-msg', pick(sc.user, lang));
-  setText('sim-user-receipt', pick(sc.receipt, lang));
-  setText('sim-quote-ref', pick(sc.quote, lang));
   setText('sim-reply-body', pick(sc.reply, lang));
   setText('sim-card-title', pick(sc.cardTitle, lang));
-  setText('sim-card-tag', pick(sc.cardTag, lang));
-  setText('sim-card-cmd', pick(sc.cardCmd, lang));
+  setText('sim-card-tag', pick(sc.focus, lang));
+  setText('sim-card-detail', pick(sc.cardDetail, lang));
   setText('sim-composer-text', pick(sc.composer, lang));
-  setText('sim-wp-focus-label', pick(sc.wpFocusLabel, lang));
-  setText('sim-wp-focus-text', pick(sc.wpFocusText, lang));
+  setText('sim-wp-focus-label', pick(sc.focus, lang));
+  setText('sim-wp-focus-text', pick(sc.matter, lang));
 
-  const tagEl = document.getElementById('sim-card-tag');
-  if (tagEl) {
-    tagEl.className = 'sim-card-tag ' + (sc.cardType === 'verified' ? 'good' : 'warn');
-  }
+  setText('sim-matter-name', pick(sc.matter, lang));
+  setText('sim-matter-status', pick(sc.status, lang));
+  setText('sim-delivery', `${pick(sc.focus, lang)} · ${pick(sc.matter, lang)}`);
+  document.getElementById('sim-delivery').hidden = activeScenario !== 'verified';
+  document.getElementById('sim-card-tag').hidden = activeScenario !== 'decision';
 
   const actionsEl = document.getElementById('sim-card-actions');
   if (actionsEl) {
     actionsEl.replaceChildren();
+    actionsEl.hidden = sc.cardActions.length === 0;
     sc.cardActions.forEach((labelPair, index) => {
       const span = document.createElement('span');
       span.className = 'sim-btn-mini' + (index === 0 ? ' primary' : '');
@@ -83,50 +80,19 @@ function renderScenario(lang) {
     });
   }
 
-  const tasksEl = document.getElementById('sim-wp-tasks');
-  if (tasksEl) {
-    tasksEl.replaceChildren();
-    sc.tasks.forEach(task => {
-      const item = document.createElement('div');
-      item.className = 'sim-task-item';
-
-      const top = document.createElement('div');
-      top.className = 'sim-task-top';
-      const strong = document.createElement('span');
-      strong.textContent = pick(task.name, lang);
-      const pct = document.createElement('span');
-      pct.className = 'cli-muted';
-      pct.textContent = task.pct + '%';
-      top.append(strong, pct);
-
-      const sub = document.createElement('div');
-      sub.className = 'sim-task-sub';
-      sub.textContent = pick(task.meta, lang);
-
-      const bar = document.createElement('div');
-      bar.className = 'sim-progress';
-      const fill = document.createElement('i');
-      fill.style.width = task.pct + '%';
-      bar.appendChild(fill);
-
-      item.append(top, sub, bar);
-      tasksEl.appendChild(item);
-    });
-  }
-
   const agentsEl = document.getElementById('sim-wp-agents');
   if (agentsEl) {
     agentsEl.replaceChildren();
-    sc.agents.forEach(agent => {
+    sc.runs.forEach(([title, status]) => {
       const item = document.createElement('div');
       item.className = 'sim-task-item';
       const top = document.createElement('div');
       top.className = 'sim-task-top';
       const name = document.createElement('span');
-      name.textContent = pick(agent.name, lang);
+      name.textContent = pick(title, lang);
       const st = document.createElement('span');
       st.className = 'cli-muted';
-      st.textContent = pick(agent.status, lang);
+      st.textContent = pick(status, lang);
       top.append(name, st);
       item.appendChild(top);
       agentsEl.appendChild(item);
@@ -136,32 +102,17 @@ function renderScenario(lang) {
   const matEl = document.getElementById('sim-wp-materials');
   if (matEl) {
     matEl.replaceChildren();
-    sc.materials.forEach(file => {
+    matEl.closest('.sim-wp-section').hidden = !sc.files.length;
+    sc.files.forEach(file => {
       const row = document.createElement('div');
       row.className = 'sim-material-row';
       const name = document.createElement('span');
       name.textContent = file;
       const hint = document.createElement('span');
-      hint.textContent = lang === 'zh' ? '工作区' : '4th pane';
+      hint.textContent = lang === 'zh' ? '预览' : 'Preview';
       row.append(name, hint);
       matEl.appendChild(row);
     });
-  }
-}
-
-function renderCapture(lang) {
-  captureButtons.forEach(btn => {
-    btn.setAttribute('aria-pressed', String(btn.dataset.captureView === activeCapture));
-  });
-  const homeShot = document.getElementById('capture-home');
-  const profileShot = document.getElementById('capture-profile');
-  if (homeShot) homeShot.hidden = activeCapture !== 'home';
-  if (profileShot) profileShot.hidden = activeCapture !== 'profile';
-  const note = document.getElementById('capture-note');
-  if (note) {
-    note.textContent = activeCapture === 'profile'
-      ? (lang === 'zh' ? '机器人档案 · 角色路由、执行宿主与策略设置' : 'Bot Profile · model routing, host lease and acceptance policy')
-      : (lang === 'zh' ? '机器人列表 · 主对话工作界面（浅色/深色自动随主题切换）' : 'Bot List & main thread (switches automatically with light/dark theme)');
   }
 }
 
@@ -195,17 +146,9 @@ scenarioButtons.forEach(btn => {
 simBotButtons.forEach(btn => {
   btn.disabled = false;
   btn.addEventListener('click', () => {
-    const map = { 'peer-agent': 'approval', 'docs-site': 'parallel', 'research': 'verified' };
-    activeScenario = map[btn.dataset.simBot] || 'approval';
+    const map = { 'peer-agent': 'decision', 'docs-site': 'review', 'research': 'verified' };
+    activeScenario = map[btn.dataset.simBot] || 'decision';
     renderScenario(currentLanguage());
-  });
-});
-
-captureButtons.forEach(btn => {
-  btn.disabled = false;
-  btn.addEventListener('click', () => {
-    activeCapture = btn.dataset.captureView;
-    renderCapture(currentLanguage());
   });
 });
 

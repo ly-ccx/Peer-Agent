@@ -8,10 +8,10 @@ This sample shows how to consume Peer Agent **open runtime** packages without in
 npm install @peer-agent/protocol @peer-agent/runtime-core @peer-agent/runtime-sdk
 ```
 
-Or pin the product version (same as `VERSION` / CLI / Desktop tag):
+To install the preview SDK and its matching dependencies, use the npm `rc` tag:
 
 ```bash
-npm install @peer-agent/runtime-sdk@0.0.1-beta.41
+npm install @peer-agent/runtime-sdk@rc
 ```
 
 ## What you do **not** need
@@ -50,7 +50,7 @@ The open runtime owns ordering, turn lifecycle, and event sequencing.
 
 | Want | Install |
 |------|---------|
-| Terminal product (`peer`) | `npm i -g @peer-agent/cli` |
+| Terminal product (`peer`) | `npm i -g @peer-agent/cli@rc` for the Project Bot preview |
 | Embed runtime in your host | `npm i @peer-agent/runtime-sdk` (+ protocol/core as resolved) |
 | Desktop GUI | Desktop release artifacts |
 
