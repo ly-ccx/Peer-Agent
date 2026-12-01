@@ -33,7 +33,6 @@ impl BotShellState<'_> {
             );
             self.release_idle_workspace(&old);
         }
-        self.pending_tick_retrigger = false;
         self.takeover_pending_since = None;
         self.approval = None;
         self.card_focus = false;
@@ -69,7 +68,8 @@ impl BotShellState<'_> {
             || self
                 .active_workers
                 .values()
-                .any(|worker| worker.workspace_id == workspace);
+                .any(|worker| worker.workspace_id == workspace)
+            || self.queued_ticks.iter().any(|queued| queued == workspace);
         if !active && self.host.holds_lease(workspace) {
             let _ = self.host.release_lease(workspace);
         }
@@ -131,7 +131,9 @@ impl BotShellState<'_> {
         {
             return (false, None);
         }
-        if self.matter_panel.is_run()
+        let on_matter_surface = self.screen == BotScreen::Conversation;
+        if on_matter_surface
+            && self.matter_panel.is_run()
             && !self.matter_panel.work_focus()
             && !self.matter_panel.is_picking()
         {
@@ -148,12 +150,14 @@ impl BotShellState<'_> {
             key,
             &self.bots,
             self.terminal_cols,
-            self.screen == BotScreen::Conversation,
+            on_matter_surface,
             self.composer.draft(),
         );
         let workspace = workspace.as_deref().unwrap_or_default();
         match event {
-            FrostEvent::Ignored => return (!self.matter_panel.is_chat(), None),
+            FrostEvent::Ignored => {
+                return (on_matter_surface && !self.matter_panel.is_chat(), None);
+            }
             FrostEvent::Handled => {}
             FrostEvent::Open(WorkTarget::Matter(id)) => {
                 if let Err(code) = self.matter_panel.open(&self.host, workspace, &id) {

@@ -402,6 +402,12 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.wait_screen('Settingssurviverestart')
         matter.wait_screen('Keepbothfields?')
         matter.wait_screen('发到#1·Checkpersistence')
+        matter.send(b'\x10')  # Command picker can open a retained legacy surface from Matter.
+        matter.wait_screen('命令与快捷键')
+        matter.send(b'\x1b[B' * 5 + b'\r')  # /cards
+        matter.wait_screen('待处理·↑↓选卡片')
+        matter.send(b'\x1b')
+        matter.wait_screen('发到#1·Checkpersistence')
         matter.send(b'1')
         settled = matter.wait_screen(f'#{decision_seq}你·已决定')
         assert '快捷决策' not in settled and '⚑ 需你处理 (1)' not in settled

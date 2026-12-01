@@ -44,7 +44,7 @@ use peer_tui::{
     parse_project_command, render_bot_shell_with_links, terminal_text,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     path::PathBuf,
     sync::Arc,
@@ -179,7 +179,7 @@ struct BotShellState<'a> {
     worker_prompt_rx: mpsc::Receiver<Approval>,
     worker_display_tx: watch::Sender<Display>,
     worker_display_rx: watch::Receiver<Display>,
-    pending_tick_retrigger: bool,
+    queued_ticks: VecDeque<String>,
     takeover_pending_since: Option<Instant>,
     last_activity_revision: u64,
     last_refresh: Instant,
@@ -302,7 +302,7 @@ impl<'a> BotShellState<'a> {
             worker_prompt_rx,
             worker_display_tx,
             worker_display_rx,
-            pending_tick_retrigger: false,
+            queued_ticks: VecDeque::new(),
             takeover_pending_since: None,
             last_activity_revision: 0,
             last_refresh: Instant::now(),
@@ -1233,25 +1233,48 @@ impl<'a> BotShellState<'a> {
     }
 
     fn trigger_background_tick(&mut self) {
-        if self.active_tick.is_some() {
-            self.pending_tick_retrigger = true;
-            return;
+        if let Some(workspace) = self.active_workspace_id.clone() {
+            self.enqueue_tick(&workspace);
+            self.start_next_tick();
         }
-        self.pending_tick_retrigger = false;
-        let Some(ws_id) = self.active_workspace_id.clone() else {
-            return;
-        };
-        let resolved = match self.resolve_role_selection("project_agent") {
+    }
+
+    fn enqueue_tick(&mut self, workspace: &str) {
+        if !self.queued_ticks.iter().any(|queued| queued == workspace) {
+            self.queued_ticks.push_back(workspace.to_owned());
+        }
+    }
+
+    fn start_next_tick(&mut self) {
+        while self.active_tick.is_none() {
+            let Some(workspace) = self.queued_ticks.pop_front() else {
+                break;
+            };
+            let selected = self.active_workspace_id.as_deref() == Some(&workspace);
+            if selected || self.host.holds_lease(&workspace) {
+                self.start_workspace_tick(workspace.clone());
+            }
+            if !selected {
+                self.release_idle_workspace(&workspace);
+            }
+        }
+    }
+
+    fn start_workspace_tick(&mut self, ws_id: String) {
+        let selected = self.active_workspace_id.as_deref() == Some(&ws_id);
+        let resolved = match self.resolve_role_selection_for(Some(&ws_id), "project_agent") {
             Ok(s) => s,
             Err(err) => {
-                self.notice = Some(format!(
-                    "已持久提交输入，但当前未配置模型（{}）；可按 `/model` 配置或由其他宿主处理。",
-                    err.detail
-                ));
+                if selected {
+                    self.notice = Some(format!(
+                        "已持久提交输入，但当前未配置模型（{}）；可按 `/model` 配置或由其他宿主处理。",
+                        err.detail
+                    ));
+                }
                 return;
             }
         };
-        if !self.user_pinned_model {
+        if selected && !self.user_pinned_model {
             self.selected_provider = Some(resolved.entry.provider_id.clone());
             self.selected_model = Some(resolved.entry.model_id.clone());
             self.selected_display_name = Some(resolved.entry.display_name.clone());
@@ -1260,7 +1283,7 @@ impl<'a> BotShellState<'a> {
                 .map(str::to_owned);
         }
         let worker_selection = self
-            .resolve_role_selection("session_worker")
+            .resolve_role_selection_for(Some(&ws_id), "session_worker")
             .map(|r| r.selection)
             .unwrap_or_else(|_| resolved.selection.clone());
         let profile = self.host.profiles().read(&ws_id);
@@ -1269,7 +1292,10 @@ impl<'a> BotShellState<'a> {
             "verifier",
             profile.as_ref().and_then(|p| p.model_policy.as_ref()),
         )
-        .then(|| self.resolve_role_selection("verifier").ok())
+        .then(|| {
+            self.resolve_role_selection_for(Some(&ws_id), "verifier")
+                .ok()
+        })
         .flatten()
         .map(|r| r.selection);
         let home = self.home.clone();
@@ -1408,6 +1434,7 @@ impl<'a> BotShellState<'a> {
 
     async fn shutdown_background_tasks(&mut self) {
         self.approval = None;
+        self.queued_ticks.clear();
         if let Some(active) = self.active_tick.take() {
             active.cancel.cancel();
             let _ = active.task.await;
@@ -1420,6 +1447,7 @@ impl<'a> BotShellState<'a> {
     }
 
     async fn yield_workspace(&mut self, workspace: &str) {
+        self.queued_ticks.retain(|queued| queued != workspace);
         if self
             .active_tick
             .as_ref()
@@ -1444,6 +1472,59 @@ impl<'a> BotShellState<'a> {
         let _ = self.host.release_lease(workspace);
         if self.active_workers.is_empty() {
             self.approval = None;
+        }
+    }
+
+    async fn finish_tick(&mut self, done: ActiveTick) {
+        let workspace = done.workspace_id;
+        let selected = self.active_workspace_id.as_deref() == Some(&workspace);
+        let issue = match done.task.await {
+            Ok(Ok(report)) if report.held_lease => {
+                for session in &report.promoted_session_ids {
+                    self.spawn_background_worker(workspace.clone(), session.clone());
+                }
+                let issue = match report.last_turn.as_ref().map(|turn| &turn.end) {
+                    Some(TurnEndKind::Failed { code }) => Some(format!(
+                        "回复未完成（{}）；可检查 /model 或重新发送重试。",
+                        terminal_text(code)
+                    )),
+                    Some(TurnEndKind::CircuitOpen) => {
+                        Some("代理连续失败，已暂停自动推进；可稍后再试。".to_owned())
+                    }
+                    Some(TurnEndKind::UserStopped) => Some("已停止本轮回复。".to_owned()),
+                    _ => None,
+                };
+                let made_progress = report.inputs_consumed > 0
+                    || report.bot_turns_run > 0
+                    || !report.promoted_session_ids.is_empty()
+                    || report.wake_turns_run > 0;
+                if report.continue_user_inputs || (issue.is_none() && made_progress) {
+                    self.queue_owned_work(&workspace);
+                    None
+                } else {
+                    issue
+                }
+            }
+            Ok(Ok(_)) => {
+                Some("已提交消息，但另一宿主持有执行权；可输入 /takeover 接管。".to_owned())
+            }
+            Ok(Err(error)) => Some(format!("推进暂停（{}）。", terminal_text(&error))),
+            Err(_) => Some("后台推进任务中断。".to_owned()),
+        };
+        if issue.is_some() {
+            self.queued_ticks.retain(|queued| queued != &workspace);
+        }
+        if selected {
+            self.notice = issue;
+            self.refresh_snapshot(false);
+        } else {
+            self.release_idle_workspace(&workspace);
+        }
+    }
+
+    fn queue_owned_work(&mut self, workspace: &str) {
+        if self.host.holds_lease(workspace) && self.host.has_pending_work(workspace) {
+            self.enqueue_tick(workspace);
         }
     }
 
@@ -2114,8 +2195,14 @@ impl<'a> BotShellState<'a> {
             .as_ref()
             .map(|display| display.live.as_str())
             .filter(|text| !text.is_empty());
-        let frost = self.matter_panel.view(live, can_stop_run);
-        let composer = self.matter_panel.composer().unwrap_or(&self.composer);
+        let mut frost = self.matter_panel.view(live, can_stop_run);
+        let mut composer = &self.composer;
+        if self.screen == BotScreen::Conversation {
+            composer = self.matter_panel.composer().unwrap_or(composer);
+        } else {
+            frost.page = peer_tui::frost::FrostPage::Chat;
+            frost.input_focused = true;
+        }
         let mut shown_size = None;
         terminal.draw_frame_with_links(&self.workspace, |frame, links| {
             shown_size = Some((frame.area().width, frame.area().height));
@@ -2330,81 +2417,7 @@ impl<'a> BotShellState<'a> {
                 if self.active_workers.is_empty() {
                     self.approval = None;
                 }
-                let active_workspace =
-                    self.active_workspace_id.as_deref() == Some(done.workspace_id.as_str());
-                let result = done.task.await;
-                if !active_workspace {
-                    if let Ok(Ok(report)) = result {
-                        for sid in report.promoted_session_ids {
-                            self.spawn_background_worker(report.workspace_id.clone(), sid);
-                        }
-                    }
-                    self.release_idle_workspace(&done.workspace_id);
-                    self.refresh_snapshot(false);
-                    self.trigger_if_pending();
-                    self.draw(terminal)?;
-                    continue;
-                }
-                match result {
-                    Ok(Ok(report)) => {
-                        for sid in &report.promoted_session_ids {
-                            self.spawn_background_worker(report.workspace_id.clone(), sid.clone());
-                        }
-                        self.refresh_snapshot(false);
-                        if !report.held_lease {
-                            self.pending_tick_retrigger = false;
-                            self.notice = Some(
-                                "已提交消息，但另一宿主持有执行权；可输入 /takeover 接管。"
-                                    .to_owned(),
-                            );
-                        } else {
-                            match report.last_turn.as_ref().map(|t| &t.end) {
-                                Some(TurnEndKind::Failed { code }) => {
-                                    self.pending_tick_retrigger = false;
-                                    self.notice = Some(format!(
-                                        "回复未完成（{}）；可检查 /model 或重新发送重试。",
-                                        terminal_text(code)
-                                    ));
-                                }
-                                Some(TurnEndKind::CircuitOpen) => {
-                                    self.pending_tick_retrigger = false;
-                                    self.notice = Some(
-                                        "代理连续失败，已暂停自动推进；可稍后再试。".to_owned(),
-                                    );
-                                }
-                                Some(TurnEndKind::UserStopped) => {
-                                    self.pending_tick_retrigger = false;
-                                    self.notice = Some("已停止本轮回复。".to_owned());
-                                }
-                                _ => {
-                                    self.notice = None;
-                                    let made_progress = report.inputs_consumed > 0
-                                        || report.bot_turns_run > 0
-                                        || !report.promoted_session_ids.is_empty()
-                                        || report.wake_turns_run > 0;
-                                    let has_more = self
-                                        .active_workspace_id
-                                        .as_deref()
-                                        .is_some_and(|ws| self.host.has_pending_work(ws));
-                                    if self.pending_tick_retrigger || (made_progress && has_more) {
-                                        self.pending_tick_retrigger = false;
-                                        self.trigger_background_tick();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        self.pending_tick_retrigger = false;
-                        self.notice = Some(format!("推进暂停（{}）。", terminal_text(&err)));
-                        self.refresh_snapshot(false);
-                    }
-                    Err(_) => {
-                        self.pending_tick_retrigger = false;
-                        self.notice = Some("后台推进任务中断。".to_owned());
-                        self.refresh_snapshot(false);
-                    }
-                }
+                self.finish_tick(done).await;
                 dirty = true;
             }
 
@@ -2418,10 +2431,11 @@ impl<'a> BotShellState<'a> {
                 let mut any_error: Option<String> = None;
                 for sid in finished_sids {
                     if let Some(worker) = self.active_workers.remove(&sid) {
-                        let active_workspace = self.active_workspace_id.as_deref()
+                        let selected = self.active_workspace_id.as_deref()
                             == Some(worker.workspace_id.as_str());
                         let result = worker.task.await;
-                        if active_workspace {
+                        self.queue_owned_work(&worker.workspace_id);
+                        if selected {
                             match result {
                                 Ok(Err(err)) if err != "CANCELLED" => any_error = Some(err),
                                 Err(_) => any_error = Some("worker_panicked".to_owned()),
@@ -2442,6 +2456,7 @@ impl<'a> BotShellState<'a> {
                 self.trigger_if_pending();
                 dirty = true;
             }
+            self.start_next_tick();
 
             if self.approval.as_ref().is_some_and(Approval::expired) {
                 self.approval = None;
@@ -2489,7 +2504,6 @@ impl<'a> BotShellState<'a> {
                 }
                 if let Some(ws_id) = self.active_workspace_id.clone() {
                     if self.host.holds_lease(&ws_id) && self.host.takeover_requested(&ws_id) {
-                        self.pending_tick_retrigger = false;
                         self.yield_workspace(&ws_id).await;
                         self.refresh_snapshot(false);
                         self.notice = Some(
@@ -3083,7 +3097,57 @@ pub(super) async fn run_bot_shell(
 
 #[cfg(test)]
 mod tests {
-    use super::is_transient_nav_command;
+    use super::{
+        ActiveTick, BotShellState, CancellationToken, ForegroundTickReport,
+        is_transient_nav_command, theme_store,
+    };
+
+    #[tokio::test]
+    async fn background_tick_keeps_the_lease_until_queued_work_can_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let mut prefs = theme_store::load_preferences(&home);
+        let mut shell = BotShellState::open(home, b.clone(), true, &mut prefs).unwrap();
+        let (a, _) = shell.host.bind_workspace(&a, Some("Background")).unwrap();
+        let (b, _) = shell.host.bind_workspace(&b, Some("Selected")).unwrap();
+        shell.active_workspace_id = Some(b.workspace_id.clone());
+        let workspace = a.workspace_id;
+        shell.host.ensure_lease(&workspace).unwrap();
+        shell
+            .host
+            .submit_user_input(&workspace, "pending", "Finish this task", None)
+            .unwrap();
+        let report = ForegroundTickReport {
+            workspace_id: workspace.clone(),
+            held_lease: true,
+            inputs_consumed: 0,
+            bot_turns_run: 0,
+            promoted_session_ids: Vec::new(),
+            wake_turns_run: 1,
+            last_turn: None,
+            continue_user_inputs: false,
+        };
+        shell
+            .finish_tick(ActiveTick {
+                workspace_id: workspace.clone(),
+                cancel: CancellationToken::new(),
+                task: tokio::spawn(async move { Ok(report) }),
+            })
+            .await;
+        // Both a foreground slice and a worker completion can observe pending work.
+        shell.queue_owned_work(&workspace);
+        assert_eq!(shell.queued_ticks.iter().collect::<Vec<_>>(), [&workspace]);
+        assert!(shell.host.holds_lease(&workspace));
+        assert_eq!(
+            shell.active_workspace_id.as_deref(),
+            Some(b.workspace_id.as_str())
+        );
+        shell.host.close();
+    }
 
     #[test]
     fn transient_nav_commands_are_not_restored_as_composer_drafts() {
