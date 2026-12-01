@@ -16,6 +16,7 @@ export async function openWorkPanel(page) {
     });
     throw new Error(error.message + JSON.stringify(state));
   });
+  await waitForWorkPanelMotion(page);
 }
 
 export async function closeCompactWorkPanel(page) {

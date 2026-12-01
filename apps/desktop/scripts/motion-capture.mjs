@@ -34,7 +34,11 @@ export function installMotionCapture(node, { kind, expectedClicks }) {
           opacity: style.opacity, visibility: style.contentVisibility, open: node.open,
           arrow: getComputedStyle(node.querySelector(':scope > summary > svg:last-child')).transform });
       } else {
-        samples.push({ at: Math.round(now - start), opacity: Number(getComputedStyle(panel).opacity),
+        const scrim = panel.parentElement.querySelector('.bot-work-panel-scrim');
+        const rect = panel.getBoundingClientRect();
+        samples.push({ at: Math.round(now - start), panelOpacity: Number(getComputedStyle(panel).opacity),
+          scrimOpacity: scrim ? Number(getComputedStyle(scrim).opacity) : 0,
+          slide: rect.width ? (rect.right - panel.parentElement.getBoundingClientRect().right) / rect.width : 1,
           open: panel.dataset.motionOpen === 'true', inert: panel.inert });
       }
       if (clicks >= expectedClicks && now - lastClick >= 480) finish(null);

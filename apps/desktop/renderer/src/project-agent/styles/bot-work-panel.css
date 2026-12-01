@@ -5,6 +5,7 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  container: bot-work-layout / inline-size;
   background: var(--ui-surface-inset);
 }
 
@@ -35,6 +36,12 @@
   line-height: var(--ui-line-body);
 }
 .bot-work-panel[hidden] { display: none; }
+
+/* Release the dock as soon as the body shrinks. Resize observers can measure
+ * the conversation before React commits the new mode at this same breakpoint. */
+@container bot-work-layout (width < 720px) {
+  .bot-work-panel[data-work-panel-wide="true"] { display: none; }
+}
 
 .bot-work-panel[data-work-panel-wide="false"] {
   position: absolute;

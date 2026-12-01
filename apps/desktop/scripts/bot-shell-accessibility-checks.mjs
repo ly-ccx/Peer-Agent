@@ -37,7 +37,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   const fixtureRow = page.locator(`#bot-row-${fixtureBot.workspaceId}`);
   await fixtureRow.click();
   await until(() => fixtureRow.getAttribute('aria-selected'), value => value === 'true');
-  const viewport = page.viewportSize();
+  const viewport = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   await page.setViewportSize({ width: 820, height: 760 });
   try {
     report.workPanelDismissal = await checkScopedOverlayDismissal(page);
