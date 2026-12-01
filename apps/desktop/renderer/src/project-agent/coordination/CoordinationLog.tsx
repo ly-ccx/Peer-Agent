@@ -170,8 +170,8 @@ function ScopedCoordinationLog({ target, i18n }: { readonly target: Coordination
     setOpen(expanded);
   }}>
     <summary ref={trigger} aria-controls={contentId}>
-      <PeerIcon name="chevronRight" size={14} />
-      {coordinationText(i18n, 'projectAgent.coordination.log')}
+      <PeerIcon name="chevronRight" size={12} />
+      <span>{coordinationText(i18n, 'projectAgent.coordination.log')}</span>
     </summary>
     <div className="bot-coordination-log-content" ref={content} id={contentId}
       onFocusCapture={() => { focusWasInside.current = true; }}

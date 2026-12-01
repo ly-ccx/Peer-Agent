@@ -8,8 +8,7 @@
   scrollbar-gutter: stable;
 }
 
-.bot-coordination-decision,
-.bot-coordination-log {
+.bot-coordination-decision {
   min-inline-size: 0;
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-detail);
@@ -17,9 +16,6 @@
   color: var(--graphite-base);
   font-size: 12px;
   line-height: 1.5;
-}
-
-.bot-coordination-decision {
   display: grid;
   gap: var(--space-2);
   padding: var(--space-3);
@@ -28,7 +24,6 @@
 
 .bot-coordination-card-label,
 .bot-coordination-handoff,
-.bot-coordination-log > summary,
 .bot-coordination-entry-meta {
   display: flex;
   align-items: center;
@@ -136,10 +131,26 @@
   font-size: 12px;
 }
 
+.bot-coordination-log {
+  /* Match the conversation's tool-detail chevron, and share its track with the body inset. */
+  --coordination-chevron-slot: var(--space-3);
+  --coordination-chevron-gap: var(--space-2);
+  min-inline-size: 0;
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
+  line-height: var(--ui-line-body);
+  overflow-wrap: anywhere;
+}
+
 .bot-coordination-log > summary {
-  padding: var(--space-2) var(--space-3);
-  border-radius: inherit;
+  display: grid;
+  grid-template-columns: var(--coordination-chevron-slot) minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--coordination-chevron-gap);
+  padding: var(--space-2);
+  border-radius: var(--ui-radius-control-compact);
   list-style: none;
+  line-height: var(--ui-line-control);
   font-weight: 600;
   cursor: pointer;
 }
@@ -152,18 +163,26 @@
   background: var(--paper-hover);
 }
 
-.bot-coordination-log > summary .peer-icon {
+.bot-coordination-log > summary > .peer-icon {
+  justify-self: center;
+  color: var(--graphite-soft);
   transition: transform var(--za-motion-fast) var(--za-ease-standard);
 }
 
-.bot-coordination-log[open] > summary .peer-icon {
+.bot-coordination-log[open] > summary > .peer-icon {
   transform: rotate(90deg);
 }
 
 .bot-coordination-log-content {
   display: grid;
   gap: var(--space-2);
-  padding: 0 var(--space-3) var(--space-3);
+  padding-block: 0 var(--space-2);
+  padding-inline: calc(var(--space-2) + var(--coordination-chevron-slot) + var(--coordination-chevron-gap)) var(--space-2);
+}
+
+.bot-coordination-log-content > p {
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
 }
 
 .bot-coordination-error {
@@ -186,18 +205,24 @@
 .bot-coordination-entries > li {
   display: grid;
   gap: var(--space-1);
-  padding: var(--space-2);
+  padding-block: var(--space-2);
+}
+
+.bot-coordination-entries > li + li {
   border-block-start: 1px solid var(--chrome-hairline);
 }
 
 .bot-coordination-entry-meta {
   flex-wrap: wrap;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
   color: var(--graphite-soft);
-  font-size: 11px;
+  font-size: var(--ui-font-meta);
+  line-height: var(--ui-line-control);
 }
 
-.bot-coordination-summary {
-  font-weight: 560;
+.bot-coordination-entry-meta :is(.bot-coordination-badge, .bot-coordination-disposition) {
+  font-size: var(--ui-font-caption);
 }
 
 .bot-coordination-detail,
@@ -229,8 +254,12 @@
   overflow-wrap: anywhere;
 }
 
-.bot-coordination-log summary:focus-visible,
-.bot-coordination-entries:focus-visible,
+.bot-coordination-log > summary:focus-visible,
+.bot-coordination-entries:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
+}
+
 .bot-coordination-reply textarea:focus-visible {
   outline: 2px solid var(--azure-seal);
   outline-offset: -2px;
