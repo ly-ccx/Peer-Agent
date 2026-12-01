@@ -227,6 +227,9 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await until(() => page.locator('.bot-work-panel-feedback').innerText(), text => /暂时|不可用/.test(text));
   assert.equal(await page.locator('.bot-work-panel-feedback button').count(), 1);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'work-panel-unavailable.png') });
+  // Finish the work panel visit before measuring the reply drawer's reading position.
+  await page.locator('.bot-work-panel[aria-hidden="false"] .matter-icon-button').click();
+  await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
   await openReplyDetails(page, reply);
   change(initial.sessions);
   await until(() => work.getAttribute('data-status'), value => value === 'running');
@@ -234,6 +237,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
 
   await openReplyDetails(page, reply);
   assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
+  const replyOpener = await reply.getByRole('button', { name: '回复详情', exact: true }).elementHandle();
   await checkBotEvidence({page,until,report,captureDirectory,context});
   await context.locator('.bot-evidence-list button').first().click();
   await page.locator('.bot-inspect').waitFor();
@@ -245,7 +249,26 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await until(() => context.evaluate(node => node.contains(document.activeElement)), Boolean);
   report.replyEvidenceReturn = { sameReply: true, focusInDetails: true };
   assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
+  const thread = page.locator('.bot-thread');
+  const viewportHeight = await thread.evaluate(node => node.clientHeight);
+  // Read upward one viewport at a time so history prepends can settle between gestures.
+  let wheelSteps = 0;
+  do {
+    await wheelBotConversation(page, -viewportHeight);
+    await page.locator('.bot-thread[aria-busy="false"]').waitFor();
+    wheelSteps++;
+  } while (wheelSteps < 20 && await reply.count());
+  await reply.waitFor({ state: 'detached' });
+  assert.equal(await replyOpener.evaluate(node => node.isConnected), false);
+  await replyOpener.dispose();
+  const scrollTopBeforeClose = await thread.evaluate(node => node.scrollTop);
   await closeReplyDetails(page);
+  const afterClose = await thread.evaluate(node => ({ scrollTop: node.scrollTop, focused: node.ownerDocument.activeElement === node }));
+  assert.equal(afterClose.focused, true, 'closing an unmounted reply restores focus to the conversation');
+  assert.equal(afterClose.scrollTop, scrollTopBeforeClose, 'closing an unmounted reply preserves its reading position');
+  report.virtualizedReplyClose = { openerDisconnected: true, wheelSteps, scrollTopBeforeClose, ...afterClose };
+  checks.push('a reply detail closes to the conversation without scrolling after its opener is virtualized away');
+  await scrollToBotMessage(page, reply);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
   await page.getByRole('tab', { name: '概况', exact: true }).click();
   await page.locator('.bot-overview-identity').waitFor();
