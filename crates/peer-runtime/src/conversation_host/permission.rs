@@ -11,6 +11,7 @@ pub(super) struct PermissionCall<'a> {
     pub call: &'a str,
     pub capability: &'a str,
     pub tool: &'a str,
+    pub resource_scopes: &'a [peer_protocol::ExecutionResourceScope],
     pub args: &'a Value,
 }
 #[derive(Clone)]
@@ -24,6 +25,7 @@ pub(super) struct ToolGrant {
     pub revision: u64,
     pub scopes: Vec<ResolvedReadScope>,
     pub credential_revision: String,
+    pub admission: Option<peer_protocol::ConversationToolAdmission>,
     /// The user decision that already admitted a read outside the workspace in
     /// this call. The Git configuration sources of the same call join it.
     pub outside_read_decision: Option<&'static str>,
@@ -206,6 +208,10 @@ impl Host<'_> {
             || peer_protocol::approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?
                 != grant.digest
+            || grant.admission.as_ref().is_some_and(|binding| {
+                binding.projection_id != projection.id()
+                    || binding.host_epoch != self.run.owner().host_id
+            })
             || !projection.has_capability(&grant.capability)
             || self
                 .credentials
@@ -247,6 +253,7 @@ impl Host<'_> {
         let digest = peer_protocol::approval_args_digest(args)
             .map_err(|_| HostError("permission_arguments_invalid"))?;
         let (level, revision) = self.access.snapshot()?;
+        let admission = self.tool_admission()?;
         let (scope, inside, read_path_error) = if let Some((path, path_unavailable)) = read_path {
             let workspace = self.workspace.clone();
             match self
@@ -339,7 +346,9 @@ impl Host<'_> {
                 false,
             )
         } else {
-            let session_key = (self.worker.is_none() && hook == HookDecision::Allow)
+            let session_key = (self.surface != ExecutionSurface::DirectTurn
+                && self.worker.is_none()
+                && hook == HookDecision::Allow)
                 .then(|| self.session_op_key(revision, capability, args))
                 .transpose()?;
             if let Some(key) = session_key.as_deref()
@@ -394,6 +403,7 @@ impl Host<'_> {
             revision,
             scopes: scope.into_iter().collect(),
             credential_revision,
+            admission,
             // A user-approved read outside the workspace covers the Git
             // configuration sources that the same call discovers.
             outside_read_decision: (granted
@@ -409,6 +419,12 @@ impl Host<'_> {
             prompted,
             read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
+        if let Some(admission) = &grant.admission {
+            grant.facts["capabilityId"] = json!(capability);
+            grant.facts["metadata"]["admission"] = json!(admission);
+            grant.facts["metadata"]["argsDigest"] = json!(grant.digest);
+            grant.facts["metadata"]["declaredScopes"] = json!(operation.resource_scopes);
+        }
         if let Some(worker) = &self.worker {
             grant.facts["metadata"]["readonlyWorkerId"] = json!(worker.lease.id());
         }
@@ -430,6 +446,7 @@ impl Host<'_> {
             capability,
             args,
             tool,
+            resource_scopes,
         } = operation;
         self.source_current()?;
         let store = ApprovalStore::new(&self.home);
@@ -441,22 +458,30 @@ impl Host<'_> {
         let policy = self
             .access
             .policy_revision(&self.identity.stream_id, revision)?;
-        let row = store.open(
-            &HostApproval {
-                approval_id: &id,
-                workspace_id: None,
-                conversation_id: &self.identity.conversation_id,
-                stream_id: &self.identity.stream_id,
-                plan_id: None,
-                session_id: None,
-                capability_id: capability,
-                args_digest: digest,
-                policy_revision: &policy,
-                created_at: &at,
-                deadline_at: Some(&deadline),
-            },
-            None,
-        )?;
+        let direct = self.surface == ExecutionSurface::DirectTurn;
+        let bot = if direct {
+            self.access.bot_principal()?
+        } else {
+            None
+        };
+        let request = HostApproval {
+            approval_id: &id,
+            workspace_id: bot.as_ref().map(|bot| bot.workspace_id.as_str()),
+            conversation_id: &self.identity.conversation_id,
+            stream_id: &self.identity.stream_id,
+            plan_id: None,
+            session_id: None,
+            capability_id: capability,
+            args_digest: digest,
+            policy_revision: &policy,
+            created_at: &at,
+            deadline_at: Some(&deadline),
+        };
+        let row = if direct {
+            store.open_project_turn(&request, call)?
+        } else {
+            store.open(&request, None)?
+        };
         let input = self
             .permission
             .take()
@@ -473,6 +498,7 @@ impl Host<'_> {
             "riskLevel": ctx.risk_level,
             "arguments": args,
             "scopes": [scope],
+            "executionResourceScopes": resource_scopes,
         });
         let result=self.wait_owned(async {
             let decision=input.decide(prompt,&owned);tokio::pin!(decision);
@@ -626,14 +652,17 @@ impl Host<'_> {
             (true, "host_policy_read", None)
         } else {
             let config = config_repository.filter(|_| grouped);
-            let read_key = self.worker.is_none().then(|| match config {
-                Some(repository) => self.git_config_key(
-                    grant.revision,
-                    &grant.capability,
-                    &repository.to_string_lossy(),
-                ),
-                None => self.session_read_key(grant.revision, &grant.capability, &scope.facts.path),
-            });
+            let read_key = (self.surface != ExecutionSurface::DirectTurn && self.worker.is_none())
+                .then(|| match config {
+                    Some(repository) => self.git_config_key(
+                        grant.revision,
+                        &grant.capability,
+                        &repository.to_string_lossy(),
+                    ),
+                    None => {
+                        self.session_read_key(grant.revision, &grant.capability, &scope.facts.path)
+                    }
+                });
             if let Some(key) = read_key.as_deref()
                 && self.access.has_session_approval(grant.revision, key)?
             {
@@ -650,6 +679,7 @@ impl Host<'_> {
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: "git_query",
+                        resource_scopes: &[],
                         args,
                     },
                     &scope.approval_digest(&grant.digest)?,

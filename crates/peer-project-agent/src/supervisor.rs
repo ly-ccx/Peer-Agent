@@ -2641,15 +2641,21 @@ impl SessionSupervisor {
         }
         let _transition = self.transition_lock()?;
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let all_plans: Vec<_> = self
-            .list_workspace_plans(workspace_id)
-            .into_iter()
-            .filter(|plan| {
-                plan["delegationOrigin"]["phase"] != "queued"
-                    || (!plan["deliveryBinding"]["isolationDiagnostic"].is_object()
-                        && matter.execution_admitted(workspace_id, plan))
-            })
-            .collect();
+        let mut all_plans = self.list_workspace_plans(workspace_id);
+        for plan in &mut all_plans {
+            if plan["delegationOrigin"]["phase"] == "queued"
+                && plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+                    == "execution_resource_waiting"
+            {
+                self.retry_resource_waiting_preparation(plan)?;
+            }
+        }
+        all_plans.retain(|plan| {
+            plan["delegationOrigin"]["phase"] != "queued"
+                || plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+                    == "execution_resource_waiting"
+                || matter.execution_admitted(workspace_id, plan)
+        });
         let outcome = self.scheduler.select(workspace_id, &all_plans)?;
         let at = now_iso();
         for sid in &outcome.start {
@@ -2827,7 +2833,7 @@ impl SessionSupervisor {
         mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
         max_turns: usize,
         cancel: &CancellationToken,
-        owns_lease: impl Fn() -> bool,
+        owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
         let holds_lease = owns_lease();
         if !holds_lease {
@@ -3229,7 +3235,7 @@ impl SessionSupervisor {
                     .with_parent_notice_handler(move |call, payload| worker.notify(call, payload));
             }
             let conv_res = Box::pin(
-                runtime.execute_delegated_with_extensions(
+                runtime.execute_leased_worker(
                     &ConversationOptions {
                         workspace: &target_ws,
                         conversation_id: continuation
@@ -3257,6 +3263,7 @@ impl SessionSupervisor {
                     cancel,
                     extra_providers,
                     context_extensions,
+                    &owns_lease,
                 ),
             )
             .await;
@@ -3278,6 +3285,30 @@ impl SessionSupervisor {
                     return Err(err.into());
                 }
             };
+            if conv_out.error == Some("execution_resource_waiting") {
+                let _transition = self.transition_lock()?;
+                let mut current = self.read_plan(&plan_id)?;
+                if owns_lease()
+                    && current["delegationOrigin"]["phase"] == "running"
+                    && current["delegationOrigin"]["followUpEpoch"]
+                        == plan["delegationOrigin"]["followUpEpoch"]
+                {
+                    current["delegationOrigin"]["phase"] = json!("queued");
+                    current["status"] = json!("accepted");
+                    current["updatedAt"] = json!(now_iso());
+                    self.write_plan(&current)?;
+                }
+                return Ok(EpisodeOutcome {
+                    status: "queued",
+                    content: String::new(),
+                    tool_calls: 0,
+                    stop: json!({"status":"queued","reason":"execution_resource_waiting"}),
+                    failure_detail: None,
+                    usage: conv_out.usage,
+                    lifetime_usage: conv_out.lifetime_usage,
+                    context_accounting: json!({}),
+                });
+            }
             if conv_out.error == Some("agent_loop_exhausted")
                 && !conv_out.exhausted_after_input_rejection
                 && !cancel.is_cancelled()
@@ -4073,21 +4104,37 @@ impl SessionSupervisor {
     fn worktree_handle_from_plan(
         &self,
         plan: &Value,
+        allow_missing: bool,
     ) -> Result<Option<WorktreeHandle>, ProjectError> {
         let binding = &plan["deliveryBinding"];
         let Some(wt) = binding["worktreePath"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        if !worktree::verify_binding(binding) {
+        let missing_checkout = allow_missing
+            && fs::symlink_metadata(wt)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && plan["originWorkspacePath"]
+                .as_str()
+                .is_some_and(|workspace| worktree::verify_target(Path::new(workspace), binding));
+        if !missing_checkout && !worktree::verify_binding(binding) {
             return Err(ProjectError::code("ISOLATION_BLOCKED"));
         }
         let ws = binding["targetWorkspacePath"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let repository_root = crate::worktree::repository_root(Path::new(ws))
+            .map(PathBuf::from)
+            .and_then(|path| path.canonicalize().ok())
+            .ok_or_else(|| ProjectError::code("WORKTREE_BINDING_CHANGED"))?;
+        if binding["repoRoot"].as_str().is_some_and(|saved| {
+            Path::new(saved).canonicalize().ok().as_ref() != Some(&repository_root)
+        }) {
+            return Err(ProjectError::code("WORKTREE_BINDING_CHANGED"));
+        }
         Ok(Some(WorktreeHandle {
             workspace_path: PathBuf::from(ws),
             worktree_path: PathBuf::from(wt),
-            repository_root: PathBuf::from(ws),
+            repository_root,
             branch: binding["branch"].as_str().unwrap_or("").to_owned(),
             target_branch: binding["targetBranch"].as_str().unwrap_or("").to_owned(),
             baseline_commit: binding["baselineCommit"].as_str().unwrap_or("").to_owned(),
@@ -4112,10 +4159,13 @@ impl SessionSupervisor {
                 detail: "session must be accepted before merging worktree".to_owned(),
             });
         }
-        let Some(handle) = self.worktree_handle_from_plan(&plan)? else {
+        let Some(handle) = self.worktree_handle_from_plan(&plan, false)? else {
             return Ok(HandoffOutcome::NothingToMerge);
         };
-        let outcome = self.worktrees.handoff_merge(&handle)?;
+        let expected_tip = plan["deliveryBinding"]["targetTip"]
+            .as_str()
+            .unwrap_or(&handle.baseline_commit);
+        let outcome = self.worktrees.handoff_bound(&handle, expected_tip)?;
         let at = now_iso();
         plan["deliveryHandoff"] = match &outcome {
             HandoffOutcome::Merged { commit_sha } => json!({
@@ -4151,13 +4201,21 @@ impl SessionSupervisor {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let cleaned = match self.worktree_handle_from_plan(&plan)? {
-            Some(handle) => self.worktrees.cleanup_if_clean(&handle).unwrap_or(false),
+        let cleaned = match self.worktree_handle_from_plan(&plan, true)? {
+            Some(handle) => {
+                if !matches!(
+                    derive_session_status(&plan).as_str(),
+                    "accepted" | "result_ready" | "cancelled" | "failed"
+                ) {
+                    return Err(ProjectError::code("WORKTREE_EXECUTION_NOT_SETTLED"));
+                }
+                self.worktrees.cleanup_if_clean(&handle)?
+            }
             None => false,
         };
         let at = now_iso();
         plan["deliveryHandoff"] = json!({
-            "status": "discarded",
+            "status": if cleaned { "discarded" } else { "stopped" },
             "cleaned": cleaned,
             "updatedAt": at,
         });

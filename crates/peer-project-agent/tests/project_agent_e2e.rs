@@ -11443,7 +11443,10 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
             sse_text("NO_REPLY")
         }),
     ]);
-    let worker_model = mock_model(&worker.endpoint);
+    // The second response waits up to 15 seconds for the Bot to finish
+    // steering. Keep the model request alive for that entire handshake.
+    let worker_model =
+        mock_model_with_deadline(&worker.endpoint, Wire::Chat, Duration::from_secs(30));
     let bot_model = mock_model(&bot.endpoint);
     let mut permission = AutoAllowPermission;
     let work = host.run_promoted_session(
@@ -12441,3 +12444,171 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
 #[path = "../../peer-store/tests/support/kxt_history.rs"]
 #[allow(dead_code)]
 mod kxt_history;
+
+#[tokio::test]
+async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotion() {
+    use peer_protocol::ExecutionResourceOwner;
+    use peer_store::{ResourceAcquire, checkout_write_scope};
+
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(root.path(), Some("ClaimBot")).unwrap();
+    let workspace = entry.workspace_id;
+    let parent = profile.agent_conversation_id.unwrap();
+    let cancel = CancellationToken::new();
+    host.ensure_lease(&workspace).unwrap();
+    host.recover_workspace_barrier(&workspace, &cancel)
+        .await
+        .unwrap();
+    host.submit_user_input(&workspace, "claim-input", "Write held.txt", None)
+        .unwrap();
+    host.inputs()
+        .consume(&workspace, &parent, host.conversations(), true)
+        .unwrap();
+    let session = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: workspace.clone(),
+                workspace_path: root.path().into(),
+                parent_conversation_id: parent,
+                anchor_message_ids: vec![input_message_id("claim-input").unwrap()],
+                input_id: "claim-input".into(),
+                surface: "desktop".into(),
+                title: "Write a file".into(),
+                brief: "Create held.txt".into(),
+                kind: "code".into(),
+                read_only: false,
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: None,
+                    kind: "file-exists".into(),
+                    description: "held.txt exists".into(),
+                    path: Some("held.txt".into()),
+                    command: None,
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: Vec::new(),
+                supersedes: None,
+                objective_id: None,
+                isolation: "none".into(),
+                target_repo: None,
+                base_ref: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+
+    let mut ledger = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+    let scope = checkout_write_scope(root.path()).unwrap();
+    let hold = |ledger: &mut ExecutionResourceStore, call: &str| {
+        let ResourceAcquire::Acquired(claim) = ledger
+            .acquire_owned(
+                ExecutionResourceOwner::DirectTurn {
+                    workspace_id: "other-workspace".into(),
+                    conversation_id: "other-bot".into(),
+                    turn_id: "direct-turn".into(),
+                    tool_call_id: call.into(),
+                    host_epoch: "host-epoch".into(),
+                },
+                std::slice::from_ref(&scope),
+                None,
+                &peer_project_agent::now_iso(),
+            )
+            .unwrap()
+        else {
+            panic!("expected a free checkout");
+        };
+        claim
+    };
+    let initial = hold(&mut ledger, "before-promotion");
+    let promote = || {
+        host.supervisor()
+            .promote_queued(&workspace, true)
+            .unwrap()
+            .start
+    };
+    assert!(promote().is_empty());
+    let queued = host.supervisor().scheduler().load_queue(&workspace);
+    assert_eq!(queued[0].session_id, session.session_id);
+    ledger
+        .finish_owned(&initial, &peer_project_agent::now_iso())
+        .unwrap();
+
+    assert_eq!(promote(), std::slice::from_ref(&session.session_id));
+    assert!(
+        promote().is_empty(),
+        "a running worker cannot be promoted twice"
+    );
+    let late = hold(&mut ledger, "after-promotion");
+    let worker_home = home.path().to_owned();
+    let worker_scope = scope.clone();
+    let model_server = start_mock_server(vec![
+        Box::new(move |_| {
+            let ledger = ExecutionResourceStore::open_existing(&worker_home).unwrap();
+            let blocker = ledger
+                .inspect_owned_resources(std::slice::from_ref(&worker_scope))
+                .unwrap()
+                .unwrap();
+            assert_eq!(blocker.owner_kind, "native_worker");
+            sse_tool_call(
+                "write",
+                "write_file",
+                &json!({"path":"held.txt","content":"written"}),
+            )
+        }),
+        Box::new(|_| sse_text("Wrote held.txt.")),
+    ]);
+    let model = mock_model(&model_server.endpoint);
+    let mut permission = AutoAllowPermission;
+    let queued_again = host
+        .run_promoted_session(
+            &workspace,
+            &session.session_id,
+            &model,
+            None,
+            &mut permission,
+            4,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_again.status, "queued");
+    assert!(model_server.requests.lock().unwrap().is_empty());
+    assert!(promote().is_empty());
+    assert_eq!(
+        host.supervisor().scheduler().load_queue(&workspace)[0].order,
+        queued[0].order
+    );
+    assert_eq!(
+        host.supervisor().scheduler().load_queue(&workspace)[0].enqueued_at,
+        queued[0].enqueued_at
+    );
+
+    ledger
+        .finish_owned(&late, &peer_project_agent::now_iso())
+        .unwrap();
+    assert_eq!(promote(), std::slice::from_ref(&session.session_id));
+    let done = host
+        .run_promoted_session(
+            &workspace,
+            &session.session_id,
+            &model,
+            None,
+            &mut permission,
+            4,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed", "{:?}", done.stop);
+    assert_eq!(
+        fs::read_to_string(root.path().join("held.txt")).unwrap(),
+        "written"
+    );
+    assert!(ledger.inspect_owned_resources(&[scope]).unwrap().is_none());
+    host.close();
+}

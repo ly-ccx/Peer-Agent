@@ -22,6 +22,10 @@ export interface ConversationExecution {
     readonly phase: 'prepared' | 'dispatching' | 'outcome_unknown';
     readonly declaredScopes: readonly unknown[];
     readonly nativeProcess?: unknown;
+    readonly admission?: {
+      readonly workspaceId: string; readonly botConversationId: string; readonly hostEpoch: string;
+      readonly policyRevision: string; readonly projectionId: string; readonly credentialRevision: string;
+    };
   }[];
   readonly handles: readonly { readonly handleId: string; readonly toolCallId: string;
     readonly state: 'active' | 'ended'; readonly metadata: Readonly<Record<string, unknown>> }[];
@@ -169,7 +173,8 @@ export function normalizeConversationExecution(raw: unknown): ConversationExecut
     || Object.entries(at).some(([k,v]) => v !== null && (k === 'estimatedCostUsd'
       ? typeof v !== 'number' || !Number.isFinite(v) || v < 0 : !text(v, 200)))
     || Object.hasOwn(at, 'streamId') && at.streamId !== raw.identity.streamId
-    || at.role != null && at.role !== 'chat') return invalid();
+    || at.role != null && at.role !== 'chat' && !(raw.engine === 'peer-native'
+      && (at.role === 'project_agent' || at.role === 'matter_thread') && typeof at.workspaceId === 'string')) return invalid();
   if (raw.usage !== null) {
     const u = raw.usage;
     if (!object(u) || Object.keys(u).length !== 7 + Number(Object.hasOwn(u, 'requestBreakdown')) || !keys(u, ['usageScope', 'providerRequestCount', ...amountKeys, 'totalTokens', 'requestBreakdown'])
@@ -187,11 +192,18 @@ export function normalizeConversationExecution(raw: unknown): ConversationExecut
   if (raw.phase === 'stopped' && (raw.pendingTools.length !== 0 || !raw.usageCommitted)) return invalid();
   const seen = [new Set<string>(), new Set<string>(), new Set<string>()];
   for (const p of raw.pendingTools) {
-    if (!object(p) || !keys(p, ['toolCallId', 'dispatchId', 'messageId', 'capabilityId', 'argsDigest', 'phase', 'declaredScopes', 'nativeProcess'])
+    if (!object(p) || !keys(p, ['toolCallId', 'dispatchId', 'messageId', 'capabilityId', 'argsDigest', 'phase', 'declaredScopes', 'nativeProcess', 'admission'])
       || !['toolCallId', 'dispatchId', 'messageId', 'capabilityId'].every(k => text(p[k], 200))
       || typeof p.argsDigest !== 'string' || !/^[a-f0-9]{64}$/.test(p.argsDigest)
       || !['prepared', 'dispatching', 'outcome_unknown'].some(v => v === p.phase) || !Array.isArray(p.declaredScopes)
       || p.declaredScopes.length > 32 || p.declaredScopes.some(s => !normalizeExecutionResourceScope(s))) return invalid();
+    if (p.admission !== undefined) {
+      const a = p.admission;
+      const fields = ['workspaceId', 'botConversationId', 'hostEpoch', 'policyRevision', 'projectionId', 'credentialRevision'];
+      if (!object(a) || !keys(a, fields) || !fields.every(k => text(a[k], 8192))
+        || a.hostEpoch !== raw.owner.hostId
+        || (at.role === 'project_agent' || at.role === 'matter_thread') && a.workspaceId !== at.workspaceId) return invalid();
+    }
     for (const [i,k] of ['toolCallId', 'dispatchId', 'messageId'].entries()) {
       const v = p[k] as string; if (seen[i]!.has(v)) return invalid(); seen[i]!.add(v);
     }

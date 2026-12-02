@@ -190,7 +190,7 @@ impl ConversationStore {
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
     > {
-        self.claim_execution(expected, intent, None, cancel)
+        self.claim_execution(expected, intent, None, None, cancel)
     }
     /// Continue only the exact execution observed before an interactive submit.
     /// The original record and stopped state are checked under the write lock.
@@ -204,13 +204,33 @@ impl ConversationStore {
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
     > {
-        self.claim_execution(expected, intent, Some(stopped), cancel)
+        self.claim_execution(expected, intent, Some(stopped), None, cancel)
+    }
+    /// Host-only entry for the Bot's actual conversation or a Matter thread it owns.
+    pub fn claim_project_turn_execution(
+        &self,
+        expected: &HistorySnapshot,
+        intent: &NewConversationExecution<'_>,
+        workspace: &str,
+        bot_conversation: &str,
+    ) -> Result<
+        (ConversationExecutionToken, ConversationMetadataPublication),
+        ConversationClaimFailure,
+    > {
+        self.claim_execution(
+            expected,
+            intent,
+            None,
+            Some((workspace, bot_conversation)),
+            None,
+        )
     }
     fn claim_execution(
         &self,
         expected: &HistorySnapshot,
         intent: &NewConversationExecution<'_>,
         stopped: Option<&ConversationExecution>,
+        project: Option<(&str, &str)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<
         (ConversationExecutionToken, ConversationMetadataPublication),
@@ -236,13 +256,29 @@ impl ConversationStore {
                 return Err(StoreError::StreamStateInvalid);
             }
             let mut metadata = records.row.metadata.clone();
-            if metadata
-                .get("role")
-                .is_some_and(|v| !v.is_null() && v != "chat")
-                || metadata
-                    .get("parentConversationId")
-                    .is_some_and(|v| !v.is_null())
-            {
+            let scope_matches = if let Some((workspace, bot)) = project {
+                let role = metadata["role"].as_str();
+                let bound = match role {
+                    Some("project_agent") => {
+                        id == bot && metadata["parentConversationId"].is_null()
+                    }
+                    Some("matter_thread") => metadata["parentConversationId"] == bot,
+                    _ => false,
+                };
+                bound
+                    && metadata["mode"] == "project_agent"
+                    && metadata["workspaceId"] == workspace
+                    && intent.engine == "peer-native"
+                    && intent.selected_model.is_none()
+                    && intent.attribution["role"] == metadata["role"]
+                    && intent.attribution["workspaceId"] == workspace
+            } else {
+                (metadata["role"].is_null() || metadata["role"] == "chat")
+                    && metadata["parentConversationId"].is_null()
+                    && (intent.attribution["role"].is_null()
+                        || intent.attribution["role"] == "chat")
+            };
+            if !scope_matches {
                 return Err(StoreError::OutOfScope);
             }
             let current_run = decode(&metadata, id)?;
