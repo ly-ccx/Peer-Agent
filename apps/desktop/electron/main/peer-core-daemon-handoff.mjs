@@ -67,19 +67,38 @@ async function unixDaemonIdentity({ pid, startedAt }) {
       env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
       timeout: PROCESS_PROBE_TIMEOUT_MS,
     };
-    const nameField = process.platform === 'darwin' ? 'ucomm=' : 'comm=';
+    if (process.platform === 'linux') {
+      // Linux permits the process to change its comm name, independently of
+      // its executable or argv. Use the kernel's executable and start identity.
+      const proc = '/proc/' + pid;
+      const [executable, cmdline, stat, started] = await Promise.all([
+        readlink(path.join(proc, 'exe')),
+        readFile(path.join(proc, 'cmdline'), 'utf8'),
+        readFile(path.join(proc, 'stat'), 'utf8'),
+        exec('/bin/ps', ['-p', String(pid), '-o', 'lstart='], options),
+      ]);
+      const [argv0, command, mode, trailing, ...extra] = cmdline.split('\0');
+      if (path.basename(executable.replace(/ \(deleted\)$/u, '')) !== 'peer-native'
+        || path.basename(argv0) !== 'peer-native' || command !== 'core' || mode !== '--daemon'
+        || trailing !== '' || extra.length > 0) return null;
+      if (!matchesRecordedStart(started.stdout.trim(), recordedStart)) return null;
+      const startTicks = stat.slice(stat.lastIndexOf(') ') + 2).split(/\s+/u)[19];
+      return /^\d+$/u.test(startTicks ?? '') ? startTicks : null;
+    }
     const { stdout: identity } = await exec('/bin/ps', [
-      '-ww', '-p', String(pid), '-o', 'lstart=', '-o', nameField, '-o', 'args=',
+      '-ww', '-p', String(pid), '-o', 'lstart=', '-o', 'ucomm=', '-o', 'args=',
     ], options);
     const match = identity.trim().match(/^(.{24})\s+peer-native\s+(?:.*\/)?peer-native core --daemon$/u);
-    if (!match) return null;
-    const processStart = Date.parse(`${match[1]} UTC`);
-    // The descriptor is published after process creation. ps reports whole seconds.
-    if (!(processStart <= recordedStart && recordedStart - processStart < 30_000)) return null;
-    return identity;
+    return match && matchesRecordedStart(match[1], recordedStart) ? identity : null;
   } catch {
     return null;
   }
+}
+
+function matchesRecordedStart(psStart, recordedStart) {
+  const difference = recordedStart - Date.parse(psStart + ' UTC');
+  // ps provides a wall-clock estimate rounded to seconds.
+  return difference >= -1_000 && difference < 30_000;
 }
 
 async function ownsUnixEndpoint({ pid, endpoint }, deadline) {
