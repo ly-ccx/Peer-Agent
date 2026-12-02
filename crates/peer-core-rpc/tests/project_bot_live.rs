@@ -37,6 +37,36 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 
+fn init_committed_task_repo(workspace: &Path) {
+    for args in [
+        &["init", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Peer Test",
+            "-c",
+            "user.email=peer-test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Initial task baseline",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(workspace)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            git.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&git.stderr)
+        );
+    }
+}
+
 struct LiveTestClient {
     reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
     writer: tokio::io::WriteHalf<DuplexStream>,
@@ -1162,13 +1192,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     let ws_dir = temp.path().join("ws-sessions");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
-    let git_init = Command::new("git")
-        .args(["init"])
-        .current_dir(&ws_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap();
-    assert!(git_init.status.success());
+    init_committed_task_repo(&ws_dir);
 
     // Seed workspace, question, sessions & review token before enabling host
     let seed_host =
@@ -2085,13 +2109,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     let ws_dir = temp.path().join("ws-obligation");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
-    let git_init = Command::new("git")
-        .args(["init"])
-        .current_dir(&ws_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap();
-    assert!(git_init.status.success());
+    init_committed_task_repo(&ws_dir);
 
     let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
         .unwrap();
