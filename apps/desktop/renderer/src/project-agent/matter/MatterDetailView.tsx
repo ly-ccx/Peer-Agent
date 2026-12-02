@@ -75,8 +75,8 @@ function ActivityRow({ activity, isZh, onEvidence, onQuote }: {
   </li>;
 }
 
-export function MatterDetailView({ workspaceId, matterId, read, hidden, workIndex, i18n, isZh, onRun, onEvidence }: {
-  workspaceId: string; matterId: string; read: MatterDetailRead; hidden: boolean;
+export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, onRun, onEvidence }: {
+  workspaceId: string; matterId: string; focusDecision?: boolean; read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean;
   onRun: (run: MatterRun) => void; onEvidence: (ref: string) => void;
 }) {
@@ -96,6 +96,15 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
   const lifecycle = useRef(createMatterOperationIds());
   const submitLock = useRef(false);
   const decision = matter?.needsYouDecision;
+  const decisionCard = useRef<HTMLDivElement>(null);
+  const focusedRequest = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!hidden && focusDecision && decision && focusedRequest.current !== decision.requestId) {
+      focusedRequest.current = decision.requestId;
+      decisionCard.current?.scrollIntoView({ block: 'nearest' });
+      decisionCard.current?.focus({ preventScroll: true });
+    }
+  }, [hidden, focusDecision, decision]);
 
   useLayoutEffect(() => {
     if (hidden || !focusRestore.current || !scroll.current) return;
@@ -198,7 +207,7 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
           </section>
           <section className="matter-section">
             <div className="matter-caption"><span>{isZh ? '③ 协作与决定' : '③ Discussion and decisions'}</span></div>
-            {decision ? <div className="matter-decision">
+            {decision ? <div className="matter-decision" tabIndex={-1} ref={decisionCard}>
               <div className="matter-caption"><span className="matter-badge" data-status="needsYou">Needs You · {isZh ? '快捷决策' : 'Quick decision'}</span>
                 <span>{isZh ? '点选或在下方回复' : 'Choose an option or reply below'}</span></div>
               <p>{decision.context}</p>

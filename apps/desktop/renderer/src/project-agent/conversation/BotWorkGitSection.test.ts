@@ -125,15 +125,14 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
     ...overrides,
   }, { document: { body: {} } });
   const props = { workspaceId: 'bot', workIndex: { byId: new Map(), byAnchor: new Map(), available: true }, rows: [], messages: [], recovering: false,
-    headerTarget: null, i18n, selectedMatterId: null, onOpenMatter: noop, onOpenLegacy: noop, onOpenAutomations: noop, onOpenHistory: noop, onRefreshWork: async () => {},
+    headerTarget: null, i18n, selectedMatterId: null, onOpenMatter: noop, onOpenAutomations: noop, onRefreshWork: async () => {},
     obligationGrants: [], children: null, ...actions } satisfies Parameters<typeof panel.BotWorkPanel>[0];
   return { ...panel, props, opened, showRepositories: () => { current = { repos: [repo] }; }, clearGit: () => { current = {}; } };
 }
 
 test('BotWorkPanel nests Git inside outputs and retains scoped resource and history navigation', () => {
   const { BotWorkPanel, props, opened, showRepositories, clearGit } = loadPanel();
-  let history = 0;
-  const all = elements(BotWorkPanel({ ...props, onOpenHistory: () => { history++; } }));
+  const all = elements(BotWorkPanel(props));
   const head = all.find(node => node.props.className === 'bot-work-panel-head');
   assert.ok(head);
   const headerButtons = elements(head).filter(node => node.type === 'button');
@@ -145,14 +144,12 @@ test('BotWorkPanel nests Git inside outputs and retains scoped resource and hist
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [[{ workspaceId: 'bot', path: 'report.md#L7', kind: 'file' }, { literalPath: true }]]);
   const [historyButton] = headerButtons;
   assert.ok(historyButton);
-  assert.equal(historyButton.props.className, 'matter-ghost bot-work-panel-history');
+  assert.equal(historyButton.props.className, 'bot-work-panel-history');
   const historyIcon = elements(historyButton).find(node => node.type === icons.PeerIcon);
   assert.ok(historyIcon);
   assert.equal(historyIcon.props.name, 'historyLog');
-  assert.equal(historyIcon.props.size, 13);
+  assert.equal(historyIcon.props.size, 13.5);
   assert.match(renderToStaticMarkup(historyButton), /<\/svg>历史<\/button>/);
-  (historyButton.props.onClick as () => void)();
-  assert.equal(history, 1);
   showRepositories();
   const outputs = elements(BotWorkPanel(props)).find(node => node.type === 'details')!;
   assert.deepEqual(elements(outputs).find(node => node.type === view.BotWorkGitSection)?.props.repos, [repo]);
@@ -160,47 +157,45 @@ test('BotWorkPanel nests Git inside outputs and retains scoped resource and hist
   assert.ok(!elements(BotWorkPanel(props)).some(node => node.type === view.BotWorkGitSection));
 });
 
-test('matter lanes are native disclosures; delivered shows five newest individual rows until expanded', () => {
+test('work list shows three closed rows and expands to expose the remaining four', () => {
   let expanded = false;
-  const { BotWorkMatterList } = loadPanel({ react: {
-    useId: () => 'delivered-rows', useEffect: noop,
-    useState: (value: boolean | (() => number)) => typeof value === 'function' ? [value(), noop]
-      : [expanded, (next: (previous: boolean) => boolean) => { expanded = next(expanded); }],
-  } });
-  const groups = workPanelState.workPanelGroups(indexBotWork([
-    ...Array.from({ length: 7 }, (_, i) => readDrawerSession({ sessionId: `done-${i}`, status: 'accepted',
-      endedAt: `2026-11-26T0${i}:00:00Z`, ...(i === 6 ? { origin: { parentSessionId: 'done-0' } } : {}) })!),
-    readDrawerSession({ sessionId: 'running', status: 'running' })!,
-  ], true));
-  const render = () => BotWorkMatterList({ groups, active: false, showEmpty: true, i18n, actions });
-  const delivery = () => elements(render()).find(node => node.props['data-lane'] === 'delivered')!;
-  for (const lane of ['doing', 'delivered']) {
-    const fold = elements(render()).find(node => node.props['data-lane'] === lane)!;
-    assert.equal(fold.type, 'details');
-    assert.equal(fold.props.open, true);
-    assert.equal(elements(fold)[1]?.type, 'summary');
-  }
-  const ids = () => [...renderToStaticMarkup(delivery()).matchAll(/data-session-id="([^"]+)"/g)].map(match => match[1]);
-  const toggle = () => elements(delivery()).find(node => node.props['aria-controls'] === 'delivered-rows')!;
-  assert.deepEqual(ids(), ['done-6', 'done-5', 'done-4', 'done-3', 'done-2']);
-  assert.equal(toggle().props['aria-expanded'], false);
+  const { MatterWorkList } = load<typeof import('../matter/MatterWorkList')>('../matter/MatterWorkList.tsx', {
+    react: { useId: () => 'closed-rows', useEffect: noop,
+      useState: (value: boolean | (() => number)) => typeof value === 'function' ? [value(), noop]
+        : value ? [true, noop] : [expanded, (next: (previous: boolean) => boolean) => { expanded = next(expanded); }] },
+    '../../ui/icons': icons,
+    '../../app/components/Overlay': {},
+    '../conversation/BotWorkSessionRow': { BotWorkSessionRow: ({ row }: { row: { sessionId: string } }) =>
+      jsxRuntime.jsx('button', { 'data-session-id': row.sessionId }) },
+    '../state/botWorkPanelState': workPanelState,
+  });
+  const groups = workPanelState.workPanelGroups(null, indexBotWork(
+    Array.from({ length: 7 }, (_, i) => readDrawerSession({ sessionId: `done-${i}`, status: 'accepted',
+      endedAt: `2026-11-26T0${i}:00:00Z` })!), true));
+  const render = () => MatterWorkList({ groups, active: false, loading: false, selectedId: null, unread: new Set(), i18n, more: {}, onOpen: noop });
+  const ids = () => [...renderToStaticMarkup(render()).matchAll(/data-session-id="([^"]+)"/g)].map(match => match[1]);
+  const section = elements(render()).find(node => node.props.lane === 'closed')!;
+  const group = () => (section.type as (props: Node['props']) => Node)(section.props);
+  const toggle = () => elements(group()).find(node => node.props.className === 'bot-work-panel-more')!;
+  assert.deepEqual(ids(), ['done-6', 'done-5', 'done-4']);
+  assert.equal(toggle().props.children, '再显示 4 项');
   (toggle().props.onClick as () => void)();
-  assert.deepEqual(ids(), ['done-6', 'done-5', 'done-4', 'done-3', 'done-2', 'done-1', 'done-0']);
-  assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(ids().length, 7);
+  assert.equal(toggle().props.children, '收起多余项');
   (toggle().props.onClick as () => void)();
-  assert.equal(ids().length, 5);
+  assert.equal(ids().length, 3);
 });
 
 test('automation disclosure reads only when active, filters the workspace, and separates data, empty and retry states', async () => {
   const path = '/repo/nested';
   const fixture = (workspacePath: string, status: string, name: string) => ({ definition: { workspacePath, status, name, automationId: name } });
   let entries = [fixture(path, 'active', 'Daily report'), fixture('/other', 'active', 'Unrelated'), fixture(path, 'archived', 'Archived')];
-  let expanded = false, enabled = false, loaded = false, error = false;
+  let expanded: boolean | undefined, enabled = false, loaded = false, error = false;
   let value: typeof entries | undefined, retries = 0, opened = 0;
   let read: () => Promise<typeof entries> = async () => [];
   const { BotWorkPanel, props } = loadPanel({
     react: { useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (get: () => unknown) => get(),
-      useRef: (initial: unknown) => ({ current: initial }), useState: (initial: unknown) => [initial === false ? expanded : initial,
+      useRef: (initial: unknown) => ({ current: initial }), useState: (initial: unknown) => [initial === undefined ? expanded : initial,
         (next: boolean) => { expanded = next; }] },
     '../../clientApi': { clientApi: { automationsList: async (args: { workspacePath: string }) => {
       assert.equal(args.workspacePath, path); return entries;
@@ -220,9 +215,8 @@ test('automation disclosure reads only when active, filters the workspace, and s
   const html = () => renderToStaticMarkup(view(true));
   const fold = view(true) as Node;
   assert.equal(fold.type, 'details');
-  assert.equal(fold.props.open, undefined);
-  assert.equal(enabled, false);
-  (fold.props.onToggle as (event: unknown) => void)({ currentTarget: { open: true } });
+  assert.equal(fold.props.open, false);
+  assert.equal(enabled, true);
   view(false); assert.equal(enabled, false);
   assert.match(html(), /role="status"/); assert.equal(enabled, true);
   value = await read(); loaded = true;
@@ -301,10 +295,6 @@ test('automation disclosure revalidates missed changes after either close and sc
     for (const effect of effects.splice(0)) effect();
     return element as Node;
   };
-  const toggle = (open: boolean) => {
-    (render().props.onToggle as (event: unknown) => void)({ currentTarget: { open } });
-    render();
-  };
   const html = (workspacePath?: string) => renderToStaticMarkup(render(true, workspacePath));
   const resolve = async (request: number, items: Automation[]) => {
     requests[request]!.resolve(items);
@@ -313,24 +303,17 @@ test('automation disclosure revalidates missed changes after either close and sc
   const notify = () => { for (const subscription of subscriptions) subscription(); };
 
   render();
-  assert.deepEqual([requests.length, subscriptions.size], [0, 0]);
-  toggle(true);
   assert.deepEqual([requests.length, subscriptions.size], [1, 1]);
   await resolve(0, [item('Daily report')]);
   assert.match(html(), /Daily report/);
   assert.equal(requests.length, 1, 'receiving the first snapshot must not trigger another load');
 
-  toggle(false);
-  assert.equal(subscriptions.size, 0);
-  const afterFold = [item('Daily report', 'archived'), item('Weekly summary')];
   notify();
-  assert.equal(requests.length, 1);
-  toggle(true);
+  const afterChange = [item('Daily report', 'archived'), item('Weekly summary')];
   assert.deepEqual([requests.length, subscriptions.size], [2, 1]);
   assert.match(html(), /Daily report/, 'the prior snapshot remains visible during refresh');
-  await resolve(1, afterFold);
+  await resolve(1, afterChange);
   assert.match(html(), /Weekly summary/);
-  assert.doesNotMatch(html(), /Daily report/);
 
   render(false);
   assert.equal(subscriptions.size, 0);

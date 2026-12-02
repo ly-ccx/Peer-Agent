@@ -500,7 +500,6 @@
 [data-theme="dark"] {
   --ui-surface-panel: var(--paper-sheet);
   --ui-matter-row-surface: var(--paper-raised);
-  --ui-work-panel-surface: #1D1D22;
   --ui-work-panel-border: rgba(255, 255, 255, 0.09);
   --ui-work-panel-scrim: rgba(0, 0, 0, 0.18);
   --ui-work-panel-shadow: 0 16px 40px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.24);

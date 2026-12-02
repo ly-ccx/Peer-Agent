@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ProjectAgentActivity, ProjectObjectiveView, TaskOverviewItem } from '@peer-agent/protocol';
+import type { ProjectAgentActivity, MatterList, MatterSummary, TaskOverviewItem } from '@peer-agent/protocol';
 import { normalizeBotMessage } from './botConversationState.ts';
 import { indexBotWork } from './botWorkState.ts';
 import { readDrawerSession } from './drawerState.ts';
@@ -11,16 +11,8 @@ import {
   workPanelMaterialSections,
   workPanelMaterials,
   workPanelNeedsUser,
-  workPanelRowTone,
+  workPanelPreviewLimit,
 } from './botWorkPanelState.ts';
-
-test('a recorded failed verification controls the compact row tone', () => {
-  const ready = session('ready', undefined, 'result_ready');
-  const verification = { sessionId: ready.sessionId, outcome: 'failed' as const, checks: [], workerModel: null,
-    verifierModel: null, sameSource: false, reviewAttempts: [], outputs: [] };
-  assert.equal(workPanelRowTone({ ...ready, verification }, 'delivered'), 'failed');
-  assert.equal(workPanelRowTone({ ...ready, verification: { ...verification, outcome: 'passed' } }, 'delivered'), 'delivered');
-});
 
 const session = (sessionId: string, parentSessionId?: string, status = 'running') => readDrawerSession({
   sessionId, planId: `plan-${sessionId}`, title: `Task ${sessionId}`, status,
@@ -32,33 +24,44 @@ const overview = (id: string, openPath?: string): TaskOverviewItem => ({
     artifacts: [{ ref: `artifact-${id}`, kind: 'file', label: 'result.md', actionLabel: 'Open', ...(openPath ? { openPath } : {}) }] }],
 });
 
-test('one tree groups all four states; a child in a different lane never duplicates its parent', () => {
-  const index = indexBotWork([session('parent'), session('child', 'parent'), session('blocked', 'child', 'failed'),
-    session('queued', 'parent', 'queued'), session('returned', 'parent', 'accepted')], true);
-  const groups = workPanelGroups(index);
-  assert.deepEqual(groups.map(({ lane, count }) => [lane, count]), [['needsYou', 1], ['doing', 2], ['todo', 1], ['delivered', 1]]);
-  assert.deepEqual(groups.map(group => group.roots.map(node => node.id)), [
-    ['session:blocked'], ['session:parent'], ['session:queued'], ['session:returned'],
-  ]);
-  assert.deepEqual(groups[1].roots[0].children.map(node => node.id), ['session:child']);
-  assert.deepEqual(workPanelGroups({ ...index, available: false }), []);
+const matter = (id: string, status: MatterSummary['status'], extra: Partial<MatterSummary> = {}): MatterSummary => ({
+  matterId: id, title: id, number: 1, status, revision: 1, briefRevision: 1, needsYou: false,
+  waitReason: null, cancelReason: null, cancelSettling: false, lastEffectiveChangeAt: '2026-12-02T10:00:00Z', ...extra,
 });
 
-test('no matters yields an empty board and a queued task does not create empty groups', () => {
-  assert.deepEqual(workPanelGroups(indexBotWork([], true)), []);
-  assert.deepEqual(workPanelGroups(indexBotWork([session('queued', undefined, 'queued')], true)).map(group => group.lane), ['todo']);
+const list = (extra: Partial<MatterList>): MatterList => ({
+  needsYou: [], active: [], delivered: [], cancelled: [], activeCount: 0, cancelledCount: 0,
+  needsYouCursor: null, activeCursor: null, deliveredCursor: null, cancelledCursor: null, ...extra,
 });
 
-test('active goals join queued work unless already represented by a current session', () => {
-  const objective = (objectiveId: string, status: ProjectObjectiveView['status']): ProjectObjectiveView => ({
-    objectiveId, status, workspaceId: 'bot', projectAgentConversationId: 'conversation', originMessageId: 'input',
-    title: objectiveId, outcome: '', successSignals: [], milestones: [], autonomy: 'report_only', watches: [],
-    budget: { maxAutoSessionsPerDay: 0, maxProbeRunsPerDay: 0 }, createdBy: 'user_request', createdAt: '', updatedAt: '', version: 1,
-  });
-  const index = indexBotWork([{ ...session('working'), objectiveId: 'linked' }, session('queued', undefined, 'queued')], true);
-  const groups = workPanelGroups(index, [objective('linked', 'active'), objective('next', 'active'), objective('paused', 'paused')]);
-  assert.deepEqual(groups.map(({ lane, count }) => [lane, count]), [['doing', 1], ['todo', 2]]);
-  assert.deepEqual(groups[1].roots.map(node => node.id), ['session:queued', 'objective:next']);
+test('scoped dispatch enters immediately and shares a lane with Matter; host-owned children stay in detail', () => {
+  const item = matter('brief', 'in_progress');
+  const dispatch = { ...session('plain'), title: item.title, updatedAt: '2026-12-02T10:00:01Z' };
+  const child = { ...session('child'), matterId: item.matterId };
+  const index = indexBotWork([dispatch, { ...dispatch }, child, session('queued', undefined, 'queued')], true);
+  assert.deepEqual(workPanelGroups(list({ active: [item] }), index).doing.map(row => row.id),
+    ['session:plain', 'matter:brief', 'session:queued']);
+  assert.deepEqual(workPanelGroups(null, index).doing.map(row => row.sessionId), ['plain', 'queued']);
+  assert.deepEqual(workPanelGroups(list({ active: [item] }), indexBotWork([], true)).doing.map(row => row.matterId), ['brief']);
+  assert.deepEqual(workPanelGroups(null, { ...index, available: false }), { needsYou: [], doing: [], closed: [] });
+});
+
+test('deduplication and authoritative timestamps apply before preview and counts', () => {
+  const stale = matter('brief', 'in_progress');
+  const current = matter('brief', 'waiting', { needsYou: true, revision: 2 });
+  const index = indexBotWork([
+    { ...session('success', undefined, 'accepted'), updatedAt: '2026-12-02T10:00:02Z' },
+    { ...session('failure', undefined, 'failed'), updatedAt: '2026-12-02T10:00:01Z' },
+    session('cancel', undefined, 'cancelled'),
+  ], true);
+  const groups = workPanelGroups(list({
+    active: [stale], needsYou: [current, current], delivered: [matter('delivery', 'delivered')],
+  }), index);
+  assert.deepEqual(groups.needsYou.map(row => [row.id, row.status]), [['matter:brief', 'attention']]);
+  assert.deepEqual(groups.doing, []);
+  assert.deepEqual(groups.closed.map(row => row.status), ['delivered', 'failed', 'delivered', 'cancelled']);
+  assert.equal(groups.closed.length - workPanelPreviewLimit('closed'), 1);
+  assert.equal(workPanelPreviewLimit('doing'), 5);
 });
 
 test('pending questions and approvals link back to their source; resolved cards disappear', () => {
@@ -71,9 +74,10 @@ test('pending questions and approvals link back to their source; resolved cards 
   const cards = workPanelCards(messages);
   assert.deepEqual(cards.map(({ cardId, messageId }) => [cardId, messageId]), [['question', 'question-message'], ['approval', 'question-message']]);
   const index = indexBotWork([session('parent'), session('child', 'parent'), session('old', undefined, 'failed')], true);
-  const [needs, doing] = workPanelGroups(index, [], [{ grantId: 'grant', items: [{ sessionId: 'old' }] }], cards);
-  assert.deepEqual(needs.roots.map(node => node.id), ['grant:grant', 'session:child', 'card:approval']);
-  assert.equal(doing.count, 1);
+  const groups = workPanelGroups(null, index, cards, [{ grantId: 'grant', items: [{ sessionId: 'old' }] }]);
+  assert.deepEqual(groups.needsYou.map(row => [row.id, row.target.kind]), [['card:approval', 'card'], ['session:child', 'card'], ['session:old', 'grant']]);
+  assert.equal(groups.doing.length, 1);
+  assert.equal(groups.closed.length, 0);
 });
 
 test('only the host follow-up owner can turn a technical result into a human request', () => {
@@ -132,15 +136,17 @@ test('a local persistence blocker retains the host Bot responsibility through th
     followUp: { owner: 'bot', inCurrentList: true, reason: 'local_persistence_failed' }, origin: { anchorMessageId: 'input' } })!;
   assert.equal(row.followUp?.reason, 'local_persistence_failed');
   assert.equal(workPanelNeedsUser(row), false);
-  const current = workPanelGroups(indexBotWork([row], true));
-  assert.equal(current[0].lane, 'needsYou');
-  assert.equal(current[0].roots[0].id, 'session:local');
+  const current = workPanelGroups(null, indexBotWork([row], true));
+  assert.deepEqual(current.closed.map(row => row.id), ['session:local']);
 });
 
-test('a Bot-owned follow-up only takes the attention tone if a user decision card is present', () => {
+test('a Bot-owned follow-up waits in progress until an actual decision arrives', () => {
   const waiting = readDrawerSession({ sessionId: 'follow-up', status: 'waiting_user',
     followUp: { owner: 'bot', inCurrentList: true, reason: 'technical_block' } })!;
-  assert.equal(workPanelRowTone(waiting, 'needsYou'), 'running');
-  assert.equal(workPanelRowTone(waiting, 'needsYou', true), 'attention');
-  assert.equal(workPanelRowTone(session('human', undefined, 'waiting_user'), 'needsYou'), 'attention');
+  const index = indexBotWork([waiting], true);
+  assert.equal(workPanelGroups(null, index).doing[0].status, 'waiting');
+  const card = { id: 'c', messageId: 'm', cardId: 'c', sessionId: waiting.sessionId, content: 'Which?', timestamp: '' };
+  const groups = workPanelGroups(null, index, [card]);
+  assert.equal(groups.doing.length, 0);
+  assert.equal(groups.needsYou[0].status, 'attention');
 });

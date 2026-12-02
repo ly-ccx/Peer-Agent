@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assertWorkPanelGeometry, checkScopedOverlayDismissal, openWorkPanel, readWorkPanelGeometry, recordPanelMotion, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 
@@ -34,7 +34,7 @@ async function selectAppearance(page, appearance) {
   const dark = appearance === 'dark';
   for (const frame of frames) {
     assert.equal(frame.theme, appearance);
-    assert.equal(frame.background, dark ? 'rgb(29, 29, 34)' : 'rgb(255, 255, 255)');
+    assert.equal(frame.background, dark ? 'rgb(25, 25, 28)' : 'rgb(255, 255, 255)');
     assert.equal(frame.border, dark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 15, 22, 0.09)');
     assert.deepEqual(frame.transitions, frame.scrim ? ['transform, opacity', 'opacity'] : ['transform, opacity']);
     assert.deepEqual(frame.colorAnimations, []);
@@ -68,8 +68,101 @@ async function auditReducedMotion(page, toggle, wide) {
   }
 }
 
+export function seedUnifiedWork(home, bot) {
+  const plans = path.join(home, 'goal-plans');
+  mkdirSync(plans, { recursive: true });
+  const fixtures = [
+    ['dispatch', '分析临时目录可清理项（重跑）', 'running', 2],
+    ['failure', '分析临时目录可清理项', 'failed', 13],
+    ['success', '验证并发布 Peer Agent 候选版本', 'completed', 37],
+    ['cancelled', '复测工作区访问与资源设置', 'cancelled', 180],
+    ['earlier', '整理更新圆环验收记录', 'completed', 300],
+  ];
+  const index = fixtures.map(([id, title, status, minutesAgo]) => {
+    const stamp = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+    const entry = { planId: `audit-plan-${id}`, conversationId: `audit-worker-${id}`, title, status, createdAt: stamp, updatedAt: stamp };
+    const plan = { ...entry, goal: title, targetWorkspacePath: bot.path,
+      delegationOrigin: { workspaceId: bot.workspaceId, sessionId: `audit-${id}`, parentConversationId: bot.conversationId,
+        workerConversationId: entry.conversationId, phase: status, lastWorkerOutput: title },
+      ...(status === 'completed' ? { resultAcceptance: { acceptedAt: stamp, acceptedBy: 'user' } } : {}),
+    };
+    writeFileSync(path.join(plans, `${entry.planId}.json`), JSON.stringify(plan));
+    return entry;
+  });
+  writeFileSync(path.join(plans, 'index.jsonl'), index.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+}
+
+async function captureUnifiedStates(page, resize, directory, selectEmptyBot, audit) {
+  const shots = path.join(directory, 'shots');
+  mkdirSync(shots, { recursive: true });
+  const toggle = page.locator('.bot-work-panel-toggle');
+  const panel = page.locator('.bot-work-panel');
+  const close = panel.locator('.matter-icon-button');
+  await resize(1440, 940);
+  audit.colors = {};
+  for (const appearance of ['light', 'dark']) {
+    const dark = appearance === 'dark';
+    await openWorkPanel(page);
+    await selectAppearance(page, appearance);
+    await panel.locator('[data-group="needsYou"] [data-status="attention"]').waitFor();
+    await panel.locator('[data-group="doing"] [data-session-id="audit-dispatch"]').waitFor();
+    await panel.locator('[data-group="doing"] [data-matter-row]').waitFor();
+    assert.equal(await panel.locator('[data-group="closed"] .bot-work-panel-row').count(), 3);
+    for (const status of ['failed', 'delivered', 'cancelled']) {
+      const row = panel.locator(`[data-group="closed"] [data-status="${status}"]`);
+      assert.equal(await row.locator('svg').count(), 1);
+    }
+    await panel.getByRole('button', { name: '再显示 1 项' }).waitFor();
+    await panel.locator('.bot-work-panel-automations[open]').waitFor();
+    await page.mouse.move(700, 110);
+    const color = async locator => locator.evaluate(node => {
+      const style = getComputedStyle(node);
+      return { fill: style.backgroundColor, border: style.borderTopColor };
+    });
+    const active = await color(toggle);
+    assert.deepEqual(active, { fill: dark ? 'rgb(58, 58, 65)' : 'rgb(220, 220, 226)', border: 'rgba(0, 0, 0, 0)' });
+    const bubble = (await color(page.locator('.bot-user-content').last())).fill;
+    const count = (await color(panel.locator('.bot-work-panel-count'))).fill;
+    assert.equal(count, bubble);
+    const history = panel.locator('.bot-work-panel-history');
+    await history.hover();
+    await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-history')).backgroundColor === fill, bubble);
+    const actionHover = (await color(history)).fill;
+    const row = panel.locator('[data-session-id="audit-dispatch"]');
+    await row.hover();
+    await page.waitForFunction(fill => getComputedStyle(document.querySelector('[data-session-id="audit-dispatch"].bot-work-panel-row')).backgroundColor === fill, bubble);
+    const rowHover = (await color(row)).fill;
+    await page.mouse.move(700, 110);
+    await page.screenshot({ path: path.join(shots, `${appearance}-open-full.png`), scale: 'css' });
+    await close.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    await waitForWorkPanelMotion(page);
+    await page.mouse.move(700, 110);
+    const closed = await color(toggle);
+    assert.deepEqual(closed, { fill: 'rgba(0, 0, 0, 0)', border: 'rgba(0, 0, 0, 0)' });
+    await page.screenshot({ path: path.join(shots, `${appearance}-closed-toggle.png`), scale: 'css' });
+    await toggle.hover();
+    const hoverFill = dark ? 'rgb(49, 49, 55)' : 'rgb(230, 230, 235)';
+    await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-toggle')).backgroundColor === fill, hoverFill);
+    const hover = await color(toggle);
+    await toggle.click();
+    await waitForWorkPanelMotion(page);
+    assert.deepEqual(await color(toggle), active, 'expanded overrides hover');
+    await close.focus();
+    await page.keyboard.press('Escape');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    audit.colors[appearance] = { active, closed, hover, bubble, count, actionHover, rowHover };
+  }
+  await selectEmptyBot();
+  await openWorkPanel(page);
+  await selectAppearance(page, 'light');
+  await panel.getByText('暂无事项', { exact: true }).waitFor();
+  assert.equal(await panel.locator('[data-group], .bot-work-panel-count').count(), 0);
+  await page.screenshot({ path: path.join(shots, 'light-empty.png'), scale: 'css' });
+}
+
 /** Product renderer and native window with real Matter commands through the Rust Bot Host. */
-export async function auditWorkPanel({ page, app, report, directory, workspaceId }) {
+export async function auditWorkPanel({ page, app, report, directory, workspaceId, selectEmptyBot }) {
   const screenshots = path.join(directory, 'screenshots');
   mkdirSync(screenshots, { recursive: true });
   const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
@@ -79,6 +172,17 @@ export async function auditWorkPanel({ page, app, report, directory, workspaceId
     brief: { title: matterTitle, goal: '核对交付记录和对应证据', doneMeans: '每项结果可追溯' },
   }), { workspaceId, matterTitle });
   assert.equal(matter.ok, true, JSON.stringify(matter));
+  const decision = await page.evaluate(async workspaceId => {
+    const create = window.peerAgent.projectMatter;
+    const item = await create({ method: 'create', workspaceId, operationId: 'unified-work-decision',
+      brief: { title: '确认设置兼容性修复方案', goal: '核对设置重启后的保留策略', doneMeans: '确认迁移范围' } });
+    if (!item.ok) return item;
+    return create({ method: 'update', workspaceId, matterId: item.matterId, operationId: 'unified-work-ask',
+      revision: item.revision, briefRevision: item.briefRevision,
+      patch: { decision: { context: '两组旧配置均可迁移。', question: '保留两组旧配置吗？',
+        options: [{ id: 'keep', label: '都保留', recommended: true }, { id: 'current', label: '只保留当前配置' }] } } });
+  }, workspaceId);
+  assert.equal(decision.ok, true, JSON.stringify(decision));
   const row = page.locator(`.bot-work-panel [data-matter-row="${matter.matterId}"]`);
   const nativeWindow = await app.browserWindow(page);
   // Exercise the narrow renderer in the native window without changing the product's minimum window size.
@@ -165,5 +269,11 @@ export async function auditWorkPanel({ page, app, report, directory, workspaceId
   const bounds = await readWorkPanelGeometry(page);
   assertWorkPanelGeometry(bounds, 'dark');
   audit.resourceSplit = { before, after: bounds.body.width, panelWidth: bounds.panel.width, wide: bounds.wide };
+  await page.locator('.bot-main-head').getByRole('button', { name: '工作区', exact: true }).click();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.clearDeviceMetricsOverride');
+  await cdp.detach();
+  await captureUnifiedStates(page, resize, directory, selectEmptyBot, audit);
   assert.deepEqual(report.consoleErrors, []);
+  assert.deepEqual(report.pageErrors, []);
 }

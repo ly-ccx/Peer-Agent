@@ -190,16 +190,7 @@ pub(crate) fn touch_bar(
 ) {
     let p = view.palette;
     let zh = view.locale.is_zh();
-    let active = frost.work.count(MatterGroup::NeedsYou) + frost.work.count(MatterGroup::Active);
-    let needs = frost.work.count(MatterGroup::NeedsYou);
-    let mut spans = vec![Span::styled(
-        format!("🐱 {active} {}", if zh { "活跃" } else { "active" }),
-        fg(if active > 0 { p.info } else { p.text_soft }),
-    )];
-    spans.push(Span::styled(
-        format!(" · ⚑ {needs} {}", if zh { "需你处理" } else { "need you" }),
-        fg(if needs > 0 { p.warning } else { p.muted }),
-    ));
+    let spans = vec![Span::styled(work_counts(frost.work, zh), fg(p.text_soft))];
     let hint = match (frost.page, zh) {
         (FrostPage::Run(..), true) if frost.can_stop_run => "c 协同记录 · Ctrl+X 停止 · Esc 返回",
         (FrostPage::Run(..), false) if frost.can_stop_run => {
@@ -270,6 +261,30 @@ pub(crate) fn panel_rect(body: Rect) -> Rect {
     )
 }
 
+fn work_counts(work: &WorkView, zh: bool) -> String {
+    [
+        (
+            MatterGroup::NeedsYou,
+            if zh {
+                "待确认"
+            } else {
+                "Pending Confirmation"
+            },
+        ),
+        (
+            MatterGroup::Active,
+            if zh { "进行中" } else { "In Progress" },
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, title)| {
+        let count = work.count(kind);
+        (count > 0).then(|| format!("{count} {title}"))
+    })
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 pub(crate) fn render_work(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -282,7 +297,6 @@ pub(crate) fn render_work(
     }
     let p = view.palette;
     let zh = view.locale.is_zh();
-    let (amber_bg, amber_border) = theme::amber_surface(p);
     if floating {
         frame.render_widget(Clear, area);
     }
@@ -326,16 +340,19 @@ pub(crate) fn render_work(
     .split(inner) else {
         return;
     };
-    let count = work.count(MatterGroup::Active) + work.count(MatterGroup::NeedsYou);
     let title = if zh { "工作现场" } else { "Work panel" };
+    let counts = work_counts(work, zh);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(title, fg(p.text).add_modifier(Modifier::BOLD)),
             Span::styled(
-                format!("  {count} {}", if zh { "活跃" } else { "active" }),
+                if counts.is_empty() {
+                    counts
+                } else {
+                    format!("  {counts}")
+                },
                 fg(p.text_soft),
             ),
-            Span::styled(if work.focused { "  ◆" } else { "" }, fg(p.info)),
         ])),
         head,
     );
@@ -343,119 +360,120 @@ pub(crate) fn render_work(
     let mut selected_line = None;
     if let Some(error) = &work.error {
         lines.push(Line::styled(fit(error, list.width), fg(p.warning)));
+    } else if work.groups.iter().all(|group| group.rows.is_empty()) {
+        lines.push(Line::styled(
+            if zh {
+                "暂无事项"
+            } else {
+                "No work items yet"
+            },
+            fg(p.text_soft),
+        ));
     }
-    for group in &work.groups {
-        if group.kind == MatterGroup::NeedsYou && group.rows.is_empty() {
-            continue;
-        }
+    for group in work.groups.iter().filter(|group| !group.rows.is_empty()) {
         let caption = match (group.kind, zh) {
-            (MatterGroup::NeedsYou, true) => "⚑ 需你处理",
-            (MatterGroup::NeedsYou, false) => "⚑ Needs you",
-            (MatterGroup::Active, true) => "活跃任务书",
-            (MatterGroup::Active, false) => "Active Matters",
-            (MatterGroup::Delivered, true) => "已交付",
-            (MatterGroup::Delivered, false) => "Delivered",
-            (MatterGroup::Cancelled, true) => "已取消",
-            (MatterGroup::Cancelled, false) => "Cancelled",
-            (MatterGroup::Legacy, true) => "未认领旧会话",
-            (MatterGroup::Legacy, false) => "Unclaimed legacy sessions",
+            (MatterGroup::NeedsYou, true) => "需要你",
+            (MatterGroup::NeedsYou, false) => "Needs You",
+            (MatterGroup::Active, true) => "进行中",
+            (MatterGroup::Active, false) => "In Progress",
+            (MatterGroup::Closed, true) => "已关闭",
+            (MatterGroup::Closed, false) => "Closed",
         };
         let selected = work.selected == Some(WorkTarget::Group(group.kind));
-        let expanded = work.expanded.contains(&group.kind);
         let needs = group.kind == MatterGroup::NeedsYou;
-        let heading = if group.kind.collapsible() {
-            format!(
-                "{} {caption} · {}",
-                if expanded { "▾" } else { "▸" },
-                group.count
-            )
-        } else if needs {
-            format!("╭ {caption} ({})", group.count)
-        } else {
-            format!("{caption} ({})", group.count)
-        };
         if selected {
             selected_line = Some(lines.len());
         }
-        let bg = if selected {
-            p.selection
-        } else if needs {
-            amber_bg
+        let arrow = if work.collapsed.contains(&group.kind) {
+            "▸"
         } else {
-            p.panel
-        };
-        let color = if needs {
-            p.warning
-        } else if selected {
-            p.info
-        } else {
-            p.text_soft
+            "▾"
         };
         lines.push(Line::styled(
-            fit(&heading, list.width),
-            fg(color).bg(bg).add_modifier(Modifier::BOLD),
+            fit(&format!("{arrow} {caption} · {}", group.count), list.width),
+            fg(if needs { p.warning } else { p.text_soft }).bg(if selected {
+                p.selection
+            } else {
+                p.panel
+            }),
         ));
-        if group.kind.collapsible() && !expanded {
-            continue;
-        }
-        for row in &group.rows {
+        for row in work.visible_rows(group) {
             let selected = work.selected.as_ref() == Some(&row.target);
             if selected {
                 selected_line = Some(lines.len());
             }
-            let bg = if selected {
-                p.selection
-            } else if needs {
-                amber_bg
+            let (glyph, color) = if needs {
+                ("!", p.warning)
             } else {
-                p.panel
+                match row.status.as_str() {
+                    "delivered" | "accepted" | "succeeded" => ("✓", p.success),
+                    "failed" | "verification_failed" => ("×", p.danger),
+                    "cancelled" | "superseded" => ("−", p.text_soft),
+                    "in_progress" | "active" | "running" | "starting" | "verifying" => {
+                        ("◐", p.warning)
+                    }
+                    _ => ("◷", p.text_soft),
+                }
             };
-            let (glyph, color) = animation_status(&row.status, view.animation_frame, p);
-            let prefix = if needs {
-                "│ "
-            } else if selected && work.focused {
-                "› "
-            } else {
-                "  "
-            };
-            let badge = format!("{glyph} [{}] ", label(&row.status, zh));
             let title = row
                 .number
                 .map_or_else(|| row.title.clone(), |n| format!("#{n} {}", row.title));
-            let width = list
-                .width
-                .saturating_sub((display_width(prefix) + display_width(&badge)) as u16);
+            let pending = if !needs {
+                ""
+            } else if zh {
+                "待确认 "
+            } else {
+                "Pending Confirmation "
+            };
+            let tail = format!(" {pending}{}", row.when);
+            let width = list.width.saturating_sub((4 + display_width(&tail)) as u16);
             lines.push(
                 Line::from(vec![
-                    Span::styled(prefix, fg(if needs { amber_border } else { p.info })),
-                    Span::styled(badge, fg(color)),
-                    Span::styled(fit(&title, width), fg(p.text)),
+                    Span::styled(
+                        if selected && work.focused {
+                            "› "
+                        } else {
+                            "  "
+                        },
+                        fg(p.info),
+                    ),
+                    Span::styled(format!("{glyph} "), fg(color)),
+                    Span::styled(
+                        fit(&title, width),
+                        fg(if group.kind == MatterGroup::Closed {
+                            p.text_soft
+                        } else {
+                            p.text
+                        }),
+                    ),
+                    Span::styled(
+                        fit(&tail, list.width.saturating_sub(4)),
+                        fg(if needs { p.warning } else { p.text_soft }),
+                    ),
                 ])
-                .style(Style::new().bg(bg)),
-            );
-            let detail = [
-                if !row.reason.is_empty() && matches!(row.status.as_str(), "waiting" | "blocked") {
-                    format!("{} {}", if zh { "等" } else { "Waiting for" }, row.reason)
+                .style(Style::new().bg(if selected {
+                    p.selection
                 } else {
-                    row.reason.clone()
-                },
-                row.when.clone(),
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-            if !detail.is_empty() {
-                lines.push(Line::styled(
-                    fit(&format!("{prefix}  {detail}"), list.width),
-                    fg(p.muted).bg(bg),
-                ));
-            }
+                    p.panel
+                })),
+            );
         }
-        if needs {
+        if work.has_more(group) {
+            let selected = work.selected == Some(WorkTarget::More(group.kind));
+            if selected {
+                selected_line = Some(lines.len());
+            }
+            let remaining = group.rows.len() - group.kind.preview();
+            let caption = if work.expanded.contains(&group.kind) {
+                if zh { "收起多余项" } else { "Show Fewer" }.to_owned()
+            } else if zh {
+                format!("再显示 {remaining} 项")
+            } else {
+                format!("Show {remaining} More")
+            };
             lines.push(Line::styled(
-                format!("╰{}", "─".repeat(usize::from(list.width.saturating_sub(1)))),
-                fg(amber_border).bg(amber_bg),
+                fit(&format!("    {caption}"), list.width),
+                fg(p.text_soft).bg(if selected { p.selection } else { p.panel }),
             ));
         }
     }

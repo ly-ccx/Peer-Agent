@@ -1,4 +1,4 @@
-import { assertWorkPanelGeometry, legacySessionEntry, openTaskInspector, readWorkPanelGeometry, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
+import { assertWorkPanelGeometry, workPanelSessionEntry, openTaskInspector, readWorkPanelGeometry, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -78,9 +78,9 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     await until(() => detail.getAttribute('data-status'), value => value === status);
     await parent.click();
     await detail.waitFor({ state: 'hidden' });
-    const boardRow = await legacySessionEntry(page, task);
-    assert.equal(await boardRow.locator('[data-status="failed"]').count(), Number(status === 'failed'));
-    assert.equal(await page.locator('.bot-work-panel [data-group="delivered"] [data-matter-row]').count(), 0);
+    const boardRow = await workPanelSessionEntry(page, task);
+    assert.equal(await boardRow.getAttribute('data-status') === 'failed', status === 'failed');
+    assert.equal(await page.locator('.bot-work-panel [data-group="closed"] [data-matter-row]').count(), 0);
     const row = await taskEntry(page, task, { source: historical ? 'history' : 'active' });
     await row.click();
     await until(() => detail.getAttribute('data-status'), value => value === status);
@@ -193,7 +193,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   assert.equal(await noteRow.isVisible(), true);
   assert.equal(await noteRow.locator('.markdown-content').getAttribute('data-selection-source'), note.content, 'the full related reply remains available in the main conversation');
   assert.equal(readTurns(), beforeNavigation, 'reading the related bot note does not execute anything');
-  const workRow = await legacySessionEntry(page, task);
+  const workRow = await workPanelSessionEntry(page, task);
   assert.doesNotMatch(await workRow.textContent(), /waiting_user|internal-execution-model-id/);
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'task-main-note.png') });
   await open('active');
@@ -214,14 +214,11 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   const quoteRemove = page.getByRole('button', { name: '取消引用', exact: true });
   if (await quoteRemove.count()) await quoteRemove.click();
   conversationMessages = [note, question]; change('waiting_user');
-  const boardQuestion = await legacySessionEntry(page, task);
+  const boardQuestion = await workPanelSessionEntry(page, task);
   await boardQuestion.focus(); await page.keyboard.press('Enter');
-  const readOnly = page.locator('.matter-detail').filter({ hasText: '只读历史' });
-  await readOnly.waitFor();
-  assert.equal(await readOnly.getByRole('textbox').count(), 0);
-  await parent.click();
   const answer = page.locator('#bot-msg-rc-task-question .bot-question button').first();
-  assert.equal(readTurns(), beforeNavigation, 'opening unclaimed history does not answer the underlying question');
+  await until(() => answer.evaluate(node => document.activeElement === node), Boolean);
+  assert.equal(readTurns(), beforeNavigation, 'opening the decision does not submit an answer');
   await open('active');
   await until(() => detail.locator('.bot-task-question').innerText(), text => text === question.cards[0].content);
   assert.equal(await detail.getByRole('button', { name: `询问 ${botName} 进展`, exact: true }).count(), 0);

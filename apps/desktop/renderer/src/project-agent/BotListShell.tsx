@@ -208,7 +208,6 @@ export function BotListShell({
   const activeMatter = scopedView?.kind === 'matter' ? scopedView.matter
     : scopedView?.kind === 'task' ? scopedView.matterRun?.matter ?? null : null;
   const selectedRun = scopedView?.kind === 'task' ? scopedView.matterRun?.run : undefined;
-  const legacyTask = scopedView?.kind === 'task' && scopedView.legacy === true;
   const matterRead = useMatterDetail(opened?.workspaceId ?? null, activeMatter?.matterId ?? null);
   const matterTarget = matterRead.value?.matter ?? activeMatter;
   const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
@@ -237,14 +236,14 @@ export function BotListShell({
   };
 
   const openTaskView = useCallback((workspaceId: string, sessionId: string,
-    context?: { matter: MatterTarget; run: MatterRun } | 'legacy') => {
+    context?: { matter: MatterTarget; run: MatterRun }) => {
     revealPrimary?.();
     setInspect(null);
     closeInspector();
     setDrawerMemory((current) => closeDrawer(current));
     list.openBot(workspaceId);
     setNav((current) => navigateTo(current, { kind: 'task', workspaceId, sessionId,
-      ...(context === 'legacy' ? { legacy: true } : context ? { matterRun: context } : {}) }));
+      ...(context ? { matterRun: context } : {}) }));
   }, [list, revealPrimary, closeInspector]);
 
   const goBack = useCallback(() => {
@@ -948,9 +947,8 @@ export function BotListShell({
                   workPanelTarget={workPanelTarget}
                   selectedMatterId={matterTarget?.matterId ?? null}
                   onOpenMatter={target => openMatterView(opened.workspaceId, target)}
-                  onOpenLegacy={sessionId => openTaskView(opened.workspaceId, sessionId, 'legacy')}
                   matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}
-                    matterId={matterTarget.matterId} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
+                    matterId={matterTarget.matterId} focusDecision={activeMatter?.focusDecision} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
                     i18n={i18n} isZh={isZh} onEvidence={openMatterEvidence}
                     onRun={run => openTaskView(opened.workspaceId, run.sessionId, { matter: matterTarget, run })} /> : null}
                   key={opened.workspaceId}
@@ -966,7 +964,6 @@ export function BotListShell({
                   onReplyPresenceChange={updateReplyPresence}
                   onLocateSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
-                  onOpenHistory={() => setMeHistoryOpen(true)}
                   onOpenAutomations={onOpenAutomations}
                   onOpenProviders={onOpenProviders}
                   onOpenManagement={(objectiveId) => {
@@ -992,7 +989,7 @@ export function BotListShell({
                   focusMessageId={focusTarget?.workspaceId === opened.workspaceId ? focusTarget.messageId : null}
                   focusRequestId={focusTarget?.workspaceId === opened.workspaceId ? focusTarget.requestId : 0}
                   taskWorkspace={activeTaskSessionId ? (
-                    legacyTask || historicalRun ? <MatterReadOnlyRun workspaceId={opened.workspaceId} sessionId={activeTaskSessionId}
+                    historicalRun ? <MatterReadOnlyRun workspaceId={opened.workspaceId} sessionId={activeTaskSessionId}
                       run={currentRun} session={activeTaskSession} isZh={isZh} i18n={i18n} onEvidence={openMatterEvidence} />
                     : <TaskWorkspaceView
                       key={`${opened.workspaceId}:${activeTaskSessionId}:${currentRun?.followUpEpoch ?? ''}`}
