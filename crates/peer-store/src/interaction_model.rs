@@ -517,7 +517,11 @@ impl InteractionReader<'_> {
         Ok(value)
     }
 
-    pub fn delivered(&self, ids: &HashSet<&str>) -> Result<HashSet<String>, StoreError> {
+    pub fn delivered(
+        &self,
+        ids: &HashSet<&str>,
+        verify_on_miss: bool,
+    ) -> Result<HashSet<String>, StoreError> {
         let found = match self.checked_model() {
             Ok((db, _)) => {
                 let mut statement = db
@@ -532,20 +536,54 @@ impl InteractionReader<'_> {
                 found
             }
             Err(StoreError::ReadModelRebuilding) => {
-                let tail = self.tail()?;
-                let found: HashSet<_> = tail
-                    .rows
-                    .into_iter()
-                    .filter_map(|(_, id, _)| {
-                        id.strip_prefix("input-")
-                            .filter(|id| ids.contains(id))
-                            .map(str::to_owned)
-                    })
-                    .collect();
-                if !tail.complete && found.len() != ids.len() {
+                if !verify_on_miss
+                    && self
+                        .records
+                        .body_version
+                        .as_ref()
+                        .is_some_and(|body| body.size > TAIL_BYTES)
+                {
+                    // The first interaction page already reads the bounded
+                    // tail. Its independent pending section can await an
+                    // exact delivery index when that tail cannot prove absence.
                     return Err(StoreError::ReadModelRebuilding);
                 }
-                found
+                let tail = self.tail().and_then(|tail| {
+                    let found: HashSet<_> = tail
+                        .rows
+                        .into_iter()
+                        .filter_map(|(_, id, _)| {
+                            id.strip_prefix("input-")
+                                .filter(|id| ids.contains(id))
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    if tail.complete || found.len() == ids.len() {
+                        Ok(found)
+                    } else {
+                        Err(StoreError::ReadModelRebuilding)
+                    }
+                });
+                match tail {
+                    // The compatibility API promises exact deduplication even
+                    // before the disposable projection has caught up. The
+                    // interactive first page leaves this state independent.
+                    Err(StoreError::ReadModelRebuilding) if verify_on_miss => {
+                        let mut found = HashSet::new();
+                        let count = self.records.scan(None, |_, row, committed| {
+                            if let Some(row) = row.filter(|_| committed)
+                                && let Some(input) = message_id(&row)?.strip_prefix("input-")
+                                && ids.contains(input)
+                            {
+                                found.insert(input.to_owned());
+                            }
+                            Ok(())
+                        })?;
+                        verify_count(&self.records, count)?;
+                        found
+                    }
+                    result => result?,
+                }
             }
             Err(e) => return Err(e),
         };
@@ -1300,7 +1338,7 @@ mod tests {
         assert_eq!(before.messages[0]["id"], "input-1");
         let candidates = HashSet::from(["missing", "1"]);
         assert_eq!(
-            reader.delivered(&candidates).unwrap(),
+            reader.delivered(&candidates, true).unwrap(),
             HashSet::from(["1".to_owned()])
         );
 

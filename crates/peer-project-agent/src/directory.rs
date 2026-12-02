@@ -1560,7 +1560,16 @@ impl BotDirectory {
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Value {
-        match self.read_pending_inputs(workspace_id, thread) {
+        self.project_pending_inputs(workspace_id, thread, true)
+    }
+
+    fn project_pending_inputs(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
+    ) -> Value {
+        match self.read_pending_inputs(workspace_id, thread, verify_on_miss) {
             Ok((rows, total)) => json!({
                 "pendingInputsTruncated": total > rows.len(),
                 "pendingInputs": rows,
@@ -1578,6 +1587,7 @@ impl BotDirectory {
         &self,
         workspace_id: &str,
         thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
     ) -> Result<(Vec<Value>, usize), ProjectError> {
         const LIMIT: usize = 50;
         const PREVIEW_CHARS: usize = 4_096;
@@ -1603,7 +1613,7 @@ impl BotDirectory {
             );
             match reader {
                 Ok(reader) => {
-                    let present = reader.delivered(&ids)?;
+                    let present = reader.delivered(&ids, verify_on_miss)?;
                     queued.retain(|row| !present.contains(&row.input_id));
                 }
                 Err(StoreError::NotFound) => {}
@@ -1649,7 +1659,11 @@ impl BotDirectory {
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {
             let size = opts.limit.filter(|&l| l > 0).unwrap_or(50).min(100);
             let pending = before.is_none().then(|| {
-                self.pending_input_projection(workspace_id, &ConversationThreadTarget::MainChat)
+                self.project_pending_inputs(
+                    workspace_id,
+                    &ConversationThreadTarget::MainChat,
+                    false,
+                )
             });
             let mut result = match self.read_interaction_window(&profile, size, before, opts) {
                 Ok(page) => {
