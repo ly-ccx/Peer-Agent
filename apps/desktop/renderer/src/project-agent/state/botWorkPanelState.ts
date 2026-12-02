@@ -129,11 +129,13 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     const status = sessionStatus(session);
     const closed = status === 'failed' || status === 'delivered' || status === 'cancelled';
     const target = decisions.get(sessionId) ?? ((session.coordinationDecision || (!closed && workPanelNeedsUser(session))) ? { kind: 'blocker', id: sessionId } as const : undefined);
-    if (matterId) {
+    if (matterId && matters.has(matterId)) {
       const previous = linkedDecisions.get(matterId);
       if (target && (!previous || time(timestamp) > time(previous.timestamp))) linkedDecisions.set(matterId, { target, timestamp });
       continue;
     }
+    // Keep the existing decision reachable while its parent row is unavailable.
+    if (matterId && !target) continue;
     const successor = session.supersededBy && sessions.get(session.supersededBy);
     if (session.status === 'superseded' && successor && successor.sessionId !== sessionId && !target) continue;
     rows.push({ id: `session:${sessionId}`, sessionId, session, title: session.title, timestamp,

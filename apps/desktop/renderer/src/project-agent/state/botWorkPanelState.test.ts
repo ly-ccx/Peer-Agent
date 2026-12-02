@@ -80,6 +80,16 @@ test('pending questions and approvals link back to their source; resolved cards 
   assert.equal(groups.closed.length, 0);
 });
 
+test('a linked decision stays reachable when its Matter page is unavailable', () => {
+  const child = { ...session('child'), matterId: 'brief' };
+  const index = indexBotWork([child], true);
+  const card = { id: 'approval', messageId: 'message', cardId: 'approval', content: 'Approve?', timestamp: '', sessionId: child.sessionId };
+  assert.deepEqual(workPanelGroups(null, index, [card]).needsYou.map(row => [row.id, row.target.kind]), [['session:child', 'card']]);
+  const ready = workPanelGroups(list({ active: [matter('brief', 'in_progress')] }), index, [card]);
+  assert.deepEqual(ready.needsYou.map(row => [row.id, row.target.kind]), [['matter:brief', 'card']]);
+  assert.equal(ready.doing.length, 0);
+});
+
 test('only the host follow-up owner can turn a technical result into a human request', () => {
   const result = session('result', undefined, 'result_ready');
   assert.equal(workPanelNeedsUser({ ...result, followUp: { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' } }), false);
