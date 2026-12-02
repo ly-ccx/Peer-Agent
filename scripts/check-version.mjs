@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { shellHelpVersions } from './native-cli/shell-help-versions.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const expected = readFileSync(join(root, 'VERSION'), 'utf8').trim();
@@ -78,6 +79,16 @@ for (const [packageName, manifestPath] of cargoPackages) {
   }
   if (!new RegExp(`name = "${packageName}"\\nversion = "${expected}"`, 'm').test(cargoLock)) {
     errors.push(`Cargo.lock: expected ${packageName} ${expected}`);
+  }
+}
+
+for (const { file, key, header } of shellHelpVersions) {
+  const fixture = readFileSync(join(root, file), 'utf8');
+  const matches = [...fixture.matchAll(header)];
+  if (matches.length !== 1) {
+    errors.push(`${file}: expected exactly one peer version header for ${key}`);
+  } else if (matches[0][2] !== expected) {
+    errors.push(`${file}: expected peer version ${expected} in ${key}, found ${matches[0][2]}`);
   }
 }
 

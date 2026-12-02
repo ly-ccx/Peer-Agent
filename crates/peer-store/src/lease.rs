@@ -8,6 +8,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -95,8 +96,14 @@ fn read(path: &Path) -> Result<Option<Snapshot>, StoreError> {
             hook();
         }
     });
-    let Some(bytes) = files::read(path, 16 * 1024)? else {
-        return Ok(None);
+    let bytes = match files::read(path, 16 * 1024) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        // Release can unlink the lease between the strict read's stat and open.
+        Err(StoreError::ReadFailed) if files::identity(path)? != before => {
+            return Err(StoreError::VersionChanged);
+        }
+        Err(error) => return Err(error),
     };
     let raw = decode_json_bounded(
         &bytes,
@@ -129,6 +136,19 @@ fn read(path: &Path) -> Result<Option<Snapshot>, StoreError> {
         raw,
         identity: before.ok_or(StoreError::VersionChanged)?,
     }))
+}
+
+fn observe_lease(path: &Path) -> Result<Option<Snapshot>, StoreError> {
+    // Heartbeat replaces the lease atomically while status and takeover observe it.
+    for millis in [1, 2, 4, 8] {
+        match read(path) {
+            Err(StoreError::VersionChanged) => {
+                std::thread::sleep(Duration::from_millis(millis));
+            }
+            result => return result,
+        }
+    }
+    read(path)
 }
 
 #[cfg(test)]
@@ -168,7 +188,7 @@ impl HostLeaseStore {
         Ok(self.root.join(workspace_id).join("host.lease"))
     }
     pub fn inspect(&self, workspace_id: &str) -> Result<Option<HostLeaseRecord>, StoreError> {
-        Ok(read(&self.path(workspace_id)?)?.map(|s| s.record))
+        Ok(observe_lease(&self.path(workspace_id)?)?.map(|s| s.record))
     }
     pub fn acquire(
         &self,
@@ -272,7 +292,7 @@ impl HostLeaseStore {
         now: i64,
     ) -> Result<bool, StoreError> {
         let path = self.path(workspace_id)?;
-        let Some(current) = read(&path)? else {
+        let Some(current) = observe_lease(&path)? else {
             return Ok(false);
         };
         if requester.owns(&current.record) || !fresh(&current.record, now)? {
@@ -416,5 +436,44 @@ mod tests {
             store.inspect("w").unwrap().unwrap().host_id,
             "current-owner"
         );
+    }
+
+    #[test]
+    fn lease_inspection_and_takeover_reobserve_atomic_replacements() {
+        let root = tempfile::tempdir().unwrap();
+        let store = HostLeaseStore::new(root.path());
+        let owner = |id| HostIdentity::new(id, HostSurface::Tui, 1, "fixture").unwrap();
+        assert!(matches!(
+            store.acquire("w", &owner("first"), 1000),
+            Ok(AcquireLease::Acquired { .. })
+        ));
+        let path = store.path("w").unwrap();
+        let replace_on_read = |id: &str| {
+            let mut record = read(&path).unwrap().unwrap().raw;
+            record["hostId"] = id.into();
+            let temp = temporary(path.parent().unwrap(), &record).unwrap();
+            let path = path.clone();
+            READ_INTERLEAVE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    temp.persist(path).unwrap();
+                }));
+            });
+        };
+
+        replace_on_read("heartbeat-owner");
+        assert_eq!(
+            store.inspect("w").unwrap().unwrap().host_id,
+            "heartbeat-owner"
+        );
+
+        replace_on_read("takeover-owner");
+        assert!(
+            store
+                .request_takeover("w", &owner("requester"), 1000)
+                .unwrap()
+        );
+        let request: Value =
+            serde_json::from_slice(&fs::read(path.with_file_name("host.yield")).unwrap()).unwrap();
+        assert_eq!(request["holderHostId"], "takeover-owner");
     }
 }

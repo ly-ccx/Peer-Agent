@@ -12,7 +12,7 @@ use crate::{
     now_iso, parse_iso_ms,
 };
 use peer_runtime::tool_markup::strip_literal_tool_call_blocks;
-use peer_store::{ApprovalStore, ConversationStore, StoreError};
+use peer_store::{ApprovalStore, ConversationStore, SourceRevision, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -887,6 +887,37 @@ pub struct BotDirectory {
     approvals: ApprovalStore,
 }
 
+fn retry_version_changed<T>(
+    mut read: impl FnMut() -> Result<T, ProjectError>,
+) -> Result<T, ProjectError> {
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_ATTEMPTS - 1 {
+        match read() {
+            Err(error) if error.code == StoreError::VersionChanged.code() => {
+                // Give an atomic writer time to finish publishing its sources.
+                std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
+struct ProfileSnapshot {
+    profile: BotProfile,
+    path: PathBuf,
+    revision: SourceRevision,
+}
+
+impl ProfileSnapshot {
+    fn check(&self) -> Result<(), ProjectError> {
+        if SourceRevision::read(&self.path)? != self.revision {
+            return Err(StoreError::VersionChanged.into());
+        }
+        Ok(())
+    }
+}
+
 impl BotDirectory {
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         let home = data_home.as_ref().to_path_buf();
@@ -896,6 +927,62 @@ impl BotDirectory {
             conversations: ConversationStore::new(&home),
             approvals: ApprovalStore::new(&home),
             data_home: home,
+        }
+    }
+
+    fn profile_snapshot(&self, workspace_id: &str) -> Result<ProfileSnapshot, ProjectError> {
+        if !is_valid_workspace_id(workspace_id) {
+            return Err(ProjectError::code("NOT_FOUND"));
+        }
+        let path = self.profiles.profile_file(workspace_id);
+        // Bracket the profile read as well as the interaction read. The reader
+        // captures its own scope only after the conversation ID is known.
+        let revision = SourceRevision::read(&path)?;
+        let Some(profile) = self.profiles.read(workspace_id) else {
+            if SourceRevision::read(&path)? != revision {
+                return Err(StoreError::VersionChanged.into());
+            }
+            return Err(ProjectError::code("NOT_FOUND"));
+        };
+        Ok(ProfileSnapshot {
+            profile,
+            path,
+            revision,
+        })
+    }
+
+    fn active_profile_snapshot(&self, workspace_id: &str) -> Result<ProfileSnapshot, ProjectError> {
+        let snapshot = self.profile_snapshot(workspace_id)?;
+        if !snapshot.profile.is_active() {
+            snapshot.check()?;
+            return Err(ProjectError::code("NOT_FOUND"));
+        }
+        Ok(snapshot)
+    }
+
+    fn interaction_reader<'a>(
+        &self,
+        profile: &'a BotProfile,
+    ) -> Result<Option<peer_store::InteractionReader<'a>>, ProjectError> {
+        let Some(id) = profile.agent_conversation_id.as_deref() else {
+            return Ok(None);
+        };
+        match self.conversations.interaction_reader(
+            &profile.workspace_id,
+            id,
+            crate::bot_interactions::project,
+        ) {
+            Ok(reader) => {
+                #[cfg(test)]
+                INTERACTION_READ_INTERLEAVE.with(|slot| {
+                    if let Some(write) = slot.borrow_mut().take() {
+                        write();
+                    }
+                });
+                Ok(Some(reader))
+            }
+            Err(StoreError::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1065,32 +1152,18 @@ impl BotDirectory {
     /// Parity `markRead` for Bot conversations: tracks `{ at, messageId }` idempotently
     /// based on the latest visible bot message, avoiding disk writes when unchanged.
     pub fn mark_read_bot(&self, workspace_id: &str) -> Result<MarkReadResult, ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let reader = profile
-            .agent_conversation_id
-            .as_deref()
-            .map(|id| {
-                self.conversations.interaction_reader(
-                    workspace_id,
-                    id,
-                    crate::bot_interactions::project,
-                )
-            })
-            .transpose();
-        let reader = match reader {
-            Ok(reader) => reader,
-            Err(StoreError::NotFound) => None,
-            Err(error) => return Err(error.into()),
-        };
+        retry_version_changed(|| self.mark_read_bot_once(workspace_id))
+    }
+
+    fn mark_read_bot_once(&self, workspace_id: &str) -> Result<MarkReadResult, ProjectError> {
+        let snapshot = self.active_profile_snapshot(workspace_id)?;
+        let reader = self.interaction_reader(&snapshot.profile)?;
         let latest = reader
             .as_ref()
             .map(|reader| reader.latest_visible())
             .transpose()?
             .flatten();
+        snapshot.check()?;
         let last = latest.as_ref();
         let message_id = last
             .and_then(|m| m["id"].as_str())
@@ -1136,6 +1209,7 @@ impl BotDirectory {
         if let Some(reader) = &reader {
             reader.check()?;
         }
+        snapshot.check()?;
         let body = format!(
             "{}\n",
             json!({"at":receipt.at,"messageId":receipt.message_id})
@@ -1151,13 +1225,8 @@ impl BotDirectory {
         limit: usize,
         before_message_id: Option<&str>,
     ) -> Result<InteractionPage, ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         self.read_interaction_window(
-            &profile,
+            workspace_id,
             limit,
             before_message_id,
             &ReadConversationOptions::default(),
@@ -1167,14 +1236,28 @@ impl BotDirectory {
 
     fn read_interaction_window(
         &self,
-        profile: &BotProfile,
+        workspace_id: &str,
+        limit: usize,
+        before: Option<&str>,
+        opts: &ReadConversationOptions,
+        verify_on_miss: bool,
+    ) -> Result<InteractionPage, ProjectError> {
+        retry_version_changed(|| {
+            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            self.read_interaction_window_once(&snapshot, limit, before, opts, verify_on_miss)
+        })
+    }
+
+    fn read_interaction_window_once(
+        &self,
+        snapshot: &ProfileSnapshot,
         limit: usize,
         before: Option<&str>,
         opts: &ReadConversationOptions,
         verify_on_miss: bool,
     ) -> Result<InteractionPage, ProjectError> {
         use peer_store::InteractionChange;
-        let workspace_id = &profile.workspace_id;
+        let profile = &snapshot.profile;
         let familiarize_offer =
             (before.is_none() && profile.familiarize.is_none()).then(default_familiarize_offer);
         let cap = limit.clamp(1, 200);
@@ -1203,17 +1286,9 @@ impl BotDirectory {
                 familiarize_offer: familiarize_offer.clone(),
             }
         };
-        let Some(conv_id) = profile.agent_conversation_id.as_deref() else {
+        let Some(reader) = self.interaction_reader(profile)? else {
+            snapshot.check()?;
             return Ok(empty());
-        };
-        let reader = match self.conversations.interaction_reader(
-            workspace_id,
-            conv_id,
-            crate::bot_interactions::project,
-        ) {
-            Ok(reader) => reader,
-            Err(StoreError::NotFound) => return Ok(empty()),
-            Err(error) => return Err(error.into()),
         };
         let window = reader.window(peer_store::InteractionQuery {
             limit: cap,
@@ -1224,6 +1299,7 @@ impl BotDirectory {
             accept_fragments: opts.accept_fragments,
             verify_on_miss,
         })?;
+        snapshot.check()?;
         let selected = window.messages;
         let turns = window.turns;
         let mut page = Vec::with_capacity(selected.len() + turns.len());
@@ -1301,34 +1377,33 @@ impl BotDirectory {
         field: Option<&str>,
         offset: usize,
     ) -> Result<Value, ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let id = profile
-            .agent_conversation_id
-            .as_deref()
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        self.conversations
-            .interaction_reader(workspace_id, id, crate::bot_interactions::project)?
-            .content_fragment(message, attachment, field, offset)?
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))
+        retry_version_changed(|| {
+            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            let id = snapshot
+                .profile
+                .agent_conversation_id
+                .as_deref()
+                .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+            let fragment = self
+                .conversations
+                .interaction_reader(workspace_id, id, crate::bot_interactions::project)?
+                .content_fragment(message, attachment, field, offset)?;
+            snapshot.check()?;
+            fragment.ok_or_else(|| ProjectError::code("NOT_FOUND"))
+        })
     }
 
-    fn interaction_card_facts(&self, profile: &BotProfile) -> Result<Vec<Value>, ProjectError> {
-        let Some(id) = profile.agent_conversation_id.as_deref() else {
-            return Ok(Vec::new());
-        };
-        match self.conversations.interaction_reader(
-            &profile.workspace_id,
-            id,
-            crate::bot_interactions::project,
-        ) {
-            Ok(reader) => Ok(reader.card_facts()?),
-            Err(StoreError::NotFound) => Ok(Vec::new()),
-            Err(error) => Err(error.into()),
-        }
+    fn interaction_card_facts(&self, workspace_id: &str) -> Result<Vec<Value>, ProjectError> {
+        retry_version_changed(|| {
+            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            let reader = self.interaction_reader(&snapshot.profile)?;
+            let facts = reader
+                .map(|reader| reader.card_facts())
+                .transpose()?
+                .unwrap_or_default();
+            snapshot.check()?;
+            Ok(facts)
+        })
     }
 
     fn read_parent_messages(&self, conv_id: Option<&str>) -> Result<Vec<Value>, ProjectError> {
@@ -1593,26 +1668,34 @@ impl BotDirectory {
         thread: &ConversationThreadTarget,
         verify_on_miss: bool,
     ) -> Result<(Vec<Value>, usize), ProjectError> {
+        retry_version_changed(|| {
+            self.read_pending_inputs_once(workspace_id, thread, verify_on_miss)
+        })
+    }
+
+    fn read_pending_inputs_once(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
+    ) -> Result<(Vec<Value>, usize), ProjectError> {
         const LIMIT: usize = 50;
         const PREVIEW_CHARS: usize = 4_096;
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let snapshot = self.active_profile_snapshot(workspace_id)?;
         let mut queued: Vec<_> = InputQueue::new(&self.data_home)
             .display_unread(workspace_id)?
             .into_iter()
             .filter(|row| &row.thread_target == thread)
             .collect();
         if queued.is_empty() {
+            snapshot.check()?;
             return Ok((Vec::new(), 0));
         }
-        if let Some(parent) = profile.agent_conversation_id {
+        if let Some(parent) = &snapshot.profile.agent_conversation_id {
             let ids: HashSet<_> = queued.iter().map(|row| row.input_id.as_str()).collect();
             let reader = self.conversations.interaction_reader(
                 workspace_id,
-                thread.conversation(&parent),
+                thread.conversation(parent),
                 crate::bot_interactions::project,
             );
             match reader {
@@ -1624,6 +1707,7 @@ impl BotDirectory {
                 Err(error) => return Err(error.into()),
             }
         }
+        snapshot.check()?;
         let total = queued.len();
         let rows = queued
             .into_iter()
@@ -1649,16 +1733,7 @@ impl BotDirectory {
     /// Canonical readConversation entry point serving default paginated view, `view: "cards"`,
     /// `view: "interactions"` (coordination-isolated), and `processFor` trace drilldown.
     pub fn read_conversation(&self, workspace_id: &str, opts: &ReadConversationOptions) -> Value {
-        let Some(profile) = self.profiles.read(workspace_id).filter(|p| p.is_active()) else {
-            return json!({ "ok": false, "code": "NOT_FOUND" });
-        };
-
         let before = opts.before.as_deref().filter(|s| !s.is_empty());
-        if let Some(pf) = opts.process_for.as_deref()
-            && (pf.trim().is_empty() || pf.encode_utf16().count() > 500 || opts.presentation_only)
-        {
-            return json!({ "ok": false, "code": "INVALID_INPUT" });
-        }
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {
             let size = opts.limit.filter(|&l| l > 0).unwrap_or(50).min(100);
@@ -1669,11 +1744,16 @@ impl BotDirectory {
                     false,
                 )
             });
-            let mut result = match self.read_interaction_window(&profile, size, before, opts, false)
-            {
+            let mut result = match self.read_interaction_window(
+                workspace_id,
+                size,
+                before,
+                opts,
+                false,
+            ) {
                 Ok(page) => {
                     use peer_store::InteractionChange;
-                    let mut out = match page.change {
+                    match page.change {
                         InteractionChange::Unchanged => json!({
                             "ok": true, "status": "unchanged", "sourceVersion": page.window_source_version,
                         }),
@@ -1703,14 +1783,10 @@ impl BotDirectory {
                             }
                             out
                         }
-                    };
-                    if !self.profiles.read(workspace_id).is_some_and(|latest| {
-                        latest.is_active()
-                            && latest.agent_conversation_id == profile.agent_conversation_id
-                    }) {
-                        out = json!({ "ok": false, "code": "BACKGROUND_VERSION_CHANGED", "availability": "version_changed" });
                     }
-                    out
+                }
+                Err(err) if err.code == "NOT_FOUND" => {
+                    return json!({ "ok": false, "code": err.code });
                 }
                 Err(err) => {
                     let availability = match err.code {
@@ -1728,8 +1804,11 @@ impl BotDirectory {
         }
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("cards") {
-            let parent_messages = match self.interaction_card_facts(&profile) {
+            let parent_messages = match self.interaction_card_facts(workspace_id) {
                 Ok(rows) => rows,
+                Err(err) if err.code == "NOT_FOUND" => {
+                    return json!({ "ok": false, "code": err.code });
+                }
                 Err(err) => return json!({ "ok": false, "cards": [], "code": err.code }),
             };
             return match cards::project_workspace_cards(
@@ -1741,6 +1820,19 @@ impl BotDirectory {
                 Ok(projected) => json!({ "ok": true, "cards": projected }),
                 Err(err) => json!({ "ok": false, "cards": [], "code": err.code }),
             };
+        }
+
+        let Some(profile) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+        else {
+            return json!({ "ok": false, "code": "NOT_FOUND" });
+        };
+        if let Some(pf) = opts.process_for.as_deref()
+            && (pf.trim().is_empty() || pf.encode_utf16().count() > 500 || opts.presentation_only)
+        {
+            return json!({ "ok": false, "code": "INVALID_INPUT" });
         }
 
         let parent_messages =
@@ -1996,32 +2088,30 @@ impl BotDirectory {
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
-        let Some(profile) = self.profiles.read(workspace_id) else {
-            return Err(ProjectError::code("NOT_FOUND"));
-        };
-        if !profile.is_active() {
+        retry_version_changed(|| self.get_bot_once(workspace_id, sessions_by_workspace))
+    }
+
+    fn get_bot_once(
+        &self,
+        workspace_id: &str,
+        sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
+    ) -> Result<BotDetail, ProjectError> {
+        let snapshot = self.profile_snapshot(workspace_id)?;
+        if !snapshot.profile.is_active() {
+            snapshot.check()?;
             return Err(ProjectError::code("ARCHIVED"));
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let (messages, head) = match profile
-            .agent_conversation_id
-            .as_deref()
-            .map(|id| {
-                self.conversations.interaction_reader(
-                    workspace_id,
-                    id,
-                    crate::bot_interactions::project,
-                )
-            })
-            .transpose()
-        {
-            Ok(Some(reader)) => reader.directory_facts()?,
-            Ok(None) | Err(StoreError::NotFound) => (Vec::new(), None),
-            Err(error) => return Err(error.into()),
-        };
+        let reader = self.interaction_reader(&snapshot.profile)?;
+        let (messages, head) = reader
+            .as_ref()
+            .map(|reader| reader.directory_facts())
+            .transpose()?
+            .unwrap_or_default();
+        snapshot.check()?;
         let last_message = head.as_ref().map(project_bot_list_message);
         let row = self.project_row_with_preview(
-            profile.clone(),
+            snapshot.profile.clone(),
             &messages,
             last_message.as_ref(),
             sessions_by_workspace,
@@ -2030,7 +2120,7 @@ impl BotDirectory {
         Ok(BotDetail {
             item: row.item,
             path: self.workspace_path(workspace_id),
-            profile,
+            profile: snapshot.profile,
         })
     }
 
@@ -2107,11 +2197,121 @@ impl BotDirectory {
 }
 
 #[cfg(test)]
+thread_local! {
+    static INTERACTION_READ_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::CreateBotProfile;
     use peer_store::NewProjectConversation;
     use tempfile::tempdir;
+
+    #[test]
+    fn bot_directory_reads_consistent_snapshots_during_profile_saves_and_appends() {
+        const WRITES: usize = 60;
+        let home = tempdir().unwrap();
+        let checkout = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, mut profile) = host.bind_workspace(checkout.path(), Some("Bot 0")).unwrap();
+        let workspace_id = workspace.workspace_id;
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        let profiles = BotProfileStore::new(home.path());
+        let conversations = ConversationStore::new(home.path());
+        let directory = BotDirectory::new(home.path());
+        let at = "2026-11-19T02:00:00.000Z";
+        let append = |generation| {
+            conversations
+                .append_message_idempotent(
+                    &conversation,
+                    &json!({
+                        "id": format!("reply-{generation}"), "role": "assistant",
+                        "kind": "agent_reply", "content": format!("Reply {generation}"),
+                        "createdAt": at
+                    }),
+                    at,
+                    None,
+                )
+                .unwrap();
+        };
+        append(0);
+
+        std::thread::scope(|scope| {
+            let (request, writes) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
+            scope.spawn(move || {
+                for (generation, done) in (1..=WRITES).zip(writes) {
+                    profile.display_name = format!("Bot {generation}");
+                    profile = profiles.save(profile.clone()).unwrap();
+                    append(generation);
+                    done.send(()).unwrap();
+                }
+            });
+            let interleave_write = || {
+                let request = request.clone();
+                INTERACTION_READ_INTERLEAVE.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        let (done, saved) = std::sync::mpsc::channel();
+                        request.send(done).unwrap();
+                        saved
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    }));
+                });
+            };
+            let sessions = HashMap::new();
+            for generation in (1..=WRITES).step_by(2) {
+                // Publish both sources after the reader captures its first scope.
+                interleave_write();
+                let detail = directory.get_bot(&workspace_id, &sessions).unwrap();
+                assert_eq!(detail.item.profile, detail.profile);
+                assert_eq!(detail.profile.display_name, format!("Bot {generation}"));
+                assert_eq!(detail.item.preview, format!("Reply {generation}"));
+                assert_eq!(
+                    detail.profile.agent_conversation_id.as_deref(),
+                    Some(conversation.as_str())
+                );
+
+                interleave_write();
+                let page = directory.read_interactions(&workspace_id, 3, None).unwrap();
+                assert_eq!(page.messages.len(), 3);
+                for (row, generation) in page.messages.iter().zip(generation - 1..=generation + 1) {
+                    assert_eq!(row["id"], format!("reply-{generation}"));
+                    assert_eq!(row["content"], format!("Reply {generation}"));
+                }
+            }
+        });
+        let detail = directory.get_bot(&workspace_id, &HashMap::new()).unwrap();
+        assert_eq!(detail.profile.display_name, format!("Bot {WRITES}"));
+        assert_eq!(detail.item.preview, format!("Reply {WRITES}"));
+    }
+
+    #[test]
+    fn directory_retries_only_version_changes_up_to_five_attempts() {
+        let mut attempts = 0;
+        let result = retry_version_changed(|| {
+            attempts += 1;
+            Err::<(), _>(StoreError::VersionChanged.into())
+        });
+        assert_eq!(result.unwrap_err().code, StoreError::VersionChanged.code());
+        assert_eq!(attempts, 5);
+
+        for error in [
+            StoreError::HistoryCorrupt,
+            StoreError::HistoryMissing,
+            StoreError::NotFound,
+            StoreError::ReadModelRebuilding,
+        ] {
+            let mut attempts = 0;
+            let result = retry_version_changed(|| {
+                attempts += 1;
+                Err::<(), _>(error.into())
+            });
+            assert_eq!(result.unwrap_err().code, error.code());
+            assert_eq!(attempts, 1);
+        }
+    }
 
     #[test]
     fn bot_directory_lists_active_bots_with_unread_and_attention() {
