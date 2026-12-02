@@ -19,7 +19,10 @@ export function botReplyWidthHistory() {
     { id: 'fit-user', kind: 'user_input', role: 'user', content: user },
     { id: 'fit-short', kind: 'agent_reply', content: short },
     { id: 'fit-tiny', kind: 'agent_reply', content: tiny },
-    { id: 'fit-long', kind: 'agent_reply', content: `### 回复整理\n\n${long}\n\n- 检查阅读栏与输入框的边线。\n- 保留长文本自然换行。\n\n> 下方是宽代码和表格示例。` },
+    { id: 'fit-long', kind: 'agent_turn', content: '', publicUpdates: [
+      { id: 'long', text: `### 回复整理\n\n${long}\n\n- 检查阅读栏与输入框的边线。\n- 保留长文本自然换行。\n\n> 下方是宽代码和表格示例。` },
+      { id: 'short', text: '好的。' },
+    ] },
     { id: 'fit-code-table', kind: 'agent_reply', content: `示例如下。\n\n\`\`\`js\n${code}\n\`\`\`\n\n---\n\n${markdownTable}` },
     { id: 'fit-card', kind: 'system_card', content: '', cards: [{ cardId: 'fit-card', kind: 'confirm_result', content: '待确认交付 · 对话布局检查' }] },
   ].map((message, index) => ({ role: 'assistant', ...message, createdAt: new Date(now + index).toISOString() }));
@@ -30,7 +33,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
   const original = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette }));
   const samples = [];
   try {
-    await page.setViewportSize({ width: 1280, height: 1200 });
+    await page.setViewportSize({ width: 1280, height: 1500 });
     await selectBotByName(page, 'project-001');
     const workPanelToggle = page.locator('.bot-work-panel-toggle');
     if (await workPanelToggle.getAttribute('aria-expanded') === 'true') await workPanelToggle.click();
@@ -47,6 +50,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
         await Promise.all(document.getAnimations().filter(animation => Number.isFinite(animation.effect?.getComputedTiming().endTime))
           .map(animation => animation.finished.catch(() => {})));
       }, theme);
+      await page.locator('.bot-thread').evaluate(thread => { thread.scrollTop = 0; });
       await tinyBubble.hover();
       const sizes = await page.locator('.bot-convo').evaluate(convo => {
         const get = selector => convo.querySelector(selector);
@@ -70,6 +74,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
         };
         const tinyBody = body('tiny');
         const context = get('#bot-msg-fit-tiny .bot-reply-context');
+        const continuous = get('#bot-msg-fit-long').closest('article').querySelectorAll('.bot-reply-body');
         const thread = get('.bot-thread');
         const style = getComputedStyle(tinyBody);
         return {
@@ -78,7 +83,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
           user: rect(get('#bot-msg-fit-user .bot-user-content')),
           tiny: rect(tinyBody), tinyText: rangeRect(tinyBody.querySelector('p')),
           short: rect(body('short')), shortText: rangeRect(body('short').querySelector('p')),
-          long: rect(body('long')), wide: rect(body('code-table')), rule: rect(body('code-table').querySelector('hr')),
+          continuous: [...continuous].map(rect), wide: rect(body('code-table')), rule: rect(body('code-table').querySelector('hr')),
           actions: rect(context), buttons: [...context.querySelectorAll('button')].map(button => ({ ...rect(button), ...scroll(button), label: rect(button.querySelector('span') ?? button) })),
           code: scrollInside(get('#bot-msg-fit-code-table pre')),
           table: scrollInside(get('#bot-msg-fit-code-table .markdown-table-scroll')),
@@ -104,7 +109,9 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
           && button.top >= sizes.actions.top && button.bottom <= sizes.actions.bottom, diagnostics);
         if (index) assert.ok(button.left >= sizes.buttons[index - 1].right, diagnostics);
       }
-      for (const item of [sizes.long, sizes.wide, sizes.card, sizes.composer]) {
+      assert.equal(sizes.continuous.length, 2, diagnostics);
+      assert.ok(sizes.continuous[1].width < 140 && Math.abs(sizes.continuous[1].left - sizes.column.left) <= 2, diagnostics);
+      for (const item of [sizes.continuous[0], sizes.wide, sizes.card, sizes.composer]) {
         assert.ok(Math.abs(item.left - sizes.column.left) <= 2 && Math.abs(item.right - sizes.column.right) <= 2, diagnostics);
       }
       assert.ok(sizes.rule.width > 0 && sizes.thread.scrollWidth <= sizes.thread.clientWidth, diagnostics);

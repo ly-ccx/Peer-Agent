@@ -37,7 +37,7 @@ import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
 import { checkConversationTypography } from './bot-conversation-typography-checks.mjs';
 import { seedWorkBudgetMessages } from './work-budget-fixture.mjs';
 import { createAttentionNativeController } from './bot-attention-native-fixture.mjs';
-import { FIRST_PARAGRAPH, STREAM_INPUT, startBotShellModelFixture } from './bot-shell-native-model-fixture.mjs';
+import { FIRST_PARAGRAPH, SECOND_PARAGRAPH, STREAM_INPUT, startBotShellModelFixture } from './bot-shell-native-model-fixture.mjs';
 import { checkNativeBotInterruptedQueue, checkNativeBotRetry, checkNativeBotStop, checkNativeBotStreaming, checkNativeBotWork, checkNativeClassicImage } from './bot-shell-native-checks.mjs';
 import { checkLongHistoryRender } from './long-history-render-checks.mjs';
 // RC-01: production main/preload/renderer, synthetic cognition at the model wire.
@@ -930,17 +930,16 @@ async function runL1Smoke() {
   const firstChunk = await widths();
   assert.ok(firstChunk.paragraphs[0] < 140, JSON.stringify(firstChunk));
   const continuation = FIRST_PARAGRAPH.repeat(5);
-  model.send(STREAM_INPUT, continuation + '\n\n' + initialText);
+  model.send(STREAM_INPUT, continuation);
   await live.getByText(initialText + continuation, { exact: true }).waitFor();
-  await live.getByText(initialText, { exact: true }).waitFor();
-  const twoParagraphs = await widths();
-  assert.equal(twoParagraphs.paragraphs.length, 2);
-  assert.ok(Math.abs(twoParagraphs.paragraphs[0] - twoParagraphs.column) <= 2, JSON.stringify(twoParagraphs));
-  assert.ok(twoParagraphs.paragraphs[1] < 140, JSON.stringify(twoParagraphs));
-  report.botReplyStreamingWidths = { beforeText, firstChunk, twoParagraphs };
+  const expanded = await widths();
+  assert.ok(Math.abs(expanded.paragraphs[0] - expanded.column) <= 2, JSON.stringify(expanded));
+  report.botReplyStreamingWidths = { beforeText, firstChunk, expanded };
+  model.send(STREAM_INPUT, '\n\n' + SECOND_PARAGRAPH);
+  await live.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
   model.finish(STREAM_INPUT);
   const reply = page.locator('.bot-thread article[data-kind="agent_reply"]').filter({ hasText: FIRST_PARAGRAPH });
-  await reply.getByText(initialText, { exact: true }).last().waitFor();
+  await reply.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
   assert.equal(await reply.count(), 1);
   assert.equal(model.requests.filter(request => request.scenario === STREAM_INPUT).length, 1);
 
