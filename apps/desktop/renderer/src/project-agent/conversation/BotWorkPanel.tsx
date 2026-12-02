@@ -84,9 +84,9 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
   const explicitFocus = useRef(false);
   const [wide, setWide] = useState(false);
   const [choices, setChoices] = useState<{ wide?: boolean; compact?: boolean }>({});
-  const [retainedOverlay, setRetainedOverlay] = useState(false);
+  const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(null);
   const open = choices[wide ? 'wide' : 'compact'] ?? wide;
-  const overlayVisible = !wide && (open || retainedOverlay);
+  const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
     trigger.current?.focus({ preventScroll: true });
     setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: false }));
@@ -99,11 +99,11 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     const stage = layout.current;
     if (!stage) return;
     const measure = () => {
-      const canDock = stage.getBoundingClientRect().width >= BOT_WORK_PANEL_MIN_WIDTH;
-      // Entering the dock ends the compact visit, even if a resource later shrinks the stage again.
-      if (canDock) setChoices(current => current.compact ? { ...current, compact: false } : current);
-      if (!canDock && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
-      setWide(canDock);
+      const canMakeRoom = stage.getBoundingClientRect().width >= BOT_WORK_PANEL_MIN_WIDTH;
+      // A wide visit ends the compact visit, even if a resource later shrinks the body again.
+      if (canMakeRoom) setChoices(current => current.compact ? { ...current, compact: false } : current);
+      if (!canMakeRoom && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+      setWide(canMakeRoom);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -114,16 +114,16 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     if (open && explicitFocus.current) { explicitFocus.current = false; closeButton.current?.focus({ preventScroll: true }); }
   }, [open]);
   useLayoutEffect(() => {
-    if (wide || open) {
-      setRetainedOverlay(!wide);
+    if (open) {
+      setPaintedMode(wide ? 'wide' : 'compact');
       return;
     }
-    if (!retainedOverlay) return;
+    if (!paintedMode) return;
     // Keep the exit painted until CSS finishes. Closing removes interaction immediately.
     const motion = watchVisualMotion([...(panel.current?.getAnimations() ?? []), ...(scrim.current?.getAnimations() ?? [])],
-      () => setRetainedOverlay(false), { preserveAnimationOnCancel: true });
+      () => setPaintedMode(null), { preserveFinalFrame: true, preserveAnimationOnCancel: true });
     return motion.cancel;
-  }, [wide, open, retainedOverlay]);
+  }, [wide, open, paintedMode]);
   useInteractionLayer(open && !wide, { roots: [panel, scrim], trigger, restoreFocus: false, onClose: close });
   const resources = useResourceWorkspace();
   const workspacePath = resources?.owner?.workspaceId === workspaceId && resources.ready ? resources.owner.path : null;
@@ -153,7 +153,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
       else { explicitFocus.current = true; setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true })); }
     }}><PeerIcon name="listPanel" size={14} />{needsYou ? <span className="bot-work-panel-notice" aria-hidden="true" /> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
-      data-motion-open={open} data-work-panel-wide={wide} hidden={!open && !overlayVisible}
+      data-motion-open={open} data-work-panel-wide={wide} hidden={!open && !paintedMode}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }
@@ -214,7 +214,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
             onOpen={() => leave(onOpenAutomations)} />
         </div>
     </aside>;
-  return <div ref={layout} className="bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
+  return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
     {headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>}
     <div className="bot-work-primary">{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}

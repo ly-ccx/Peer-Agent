@@ -39,7 +39,7 @@ test('renderer satisfies the shared radius and SVG rules', () => assert.deepEqua
 test('message/composer and their insets have explicit role relationships', () => {
   const css = readFileSync(new URL('../apps/desktop/renderer/src/styles/tokens.css', import.meta.url), 'utf8');
   const expected = { detail: '4px', chip: '8px', 'control-compact': '8px', control: '10px', row: '10px', panel: '16px',
-    modal: 'var(--ui-radius-popover)', inset: '12px', message: '16px', composer: 'var(--ui-radius-popover)',
+    modal: 'var(--ui-radius-popover)', inset: '12px', sheet: '14px', message: '16px', composer: 'var(--ui-radius-popover)',
     popover: 'calc(var(--ui-radius-row) + var(--space-2))', dialog: 'calc(var(--ui-radius-inset) + var(--space-2))',
     pill: '999px', circle: '50%', avatar: '28%' };
   for (const [role, value] of Object.entries(expected)) assert.ok(css.includes(`--ui-radius-${role}: ${value};`));

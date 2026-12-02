@@ -1,4 +1,4 @@
-import { openWorkPanel } from './bot-work-panel-checks.mjs';
+import { openWorkPanel, recordPanelMotion } from './bot-work-panel-checks.mjs';
 import { openReplyDetails, closeReplyDetails, scrollToBotMessage } from './bot-reply-details-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import assert from 'node:assert/strict';
@@ -147,10 +147,11 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
     void cast.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
   });
   await cast.send('Page.startScreencast', { format: 'png', everyNthFrame: 2 });
-  samples.panelClose = await recordPanelMotion(page, panelToggle, false);
-  samples.panelOpen = await recordPanelMotion(page, panelToggle, true);
-  await recordPanelMotion(page, panelToggle, false);
-  samples.panelReverse = await recordPanelMotion(page, panelToggle, true, true);
+  const motionOptions = { scaleFactor: report.nativeDisplay.scaleFactor };
+  samples.panelClose = await recordPanelMotion(page, panelToggle, false, motionOptions);
+  samples.panelOpen = await recordPanelMotion(page, panelToggle, true, motionOptions);
+  await recordPanelMotion(page, panelToggle, false, motionOptions);
+  samples.panelReverse = await recordPanelMotion(page, panelToggle, true, { ...motionOptions, reverse: true });
   await page.setViewportSize(viewport);
   const workReply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, workReply); await openReplyDetails(page, workReply);
@@ -170,7 +171,7 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   assert.equal(await work.evaluate(node => getComputedStyle(node, '::details-content').transitionDuration), '0s');
   await page.keyboard.press('Enter'); assert.equal(await work.getAttribute('open'), null);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  checks.push('work panel slides while its scoped scrim fades, with real intermediate frames and interruptible reversal; task disclosure has intermediate height, SVG and closed Tab behavior; reduced motion switches directly');
+  checks.push('work panel translates and fades with the scoped scrim, with real intermediate frames and interruptible reversal; task disclosure has intermediate height, SVG and closed Tab behavior; reduced motion switches directly');
   await closeReplyDetails(page);
 
   await openHistory(); await search.fill('引用'); await sheet.locator('.bot-history-row').click();
@@ -236,25 +237,4 @@ export async function recordDisclosure(locator, open, reverse = false, observed,
   assert.equal(samples.at(-1).open, reverse ? false : open);
   if (!open || reverse) assert.equal(samples.at(-1).visibility, 'hidden');
   return samples;
-}
-
-
-export async function recordPanelMotion(page, toggle, open, reverse = false) {
-  await page.waitForFunction(() => document.querySelector('.bot-work-panel').getAnimations().every(a =>
-    a.playState !== 'running' || !Number.isFinite(a.effect?.getComputedTiming().endTime)), null, { timeout: 5000 });
-  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1 });
-  const close = page.locator('.bot-work-panel .matter-icon-button');
-  await (open ? toggle : close).click();
-  if (reverse) { await new Promise(resolve => setTimeout(resolve, 85)); await toggle.click(); }
-  const capture = await toggle.evaluate(button => button.__rcMotionCapture);
-  await toggle.evaluate(button => { delete button.__rcMotionCapture; });
-  assert.equal(capture.timedOut, false); assert.equal(capture.clicks, reverse ? 2 : 1);
-  assert.ok(capture.samples.every(row => row.panelOpacity === 1), 'the panel keeps its surface color while sliding');
-  assert.ok(capture.samples.some(row => row.slide > 0 && row.slide < 1), 'the panel has actual intermediate slide frames');
-  assert.ok(capture.samples.some(row => row.scrimOpacity > 0 && row.scrimOpacity < 1), 'the scoped scrim has actual intermediate opacity frames');
-  assert.equal(capture.samples.at(-1).open, reverse ? false : open);
-  assert.equal(capture.samples.at(-1).inert, reverse || !open);
-  assert.equal(capture.samples.at(-1).slide, open && !reverse ? 0 : 1);
-  assert.equal(capture.samples.at(-1).scrimOpacity, open && !reverse ? 1 : 0);
-  return capture;
 }

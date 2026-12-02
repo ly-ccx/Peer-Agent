@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const radiusName = /^--ui-radius-(detail|chip|control(?:-compact)?|row|panel|modal|inset|message|composer|pill|circle|avatar)$/;
+const radiusName = /^--ui-radius-(detail|chip|control(?:-compact)?|row|sheet|panel|modal|inset|message|composer|pill|circle|avatar)$/;
 const iconGlyph = /^[\s→←↑↓↗↘↙↖▶▼►▾▸◀▲✕×✓✔✖⚠⚙☰★☆◆◇●○+−\-\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+$/u;
 const privateGlyph = /[\uE000-\uF8FF]/u;
 

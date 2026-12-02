@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { installMotionCapture } from './motion-capture.mjs';
 
 export async function openWorkPanel(page) {
   // A closing resource pane changes the work panel's wide/compact preference.
@@ -52,32 +53,31 @@ export async function openTaskInspector(page) {
 }
 
 export async function readWorkPanelGeometry(page) {
-  return page.locator('.bot-work-layout').evaluate(body => {
+  return page.locator('.bot-main-body').evaluate(body => {
     const main = body.closest('.bot-main'), header = main.querySelector('.bot-main-head');
     const sidebar = main.closest('.bot-shell').querySelector('.bot-column');
     const panel = body.querySelector('.bot-work-panel'), primary = body.querySelector('.bot-work-primary');
     const scrim = body.querySelector('.bot-work-panel-scrim'), foundation = panel.querySelector('.bot-work-panel-foundation');
     const rect = node => node.getBoundingClientRect().toJSON();
     const style = getComputedStyle(panel), cardStyle = getComputedStyle(main), scrimStyle = scrim && getComputedStyle(scrim);
-    const token = (property, name) => {
-      const probe = document.createElement('span');
-      probe.style.setProperty(property, `var(${name})`);
-      body.append(probe);
-      const value = getComputedStyle(probe).getPropertyValue(property);
-      probe.remove();
-      return value;
-    };
     const overflows = [document.documentElement, main, body, primary, panel].map(node => node.scrollWidth - node.clientWidth);
     const card = rect(main);
-    return { panel: rect(panel), body: rect(body), primary: rect(primary), header: rect(header), sidebar: rect(sidebar),
+    const panelRect = rect(panel);
+    const thread = primary.querySelector('.bot-thread');
+    const threadRect = thread && rect(thread);
+    const visibleBubbles = threadRect ? [...thread.querySelectorAll('.bot-user-content')].map(rect)
+      .filter(bubble => bubble.width > 0 && bubble.bottom > threadRect.top && bubble.top < threadRect.bottom) : [];
+    const bubbleRight = visibleBubbles.length ? Math.max(...visibleBubbles.map(bubble => bubble.right)) : null;
+    return { panel: panelRect, body: rect(body), primary: rect(primary), header: rect(header), sidebar: rect(sidebar),
       card, cardRadius: cardStyle.borderBottomRightRadius, cardOverflow: cardStyle.overflow, bodyOverflow: getComputedStyle(body).overflow,
       cardInnerRight: card.right - parseFloat(cardStyle.borderRightWidth),
       cardInnerBottom: card.bottom - parseFloat(cardStyle.borderBottomWidth),
       panelPosition: style.position, panelZ: style.zIndex, shadow: style.boxShadow, background: style.backgroundColor,
-      expectedBackground: token('background-color', '--ui-surface-panel'), radius: style.borderRadius,
-      border: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
-      borderColor: style.borderLeftColor, expectedBorderColor: token('color', body.dataset.workPanelWide === 'true' ? '--ui-border-subtle' : '--ui-border-default'),
-      panelHeader: rect(panel.querySelector('.bot-work-panel-head')), auxiliaryBottomGap: rect(panel).bottom - rect(foundation).bottom,
+      radius: style.borderRadius, panelOverflow: style.overflow, borderToken: style.getPropertyValue('--ui-work-panel-border').trim(),
+      borders: ['Top', 'Right', 'Bottom', 'Left'].map(side => [style[`border${side}Width`], style[`border${side}Style`], style[`border${side}Color`]]),
+      panelHeader: rect(panel.querySelector('.bot-work-panel-head')),
+      auxiliaryBottomGap: panelRect.bottom - parseFloat(style.borderBottomWidth) - rect(foundation).bottom,
+      auxiliaryFlex: getComputedStyle(foundation).flex, visibleBubbleCount: visibleBubbles.length, bubbleRight,
       anchoredToBody: panel.offsetParent === body, scrim: scrimStyle?.display !== 'none' && scrim ? rect(scrim) : null,
       scrimMounted: Boolean(scrim), scrimPosition: scrimStyle?.position, scrimZ: scrimStyle?.zIndex, scrimColor: scrimStyle?.backgroundColor,
       scrimAnchoredToBody: scrim?.offsetParent === body, sidebarInert: Boolean(sidebar.closest('[inert]')),
@@ -87,54 +87,127 @@ export async function readWorkPanelGeometry(page) {
 }
 
 export function assertWorkPanelGeometry(bounds, appearance) {
-  assert.equal(bounds.wide, bounds.body.width >= 720);
+  assert.equal(bounds.wide, bounds.body.width >= 740);
   assert.equal(bounds.cardOverflow, 'hidden');
   assert.equal(bounds.bodyOverflow, 'hidden');
+  assert.equal(bounds.panelOverflow, 'hidden');
   assert.ok(parseFloat(bounds.cardRadius) > 0);
-  assert.equal(bounds.panel.top, bounds.body.top);
-  assert.ok(bounds.panel.top >= bounds.header.bottom && bounds.panel.top - bounds.header.bottom <= 1);
-  assert.equal(bounds.panel.right, bounds.body.right);
-  assert.equal(bounds.panel.bottom, bounds.body.bottom);
-  assert.equal(bounds.panel.right, bounds.cardInnerRight);
-  assert.equal(bounds.panel.bottom, bounds.cardInnerBottom);
-  assert.equal(bounds.panelHeader.height, 40);
+  assert.equal(bounds.panel.top - bounds.body.top, 10);
+  assert.equal(bounds.panel.top - bounds.header.bottom, 10);
+  assert.equal(bounds.body.right - bounds.panel.right, 10);
+  assert.equal(bounds.body.bottom - bounds.panel.bottom, 10);
+  assert.equal(bounds.cardInnerRight - bounds.panel.right, 10);
+  assert.equal(bounds.cardInnerBottom - bounds.panel.bottom, 10);
+  assert.ok(bounds.panel.left >= bounds.sidebar.right);
+  assert.equal(bounds.panelHeader.height, 42);
   assert.equal(bounds.auxiliaryBottomGap, 0);
+  assert.equal(bounds.auxiliaryFlex, '0 0 auto');
   assert.equal(bounds.horizontalOverflow, 0);
-  assert.equal(bounds.background, bounds.expectedBackground);
-  assert.deepEqual(bounds.border, ['0px', '0px', '0px', '1px']);
-  assert.equal(bounds.borderColor, bounds.expectedBorderColor);
-  assert.equal(bounds.radius, '0px');
+  assert.equal(bounds.background, appearance === 'dark' ? 'rgb(29, 29, 34)' : 'rgb(255, 255, 255)');
+  const border = appearance === 'dark' ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 15, 22, 0.09)';
+  assert.ok(bounds.borderToken, 'the Frost border token must resolve');
+  assert.deepEqual(bounds.borders, Array.from({ length: 4 }, () => ['1px', 'solid', border]));
+  assert.equal(bounds.radius, '14px');
+  assert.equal(bounds.panelPosition, 'absolute');
+  assert.equal(bounds.panelZ, '16');
+  assert.equal(bounds.anchoredToBody, true);
+  assert.equal(bounds.shadow, appearance === 'dark'
+    ? 'rgba(0, 0, 0, 0.48) 0px 16px 40px 0px, rgba(0, 0, 0, 0.24) 0px 2px 8px 0px'
+    : 'rgba(15, 15, 22, 0.1) 0px 12px 32px 0px, rgba(15, 15, 22, 0.04) 0px 2px 6px 0px');
   assert.equal(bounds.sidebarInert || bounds.headerInert || bounds.modal, false);
   const { body, panel, primary, scrim } = bounds;
+  assert.equal(panel.width, Math.min(352, body.width - 20));
   assert.equal(primary.left, body.left);
   if (bounds.wide) {
-    assert.equal(panel.width, 344);
-    assert.equal(primary.width, body.width - 344);
-    assert.equal(bounds.panelPosition, 'relative');
-    assert.equal(bounds.shadow, 'none');
+    assert.equal(primary.width, body.width - 372);
+    assert.equal(panel.left - primary.right, 10);
+    if (bounds.bubbleRight !== null) assert.ok(bounds.bubbleRight <= panel.left);
     assert.equal(bounds.scrimMounted, false);
   } else {
-    assert.equal(panel.width, Math.max(Math.min(352, body.width - 24), Math.min(280, body.width)));
     assert.equal(primary.width, body.width);
-    assert.equal(bounds.panelPosition, 'absolute');
-    assert.equal(bounds.panelZ, '21');
-    assert.equal(bounds.anchoredToBody, true);
     assert.equal(bounds.scrimAnchoredToBody, true);
     assert.equal(bounds.scrimPosition, 'absolute');
-    assert.equal(bounds.scrimZ, '20');
+    assert.equal(bounds.scrimZ, '15');
     assert.deepEqual(scrim, body);
     assert.ok(scrim.left >= bounds.sidebar.right && scrim.top >= bounds.header.bottom);
-    assert.equal(bounds.scrimColor, appearance === 'dark' ? 'rgba(0, 0, 0, 0.24)' : 'rgba(18, 18, 22, 0.08)');
-    assert.equal(bounds.shadow, appearance === 'dark'
-      ? 'rgba(0, 0, 0, 0.36) -10px 0px 28px 0px, rgba(255, 255, 255, 0.04) -1px 0px 0px 0px'
-      : 'rgba(15, 15, 20, 0.08) -8px 0px 24px 0px, rgba(15, 15, 20, 0.04) -1px 0px 0px 0px');
+    assert.equal(bounds.scrimColor, appearance === 'dark' ? 'rgba(0, 0, 0, 0.18)' : 'rgba(18, 18, 22, 0.06)');
   }
 }
 
 export async function waitForWorkPanelMotion(page) {
-  await page.waitForFunction(() => ![...document.querySelectorAll('.bot-work-panel, .bot-work-panel-scrim')].some(node =>
+  await page.waitForFunction(() => ![...document.querySelectorAll('.bot-work-primary, .bot-work-panel, .bot-work-panel-scrim')].some(node =>
     node.getAnimations().some(animation => animation.playState === 'running')),
   null, { timeout: 5000 });
+}
+
+/** Sample real CSS transitions and compositor values from trusted input. */
+export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide = false, reverse = false }) {
+  const panel = page.locator('.bot-work-panel');
+  await waitForWorkPanelMotion(page);
+  assert.equal(await toggle.getAttribute('aria-expanded'), String(!open));
+  if (open) await panel.waitFor({ state: 'hidden' });
+  const hit = reverse ? await toggle.boundingBox() : null;
+  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1, scaleFactor });
+  try {
+    if (hit) {
+      await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
+      await page.waitForFunction(() => document.querySelector('.bot-work-panel').getAnimations().some(animation =>
+        animation.transitionProperty === 'transform' && animation.playState === 'running' && animation.currentTime >= 70),
+      null, { timeout: 3000 });
+      await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
+    } else {
+      await (open ? toggle : panel.locator('.matter-icon-button')).click();
+    }
+    const capture = await toggle.evaluate(button => button.__rcMotionCapture);
+    assert.equal(capture.timedOut, false, capture.timeoutPhase);
+    assert.equal(capture.clicks, reverse ? 2 : 1);
+
+    const expectTransitions = (click, entering) => {
+      const transitions = capture.transitions.filter(row => row.click === click);
+      const get = (target, property) => {
+        const match = transitions.find(row => row.target === target && row.property === property);
+        assert.ok(match, `missing ${target} ${property}, click ${click}: ${JSON.stringify(capture.transitions)}`);
+        return match;
+      };
+      const slide = get('panel', 'transform'), fade = get('panel', 'opacity');
+      const easing = entering ? 'cubic-bezier(0.22, 1, 0.36, 1)' : 'cubic-bezier(0.4, 0, 1, 1)';
+      for (const [transition, duration] of [[slide, entering ? 220 : 170], [fade, entering ? 200 : 170]]) {
+        assert.equal(transition.easing, easing);
+        if (click === 1) assert.equal(transition.duration, duration);
+        else assert.ok(transition.duration > 0 && transition.duration <= duration);
+      }
+      assert.equal(Number(fade.to), Number(entering));
+      if (click === 1) assert.equal(Number(fade.from), Number(!entering));
+      else assert.ok(Number(fade.from) > 0 && Number(fade.from) < 1, 'reverse fade starts at current opacity');
+      assert.deepEqual(slide.to, entering ? { translateX: 0, scale: 1 } : { translateX: 14, scale: 0.988 });
+      if (click === 1) assert.deepEqual(slide.from, entering ? { translateX: 18, scale: 0.985 } : { translateX: 0, scale: 1 });
+      else assert.ok(slide.from.translateX > 0 && slide.from.translateX < (entering ? 14 : 18)
+        && slide.from.scale > (entering ? 0.988 : 0.985) && slide.from.scale < 1, 'reverse slide starts at current transform');
+      const companion = wide ? get('primary', 'margin-right') : get('scrim', 'opacity');
+      if (click === 1) assert.equal(companion.duration, entering ? (wide ? 220 : 200) : 170);
+      assert.equal(companion.easing, easing);
+      assert.equal(companion.to, wide ? (entering ? '372px' : '0px') : String(Number(entering)));
+    };
+    expectTransitions(1, open);
+    if (reverse) expectTransitions(2, !open);
+    const frames = capture.samples.filter(row => row.click > 0);
+    assert.ok(frames.some(row => row.translateX > 0 && row.translateX < 14 && row.scale < 1));
+    assert.ok(frames.some(row => row.panelOpacity > 0 && row.panelOpacity < 1));
+    assert.ok(frames.some(row => wide ? row.primaryMargin > 0 && row.primaryMargin < 372 : row.scrimOpacity > 0 && row.scrimOpacity < 1));
+    assert.ok(frames.filter(row => !row.open).every(row => row.inert && row.pointerEvents === 'none' && row.scrimPointerEvents === 'none'));
+    const settledOpen = reverse ? !open : open;
+    const last = frames.at(-1);
+    assert.equal(last.open, settledOpen);
+    assert.equal(last.inert, !settledOpen);
+    assert.equal(last.hidden, !settledOpen);
+    assert.equal(last.translateX, settledOpen ? 0 : null);
+    assert.equal(last.panelOpacity, Number(settledOpen));
+    assert.equal(last.primaryMargin, wide && settledOpen ? 372 : 0);
+    assert.equal(last.scrimOpacity, !wide && settledOpen ? 1 : 0);
+    return capture;
+  } finally {
+    await toggle.evaluate(button => { delete button.__rcMotionCapture; });
+  }
 }
 
 export async function checkScopedOverlayDismissal(page) {
@@ -200,6 +273,7 @@ export async function checkWorkPanelLayout({ page, report, captureDirectory }) {
             else await page.locator('.bot-work-panel .matter-icon-button').click();
           }
           await page.waitForFunction(open => document.querySelector('.bot-work-panel').getAttribute('aria-hidden') === String(!open), expanded);
+          await waitForWorkPanelMotion(page);
           await page.waitForFunction(() => document.querySelector('.bot-work-panel').getAnimations({ subtree: true }).every(a =>
             a.playState !== 'running' || !Number.isFinite(a.effect?.getComputedTiming().endTime)), null, { timeout: 5000 });
           const bounds = await page.locator('.bot-work-layout').evaluate((node, expanded) => {
