@@ -423,15 +423,6 @@ fn find_conflict(
 }
 
 impl ExecutionResourceStore {
-    pub fn open_or_initialize(home: &std::path::Path) -> Result<Self, ResourceError> {
-        let file = home.join("project-runtime/execution-resources.sqlite");
-        if file.try_exists().map_err(|_| ResourceError::Unavailable)? {
-            Self::open_existing_writable(home)
-        } else {
-            Self::initialize(home, None)
-        }
-    }
-
     pub fn inspect_owned_resources(
         &self,
         requested: &[ExecutionResourceScope],

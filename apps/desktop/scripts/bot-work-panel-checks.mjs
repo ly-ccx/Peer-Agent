@@ -149,14 +149,15 @@ export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide 
   assert.equal(await toggle.getAttribute('aria-expanded'), String(!open));
   if (open) await panel.waitFor({ state: 'hidden' });
   const hit = reverse ? await toggle.boundingBox() : null;
-  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1, scaleFactor });
+  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1, scaleFactor, holdPanelForReverse: reverse });
+  let reverseStart;
   try {
     if (hit) {
-      await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
-      await page.waitForFunction(() => document.querySelector('.bot-work-panel').getAnimations().some(animation =>
-        animation.transitionProperty === 'transform' && animation.playState === 'running' && animation.currentTime >= 70),
-      null, { timeout: 3000 });
-      await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
+      const x = hit.x + hit.width / 2, y = hit.y + hit.height / 2;
+      await page.mouse.click(x, y);
+      reverseStart = await toggle.evaluate(button => button.__rcMotionReverseStart);
+      assert.ok(reverseStart, 'work panel opacity transition did not start');
+      await page.mouse.click(x, y);
     } else {
       await (open ? toggle : panel.locator('.matter-icon-button')).click();
     }
@@ -180,11 +181,15 @@ export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide 
       }
       assert.equal(Number(fade.to), Number(entering));
       if (click === 1) assert.equal(Number(fade.from), Number(!entering));
-      else assert.ok(Number(fade.from) > 0 && Number(fade.from) < 1, 'reverse fade starts at current opacity');
+      else assert.ok(Number(fade.from) > 0 && Number(fade.from) < 1
+        && Math.abs(Number(fade.from) - reverseStart.opacity) < 0.001,
+      `reverse fade starts at current opacity: ${JSON.stringify({ reverseStart, fade })}`);
       assert.deepEqual(slide.to, entering ? { translateX: 0, scale: 1 } : { translateX: 14, scale: 0.988 });
       if (click === 1) assert.deepEqual(slide.from, entering ? { translateX: 18, scale: 0.985 } : { translateX: 0, scale: 1 });
       else assert.ok(slide.from.translateX > 0 && slide.from.translateX < (entering ? 14 : 18)
-        && slide.from.scale > (entering ? 0.988 : 0.985) && slide.from.scale < 1, 'reverse slide starts at current transform');
+        && slide.from.scale > (entering ? 0.988 : 0.985) && slide.from.scale < 1
+        && Math.abs(slide.from.translateX - reverseStart.translateX) < 0.01
+        && Math.abs(slide.from.scale - reverseStart.scale) < 0.0001, 'reverse slide starts at current transform');
       const companion = wide ? get('primary', 'margin-right') : get('scrim', 'opacity');
       if (click === 1) assert.equal(companion.duration, entering ? (wide ? 220 : 200) : 170);
       assert.equal(companion.easing, easing);
@@ -206,9 +211,9 @@ export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide 
     assert.equal(last.panelOpacity, Number(settledOpen));
     assert.equal(last.primaryMargin, wide && settledOpen ? 372 : 0);
     assert.equal(last.scrimOpacity, !wide && settledOpen ? 1 : 0);
-    return capture;
+    return reverse ? { ...capture, reverseStart } : capture;
   } finally {
-    await toggle.evaluate(button => { delete button.__rcMotionCapture; });
+    await toggle.evaluate(button => { delete button.__rcMotionCapture; delete button.__rcMotionReverseStart; });
   }
 }
 

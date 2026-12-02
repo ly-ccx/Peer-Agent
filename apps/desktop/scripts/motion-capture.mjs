@@ -1,7 +1,9 @@
 /** Browser-side validation only: bounded trusted input, then a full observation
  * interval. DOM state and CSS remain the measured facts, never timer-derived.
  * Self-contained so Playwright can serialize this function into the renderer. */
-export function installMotionCapture(node, { kind, expectedClicks, scaleFactor = 1 }) {
+export function installMotionCapture(node, { kind, expectedClicks, scaleFactor = 1, holdPanelForReverse = false }) {
+  let resolveReverseStart;
+  if (holdPanelForReverse) node.__rcMotionReverseStart = new Promise(resolve => { resolveReverseStart = resolve; });
   node.__rcMotionCapture = new Promise(resolve => {
     const samples = [], transitions = [], seen = new WeakSet(), start = performance.now();
     const panel = kind === 'panel' ? document.querySelector('.bot-work-panel') : null;
@@ -13,6 +15,7 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
       if (finished) return;
       finished = true;
       clearTimeout(deadline); cancelAnimationFrame(raf);
+      resolveReverseStart?.(null);
       for (const trigger of triggers) trigger.removeEventListener('click', mark);
       const end = performance.now();
       resolve({ samples, transitions, clicks, timedOut: timeoutPhase !== null, timeoutPhase,
@@ -36,6 +39,24 @@ export function installMotionCapture(node, { kind, expectedClicks, scaleFactor =
           arrow: getComputedStyle(node.querySelector(':scope > summary > svg:last-child')).transform });
       } else {
         const scrim = panel.parentElement.querySelector('.bot-work-panel-scrim');
+        if (resolveReverseStart && clicks === 1) {
+          const transitions = [panel, scrim, primary].flatMap(element => element?.getAnimations() ?? [])
+            .filter(animation => animation.transitionProperty && animation.playState === 'running');
+          const fade = transitions.find(animation => animation.effect.target === panel && animation.transitionProperty === 'opacity');
+          if (fade) {
+            // Hold the real CSS transitions in the renderer before the test runner
+            // schedules its second trusted click. CSS still computes the reversal.
+            const currentTime = fade.effect.getComputedTiming().duration / 4;
+            for (const animation of transitions) {
+              animation.pause();
+              animation.currentTime = currentTime;
+            }
+            const heldStyle = getComputedStyle(panel);
+            const heldTransform = new DOMMatrixReadOnly(heldStyle.transform);
+            resolveReverseStart({ opacity: Number(heldStyle.opacity), translateX: heldTransform.m41, scale: heldTransform.a });
+            resolveReverseStart = undefined;
+          }
+        }
         const style = getComputedStyle(panel), scrimStyle = scrim && getComputedStyle(scrim);
         const transform = new DOMMatrixReadOnly(style.transform === 'none' ? undefined : style.transform);
         samples.push({ at: Math.round(now - start), click: clicks, panelOpacity: Number(style.opacity),

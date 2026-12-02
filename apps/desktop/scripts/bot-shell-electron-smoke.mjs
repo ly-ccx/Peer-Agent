@@ -83,7 +83,8 @@ const startupCommand = path.join(root, 'startup-command.json');
 if (startupOnly) writeFileSync(startupCommand, JSON.stringify({ release: false }));
 const sharedUiOnly = args.includes('--shared-ui-only');
 const focusedTaskWorkspace = args.includes('--task-workspace-only');
-const workSurfaces = l1Smoke || focusedTaskWorkspace || args.includes('--task-detail-only') || args.includes('--completion-review-only') || args.includes('--verification-only') || args.includes('--lifecycle-only') || args.includes('--access-policy-only') || args.includes('--conversation-typography-only') || args.includes('--reply-receipt-only') || args.includes('--work-surfaces') || args.includes('--work-surfaces-only') || args.includes('--history-motion-only') || args.includes('--agent-activity-only') || args.includes('--task-cancel-only') || args.includes('--image-permission-only');
+const historyMotionOnly = args.includes('--history-motion-only');
+const workSurfaces = l1Smoke || focusedTaskWorkspace || historyMotionOnly || args.includes('--task-detail-only') || args.includes('--completion-review-only') || args.includes('--verification-only') || args.includes('--lifecycle-only') || args.includes('--access-policy-only') || args.includes('--conversation-typography-only') || args.includes('--reply-receipt-only') || args.includes('--work-surfaces') || args.includes('--work-surfaces-only') || args.includes('--agent-activity-only') || args.includes('--task-cancel-only') || args.includes('--image-permission-only');
 const workCommand = path.join(root, 'work-command.json');
 const effortCommand = path.join(root, 'effort-command.json');
 writeFileSync(effortCommand, JSON.stringify({ failNext: false }));
@@ -100,7 +101,7 @@ const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
 const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
-  : l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
+  : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : workPanelAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
@@ -1141,7 +1142,7 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('#bot-msg-rc-message-9999').waitFor();
     await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand });
-  } else if (args.includes('--history-motion-only')) {
+  } else if (historyMotionOnly) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotHistoryMotion({ page, until, report, captureDirectory: root, commandFile: workCommand,
@@ -1188,7 +1189,7 @@ try {
   // Legacy focused calls historically ran these optional follow-up checks too.
   if (mode.kind === 'legacy' && !ranFullSuites) {
     if (args.includes('--work-surfaces')) await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
-    if (!focusedTaskWorkspace && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
+    if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
     if (args.includes('--diagnostics')) await checkBotShellDiagnostics({ page, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   }

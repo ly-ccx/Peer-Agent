@@ -12,7 +12,7 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static SCHEMA: OnceLock<Value> = OnceLock::new();
@@ -143,14 +143,30 @@ fn missing_ledger_check(directory: &Path) -> Result<(), ResourceError> {
     Ok(())
 }
 impl ExecutionResourceStore {
+    pub fn open_or_initialize(home: &Path) -> Result<Self, ResourceError> {
+        let path = home.join("project-runtime/execution-resources.sqlite");
+        if path.try_exists().map_err(|_| ResourceError::Unavailable)? {
+            return Self::open_existing_writable(home);
+        }
+        Self::initialize_ledger(home, None, false)
+    }
+
     /// Explicit Host initialization. A lost ledger for format 7 or >=9 is never
     /// replaced with an empty one. Unknown/corrupt files and WALs are preserved.
     pub fn initialize(
         data_home: impl AsRef<Path>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self, ResourceError> {
+        Self::initialize_ledger(data_home.as_ref(), cancelled, true)
+    }
+
+    fn initialize_ledger(
+        data_home: &Path,
+        cancelled: Option<&AtomicBool>,
+        initialize_existing: bool,
+    ) -> Result<Self, ResourceError> {
         cancel(cancelled)?;
-        let directory = data_home.as_ref().join("project-runtime");
+        let directory = data_home.join("project-runtime");
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -162,11 +178,16 @@ impl ExecutionResourceStore {
             .create(&directory)
             .map_err(|_| ResourceError::Unavailable)?;
         let path = directory.join("execution-resources.sqlite");
-        if !path.exists() {
+        let created = if path.try_exists().map_err(|_| ResourceError::Unavailable)? {
+            false
+        } else {
             missing_ledger_check(&directory)?;
             cancel(cancelled)?;
             crate::platform::create_new_private_file(&path)
-                .map_err(|_| ResourceError::Unavailable)?;
+                .map_err(|_| ResourceError::Unavailable)?
+        };
+        if !created && !initialize_existing {
+            return Self::open_existing_writable(data_home);
         }
         let file = SqliteFile::existing(&path).map_err(mapped)?;
         let read = file
@@ -221,10 +242,22 @@ impl ExecutionResourceStore {
         let c = file
             .open(false, Duration::from_millis(100))
             .map_err(mapped)?;
-        {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
             let snapshot = c.unchecked_transaction()?;
-            inspect_schema(&snapshot, true)?;
+            let version = inspect_schema(&snapshot, false)?;
             snapshot.commit()?;
+            if version >= 3 {
+                break;
+            }
+            // An initializer creates the file before it commits the first schema.
+            // Retry only that unversioned snapshot, keeping the same inode fenced.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if version != 0 || remaining.is_zero() {
+                return Err(ResourceError::Schema);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            file.check_current().map_err(mapped)?;
         }
         Ok(Self {
             file,
