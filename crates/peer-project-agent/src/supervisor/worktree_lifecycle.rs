@@ -5,6 +5,12 @@ use crate::worktree::{CleanupIntent, MergeIntent};
 mod claims;
 mod review;
 
+pub(crate) const WORKTREE_WRITE_RECONCILIATION: &str = "worktree_write_reconciliation_required";
+
+pub(crate) fn worktree_write_reconciliation_pending(plan: &Value) -> bool {
+    plan["runner"]["blockedReason"] == WORKTREE_WRITE_RECONCILIATION
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum WorktreeAction {
@@ -100,13 +106,19 @@ impl SessionSupervisor {
     }
 
     fn paused_or_unknown_write(&self, plan: &Value) -> Result<bool, ProjectError> {
+        if worktree_write_reconciliation_pending(plan) {
+            return Ok(true);
+        }
+        self.has_unsettled_write(plan)
+    }
+
+    fn has_unsettled_write(&self, plan: &Value) -> Result<bool, ProjectError> {
         if matches!(
             plan["runner"]["blockedReason"].as_str(),
             Some(
                 "execution_outcome_unknown"
                     | "cancelled_outcome_unknown"
                     | "coordination_reconciliation_required"
-                    | "worktree_write_reconciliation_required"
             )
         ) || matches!(
             derive_session_status(plan).as_str(),
@@ -127,6 +139,95 @@ impl SessionSupervisor {
             }
         }
         Ok(false)
+    }
+
+    /// The resume and discard controls call this under the plan transition lock.
+    /// A clean Git tree does not settle pending tool calls or resource claims.
+    pub(super) fn reconcile_interrupted_write(
+        &self,
+        plan: &mut Value,
+        discard: bool,
+    ) -> Result<(), ProjectError> {
+        let blocked = || ProjectError::code(WORKTREE_WRITE_RECONCILIATION);
+        let binding = &plan["deliveryBinding"];
+        let origin = &plan["delegationOrigin"];
+        if !plan["worktreeOperation"].is_null()
+            || plan["worktreeCleanup"]["status"] == "cleaned"
+            || binding["isolationDiagnostic"].is_object()
+            || origin["supersededBy"].is_string()
+            || origin["takeover"].is_object()
+            || (origin["cancellation"].is_object()
+                && origin["cancellation"]["phase"] != "completed")
+            || self.execution_isolation_issue(plan).is_some()
+            || self.has_unsettled_write(plan)?
+        {
+            return Err(blocked());
+        }
+        let root = binding["executionRoot"]
+            .as_str()
+            .map(Path::new)
+            .ok_or_else(blocked)?;
+        let workspace = plan["originWorkspacePath"]
+            .as_str()
+            .map(Path::new)
+            .ok_or_else(blocked)?;
+        let workspace_id = origin["workspaceId"].as_str().ok_or_else(blocked)?;
+        if root.canonicalize().as_deref().ok() != Some(root)
+            || !self.workspace_binding_current(workspace_id, workspace)
+            || !worktree::verify_target(workspace, binding)
+        {
+            return Err(blocked());
+        }
+        let tree = self.worktree_handle_from_plan(plan, true)?;
+        let _common = if let Some(handle) = &tree {
+            let common = GoalWorktreeAdapter::canonical_common(handle)?;
+            let lock = self.worktrees.common_lock(&common)?;
+            if self.other_pending_operation(plan, &common)
+                || !self.worktrees.worktree_is_clean(handle)?
+            {
+                return Err(blocked());
+            }
+            Some(lock)
+        } else {
+            let in_place = binding["repoRoot"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(workspace.canonicalize().map_err(|_| blocked())?);
+            if discard || root != in_place {
+                return Err(blocked());
+            }
+            None
+        };
+        let resource = peer_store::directory_resource(root, false)
+            .map_err(|error| ProjectError::code(error.code()))?;
+        let claims = peer_store::ExecutionResourceStore::initialize(&self.data_home, None)
+            .and_then(|store| store.snapshot())
+            .map_err(|error| ProjectError::code(error.code()))?;
+        if claims.iter().any(|claim| {
+            claim["state"] != "released"
+                && claim["resourceRef"].as_str().is_some_and(|reference| {
+                    peer_store::resource_conflicts(reference, &resource.resource_ref)
+                })
+        }) {
+            return Err(blocked());
+        }
+        let continuation = !discard && self.load_worker_checkpoint(plan)?.is_some();
+        plan["worktreeWriteRecovery"] = json!({
+            "resolvedAt":now_iso(),
+            "disposition":if discard { "discard" } else { "resume" },
+            "priorWorkerConversationId":origin["workerConversationId"],
+            "continuedFromCheckpoint":continuation,
+        });
+        plan["runner"]["blockedReason"] = Value::Null;
+        if discard {
+            plan["status"] = json!("cancelled");
+            plan["delegationOrigin"]["phase"] = json!("cancelled");
+            plan["runner"]["status"] = json!("cancelled");
+        } else {
+            plan["runner"]["status"] = json!("paused");
+            plan["delegationOrigin"]["continueWorkerConversation"] = json!(continuation);
+        }
+        Ok(())
     }
 
     fn other_pending_operation(&self, plan: &Value, common: &Path) -> bool {
@@ -290,6 +391,9 @@ impl SessionSupervisor {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if discard && worktree_write_reconciliation_pending(&plan) {
+            self.reconcile_interrupted_write(&mut plan, true)?;
+        }
         if !plan["worktreeOperation"].is_null() || self.paused_or_unknown_write(&plan)? {
             return Err(ProjectError::code(
                 "worktree_cleanup_reconciliation_required",
@@ -494,7 +598,7 @@ impl SessionSupervisor {
                 plan["status"] = json!("paused");
                 plan["delegationOrigin"]["phase"] = json!("blocked");
                 plan["runner"]["status"] = json!("blocked");
-                plan["runner"]["blockedReason"] = json!("worktree_write_reconciliation_required");
+                plan["runner"]["blockedReason"] = json!(WORKTREE_WRITE_RECONCILIATION);
                 plan["updatedAt"] = json!(now_iso());
                 self.write_plan(plan)?;
                 return Ok(true);

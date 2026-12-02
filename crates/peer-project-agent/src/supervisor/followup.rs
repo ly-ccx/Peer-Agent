@@ -196,6 +196,9 @@ impl SessionSupervisor {
         } else {
             derive_session_status(&plan)
         };
+        if worktree_write_reconciliation_pending(&plan) {
+            return Err(ProjectError::code(WORKTREE_WRITE_RECONCILIATION));
+        }
         if status == "blocked" {
             return Err(ProjectError::code("ISOLATION_BLOCKED"));
         }

@@ -22,7 +22,7 @@ impl SessionSupervisor {
     pub(super) fn check_execution_isolation(&self, plan: &mut Value) -> Result<(), ProjectError> {
         if !plan["worktreeOperation"].is_null()
             || plan["worktreeCleanup"]["status"] == "cleaned"
-            || plan["runner"]["blockedReason"] == "worktree_write_reconciliation_required"
+            || worktree_write_reconciliation_pending(plan)
         {
             return Err(ProjectError::code("worktree_reconciliation_required"));
         }
@@ -36,6 +36,16 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_state_changed"));
         }
+        if let Some(reason) = self.execution_isolation_issue(plan) {
+            worktree::block_binding(&mut plan["deliveryBinding"], "verify", reason);
+            self.publish_isolation_result(plan)?;
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn execution_isolation_issue(&self, plan: &Value) -> Option<&'static str> {
+        let binding = &plan["deliveryBinding"];
         let is_worktree = binding["executionIsolation"] == "worktree";
         let target_current = plan["originWorkspacePath"]
             .as_str()
@@ -60,7 +70,7 @@ impl SessionSupervisor {
                 || (check_root
                     && (binding["executionRoot"] != plan["targetWorkspacePath"]
                         || !binding["executionRoot"].is_string())));
-        let reason = if target_required && !target_current {
+        if target_required && !target_current {
             Some("target_not_authorized")
         } else if unverified {
             Some("isolation_binding_unverified")
@@ -71,13 +81,7 @@ impl SessionSupervisor {
             Some("worktree_identity_mismatch")
         } else {
             None
-        };
-        if let Some(reason) = reason {
-            worktree::block_binding(&mut plan["deliveryBinding"], "verify", reason);
-            self.publish_isolation_result(plan)?;
-            return Err(ProjectError::code("ISOLATION_BLOCKED"));
         }
-        Ok(())
     }
 
     pub(super) fn open_plan_approval(&self, plan: &Value) -> Result<(), ProjectError> {

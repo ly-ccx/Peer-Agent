@@ -66,6 +66,9 @@ pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod verification;
 mod worktree_lifecycle;
+pub(crate) use worktree_lifecycle::{
+    WORKTREE_WRITE_RECONCILIATION, worktree_write_reconciliation_pending,
+};
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const DELEGATION_MARKER: &[u8] = b"\"delegationOrigin\"";
@@ -244,7 +247,12 @@ fn derive_status_fields(
         return "superseded".to_owned();
     }
     if phase == Some("blocked") {
-        return "blocked".to_owned();
+        return if runner_blocked_reason == Some(WORKTREE_WRITE_RECONCILIATION) {
+            "paused"
+        } else {
+            "blocked"
+        }
+        .to_owned();
     }
     if (phase == Some("paused") || runner_status == Some("paused")) && plan_status != "completed" {
         return "paused".to_owned();
@@ -4281,6 +4289,29 @@ impl SessionSupervisor {
         status == "cancelled" && origin["cancellation"]["phase"].as_str() != Some("completed")
     }
 
+    pub(crate) fn resume_session_anchored(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        anchor_id: &str,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let mut plan = self
+            .find_plan_by_session(workspace_id, session_id)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if plan["delegationOrigin"]["lastResumeAnchorMessageId"] == anchor_id {
+            return Ok(self.summarize(&plan));
+        }
+        plan["delegationOrigin"]["lastResumeAnchorMessageId"] = json!(anchor_id);
+        self.apply_session_control(
+            plan,
+            session_id,
+            "resume",
+            "user_resume",
+            SessionControlOrigin::User,
+        )
+    }
+
     pub fn control_session(
         &self,
         workspace_id: &str,
@@ -4426,6 +4457,12 @@ impl SessionSupervisor {
                 plan["updatedAt"] = json!(at);
             }
             "resume" => {
+                if worktree_write_reconciliation_pending(&plan) {
+                    if origin != SessionControlOrigin::User || current != "paused" {
+                        return Err(ProjectError::code("current_user_required"));
+                    }
+                    self.reconcile_interrupted_write(&mut plan, false)?;
+                }
                 if matches!(
                     plan["runner"]["blockedReason"].as_str(),
                     Some(

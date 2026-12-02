@@ -683,6 +683,10 @@ pub fn decide_lifecycle(
         "starting"
     } else if superseded && plan_status != "completed" {
         "superseded"
+    } else if phase == Some("blocked")
+        && crate::supervisor::worktree_write_reconciliation_pending(plan)
+    {
+        "paused"
     } else if phase == Some("blocked") {
         "blocked"
     } else if (phase == Some("paused") || runner_status == Some("paused"))
