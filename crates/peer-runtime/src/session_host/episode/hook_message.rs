@@ -32,7 +32,7 @@ impl HookMessage<'_> {
         result: Option<&Value>,
     ) -> Result<(), HostError> {
         let store = ConversationStore::new(&host.home);
-        let expected = store.read_committed(self.conversation, None, 8 * 1024 * 1024)?;
+        let expected = store.read_committed_message(self.conversation, &self.intent.message_id)?;
         let error = HostError("native_hook_tool_intent_changed");
         let message = expected
             .history

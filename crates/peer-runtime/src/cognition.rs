@@ -173,7 +173,7 @@ impl ContextPipeline {
         model: &NativeModel,
     ) -> Result<Self, HostError> {
         let store = ConversationStore::new(home);
-        let history = store.read_committed(conversation, None, 8 * 1024 * 1024)?;
+        let history = store.read_execution_history(conversation)?;
         if history.history.excluded_from_message_id.is_some() {
             return Err(HostError("native_execution_recovery_required"));
         }
@@ -233,7 +233,7 @@ impl ContextPipeline {
     }
     pub fn finish(&mut self, home: &Path) -> Result<(), HostError> {
         let store = ConversationStore::new(home);
-        let history = store.read_committed(&self.conversation, None, 8 * 1024 * 1024)?;
+        let history = store.read_execution_history(&self.conversation)?;
         self.capacity.complete();
         self.persist(&store, &history, "turn_complete")?;
         Ok(())
@@ -248,7 +248,7 @@ impl ContextPipeline {
         loop {
             Self::guard(host, f)?;
             let store = ConversationStore::new(f.home);
-            let history = store.read_committed(&self.conversation, None, 8 * 1024 * 1024)?;
+            let history = store.read_execution_history(&self.conversation)?;
             if history.history.excluded_from_message_id.is_some() {
                 return Err(HostError("native_execution_recovery_required").into());
             }
@@ -478,7 +478,11 @@ impl ContextPipeline {
             std::process::exit(77)
         }
         // Never synthesize an in-memory history that differs from a cold read.
-        let rebuilt = project_history(&committed.snapshot.history.messages).map_err(HostError)?;
+        let reloaded = store.read_execution_history(&self.conversation)?;
+        if reloaded.source_revision != committed.snapshot.source_revision {
+            return Err(peer_store::StoreError::ContextConflict.into());
+        }
+        let rebuilt = project_history(&reloaded.history.messages).map_err(HostError)?;
         if rebuilt["messages"] != json!([keep]) {
             return Err(HostError("native_compaction_selection_unsupported"));
         }
@@ -489,7 +493,7 @@ impl ContextPipeline {
             &committed.snapshot.source_revision,
             committed.snapshot.history.content_revision,
         )?;
-        self.persist_for_host(host, &store, &committed.snapshot, "post_compaction")?;
+        self.persist_for_host(host, &store, &reloaded, "post_compaction")?;
         host.on_compacted()?;
         Ok((method.to_owned(), messages.len()))
     }

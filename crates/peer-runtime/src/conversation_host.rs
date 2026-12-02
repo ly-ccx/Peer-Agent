@@ -724,7 +724,7 @@ impl NativeConversationRuntime {
         } else {
             ContextPipeline::open(&self.home, conversation_id, provider_id, model)?
         };
-        let initial = store.read_committed(conversation_id, None, 8 * 1024 * 1024)?;
+        let initial = store.read_execution_history(conversation_id)?;
         let attempt = self
             .live
             .begin(&identity)
@@ -837,9 +837,7 @@ impl NativeConversationRuntime {
         };
         let result = async {
             host.source_current()?;
-            let history = host
-                .store
-                .read_committed(conversation_id, None, 8 * 1024 * 1024)?;
+            let history = host.store.read_execution_history(conversation_id)?;
             if history.history.excluded_from_message_id.is_some() {
                 return Err(HostError("native_execution_recovery_required"));
             }
@@ -1257,7 +1255,22 @@ impl NativeConversationRuntime {
         } else {
             ContextPipeline::open(&self.home, &conversation, options.provider_id, model)?
         };
-        let initial = store.read_committed(&conversation, None, 8 * 1024 * 1024)?;
+        let initial = store.read_execution_history(&conversation)?;
+        let (delegated_input_seq, source) = store.fold_committed(
+            &conversation,
+            || 0u64,
+            |latest, row, _| {
+                if row["role"] == "user"
+                    && let Some(seq) = row["steerSeq"].as_u64()
+                {
+                    *latest = (*latest).max(seq);
+                }
+                Ok(())
+            },
+        )?;
+        if source.source_revision != initial.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
         let identity = ConversationExecutionIdentity {
             conversation_id: conversation.clone(),
             stream_id: stream.clone(),
@@ -1317,14 +1330,6 @@ impl NativeConversationRuntime {
                 &expected.source_revision,
             )?
             .into();
-        let delegated_input_seq = expected
-            .history
-            .messages
-            .iter()
-            .filter(|message| message["role"] == "user")
-            .filter_map(|message| message["steerSeq"].as_u64())
-            .max()
-            .unwrap_or(0);
         let mut host = Host {
             home: self.home.clone(),
             store,
@@ -1664,7 +1669,11 @@ impl NativeConversationRuntime {
         } else {
             ContextPipeline::open(&self.home, &conversation, options.provider_id, model)?
         };
-        let initial = store.read_committed(&conversation, None, 8 * 1024 * 1024)?;
+        let initial = store.read_execution_history(&conversation)?;
+        let prepared = store.read_committed_message(&conversation, options.assistant_message_id)?;
+        if prepared.source_revision != initial.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
         let attempt = self
             .live
             .begin(&identity)
@@ -1716,12 +1725,7 @@ impl NativeConversationRuntime {
             .into();
 
         let started_at_ms = crate::capability::milliseconds(&at).unwrap_or(0);
-        let prepared_assistant = if let Some(existing) = expected
-            .history
-            .messages
-            .iter()
-            .find(|m| m["id"] == options.assistant_message_id)
-        {
+        let prepared_assistant = if let Some(existing) = prepared.history.messages.first() {
             if existing["role"] != "assistant" {
                 return Err(HostError("prepared_assistant_invalid_role"));
             }
@@ -2068,7 +2072,7 @@ impl NativeConversationRuntime {
         } else {
             ContextPipeline::open(&self.home, &conversation, options.provider_id, model)?
         };
-        let initial = store.read_committed(&conversation, None, 8 * 1024 * 1024)?;
+        let initial = store.read_execution_history(&conversation)?;
         let attempt = self
             .live
             .begin(&identity)
@@ -2436,9 +2440,9 @@ impl Host<'_> {
                 "totalTokens": amounts.total_tokens,
             });
         }
-        if let Ok(fresh) =
-            self.store
-                .read_committed(&self.identity.conversation_id, None, 8 * 1024 * 1024)
+        if let Ok(fresh) = self
+            .store
+            .read_execution_history(&self.identity.conversation_id)
         {
             let expected_matches = fresh.source_revision == self.expected.source_revision
                 && fresh.history.content_revision == self.expected.history.content_revision;
@@ -2545,9 +2549,9 @@ impl Host<'_> {
     }
     fn source_matches(&self, revision: &str, content_revision: u64) -> Result<(), HostError> {
         self.authority()?;
-        let fresh =
-            self.store
-                .read_committed(&self.identity.conversation_id, None, 8 * 1024 * 1024)?;
+        let fresh = self
+            .store
+            .read_execution_history(&self.identity.conversation_id)?;
         if fresh.source_revision != revision || fresh.history.content_revision != content_revision {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
@@ -3093,15 +3097,8 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         };
         let response = async {
             if self.worker.is_some() {
-                let projected = self.project_active_history()?;
-                let history = self.store.read_committed(
-                    &self.identity.conversation_id,
-                    None,
-                    8 * 1024 * 1024,
-                )?;
-                if history.source_revision != self.expected.source_revision {
-                    return Err(HostError("CONTEXT_SNAPSHOT_CHANGED").into());
-                }
+                let history = self.current_execution_window()?;
+                let projected = self.project_active_history(&history)?;
                 pipeline
                     .request_explorer(self, &request, &mut usage, &history, &projected)
                     .await
@@ -3193,7 +3190,8 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         ids: &[String],
     ) -> Result<(), HostError> {
         self.source_current()?;
-        let projected = self.project_active_history()?;
+        let history = self.current_execution_window()?;
+        let projected = self.project_active_history(&history)?;
         self.pipeline
             .as_mut()
             .ok_or(HostError("native_pipeline_unavailable"))?

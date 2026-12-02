@@ -107,20 +107,32 @@ fn questions(plan: &Value) -> Vec<Value> {
 
 impl Host<'_> {
     pub(super) fn newly_created_goal(&self) -> Result<Option<LocalGoalIntake>, HostError> {
-        let new_goals = explorer::settled_parent_calls(
-            &self.expected,
-            &self.identity.stream_id,
-            CREATE_CAPABILITY,
-        )
-        .filter_map(|(call, segment)| {
-            let id = call.strip_prefix("call-")?;
-            let output = &segment["result"]["output"];
-            (output["ok"] == true && output["planId"] == id).then_some(id)
-        })
-        .collect::<HashSet<_>>();
+        let (new_goals, source) = self.store.fold_committed(
+            &self.identity.conversation_id,
+            HashSet::new,
+            |new_goals, row, _| {
+                new_goals.extend(
+                    explorer::settled_parent_calls(
+                        &row,
+                        &self.identity.stream_id,
+                        CREATE_CAPABILITY,
+                    )
+                    .filter_map(|(call, segment)| {
+                        let id = call.strip_prefix("call-")?;
+                        let output = &segment["result"]["output"];
+                        (output["ok"] == true && output["planId"] == id).then(|| id.to_owned())
+                    }),
+                );
+                Ok(())
+            },
+        )?;
+        if source.source_revision != self.expected.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
         if new_goals.is_empty() {
             return Ok(None);
         }
+        let new_goals = new_goals.iter().map(String::as_str).collect();
         let store = GoalStore::new(&self.home);
         let projector = crate::goal_facts::TuiGoalProjector::new(&now()).map_err(HostError)?;
         Ok(store.observe_runner_intake(

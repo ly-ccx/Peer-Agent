@@ -463,18 +463,24 @@ impl MatterService {
         }
         self.safe_item(scope, target)?;
         let conversations = ConversationStore::new(&self.home);
-        let history = crate::read_full_conversation_messages(&conversations, target)
-            .map_err(|_| MatterStoreError::Unavailable)?;
-        let observed: HashSet<_> = history
+        let event_ids: HashSet<_> = events
             .iter()
-            .flat_map(|entry| {
-                entry["meta"]["matterWakeEventIds"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-            })
+            .filter_map(|event| event["eventId"].as_str())
             .collect();
+        let (observed, _) = conversations
+            .fold_committed(target, HashSet::new, |observed, row, _| {
+                observed.extend(
+                    row["meta"]["matterWakeEventIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|id| event_ids.contains(id))
+                        .map(str::to_owned),
+                );
+                Ok(())
+            })
+            .map_err(|_| MatterStoreError::Unavailable)?;
         let completed: Vec<_> = events
             .iter()
             .filter(|event| {

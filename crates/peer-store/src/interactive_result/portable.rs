@@ -68,11 +68,33 @@ pub(super) fn read_portable(
     {
         return None;
     }
-    let history = conversations
-        .read_committed(conversation_id, None, 8 * 1024 * 1024)
+    let (published_result, history) = conversations
+        .fold_committed(
+            conversation_id,
+            || None,
+            |found, row, _| {
+                if row["role"] == "assistant"
+                    && row["interrupted"] != true
+                    && row["segments"].as_array().is_some_and(|segments| {
+                        segments.iter().any(|segment| {
+                            segment["type"] == "tool-call" && segment["toolCallId"] == tool_call_id
+                        })
+                    })
+                {
+                    if found.is_some() {
+                        return Err(crate::StoreError::HistoryCorrupt);
+                    }
+                    *found = Some(
+                        published(std::slice::from_ref(&row), tool_call_id)
+                            .ok_or(crate::StoreError::HistoryCorrupt)?,
+                    );
+                }
+                Ok(())
+            },
+        )
         .ok()?;
     history.check_index(&history_sources[0]).ok()?;
-    let (output, evidence_refs) = published(&history.history.messages, tool_call_id)?;
+    let (output, evidence_refs) = published_result?;
     let call = json!({"owner": owner, "conversationId":conversation_id, "toolCallId":tool_call_id});
     if output["kind"] != "interactive_publication"
         || output["publicationStatus"] != "published"

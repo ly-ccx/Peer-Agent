@@ -1,8 +1,11 @@
 //! Existing ConversationStore JSONL write seam. No private execution journal.
-use crate::conversation_preview::preview;
 use crate::{
     ConversationStore, DirectoryLock, HistorySnapshot, StoreError, durable_jsonl as log, files,
     valid_id,
+};
+use crate::{
+    conversation_preview::{facts, preview},
+    conversation_records::{ConversationRecords, RecentRows, message_id, update_metadata},
 };
 use serde_json::{Value, json};
 use std::{
@@ -66,6 +69,9 @@ impl ConversationModelSelection<'_> {
 
 #[derive(Debug)]
 pub struct MessageCommit {
+    /// Durable source and revision with a bounded recent window for legacy
+    /// callers. Model projection uses `read_execution_history` to resolve
+    /// compaction origins that may predate this receipt window.
     pub snapshot: HistorySnapshot,
     pub already_committed: bool,
 }
@@ -115,24 +121,11 @@ pub(super) fn position(index: &[Value], id: &str) -> Result<usize, StoreError> {
     }
     found.ok_or(StoreError::NotFound)
 }
-pub(super) fn validate_messages(rows: &[Value]) -> Result<(), StoreError> {
-    for row in rows {
-        row["id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 200)
-            .ok_or(StoreError::HistoryCorrupt)?;
-    }
-    Ok(())
-}
-fn check_existing_message(rows: &[Value], message: &Value) -> Result<bool, StoreError> {
-    let mut matches = rows.iter().filter(|row| row["id"] == message["id"]);
-    let Some(existing) = matches.next() else {
-        return Ok(false);
-    };
-    if matches.next().is_some() || existing != message {
-        return Err(StoreError::VersionChanged);
-    }
-    Ok(true)
+pub(super) fn next_revision(revision: u64) -> Result<u64, StoreError> {
+    revision
+        .checked_add(1)
+        .filter(|v| *v < 9_007_199_254_740_991)
+        .ok_or(StoreError::HistoryLimit)
 }
 impl ConversationStore {
     pub(crate) fn write_directory(&self) -> Result<PathBuf, StoreError> {
@@ -167,14 +160,14 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = locks(&directory, None, cancel)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, cancel)?;
+        let mut index = log::read_records(&file, cancel)?;
         let mut meta = json!({"id":uuid::Uuid::new_v4().to_string(),"title":input.title,"workspacePath":input.workspace_path,"mode":input.mode,"fastMode":false,"preferredExecutionIsolation":"none","effort":"default","modelProviderId":null,"status":"active","archivedAt":null,"lastReadAt":input.created_at,"pinnedAt":null,"pinnedOrder":null,"messageCount":0,"contentRevision":0,"contextSnapshot":null,"createdAt":input.created_at,"updatedAt":input.created_at});
         if let Some(model) = model {
             model.apply(&mut meta);
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace(&file, &log::encode(&index)?, cancel)?;
+        log::replace_records(&file, &index, cancel)?;
         Ok(meta)
     }
     /// Create a canonical project conversation in the shared index.
@@ -208,7 +201,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = locks(&directory, None, cancel)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, cancel)?;
+        let mut index = log::read_records(&file, cancel)?;
         let id = input
             .id
             .map(str::to_owned)
@@ -246,7 +239,7 @@ impl ConversationStore {
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace(&file, &log::encode(&index)?, cancel)?;
+        log::replace_records(&file, &index, cancel)?;
         Ok(meta)
     }
     /// Append a message to a conversation using the canonical index→body lock,
@@ -258,14 +251,8 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
-        let current = self.read_committed(conversation_id, None, log::MAX_BYTES)?;
-        if check_existing_message(&current.history.messages, message)? {
-            return Ok(MessageCommit {
-                snapshot: current,
-                already_committed: true,
-            });
-        }
-        self.commit_message(&current, message, at, cancel)
+        self.commit_inner(conversation_id, None, message, at, cancel, false, || Ok(()))
+            .map(|(commit, _)| commit)
     }
     /// Change the ordinary chat model before acknowledging the selection.
     /// An executing or unreconciled conversation still owns its metadata.
@@ -284,7 +271,7 @@ impl ConversationStore {
         let _held = locks(&directory, Some(id), None)?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let pos = position(&index, id)?;
         let row = &mut index[pos];
         if row["workspacePath"] != workspace
@@ -305,11 +292,10 @@ impl ConversationStore {
         }
         model.apply(row);
         row["updatedAt"] = json!(at);
-        let bytes = log::encode(&index)?;
         if files::identity(&file)? != version {
             return Err(StoreError::VersionChanged);
         }
-        log::replace(&file, &bytes, None)
+        log::replace_records(&file, &index, None)
     }
 
     fn mutate_ordinary_metadata(
@@ -326,7 +312,7 @@ impl ConversationStore {
         let _held = locks(&directory, Some(id), None)?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let pos = position(&index, id)?;
         let row = &mut index[pos];
         if row["workspacePath"] != workspace
@@ -345,11 +331,10 @@ impl ConversationStore {
             return log::sync_dir(&directory);
         }
         row["updatedAt"] = json!(at);
-        let bytes = log::encode(&index)?;
         if files::identity(&file)? != version {
             return Err(StoreError::VersionChanged);
         }
-        log::replace(&file, &bytes, None)
+        log::replace_records(&file, &index, None)
     }
 
     /// Change the runtime mode (`chat` / `plan` / `goal`) of an idle ordinary conversation.
@@ -399,28 +384,49 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_inner(expected, message, at, cancel, || Ok(()))
+        self.commit_inner(
+            &expected.history.conversation_id,
+            Some(expected),
+            message,
+            at,
+            cancel,
+            false,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
     }
+
+    pub(crate) fn commit_classic_message(
+        &self,
+        id: &str,
+        message: &Value,
+        at: &str,
+    ) -> Result<(Value, bool), StoreError> {
+        self.commit_inner(id, None, message, at, None, true, || Ok(()))
+            .map(|(commit, metadata)| (metadata, commit.already_committed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn commit_inner(
         &self,
-        expected: &HistorySnapshot,
+        id: &str,
+        expected: Option<&HistorySnapshot>,
         message: &Value,
         at: &str,
         cancel: Option<&AtomicBool>,
+        classic: bool,
         after_body: impl FnOnce() -> Result<(), StoreError>,
-    ) -> Result<MessageCommit, StoreError> {
+    ) -> Result<(MessageCommit, Value), StoreError> {
         log::check_cancel(cancel)?;
-        let id = &expected.history.conversation_id;
         if !valid_id(id, false)
             || !timestamp(at)
             || !message.is_object()
-            || !message["id"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty() && v.len() <= 200)
-            || !["user", "assistant", "tool"].contains(&message["role"].as_str().unwrap_or(""))
+            || (!classic
+                && !["user", "assistant", "tool"].contains(&message["role"].as_str().unwrap_or("")))
         {
             return Err(StoreError::InvalidInput);
         }
+        let candidate_id = message_id(message).map_err(|_| StoreError::InvalidInput)?;
         if message["role"] == "user"
             && message["content"]
                 .as_str()
@@ -429,66 +435,164 @@ impl ConversationStore {
         {
             return Err(StoreError::InvalidInput);
         }
-        log::encode(std::slice::from_ref(message))?;
+        let encoded = log::encode_record(message)?;
+        // Compare the persisted JSON representation (including JS number encoding).
+        let candidate =
+            serde_json::from_slice::<Value>(&encoded).map_err(|_| StoreError::InvalidInput)?;
         let directory = self.write_directory()?;
         let _held = locks(&directory, Some(id), cancel)?;
-        let current = self.read_committed(id, None, log::MAX_BYTES)?;
-        if current.history.excluded_from_message_id.is_some() {
+        let records = ConversationRecords::open(&directory, id, cancel)?;
+        if classic {
+            crate::conversation_crud::check_execution_available(&records.row.metadata, id)?;
+        } else {
+            revision(&records.row.metadata)?;
+        }
+        let mut recent = RecentRows::new(if classic { 0 } else { 4096 }, log::MAX_BYTES);
+        let mut latest_preview = None;
+        let mut matches = 0;
+        let mut identical = false;
+        let count = records.scan(cancel, |line, row, _| {
+            if let Some(row) = row {
+                if row["id"] == candidate_id {
+                    matches += 1;
+                    identical = row == candidate
+                        || peer_protocol::javascript_json_string(&row)
+                            .ok()
+                            .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
+                            .is_some_and(|existing| existing == candidate);
+                }
+                if let Some(preview) = facts(&row) {
+                    latest_preview = Some(preview);
+                }
+                recent.push(row, line.len());
+            }
+            Ok(())
+        })?;
+        if records.excluded().is_some() {
             return Err(StoreError::StreamStateInvalid);
         }
-        let body = directory.join(format!("{id}.jsonl"));
-        let mut rows = log::read(&body, cancel)?;
-        validate_messages(&rows)?;
-        let index_file = directory.join("index.jsonl");
-        let mut index = log::read(&index_file, cancel)?;
-        let pos = position(&index, id)?;
-        if index[pos]["messageCount"].as_u64() != Some(rows.len() as u64) {
-            return Err(StoreError::CommitUncertain);
-        }
-        if check_existing_message(&rows, message)? {
-            return Ok(MessageCommit {
-                snapshot: current,
-                already_committed: true,
-            });
-        }
-        if current.history.content_revision != expected.history.content_revision
-            || current.source_revision != expected.source_revision
-        {
+        let indexed = if classic && records.row.metadata["messageCount"].is_null() {
+            count
+        } else {
+            records.indexed_count(count)?
+        };
+        if matches > 1 || (matches == 1 && !identical) {
             return Err(StoreError::VersionChanged);
         }
-        let next_revision = revision(&index[pos])? + 1;
-        rows.push(message.clone());
-        log::encode(&rows)?;
-        index[pos]["messageCount"] = json!(rows.len());
-        index[pos]["contentRevision"] = json!(next_revision);
-        index[pos]["contextSnapshot"] = Value::Null;
-        index[pos]["updatedAt"] = json!(at);
-        preview(&mut index[pos], &rows);
-        let next_index = log::encode(&index)?;
-        current.check_index(&index_file)?;
-        log::append(&body, &log::encode(std::slice::from_ref(message))?, cancel)?;
-        // From this point failure is indeterminate to the caller. A retry must
-        // reconcile canonical body/index, never discard the durable body.
+        if let Some(expected) = expected {
+            // An explicit CAS request cannot authorize a new append on top of
+            // a partially committed revision. Its owner can reconcile and retry.
+            if indexed != count {
+                return Err(StoreError::CommitUncertain);
+            }
+            if matches == 0
+                && (records.revision != expected.history.content_revision
+                    || records.snapshot(Vec::new()).source_revision != expected.source_revision)
+            {
+                return Err(StoreError::VersionChanged);
+            }
+        }
+        if indexed == count && matches == 1 {
+            return Ok((
+                MessageCommit {
+                    snapshot: records.snapshot(recent.into_rows()),
+                    already_committed: true,
+                },
+                records.row.metadata,
+            ));
+        }
+
+        let mut records = records;
+        if indexed < count {
+            // Prove both revision increments are available before making any
+            // change when reconciliation is followed by a new append.
+            let repaired = next_revision(records.revision)?;
+            if matches == 0 {
+                next_revision(repaired)?;
+            }
+            let (metadata, encoded_meta) = publish_reconciled_index(
+                &records,
+                count,
+                repaired,
+                at,
+                latest_preview.clone(),
+                cancel,
+            )?;
+            if matches == 1 {
+                return Ok((
+                    MessageCommit {
+                        snapshot: records.published_snapshot(
+                            repaired,
+                            Some(&encoded_meta),
+                            None,
+                            recent.into_rows(),
+                        )?,
+                        already_committed: true,
+                    },
+                    metadata,
+                ));
+            }
+            records.accept_index(metadata, &encoded_meta, repaired)?;
+        }
+
+        let next = next_revision(records.revision)?;
+        let mut metadata = records.row.metadata.clone();
+        if classic
+            && metadata["title"].as_str().is_none_or(str::is_empty)
+            && candidate["role"] == "user"
+            && let Some(content) = candidate["content"]
+                .as_str()
+                .filter(|content| !peer_protocol::javascript_trim(content).is_empty())
+        {
+            let (source, draft) = crate::conversation_crud::build_draft_title(content);
+            metadata["title"] = json!(draft);
+            metadata["titleSource"] = json!(source);
+        }
+        update_metadata(
+            &mut metadata,
+            count + 1,
+            next,
+            at,
+            facts(&candidate).or(latest_preview),
+        );
+        let (index, encoded_meta) = records.prepare_index(&metadata, cancel)?;
+        records.check()?;
+        log::append_checked(
+            &records.body,
+            &encoded,
+            u64::MAX,
+            records.body_version.clone(),
+            cancel,
+        )?;
+        // From this point an error does not imply the body was rolled back.
         after_body().map_err(|_| StoreError::CommitUncertain)?;
-        current
-            .check_index(&index_file)
-            .map_err(|_| StoreError::CommitUncertain)?;
-        log::replace(&index_file, &next_index, None).map_err(|_| StoreError::CommitUncertain)?;
-        Ok(MessageCommit {
-            snapshot: self.read_committed(id, Some(next_revision), log::MAX_BYTES)?,
-            already_committed: false,
+        log::publish_replacement(&records.index, index, &records.row.version, None, || {
+            if files::identity(&records.stream)? != records.stream_version {
+                return Err(StoreError::VersionChanged);
+            }
+            Ok(())
         })
+        .map_err(|_| StoreError::CommitUncertain)?;
+        recent.push(candidate, encoded.len());
+        Ok((
+            MessageCommit {
+                snapshot: records
+                    .published_snapshot(next, Some(&encoded_meta), None, recent.into_rows())
+                    .map_err(|_| StoreError::CommitUncertain)?,
+                already_committed: false,
+            },
+            metadata,
+        ))
     }
-    /// Host-owned offline reconciliation. Repairs only derived metadata from a
-    /// fully valid canonical body; no message, grant, Evidence or lock is removed.
-    /// Tool outcomes still require their own ledger/handle reconciliation.
+
+    /// Host-owned repair of derived counts from a fully validated body.
+    /// Recovery of tool outcomes still requires its own ledger and handles.
     pub fn reconcile_index(
         &self,
         id: &str,
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<HistorySnapshot, StoreError> {
-        log::check_cancel(cancel)?;
         if !valid_id(id, false) || !timestamp(at) {
             return Err(StoreError::InvalidInput);
         }
@@ -497,36 +601,25 @@ impl ConversationStore {
         if files::identity(&directory.join(format!("{id}.stream.json")))?.is_some() {
             return Err(StoreError::StreamStateInvalid);
         }
-        let body = directory.join(format!("{id}.jsonl"));
-        let before = files::identity(&body)?;
-        let rows = log::read(&body, cancel)?;
-        validate_messages(&rows)?;
-        let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, cancel)?;
-        let pos = position(&index, id)?;
-        if before.is_none() && revision(&index[pos])? > 0 {
-            return Err(StoreError::HistoryMissing);
-        }
-        if index[pos]["messageCount"]
-            .as_u64()
-            .is_some_and(|count| count > rows.len() as u64)
-        {
-            // Fewer canonical rows is data loss, not an interrupted append.
-            return Err(StoreError::HistoryMissing);
-        }
-        if index[pos]["messageCount"].as_u64() != Some(rows.len() as u64) {
-            index[pos]["messageCount"] = json!(rows.len());
-            index[pos]["contentRevision"] = json!(revision(&index[pos])? + 1);
-            index[pos]["contextSnapshot"] = Value::Null;
-            index[pos]["updatedAt"] = json!(at);
-            preview(&mut index[pos], &rows);
-            let bytes = log::encode(&index)?;
-            if files::identity(&body)? != before {
-                return Err(StoreError::VersionChanged);
+        let records = ConversationRecords::open(&directory, id, cancel)?;
+        let mut recent = RecentRows::new(4096, log::MAX_BYTES);
+        let mut latest_preview = None;
+        let count = records.scan(cancel, |line, row, _| {
+            if let Some(row) = row {
+                if let Some(preview) = facts(&row) {
+                    latest_preview = Some(preview);
+                }
+                recent.push(row, line.len());
             }
-            log::replace(&file, &bytes, cancel)?;
+            Ok(())
+        })?;
+        if records.indexed_count(count)? == count {
+            return Ok(records.snapshot(recent.into_rows()));
         }
-        self.read_committed(id, None, log::MAX_BYTES)
+        let next = next_revision(records.revision)?;
+        let (_, encoded) =
+            publish_reconciled_index(&records, count, next, at, latest_preview, cancel)?;
+        records.published_snapshot(next, Some(&encoded), None, recent.into_rows())
     }
     #[cfg(feature = "test-fixtures")]
     pub fn commit_message_fixture(
@@ -536,11 +629,45 @@ impl ConversationStore {
         at: &str,
         crash: bool,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_inner(expected, message, at, None, || {
-            if crash {
-                std::process::exit(77)
-            }
-            Err(StoreError::ReadFailed)
-        })
+        self.commit_inner(
+            &expected.history.conversation_id,
+            Some(expected),
+            message,
+            at,
+            None,
+            false,
+            || {
+                if crash {
+                    std::process::exit(77)
+                }
+                Err(StoreError::ReadFailed)
+            },
+        )
+        .map(|(commit, _)| commit)
     }
+}
+
+fn publish_reconciled_index(
+    records: &ConversationRecords<'_>,
+    count: u64,
+    revision: u64,
+    at: &str,
+    latest_preview: Option<Value>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Value, Vec<u8>), StoreError> {
+    let mut metadata = records.row.metadata.clone();
+    update_metadata(&mut metadata, count, revision, at, latest_preview);
+    let (index, encoded) = records.prepare_index(&metadata, cancel)?;
+    // The index can claim only body bytes that have reached durable storage.
+    log::append_checked(
+        &records.body,
+        &[],
+        u64::MAX,
+        records.body_version.clone(),
+        cancel,
+    )?;
+    log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
+        records.check()
+    })?;
+    Ok((metadata, encoded))
 }

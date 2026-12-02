@@ -2,7 +2,8 @@
 //! records execution facts; permissions and results remain their original Stores.
 use crate::{
     ConversationModelSelection, ConversationStore, HistorySnapshot, StoreError,
-    conversation_write::{locks, position, timestamp},
+    conversation_records::ConversationRecords,
+    conversation_write::{locks, timestamp},
     durable_jsonl as log, files,
 };
 use peer_protocol::{
@@ -220,27 +221,31 @@ impl ConversationStore {
             let id = &expected.history.conversation_id;
             let directory = self.write_directory()?;
             let _held = locks(&directory, Some(id), cancel)?;
-            let current = self.read_committed(id, None, log::MAX_BYTES)?;
+            let records = ConversationRecords::open(&directory, id, cancel)?;
+            let count = records.scan(cancel, |_, _, _| Ok(()))?;
+            if records.indexed_count(count)? != count {
+                return Err(StoreError::CommitUncertain);
+            }
+            let current = records.snapshot(Vec::new());
             if current.source_revision != expected.source_revision
                 || current.history.content_revision != expected.history.content_revision
             {
                 return Err(StoreError::VersionChanged);
             }
-            if current.history.excluded_from_message_id.is_some() {
+            if records.excluded().is_some() {
                 return Err(StoreError::StreamStateInvalid);
             }
-            let mut index = log::read(&directory.join("index.jsonl"), cancel)?;
-            let pos = position(&index, id)?;
-            if index[pos]
+            let mut metadata = records.row.metadata.clone();
+            if metadata
                 .get("role")
                 .is_some_and(|v| !v.is_null() && v != "chat")
-                || index[pos]
+                || metadata
                     .get("parentConversationId")
                     .is_some_and(|v| !v.is_null())
             {
                 return Err(StoreError::OutOfScope);
             }
-            let current_run = decode(&index[pos], id)?;
+            let current_run = decode(&metadata, id)?;
             if current_run.as_ref().is_some_and(|run| {
                 !run.permits_new_run() || run.identity.stream_id == intent.stream_id
             }) {
@@ -256,7 +261,7 @@ impl ConversationStore {
             }
             if intent
                 .selected_model
-                .is_some_and(|model| !model.matches(&index[pos]))
+                .is_some_and(|model| !model.matches(&metadata))
             {
                 return Err(StoreError::VersionChanged);
             }
@@ -284,14 +289,14 @@ impl ConversationStore {
             };
             let raw = serde_json::to_value(&run).map_err(|_| StoreError::ExecutionInvalid)?;
             normalize_conversation_execution(&raw).map_err(|_| StoreError::ExecutionInvalid)?;
-            index[pos]["runtimeExecution"] = raw;
+            metadata["runtimeExecution"] = raw;
             cleanup = Some(Box::new(EmptyConversationClaim {
                 directory: directory.clone(),
                 location: crate::platform::directory_path_identity(&directory)
                     .map_err(|_| StoreError::ReadFailed)?,
                 run: run.clone(),
             }));
-            let receipt = self.publish_execution_metadata(&directory, &current, &index, cancel)?;
+            let receipt = Self::publish_execution_metadata(&records, &metadata, cancel)?;
             #[cfg(feature = "test-fixtures")]
             if directory
                 .parent()
@@ -315,62 +320,42 @@ impl ConversationStore {
         result.map_err(|error| ConversationClaimFailure { error, cleanup })
     }
     fn publish_execution_metadata(
-        &self,
-        directory: &std::path::Path,
-        current: &HistorySnapshot,
-        index: &[Value],
+        records: &ConversationRecords<'_>,
+        metadata: &Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<ConversationMetadataPublication, StoreError> {
-        let id = &current.history.conversation_id;
-        let before = [
-            files::identity(&directory.join(format!("{id}.jsonl")))?,
-            files::identity(&directory.join(format!("{id}.stream.json")))?,
-        ];
-        // Match the entire current source before publishing; locks alone do not
-        // attest an external writer that ignores the shared protocol.
-        let index_file = directory.join("index.jsonl");
-        if self
-            .read_committed(id, None, log::MAX_BYTES)?
-            .source_revision
-            != current.source_revision
-        {
-            return Err(StoreError::VersionChanged);
-        }
-        current.check_index(&index_file)?;
-        log::replace(&index_file, &log::encode(index)?, cancel)?;
+        let current = records.snapshot(Vec::new());
+        let (index, encoded) = records.prepare_index(metadata, cancel)?;
+        log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
+            records.check()
+        })?;
         let finish = (|| {
             #[cfg(feature = "test-fixtures")]
-            if directory
+            if records
+                .index
                 .parent()
+                .and_then(std::path::Path::parent)
                 .is_some_and(|p| p.join(".native-cli-fixture").is_file())
                 && std::env::var("PEER_CONVERSATION_EXECUTION_FAULT").as_deref()
                     == Ok("after_index")
             {
-                std::process::exit(87)
+                std::process::exit(87);
             }
-            let fresh = self.read_committed(id, None, log::MAX_BYTES)?;
-            if fresh.history != current.history
-                || log::read(&index_file, None)? != index
-                || before
-                    != [
-                        files::identity(&directory.join(format!("{id}.jsonl")))?,
-                        files::identity(&directory.join(format!("{id}.stream.json")))?,
-                    ]
+            if files::identity(&records.body)? != records.body_version
+                || files::identity(&records.stream)? != records.stream_version
             {
                 return Err(StoreError::VersionChanged);
             }
-            fresh.check_index(&index_file)?;
-            if self
-                .read_committed(id, None, log::MAX_BYTES)?
-                .source_revision
-                != fresh.source_revision
-            {
-                return Err(StoreError::VersionChanged);
-            }
+            let fresh = records.published_snapshot(
+                records.revision,
+                Some(&encoded),
+                records.excluded().map(str::to_owned),
+                Vec::new(),
+            )?;
             Ok(ConversationMetadataPublication {
-                conversation: id.clone(),
-                content_revision: current.history.content_revision,
-                before: current.source_revision.clone(),
+                conversation: records.id.to_owned(),
+                content_revision: records.revision,
+                before: current.source_revision,
                 after: fresh.source_revision,
             })
         })();
@@ -391,10 +376,9 @@ impl ConversationStore {
         let directory = &token.directory;
         let _held = locks(directory, Some(id), cancel)?;
         token.check_recovery_directory()?;
-        let current = self.read_committed(id, None, log::MAX_BYTES)?;
-        let mut index = log::read(&directory.join("index.jsonl"), cancel)?;
-        let pos = position(&index, id)?;
-        let mut run = decode(&index[pos], id)?.ok_or(StoreError::ExecutionChanged)?;
+        let records = ConversationRecords::open(directory, id, cancel)?;
+        let mut metadata = records.row.metadata.clone();
+        let mut run = decode(&metadata, id)?.ok_or(StoreError::ExecutionChanged)?;
         if run.identity != token.identity
             || run.owner != token.owner
             || run.revision != token.revision
@@ -405,6 +389,27 @@ impl ConversationStore {
         {
             return Err(StoreError::ExecutionChanged);
         }
+        let mut messages = Vec::new();
+        let count = records.scan(cancel, |_, row, committed| {
+            if committed
+                && let Some(row) = row
+                && let Some(id) = row["id"].as_str()
+                && run
+                    .pending_tools
+                    .iter()
+                    .any(|pending| pending.message_id == id)
+            {
+                if messages.iter().any(|message: &Value| message["id"] == id) {
+                    return Err(StoreError::HistoryCorrupt);
+                }
+                messages.push(row);
+            }
+            Ok(())
+        })?;
+        if records.indexed_count(count)? != count {
+            return Err(StoreError::CommitUncertain);
+        }
+        let current = records.snapshot(messages);
         change(&mut run, &current)?;
         run.revision = run
             .revision
@@ -414,9 +419,9 @@ impl ConversationStore {
         run.updated_at = at.into();
         let raw = serde_json::to_value(&run).map_err(|_| StoreError::ExecutionInvalid)?;
         normalize_conversation_execution(&raw).map_err(|_| StoreError::ExecutionInvalid)?;
-        index[pos]["runtimeExecution"] = raw;
+        metadata["runtimeExecution"] = raw;
         token.check_recovery_directory()?;
-        let receipt = self.publish_execution_metadata(directory, &current, &index, cancel)?;
+        let receipt = Self::publish_execution_metadata(&records, &metadata, cancel)?;
         token.revision = run.revision;
         if token.recovery_control.is_some() {
             token.recovery_control = Some(run);

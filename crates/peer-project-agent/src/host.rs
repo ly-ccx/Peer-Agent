@@ -866,45 +866,56 @@ impl NativeProjectHost {
         current_turn: Option<&str>,
         has_unconsumed_successor: bool,
     ) -> Result<Vec<String>, ProjectError> {
-        let messages =
-            crate::read_full_conversation_messages(&self.conversations, conversation_id)?;
-        let failures: HashSet<_> = messages
+        let pending_anchors: HashSet<_> = pending
             .iter()
-            .filter(|msg| msg["kind"] == "system_card" && msg["card"] == "agent_unavailable")
-            .filter_map(|msg| msg["turnId"].as_str())
+            .map(|input| format!("input-{}", input.input_id))
             .collect();
-        let mut latest = HashMap::new();
-        for message in messages.iter().rev() {
-            let Some(turn) = message["turnId"]
-                .as_str()
-                .or_else(|| message["id"].as_str())
-            else {
-                continue;
-            };
-            if current_turn.is_some_and(|id| id != turn) {
-                continue;
-            }
-            let status = if message["kind"] == "agent_turn" && message["turnKind"] == "user" {
-                message["meta"]["diagnosticTiming"]["outcome"].as_str()
-            } else if message["kind"] == "system_card" && message["card"] == "agent_stopped" {
-                Some("stopped")
-            } else if message["kind"] == "system_card"
-                && message["turnKind"] == "user"
-                && message["card"] == "agent_unavailable"
-            {
-                Some("error")
-            } else {
-                continue;
-            };
-            // A host-level setup failure may be reported against an entire batch.
-            // It is not evidence that any one input ran to completion.
-            if let Some(anchors) = message["replyTo"].as_array()
-                && let [anchor] = anchors.as_slice()
-                && let Some(anchor) = anchor.as_str()
-            {
-                latest.entry(anchor).or_insert((turn, status));
-            }
-        }
+        let ((latest, failures), _) = self.conversations.fold_committed(
+            conversation_id,
+            || (HashMap::new(), HashSet::new()),
+            |(latest, failures), message, _| {
+                if message["kind"] == "system_card"
+                    && message["card"] == "agent_unavailable"
+                    && let Some(turn) = message["turnId"].as_str()
+                {
+                    failures.insert(turn.to_owned());
+                }
+                let Some(turn) = message["turnId"]
+                    .as_str()
+                    .or_else(|| message["id"].as_str())
+                else {
+                    return Ok(());
+                };
+                if current_turn.is_some_and(|id| id != turn) {
+                    return Ok(());
+                }
+                let status = if message["kind"] == "agent_turn" && message["turnKind"] == "user" {
+                    message["meta"]["diagnosticTiming"]["outcome"].as_str()
+                } else if message["kind"] == "system_card" && message["card"] == "agent_stopped" {
+                    Some("stopped")
+                } else if message["kind"] == "system_card"
+                    && message["turnKind"] == "user"
+                    && message["card"] == "agent_unavailable"
+                {
+                    Some("error")
+                } else {
+                    return Ok(());
+                };
+                // A host-level setup failure may refer to an entire batch.
+                // Only a single exact input anchor can establish settlement.
+                if let Some(anchors) = message["replyTo"].as_array()
+                    && let [anchor] = anchors.as_slice()
+                    && let Some(anchor) = anchor.as_str()
+                    && pending_anchors.contains(anchor)
+                {
+                    latest.insert(
+                        anchor.to_owned(),
+                        (turn.to_owned(), status.map(str::to_owned)),
+                    );
+                }
+                Ok(())
+            },
+        )?;
         let mut settled = Vec::new();
         for (idx, item) in pending.iter().enumerate() {
             let anchor = format!("input-{}", item.input_id);
@@ -920,8 +931,8 @@ impl NativeProjectHost {
             {
                 continue;
             }
-            if *status == Some("stopped")
-                || (*status == Some("error") && has_successor && failures.contains(turn))
+            if status.as_deref() == Some("stopped")
+                || (status.as_deref() == Some("error") && has_successor && failures.contains(turn))
             {
                 settled.push(item.input_id.clone());
             }
@@ -1840,18 +1851,27 @@ impl NativeProjectHost {
             return Ok(None);
         };
         let target_msg_id = crate::input_message_id(input_id)?;
-        let messages = match crate::read_full_conversation_messages(&self.conversations, conv_id) {
-            Ok(msgs) => msgs,
-            Err(peer_store::StoreError::NotFound) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(messages.into_iter().find(|msg| {
-            msg["role"] == "assistant"
-                && msg["kind"] == "agent_reply"
-                && msg["replyTo"]
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(&target_msg_id)))
-        }))
+        let result = self.conversations.fold_committed(
+            conv_id,
+            || None,
+            |found, row, _| {
+                if found.is_none()
+                    && row["role"] == "assistant"
+                    && row["kind"] == "agent_reply"
+                    && row["replyTo"]
+                        .as_array()
+                        .is_some_and(|anchors| anchors.iter().any(|id| id == &target_msg_id))
+                {
+                    *found = Some(row);
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok((found, _)) => Ok(found),
+            Err(StoreError::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Trigger the first-open project familiarization workflow (`familiarize-template.mjs`):
@@ -2798,32 +2818,31 @@ impl NativeProjectHost {
         content: &str,
     ) -> Result<(), ProjectError> {
         let at = now_iso();
-        let existing_messages =
-            match crate::read_full_conversation_messages(&self.conversations, conv_id) {
-                Ok(msgs) => msgs,
-                Err(StoreError::NotFound) => {
-                    self.conversations.create_project_conversation(
-                        &NewProjectConversation {
-                            id: Some(conv_id),
-                            title: display_name,
-                            workspace_id,
-                            workspace_path: Some(ws_path),
-                            role: "project_agent",
-                            parent_conversation_id: None,
-                            mode: "project_agent",
-                            created_at: &at,
-                        },
-                        None,
-                        None,
-                    )?;
-                    Vec::new()
-                }
-                Err(err) => return Err(err.into()),
-            };
-        if !existing_messages
-            .iter()
-            .any(|m| m["id"].as_str() == Some(anchor_id))
+        let exists = match self
+            .conversations
+            .read_committed_message(conv_id, anchor_id)
         {
+            Ok(snapshot) => !snapshot.history.messages.is_empty(),
+            Err(StoreError::NotFound) => {
+                self.conversations.create_project_conversation(
+                    &NewProjectConversation {
+                        id: Some(conv_id),
+                        title: display_name,
+                        workspace_id,
+                        workspace_path: Some(ws_path),
+                        role: "project_agent",
+                        parent_conversation_id: None,
+                        mode: "project_agent",
+                        created_at: &at,
+                    },
+                    None,
+                    None,
+                )?;
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !exists {
             self.conversations.append_message_idempotent(
                 conv_id,
                 &json!({
@@ -3707,9 +3726,126 @@ pub fn bot_list_json(host: &NativeProjectHost) -> Value {
 }
 
 #[cfg(test)]
+#[path = "../../peer-store/tests/support/kxt_history.rs"]
+#[allow(dead_code)]
+mod kxt_history;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn kxt_backlog_replays_by_original_id_and_recovers_terminal_receipts() {
+        use super::kxt_history::{self, AT, EXECUTED_INPUT, PENDING, TAIL_INPUT};
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "0.1.0-test", None).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Kxt mirror"))
+            .unwrap();
+        let ws = &entry.workspace_id;
+        let id = profile.agent_conversation_id.unwrap();
+        let metadata = host
+            .conversations
+            .read_metadata(&id)
+            .unwrap()
+            .metadata
+            .unwrap();
+        kxt_history::seed_conversation(home.path(), &id, metadata);
+        kxt_history::seed_input_queue(home.path(), ws);
+        assert!(matches!(
+            host.ensure_lease(ws).unwrap(),
+            LeaseStatus::Acquired { .. }
+        ));
+
+        let consume = || {
+            host.inputs
+                .consume_with_route(ws, &host.conversations, true, |_| Ok(id.clone()))
+                .unwrap()
+        };
+        let first = consume();
+        assert_eq!(
+            first
+                .consumed
+                .iter()
+                .map(|item| item.input_id.as_str())
+                .collect::<Vec<_>>(),
+            PENDING
+        );
+        assert!(consume().consumed.is_empty());
+        let cursor_file = home
+            .path()
+            .join("project-runtime")
+            .join(ws)
+            .join("input-cursor.json");
+        let cursor: Value = serde_json::from_slice(&fs::read(&cursor_file).unwrap()).unwrap();
+        assert_eq!(cursor["inputId"], PENDING[5]);
+        assert_eq!(cursor["executedInputId"], EXECUTED_INPUT);
+        assert_eq!(cursor["completedInputIds"].as_array().unwrap().len(), 15);
+        let history_file = home
+            .path()
+            .join("conversations")
+            .join(format!("{id}.jsonl"));
+        let saved_body = fs::read(&history_file).unwrap();
+        let mut rewound = cursor;
+        rewound["inputId"] = json!(TAIL_INPUT);
+        fs::write(&cursor_file, rewound.to_string()).unwrap();
+        assert_eq!(consume().consumed.len(), PENDING.len());
+        assert_eq!(fs::read(&history_file).unwrap(), saved_body);
+        for input in PENDING {
+            let snapshot = host
+                .conversations
+                .read_committed_message(&id, &format!("input-{input}"))
+                .unwrap();
+            assert_eq!(snapshot.history.messages[0]["inputId"], input);
+        }
+
+        assert!(
+            host.record_host_input_failure(ws, "MODEL_UNAVAILABLE")
+                .unwrap()
+        );
+        let first_pending = first
+            .pending_execution
+            .iter()
+            .find(|input| input.input_id == PENDING[0])
+            .unwrap();
+        let anchor = format!("input-{}", first_pending.input_id);
+        let stopped = host.conversations.append_message_idempotent(&id, &json!({
+            "id":"turn-stopped-fixture","role":"assistant","kind":"agent_turn","turnId":"turn-stopped-fixture",
+            "turnKind":"user","meta":{"diagnosticTiming":{"outcome":"running"}}, "replyTo":[anchor],"createdAt":AT
+        }), AT, None).unwrap();
+        host.conversations
+            .commit_terminal_message(
+                &stopped.snapshot,
+                "turn-stopped-fixture",
+                &json!({
+                    "meta":{"diagnosticTiming":{"outcome":"stopped"}}
+                }),
+                AT,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            host.settled_user_inputs(ws, &id, &first.pending_execution, None, false)
+                .unwrap(),
+            [PENDING[0]]
+        );
+        let first_page = host.directory().read_interactions(ws, 2, None).unwrap();
+        assert!(
+            first_page
+                .messages
+                .iter()
+                .any(|row| row["card"] == "agent_unavailable")
+        );
+        let next = first_page.next_cursor.as_deref().unwrap();
+        let next_page = host
+            .directory()
+            .read_interactions(ws, 2, Some(next))
+            .unwrap();
+        assert_eq!(first_page.source_version, next_page.source_version);
+        assert_ne!(first_page.messages[0]["id"], next_page.messages[0]["id"]);
+    }
 
     #[test]
     fn start_familiarize_spawns_readonly_research_session_and_is_idempotent() {

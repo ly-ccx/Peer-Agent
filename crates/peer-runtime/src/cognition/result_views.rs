@@ -22,11 +22,7 @@ impl ContextPipeline {
             .map_err(|_| HostError("model_tool_result_encoding_unavailable"))?
             .map_err(|e| HostError(e.code))?;
         Self::guard(host, f)?;
-        let fresh = ConversationStore::new(f.home).read_committed(
-            &self.conversation,
-            None,
-            8 * 1024 * 1024,
-        )?;
+        let fresh = ConversationStore::new(f.home).read_execution_history(&self.conversation)?;
         if fresh.source_revision != history.source_revision {
             return Err(peer_store::StoreError::ContextConflict.into());
         }

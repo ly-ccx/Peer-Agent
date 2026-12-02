@@ -2,7 +2,6 @@ use crate::{StoreError, files, identity, valid_id};
 use peer_protocol::{JsonDecodeError, JsonLimits, PersistedHistory, decode_json_bounded};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
@@ -16,7 +15,7 @@ pub struct ConversationStore {
 pub struct HistorySnapshot {
     pub history: PersistedHistory,
     pub source_revision: String,
-    index_version: Option<files::FileIdentity>,
+    pub(crate) index_version: Option<files::FileIdentity>,
 }
 impl HistorySnapshot {
     /// Check the whole index observed by this Store transaction before
@@ -46,7 +45,7 @@ impl DecodeBudget {
     }
 }
 
-fn read_stable_snapshot<T>(
+pub(crate) fn read_stable_snapshot<T>(
     mut read: impl FnMut() -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
     // A writer to another conversation can replace the shared index mid-read.
@@ -75,50 +74,6 @@ fn rows(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Vec<Value>, StoreErro
     Ok(values)
 }
 
-fn recent_rows(
-    bytes: &[u8],
-    budget: &mut DecodeBudget,
-    excluded: Option<&str>,
-    kind: &str,
-    limit: usize,
-) -> Result<Vec<Value>, StoreError> {
-    let mut selected = VecDeque::new();
-    let mut committed = true;
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        // Validate one row at a time. Keep only offsets into the bounded body
-        // until the selected rows are decoded under the shared snapshot budget.
-        let row = DecodeBudget(JsonLimits {
-            bytes: budget.0.bytes,
-            nodes: MAX_HISTORY_NODES,
-            depth: budget.0.depth,
-            string_bytes: budget.0.bytes,
-        })
-        .decode(line, StoreError::HistoryCorrupt)?;
-        if !row.is_object() {
-            return Err(StoreError::HistoryCorrupt);
-        }
-        if excluded.is_some_and(|id| row["id"] == id) {
-            committed = false;
-        }
-        if committed && row["kind"] == kind {
-            if selected.len() == limit {
-                selected.pop_front();
-            }
-            selected.push_back(line);
-        }
-    }
-    if committed && excluded.is_some() {
-        return Err(StoreError::StreamTargetMissing);
-    }
-    selected
-        .into_iter()
-        .map(|line| budget.decode(line, StoreError::HistoryCorrupt))
-        .collect()
-}
-
 impl ConversationStore {
     /// Identity/ancestry lookup reads the index only, never a long message body.
     pub fn read_metadata(
@@ -137,16 +92,8 @@ impl ConversationStore {
     ) -> Result<ConversationMetadataSnapshot, StoreError> {
         let path = self.directory.join("index.jsonl");
         let before = identity(&path)?.ok_or(StoreError::NotFound)?;
-        let rows = crate::durable_jsonl::read(&path, None)?;
-        let mut found = None;
-        for row in rows {
-            if row["id"] == conversation_id {
-                if found.is_some() {
-                    return Err(StoreError::HistoryCorrupt);
-                }
-                found = Some(row);
-            }
-        }
+        let found = crate::conversation_records::find_index_row(&path, conversation_id, None)?
+            .map(|row| row.metadata);
         if identity(&path)?.as_ref() != Some(&before) {
             return Err(StoreError::VersionChanged);
         }
@@ -168,39 +115,184 @@ impl ConversationStore {
         expected_revision: Option<u64>,
         budget: usize,
     ) -> Result<HistorySnapshot, StoreError> {
-        self.read_committed_projection(conversation_id, expected_revision, budget, None)
-    }
-
-    /// Read the latest committed rows of one kind in chronological order.
-    /// Like a full snapshot, this excludes the active stream and its suffix.
-    pub fn read_recent_committed_by_kind(
-        &self,
-        conversation_id: &str,
-        kind: &str,
-        limit: usize,
-        budget: usize,
-    ) -> Result<Vec<Value>, StoreError> {
-        if limit == 0 {
-            return Err(StoreError::InvalidInput);
-        }
-        let snapshot =
-            self.read_committed_projection(conversation_id, None, budget, Some((kind, limit)))?;
-        Ok(snapshot.history.messages)
-    }
-
-    fn read_committed_projection(
-        &self,
-        conversation_id: &str,
-        expected_revision: Option<u64>,
-        budget: usize,
-        projection: Option<(&str, usize)>,
-    ) -> Result<HistorySnapshot, StoreError> {
         if !valid_id(conversation_id, false) || budget == 0 || budget > MAX_HISTORY_BYTES {
             return Err(StoreError::InvalidInput);
         }
         read_stable_snapshot(|| {
-            self.read_committed_snapshot(conversation_id, expected_revision, budget, projection)
+            self.read_committed_snapshot(conversation_id, expected_revision, budget)
         })
+    }
+
+    /// Fold facts from a stable committed source with one bounded JSONL row
+    /// in memory. A failed source check discards the entire accumulator.
+    pub fn fold_committed<T>(
+        &self,
+        id: &str,
+        initial: impl Fn() -> T,
+        mut visit: impl FnMut(&mut T, Value, usize) -> Result<(), StoreError>,
+    ) -> Result<(T, HistorySnapshot), StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        read_stable_snapshot(|| {
+            let records =
+                crate::conversation_records::ConversationRecords::open(&self.directory, id, None)?;
+            let mut result = initial();
+            let count = records.scan(None, |line, row, committed| {
+                if let Some(row) = row.filter(|_| committed) {
+                    visit(&mut result, row, line.len())?;
+                }
+                Ok(())
+            })?;
+            if records.row.metadata["messageCount"].is_number() {
+                records.indexed_count(count)?;
+            }
+            if records.revision > 0 && records.body_version.is_none() {
+                return Err(StoreError::HistoryMissing);
+            }
+            Ok((result, records.snapshot(Vec::new())))
+        })
+    }
+
+    /// Read a bounded execution window. If the window crosses a compaction
+    /// boundary, retain the marker and resolve its exact selected origins.
+    pub fn read_execution_history(&self, id: &str) -> Result<HistorySnapshot, StoreError> {
+        use crate::conversation_records::RecentRows;
+        const WINDOW_BYTES: usize = MAX_HISTORY_BYTES - 2;
+        let (window, mut snapshot) = self.fold_committed(
+            id,
+            || (RecentRows::new(4096, WINDOW_BYTES), None, 0usize),
+            |(recent, boundary, ordinal), row, bytes| {
+                if compaction_marker(&row).is_some() {
+                    *boundary = Some((*ordinal, row.clone(), bytes));
+                }
+                recent.push(row, bytes);
+                *ordinal += 1;
+                Ok(())
+            },
+        )?;
+        let (recent, boundary, ordinal) = window;
+        let mut messages = recent.into_rows();
+        if let Some((position, marker, marker_bytes)) = boundary
+            && messages.len() != ordinal
+        {
+            let wanted = compaction_marker(&marker)
+                .and_then(|marker| marker.get("historySelection"))
+                .map(|raw| {
+                    peer_protocol::normalize_compaction_history_selection(raw)
+                        .ok_or(StoreError::ContextInvalid)
+                })
+                .transpose()?;
+            let ((mut retained, tail, total, reserved), observed) = self.fold_committed(
+                id,
+                || {
+                    (
+                        Vec::new(),
+                        RecentRows::new(4096, WINDOW_BYTES),
+                        0usize,
+                        marker_bytes,
+                    )
+                },
+                |(retained, tail, ordinal, reserved), row, bytes| {
+                    let at = *ordinal;
+                    *ordinal += 1;
+                    if let Some(wanted) = &wanted
+                        && row["id"].as_str().is_some_and(|id| {
+                            wanted.retained_message_ids.iter().any(|item| item == id)
+                        })
+                    {
+                        if at >= position
+                            || compaction_marker(&row).is_some()
+                            || !matches!(row["role"].as_str(), Some("user" | "assistant" | "tool"))
+                            || matches!(
+                                row["kind"].as_str(),
+                                Some("agent_message" | "agent_activity")
+                            )
+                            || wanted
+                                .retained_message_ids
+                                .get(retained.len())
+                                .is_none_or(|id| row["id"] != id.as_str())
+                        {
+                            return Err(StoreError::ContextInvalid);
+                        }
+                        *reserved += bytes;
+                        if *reserved > WINDOW_BYTES {
+                            return Err(StoreError::ContextInvalid);
+                        }
+                        retained.push(row);
+                    } else if at > position {
+                        tail.push(row, bytes);
+                    }
+                    Ok(())
+                },
+            )?;
+            if observed.source_revision != snapshot.source_revision {
+                return Err(StoreError::VersionChanged);
+            }
+            if wanted.is_some_and(|wanted| wanted.retained_message_ids.len() != retained.len()) {
+                return Err(StoreError::ContextInvalid);
+            }
+            let remaining = WINDOW_BYTES.saturating_sub(reserved);
+            let mut tail = tail.into_rows_with_budget(remaining);
+            if tail.len() < total.saturating_sub(position + 1) {
+                remove_orphaned_tool_results(&mut tail);
+            }
+            retained.push(marker);
+            retained.extend(tail);
+            messages = retained;
+        } else if messages.len() != ordinal {
+            remove_orphaned_tool_results(&mut messages);
+        }
+        snapshot.history.messages = messages;
+        Ok(snapshot)
+    }
+
+    /// Resolve an exact committed record for recovery or settlement. Duplicate
+    /// records with this identity cannot authorize an operation.
+    pub fn read_committed_message(
+        &self,
+        id: &str,
+        message_id: &str,
+    ) -> Result<HistorySnapshot, StoreError> {
+        let (message, mut snapshot) = self.fold_committed(
+            id,
+            || None,
+            |target, row, _| {
+                if row["id"] == message_id && target.replace(row).is_some() {
+                    return Err(StoreError::HistoryCorrupt);
+                }
+                Ok(())
+            },
+        )?;
+        snapshot.history.messages.extend(message);
+        Ok(snapshot)
+    }
+
+    /// Read the latest committed rows of one kind in chronological order.
+    pub fn read_recent_committed_by_kind(
+        &self,
+        id: &str,
+        kind: &str,
+        limit: usize,
+        budget: usize,
+    ) -> Result<Vec<Value>, StoreError> {
+        if limit == 0 || budget == 0 || budget > MAX_HISTORY_BYTES {
+            return Err(StoreError::InvalidInput);
+        }
+        let (recent, _) = self.fold_committed(
+            id,
+            || crate::conversation_records::RecentRows::new(limit, budget),
+            |recent, row, bytes| {
+                if row["kind"] == kind {
+                    recent.push(row, bytes - 1);
+                }
+                Ok(())
+            },
+        )?;
+        if recent.bytes() > budget {
+            return Err(StoreError::HistoryLimit);
+        }
+        Ok(recent.into_rows())
     }
 
     fn read_committed_snapshot(
@@ -208,7 +300,6 @@ impl ConversationStore {
         conversation_id: &str,
         expected_revision: Option<u64>,
         budget: usize,
-        projection: Option<(&str, usize)>,
     ) -> Result<HistorySnapshot, StoreError> {
         let files = [
             self.directory.join("index.jsonl"),
@@ -268,11 +359,7 @@ impl ConversationStore {
             .checked_sub(body.as_ref().map_or(0, Vec::len))
             .ok_or(StoreError::HistoryLimit)?;
         let body = body.as_deref().unwrap_or_default();
-        let mut messages = if projection.is_none() {
-            rows(body, &mut decode)?
-        } else {
-            Vec::new()
-        };
+        let mut messages = rows(body, &mut decode)?;
         if revision > 0 && body.iter().all(u8::is_ascii_whitespace) {
             return Err(StoreError::HistoryCorrupt);
         }
@@ -293,9 +380,7 @@ impl ConversationStore {
         } else {
             None
         };
-        if let Some((kind, limit)) = projection {
-            messages = recent_rows(body, &mut decode, excluded.as_deref(), kind, limit)?;
-        } else if let Some(id) = excluded.as_deref() {
+        if let Some(id) = excluded.as_deref() {
             let index = messages
                 .iter()
                 .position(|row| row["id"].as_str() == Some(id))
@@ -309,10 +394,6 @@ impl ConversationStore {
         if before != after {
             return Err(StoreError::VersionChanged);
         }
-        let mut source = Sha256::new();
-        source.update(b"conversation-source-v2\0");
-        source.update(Sha256::digest(index_line));
-        source.update(files::fingerprint(&before[1..]));
         Ok(HistorySnapshot {
             history: PersistedHistory {
                 conversation_id: conversation_id.to_owned(),
@@ -321,8 +402,35 @@ impl ConversationStore {
                 excluded_from_message_id: excluded,
                 requires_runtime_check: true,
             },
-            source_revision: format!("{:x}", source.finalize()),
+            source_revision: source_revision(&Sha256::digest(index_line).into(), &before[1..]),
             index_version: before.into_iter().next().flatten(),
         })
     }
+}
+
+pub(crate) fn source_revision(
+    index_digest: &[u8; 32],
+    body_versions: &[Option<files::FileIdentity>],
+) -> String {
+    let mut source = Sha256::new();
+    source.update(b"conversation-source-v2\0");
+    source.update(index_digest);
+    source.update(files::fingerprint(body_versions));
+    format!("{:x}", source.finalize())
+}
+
+fn compaction_marker(row: &Value) -> Option<&Value> {
+    row.get("_compaction")
+        .filter(|value| value.is_object())
+        .or_else(|| row.get("compaction").filter(|value| value.is_object()))
+}
+
+// The legacy projector folds standalone tool rows into the preceding assistant.
+// A cropped window cannot attach such a result to an unrelated retained origin.
+fn remove_orphaned_tool_results(rows: &mut Vec<Value>) {
+    let mut has_assistant = false;
+    rows.retain(|row| {
+        has_assistant |= row["role"] == "assistant";
+        has_assistant || row["role"] != "tool"
+    });
 }

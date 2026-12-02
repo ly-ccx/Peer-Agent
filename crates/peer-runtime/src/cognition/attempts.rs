@@ -108,7 +108,7 @@ impl ContextPipeline {
         store: &ConversationStore,
         revision: &str,
     ) -> Result<HistorySnapshot, HostError> {
-        let fresh = store.read_committed(&self.conversation, None, 8 * 1024 * 1024)?;
+        let fresh = store.read_execution_history(&self.conversation)?;
         if fresh.source_revision != revision {
             return Err(peer_store::StoreError::ContextConflict.into());
         }

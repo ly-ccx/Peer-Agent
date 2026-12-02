@@ -8,6 +8,7 @@
 //! `agent_turn` / `agent_unavailable` records, and logs canonical usage to
 //! `usage/requests.jsonl`.
 
+mod history;
 mod provider_checkpoint;
 mod tool_preview;
 use provider_checkpoint::ProviderCheckpoint;
@@ -1159,14 +1160,7 @@ fn load_bot_history(
 
     let filtered: Vec<&Value> = selected
         .into_iter()
-        .filter(|m| {
-            compaction_marker(m).is_none()
-                && !matches!(m["kind"].as_str(), Some("agent_turn" | "system_card"))
-                && matches!(m["role"].as_str(), Some("user" | "assistant"))
-                && (!m["content"].as_str().unwrap_or("").trim().is_empty()
-                    || (m["role"].as_str() == Some("user")
-                        && m["attachments"].as_array().is_some_and(|a| !a.is_empty())))
-        })
+        .filter(|message| history::model_row(message))
         .rev()
         .take(MAX_BOT_HISTORY_MESSAGES)
         .collect::<Vec<_>>()
@@ -2438,79 +2432,33 @@ impl ProjectAgentRunner {
         let history_allowed = matter_context
             .as_ref()
             .is_none_or(|context| context["historyWithheld"] != true);
-        let mut history_messages =
-            crate::read_full_conversation_messages(&conv_store, opts.conversation_id)
-                .unwrap_or_default();
-        if !history_allowed {
-            history_messages.clear();
-        }
-        if !deferred_user_inputs.is_empty() {
-            let deferred_ids: HashSet<_> = deferred_user_inputs
-                .iter()
-                .map(|input| input.input_id.as_str())
-                .collect();
-            // Queue consumption records receipts for the whole batch. Only the
-            // input admitted to this turn belongs to its model and anchor context.
-            history_messages.retain(|message| {
-                message["kind"] != "user_input"
-                    || message["id"]
-                        .as_str()
-                        .and_then(|id| id.strip_prefix("input-"))
-                        .is_none_or(|id| !deferred_ids.contains(id))
-            });
-        }
-
-        let mut valid_user_ids = HashSet::new();
-        let mut answered_user_ids = HashSet::new();
-        let mut prior_report_fact_keys = HashSet::new();
-        let mut anchor_seen = HashSet::new();
-        let mut user_anchor_candidates = Vec::new();
-        for msg in &history_messages {
-            let kind = msg["kind"].as_str().unwrap_or("");
-            if (kind == "user_input" || (kind.is_empty() && msg["role"] == "user"))
-                && compaction_marker(msg).is_none()
-                && let Some(id) = msg["id"].as_str()
-            {
-                valid_user_ids.insert(id.to_owned());
-                if anchor_seen.insert(id.to_owned()) {
-                    let input_id = msg["inputId"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| id.strip_prefix("input-").map(str::to_owned));
-                    user_anchor_candidates.push(UserAnchorCandidate {
-                        message_id: id.to_owned(),
-                        input_id,
-                        text: msg["content"].as_str().unwrap_or("").to_owned(),
-                    });
-                }
-            }
-            if kind == "agent_reply" {
-                if let Some(reply_to) = msg["replyTo"].as_array() {
-                    for anc in reply_to {
-                        if let Some(id) = anc.as_str().filter(|v| !v.is_empty()) {
-                            answered_user_ids.insert(id.to_owned());
-                        }
-                    }
-                }
-                if let Some(keys) = msg["meta"]["reportFactKeys"].as_array() {
-                    for k in keys {
-                        if let Some(s) = k.as_str() {
-                            prior_report_fact_keys.insert(s.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-
         let current_input_anchors: Vec<String> = opts
             .user_inputs
             .iter()
-            .map(|i| format!("input-{}", i.input_id))
+            .map(|input| format!("input-{}", input.input_id))
             .collect();
+        let deferred_ids = deferred_user_inputs
+            .iter()
+            .map(|input| input.input_id.as_str())
+            .collect();
+        // Queue receipts for deferred inputs cannot enter this turn's context.
+        let selected = if history_allowed {
+            history::read_turn_history(
+                &conv_store,
+                opts.conversation_id,
+                &current_input_anchors,
+                &deferred_ids,
+            )?
+        } else {
+            history::TurnHistory::default()
+        };
+        let mut valid_user_ids = selected.user_ids;
+        let answered_user_ids = selected.answered_ids;
+        let mut prior_report_fact_keys = selected.report_keys;
+        let mut user_anchor_candidates = selected.users;
         for inp in opts.user_inputs {
             let anchor_id = format!("input-{}", inp.input_id);
-            valid_user_ids.insert(anchor_id.clone());
-            if anchor_seen.insert(anchor_id.clone()) {
+            if valid_user_ids.insert(anchor_id.clone()) {
                 user_anchor_candidates.push(UserAnchorCandidate {
                     message_id: anchor_id,
                     input_id: Some(inp.input_id.clone()),
@@ -2682,9 +2630,7 @@ impl ProjectAgentRunner {
             // Historical queued/running citations and older terminal revisions never
             // discharge the current result. Require a matching formal reply.
             prior_report_fact_keys.remove(&key);
-            if history_messages.iter().any(|message| {
-                crate::reply::reports_result_revision(message, &s.session_id, &s.updated_at)
-            }) {
+            if selected.reported_revisions.contains(&key) {
                 prior_report_fact_keys.insert(key);
             } else {
                 for anchor in &s.anchor_message_ids {
@@ -2710,7 +2656,7 @@ impl ProjectAgentRunner {
         let retry_continuity = read_retry_continuity_in(
             Some(&self.data_home),
             Some(opts.workspace_id),
-            &history_messages,
+            &selected.retry_rows,
             &current_input_anchors,
             Some(&turn_id),
         );
@@ -2723,7 +2669,7 @@ impl ProjectAgentRunner {
         // An explicit retry and a cooperative continuation have different durable
         // predecessors. A retry marker can still be on the queue when that retry yields.
         let yielded = if opts.kind == "user" {
-            yielded_user_slice(&history_messages, &current_input_anchors)
+            yielded_user_slice(selected.yield_row.as_slice(), &current_input_anchors)
         } else {
             None
         };
@@ -2934,7 +2880,7 @@ impl ProjectAgentRunner {
         } = {
             let home = self.data_home.clone();
             let ws = opts.workspace_id.to_owned();
-            let msgs = history_messages;
+            let msgs = selected.model_rows;
             tokio::task::spawn_blocking(move || load_bot_history(&home, &ws, &msgs))
                 .await
                 .unwrap_or(LoadedBotHistory {

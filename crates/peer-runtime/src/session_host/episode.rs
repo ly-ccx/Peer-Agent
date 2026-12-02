@@ -157,11 +157,7 @@ impl NativeSessionHost {
         {
             return Err(HostError("out_of_scope"));
         }
-        let history = ConversationStore::new(&self.home).read_committed(
-            &conversation,
-            None,
-            8 * 1024 * 1024,
-        )?;
+        let history = ConversationStore::new(&self.home).read_execution_history(&conversation)?;
         if history.history.excluded_from_message_id.is_some() {
             return Err(HostError("native_execution_recovery_required"));
         }
@@ -391,7 +387,7 @@ impl NativeSessionHost {
     }
     fn append_episode_message(&self, conversation: &str, message: &Value) -> Result<(), HostError> {
         let store = ConversationStore::new(&self.home);
-        let snapshot = store.read_committed(conversation, None, 8 * 1024 * 1024)?;
+        let snapshot = store.read_execution_history(conversation)?;
         store.commit_message(&snapshot, message, &now(), None)?;
         Ok(())
     }

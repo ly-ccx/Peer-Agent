@@ -5,7 +5,7 @@ use peer_protocol::{JsonDecodeError, JsonLimits, decode_json_bounded, javascript
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -47,6 +47,110 @@ pub(crate) fn directory(path: &Path) -> Result<PathBuf, StoreError> {
     }
     fs::canonicalize(path).map_err(|_| StoreError::ReadFailed)
 }
+pub(crate) const RECORD_LIMITS: JsonLimits = JsonLimits {
+    bytes: MAX_BYTES,
+    nodes: 65_536,
+    depth: 64,
+    string_bytes: MAX_BYTES,
+};
+
+/// Scan one complete, stable JSONL file, retaining only one bounded record.
+/// The callback receives the original bytes (including LF), even for blank lines.
+pub(crate) fn scan_records(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
+) -> Result<Option<files::FileIdentity>, StoreError> {
+    check_cancel(cancel)?;
+    let Some((file, before)) = files::open(path, u64::MAX)? else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file.take(before.size));
+    let mut line = Vec::new();
+    let mut read = 0;
+    let scan = (|| {
+        loop {
+            check_cancel(cancel)?;
+            line.clear();
+            let count = reader
+                .by_ref()
+                .take(MAX_BYTES as u64 + 2)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| StoreError::ReadFailed)?;
+            if count == 0 {
+                break;
+            }
+            read += count as u64;
+            let payload = line.strip_suffix(b"\n").unwrap_or(&line);
+            if payload.len() > MAX_BYTES {
+                return Err(StoreError::HistoryLimit);
+            }
+            if line.last() != Some(&b'\n') {
+                return Err(StoreError::HistoryCorrupt);
+            }
+            let value = if payload.iter().all(u8::is_ascii_whitespace) {
+                None
+            } else {
+                let row = decode_json_bounded(payload, RECORD_LIMITS).map_err(|err| match err {
+                    JsonDecodeError::LimitExceeded => StoreError::HistoryLimit,
+                    JsonDecodeError::InvalidJson => StoreError::HistoryCorrupt,
+                })?;
+                if !row.value.is_object() {
+                    return Err(StoreError::HistoryCorrupt);
+                }
+                Some(row.value)
+            };
+            visit(&line, value)?;
+        }
+        Ok(())
+    })();
+    if files::identity(path)?.as_ref() != Some(&before) {
+        return Err(StoreError::VersionChanged);
+    }
+    scan?;
+    if read != before.size {
+        return Err(StoreError::VersionChanged);
+    }
+    Ok(Some(before))
+}
+
+pub(crate) fn encode_record(row: &Value) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = javascript_json_string(row)
+        .map_err(|_| StoreError::HistoryLimit)?
+        .into_bytes();
+    decode_json_bounded(&bytes, RECORD_LIMITS).map_err(|_| StoreError::HistoryLimit)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Directory queries and bulk metadata edits materialize their returned rows.
+pub(crate) fn read_records(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Value>, StoreError> {
+    let mut rows = Vec::new();
+    scan_records(path, cancel, |_, row| {
+        rows.extend(row);
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+pub(crate) fn replace_records(
+    path: &Path,
+    rows: &[Value],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), StoreError> {
+    let before = files::identity(path)?;
+    let mut temp = replacement(path)?;
+    for row in rows {
+        check_cancel(cancel)?;
+        temp.write_all(&encode_record(row)?)
+            .map_err(|_| StoreError::ReadFailed)?;
+    }
+    publish_replacement(path, temp, &before, cancel, || Ok(()))
+}
+
 pub(crate) fn read(path: &Path, cancel: Option<&AtomicBool>) -> Result<Vec<Value>, StoreError> {
     check_cancel(cancel)?;
     let Some(bytes) = files::read(path, MAX_BYTES)? else {
@@ -127,13 +231,28 @@ pub(crate) fn replace_checked(
 ) -> Result<(), StoreError> {
     check_cancel(cancel)?;
     let before = files::identity(path)?;
+    let mut temp = replacement(path)?;
+    temp.write_all(bytes).map_err(|_| StoreError::ReadFailed)?;
+    publish_replacement(path, temp, &before, cancel, check_before_publish)
+}
+
+pub(crate) fn replacement(path: &Path) -> Result<tempfile::NamedTempFile, StoreError> {
     let parent = path.parent().ok_or(StoreError::InvalidInput)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| StoreError::ReadFailed)?;
-    temp.write_all(bytes)
-        .and_then(|_| temp.as_file().sync_all())
+    tempfile::NamedTempFile::new_in(parent).map_err(|_| StoreError::ReadFailed)
+}
+
+pub(crate) fn publish_replacement(
+    path: &Path,
+    temp: tempfile::NamedTempFile,
+    before: &Option<files::FileIdentity>,
+    cancel: Option<&AtomicBool>,
+    check_before_publish: impl FnOnce() -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    temp.as_file()
+        .sync_all()
         .map_err(|_| StoreError::ReadFailed)?;
     check_cancel(cancel)?;
-    if files::identity(path)? != before {
+    if &files::identity(path)? != before {
         return Err(StoreError::VersionChanged);
     }
     check_before_publish()?;
@@ -144,7 +263,8 @@ pub(crate) fn replace_checked(
         // Cooperative read-check-rename, matching the existing Store contract.
         temp.persist(path).map_err(|_| StoreError::ReadFailed)?;
     }
-    sync_dir(parent).map_err(|_| StoreError::CommitUncertain)
+    sync_dir(path.parent().ok_or(StoreError::InvalidInput)?)
+        .map_err(|_| StoreError::CommitUncertain)
 }
 pub(crate) fn append(
     path: &Path,
@@ -159,8 +279,21 @@ pub(crate) fn append_to_limit(
     max_file_bytes: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StoreError> {
-    check_cancel(cancel)?;
     let before = files::identity(path)?;
+    append_checked(path, bytes, max_file_bytes, before, cancel)
+}
+
+pub(crate) fn append_checked(
+    path: &Path,
+    bytes: &[u8],
+    max_file_bytes: u64,
+    before: Option<files::FileIdentity>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), StoreError> {
+    check_cancel(cancel)?;
+    if files::identity(path)? != before {
+        return Err(StoreError::VersionChanged);
+    }
     let mut options = OpenOptions::new();
     options.write(true).append(true);
     if before.is_none() {

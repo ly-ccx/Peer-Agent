@@ -63,7 +63,7 @@ impl Host<'_> {
             .worker
             .as_ref()
             .ok_or(HostError("goal_verifier_owner_unavailable"))?;
-        if self.worker_was_denied(worker) {
+        if self.worker_was_denied(worker)? {
             return Err(HostError("goal_verifier_permission_denied"));
         }
         let evidence = self.worker_evidence(worker)?;

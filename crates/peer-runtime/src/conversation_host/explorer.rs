@@ -10,49 +10,54 @@ use peer_store::{
 use std::collections::BTreeSet;
 
 pub(super) fn settled_parent_calls<'a>(
-    history: &'a HistorySnapshot,
+    message: &'a Value,
     stream: &'a str,
     capability: &'a str,
 ) -> impl Iterator<Item = (&'a str, &'a Value)> {
-    history
-        .history
-        .messages
-        .iter()
-        .filter(move |message| message["streamId"] == stream && message["kind"] != "agent_activity")
-        .flat_map(move |message| {
-            message["segments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(move |segment| {
-                    let result = &segment["result"];
-                    let id = segment["toolCallId"].as_str()?;
-                    (segment["type"] == "tool-call"
-                        && result["toolCallId"] == id
-                        && result["capabilityId"] == capability
-                        && result["status"] == "success"
-                        && message["permissionGrants"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|grant| grant["toolCallId"] == id && grant["granted"] == true))
-                    .then_some((id, segment))
-                })
+    (message["streamId"] == stream && message["kind"] != "agent_activity")
+        .then(|| message["segments"].as_array())
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter_map(move |segment| {
+            let result = &segment["result"];
+            let id = segment["toolCallId"].as_str()?;
+            (segment["type"] == "tool-call"
+                && result["toolCallId"] == id
+                && result["capabilityId"] == capability
+                && result["status"] == "success"
+                && message["permissionGrants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|grant| grant["toolCallId"] == id && grant["granted"] == true))
+            .then_some((id, segment))
         })
 }
 
 impl Host<'_> {
     pub(super) async fn drive_requested_explorers(&mut self) -> Result<(), HostError> {
         self.source_current()?;
-        let requests = settled_parent_calls(&self.expected, &self.identity.stream_id, CAPABILITY)
-            .filter(|(id, _)| !self.explorer_requests.contains(*id))
-            .filter_map(|(id, segment)| {
-                ExplorerRequest::parse(&segment["args"])
-                    .ok()
-                    .map(|request| (id.to_owned(), request))
-            })
-            .take(4)
-            .collect::<Vec<_>>();
+        let (requests, source) = self.store.fold_committed(
+            &self.identity.conversation_id,
+            Vec::new,
+            |requests, row, _| {
+                requests.extend(
+                    settled_parent_calls(&row, &self.identity.stream_id, CAPABILITY)
+                        .filter(|(id, _)| !self.explorer_requests.contains(*id))
+                        .filter_map(|(id, segment)| {
+                            ExplorerRequest::parse(&segment["args"])
+                                .ok()
+                                .map(|request| (id.to_owned(), request))
+                        })
+                        .take(4usize.saturating_sub(requests.len())),
+                );
+                Ok(())
+            },
+        )?;
+        if source.source_revision != self.expected.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
         if self.explorer_requests.len() + requests.len() > 3 {
             return Err(HostError("explorer_dispatch_limit"));
         }

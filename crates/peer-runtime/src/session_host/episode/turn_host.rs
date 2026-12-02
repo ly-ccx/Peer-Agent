@@ -566,11 +566,8 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         continuation: Option<ModelContinuation>,
         ids: &[String],
     ) -> Result<(), HostError> {
-        let committed = ConversationStore::new(&self.host.home).read_committed(
-            self.frame.billing.conversation,
-            None,
-            8 * 1024 * 1024,
-        )?;
+        let committed = ConversationStore::new(&self.host.home)
+            .read_execution_history(self.frame.billing.conversation)?;
         let projected = project_history(&committed.history.messages).map_err(HostError)?;
         self.system = None;
         self.pipeline

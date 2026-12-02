@@ -347,7 +347,8 @@ impl Host<'_> {
         let number = completed
             .checked_add(1)
             .ok_or(HostError("runtime_counter_limit"))?;
-        let projected = crate::canonical_history::project_history(&self.expected.history.messages)
+        let history = self.current_execution_window()?;
+        let projected = crate::canonical_history::project_history(&history.history.messages)
             .map_err(HostError)?;
         self.runner.as_mut().expect("owned Runner").tick = Some(Tick {
             content: goal_runner::tick(plan, number),

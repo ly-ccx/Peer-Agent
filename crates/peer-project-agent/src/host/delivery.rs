@@ -73,16 +73,29 @@ impl NativeProjectHost {
         let mut next = BTreeMap::new();
         let mut due = Vec::new();
         if !sessions.is_empty() {
-            let history =
-                crate::read_full_conversation_messages(&self.conversations, conversation_id)?;
+            let (reported, _) = self.conversations.fold_committed(
+                conversation_id,
+                std::collections::HashSet::new,
+                |reported, row, _| {
+                    if row["kind"] == "agent_reply" {
+                        for session in &sessions {
+                            if reports_result_revision(
+                                &row,
+                                &session.session_id,
+                                &session.updated_at,
+                            ) {
+                                reported.insert(session.session_id.clone());
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
             let digest = self.digests.pending_messages(workspace_id);
             for session in sessions {
                 let sid = &session.session_id;
                 let revision = &session.updated_at;
-                let status = if history
-                    .iter()
-                    .any(|msg| reports_result_revision(msg, sid, revision))
-                {
+                let status = if reported.contains(sid) {
                     DeliveryStage::Settlement
                 } else if digest
                     .iter()

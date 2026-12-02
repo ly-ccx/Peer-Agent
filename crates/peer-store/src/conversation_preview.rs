@@ -63,7 +63,7 @@ fn question(row: &Value) -> Option<Value> {
     }
     (!out.as_object().unwrap().is_empty()).then_some(out)
 }
-fn facts(row: &Value) -> Option<Value> {
+pub(crate) fn facts(row: &Value) -> Option<Value> {
     let kind = row["kind"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -154,10 +154,10 @@ fn facts(row: &Value) -> Option<Value> {
     Some(out)
 }
 pub(crate) fn preview(meta: &mut Value, messages: &[Value]) {
-    let facts = messages
-        .iter()
-        .rev()
-        .find_map(facts)
+    set_preview(meta, messages.iter().rev().find_map(facts));
+}
+pub(crate) fn set_preview(meta: &mut Value, latest: Option<Value>) {
+    let facts = latest
         .or_else(|| meta.get("preview").filter(|v| v.is_object()).cloned())
         .unwrap_or(Value::Null);
     let mut record = json!({"conversationId":meta["id"],"title":compact(meta["title"].as_str().unwrap_or(""),80),"excerpt":facts["excerpt"].as_str().unwrap_or(""),"updatedAt":meta["updatedAt"],"contentRevision":meta["contentRevision"],"availability":"ready"});
