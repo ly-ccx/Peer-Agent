@@ -68,7 +68,7 @@ fn init_committed_task_repo(workspace: &Path) {
 }
 
 struct LiveTestClient {
-    reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
+    reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
     writer: tokio::io::WriteHalf<DuplexStream>,
     next_id: u64,
     notifications: VecDeque<Value>,
@@ -83,9 +83,12 @@ impl LiveTestClient {
     }
 
     async fn read_frame(&mut self) -> Value {
-        let mut raw = String::new();
-        let n = self.reader.read_line(&mut raw).await.expect("read line");
-        assert!(n > 0, "unexpected EOF waiting for RPC frame");
+        let raw = self
+            .reader
+            .next_line()
+            .await
+            .expect("read line")
+            .expect("unexpected EOF waiting for RPC frame");
         serde_json::from_str(&raw).expect("parse rpc frame")
     }
 
@@ -331,7 +334,7 @@ async fn spawn_live_server(
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
     let mut client = LiveTestClient {
-        reader: BufReader::new(client_read),
+        reader: BufReader::new(client_read).lines(),
         writer: client_write,
         next_id: 1,
         notifications: VecDeque::new(),
@@ -2945,30 +2948,40 @@ async fn heartbeat_does_not_replay_failed_turn_until_explicit_retry() {
 
 #[tokio::test]
 async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifies() {
+    const FOCUS: &str = "Check verification liveness";
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let workspace = temp.path().join("verify-workspace");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&workspace).unwrap();
     fs::write(workspace.join("README.md"), "Retained Worker evidence").unwrap();
+    // Establish the Desktop policy store before either the heartbeat or the
+    // verifier can open it. The test controls cancellation after model dispatch.
+    let policies = PolicyStore::new(&home);
+    let at = peer_project_agent::now_iso();
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, &at, None)
+        .unwrap();
 
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         socket.local_addr().unwrap()
     );
-    let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+    let (requested_tx, mut requested_rx) = tokio::sync::oneshot::channel();
     let verifier = tokio::spawn(async move {
-        // A heartbeat can deliver the seeded completed task to the Bot before
-        // the explicit verifier starts. Stall only the request under test.
-        let mut stream = loop {
-            let (mut stream, _) = socket.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            if request.contains("Check verification liveness") {
-                break stream;
-            }
-            write_sse_reply(&mut stream, &sse_text_response("NO_REPLY")).await;
-        };
+        let (mut stream, _) = socket.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+        let (_, body) = request.split_once("\r\n\r\n").expect("HTTP body");
+        let body: Value = serde_json::from_str(body).expect("model request JSON");
+        assert!(
+            body["messages"].as_array().unwrap().iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(FOCUS))
+            }),
+            "unexpected model request before the explicit verifier: {body}"
+        );
         requested_tx.send(()).unwrap();
         let mut data = [0];
         assert_eq!(
@@ -2994,13 +3007,25 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         .await;
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
     let parent = created["profile"]["agentConversationId"].as_str().unwrap();
+    policies.read_or_register(ws, &at).unwrap();
     let plan_id = "plan-explicit-verify";
     let sid = "explicit-verify";
     let fixture = NativeProjectHost::new(&home, "test-fixture", Some(1)).unwrap();
+    let mut profile = fixture.profiles().read(ws).unwrap();
+    profile.acceptance_policy = Some("confirm".into());
+    fixture.profiles().save(profile).unwrap();
+    let revision = "2026-11-26T00:00:00.000Z";
+    // Start with the Worker report already delivered and awaiting acceptance.
+    // Maintenance must not send a competing model request for this revision.
+    fixture.conversations().append_message_idempotent(parent, &json!({
+        "id": "reply-explicit-verify-fixture", "role": "assistant", "kind": "agent_reply",
+        "content": "Durable worker report", "createdAt": revision, "sources": [sid],
+        "meta": {"sessionStates": [{"sessionId": sid, "status": "result_ready", "sourceRevision": revision}]}
+    }), revision, None).unwrap();
     fixture.supervisor().save_plan_json(&json!({
         "planId": plan_id, "conversationId": sid, "title": "Explicit verify fixture",
         "targetWorkspacePath": workspace, "status": "completed",
-        "updatedAt": "2026-11-26T00:00:00.000Z",
+        "updatedAt": revision,
         "successCriteria": [{"id":"exists","kind":"file-exists","path":"README.md"}],
         "delegationOrigin": {
             "workspaceId": ws, "sessionId": sid, "parentConversationId": parent, "phase": "completed",
@@ -3013,13 +3038,19 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
     client
         .send(
             &json!({"jsonrpc":"2.0", "id": verify_id, "method":"project.bot.verifySession",
-        "params":{"workspaceId":ws, "sessionId":sid, "focus":"Check verification liveness"}}),
+        "params":{"workspaceId":ws, "sessionId":sid, "focus":FOCUS}}),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(5), requested_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut requested_rx => break result.expect("verifier mock exited without accepting the request"),
+                frame = client.read_frame() => {
+                    assert_ne!(frame["id"], verify_id, "verification settled before model dispatch: {frame}");
+                }
+            }
+        }
+    }).await.expect("explicit verifier never reached the model");
     assert_eq!(
         fixture.supervisor().read_plan(plan_id).unwrap()["delegationOrigin"]["phase"],
         "verifying"

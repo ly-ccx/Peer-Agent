@@ -258,6 +258,22 @@ impl SessionSupervisor {
         }
     }
 
+    pub(crate) fn target_tip_for_handoff_repair(
+        &self,
+        plan: &Value,
+    ) -> Result<String, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let Some(handle) = self.worktree_handle_from_plan(plan, true)? else {
+            return Err(ProjectError::code("worktree_identity_mismatch"));
+        };
+        let common = GoalWorktreeAdapter::canonical_common(&handle)?;
+        let _common = self.worktrees.common_lock(&common)?;
+        if self.other_pending_operation(plan, &common) || self.paused_or_unknown_write(plan)? {
+            return Err(ProjectError::code("worktree_resource_busy"));
+        }
+        self.worktrees.target_tip_for_repair(&handle)
+    }
+
     pub fn handoff_worktree(
         &self,
         workspace_id: &str,
@@ -294,6 +310,16 @@ impl SessionSupervisor {
             return Ok(stop(
                 "worktree_already_cleaned",
                 "The task worktree was already removed.",
+            ));
+        }
+        if plan["handoffRepair"]["targetTip"].is_string()
+            && (plan["delegationOrigin"]["handoffAuthorizedAt"].is_null()
+                || plan["delegationOrigin"]["handoffAuthorizedTargetTip"]
+                    != plan["deliveryBinding"]["expectedTargetTip"])
+        {
+            return Ok(stop(
+                "handoff_confirmation_required",
+                "Approve the new handoff after the task repairs and verifies the result.",
             ));
         }
         if !session_execution_ended(&plan) || self.paused_or_unknown_write(&plan)? {

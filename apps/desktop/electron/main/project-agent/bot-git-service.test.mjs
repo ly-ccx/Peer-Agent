@@ -21,6 +21,23 @@ function fixture(t) {
     if (previous[index] === undefined) delete process.env[name];
     else process.env[name] = previous[index];
   }));
+  const commands = join(folder, 'commands');
+  if (process.platform !== 'win32') {
+    // The observation service clears inherited GIT_* variables. Isolate Git's
+    // system config at the executable boundary too (CI installs system LFS filters).
+    const bin = join(folder, 'bin');
+    mkdirSync(bin);
+    const binary = execFileSync('/usr/bin/env', ['which', 'git'], { encoding: 'utf8' }).trim();
+    const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1
+printf '%s\\t%s\\n' "$PWD" "$*" >> ${quote(commands)}
+exec ${quote(binary)} "$@"
+`, { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${bin}:${oldPath}`;
+    t.after(() => { process.env.PATH = oldPath; });
+  }
   const scheduler = createExecutionScheduler({ rootDir: join(folder, 'project-runtime') });
   t.after(() => scheduler.close());
   const service = createBotGitService({ resolveWorkspaceRoot: id => id === 'bot' ? root : null,
@@ -43,7 +60,7 @@ function fixture(t) {
     const base = commit();
     return { git, put, commit, base };
   }
-  return { folder, root, service, request, repository, scheduler };
+  return { folder, root, service, request, repository, scheduler, commands };
 }
 
 test('single repository reports local divergence, dirty counts and detached HEAD', async t => {
@@ -217,24 +234,12 @@ test('panel and pill share one observed worktree, with explicit refresh, TTL and
 });
 
 test('overlapping seven-worktree reads launch one status per canonical index', { skip: process.platform === 'win32' }, async t => {
-  const { folder, root, request, repository, service } = fixture(t);
+  const { root, request, repository, service, commands } = fixture(t);
   const parent = join(root, 'repo-0');
   const { git } = repository(parent);
   for (let i = 1; i < 7; i++) git('worktree', 'add', '-qb', `branch-${i}`, join(root, `repo-${i}`));
   writeFileSync(join(root, 'repo-2', 'tracked.txt'), 'staged on worktree two\n');
   execFileSync('git', ['add', 'tracked.txt'], { cwd: join(root, 'repo-2') });
-
-  const commands = join(folder, 'commands');
-  const bin = join(folder, 'bin');
-  mkdirSync(bin);
-  const binary = execFileSync('/usr/bin/env', ['which', 'git'], { encoding: 'utf8' }).trim();
-  writeFileSync(join(bin, 'git'), `#!/bin/sh
-printf '%s\\t%s\\n' "$PWD" "$*" >> "${commands}"
-exec "${binary}" "$@"
-`, { mode: 0o755 });
-  const oldPath = process.env.PATH;
-  process.env.PATH = `${bin}:${oldPath}`;
-  t.after(() => { process.env.PATH = oldPath; });
 
   const [pill, panel] = await Promise.all([
     service.overview(request),
@@ -251,4 +256,15 @@ exec "${binary}" "$@"
   const statusRuns = readFileSync(commands, 'utf8').split('\n').filter(row => row.includes('status --porcelain=v2'));
   assert.equal(statusRuns.length, 7);
   assert.equal(new Set(statusRuns.map(row => row.split('\t')[0])).size, 7);
+});
+
+test('configured filters remain unknown when the scan cannot confirm a clean worktree', async t => {
+  const { root, request, repository, service } = fixture(t);
+  const { git } = repository(root);
+  git('config', 'filter.fixture.clean', 'cat');
+  const [overview, panel] = await Promise.all([service.overview(request), service.readGitStatus(request)]);
+  assert.equal(panel.kind, 'status');
+  assert.equal(panel.filtersDisabled, true);
+  assert.deepEqual([panel.changedCount, panel.clean], [0, null]);
+  assert.deepEqual([overview.repos[0].changedCount, overview.repos[0].clean], [0, null]);
 });

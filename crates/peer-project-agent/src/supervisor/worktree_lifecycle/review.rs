@@ -33,7 +33,8 @@ impl SessionSupervisor {
             return None;
         }
         let handle = self.worktree_handle_from_plan(plan, true).ok()??;
-        self.worktrees.delivery_snapshot(&handle).ok()?
+        let repair_tip = plan["handoffRepair"]["targetTip"].as_str();
+        self.worktrees.delivery_snapshot(&handle, repair_tip).ok()?
     }
 
     pub(in crate::supervisor) fn finish_delivery_review(
@@ -126,6 +127,9 @@ impl SessionSupervisor {
             .into_iter()
             .next()?;
         let reference = row["evidenceRef"].as_str()?.to_owned();
+        if let Some(tip) = &snapshot.target_tip {
+            plan["deliveryBinding"]["expectedTargetTip"] = json!(tip);
+        }
         plan["deliveryReview"] = json!({
             "snapshot": snapshot, "diffArtifact": artifact, "diffEvidenceRef": reference,
             "verificationEvidenceRefs": refs, "recordedAt": at,

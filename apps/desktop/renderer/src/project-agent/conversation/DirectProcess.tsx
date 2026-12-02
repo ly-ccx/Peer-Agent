@@ -6,9 +6,9 @@ import { directActionTitle } from '../state/botDirectSteps';
 import '../styles/bot-direct-tools.css';
 
 const statusLabels = {
-  succeeded: ['✓', 'projectAgent.direct.succeeded'],
-  failed: ['✕', 'projectAgent.direct.failed'],
-  skipped: ['⊘', 'projectAgent.direct.skipped'],
+  succeeded: ['check', 'projectAgent.direct.succeeded'],
+  failed: ['close', 'projectAgent.direct.failed'],
+  skipped: ['minus', 'projectAgent.direct.skipped'],
 } as const;
 
 // Rows can unmount when virtualized or when another Bot is opened.
@@ -62,7 +62,7 @@ export function DirectProcess({ identity, steps, i18n, beforeToggle }: {
       {open ? steps.map(step => {
         const [icon, status] = statusLabels[step.status];
         return <li key={step.toolCallId} className="bot-direct-step" data-status={step.status}>
-          <span className="bot-direct-step-status" role="img" aria-label={i18n.t(status)} title={i18n.t(status)}>{icon}</span>
+          <span className="bot-direct-step-status" role="img" aria-label={i18n.t(status)} title={i18n.t(status)}><PeerIcon name={icon} size={12} /></span>
           <span className="bot-direct-step-label">{directActionTitle(step.action, i18n)}</span>
           {step.target ? <code className="bot-direct-step-target" title={step.target}>{step.target}</code> : null}
           {step.durationMs === undefined ? null : <span className="bot-direct-step-duration">{duration(step.durationMs, i18n)}</span>}
