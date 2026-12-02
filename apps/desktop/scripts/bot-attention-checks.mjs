@@ -99,8 +99,18 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   const { id: answeredId } = await waitForCommittedAnswer(other, 'attention-newer');
   await until(() => store.getPersistedConversationHistory(other.conversationId).messages.some(m => m.kind === 'agent_reply'
     && (m.replyTo || m.meta?.replyTo || []).includes(answeredId)), Boolean);
-  store.appendMessage(other.conversationId, { id: 'attention-deadline', kind: 'agent_reply', role: 'assistant',
-    content: '这项限时决定即将失效；过期后不能再提交旧选项。', question: { options: ['限时选择'], expiresAt: new Date(Date.now() + 1800).toISOString() } });
+  // The reply may be visible before the native turn commits its stop. The
+  // isolated writer must respect that fence and start the expiry after it clears.
+  await until(() => {
+    try {
+      store.appendMessage(other.conversationId, { id: 'attention-deadline', kind: 'agent_reply', role: 'assistant',
+        content: '这项限时决定即将失效；过期后不能再提交旧选项。', question: { options: ['限时选择'], expiresAt: new Date(Date.now() + 1800).toISOString() } });
+      return true;
+    } catch (error) {
+      if (error.message !== 'conversation_execution_busy') throw error;
+      return false;
+    }
+  }, Boolean);
   await signal();
   await panel.locator('[data-attention-id="card:question:reply:attention-deadline"]').waitFor();
   await until(() => panel.locator('.bot-attention-item').count(), n => n === 0);

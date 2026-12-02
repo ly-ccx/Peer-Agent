@@ -1101,7 +1101,7 @@ export interface BootstrapPreloadApi {
     createdAt?: string;
     answerTo?: string;
   }) => Promise<import('@peer-agent/protocol').ProjectAgentSubmitInputResult>;
-  readonly projectAgentReadConversation: (params: { workspaceId: string; matterId?: string; limit?: number; before?: string | null; latest?: boolean; kinds?: readonly string[]; presentationOnly?: boolean; processFor?: string; view?: import('@peer-agent/protocol').BotConversationReadView }) => Promise<import('@peer-agent/protocol').BotInputDeliveryRead & { ok: boolean; code?: string; cards?: readonly Record<string, unknown>[]; recovery?: import('@peer-agent/protocol').BotRecoveryStatus | null; recoveryAttention?: boolean; messages?: readonly Record<string, unknown>[]; nextCursor?: string | null; activeReplyQuestionId?: import('@peer-agent/protocol').BotDecisionSnapshot['activeReplyQuestionId']; processMessageId?: string | null; activity?: ProjectAgentActivity | null; familiarizeOffer?: { kind?: string; text?: string; action?: string } | null }>;
+  readonly projectAgentReadConversation: (params: import('@peer-agent/protocol').BotConversationWindowCondition & { workspaceId: string; matterId?: string; limit?: number; before?: string | null; latest?: boolean; kinds?: readonly string[]; presentationOnly?: boolean; processFor?: string; view?: import('@peer-agent/protocol').BotConversationReadView }) => Promise<import('@peer-agent/protocol').BotConversationWindowVersion & import('@peer-agent/protocol').BotInputDeliveryRead & { ok: boolean; code?: string; cards?: readonly Record<string, unknown>[]; recovery?: import('@peer-agent/protocol').BotRecoveryStatus | null; recoveryAttention?: boolean; messages?: readonly Record<string, unknown>[]; nextCursor?: string | null; activeReplyQuestionId?: import('@peer-agent/protocol').BotDecisionSnapshot['activeReplyQuestionId']; processMessageId?: string | null; activity?: ProjectAgentActivity | null; familiarizeOffer?: { kind?: string; text?: string; action?: string } | null }>;
   readonly projectAgentReadInputImage: (params: { workspaceId: string; blobDigest: string; mimeType: string }) => Promise<{ ok: true; dataUrl: string } | { ok: false; code?: string }>;
   readonly projectAgentReadEvidence: (params: ProjectAgentEvidenceReadRequest) => Promise<ProjectAgentEvidenceReadResult>;
   readonly projectAgentListSessions: (params?: { workspaceId?: string; includeMatterOwners?: boolean; status?: string; scope?: 'all' | 'active' | 'history'; category?: 'all' | 'settled' | 'canceled' | 'failed'; query?: string; cursor?: string; limit?: number }) => Promise<{ ok: boolean; code?: string; sessions?: readonly unknown[]; totalCount?: number; nextCursor?: string | null }>;
@@ -1116,7 +1116,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentSetUnknownOutcomePolicy: (params: { workspaceId: string; tier: 'ask' | 'bot_verified' }) => Promise<{ ok: boolean; code?: string; policy?: { tier: 'ask' | 'bot_verified'; policyId: string; revision: number; delegatedAt?: string; updatedAt: string } | null }>;
   readonly projectAgentResumeSession: (params: { sessionId: string; workspaceId: string; requestId: string }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
   readonly projectAgentVerifySession: (params: { sessionId: string; workspaceId: string; focus?: string }) => Promise<{ ok: boolean; code?: string; message?: string; sessionId?: string; result?: unknown }>;
-  readonly projectAgentListApprovals: (params?: { workspaceId?: string }) => Promise<{ ok: boolean; code?: string; approvals?: readonly unknown[] }>;
+  readonly projectAgentListApprovals: (params?: { workspaceId?: string; conversationId?: string; directTurn?: boolean }) => Promise<{ ok: boolean; code?: string; approvals?: readonly unknown[]; directCards?: readonly unknown[] }>;
   readonly projectAgentDecideApproval: (params: {
     workspaceId: string;
     approvalId: string;
@@ -1155,8 +1155,8 @@ export interface BootstrapPreloadApi {
   readonly projectAgentDiagnostics: (params: import('@peer-agent/protocol').ProjectDiagnosticsRequest) => Promise<import('@peer-agent/protocol').ProjectDiagnosticsResult>;
   readonly projectAgentRetry: (params: { workspaceId: string } & ({ turnId: string } | { delivery: true; matterId?: string })) => Promise<{ ok: boolean; code?: string }>;
   readonly projectAgentStopResponse: (params: ProjectAgentStopResponseRequest) => Promise<ProjectAgentStopResponseResult>;
-  readonly projectAgentReadGitStatus: (params: { workspaceId: string }) => Promise<import('../../project-agent/gitStatusTypes').WorkPanelGitStatus>;
-  readonly projectAgentGitOverview: (params: import('@peer-agent/protocol').BotGitWorkspaceRequest) => Promise<import('@peer-agent/protocol').BotGitOverview>;
+  readonly projectAgentReadGitStatus: (params: import('@peer-agent/protocol').BotGitOverviewRequest) => Promise<import('../../project-agent/gitStatusTypes').WorkPanelGitStatus>;
+  readonly projectAgentGitOverview: (params: import('@peer-agent/protocol').BotGitOverviewRequest) => Promise<import('@peer-agent/protocol').BotGitOverview>;
   readonly projectAgentGitBranches: (params: import('@peer-agent/protocol').BotGitRepositoryRequest) => Promise<import('@peer-agent/protocol').BotGitBranches>;
   readonly projectAgentGitSwitchBranch: (params: import('@peer-agent/protocol').BotGitSwitchRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
   readonly projectAgentGitCreateBranch: (params: import('@peer-agent/protocol').BotGitCreateRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;

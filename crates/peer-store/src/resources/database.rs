@@ -12,10 +12,12 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static SCHEMA: OnceLock<Value> = OnceLock::new();
+pub(super) const OWNED_SCHEMA_VERSION: i64 = 4;
+const OWNED_TABLE: &str = "resource_owners";
 fn schema() -> &'static Value {
     SCHEMA.get_or_init(|| {
         serde_json::from_str(include_str!(
@@ -39,7 +41,7 @@ fn cancel(cancelled: Option<&AtomicBool>) -> Result<(), ResourceError> {
 }
 pub(super) fn inspect_schema(c: &Connection, complete: bool) -> Result<u64, ResourceError> {
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=3).contains(&version) || (complete && version != 3) {
+    if !(0..=OWNED_SCHEMA_VERSION).contains(&version) || (complete && version < 3) {
         return Err(ResourceError::Schema);
     }
     let mut objects =
@@ -51,6 +53,9 @@ pub(super) fn inspect_schema(c: &Connection, complete: bool) -> Result<u64, Reso
         return Err(ResourceError::Limit);
     }
     for (kind, name) in &actual {
+        if version == OWNED_SCHEMA_VERSION && kind == "table" && name == OWNED_TABLE {
+            continue;
+        }
         let list = match kind.as_str() {
             "table" => &schema()["tables"],
             "index" => &schema()["indexes"],
@@ -68,7 +73,7 @@ pub(super) fn inspect_schema(c: &Connection, complete: bool) -> Result<u64, Reso
     for table in schema()["tables"].as_array().unwrap() {
         let name = table["name"].as_str().unwrap();
         if !actual.iter().any(|(kind, n)| kind == "table" && n == name) {
-            if complete || version == 3 {
+            if complete || version >= 3 {
                 return Err(ResourceError::Schema);
             }
             continue;
@@ -85,6 +90,23 @@ pub(super) fn inspect_schema(c: &Connection, complete: bool) -> Result<u64, Reso
                     || e["notnull"].as_i64() != Some(*nn)
                     || e["pk"].as_i64() != Some(*pk)
             })
+        {
+            return Err(ResourceError::Schema);
+        }
+    }
+    if version == OWNED_SCHEMA_VERSION {
+        let mut table = c.prepare("PRAGMA table_info(resource_owners)")?;
+        let columns: Vec<(String, String, i64, i64)> = table
+            .query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(5)?)))?
+            .collect::<Result<_, _>>()?;
+        if columns
+            .iter()
+            .map(|(name, ty, nn, pk)| (name.as_str(), ty.as_str(), *nn, *pk))
+            .ne([
+                ("id", "TEXT", 1, 1),
+                ("state", "TEXT", 1, 0),
+                ("value", "TEXT", 1, 0),
+            ])
         {
             return Err(ResourceError::Schema);
         }
@@ -121,14 +143,30 @@ fn missing_ledger_check(directory: &Path) -> Result<(), ResourceError> {
     Ok(())
 }
 impl ExecutionResourceStore {
+    pub fn open_or_initialize(home: &Path) -> Result<Self, ResourceError> {
+        let path = home.join("project-runtime/execution-resources.sqlite");
+        if path.try_exists().map_err(|_| ResourceError::Unavailable)? {
+            return Self::open_existing_writable(home);
+        }
+        Self::initialize_ledger(home, None, false)
+    }
+
     /// Explicit Host initialization. A lost ledger for format 7 or >=9 is never
     /// replaced with an empty one. Unknown/corrupt files and WALs are preserved.
     pub fn initialize(
         data_home: impl AsRef<Path>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self, ResourceError> {
+        Self::initialize_ledger(data_home.as_ref(), cancelled, true)
+    }
+
+    fn initialize_ledger(
+        data_home: &Path,
+        cancelled: Option<&AtomicBool>,
+        initialize_existing: bool,
+    ) -> Result<Self, ResourceError> {
         cancel(cancelled)?;
-        let directory = data_home.as_ref().join("project-runtime");
+        let directory = data_home.join("project-runtime");
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -140,11 +178,16 @@ impl ExecutionResourceStore {
             .create(&directory)
             .map_err(|_| ResourceError::Unavailable)?;
         let path = directory.join("execution-resources.sqlite");
-        if !path.exists() {
+        let created = if path.try_exists().map_err(|_| ResourceError::Unavailable)? {
+            false
+        } else {
             missing_ledger_check(&directory)?;
             cancel(cancelled)?;
             crate::platform::create_new_private_file(&path)
-                .map_err(|_| ResourceError::Unavailable)?;
+                .map_err(|_| ResourceError::Unavailable)?
+        };
+        if !created && !initialize_existing {
+            return Self::open_existing_writable(data_home);
         }
         let file = SqliteFile::existing(&path).map_err(mapped)?;
         let read = file
@@ -157,7 +200,6 @@ impl ExecutionResourceStore {
         let mut c = file
             .open(true, Duration::from_millis(100))
             .map_err(mapped)?;
-        inspect_schema(&c, false)?;
         c.pragma_update(None, "journal_mode", "WAL")?;
         c.pragma_update(None, "synchronous", "FULL")?;
         let transaction = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -176,7 +218,9 @@ impl ExecutionResourceStore {
                 1,
             ))?;
         }
-        transaction.pragma_update(None, "user_version", 3)?;
+        if inspect_schema(&transaction, false)? < 3 {
+            transaction.pragma_update(None, "user_version", 3)?;
+        }
         inspect_schema(&transaction, true)?;
         cancel(cancelled)?;
         transaction.commit()?;
@@ -198,7 +242,23 @@ impl ExecutionResourceStore {
         let c = file
             .open(false, Duration::from_millis(100))
             .map_err(mapped)?;
-        inspect_schema(&c, true)?;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let snapshot = c.unchecked_transaction()?;
+            let version = inspect_schema(&snapshot, false)?;
+            snapshot.commit()?;
+            if version >= 3 {
+                break;
+            }
+            // An initializer creates the file before it commits the first schema.
+            // Retry only that unversioned snapshot, keeping the same inode fenced.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if version != 0 || remaining.is_zero() {
+                return Err(ResourceError::Schema);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            file.check_current().map_err(mapped)?;
+        }
         Ok(Self {
             file,
             connection: c,
@@ -213,7 +273,6 @@ impl ExecutionResourceStore {
             .file
             .open(true, Duration::from_millis(100))
             .map_err(mapped)?;
-        inspect_schema(&c, true)?;
         existing.file.check_current().map_err(mapped)?;
         Ok(Self {
             file: existing.file,

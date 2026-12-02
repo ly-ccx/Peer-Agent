@@ -66,11 +66,20 @@ pub struct TurnExecutionState {
     pub wake_reports: Arc<HashMap<String, crate::WorkSessionReport>>,
     pub published_interactive_refs: Vec<String>,
     pub activated_packs: Vec<String>,
+    pub(crate) mounted_tools: Vec<MountedTool>,
+    pub(crate) requested_mounted_tools: Vec<String>,
     pub memory_learned: Vec<String>,
     pub memory_used: Vec<String>,
     pub holds_lease: bool,
     pub(crate) matter: crate::matter::tools::TurnMatterAuthorization,
     pub(crate) matter_changes: Vec<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MountedTool {
+    pub alias: String,
+    pub description: String,
+    pub fits: bool,
 }
 
 pub(crate) struct CapFailure {
@@ -889,6 +898,18 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                 }),
             ),
             Self::manifest(
+                "activate_mounted_tools",
+                "local.delegation.activate_mounted_tools",
+                "Find admitted Skill and MCP tool aliases by keyword or request up to three aliases in the next model request. Activation does not grant permission.",
+                json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{
+                        "query":{"type":"string","maxLength":120},
+                        "aliases":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string"}}
+                    }
+                }),
+            ),
+            Self::manifest(
                 ACTIVATE_SKILL_PACK_TOOL,
                 ACTIVATE_SKILL_PACK_CAPABILITY,
                 "Activate one or more on-demand Project Agent capability packs to unlock their tools and receive their usage guide.",
@@ -963,7 +984,7 @@ impl PreparedEffect for PreparedProjectEffect {
     }
 
     fn permission(&self) -> ProviderPermission {
-        ProviderPermission::Read
+        ProviderPermission::ProjectControl
     }
 
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
@@ -3582,6 +3603,49 @@ fn execute_project_capability(
                     "action": action,
                 }))
             }
+        }
+        "local.delegation.activate_mounted_tools" => {
+            if let Some(aliases) = args["aliases"].as_array() {
+                if !(1..=3).contains(&aliases.len()) {
+                    return Err(ProjectError::code("invalid_input").into());
+                }
+                let names: Vec<_> = aliases
+                    .iter()
+                    .map(|alias| {
+                        let alias = alias
+                            .as_str()
+                            .ok_or_else(|| ProjectError::code("invalid_input"))?;
+                        let mounted = state
+                            .mounted_tools
+                            .iter()
+                            .find(|tool| tool.alias == alias)
+                            .ok_or_else(|| ProjectError::code("tool_not_mounted"))?;
+                        if !mounted.fits {
+                            return Err(ProjectError::code("project_tool_definition_capacity"));
+                        }
+                        Ok(alias.to_owned())
+                    })
+                    .collect::<Result<_, _>>()?;
+                state.requested_mounted_tools = names;
+            }
+            let query = args["query"].as_str().unwrap_or_default().to_lowercase();
+            if query.chars().count() > 120 {
+                return Err(ProjectError::code("invalid_input").into());
+            }
+            let matches: Vec<_> = state
+                .mounted_tools
+                .iter()
+                .filter(|tool| {
+                    tool.alias.to_lowercase().contains(&query)
+                        || tool.description.to_lowercase().contains(&query)
+                })
+                .take(30)
+                .map(|tool| json!({"alias":tool.alias,"description":tool.description,"fits":tool.fits}))
+                .collect();
+            Ok(
+                json!({"ok":true,"matches":matches,"requestedAliases":state.requested_mounted_tools,
+                "note":"Use only aliases whose complete definitions are included in the next request."}),
+            )
         }
         cap if cap == ACTIVATE_SKILL_PACK_CAPABILITY => {
             let raw_packs = args["packs"]

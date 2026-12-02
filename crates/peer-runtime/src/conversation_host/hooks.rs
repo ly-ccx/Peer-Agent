@@ -34,6 +34,13 @@ impl Host<'_> {
         dispatch: &str,
         result: Option<&Value>,
     ) -> Hooks {
+        if self
+            .delegated_contract
+            .as_ref()
+            .is_some_and(|contract| contract.read_only)
+        {
+            return Hooks::default();
+        }
         let config = self.hooks.clone();
         let mut output = Hooks::default();
         for hook in config.rules(phase) {
@@ -112,6 +119,7 @@ impl Host<'_> {
             rule_digest: &rule_digest,
             access_revision,
         };
+        owner.host.claim_hook_resources(call.call)?;
         owner.persist(None)?;
         let result = run_hook(hook, phase, &workspace, &input, &cancel, &mut owner).await;
         let observed = match result {
@@ -197,6 +205,7 @@ impl HookProcessOwner for RuleHost<'_, '_> {
             return Err(HostError("CANCELLED"));
         }
         self.host.source_current()?;
+        self.host.admit_tool_resources(&self.process.tool_call_id)?;
         if self.host.access.snapshot()?.1 != self.access_revision {
             return Err(HostError("permission_policy_changed"));
         }

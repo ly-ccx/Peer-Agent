@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createConversationPager } from './conversationPager.ts';
+import { conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
 
 test('unchanged refresh retains historical message identity but publishes a changed source status', async () => {
   let raw = { id: 'reply', role: 'assistant', kind: 'agent_reply', content: 'actual reply', createdAt: '2026-01-01',
@@ -213,4 +213,104 @@ test('a failed refresh retains the last published pending input and its canonica
   await pager.refresh();
   assert.deepEqual(snapshots[1]!.pendingInputs, []);
   assert.equal(snapshots[1]!.messages[0]?.id, 'input-question');
+});
+
+test('conditional tail keeps the same rows on unchanged and applies a multi-page delta at its original base', async () => {
+  const at = '2026-12-02T08:00:00.000Z';
+  const reply = (id: string) => ({ id, role: 'assistant', kind: 'agent_reply', content: id, createdAt: at });
+  const requests: unknown[] = [];
+  const published: Parameters<Parameters<typeof createConversationPager>[0]['publish']>[0][] = [];
+  const responses = [
+    { ok: true, sourceVersion: 'v1', messages: [reply('tail')], nextCursor: 'tail' },
+    { ok: true, status: 'unchanged', sourceVersion: 'v1', pendingInputs: [] },
+    { ok: true, status: 'delta', sourceVersion: 'v2', baseSourceVersion: 'v1', hasMore: true, nextCursor: 'v2.74', messages: [reply('append-1')] },
+    { ok: true, status: 'delta', sourceVersion: 'v2', baseSourceVersion: 'v1', hasMore: false, nextCursor: null, messages: [reply('append-2')] },
+    { ok: false, code: 'BACKGROUND_VERSION_CHANGED', availability: 'version_changed' },
+    { ok: true, status: 'refresh', sourceVersion: 'v3', messages: [reply('rewritten')] },
+  ] as const;
+  let offset = 0;
+  const pager = createConversationPager({
+    read: async params => {
+      requests.push(params);
+      return responses[offset++]!;
+    },
+    publish: value => published.push(value),
+  });
+  await pager.refresh();
+  await pager.refresh();
+  assert.strictEqual(published[1]!.messages, published[0]!.messages);
+  assert.equal(published[1]!.unchanged, true);
+  assert.deepEqual(published[1]!.pendingInputs, []);
+  await pager.refresh();
+  assert.deepEqual(requests.slice(1), [
+    { latest: true, limit: 50, sourceVersion: 'v1' },
+    { latest: true, limit: 50, sourceVersion: 'v1' },
+    { latest: true, limit: 50, sourceVersion: 'v1', deltaCursor: 'v2.74' },
+  ]);
+  assert.equal(published.length, 3);
+  assert.deepEqual(published[2]!.messages.map(message => message.id), ['tail', 'append-1', 'append-2']);
+  assert.strictEqual(published[2]!.messages[0], published[0]!.messages[0]);
+  assert.equal(pager.windowFor()?.latest.nextCursor, 'tail');
+  await assert.rejects(pager.refresh(), /BACKGROUND_VERSION_CHANGED/);
+  assert.equal(pager.windowFor()?.latest.sourceVersion, 'v2');
+  await pager.refresh();
+  assert.deepEqual(published.at(-1)?.messages.map(message => message.id), ['rewritten']);
+  assert.equal(pager.windowFor()?.latest.sourceVersion, 'v3');
+});
+
+test('a delta for another base and a conditional response after disposal are discarded', async () => {
+  let finish: (() => void) | undefined;
+  const messages = [{ id: 'original', role: 'user', content: 'old' }];
+  let calls = 0, commits = 0;
+  const pager = createConversationPager({
+    read: async () => {
+      if (++calls === 1) return { ok: true, messages, sourceVersion: 'v1' };
+      if (calls === 2) return { ok: true, status: 'delta', sourceVersion: 'v2', baseSourceVersion: 'foreign', messages };
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { ok: true, status: 'unchanged', sourceVersion: 'v1' };
+    },
+    publish: () => { commits++; },
+  });
+  await pager.refresh();
+  await assert.rejects(pager.refresh(), /delta did not match/);
+  const pending = pager.refresh();
+  await Promise.resolve();
+  pager.stop();
+  finish?.();
+  await pending;
+  assert.equal(commits, 1);
+});
+
+test('an append-only conditional fallback preserves an anchor more than five pages back until Core reports a rewrite', async () => {
+  const rows = (start: number, count: number) => Array.from({ length: count }, (_, offset) => {
+    const id = `m-${start + offset}`;
+    return { id, role: 'assistant', kind: 'agent_reply', content: id, createdAt: '2026-12-02T08:00:00.000Z' };
+  });
+  const anchor = conversationDisplaySnapshot({ ok: true, messages: rows(50, 50), nextCursor: 'm-50', sourceVersion: 'anchor' });
+  const latest = conversationDisplaySnapshot({ ok: true, messages: rows(350, 50), nextCursor: 'm-350', sourceVersion: 'v1' });
+  const requests: unknown[] = [];
+  const published: Parameters<Parameters<typeof createConversationPager>[0]['publish']>[0][] = [];
+  const responses = [
+    { ok: true, messages: rows(351, 50), nextCursor: 'm-351', sourceVersion: 'v2' },
+    // The public tail can be identical even when older canonical history was rewritten.
+    { ok: true, status: 'refresh', messages: rows(351, 50), nextCursor: 'm-351', sourceVersion: 'v3' },
+  ] as const;
+  const pager = createConversationPager({ seed: { anchor, latest }, read: async request => {
+    requests.push(request);
+    return responses[requests.length - 1]!;
+  }, publish: value => published.push(value) });
+
+  await pager.refresh();
+  assert.strictEqual(published[0]!.messages, anchor.messages);
+  assert.equal(published[0]!.detached, true);
+  assert.equal(published[0]!.historyReplaced, undefined);
+  assert.equal(pager.windowFor('m-75')?.anchor?.nextCursor, 'm-50');
+  assert.equal(pager.latestMessageId(), 'm-400');
+  assert.deepEqual(requests, [{ latest: true, limit: 50, sourceVersion: 'v1' }]);
+
+  await pager.refresh();
+  assert.equal(published[1]!.detached, false);
+  assert.equal(published[1]!.historyReplaced, true);
+  assert.equal(pager.windowFor('m-75')?.anchor, undefined);
+  assert.equal(published[1]!.messages[0]?.id, 'm-351');
 });

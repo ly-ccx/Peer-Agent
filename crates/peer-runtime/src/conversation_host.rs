@@ -10,7 +10,7 @@ use crate::{
         ModelContinuation, ModelError, ModelObservation, ModelToolCall, ModelTurn, NativeModel,
         PreparedRequest,
     },
-    providers::{ProviderRegistry, RuntimeMode, RuntimeProjection},
+    providers::{CapabilityProvider, ProviderRegistry, RuntimeMode, RuntimeProjection},
     session_host::{LocalPermissionDecision, PermissionInput},
     system_context::{
         ConversationContext, assemble_conversation_context,
@@ -43,6 +43,8 @@ use std::{
     time::Duration,
 };
 mod background_shell;
+mod direct_reissue;
+mod direct_turn;
 mod effect;
 mod explorer;
 mod foreground_shell;
@@ -52,6 +54,11 @@ mod hooks;
 mod permission;
 mod readonly_worker;
 mod recovery;
+mod resource_claims;
+pub use direct_reissue::DirectTurnRecovery;
+pub use direct_turn::{
+    DirectProjectionGuard, DirectToolResult, DirectTurnOptions, DirectTurnToolExecutor,
+};
 mod runner;
 mod tool;
 mod user_input;
@@ -210,7 +217,15 @@ impl ConversationAccess {
             None => format!("ordinary:{stream_id}:{revision}"),
         })
     }
-    /// Whether this is the access of a session delegated by a project Bot.
+    fn bot_principal(&self) -> Result<Option<BotPolicySource>, HostError> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| HostError("permission_unavailable"))?
+            .bot
+            .clone())
+    }
+    /// Whether the conversation follows a project Bot’s live policy.
     pub(super) fn follows_bot(&self) -> bool {
         self.0.lock().is_ok_and(|state| state.bot.is_some())
     }
@@ -461,6 +476,7 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    delegated_write_scope: Option<crate::providers::WriteScope>,
     parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +484,7 @@ pub(crate) enum ExecutionSurface {
     Headless,
     DelegatedWork,
     DelegatedVerification,
+    DirectTurn,
     Observed,
     Interactive,
 }
@@ -498,6 +515,7 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            delegated_write_scope: None,
             parent_notice: None,
         }
     }
@@ -509,6 +527,21 @@ impl NativeConversationRuntime {
         self.delegated_contract = Some(contract);
         self
     }
+    /// The calling supervisor supplies the execution root only after checking
+    /// the durable binding and current workspace authorization.
+    pub fn with_verified_delivery_scope(
+        mut self,
+        execution_root: &Path,
+        task: &str,
+    ) -> Result<Self, HostError> {
+        self.delegated_write_scope = Some(crate::providers::WriteScope::open(
+            &self.home,
+            execution_root,
+            task,
+        )?);
+        Ok(self)
+    }
+
     pub fn with_parent_notice_handler(
         mut self,
         notify: impl Fn(
@@ -527,7 +560,13 @@ impl NativeConversationRuntime {
         mut self,
         gate: impl Fn() -> Result<(), HostError> + Send + Sync + 'static,
     ) -> Self {
-        self.delegated_action_gate = Some(Arc::new(gate));
+        let previous = self.delegated_action_gate.take();
+        self.delegated_action_gate = Some(Arc::new(move || {
+            if let Some(previous) = &previous {
+                previous()?;
+            }
+            gate()
+        }));
         self
     }
 
@@ -785,7 +824,7 @@ impl NativeConversationRuntime {
             workspace,
             mode,
             effort: effort.into(),
-            model,
+            model: Some(model),
             permission: Some(&mut deny_permission),
             output: None,
             access: self.access.clone(),
@@ -834,6 +873,14 @@ impl NativeConversationRuntime {
             context_attachments: Vec::new(),
             context_extensions: Vec::new(),
             automation_policy: None,
+            claims: Default::default(),
+            direct_result: None,
+            project_lease: None,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
         let result = async {
             host.source_current()?;
@@ -890,6 +937,7 @@ impl NativeConversationRuntime {
             ExecutionSurface::Headless,
             Vec::new(),
             Vec::new(),
+            None,
         )
         .await
     }
@@ -910,6 +958,7 @@ impl NativeConversationRuntime {
             ExecutionSurface::DelegatedWork,
             Vec::new(),
             Vec::new(),
+            None,
         )
         .await
     }
@@ -936,6 +985,7 @@ impl NativeConversationRuntime {
             ExecutionSurface::DelegatedWork,
             extra_providers,
             context_extensions,
+            None,
         )
         .await
     }
@@ -957,6 +1007,7 @@ impl NativeConversationRuntime {
             ExecutionSurface::DelegatedVerification,
             Vec::new(),
             Vec::new(),
+            None,
         )
         .await
     }
@@ -981,6 +1032,7 @@ impl NativeConversationRuntime {
             ExecutionSurface::DelegatedVerification,
             extra_providers,
             context_extensions,
+            None,
         )
         .await
     }
@@ -1002,6 +1054,7 @@ impl NativeConversationRuntime {
             ExecutionSurface::Observed,
             Vec::new(),
             Vec::new(),
+            None,
         )
         .await
     }
@@ -1022,9 +1075,36 @@ impl NativeConversationRuntime {
             ExecutionSurface::Interactive,
             Vec::new(),
             Vec::new(),
+            None,
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_leased_worker<'a>(
+        &self,
+        options: &ConversationOptions<'_>,
+        model: &'a NativeModel,
+        permission: &'a mut dyn PermissionInput,
+        output: Option<&'a mut dyn ConversationOutput>,
+        cancel: &CancellationToken,
+        extra_providers: Vec<Box<dyn crate::providers::CapabilityProvider>>,
+        context_extensions: Vec<Value>,
+        holds_lease: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> Result<ConversationOutcome, HostError> {
+        self.execute_owned(
+            options,
+            model,
+            permission,
+            output,
+            cancel,
+            ExecutionSurface::DelegatedWork,
+            extra_providers,
+            context_extensions,
+            Some(holds_lease),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_owned<'a>(
         &self,
@@ -1036,6 +1116,7 @@ impl NativeConversationRuntime {
         surface: ExecutionSurface,
         mut extra_providers: Vec<Box<dyn crate::providers::CapabilityProvider>>,
         context_extensions: Vec<Value>,
+        project_lease: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<ConversationOutcome, HostError> {
         let headless = matches!(surface, ExecutionSurface::Headless);
         let delegated = matches!(surface, ExecutionSurface::DelegatedWork);
@@ -1069,6 +1150,10 @@ impl NativeConversationRuntime {
         if !workspace.is_dir() || workspace.to_str().is_none() {
             return Err(HostError("invalid_workspace"));
         }
+        let scope = self.delegated_write_scope.as_ref().filter(|_| delegated);
+        if let Some(scope) = scope {
+            scope.check_workspace(&workspace)?;
+        }
         let at = now();
         let mut user_message = user_input::message(
             &workspace,
@@ -1097,6 +1182,16 @@ impl NativeConversationRuntime {
             return Err(HostError("CANCELLED"));
         }
         let hooks = Arc::new(peer_store::HookConfig::observe(&self.home, &workspace)?);
+        if scope.is_some()
+            && [
+                peer_store::HookPhase::PreToolUse,
+                peer_store::HookPhase::PostToolUse,
+            ]
+            .into_iter()
+            .any(|phase| !hooks.rules(phase).is_empty())
+        {
+            return Err(HostError("unconfined_hooks_require_separate_authority"));
+        }
         let skills = Arc::new(peer_store::SkillCatalog::observe_with_overrides(
             &self.home,
             &workspace,
@@ -1172,11 +1267,13 @@ impl NativeConversationRuntime {
         {
             return Err(HostError("out_of_scope"));
         }
-        if store
-            .read_conversation_execution(&conversation)?
-            .is_some_and(|r| !r.permits_new_run())
-        {
-            return Err(HostError("conversation_execution_busy"));
+        if let Some(previous) = store.read_conversation_execution(&conversation)? {
+            if !previous.permits_new_run() {
+                return Err(HostError("conversation_execution_busy"));
+            }
+            if delegated {
+                resource_claims::reconcile_stopped_claims(&self.home, &conversation)?;
+            }
         }
         if selected
             .as_ref()
@@ -1204,6 +1301,9 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if let Some(scope) = scope {
+            providers.confine_writes(scope.clone());
+        }
         providers.add_ordinary_tools(options.mode, interactive_user_input);
         if matches!(options.mode, RuntimeMode::Chat | RuntimeMode::Goal)
             && surface != ExecutionSurface::DelegatedVerification
@@ -1338,7 +1438,7 @@ impl NativeConversationRuntime {
             workspace,
             mode: options.mode,
             effort: options.effort.into(),
-            model,
+            model: Some(model),
             permission: Some(permission),
             output,
             access: self.access.clone(),
@@ -1397,9 +1497,19 @@ impl NativeConversationRuntime {
             context_attachments: Vec::new(),
             context_extensions,
             automation_policy: None,
+            claims: Default::default(),
+            direct_result: None,
+            project_lease,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
         let mut runner_stop = None;
         let result = async {
+            host.reserve_worker_checkout()?;
+            host.admit_worker_checkout()?;
             host.append(&user_message)?;
             drop(user_message);
             host.publish(ConversationEvent::Started {
@@ -1808,7 +1918,7 @@ impl NativeConversationRuntime {
             workspace,
             mode: options.mode,
             effort: options.effort.into(),
-            model,
+            model: Some(model),
             permission: Some(permission),
             output,
             access: self.access.clone(),
@@ -1861,6 +1971,14 @@ impl NativeConversationRuntime {
             context_attachments: options.context_attachments.to_vec(),
             context_extensions: options.context_extensions.to_vec(),
             automation_policy: options.automation_policy.cloned(),
+            claims: Default::default(),
+            direct_result: None,
+            project_lease: None,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
 
         let mut explorer_error = None;
@@ -2125,7 +2243,7 @@ impl NativeConversationRuntime {
             workspace,
             mode: RuntimeMode::Goal,
             effort: options.effort.into(),
-            model,
+            model: Some(model),
             permission: Some(permission),
             output,
             access: self.access.clone(),
@@ -2174,6 +2292,14 @@ impl NativeConversationRuntime {
             context_attachments: Vec::new(),
             context_extensions: Vec::new(),
             automation_policy: None,
+            claims: Default::default(),
+            direct_result: None,
+            project_lease: None,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
 
         let admission = goal_store.begin_ordinary_runner_with_resume(
@@ -2318,7 +2444,7 @@ struct Host<'a> {
     workspace: PathBuf,
     mode: RuntimeMode,
     effort: String,
-    model: &'a NativeModel,
+    model: Option<&'a NativeModel>,
     permission: Option<&'a mut dyn PermissionInput>,
     output: Option<&'a mut dyn ConversationOutput>,
     access: ConversationAccess,
@@ -2367,6 +2493,14 @@ struct Host<'a> {
     context_attachments: Vec<Value>,
     context_extensions: Vec<Value>,
     automation_policy: Option<AutomationPermissionPolicy>,
+    claims: resource_claims::Claims,
+    direct_result: Option<DirectToolResult>,
+    project_lease: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    direct_call_id: Option<String>,
+    direct_admitted_at: Option<std::time::Instant>,
+    direct_writes_closed: bool,
+    direct_reissue: Option<DirectTurnRecovery>,
+    direct_remote: bool,
 }
 struct PreparedAssistant {
     message_id: String,
@@ -2501,7 +2635,14 @@ impl Host<'_> {
         }
         Ok(())
     }
+    fn cognition_model(&self) -> Result<&NativeModel, HostError> {
+        self.model
+            .ok_or(HostError("conversation_cognition_unavailable"))
+    }
     fn authority(&self) -> Result<(), HostError> {
+        if self.project_lease.is_some_and(|lease| !lease()) {
+            return Err(HostError("project_host_lease_changed"));
+        }
         if self.owned.is_cancelled() || self.external.is_cancelled() {
             return Err(HostError("CANCELLED"));
         }
@@ -2569,13 +2710,18 @@ impl Host<'_> {
     }
     fn append(&mut self, message: &Value) -> Result<(), HostError> {
         self.source_current()?;
-        let tagged = self.worker.as_ref().map(|worker| {
+        let mut tagged = self.worker.as_ref().map(|worker| {
             let mut message = message.clone();
             message["kind"] = json!("agent_activity");
             message[worker.lease.tag()] = json!(worker.lease.id());
             message["nativeGoalPlanId"] = json!(worker.lease.plan_id());
             message
         });
+        if self.surface == ExecutionSurface::DirectTurn {
+            let direct = tagged.get_or_insert_with(|| message.clone());
+            direct["kind"] = json!("direct_tool_step");
+            direct["turnId"] = json!(self.identity.stream_id);
+        }
         self.expected = self
             .store
             .commit_message(
@@ -2670,6 +2816,7 @@ impl Host<'_> {
             Ok(lifetime)
         })();
         stopped?;
+        self.release_worker_checkout()?;
         let lifetime = billing?;
         self.live
             .forget_ended(&self.identity)
@@ -2708,8 +2855,8 @@ impl CognitionHost for Host<'_> {
                 .workspace
                 .to_str()
                 .ok_or(HostError("invalid_workspace"))?;
-            let provider = self.model.provider();
-            let model = self.model.model_id();
+            let provider = self.cognition_model()?.provider();
+            let model = self.cognition_model()?.model_id();
             let conversation = &self.identity.conversation_id;
             let at = now();
             return match &worker.lease {
@@ -2741,8 +2888,8 @@ impl CognitionHost for Host<'_> {
             .workspace
             .to_str()
             .ok_or(HostError("invalid_workspace"))?;
-        let provider = self.model.provider();
-        let model = self.model.model_id();
+        let provider = self.cognition_model()?.provider();
+        let model = self.cognition_model()?.model_id();
         let at = now();
         match self.surface {
             ExecutionSurface::DelegatedWork => {
@@ -2786,6 +2933,9 @@ impl CognitionHost for Host<'_> {
             ExecutionSurface::Headless
             | ExecutionSurface::Observed
             | ExecutionSurface::Interactive => {}
+            ExecutionSurface::DirectTurn => {
+                return Err(HostError("conversation_cognition_unavailable"));
+            }
         }
         let registry_path = std::path::absolute(self.home.join("mcp-registry.json"))
             .map_err(|_| HostError("invalid_data_home"))?;
@@ -3076,7 +3226,9 @@ impl crate::turn_loop::TurnHost for Host<'_> {
             .ok_or(HostError("native_pipeline_unavailable"))?;
         let mut usage = std::mem::take(&mut self.usage);
         let home = self.home.clone();
-        let model = self.model;
+        let model = self
+            .model
+            .ok_or(HostError("conversation_cognition_unavailable"))?;
         let tools = match &self.worker {
             Some(worker) if worker.format_repair => json!([]),
             Some(worker) => worker.projection.definitions(),

@@ -48,11 +48,33 @@ impl UnpreparedRejection<'_> {
 impl Host<'_> {
     pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
         self.check_delegated_action_gate()?;
+        self.admit_worker_checkout()?;
         self.source_current()?;
         if let Some(worker) = &mut self.worker {
             worker.admit_tool()?;
         }
         self.reap_background_shells(true).await?;
+        if self.surface == ExecutionSurface::DirectTurn
+            && matches!(
+                call.name.as_str(),
+                "escalate_worker_question" | "message_session" | "cancel_session"
+            )
+            && crate::parent_coordination::coordination_payload_sensitive(&call.arguments)
+        {
+            let capability = self
+                .projection
+                .capability(&call.name)
+                .unwrap_or("local.unprojected")
+                .to_owned();
+            return self
+                .deny_unprepared_tool(
+                    &call.name,
+                    &capability,
+                    json!({}),
+                    UnpreparedRejection::new(crate::parent_coordination::SENSITIVE),
+                )
+                .await;
+        }
         let raw_args_for_automation = (self.worker.is_none() && self.automation_policy.is_some())
             .then(|| call.arguments.clone());
         let projection = self
@@ -209,6 +231,20 @@ impl Host<'_> {
                     )
                     .await;
             }
+            Err(error) if self.surface == ExecutionSurface::DirectTurn => {
+                let capability = projection
+                    .capability(&call.name)
+                    .unwrap_or("local.unprojected")
+                    .to_owned();
+                return self
+                    .deny_unprepared_tool(
+                        &call.name,
+                        &capability,
+                        json!({}),
+                        UnpreparedRejection::new(error.error.0),
+                    )
+                    .await;
+            }
             Err(error) => return Err(error.error),
         };
         let capability = projection
@@ -216,10 +252,42 @@ impl Host<'_> {
             .ok_or(HostError("tool_not_projected"))?
             .to_owned();
         let args = effect.args().clone();
-        let scopes = effect.scopes()?;
+        let scopes = self.governed_effect_scopes(effect.as_ref())?;
+        if let Some(reissue) = &self.direct_reissue {
+            reissue.verify_intent(
+                self.direct_call_id.as_deref().unwrap_or(""),
+                &capability,
+                &args,
+                &scopes,
+                self.tool_admission()?,
+            )?;
+            if self.direct_remote
+                || !self
+                    .hooks
+                    .rules(peer_store::HookPhase::PreToolUse)
+                    .is_empty()
+            {
+                return Err(HostError("project_reissue_scope_changed"));
+            }
+        }
         let evidence = effect.evidence();
         let kind = effect.output_kind();
         let permission = effect.permission();
+        if self.direct_writes_closed
+            && matches!(
+                permission,
+                ProviderPermission::FileWrite | ProviderPermission::Shell | ProviderPermission::Mcp
+            )
+        {
+            return self
+                .deny_unprepared_tool(
+                    &call.name,
+                    &capability,
+                    json!({}),
+                    UnpreparedRejection::new("project_handoff_write_admission_closed"),
+                )
+                .await;
+        }
         let is_user_input = permission == ProviderPermission::UserInput;
         let input_unavailable = is_user_input && !self.interactive_user_input;
         let goal_intake = self.observe_goal_intake(permission).await?;
@@ -229,7 +297,7 @@ impl Host<'_> {
         } else {
             effect.read_scope()?
         }
-        .map(Path::to_owned);
+        .map(|path| (path.to_owned(), effect.read_path_unavailable()));
         let (call_id, dispatch, message_id) = self
             .prepare_tool_intent(
                 &call.name,
@@ -240,11 +308,15 @@ impl Host<'_> {
             .await?;
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_prepared");
+        let write_scope = effect.write_scope_facts();
         let operation = permission::PermissionCall {
             call: &call_id,
             capability: &capability,
             args: &args,
             tool: &call.name,
+            write_scope: write_scope.as_ref(),
+            requires_process_approval: effect.requires_process_approval(),
+            resource_scopes: &scopes,
         };
         let mut hook =
             if is_user_input || self.worker.is_some() || goal_intake.denial(&self.home).is_some() {
@@ -305,15 +377,10 @@ impl Host<'_> {
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_grant");
         let (outcome, interrupted, background) = if grant.facts["granted"] == true {
-            if let Err(error) = self.check_delegated_action_gate() {
-                (EffectOutcome::not_dispatched(error.0), Some(error), false)
-            } else {
-                let receipt =
-                    self.store
-                        .dispatch_conversation_tool(&mut self.run, &call_id, &now(), None)?;
-                self.publication(receipt)?;
-                self.launch(effect, &mut grant, &dispatch).await?
-            }
+            self.dispatch_tool(effect, &mut grant, &dispatch, &scopes)
+                .await?
+        } else if let Some(error) = grant.read_path_error {
+            (EffectOutcome::not_dispatched(error.0), None, false)
         } else {
             (
                 EffectOutcome {
@@ -389,7 +456,7 @@ impl Host<'_> {
             None
         };
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",call.name,outcome.status),"artifactRefs":outcome.artifacts}});
-        if let Some(extra) = evidence {
+        if let Some(extra) = evidence.filter(|_| grant.read_path_error.is_none()) {
             result["evidence"]
                 .as_object_mut()
                 .ok_or(HostError("evidence_invalid"))?
@@ -402,11 +469,16 @@ impl Host<'_> {
             result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["status"] = json!(outcome.status);
         }
-        if is_user_input {
+        if is_user_input || grant.admission.is_some() {
             result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         }
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+        }
+        if let Some(error) = grant.read_path_error {
+            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
+            result["evidence"]["summary"] =
+                json!(format!("{}: not dispatched ({})", call.name, error.0));
         }
         if !grant.additional.is_empty() {
             result["evidence"]["readScopeDecisions"] = json!(grant.additional);
@@ -525,6 +597,7 @@ impl Host<'_> {
         };
         if background {
             self.acknowledge_background_start(&call_id)?;
+            self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), true);
             self.publish(settled).await?;
             if let Some(error) = hook_interrupted.or(grant.terminal) {
                 return Err(error);
@@ -541,6 +614,8 @@ impl Host<'_> {
             self.owned.cancel();
             return Err(error);
         }
+        self.settle_tool_claim_after_effect(&call_id)?;
+        self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), false);
         if let (Some(worker), Some(observation)) = (&mut self.worker, observation) {
             worker.observe(observation);
         }
@@ -690,7 +765,10 @@ impl Host<'_> {
     ) -> Result<(String, String, String), HostError> {
         let args_digest = peer_protocol::approval_args_digest(args)
             .map_err(|_| HostError("permission_arguments_invalid"))?;
-        let call_id = format!("call-{}", uuid::Uuid::new_v4());
+        let call_id = self
+            .direct_call_id
+            .take()
+            .unwrap_or_else(|| format!("call-{}", uuid::Uuid::new_v4()));
         let dispatch = format!("dispatch-{}", uuid::Uuid::new_v4());
         let started_at_ms = crate::capability::milliseconds(&now()).unwrap_or(0);
         let prepared_mode = self.worker.is_none() && self.prepared_assistant.is_some();
@@ -731,7 +809,7 @@ impl Host<'_> {
                 )?
                 .snapshot;
         } else {
-            self.append(&json!({
+            let mut message = json!({
                 "id": message_id,
                 "role": "assistant",
                 "content": "",
@@ -739,8 +817,13 @@ impl Host<'_> {
                 "streamId": self.identity.stream_id,
                 "segments": [{"type": "tool-call", "tool": tool_name, "toolCallId": call_id, "args": args}],
                 "permissionGrants": [],
-            }))?;
+            });
+            if self.direct_reissue.is_some() {
+                message["directReissued"] = json!(true);
+            }
+            self.append(&message)?;
         }
+        let admission = self.tool_admission()?;
         let receipt = self.store.prepare_conversation_tool(
             &mut self.run,
             &ConversationPendingTool {
@@ -751,6 +834,7 @@ impl Host<'_> {
                 args_digest,
                 phase: ConversationDispatchPhase::Prepared,
                 declared_scopes,
+                admission,
                 native_process: None,
             },
             &now(),
@@ -764,6 +848,20 @@ impl Host<'_> {
         })
         .await?;
         Ok((call_id, dispatch, message_id))
+    }
+
+    pub(super) async fn reject_direct_tool(
+        &mut self,
+        tool: &str,
+        code: &'static str,
+    ) -> Result<ToolStep, HostError> {
+        let capability = self
+            .projection
+            .capability(tool)
+            .unwrap_or("local.unprojected")
+            .to_owned();
+        self.deny_unprepared_tool(tool, &capability, json!({}), UnpreparedRejection::new(code))
+            .await
     }
 
     async fn deny_unprepared_tool(
@@ -844,6 +942,7 @@ impl Host<'_> {
             self.owned.cancel();
             return Err(error);
         }
+        self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), false);
         self.publish(ConversationEvent::ToolSettled {
             call_id: &call_id,
             result: &result,

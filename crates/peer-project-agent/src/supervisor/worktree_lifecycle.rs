@@ -1,0 +1,648 @@
+//! Stop proof, verification receipts and durable Git operation reconciliation.
+use super::*;
+use crate::worktree::{CleanupIntent, MergeIntent};
+
+mod claims;
+mod review;
+
+pub(crate) const WORKTREE_WRITE_RECONCILIATION: &str = "worktree_write_reconciliation_required";
+
+pub(crate) fn worktree_write_reconciliation_pending(plan: &Value) -> bool {
+    plan["runner"]["blockedReason"] == WORKTREE_WRITE_RECONCILIATION
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WorktreeAction {
+    Handoff {
+        merge: MergeIntent,
+    },
+    Cleanup {
+        cleanup: CleanupIntent,
+        #[serde(rename = "changedFiles")]
+        changed_files: Vec<String>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeOperation {
+    operation_id: String,
+    binding_identity: String,
+    repo_common_dir: PathBuf,
+    generation: Value,
+    started_at: String,
+    action: WorktreeAction,
+    #[serde(default)]
+    dispatch_allowed: bool,
+    #[serde(default)]
+    merge_process_stopped: bool,
+    #[serde(default)]
+    verified_receipt: Option<Value>,
+}
+
+fn operation_generation(plan: &Value) -> Value {
+    json!([
+        plan["delegationOrigin"]["executionGeneration"],
+        plan["delegationOrigin"]["followUpEpoch"],
+        plan["delegationOrigin"]["workerConversationId"],
+    ])
+}
+
+fn stop(reason: &'static str, detail: &'static str) -> HandoffOutcome {
+    HandoffOutcome::Stopped {
+        reason,
+        detail: detail.to_owned(),
+    }
+}
+
+impl SessionSupervisor {
+    fn worktree_handle_from_plan(
+        &self,
+        plan: &Value,
+        require_tree: bool,
+    ) -> Result<Option<WorktreeHandle>, ProjectError> {
+        let binding = &plan["deliveryBinding"];
+        let Some(tree) = binding["worktreePath"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let get_path = |key| {
+            binding[key]
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or_else(|| ProjectError::code("INVALID_PLAN"))
+        };
+        let workspace_id = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .unwrap_or_default();
+        let repo = get_path("targetWorkspacePath")?;
+        let origin = plan["originWorkspacePath"]
+            .as_str()
+            .map_or(repo.as_path(), Path::new);
+        if !self.workspace_binding_current(workspace_id, origin)
+            || !worktree::verify_target(origin, binding)
+            || (require_tree && !worktree::verify_binding(binding))
+        {
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
+        let field = |key| {
+            binding[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| ProjectError::code("INVALID_PLAN"))
+        };
+        Ok(Some(WorktreeHandle {
+            workspace_path: origin.to_owned(),
+            worktree_path: PathBuf::from(tree),
+            repository_root: repo,
+            branch: field("branch")?,
+            target_branch: binding["targetBranch"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            baseline_commit: field("baselineCommit")?,
+        }))
+    }
+
+    fn paused_or_unknown_write(&self, plan: &Value) -> Result<bool, ProjectError> {
+        if worktree_write_reconciliation_pending(plan) {
+            return Ok(true);
+        }
+        self.has_unsettled_write(plan)
+    }
+
+    fn has_unsettled_write(&self, plan: &Value) -> Result<bool, ProjectError> {
+        if matches!(
+            plan["runner"]["blockedReason"].as_str(),
+            Some(
+                "execution_outcome_unknown"
+                    | "cancelled_outcome_unknown"
+                    | "coordination_reconciliation_required"
+            )
+        ) || matches!(
+            derive_session_status(plan).as_str(),
+            "stopping" | "awaiting_outcome" | "interrupted" | "verifying"
+        ) {
+            return Ok(true);
+        }
+        for id in ["workerConversationId", "verifierConversationId"]
+            .into_iter()
+            .filter_map(|key| plan["delegationOrigin"][key].as_str())
+        {
+            if self
+                .conversations
+                .read_conversation_execution(id)?
+                .is_some_and(|run| !run.permits_new_run() || run.unknown_usage)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The resume and discard controls call this under the plan transition lock.
+    /// A clean Git tree does not settle pending tool calls or resource claims.
+    pub(super) fn reconcile_interrupted_write(
+        &self,
+        plan: &mut Value,
+        discard: bool,
+    ) -> Result<(), ProjectError> {
+        let blocked = || ProjectError::code(WORKTREE_WRITE_RECONCILIATION);
+        let binding = &plan["deliveryBinding"];
+        let origin = &plan["delegationOrigin"];
+        if !plan["worktreeOperation"].is_null()
+            || plan["worktreeCleanup"]["status"] == "cleaned"
+            || binding["isolationDiagnostic"].is_object()
+            || origin["supersededBy"].is_string()
+            || origin["takeover"].is_object()
+            || (origin["cancellation"].is_object()
+                && origin["cancellation"]["phase"] != "completed")
+            || self.execution_isolation_issue(plan).is_some()
+            || self.has_unsettled_write(plan)?
+        {
+            return Err(blocked());
+        }
+        let root = binding["executionRoot"]
+            .as_str()
+            .map(Path::new)
+            .ok_or_else(blocked)?;
+        let workspace = plan["originWorkspacePath"]
+            .as_str()
+            .map(Path::new)
+            .ok_or_else(blocked)?;
+        let workspace_id = origin["workspaceId"].as_str().ok_or_else(blocked)?;
+        if root.canonicalize().as_deref().ok() != Some(root)
+            || !self.workspace_binding_current(workspace_id, workspace)
+            || !worktree::verify_target(workspace, binding)
+        {
+            return Err(blocked());
+        }
+        let tree = self.worktree_handle_from_plan(plan, true)?;
+        let _common = if let Some(handle) = &tree {
+            let common = GoalWorktreeAdapter::canonical_common(handle)?;
+            let lock = self.worktrees.common_lock(&common)?;
+            if self.other_pending_operation(plan, &common)
+                || !self.worktrees.worktree_is_clean(handle)?
+            {
+                return Err(blocked());
+            }
+            Some(lock)
+        } else {
+            let in_place = binding["repoRoot"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(workspace.canonicalize().map_err(|_| blocked())?);
+            if discard || root != in_place {
+                return Err(blocked());
+            }
+            None
+        };
+        let scopes = [peer_protocol::ExecutionResourceScope::Directory {
+            path: root.to_str().ok_or_else(blocked)?.to_owned(),
+        }];
+        let blocker = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
+            .and_then(|store| store.inspect_owned_resources(&scopes))
+            .map_err(|error| ProjectError::code(error.code()))?;
+        if blocker.is_some() {
+            return Err(blocked());
+        }
+        let continuation = !discard && self.load_worker_checkpoint(plan)?.is_some();
+        plan["worktreeWriteRecovery"] = json!({
+            "resolvedAt":now_iso(),
+            "disposition":if discard { "discard" } else { "resume" },
+            "priorWorkerConversationId":origin["workerConversationId"],
+            "priorExecutionGeneration":origin["executionGeneration"],
+            "continuedFromCheckpoint":continuation,
+        });
+        plan["runner"]["blockedReason"] = Value::Null;
+        if discard {
+            plan["status"] = json!("cancelled");
+            plan["delegationOrigin"]["phase"] = json!("cancelled");
+            plan["runner"]["status"] = json!("cancelled");
+        } else {
+            plan["runner"]["status"] = json!("paused");
+            plan["runner"]["interruption"] = Value::Null;
+            plan["runner"]["waitingOnUser"] = Value::Null;
+            plan["delegationOrigin"]["executionGeneration"] =
+                json!(uuid::Uuid::new_v4().to_string());
+            plan["delegationOrigin"]["continueWorkerConversation"] = json!(continuation);
+        }
+        Ok(())
+    }
+
+    fn other_pending_operation(&self, plan: &Value, common: &Path) -> bool {
+        self.all_delegated_summaries()
+            .iter()
+            .filter(|row| plan["planId"] != row.plan_id)
+            .filter_map(|row| self.read_plan(&row.plan_id).ok())
+            .any(|other| {
+                other["worktreeOperation"]["repoCommonDir"]
+                    .as_str()
+                    .map(Path::new)
+                    == Some(common)
+            })
+    }
+
+    fn merge_receipt(outcome: &HandoffOutcome) -> Value {
+        let at = now_iso();
+        match outcome {
+            HandoffOutcome::Merged { commit_sha } => {
+                json!({"status":"delivered", "commitSha":commit_sha, "updatedAt":at})
+            }
+            HandoffOutcome::NothingToMerge => json!({"status":"nothing_to_merge", "updatedAt":at}),
+            HandoffOutcome::Stopped { reason, detail } => json!({
+                "status":if *reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
+                "reason":reason, "stoppedReason":reason, "detail":detail, "updatedAt":at,
+            }),
+        }
+    }
+
+    pub(crate) fn target_tip_for_handoff_repair(
+        &self,
+        plan: &Value,
+    ) -> Result<String, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let Some(handle) = self.worktree_handle_from_plan(plan, true)? else {
+            return Err(ProjectError::code("worktree_identity_mismatch"));
+        };
+        let common = GoalWorktreeAdapter::canonical_common(&handle)?;
+        let _common = self.worktrees.common_lock(&common)?;
+        if self.other_pending_operation(plan, &common) || self.paused_or_unknown_write(plan)? {
+            return Err(ProjectError::code("worktree_resource_busy"));
+        }
+        self.worktrees.target_tip_for_repair(&handle)
+    }
+
+    pub fn handoff_worktree(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        holds_lease: bool,
+    ) -> Result<HandoffOutcome, ProjectError> {
+        if !holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let _transition = self.transition_lock()?;
+        let mut plan = self
+            .find_plan_by_session(workspace_id, session_id)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let Some(accepted_at) = plan["resultAcceptance"]["acceptedAt"].as_str() else {
+            return Ok(stop(
+                "acceptance_required",
+                "Accept the session result before merging the worktree.",
+            ));
+        };
+        if !plan["worktreeOperation"].is_null() {
+            return Ok(stop(
+                "handoff_reconciliation_required",
+                "A previous worktree operation still needs reconciliation.",
+            ));
+        }
+        if plan["deliveryHandoff"]["status"] == "delivered"
+            && let Some(sha) = plan["deliveryHandoff"]["commitSha"].as_str()
+        {
+            return Ok(HandoffOutcome::Merged {
+                commit_sha: sha.into(),
+            });
+        }
+        if plan["worktreeCleanup"]["status"] == "cleaned" {
+            return Ok(stop(
+                "worktree_already_cleaned",
+                "The task worktree was already removed.",
+            ));
+        }
+        if plan["handoffRepair"]["targetTip"].is_string()
+            && (plan["delegationOrigin"]["handoffAuthorizedAt"].is_null()
+                || plan["delegationOrigin"]["handoffAuthorizedTargetTip"]
+                    != plan["deliveryBinding"]["expectedTargetTip"])
+        {
+            return Ok(stop(
+                "handoff_confirmation_required",
+                "Approve the new handoff after the task repairs and verifies the result.",
+            ));
+        }
+        if !session_execution_ended(&plan) || self.paused_or_unknown_write(&plan)? {
+            return Ok(stop(
+                "execution_stop_unconfirmed",
+                "Wait for the task and its effects to settle before merging.",
+            ));
+        }
+        let Some(handle) = self.worktree_handle_from_plan(&plan, true)? else {
+            return Ok(HandoffOutcome::NothingToMerge);
+        };
+        let common = GoalWorktreeAdapter::canonical_common(&handle)?;
+        let _common = self.worktrees.common_lock(&common)?;
+        if self.other_pending_operation(&plan, &common) {
+            return Ok(stop(
+                "worktree_resource_busy",
+                "The task or target has an active resource claim.",
+            ));
+        }
+        let binding = &plan["deliveryBinding"];
+        let before = binding["expectedTargetTip"]
+            .as_str()
+            .or_else(|| binding["targetTip"].as_str())
+            .or_else(|| {
+                (binding["baseRef"] == "HEAD" || binding["requestedIsolation"].is_null())
+                    .then_some(handle.baseline_commit.as_str())
+            })
+            .unwrap_or_default();
+        let approved_at = plan["delegationOrigin"]["handoffAuthorizedAt"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(now_iso);
+        let reviewed = self
+            .reviewed_commit(&plan, accepted_at, &approved_at)
+            .unwrap_or_default();
+        let merge = match self.worktrees.plan_merge(&handle, before, &reviewed)? {
+            Ok(merge) => merge,
+            Err(outcome) => {
+                plan["deliveryHandoff"] = Self::merge_receipt(&outcome);
+                plan["updatedAt"] = json!(now_iso());
+                self.write_plan(&plan)?;
+                return Ok(outcome);
+            }
+        };
+        self.begin_worktree_operation(
+            &mut plan,
+            common,
+            WorktreeAction::Handoff {
+                merge: merge.clone(),
+            },
+        )?;
+        let outcome = if self.admit_worktree_operation(
+            &mut plan,
+            &[&handle.worktree_path, &handle.repository_root],
+        )? {
+            self.worktrees.merge(&handle, &merge)
+        } else {
+            stop(
+                "worktree_resource_busy",
+                "The task or target has an active resource claim.",
+            )
+        };
+        let receipt = Self::merge_receipt(&outcome);
+        plan["deliveryHandoff"] = receipt.clone();
+        if receipt["status"] == "reconciling" {
+            plan["worktreeOperation"]["mergeProcessStopped"] = json!(true);
+            self.write_plan(&plan)?;
+            self.protect_worktree_operation(&plan)?;
+        } else {
+            self.finish_worktree_operation(&mut plan, &receipt)?;
+        }
+        Ok(outcome)
+    }
+
+    pub fn discard_worktree(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        self.cleanup_worktree(workspace_id, session_id, holds_lease, true)
+    }
+
+    /// Retire a stopped, reviewable tree. The separate discard entry explicitly
+    /// abandons a clean result that has not reached review.
+    pub fn cleanup_worktree(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        holds_lease: bool,
+        discard: bool,
+    ) -> Result<bool, ProjectError> {
+        if !holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let _transition = self.transition_lock()?;
+        let mut plan = self
+            .find_plan_by_session(workspace_id, session_id)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if discard && worktree_write_reconciliation_pending(&plan) {
+            self.reconcile_interrupted_write(&mut plan, true)?;
+        }
+        if !plan["worktreeOperation"].is_null() || self.paused_or_unknown_write(&plan)? {
+            return Err(ProjectError::code(
+                "worktree_cleanup_reconciliation_required",
+            ));
+        }
+        if plan["worktreeCleanup"]["status"] == "cleaned" {
+            return Ok(true);
+        }
+        if !session_execution_ended(&plan)
+            || !discard
+                && !plan["deliveryReview"].is_object()
+                && plan["deliveryHandoff"]["status"] != "delivered"
+        {
+            return Err(ProjectError::code("worktree_cleanup_not_admitted"));
+        }
+        let Some(handle) = self.worktree_handle_from_plan(&plan, true)? else {
+            return Ok(false);
+        };
+        let common = GoalWorktreeAdapter::canonical_common(&handle)?;
+        let _common = self.worktrees.common_lock(&common)?;
+        if self.other_pending_operation(&plan, &common) {
+            return Err(ProjectError::code("worktree_resource_busy"));
+        }
+        let cleanup = self
+            .worktrees
+            .plan_cleanup(&handle, discard)?
+            .ok_or_else(|| ProjectError::code("worktree_cleanup_dirty"))?;
+        let changed_files = self.worktrees.changed_files(&handle);
+        self.begin_worktree_operation(
+            &mut plan,
+            common,
+            WorktreeAction::Cleanup {
+                cleanup,
+                changed_files,
+            },
+        )?;
+        if !self.admit_worktree_operation(&mut plan, &[&handle.worktree_path])? {
+            self.finish_worktree_operation(
+                &mut plan,
+                &json!({
+                    "status":"stopped", "reason":"worktree_resource_busy", "updatedAt":now_iso()
+                }),
+            )?;
+            return Err(ProjectError::code("worktree_resource_busy"));
+        }
+        self.reconcile_cleanup(&mut plan, &handle)
+    }
+
+    fn reconcile_cleanup(
+        &self,
+        plan: &mut Value,
+        handle: &WorktreeHandle,
+    ) -> Result<bool, ProjectError> {
+        let operation: WorktreeOperation =
+            serde_json::from_value(plan["worktreeOperation"].clone())
+                .map_err(|_| ProjectError::code("worktree_cleanup_reconciliation_required"))?;
+        let WorktreeAction::Cleanup {
+            cleanup,
+            changed_files,
+        } = operation.action
+        else {
+            return Err(ProjectError::code(
+                "worktree_cleanup_reconciliation_required",
+            ));
+        };
+        let result = self.worktrees.cleanup(handle, &cleanup);
+        if result != Ok(true) {
+            plan["worktreeCleanup"] = json!({"status":"reconciling", "reason":"worktree_cleanup_reconciliation_required", "updatedAt":now_iso()});
+            self.write_plan(plan)?;
+            self.protect_worktree_operation(plan)?;
+            return Err(ProjectError::code(
+                "worktree_cleanup_reconciliation_required",
+            ));
+        }
+        let receipt = json!({
+            "status":"cleaned", "discarded":cleanup.discard, "taskHead":cleanup.task_head,
+            "changedFiles":changed_files, "updatedAt":now_iso(),
+        });
+        plan["worktreeCleanup"] = receipt.clone();
+        self.finish_worktree_operation(plan, &receipt)?;
+        Ok(true)
+    }
+
+    pub(super) fn recover_worktree_lifecycle(
+        &self,
+        workspace_id: &str,
+        plan: &mut Value,
+    ) -> Result<bool, ProjectError> {
+        if !plan["worktreeOperation"].is_null() {
+            let operation: WorktreeOperation =
+                match serde_json::from_value(plan["worktreeOperation"].clone()) {
+                    Ok(operation) => operation,
+                    Err(_) => return Ok(true),
+                };
+            if operation.binding_identity != sha256_json(&plan["deliveryBinding"])
+                || operation.generation != operation_generation(plan)
+                || self.paused_or_unknown_write(plan)?
+            {
+                return Ok(true);
+            }
+            let Ok(Some(handle)) = self.worktree_handle_from_plan(plan, false) else {
+                return Ok(true);
+            };
+            if GoalWorktreeAdapter::canonical_common(&handle).as_ref()
+                != Ok(&operation.repo_common_dir)
+            {
+                return Ok(true);
+            }
+            let Ok(_common) = self.worktrees.common_lock(&operation.repo_common_dir) else {
+                return Ok(true);
+            };
+            if let Some(receipt) = operation.verified_receipt.clone() {
+                self.finish_worktree_operation(plan, &receipt)?;
+                return Ok(true);
+            }
+            if !operation.dispatch_allowed {
+                self.finish_worktree_operation(plan, &json!({
+                    "status":"stopped", "reason":"worktree_operation_not_dispatched", "updatedAt":now_iso(),
+                }))?;
+                return Ok(true);
+            }
+            match operation.action {
+                WorktreeAction::Handoff { merge } => {
+                    let outcome = if worktree::verify_binding(&plan["deliveryBinding"])
+                        && let Ok(Some(commit_sha)) = self.worktrees.observed_merge(&handle, &merge)
+                    {
+                        HandoffOutcome::Merged { commit_sha }
+                    } else if operation.merge_process_stopped
+                        && self.worktrees.verify_target_tip(&handle, &merge.before) == Ok(None)
+                    {
+                        stop(
+                            "merge_rolled_back",
+                            "The host verified that the target checkout was restored.",
+                        )
+                    } else {
+                        stop(
+                            "handoff_reconciliation_required",
+                            "The interrupted merge requires review of the target checkout.",
+                        )
+                    };
+                    let receipt = Self::merge_receipt(&outcome);
+                    if receipt["status"] != "reconciling" {
+                        plan["deliveryHandoff"] = receipt.clone();
+                        self.finish_worktree_operation(plan, &receipt)?;
+                    } else {
+                        if plan["deliveryHandoff"]["status"] != "reconciling" {
+                            plan["deliveryHandoff"] = receipt;
+                            self.write_plan(plan)?;
+                        }
+                        self.protect_worktree_operation(plan)?;
+                    }
+                }
+                WorktreeAction::Cleanup { .. } => {
+                    if let Err(error) = self.reconcile_cleanup(plan, &handle)
+                        && error.code != "worktree_cleanup_reconciliation_required"
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        let binding = &plan["deliveryBinding"];
+        if binding["isolationDiagnostic"]["reasonCode"] == "preparation_pending"
+            && let (Some(path), Some(id)) = (
+                plan["originWorkspacePath"].as_str(),
+                plan["planId"].as_str(),
+            )
+        {
+            let path = Path::new(path);
+            let mut binding = binding.clone();
+            if self.workspace_binding_current(workspace_id, path)
+                && worktree::verify_target(path, &binding)
+            {
+                self.worktrees.prepare_bound(id, &mut binding, true);
+            } else {
+                worktree::block_binding(&mut binding, "verify", "target_not_authorized");
+            }
+            plan["deliveryBinding"] = binding;
+            self.publish_isolation_result(plan)?;
+            self.finish_parent_dispatch(plan)?;
+            return Ok(true);
+        }
+
+        if binding["requestedIsolation"].is_string()
+            && plan["delegationOrigin"]["readOnly"] != true
+            && plan["delegationOrigin"]["phase"] == "running"
+            && plan["status"] == "executing"
+            && plan["delegationOrigin"]["coordinationBinding"].is_null()
+        {
+            let verified = self.check_execution_isolation(plan);
+            if verified.is_err() {
+                return Ok(true);
+            }
+            let tree = self.worktree_handle_from_plan(plan, true)?;
+            let worker_started = plan["delegationOrigin"]["workerConversationId"].is_string();
+            let stopped = !worker_started || self.load_worker_checkpoint(plan)?.is_some();
+            let dirty_or_unknown =
+                tree.is_some_and(|handle| self.worktrees.worktree_is_clean(&handle) != Ok(true));
+            if !stopped || dirty_or_unknown || self.paused_or_unknown_write(plan)? {
+                plan["status"] = json!("paused");
+                plan["delegationOrigin"]["phase"] = json!("blocked");
+                plan["runner"]["status"] = json!("blocked");
+                plan["runner"]["blockedReason"] = json!(WORKTREE_WRITE_RECONCILIATION);
+                plan["updatedAt"] = json!(now_iso());
+                self.write_plan(plan)?;
+                return Ok(true);
+            }
+            if worker_started {
+                plan["status"] = json!("accepted");
+                plan["delegationOrigin"]["phase"] = json!("queued");
+                plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);
+                plan["updatedAt"] = json!(now_iso());
+                self.write_plan(plan)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests;

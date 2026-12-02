@@ -937,6 +937,23 @@ impl ConversationStore {
         }
     }
 
+    pub fn read_indexed_full_messages(
+        &self,
+        index: &crate::ConversationIndexSnapshot,
+        id: &str,
+    ) -> Result<Option<Vec<Value>>, StoreError> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        if index.metadata(id).is_none() {
+            index.check(&self.index_path())?;
+            return Ok(None);
+        }
+        let messages = self.read_full_window_messages(id)?.messages;
+        index.check(&self.index_path())?;
+        Ok(Some(messages))
+    }
+
     pub fn full_history_index(&self) -> Result<ConversationHistoryIndex, StoreError> {
         self.read_index_rows()
             .map(|rows| {
@@ -976,11 +993,11 @@ impl ConversationStore {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let Some(row) = crate::conversation_records::find_index_row(&self.index_path(), id, None)?
-        else {
+        let index = self.read_index_snapshot()?;
+        let Some(row) = index.metadata(id) else {
             return Ok(None);
         };
-        let meta = with_message_count(normalize_meta(row.metadata));
+        let meta = with_message_count(normalize_meta(row.clone()));
         let body_path = self.directory.join(format!("{id}.jsonl"));
         let stream_path = self.directory.join(format!("{id}.stream.json"));
 

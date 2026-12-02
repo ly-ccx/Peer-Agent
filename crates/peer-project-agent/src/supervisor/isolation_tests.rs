@@ -3,16 +3,16 @@ use crate::{NativeProjectHost, test_model::*};
 use std::process::Command;
 use tempfile::{TempDir, tempdir};
 
-struct Fixture {
+pub(super) struct Fixture {
     _home: TempDir,
-    workspace: TempDir,
-    host: NativeProjectHost,
-    scope: String,
+    pub(super) workspace: TempDir,
+    pub(super) host: NativeProjectHost,
+    pub(super) scope: String,
     parent: String,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let host = NativeProjectHost::new(home.path(), "test", Some(4)).unwrap();
@@ -29,7 +29,7 @@ impl Fixture {
         }
     }
 
-    fn request(
+    pub(super) fn request(
         &self,
         isolation: &str,
         target: Option<&str>,
@@ -67,7 +67,7 @@ impl Fixture {
         }
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         &self,
         isolation: &str,
         target: Option<&str>,
@@ -128,7 +128,7 @@ impl Fixture {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(repo)
         .args(args)
@@ -142,15 +142,17 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn init(repo: &Path) -> String {
+pub(crate) fn init(repo: &Path) -> String {
     fs::create_dir_all(repo).unwrap();
     git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Isolation Test"]);
+    git(repo, &["config", "user.email", "isolation@example.test"]);
     fs::write(repo.join("file"), "initial").unwrap();
     git(repo, &["add", "file"]);
     commit(repo, "initial")
 }
 
-fn commit(repo: &Path, title: &str) -> String {
+pub(crate) fn commit(repo: &Path, title: &str) -> String {
     git(
         repo,
         &[
@@ -169,9 +171,68 @@ fn commit(repo: &Path, title: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-fn tree(binding: &Value) -> &Path {
+pub(super) fn tree(binding: &Value) -> &Path {
     assert_eq!(binding["effectiveIsolation"], "worktree");
     Path::new(binding["executionRoot"].as_str().unwrap())
+}
+
+#[test]
+fn adr144_preparation_waits_on_the_common_dir_without_losing_queue_order() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let base = init(repo);
+    let common = peer_store::git_common_dir(repo).unwrap().unwrap();
+    let mut ledger =
+        peer_store::ExecutionResourceStore::open_or_initialize(f._home.path()).unwrap();
+    let peer_store::ResourceAcquire::Acquired(hold) = ledger
+        .acquire_owned(
+            peer_protocol::ExecutionResourceOwner::DirectTurn {
+                workspace_id: "other-workspace".into(),
+                conversation_id: "bot".into(),
+                turn_id: "turn".into(),
+                tool_call_id: "call".into(),
+                host_epoch: "epoch".into(),
+            },
+            &[peer_protocol::ExecutionResourceScope::GitCommonDir {
+                path: common.to_str().unwrap().into(),
+            }],
+            None,
+            &now_iso(),
+        )
+        .unwrap()
+    else {
+        panic!("free common-dir");
+    };
+    let (session, plan) = f.spawn("auto", None, None);
+    assert_eq!(plan["delegationOrigin"]["phase"], "queued");
+    assert_eq!(
+        plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+        "execution_resource_waiting"
+    );
+    assert!(plan["deliveryBinding"]["executionRoot"].is_null());
+    let supervisor = f.host.supervisor();
+    let queued = supervisor.scheduler.load_queue(&f.scope);
+    assert_eq!(queued.len(), 1);
+    assert!(
+        supervisor
+            .promote_queued(&f.scope, true)
+            .unwrap()
+            .start
+            .is_empty()
+    );
+    assert_eq!(supervisor.scheduler.load_queue(&f.scope), queued);
+
+    ledger.finish_owned(&hold, &now_iso()).unwrap();
+    assert_eq!(
+        supervisor.promote_queued(&f.scope, true).unwrap().start,
+        [session.session_id]
+    );
+    let plan = supervisor.read_plan(&session.plan_id).unwrap();
+    assert_eq!(
+        git(tree(&plan["deliveryBinding"]), &["rev-parse", "HEAD"]),
+        base
+    );
+    assert_eq!(supervisor.scheduler.load_queue(&f.scope), queued);
 }
 
 #[test]

@@ -114,6 +114,7 @@ export function createExecutionResources({ rootDir, now = () => new Date().toISO
   function open() {
     if (db) {
       if (rootDir && (!existsSync(file) || statSync(file).ino !== fileIdentity)) throw new Error('execution_resource_store_changed');
+      if (db.prepare('PRAGMA user_version').get().user_version > 3) throw new Error('execution_resource_schema_unsupported');
       return db;
     }
     if (rootDir) { mkdirSync(rootDir, { recursive: true }); if (existsSync(file) && lstatSync(file).isSymbolicLink()) throw new Error('execution_resource_store_invalid'); }
@@ -152,7 +153,10 @@ export function createExecutionResources({ rootDir, now = () => new Date().toISO
   }
   function transaction(run) {
     const connection = open(); connection.exec('BEGIN IMMEDIATE');
-    try { const result = run(connection); connection.exec('COMMIT'); return result; }
+    try {
+      if (connection.prepare('PRAGMA user_version').get().user_version > 3) throw new Error('execution_resource_schema_unsupported');
+      const result = run(connection); connection.exec('COMMIT'); return result;
+    }
     catch (error) { connection.exec('ROLLBACK'); throw error; }
   }
   const rows = connection => connection.prepare("SELECT value FROM claims WHERE state!='released'").all().map(row => JSON.parse(row.value));

@@ -56,10 +56,8 @@ test('task list and collaboration agents follow the same stop settlement', () =>
   assert.equal(taskGroup(cancelled.status, cancelled.followUp), 'done');
   const indexed = readDrawerSession({ ...legacy, sessionId: 'indexed', followUp: { owner: 'none', inCurrentList: false, reason: 'obligation_indexed' }, status: 'awaiting_outcome', statusLabel: '执行结果待核实' });
   assert.ok(indexed);
-  const panel = workPanelGroups(indexBotWork([stopping, awaiting, legacy, cancelled, child, indexed], true));
-  assert.deepEqual(panel.map(group => [group.lane, group.count]), [['doing', 4], ['delivered', 1]]);
-  assert.deepEqual(panel[1].roots.map(node => node.id), ['session:cancelled']);
-  assert.deepEqual(panel[0].roots.map(node => node.id).sort(), ['session:awaiting', 'session:legacy', 'session:stopping']);
-  assert.deepEqual(panel[0].roots.flatMap(node => node.children.map(child => child.id)), ['session:child']);
+  const panel = workPanelGroups(null, indexBotWork([stopping, awaiting, legacy, cancelled, child, indexed], true));
+  assert.deepEqual(panel.closed.map(row => row.id), ['session:cancelled']);
+  assert.deepEqual(panel.doing.map(row => row.id), ['session:awaiting', 'session:child', 'session:legacy', 'session:stopping']);
   assert.deepEqual(Object.values(groupDrawerSessions([indexed!])).flat(), []);
 });

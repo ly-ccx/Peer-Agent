@@ -29,6 +29,7 @@ const modules: Record<string, unknown> = {
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
   './ApprovalReceipt': { ApprovalReceipt: 'receipt' },
+  './DirectApprovalReview': { DirectApprovalReview: 'direct-review' },
 };
 runInNewContext(ts.transpileModule(readFileSync(new URL('./CardView.tsx', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },

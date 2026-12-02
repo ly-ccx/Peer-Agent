@@ -43,13 +43,17 @@ export function collectToolEvidenceRefs(
   options: CollectToolEvidenceRefsOptions = {},
 ): string[] {
   const refs = new Set<string>();
-  if (typeof options.toolCallId === 'string' && options.toolCallId.trim()) {
-    refs.add(`tool-result://${options.toolCallId.trim()}`);
-  }
-
   const execution = asEvidenceObject(options.execution);
   const result = asEvidenceObject(execution?.result);
   const evidence = asEvidenceObject(result?.evidence);
+  if (typeof options.toolCallId === 'string' && options.toolCallId.trim()) {
+    const callId = options.toolCallId.trim();
+    const dispatch = evidence?.retiredDispatchId;
+    const retired = result?.status === 'cancelled' && evidence?.dispatchOutcome === 'not_dispatched'
+      && typeof dispatch === 'string' && /^dispatch-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(dispatch);
+    refs.add(retired ? `tool-attempt://${callId}/${dispatch}` : `tool-result://${callId}`);
+  }
+
   addEvidenceRefStrings(refs, evidence?.refs);
   addEvidenceRefStrings(refs, evidence?.artifactRefs);
 

@@ -42,7 +42,7 @@
 <article class="doc-page" id="welcome">
 <h1 data-i18n="docs.title">Working with Peer</h1>
 <p data-i18n="docs.intro" class="lede">A Project Bot is a standing point of contact for your repository or working folder. It carries the project’s rules, structure, decisions and previous work forward.</p>
-<p data-i18n="docs.entry">Ask for an outcome in the main conversation. The Bot scopes it, delegates to workers and follows up. Use the Work Panel to inspect progress or open a deliverable. When a verified Matter is delivered, a compact card in the main conversation takes you to the underlying work.</p>
+<p data-i18n="docs.entry">Ask for an outcome in the main conversation or a Matter thread. The Bot can read and write files, run commands, search the web and use connected Skills and MCP tools within your permissions. It may work directly or delegate in the background. Use the Work Panel to follow Matters and delegated tasks, and the delivery card to return to verified work.</p>
 </article>
 <article class="doc-page" id="install">
 <h2 data-i18n="docs.install">Install Peer</h2>
@@ -60,29 +60,29 @@ peer</code></pre>
 <h2 data-i18n="docs.desktop">Your first Project Bot</h2>
 <ol>
 <li data-i18n="docs.bot.1">In Settings → Providers, add a model service. Choose a model appropriate for your work.</li>
-<li data-i18n="docs.bot.2">Bind an existing folder or create a managed project Bot. Name it and choose from eight illustrated cat identities.</li>
+<li data-i18n="docs.bot.2">Bind an existing folder or create a managed project Bot. Give it a name and customize its peek-in cat avatar.</li>
 <li data-i18n="docs.bot.3">Say what you want and where to ask you. For example, “Find the cause of the slow startup. Fix it if the public API can stay stable. Show me the regression check.”</li>
 <li data-i18n="docs.bot.4">To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the Work Panel to follow it.</li>
 </ol>
 <p data-i18n="docs.bot.newShortcut">In the Project Bot view, press Cmd+N on macOS or Ctrl+N on Windows and Linux to open the new Project Bot panel.</p>
 <h3 data-i18n="docs.bot.frost">Desktop appearance and document previews</h3>
-<p data-i18n="docs.bot.appearance">Peer Frost v2 has an obsidian dark and a paper-light appearance. The illustrated cats peek in at a 19° angle from the lower left of their avatars. The Work Panel opens as a rounded floating card. The conversation makes room on wide layouts, and the card stays inside the Bot’s main area on narrow layouts, keeping the sidebar and top bar available.</p>
+<p data-i18n="docs.bot.appearance">Peer Frost v2 has an obsidian dark and a paper-light appearance. In the Bot’s appearance settings, choose a coat and add or clear headwear and neckwear fitted to the 19° pose. Randomize picks from 3,584 combinations. The theme color carries through to the avatar backdrop and chat bubbles. On wide layouts, the conversation makes room for the Work Panel. On narrow layouts, the panel floats within the Bot’s main area.</p>
 <p data-i18n="docs.bot.preview">Open Markdown, source with line numbers or a Diff beside the conversation. For eligible file links outside the workspace, confirm a single-file, read-only preview. Peer resolves the real path and blocks links that escape the allowed boundary through symlinks.</p>
 </article>
 <article class="doc-page" id="working">
 <h2 data-i18n="docs.working">Work with a Matter</h2>
-<p data-i18n="docs.working.body">A Matter is a numbered brief for one outcome. Open it from the Work Panel on Desktop or in the terminal.</p>
+<p data-i18n="docs.working.body">A Matter is a numbered brief for one outcome. On Desktop and in the native terminal, the Work Panel lists Matters and delegated tasks together in compact, single-line rows. Open a Matter to see its agreement, execution and discussion.</p>
 <table><thead><tr><th data-i18n="docs.matter.section">Section</th><th data-i18n="docs.matter.content">What you can read</th></tr></thead><tbody><tr><td data-i18n="docs.matter.agreement">Agreement and deliverables</td><td data-i18n="docs.matter.agreement.body">Goal, completion criteria (doneMeans), expected outputs and recorded Git lineage where available. The lineage shows repository, base branch and commit, then execution branch.</td></tr><tr><td data-i18n="docs.matter.execution">Execution and evidence</td><td data-i18n="docs.matter.execution.body">Runs, their statuses and available evidence. Open a Run to see its execution details and Coordination Log.</td></tr><tr><td data-i18n="docs.matter.discussion">Discussion and decisions</td><td data-i18n="docs.matter.discussion.body">A thread scoped to the Matter. Use it to comment, provide missing context or reply to a decision.</td></tr></tbody></table>
 <h3 data-i18n="docs.working.lanes">Read the Work Panel</h3>
 <ul>
-<li data-i18n="docs.lane.needs">Needs you appears first in amber. Open the Matter to see the question and the available choices.</li>
-<li data-i18n="docs.lane.active">Active Matters show running, waiting or pending work. A waiting Matter names what it is waiting for. A failed Run stays visible with its failure.</li>
-<li data-i18n="docs.lane.history">Delivered, Cancelled and Unclaimed sessions are separate sections. Old sessions retain their recorded outcomes, and eligible sessions can be claimed as Matters.</li>
+<li data-i18n="docs.lane.needs">Needs You appears first when a decision is pending. Open an item to jump to the decision.</li>
+<li data-i18n="docs.lane.active">In Progress includes Matters and delegated tasks that are running, queued or waiting. Open an item to see its current status.</li>
+<li data-i18n="docs.lane.history">Closed shows recent delivered, successful, failed and cancelled work. History opens the full archive.</li>
 </ul>
 <h3 data-i18n="docs.working.questions">Make a Needs You decision</h3>
-<p data-i18n="docs.working.questions.body">Workers bring routine questions to the main Bot. It can settle them within the agreed boundaries. If the choice depends on a product trade-off, destructive operation or your preference, open the Needs You card. Click an option on Desktop or press its number in the terminal. The decision is saved and routed back to the work. The Run’s Coordination Log starts collapsed and records the exchange.</p>
-<h3 data-i18n="docs.working.concurrency">Plan overlapping work</h3>
-<p data-i18n="docs.working.concurrency.body">A Matter allows one active write Run. Read-only research can proceed alongside it. A read-only review can overlap with an isolated write Run when the review has a fixed commit. Look at each Run’s recorded lineage to see what it actually used.</p>
+<p data-i18n="docs.working.questions.body">Workers bring routine questions to the main Bot. It can settle them within the agreed boundaries. If a choice depends on a product trade-off, destructive operation or your preference, open the Needs You card. Click an option on Desktop or press its number in the terminal. Peer saves the decision and routes it back to the work. The Run’s collapsed Coordination Log records the exchange.</p>
+<h3 data-i18n="docs.working.concurrency">Isolate Git writes and plan overlap</h3>
+<p data-i18n="docs.working.concurrency.body">Delegated Git writes default to a separate worktree so uncommitted changes in your main folder are protected. Choose the repositories for a multi-repository task. Peer records their base commits and explains how to retry if it cannot prepare isolation. A Matter allows one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Check the recorded Git lineage and evidence before integrating a result.</p>
 <h3 data-i18n="docs.working.stop">Pause, stop or recover</h3>
 <p data-i18n="docs.working.stop.body">Use Stop generating for a current reply and task controls for broader changes. A paused task, failed run and unknown tool outcome each have their own state. Read the recorded reason before continuing. Recovery retains unknown outcomes for inspection and avoids replaying them automatically.</p>
 <p data-i18n="docs.working.pending">Pending messages reappear in Desktop and the native terminal after a restart. If another host controls the Bot or an error blocks pending input, the conversation shows the current state and its reason.</p>
@@ -110,7 +110,7 @@ peer</code></pre>
 <h2 data-i18n="docs.permissions">Local permissions</h2>
 <p data-i18n="docs.permission.body">The model works through the request. Your machine runs local tools and applies authorization contracts. Desktop and terminal show decisions and results. Evidence records what ran and what happened.</p>
 <p data-i18n="docs.permission.model" class="callout">Peer manages project files, memory, credentials and permission records on your machine. A selected cloud provider receives the context admitted to its request, including any file excerpts you allow.</p>
-<p data-i18n="docs.permission.control">When a tool request needs approval, read the host’s permission prompt and its scope. If the shell rejects invalid input, the structured diagnostic gives the worker a reason to correct it and retry. Check the last receipt before resuming work after an interruption.</p>
+<p data-i18n="docs.permission.control">When the Bot’s direct tool use needs approval, look in the conversation where it asked. On Desktop, check the action, target and preview on the approval card, and expand it to inspect the full parameters. Direct tool steps are grouped below the reply. If a tool returns an error, check its result or the last recorded receipt before resuming interrupted work.</p>
 </article>
 <article class="doc-page" id="model">
 <h2 data-i18n="docs.model">Connect a model</h2>
@@ -130,7 +130,7 @@ peer</code></pre>
 <h3 data-i18n="docs.cli.start" id="cli-start">Open a project in the terminal</h3>
 <p data-i18n="docs.cli.body">Run peer in a working folder to open its Project Bot or bind the folder. Peer Frost v2 Terminal Edition shares the local work and memory with Desktop. The layout adapts at 104 and 144 columns. Use /theme to choose Obsidian or Paper.</p>
 <h3 data-i18n="docs.cli.keys" id="cli-status">Navigate work and make decisions</h3>
-<table><thead><tr><th data-i18n="docs.cli.key">Key</th><th data-i18n="docs.cli.action">Action</th></tr></thead><tbody><tr><td><kbd>F4</kbd> / <kbd>F6</kbd></td><td data-i18n="docs.cli.key.panel">Toggle or focus the same Work Panel, respectively.</td></tr><tr><td><kbd>↑</kbd> / <kbd>↓</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.open">Select and open a Matter or a Run. Use the Run breadcrumb and Esc to return.</td></tr><tr><td><kbd>1</kbd> / <kbd>2</kbd></td><td data-i18n="docs.cli.key.choose">Choose the numbered option on a Needs You card while the comment composer is out of focus. Follow the numbers shown.</td></tr><tr><td><kbd>Tab</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.comment">In Matter details, focus its comment composer with Tab and send with Enter. Comments go to that Matter’s thread.</td></tr><tr><td><kbd>c</kbd></td><td data-i18n="docs.cli.key.log">In a Run, open the Coordination Log.</td></tr><tr><td><kbd>Ctrl+B</kbd> / <kbd>Ctrl+T</kbd></td><td data-i18n="docs.cli.key.bot">Switch Bots or request execution takeover, respectively. You can send messages while Desktop holds execution.</td></tr></tbody></table>
+<table><thead><tr><th data-i18n="docs.cli.key">Key</th><th data-i18n="docs.cli.action">Action</th></tr></thead><tbody><tr><td><kbd>F4</kbd> / <kbd>F6</kbd></td><td data-i18n="docs.cli.key.panel">Toggle or focus the same Work Panel, respectively.</td></tr><tr><td><kbd>F5</kbd> / <kbd>Shift+F5</kbd></td><td data-i18n="docs.cli.key.process">Toggle the focused or latest saved tool steps in the conversation or Matter thread. Use Shift+F5 to open older steps.</td></tr><tr><td><kbd>↑</kbd> / <kbd>↓</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.open">Select and open a Matter or a Run. Use the Run breadcrumb and Esc to return.</td></tr><tr><td><kbd>1</kbd> / <kbd>2</kbd></td><td data-i18n="docs.cli.key.choose">Choose the numbered option on a Needs You card while the comment composer is out of focus. Follow the numbers shown.</td></tr><tr><td><kbd>Tab</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.comment">In Matter details, focus its comment composer with Tab and send with Enter. Comments go to that Matter’s thread.</td></tr><tr><td><kbd>c</kbd></td><td data-i18n="docs.cli.key.log">In a Run, open the Coordination Log.</td></tr><tr><td><kbd>Ctrl+B</kbd> / <kbd>Ctrl+T</kbd></td><td data-i18n="docs.cli.key.bot">Switch Bots or request execution takeover, respectively. You can send messages while Desktop holds execution.</td></tr></tbody></table>
 <h3 data-i18n="docs.cli.shell" id="cli-shell">Script against the same Matters</h3>
 <pre><code>peer bots matter list --json
 peer bots matter show "#12"
@@ -497,11 +497,11 @@ peer bots matter comment "#12" --text "Keep the public API unchanged."</code></p
 <article class="doc-page" id="faq">
 <h2 data-i18n="docs.faq">Questions</h2>
 <h3 data-i18n="docs.faq.goal" id="faq-goal">Where are Agent, Plan and Goal?</h3>
-<p data-i18n="docs.faq.goal.body">Use a classic task session in the terminal. In the Project Bot view, state the outcome in the main conversation and follow the Matter in the Work Panel.</p>
+<p data-i18n="docs.faq.goal.body">Use a classic task session in the terminal. In the Project Bot view, state the outcome in the main conversation. The Bot can act directly or delegate, and you can follow a Matter in the Work Panel.</p>
 <h3 data-i18n="docs.faq.decision">Where did my decision go?</h3>
 <p data-i18n="docs.faq.decision.body">Open the Matter’s Discussion and decisions. Open a Run’s Coordination Log for worker questions and the decisions that were recorded there.</p>
 <h3 data-i18n="docs.faq.delivery">Where should I inspect a delivery?</h3>
-<p data-i18n="docs.faq.delivery.body">Open the delivery card in the main conversation or find the Matter under Delivered. Inspect its completion criteria, recorded Git lineage and evidence before integrating the result.</p>
+<p data-i18n="docs.faq.delivery.body">Open the delivery card in the main conversation or find the Matter under Closed. Inspect its completion criteria, recorded Git lineage and evidence before integrating the result.</p>
 </article>
 </main></div><footer class="site-footer"><div class="wrap footer-row"><span data-i18n="footer.copy">Peer · open source under MIT</span><nav class="footer-links" aria-label="Footer"><a href="./docs.html" data-i18n="nav.docs">Docs</a><a href="./changelog.html" data-i18n="footer.notes">Release notes</a><a href="https://github.com/ly-ccx/Peer-Agent" data-i18n="footer.source">Source code</a><a href="https://github.com/ly-ccx/Peer-Agent/issues" data-i18n="footer.issues">Feedback</a></nav></div></footer>
 <script type="module" src="./site/docs.mjs"></script></body></html>

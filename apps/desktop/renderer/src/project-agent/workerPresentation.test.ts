@@ -291,16 +291,15 @@ test('compact work rows use status icons while agent activity retains the Peer e
     followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
   })!;
   const taskMarkup = renderToStaticMarkup(createElement(BotWorkSessionRow, {
-    session: { ...taskSession, startedAt: '2026-11-26T01:00:00Z' },
-    lane: 'doing',
+    row: workPanelState.workPanelGroups(null, indexBotWork([{ ...taskSession, startedAt: '2026-11-26T01:00:00Z' }], true)).doing[0],
     now: Date.parse('2026-11-26T01:05:00Z'),
     i18n,
     onOpen() {},
   }));
-  assert.match(taskMarkup, /data-tone="running"/);
-  assert.match(taskMarkup, /data-icon="loader" class="motion-spin"/);
+  assert.match(taskMarkup, /data-status="running"/);
+  assert.match(taskMarkup, /viewBox="0 0 16 16"/);
   assert.match(taskMarkup, /class="bot-work-panel-row-title">调研主流 Agent 的 ACP 支持<\/span>/);
-  assert.match(taskMarkup, /<time dateTime="2026-11-26T01:00:00Z">5 分钟<\/time>/);
+  assert.match(taskMarkup, /<time dateTime="2026-11-26T01:00:00Z">5m<\/time>/);
   assert.doesNotMatch(taskMarkup, /data-executor-kind/);
 
   const activityMarkup = renderToStaticMarkup(createElement(AgentActivityRow, {
@@ -318,7 +317,7 @@ test('a compact row preserves the host reason for a human decision gate', () => 
     const session = readDrawerSession({ sessionId: 'decision', title: '待处理', status: 'waiting_user', statusLabel,
       followUp: { owner: 'user', inCurrentList: true, reason } })!;
     const markup = renderToStaticMarkup(createElement(BotWorkSessionRow, {
-      session, lane: 'needsYou', now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
+      row: workPanelState.workPanelGroups(null, indexBotWork([session], true)).needsYou[0], now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
     }));
     assert.ok(markup.includes(`aria-label="待处理 · ${statusLabel}"`));
     assert.ok(markup.includes(`title="待处理\n${statusLabel}"`));
@@ -415,12 +414,12 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
     verificationProgress: { continuationId: 'verify', startedAt: '2026-11-26T01:00:00Z', lastProgressAt: '2026-11-26T01:01:00Z',
       observationCount: 3, phase: 'tools' }, followUp })!;
   const row = (session: drawerState.DrawerSession) => renderToStaticMarkup(createElement(BotWorkSessionRow, {
-    session, lane: 'doing', now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
+    row: workPanelState.workPanelGroups(null, indexBotWork([session], true)).doing[0], now: Date.parse('2026-11-26T01:05:00Z'), i18n, onOpen() {},
   }));
   assert.match(row(awaiting), /aria-label="[^"]*等待主 Bot 汇报结果/);
   assert.doesNotMatch(row(awaiting), /已生成结果|motion-spin|正在核对结果/);
   assert.match(row(verifying), /aria-label="[^"]*正在核对结果/);
-  assert.match(row(verifying), /data-icon="loader" class="motion-spin"/);
+  assert.match(row(verifying), /data-status="running"/);
   assert.doesNotMatch(row(verifying), /已检查 3 项事实/);
 
   const projection = sidebarActiveSessionsOf({} as BotListItem, [awaiting, verifying]);

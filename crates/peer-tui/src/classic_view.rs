@@ -51,6 +51,7 @@ pub struct ApprovalCard {
     pub reason: String,
     pub risk: String,
     pub arguments: String,
+    pub once_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -805,7 +806,19 @@ pub(crate) fn render_approval_dock(
     }
 
     let sel = selected.min(2);
-    let options = if locale.is_zh() {
+    let options = if card.once_only && locale.is_zh() {
+        [
+            ("1. 允许本次", palette.success),
+            ("2. 取消调用", palette.muted),
+            ("3. 拒绝", palette.danger_soft),
+        ]
+    } else if card.once_only {
+        [
+            ("1. Allow once", palette.success),
+            ("2. Cancel call", palette.muted),
+            ("3. Deny", palette.danger_soft),
+        ]
+    } else if locale.is_zh() {
         [
             ("1. 允许本次", palette.success),
             ("2. 本会话允许此操作", palette.diff_hunk),
@@ -837,7 +850,11 @@ pub(crate) fn render_approval_dock(
     }
 
     if show_hint {
-        let hint = if locale.is_zh() {
+        let hint = if card.once_only && locale.is_zh() {
+            "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 2 取消 · 3/n/Esc 拒绝"
+        } else if card.once_only {
+            "↑/↓ select · Enter confirm · 1/y once · 2 cancel · 3/n/Esc deny"
+        } else if locale.is_zh() {
             "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 2 本会话允许 · 3/n/Esc 拒绝"
         } else {
             "↑/↓ select · Enter confirm · 1/y once · 2 session · 3/n/Esc deny"
@@ -2343,6 +2360,7 @@ mod tests {
             reason: "Outside workspace file read requires approval.".into(),
             risk: "l1_local_read".into(),
             arguments: "{\"operation\":\"log\",\"limit\":25}".into(),
+            once_only: false,
         };
         let msgs = vec![ClassicMessage {
             id: "u1".into(),

@@ -1131,13 +1131,19 @@ fn public_ordinary_recovery_reaps_a_background_shell_handle_and_keeps_unknown_ef
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
+#[cfg(feature = "test-fixtures")]
 #[test]
 fn public_ordinary_recovery_stops_recorded_mcp_stdio_and_keeps_remote_effect_unknown() {
+    let mcp_binary = env!("CARGO_BIN_EXE_mcp-test-fixture");
+    assert!(
+        Path::new(mcp_binary).is_file(),
+        "missing MCP fixture: {mcp_binary}"
+    );
     let fixture = Ordinary::new();
     std::fs::create_dir_all(fixture.home()).unwrap();
     put(
         fixture.home().join("mcp-registry.json"),
-        &json!({"version":1,"servers":[{"id":"s","name":"Recovery MCP","enabled":true,"transport":"stdio","command":env!("CARGO_BIN_EXE_mcp-test-fixture"),"args":["stall"],"env":{"MCP_FIXTURE_ROOT":fixture.root.path()},"tools":[{"name":"read_fact","inputSchema":{"type":"object"}}]}]}),
+        &json!({"version":1,"servers":[{"id":"s","name":"Recovery MCP","enabled":true,"transport":"stdio","command":mcp_binary,"args":["stall"],"env":{"MCP_FIXTURE_ROOT":fixture.root.path()},"tools":[{"name":"read_fact","inputSchema":{"type":"object"}}]}]}),
     );
     let server = Server::new(vec![reply_tool("mcp__s__read_fact", json!({}))]);
     let mut cmd = fixture.command(Some(&server));
@@ -1151,7 +1157,9 @@ fn public_ordinary_recovery_stops_recorded_mcp_stdio_and_keeps_remote_effect_unk
             let _ = child.kill();
             let output = child.wait_with_output().unwrap();
             panic!(
-                "MCP effect failed: {}",
+                "MCP effect failed ({}): stdout={}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
         }

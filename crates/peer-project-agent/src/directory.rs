@@ -12,7 +12,7 @@ use crate::{
     now_iso, parse_iso_ms,
 };
 use peer_runtime::tool_markup::strip_literal_tool_call_blocks;
-use peer_store::{ApprovalStore, ConversationStore, StoreError};
+use peer_store::{ApprovalStore, ConversationStore, SourceRevision, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -164,6 +164,8 @@ pub struct InteractionPage {
     pub messages: Vec<Value>,
     pub next_cursor: Option<String>,
     pub source_version: String,
+    window_source_version: String,
+    change: peer_store::InteractionChange,
     pub familiarize_offer: Option<FamiliarizeOffer>,
 }
 
@@ -176,6 +178,9 @@ pub struct ReadConversationOptions {
     pub presentation_only: bool,
     pub process_for: Option<String>,
     pub view: Option<String>,
+    pub source_version: Option<String>,
+    pub delta_cursor: Option<String>,
+    pub accept_fragments: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +196,7 @@ fn clip(value: &str, limit: usize) -> String {
     collapsed.chars().take(limit).collect()
 }
 
-fn message_kind(message: &Value) -> &str {
+pub(crate) fn message_kind(message: &Value) -> &str {
     message["kind"]
         .as_str()
         .or_else(|| message["type"].as_str())
@@ -524,7 +529,7 @@ pub(crate) fn project_bot_attention_with_cards_and_queued(
         if !matches!(state, "open" | "stale") {
             continue;
         }
-        if approval["kind"] == "image_read_grant" {
+        if approval["kind"] == "image_read_grant" || ApprovalStore::is_project_turn(approval) {
             continue;
         }
         let session_id = approval["sessionId"].as_str();
@@ -882,6 +887,37 @@ pub struct BotDirectory {
     approvals: ApprovalStore,
 }
 
+fn retry_version_changed<T>(
+    mut read: impl FnMut() -> Result<T, ProjectError>,
+) -> Result<T, ProjectError> {
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_ATTEMPTS - 1 {
+        match read() {
+            Err(error) if error.code == StoreError::VersionChanged.code() => {
+                // Give an atomic writer time to finish publishing its sources.
+                std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
+struct ProfileSnapshot {
+    profile: BotProfile,
+    path: PathBuf,
+    revision: SourceRevision,
+}
+
+impl ProfileSnapshot {
+    fn check(&self) -> Result<(), ProjectError> {
+        if SourceRevision::read(&self.path)? != self.revision {
+            return Err(StoreError::VersionChanged.into());
+        }
+        Ok(())
+    }
+}
+
 impl BotDirectory {
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         let home = data_home.as_ref().to_path_buf();
@@ -891,6 +927,62 @@ impl BotDirectory {
             conversations: ConversationStore::new(&home),
             approvals: ApprovalStore::new(&home),
             data_home: home,
+        }
+    }
+
+    fn profile_snapshot(&self, workspace_id: &str) -> Result<ProfileSnapshot, ProjectError> {
+        if !is_valid_workspace_id(workspace_id) {
+            return Err(ProjectError::code("NOT_FOUND"));
+        }
+        let path = self.profiles.profile_file(workspace_id);
+        // Bracket the profile read as well as the interaction read. The reader
+        // captures its own scope only after the conversation ID is known.
+        let revision = SourceRevision::read(&path)?;
+        let Some(profile) = self.profiles.read(workspace_id) else {
+            if SourceRevision::read(&path)? != revision {
+                return Err(StoreError::VersionChanged.into());
+            }
+            return Err(ProjectError::code("NOT_FOUND"));
+        };
+        Ok(ProfileSnapshot {
+            profile,
+            path,
+            revision,
+        })
+    }
+
+    fn active_profile_snapshot(&self, workspace_id: &str) -> Result<ProfileSnapshot, ProjectError> {
+        let snapshot = self.profile_snapshot(workspace_id)?;
+        if !snapshot.profile.is_active() {
+            snapshot.check()?;
+            return Err(ProjectError::code("NOT_FOUND"));
+        }
+        Ok(snapshot)
+    }
+
+    fn interaction_reader<'a>(
+        &self,
+        profile: &'a BotProfile,
+    ) -> Result<Option<peer_store::InteractionReader<'a>>, ProjectError> {
+        let Some(id) = profile.agent_conversation_id.as_deref() else {
+            return Ok(None);
+        };
+        match self.conversations.interaction_reader(
+            &profile.workspace_id,
+            id,
+            crate::bot_interactions::project,
+        ) {
+            Ok(reader) => {
+                #[cfg(test)]
+                INTERACTION_READ_INTERLEAVE.with(|slot| {
+                    if let Some(write) = slot.borrow_mut().take() {
+                        write();
+                    }
+                });
+                Ok(Some(reader))
+            }
+            Err(StoreError::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1060,17 +1152,19 @@ impl BotDirectory {
     /// Parity `markRead` for Bot conversations: tracks `{ at, messageId }` idempotently
     /// based on the latest visible bot message, avoiding disk writes when unchanged.
     pub fn mark_read_bot(&self, workspace_id: &str) -> Result<MarkReadResult, ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let messages = self.summary_messages_for_profile(&profile);
-        let visible: Vec<&Value> = messages
-            .iter()
-            .filter(|m| is_visible_bot_message(m))
-            .collect();
-        let last = visible.last().copied();
+        retry_version_changed(|| self.mark_read_bot_once(workspace_id))
+    }
+
+    fn mark_read_bot_once(&self, workspace_id: &str) -> Result<MarkReadResult, ProjectError> {
+        let snapshot = self.active_profile_snapshot(workspace_id)?;
+        let reader = self.interaction_reader(&snapshot.profile)?;
+        let latest = reader
+            .as_ref()
+            .map(|reader| reader.latest_visible())
+            .transpose()?
+            .flatten();
+        snapshot.check()?;
+        let last = latest.as_ref();
         let message_id = last
             .and_then(|m| m["id"].as_str())
             .filter(|s| !s.is_empty())
@@ -1079,37 +1173,49 @@ impl BotDirectory {
             .and_then(|m| m["createdAt"].as_str().or_else(|| m["at"].as_str()))
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let current = self.read_cursor_record(workspace_id);
-        let at = last_at
-            .or_else(|| {
-                current
-                    .as_ref()
-                    .and_then(|(cat, cmid)| (cmid == &message_id).then(|| cat.clone()))
-            })
-            .unwrap_or_else(now_iso);
-        if current
-            .as_ref()
-            .is_some_and(|(cat, cmid)| cat == &at && cmid == &message_id)
-        {
-            return Ok(MarkReadResult {
+        let from_cursor = |current: Option<(String, Option<String>)>| {
+            let at = last_at
+                .clone()
+                .or_else(|| {
+                    current
+                        .as_ref()
+                        .and_then(|(at, id)| (id == &message_id).then(|| at.clone()))
+                })
+                .unwrap_or_else(now_iso);
+            let changed = current
+                .as_ref()
+                .is_none_or(|(old_at, old_id)| old_at != &at || old_id != &message_id);
+            MarkReadResult {
                 at,
-                message_id,
-                changed: false,
-            });
+                message_id: message_id.clone(),
+                changed,
+            }
+        };
+        let observed = from_cursor(self.read_cursor_record(workspace_id));
+        if !observed.changed {
+            return Ok(observed);
         }
         let file = self.read_cursor_file(workspace_id)?;
-        let mut body = serde_json::to_string(&json!({
-            "at": at,
-            "messageId": message_id,
-        }))
-        .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
-        body.push('\n');
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
+        }
+        let _lock =
+            peer_store::DirectoryLock::acquire(&file, std::time::Duration::from_secs(2), None)?;
+        let receipt = from_cursor(self.read_cursor_record(workspace_id));
+        if !receipt.changed {
+            return Ok(receipt);
+        }
+        if let Some(reader) = &reader {
+            reader.check()?;
+        }
+        snapshot.check()?;
+        let body = format!(
+            "{}\n",
+            json!({"at":receipt.at,"messageId":receipt.message_id})
+        );
         atomic_write(&file, body.as_bytes())?;
-        Ok(MarkReadResult {
-            at,
-            message_id,
-            changed: true,
-        })
+        Ok(receipt)
     }
 
     /// Bounded paginated read of visible bot conversation messages (newest-tail pagination).
@@ -1119,86 +1225,90 @@ impl BotDirectory {
         limit: usize,
         before_message_id: Option<&str>,
     ) -> Result<InteractionPage, ProjectError> {
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(|p| p.is_active())
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let familiarize_offer = (before_message_id.is_none() && profile.familiarize.is_none())
-            .then(default_familiarize_offer);
-        let Some(conv_id) = profile.agent_conversation_id.as_deref() else {
-            return Ok(InteractionPage {
+        self.read_interaction_window(
+            workspace_id,
+            limit,
+            before_message_id,
+            &ReadConversationOptions::default(),
+            true,
+        )
+    }
+
+    fn read_interaction_window(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        before: Option<&str>,
+        opts: &ReadConversationOptions,
+        verify_on_miss: bool,
+    ) -> Result<InteractionPage, ProjectError> {
+        retry_version_changed(|| {
+            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            self.read_interaction_window_once(&snapshot, limit, before, opts, verify_on_miss)
+        })
+    }
+
+    fn read_interaction_window_once(
+        &self,
+        snapshot: &ProfileSnapshot,
+        limit: usize,
+        before: Option<&str>,
+        opts: &ReadConversationOptions,
+        verify_on_miss: bool,
+    ) -> Result<InteractionPage, ProjectError> {
+        use peer_store::InteractionChange;
+        let profile = &snapshot.profile;
+        let familiarize_offer =
+            (before.is_none() && profile.familiarize.is_none()).then(default_familiarize_offer);
+        let cap = limit.clamp(1, 200);
+        let query = json!([
+            cap,
+            before,
+            opts.presentation_only,
+            profile.familiarize.is_none(),
+            opts.accept_fragments,
+        ])
+        .to_string();
+        let empty = || {
+            let source_version =
+                crate::bot_interactions::empty_source_version(&self.data_home, profile, &query);
+            let change = match opts.source_version.as_deref() {
+                Some(offered) if offered == source_version => InteractionChange::Unchanged,
+                Some(_) => InteractionChange::Refresh,
+                None => InteractionChange::Window,
+            };
+            InteractionPage {
                 messages: Vec::new(),
                 next_cursor: None,
-                source_version: "0".to_owned(),
-                familiarize_offer,
-            });
-        };
-        let cap = limit.clamp(1, 200);
-        let page = self.conversations.fold_committed(
-            conv_id,
-            || (std::collections::VecDeque::new(), false, false),
-            |(visible, found_cursor, has_more), row, _| {
-                if !*found_cursor && is_visible_bot_message(&row) {
-                    if before_message_id.is_some_and(|cursor| row["id"] == cursor) {
-                        *found_cursor = true;
-                    } else {
-                        if visible.len() == cap {
-                            visible.pop_front();
-                            *has_more = true;
-                        }
-                        visible.push_back(row);
-                    }
-                }
-                Ok(())
-            },
-        );
-        let ((selected, _, has_more), source) = match page {
-            Ok(value) => value,
-            Err(StoreError::NotFound) => {
-                return Ok(InteractionPage {
-                    messages: Vec::new(),
-                    next_cursor: None,
-                    source_version: "0".to_owned(),
-                    familiarize_offer,
-                });
+                window_source_version: source_version.clone(),
+                source_version,
+                change,
+                familiarize_offer: familiarize_offer.clone(),
             }
-            Err(error) => return Err(error.into()),
         };
-        let source_version = source.source_revision;
-        let turn_ids: HashSet<_> = selected
-            .iter()
-            .filter_map(|row| row["turnId"].as_str())
-            .collect();
-        let mut turns = HashMap::new();
-        if !turn_ids.is_empty() {
-            let (linked, observed) =
-                self.conversations
-                    .fold_committed(conv_id, HashMap::new, |turns, mut row, _| {
-                        if message_kind(&row) == "agent_turn"
-                            && let Some(id) = row["id"].as_str().filter(|id| turn_ids.contains(id))
-                        {
-                            let id = id.to_owned();
-                            // The process view owns rounds. The interaction page
-                            // only carries the public narration and timing.
-                            if let Some(record) = row.as_object_mut() {
-                                record.remove("rounds");
-                            }
-                            turns.insert(id, row);
-                        }
-                        Ok(())
-                    })?;
-            if source_version != observed.source_revision {
-                return Err(StoreError::VersionChanged.into());
-            }
-            turns = linked;
-        }
+        let Some(reader) = self.interaction_reader(profile)? else {
+            snapshot.check()?;
+            return Ok(empty());
+        };
+        let window = reader.window(peer_store::InteractionQuery {
+            limit: cap,
+            before,
+            scope_key: &query,
+            source_version: opts.source_version.as_deref(),
+            delta_cursor: opts.delta_cursor.as_deref(),
+            accept_fragments: opts.accept_fragments,
+            verify_on_miss,
+        })?;
+        snapshot.check()?;
+        let selected = window.messages;
+        let turns = window.turns;
         let mut page = Vec::with_capacity(selected.len() + turns.len());
         let mut included = HashSet::new();
         for message in &selected {
             let mut presentation = message.clone();
             let turn = message["turnId"].as_str().and_then(|id| turns.get(id));
             if let Some(turn) = turn {
+                crate::bot_interactions::attach_direct_steps(&mut presentation, turn);
                 if let Some(kind) = turn["turnKind"].as_str() {
                     presentation["turnKind"] = json!(kind);
                 }
@@ -1217,8 +1327,6 @@ impl BotDirectory {
             let Some(turn) = turns.get(turn_id) else {
                 continue;
             };
-            let mut turn = turn.clone();
-            crate::runner::hydrate_agent_turn_record(&self.data_home, workspace_id, &mut turn);
             if !turn["publicUpdates"]
                 .as_array()
                 .is_some_and(|updates| !updates.is_empty())
@@ -1241,9 +1349,11 @@ impl BotDirectory {
                 "meta": { "workId": turn["meta"]["workId"] },
             }));
         }
-        let next_cursor = if has_more {
+        let next_cursor = if let InteractionChange::Delta { continuation, .. } = &window.change {
+            continuation.clone()
+        } else if window.has_more {
             selected
-                .front()
+                .first()
                 .and_then(|m| m["id"].as_str())
                 .map(str::to_owned)
         } else {
@@ -1252,8 +1362,47 @@ impl BotDirectory {
         Ok(InteractionPage {
             messages: page,
             next_cursor,
-            source_version,
+            source_version: reader.source_revision().to_owned(),
+            window_source_version: window.source_version,
+            change: window.change,
             familiarize_offer,
+        })
+    }
+
+    pub fn read_interaction_fragment(
+        &self,
+        workspace_id: &str,
+        message: &str,
+        attachment: Option<&str>,
+        field: Option<&str>,
+        offset: usize,
+    ) -> Result<Value, ProjectError> {
+        retry_version_changed(|| {
+            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            let id = snapshot
+                .profile
+                .agent_conversation_id
+                .as_deref()
+                .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+            let fragment = self
+                .conversations
+                .interaction_reader(workspace_id, id, crate::bot_interactions::project)?
+                .content_fragment(message, attachment, field, offset)?;
+            snapshot.check()?;
+            fragment.ok_or_else(|| ProjectError::code("NOT_FOUND"))
+        })
+    }
+
+    fn interaction_card_facts(&self, workspace_id: &str) -> Result<Vec<Value>, ProjectError> {
+        retry_version_changed(|| {
+            let snapshot = self.active_profile_snapshot(workspace_id)?;
+            let reader = self.interaction_reader(&snapshot.profile)?;
+            let facts = reader
+                .map(|reader| reader.card_facts())
+                .transpose()?
+                .unwrap_or_default();
+            snapshot.check()?;
+            Ok(facts)
         })
     }
 
@@ -1490,7 +1639,16 @@ impl BotDirectory {
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Value {
-        match self.read_pending_inputs(workspace_id, thread) {
+        self.project_pending_inputs(workspace_id, thread, true)
+    }
+
+    fn project_pending_inputs(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
+    ) -> Value {
+        match self.read_pending_inputs(workspace_id, thread, verify_on_miss) {
             Ok((rows, total)) => json!({
                 "pendingInputsTruncated": total > rows.len(),
                 "pendingInputs": rows,
@@ -1508,46 +1666,48 @@ impl BotDirectory {
         &self,
         workspace_id: &str,
         thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
+    ) -> Result<(Vec<Value>, usize), ProjectError> {
+        retry_version_changed(|| {
+            self.read_pending_inputs_once(workspace_id, thread, verify_on_miss)
+        })
+    }
+
+    fn read_pending_inputs_once(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+        verify_on_miss: bool,
     ) -> Result<(Vec<Value>, usize), ProjectError> {
         const LIMIT: usize = 50;
         const PREVIEW_CHARS: usize = 4_096;
-        let profile = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let (inputs, delivered) = InputQueue::new(&self.data_home).unread_inputs(workspace_id)?;
-        let mut queued: Vec<_> = inputs
+        let snapshot = self.active_profile_snapshot(workspace_id)?;
+        let mut queued: Vec<_> = InputQueue::new(&self.data_home)
+            .display_unread(workspace_id)?
             .into_iter()
-            .skip(delivered)
             .filter(|row| &row.thread_target == thread)
             .collect();
         if queued.is_empty() {
+            snapshot.check()?;
             return Ok((Vec::new(), 0));
         }
-        if let Some(parent) = profile.agent_conversation_id {
+        if let Some(parent) = &snapshot.profile.agent_conversation_id {
             let ids: HashSet<_> = queued.iter().map(|row| row.input_id.as_str()).collect();
-            // The cursor can lag a successful append. Check committed history by exact ID.
-            let result = self.conversations.fold_committed(
-                thread.conversation(&parent),
-                HashSet::new,
-                |present, message, _| {
-                    if let Some(id) = message["id"]
-                        .as_str()
-                        .and_then(|id| id.strip_prefix("input-"))
-                        && ids.contains(id)
-                    {
-                        present.insert(id.to_owned());
-                    }
-                    Ok(())
-                },
+            let reader = self.conversations.interaction_reader(
+                workspace_id,
+                thread.conversation(parent),
+                crate::bot_interactions::project,
             );
-            match result {
-                Ok((present, _)) => queued.retain(|row| !present.contains(&row.input_id)),
+            match reader {
+                Ok(reader) => {
+                    let present = reader.delivered(&ids, verify_on_miss)?;
+                    queued.retain(|row| !present.contains(&row.input_id));
+                }
                 Err(StoreError::NotFound) => {}
                 Err(error) => return Err(error.into()),
             }
         }
+        snapshot.check()?;
         let total = queued.len();
         let rows = queued
             .into_iter()
@@ -1573,36 +1733,69 @@ impl BotDirectory {
     /// Canonical readConversation entry point serving default paginated view, `view: "cards"`,
     /// `view: "interactions"` (coordination-isolated), and `processFor` trace drilldown.
     pub fn read_conversation(&self, workspace_id: &str, opts: &ReadConversationOptions) -> Value {
-        let Some(profile) = self.profiles.read(workspace_id).filter(|p| p.is_active()) else {
-            return json!({ "ok": false, "code": "NOT_FOUND" });
-        };
-
         let before = opts.before.as_deref().filter(|s| !s.is_empty());
-        if let Some(pf) = opts.process_for.as_deref()
-            && (pf.trim().is_empty() || pf.encode_utf16().count() > 500 || opts.presentation_only)
-        {
-            return json!({ "ok": false, "code": "INVALID_INPUT" });
-        }
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {
             let size = opts.limit.filter(|&l| l > 0).unwrap_or(50).min(100);
             let pending = before.is_none().then(|| {
-                self.pending_input_projection(workspace_id, &ConversationThreadTarget::MainChat)
+                self.project_pending_inputs(
+                    workspace_id,
+                    &ConversationThreadTarget::MainChat,
+                    false,
+                )
             });
-            let mut result = match self.read_interactions(workspace_id, size, before) {
+            let mut result = match self.read_interaction_window(
+                workspace_id,
+                size,
+                before,
+                opts,
+                false,
+            ) {
                 Ok(page) => {
-                    let mut out = json!({
-                        "ok": true,
-                        "messages": page.messages,
-                        "nextCursor": page.next_cursor,
-                        "sourceVersion": page.source_version,
-                    });
-                    if let Some(offer) = page.familiarize_offer {
-                        out["familiarizeOffer"] = json!(offer);
+                    use peer_store::InteractionChange;
+                    match page.change {
+                        InteractionChange::Unchanged => json!({
+                            "ok": true, "status": "unchanged", "sourceVersion": page.window_source_version,
+                        }),
+                        InteractionChange::Window
+                        | InteractionChange::Refresh
+                        | InteractionChange::Delta { .. } => {
+                            let mut out = json!({
+                                "ok": true,
+                                "messages": page.messages,
+                                "nextCursor": page.next_cursor,
+                                "sourceVersion": page.window_source_version,
+                            });
+                            if let Some(offer) = page.familiarize_offer {
+                                out["familiarizeOffer"] = json!(offer);
+                            }
+                            match page.change {
+                                InteractionChange::Refresh => out["status"] = json!("refresh"),
+                                InteractionChange::Delta {
+                                    base_source_version,
+                                    ..
+                                } => {
+                                    out["status"] = json!("delta");
+                                    out["baseSourceVersion"] = json!(base_source_version);
+                                    out["hasMore"] = json!(!out["nextCursor"].is_null());
+                                }
+                                _ => {}
+                            }
+                            out
+                        }
                     }
-                    out
                 }
-                Err(err) => json!({ "ok": false, "code": err.code }),
+                Err(err) if err.code == "NOT_FOUND" => {
+                    return json!({ "ok": false, "code": err.code });
+                }
+                Err(err) => {
+                    let availability = match err.code {
+                        "INTERACTION_MODEL_REBUILDING" => "rebuilding",
+                        "BACKGROUND_VERSION_CHANGED" => "version_changed",
+                        _ => "damaged",
+                    };
+                    json!({ "ok": false, "code": err.code, "availability": availability })
+                }
             };
             if let Some(Value::Object(pending)) = pending {
                 result.as_object_mut().unwrap().extend(pending);
@@ -1610,13 +1803,14 @@ impl BotDirectory {
             return result;
         }
 
-        let parent_messages =
-            match self.read_parent_messages(profile.agent_conversation_id.as_deref()) {
-                Ok(msgs) => msgs,
-                Err(err) => return json!({ "ok": false, "code": err.code }),
-            };
-
         if opts.process_for.is_none() && opts.view.as_deref() == Some("cards") {
+            let parent_messages = match self.interaction_card_facts(workspace_id) {
+                Ok(rows) => rows,
+                Err(err) if err.code == "NOT_FOUND" => {
+                    return json!({ "ok": false, "code": err.code });
+                }
+                Err(err) => return json!({ "ok": false, "cards": [], "code": err.code }),
+            };
             return match cards::project_workspace_cards(
                 &self.data_home,
                 workspace_id,
@@ -1627,6 +1821,25 @@ impl BotDirectory {
                 Err(err) => json!({ "ok": false, "cards": [], "code": err.code }),
             };
         }
+
+        let Some(profile) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+        else {
+            return json!({ "ok": false, "code": "NOT_FOUND" });
+        };
+        if let Some(pf) = opts.process_for.as_deref()
+            && (pf.trim().is_empty() || pf.encode_utf16().count() > 500 || opts.presentation_only)
+        {
+            return json!({ "ok": false, "code": "INVALID_INPUT" });
+        }
+
+        let parent_messages =
+            match self.read_parent_messages(profile.agent_conversation_id.as_deref()) {
+                Ok(msgs) => msgs,
+                Err(err) => return json!({ "ok": false, "code": err.code }),
+            };
 
         let projected_cards = match cards::project_workspace_cards(
             &self.data_home,
@@ -1875,19 +2088,39 @@ impl BotDirectory {
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
-        let Some(profile) = self.profiles.read(workspace_id) else {
-            return Err(ProjectError::code("NOT_FOUND"));
-        };
-        if !profile.is_active() {
+        retry_version_changed(|| self.get_bot_once(workspace_id, sessions_by_workspace))
+    }
+
+    fn get_bot_once(
+        &self,
+        workspace_id: &str,
+        sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
+    ) -> Result<BotDetail, ProjectError> {
+        let snapshot = self.profile_snapshot(workspace_id)?;
+        if !snapshot.profile.is_active() {
+            snapshot.check()?;
             return Err(ProjectError::code("ARCHIVED"));
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let messages = self.summary_messages_for_profile(&profile);
-        let row = self.project_row(profile.clone(), &messages, sessions_by_workspace, now_ms);
+        let reader = self.interaction_reader(&snapshot.profile)?;
+        let (messages, head) = reader
+            .as_ref()
+            .map(|reader| reader.directory_facts())
+            .transpose()?
+            .unwrap_or_default();
+        snapshot.check()?;
+        let last_message = head.as_ref().map(project_bot_list_message);
+        let row = self.project_row_with_preview(
+            snapshot.profile.clone(),
+            &messages,
+            last_message.as_ref(),
+            sessions_by_workspace,
+            now_ms,
+        );
         Ok(BotDetail {
             item: row.item,
             path: self.workspace_path(workspace_id),
-            profile,
+            profile: snapshot.profile,
         })
     }
 
@@ -1964,11 +2197,121 @@ impl BotDirectory {
 }
 
 #[cfg(test)]
+thread_local! {
+    static INTERACTION_READ_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::CreateBotProfile;
     use peer_store::NewProjectConversation;
     use tempfile::tempdir;
+
+    #[test]
+    fn bot_directory_reads_consistent_snapshots_during_profile_saves_and_appends() {
+        const WRITES: usize = 60;
+        let home = tempdir().unwrap();
+        let checkout = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, mut profile) = host.bind_workspace(checkout.path(), Some("Bot 0")).unwrap();
+        let workspace_id = workspace.workspace_id;
+        let conversation = profile.agent_conversation_id.clone().unwrap();
+        let profiles = BotProfileStore::new(home.path());
+        let conversations = ConversationStore::new(home.path());
+        let directory = BotDirectory::new(home.path());
+        let at = "2026-11-19T02:00:00.000Z";
+        let append = |generation| {
+            conversations
+                .append_message_idempotent(
+                    &conversation,
+                    &json!({
+                        "id": format!("reply-{generation}"), "role": "assistant",
+                        "kind": "agent_reply", "content": format!("Reply {generation}"),
+                        "createdAt": at
+                    }),
+                    at,
+                    None,
+                )
+                .unwrap();
+        };
+        append(0);
+
+        std::thread::scope(|scope| {
+            let (request, writes) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
+            scope.spawn(move || {
+                for (generation, done) in (1..=WRITES).zip(writes) {
+                    profile.display_name = format!("Bot {generation}");
+                    profile = profiles.save(profile.clone()).unwrap();
+                    append(generation);
+                    done.send(()).unwrap();
+                }
+            });
+            let interleave_write = || {
+                let request = request.clone();
+                INTERACTION_READ_INTERLEAVE.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        let (done, saved) = std::sync::mpsc::channel();
+                        request.send(done).unwrap();
+                        saved
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    }));
+                });
+            };
+            let sessions = HashMap::new();
+            for generation in (1..=WRITES).step_by(2) {
+                // Publish both sources after the reader captures its first scope.
+                interleave_write();
+                let detail = directory.get_bot(&workspace_id, &sessions).unwrap();
+                assert_eq!(detail.item.profile, detail.profile);
+                assert_eq!(detail.profile.display_name, format!("Bot {generation}"));
+                assert_eq!(detail.item.preview, format!("Reply {generation}"));
+                assert_eq!(
+                    detail.profile.agent_conversation_id.as_deref(),
+                    Some(conversation.as_str())
+                );
+
+                interleave_write();
+                let page = directory.read_interactions(&workspace_id, 3, None).unwrap();
+                assert_eq!(page.messages.len(), 3);
+                for (row, generation) in page.messages.iter().zip(generation - 1..=generation + 1) {
+                    assert_eq!(row["id"], format!("reply-{generation}"));
+                    assert_eq!(row["content"], format!("Reply {generation}"));
+                }
+            }
+        });
+        let detail = directory.get_bot(&workspace_id, &HashMap::new()).unwrap();
+        assert_eq!(detail.profile.display_name, format!("Bot {WRITES}"));
+        assert_eq!(detail.item.preview, format!("Reply {WRITES}"));
+    }
+
+    #[test]
+    fn directory_retries_only_version_changes_up_to_five_attempts() {
+        let mut attempts = 0;
+        let result = retry_version_changed(|| {
+            attempts += 1;
+            Err::<(), _>(StoreError::VersionChanged.into())
+        });
+        assert_eq!(result.unwrap_err().code, StoreError::VersionChanged.code());
+        assert_eq!(attempts, 5);
+
+        for error in [
+            StoreError::HistoryCorrupt,
+            StoreError::HistoryMissing,
+            StoreError::NotFound,
+            StoreError::ReadModelRebuilding,
+        ] {
+            let mut attempts = 0;
+            let result = retry_version_changed(|| {
+                attempts += 1;
+                Err::<(), _>(error.into())
+            });
+            assert_eq!(result.unwrap_err().code, error.code());
+            assert_eq!(attempts, 1);
+        }
+    }
 
     #[test]
     fn bot_directory_lists_active_bots_with_unread_and_attention() {
@@ -2088,6 +2431,98 @@ mod tests {
             .unwrap();
         assert_eq!(older.messages.len(), 1);
         assert_eq!(older.messages[0]["id"], "input-1");
+    }
+
+    #[test]
+    fn legacy_windows_keep_large_text_and_inline_images_with_opt_in_fragments() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host.bind_workspace(project.path(), None).unwrap();
+        let conversation = profile.agent_conversation_id.unwrap();
+        let at = "2026-11-19T01:00:00.000Z";
+        let body = "界".repeat(20_000);
+        let file_text = "attachment ".repeat(32_000);
+        let image_url = "data:image/png;base64,QUJD";
+        let prior = json!({"id":"prior", "role":"assistant","kind":"agent_reply","content":"older","createdAt":at});
+        let large = json!({
+            "id":"large","role":"user","kind":"user_input","content":body,"createdAt":at,
+            "attachments":[
+                {"id":"large-text","kind":"text","text":file_text,"name":"text.txt"},
+                {"id":"small-image","kind":"image","dataUrl":image_url,"name":"image.png"},
+            ],
+        });
+        for row in [prior, large] {
+            host.conversations()
+                .append_message_idempotent(&conversation, &row, at, None)
+                .unwrap();
+        }
+        let directory = host.directory();
+        let legacy = directory
+            .read_interactions(&workspace.workspace_id, 1, None)
+            .unwrap();
+        assert_eq!(legacy.next_cursor.as_deref(), Some("large"));
+        assert_eq!(legacy.messages[0]["content"], body);
+        assert_eq!(legacy.messages[0]["attachments"][0]["text"], file_text);
+        assert_eq!(legacy.messages[0]["attachments"][1]["dataUrl"], image_url);
+        let older = directory
+            .read_interactions(&workspace.workspace_id, 1, legacy.next_cursor.as_deref())
+            .unwrap();
+        assert_eq!(older.messages[0]["id"], "prior");
+
+        let page = directory.read_conversation(
+            &workspace.workspace_id,
+            &ReadConversationOptions {
+                view: Some("interactions".into()),
+                limit: Some(1),
+                accept_fragments: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(page["ok"], true);
+        assert_eq!(page["nextCursor"], "large");
+        assert_eq!(page["messages"][0]["contentFragment"]["field"], "content");
+        assert!(page["messages"][0]["attachments"][0]["text"].is_null());
+        assert!(page["messages"][0]["attachments"][1]["dataUrl"].is_null());
+        assert_eq!(
+            page["messages"][0]["attachments"][0]["contentFragment"]["byteLength"],
+            file_text.len()
+        );
+
+        let image = (0..1000)
+            .find_map(|_| {
+                match directory.read_interaction_fragment(
+                    &workspace.workspace_id,
+                    "large",
+                    Some("small-image"),
+                    Some("dataUrl"),
+                    0,
+                ) {
+                    Ok(fragment) => Some(fragment),
+                    Err(error) if error.code == "INTERACTION_MODEL_REBUILDING" => {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        None
+                    }
+                    Err(error) => panic!("fragment: {error}"),
+                }
+            })
+            .expect("published model");
+        assert_eq!(image["text"], image_url);
+        let file = directory
+            .read_interaction_fragment(
+                &workspace.workspace_id,
+                "large",
+                Some("large-text"),
+                Some("text"),
+                0,
+            )
+            .unwrap();
+        assert_eq!(file["text"], &file_text[..32 * 1024]);
+        assert_eq!(file["nextByte"], 32 * 1024);
+        let again = directory
+            .read_interactions(&workspace.workspace_id, 1, None)
+            .unwrap();
+        assert_eq!(again.messages, legacy.messages);
     }
 
     #[test]

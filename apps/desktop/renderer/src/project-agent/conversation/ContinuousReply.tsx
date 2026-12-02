@@ -12,12 +12,14 @@ import { ReplyAnchors } from './ReplyAnchors';
 import type { ReplyAnchor } from '../state/replyReferenceState';
 import { ReplyPresence } from './ReplyPresence';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
+import { DirectProcess } from './DirectProcess';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, workIndex, taskRows, onOpenWork }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
   readonly actionsReady?: boolean;
+  readonly beforeProcessToggle?: () => void;
   readonly workspaceId: string; readonly reply: BotReplyRow; readonly referenceIds: readonly string[];
   readonly anchors: ReadonlyMap<string, ReplyAnchor>; readonly highlighted: boolean; readonly i18n: I18nRuntime;
   readonly onJump: (id: string) => void; readonly onQuote: (id: string, excerpt: string) => void;
@@ -67,6 +69,9 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       </div>
     </div>)}
     </div>
+    {!running ? reply.messages.filter(entry => entry.directSteps?.length).map(entry =>
+      <DirectProcess key={entry.id} identity={JSON.stringify([workspaceId, entry.turnId, entry.id])}
+        steps={entry.directSteps ?? []} i18n={i18n} beforeToggle={beforeProcessToggle} />) : null}
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
     <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
     <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />

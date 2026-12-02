@@ -1,3 +1,6 @@
+#[path = "project_agent_e2e/adr145.rs"]
+mod adr145;
+
 #[path = "project_agent_e2e/quoted_scope.rs"]
 mod quoted_scope;
 
@@ -138,13 +141,13 @@ async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_lo
     let anchor_for_spawn = anchor_msg_id.clone();
     let anchor_for_reply = anchor_msg_id.clone();
     let server = start_mock_server(vec![
-        // 1. Main Bot user turn round 1: verify read-only projection & delegate via spawn_session
+        // 1. Main Bot checks its role ceiling and delegates through spawn_session
         Box::new(move |req| {
             let tools = tool_names_from_request(req);
             assert!(tools.iter().any(|t| t == "spawn_session"));
             assert!(tools.iter().any(|t| t == "post_reply"));
             assert!(tools.iter().any(|t| t == "read_file"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -2674,7 +2677,14 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                 &json!({"path": "feat_a.txt", "content": "alpha\n"}),
             )
         }),
-        Box::new(|_| sse_text("Wrote feat_a.txt")),
+        Box::new(|_| {
+            sse_tool_call(
+                "wt1-commit",
+                "commit_task_changes",
+                &json!({"paths":["feat_a.txt"],"message":"feat a"}),
+            )
+        }),
+        Box::new(|_| sse_text("Committed feat_a.txt")),
         // Worker 2
         Box::new(|_| {
             sse_tool_call(
@@ -2683,7 +2693,14 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                 &json!({"path": "feat_b.txt", "content": "beta\n"}),
             )
         }),
-        Box::new(|_| sse_text("Wrote feat_b.txt")),
+        Box::new(|_| {
+            sse_tool_call(
+                "wt2-commit",
+                "commit_task_changes",
+                &json!({"paths":["feat_b.txt"],"message":"feat b"}),
+            )
+        }),
+        Box::new(|_| sse_text("Committed feat_b.txt")),
     ]);
 
     let model = mock_model(&server.endpoint);
@@ -2756,22 +2773,6 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
     let bots_snap = bot_list_json(&host);
     assert!(bots_snap.as_array().is_some_and(|a| !a.is_empty()));
 
-    let wt1 = sum1
-        .worktree_path
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap();
-    git_cmd(&wt1, &["add", "feat_a.txt"]);
-    git_cmd(&wt1, &["commit", "-m", "feat a"]);
-
-    let wt2 = sum2
-        .worktree_path
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap();
-    git_cmd(&wt2, &["add", "feat_b.txt"]);
-    git_cmd(&wt2, &["commit", "-m", "feat b"]);
-
     let d1 = host
         .confirm_session_result(&entry.workspace_id, &s1.session_id, Some("passed"))
         .unwrap();
@@ -2805,15 +2806,13 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
             .as_deref(),
         Some("delivered")
     );
-    assert_eq!(
-        updated
-            .iter()
-            .find(|s| s.session_id == s2.session_id)
-            .unwrap()
-            .handoff_status
-            .as_deref(),
-        Some("discarded")
-    );
+    let detail = host
+        .supervisor()
+        .read_verification_detail(&entry.workspace_id, &s2.session_id)
+        .unwrap();
+    assert_eq!(detail["worktreeCleanup"]["status"], "cleaned");
+    assert_eq!(detail["worktreeCleanup"]["discarded"], true);
+    assert!(detail["deliveryReview"]["diffEvidenceRef"].is_string());
     host.close();
 }
 
@@ -2840,7 +2839,7 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
         Box::new(|req| {
             let initial_tools = tool_names_from_request(req);
             assert!(initial_tools.iter().any(|t| t == "activate_skill_pack"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !initial_tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -2868,7 +2867,7 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
                     "expected projected tool {required}"
                 );
             }
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -6386,6 +6385,8 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         LeaseStatus::Acquired { .. }
     ));
 
+    host.runner()
+        .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
     let cancel = CancellationToken::new();
     let input_id = "in-git-query-1";
     let anchor = input_message_id(input_id).unwrap();
@@ -6431,10 +6432,14 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         .await
         .unwrap();
     assert_eq!(report.bot_turns_run, 1);
-    assert!(matches!(
-        report.last_turn.as_ref().map(|t| &t.end),
-        Some(TurnEndKind::ReplyCommitted { .. })
-    ));
+    assert!(
+        matches!(
+            report.last_turn.as_ref().map(|t| &t.end),
+            Some(TurnEndKind::ReplyCommitted { .. })
+        ),
+        "{:?}",
+        report.last_turn
+    );
 
     host.close();
 }
@@ -6473,7 +6478,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             let tools = tool_names_from_request(req);
             assert_eq!(
                 tools.len(),
-                20,
+                26,
                 "unexpected progressive core tools: {tools:?}"
             );
             for name in [
@@ -6493,7 +6498,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(!tools.iter().any(|t| t == "memory_remember"));
             assert!(!tools.iter().any(|t| t == "memory_write"));
             assert!(!tools.iter().any(|t| t == "create_objective"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -6531,7 +6536,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 !tools.iter().any(|t| t == "memory_write"),
                 "duplicate legacy memory_write stays hidden in Progressive mode"
             );
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -9487,15 +9492,15 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
     host.ensure_lease(&ws_id).unwrap();
     let cancel = CancellationToken::new();
 
-    // 1. User requests read-only web research. Main Bot must NOT have `web_fetch`
-    //    or `web_search`, and spawns a `readOnly: true, capabilityPreset: "web_research"` worker.
+    // 1. The Bot can use the same web tools and delegates this research task
+    //    with the read-only web research preset.
     let spawn_bot = start_mock_server(vec![
         Box::new(|req| {
             let tools = tool_names_from_request(req);
             assert!(
-                !tools.contains(&"web_fetch".to_string())
-                    && !tools.contains(&"web_search".to_string()),
-                "main bot must remain offline: {tools:?}"
+                tools.contains(&"web_fetch".to_string())
+                    && tools.contains(&"web_search".to_string()),
+                "missing direct web tools: {tools:?}"
             );
             sse_tool_call(
                 "spawn-web",
@@ -11443,7 +11448,10 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
             sse_text("NO_REPLY")
         }),
     ]);
-    let worker_model = mock_model(&worker.endpoint);
+    // The second response waits up to 15 seconds for the Bot to finish
+    // steering. Keep the model request alive for that entire handshake.
+    let worker_model =
+        mock_model_with_deadline(&worker.endpoint, Wire::Chat, Duration::from_secs(30));
     let bot_model = mock_model(&bot.endpoint);
     let mut permission = AutoAllowPermission;
     let work = host.run_promoted_session(
@@ -12327,19 +12335,35 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     host.ensure_lease(&workspace).unwrap();
     let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
     let at = peer_project_agent::now_iso();
-    let thread = host
-        .conversations()
-        .create(
-            &peer_store::NewConversation {
+    let matter = peer_project_agent::matter::MatterService::new(home.path())
+        .create_user(
+            &workspace,
+            "adr143-matter-test",
+            serde_json::from_value(json!({
+                "title":"Worker question",
+                "goal":"Resolve the path for this Matter",
+                "doneMeans":"The Worker receives an answer",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let thread = matter.receipt["matterId"].as_str().unwrap();
+    host.conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(thread),
                 title: "Matter thread",
-                workspace_path: ws.path().to_str(),
-                mode: "chat",
+                workspace_id: &workspace,
+                workspace_path: None,
+                role: "matter_thread",
+                parent_conversation_id: Some(&parent),
+                mode: "project_agent",
                 created_at: &at,
             },
             None,
+            None,
         )
         .unwrap();
-    let thread = thread["id"].as_str().unwrap();
     host.conversations()
         .append_message_idempotent(
             thread,
@@ -12352,7 +12376,7 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
         )
         .unwrap();
     let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
-    plan["delegationOrigin"]["matterId"] = json!("matter-example");
+    plan["delegationOrigin"]["matterId"] = json!(thread);
     plan["delegationOrigin"]["matterThreadConversationId"] = json!(thread);
     host.supervisor().save_plan_json(&plan).unwrap();
     host.supervisor().promote_queued(&workspace, true).unwrap();
@@ -12386,13 +12410,13 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
             workspace_id: workspace.clone(),
             session_id: None,
             follow_up_epoch: None,
-            matter_id: Some("matter-example".into()),
+            matter_id: Some(thread.into()),
             before_cursor: None,
             limit: None,
         },
     )
     .unwrap();
-    assert_eq!(page.items[0].matter_id.as_deref(), Some("matter-example"));
+    assert_eq!(page.items[0].matter_id.as_deref(), Some(thread));
     let target = session.session_id.clone();
     let bot = start_mock_server(vec![
         Box::new(|req| {
@@ -12441,3 +12465,171 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
 #[path = "../../peer-store/tests/support/kxt_history.rs"]
 #[allow(dead_code)]
 mod kxt_history;
+
+#[tokio::test]
+async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotion() {
+    use peer_protocol::ExecutionResourceOwner;
+    use peer_store::{ResourceAcquire, checkout_write_scope};
+
+    let home = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(root.path(), Some("ClaimBot")).unwrap();
+    let workspace = entry.workspace_id;
+    let parent = profile.agent_conversation_id.unwrap();
+    let cancel = CancellationToken::new();
+    host.ensure_lease(&workspace).unwrap();
+    host.recover_workspace_barrier(&workspace, &cancel)
+        .await
+        .unwrap();
+    host.submit_user_input(&workspace, "claim-input", "Write held.txt", None)
+        .unwrap();
+    host.inputs()
+        .consume(&workspace, &parent, host.conversations(), true)
+        .unwrap();
+    let session = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: workspace.clone(),
+                workspace_path: root.path().into(),
+                parent_conversation_id: parent,
+                anchor_message_ids: vec![input_message_id("claim-input").unwrap()],
+                input_id: "claim-input".into(),
+                surface: "desktop".into(),
+                title: "Write a file".into(),
+                brief: "Create held.txt".into(),
+                kind: "code".into(),
+                read_only: false,
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: None,
+                    kind: "file-exists".into(),
+                    description: "held.txt exists".into(),
+                    path: Some("held.txt".into()),
+                    command: None,
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: Vec::new(),
+                supersedes: None,
+                objective_id: None,
+                isolation: "none".into(),
+                target_repo: None,
+                base_ref: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+
+    let mut ledger = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+    let scope = checkout_write_scope(root.path()).unwrap();
+    let hold = |ledger: &mut ExecutionResourceStore, call: &str| {
+        let ResourceAcquire::Acquired(claim) = ledger
+            .acquire_owned(
+                ExecutionResourceOwner::DirectTurn {
+                    workspace_id: "other-workspace".into(),
+                    conversation_id: "other-bot".into(),
+                    turn_id: "direct-turn".into(),
+                    tool_call_id: call.into(),
+                    host_epoch: "host-epoch".into(),
+                },
+                std::slice::from_ref(&scope),
+                None,
+                &peer_project_agent::now_iso(),
+            )
+            .unwrap()
+        else {
+            panic!("expected a free checkout");
+        };
+        claim
+    };
+    let initial = hold(&mut ledger, "before-promotion");
+    let promote = || {
+        host.supervisor()
+            .promote_queued(&workspace, true)
+            .unwrap()
+            .start
+    };
+    assert!(promote().is_empty());
+    let queued = host.supervisor().scheduler().load_queue(&workspace);
+    assert_eq!(queued[0].session_id, session.session_id);
+    ledger
+        .finish_owned(&initial, &peer_project_agent::now_iso())
+        .unwrap();
+
+    assert_eq!(promote(), std::slice::from_ref(&session.session_id));
+    assert!(
+        promote().is_empty(),
+        "a running worker cannot be promoted twice"
+    );
+    let late = hold(&mut ledger, "after-promotion");
+    let worker_home = home.path().to_owned();
+    let worker_scope = scope.clone();
+    let model_server = start_mock_server(vec![
+        Box::new(move |_| {
+            let ledger = ExecutionResourceStore::open_existing(&worker_home).unwrap();
+            let blocker = ledger
+                .inspect_owned_resources(std::slice::from_ref(&worker_scope))
+                .unwrap()
+                .unwrap();
+            assert_eq!(blocker.owner_kind, "native_worker");
+            sse_tool_call(
+                "write",
+                "write_file",
+                &json!({"path":"held.txt","content":"written"}),
+            )
+        }),
+        Box::new(|_| sse_text("Wrote held.txt.")),
+    ]);
+    let model = mock_model(&model_server.endpoint);
+    let mut permission = AutoAllowPermission;
+    let queued_again = host
+        .run_promoted_session(
+            &workspace,
+            &session.session_id,
+            &model,
+            None,
+            &mut permission,
+            4,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_again.status, "queued");
+    assert!(model_server.requests.lock().unwrap().is_empty());
+    assert!(promote().is_empty());
+    assert_eq!(
+        host.supervisor().scheduler().load_queue(&workspace)[0].order,
+        queued[0].order
+    );
+    assert_eq!(
+        host.supervisor().scheduler().load_queue(&workspace)[0].enqueued_at,
+        queued[0].enqueued_at
+    );
+
+    ledger
+        .finish_owned(&late, &peer_project_agent::now_iso())
+        .unwrap();
+    assert_eq!(promote(), std::slice::from_ref(&session.session_id));
+    let done = host
+        .run_promoted_session(
+            &workspace,
+            &session.session_id,
+            &model,
+            None,
+            &mut permission,
+            4,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed", "{:?}", done.stop);
+    assert_eq!(
+        fs::read_to_string(root.path().join("held.txt")).unwrap(),
+        "written"
+    );
+    assert!(ledger.inspect_owned_resources(&[scope]).unwrap().is_none());
+    host.close();
+}

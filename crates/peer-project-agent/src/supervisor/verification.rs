@@ -473,6 +473,7 @@ impl SessionSupervisor {
 
         let mut updated = started.clone();
         updated["delegationOrigin"]["verifierConversationId"] = Value::Null;
+        let review = self.observe_delivery_review(&updated);
         self.evaluate_deterministic_criteria(&mut updated);
         let mut refs = self.indexed_evidence_refs_for_plan(&updated);
         self.verify_plan(
@@ -515,6 +516,9 @@ impl SessionSupervisor {
                     "verifier_timeout"
                 };
                 return Err(ProjectError::code(code));
+            }
+            if let Some(evidence) = self.finish_delivery_review(&mut updated, review, &refs) {
+                refs.insert(evidence);
             }
             let mut refs: Vec<_> = refs.into_iter().collect();
             refs.sort();

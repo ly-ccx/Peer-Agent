@@ -1,3 +1,4 @@
+export type { BotDirectAction, BotDirectStep } from './bot-direct-step.ts';
 export { WORK_HOOK_SEMANTIC_FLOOR, nativeWorkHasHookFacts } from './work-hook.ts';
 export type { AttentionCard, BotDecisionSnapshot, BotAttentionItem, BotAttentionRequest, BotAttentionResult } from './attention.ts';
 export type {
@@ -1008,6 +1009,13 @@ export interface ClientToolCallPollResult {
 
 export type PermissionDuration = 'once' | 'task' | 'session' | 'scope' | 'persistent' | 'denied';
 
+export interface LocalWritePermissionScope {
+  readonly kind: 'local_write';
+  readonly executionRoot: string;
+  readonly temporaryRoot: string;
+  readonly enforcement: 'provider_path_checks' | 'approval_required_no_os_sandbox';
+}
+
 export interface PermissionGrant {
   /** Host-issued policy version; audit provenance, never a client authority token. */
   readonly policyRevision?: string;
@@ -1015,7 +1023,7 @@ export interface PermissionGrant {
   readonly toolCallId: string;
   readonly granted: boolean;
   readonly duration: PermissionDuration;
-  readonly scope?: string | import('./local-image.ts').LocalImagePermissionScope | import('./local-read.ts').LocalReadPermissionScope;
+  readonly scope?: string | import('./local-image.ts').LocalImagePermissionScope | import('./local-read.ts').LocalReadPermissionScope | LocalWritePermissionScope;
   readonly decidedAt: string;
 }
 
@@ -1109,6 +1117,8 @@ export interface Evidence {
   readonly artifactRefs: readonly string[];
   /** Host/Provider observation before tools/call; never read from server output. */
   readonly dispatchOutcome?: 'not_dispatched';
+  /** Durable native recovery proof for an unstarted dispatch of a logical call. */
+  readonly retiredDispatchId?: string;
 }
 
 /** Native MCP attempt metadata, including denials and failed initialization. */

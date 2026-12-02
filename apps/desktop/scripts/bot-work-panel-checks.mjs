@@ -34,13 +34,16 @@ export async function taskEntry(page, session, { source = 'active' } = {}) {
   return page.locator('.bot-touchbar-tray .bot-tray-row').filter({ has: page.getByText(session.title, { exact: true }) });
 }
 
-export async function legacySessionEntry(page, session) {
+export async function workPanelSessionEntry(page, session) {
   await openWorkPanel(page);
-  const group = page.locator('.bot-work-panel [data-group="legacy"]');
-  if (await group.getAttribute('open') === null) await group.locator(':scope > summary').click();
-  const row = group.locator(`button[data-session-id=${JSON.stringify(session.sessionId)}]`);
+  const row = page.locator(`.bot-work-panel button.bot-work-panel-row[data-session-id=${JSON.stringify(session.sessionId)}]`);
+  if (!await row.count()) {
+    const more = page.locator('.bot-work-panel-more[aria-expanded="false"]');
+    for (const button of await more.all()) {
+      if (!await row.count()) await button.click();
+    }
+  }
   await row.waitFor();
-  await page.waitForFunction(() => Boolean(document.querySelector('.bot-work-panel [data-group="legacy"][open][data-motion-settled="true"]')));
   return row;
 }
 
@@ -99,11 +102,10 @@ export function assertWorkPanelGeometry(bounds, appearance) {
   assert.equal(bounds.cardInnerRight - bounds.panel.right, 10);
   assert.equal(bounds.cardInnerBottom - bounds.panel.bottom, 10);
   assert.ok(bounds.panel.left >= bounds.sidebar.right);
-  assert.equal(bounds.panelHeader.height, 42);
-  assert.equal(bounds.auxiliaryBottomGap, 0);
-  assert.equal(bounds.auxiliaryFlex, '0 0 auto');
+  assert.equal(bounds.panelHeader.height, 44);
+  assert.ok(bounds.auxiliaryBottomGap >= 0);
   assert.equal(bounds.horizontalOverflow, 0);
-  assert.equal(bounds.background, appearance === 'dark' ? 'rgb(29, 29, 34)' : 'rgb(255, 255, 255)');
+  assert.equal(bounds.background, appearance === 'dark' ? 'rgb(25, 25, 28)' : 'rgb(255, 255, 255)');
   const border = appearance === 'dark' ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 15, 22, 0.09)';
   assert.ok(bounds.borderToken, 'the Frost border token must resolve');
   assert.deepEqual(bounds.borders, Array.from({ length: 4 }, () => ['1px', 'solid', border]));
@@ -147,14 +149,15 @@ export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide 
   assert.equal(await toggle.getAttribute('aria-expanded'), String(!open));
   if (open) await panel.waitFor({ state: 'hidden' });
   const hit = reverse ? await toggle.boundingBox() : null;
-  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1, scaleFactor });
+  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1, scaleFactor, holdPanelForReverse: reverse });
+  let reverseStart;
   try {
     if (hit) {
-      await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
-      await page.waitForFunction(() => document.querySelector('.bot-work-panel').getAnimations().some(animation =>
-        animation.transitionProperty === 'transform' && animation.playState === 'running' && animation.currentTime >= 70),
-      null, { timeout: 3000 });
-      await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
+      const x = hit.x + hit.width / 2, y = hit.y + hit.height / 2;
+      await page.mouse.click(x, y);
+      reverseStart = await toggle.evaluate(button => button.__rcMotionReverseStart);
+      assert.ok(reverseStart, 'work panel opacity transition did not start');
+      await page.mouse.click(x, y);
     } else {
       await (open ? toggle : panel.locator('.matter-icon-button')).click();
     }
@@ -178,11 +181,15 @@ export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide 
       }
       assert.equal(Number(fade.to), Number(entering));
       if (click === 1) assert.equal(Number(fade.from), Number(!entering));
-      else assert.ok(Number(fade.from) > 0 && Number(fade.from) < 1, 'reverse fade starts at current opacity');
+      else assert.ok(Number(fade.from) > 0 && Number(fade.from) < 1
+        && Math.abs(Number(fade.from) - reverseStart.opacity) < 0.001,
+      `reverse fade starts at current opacity: ${JSON.stringify({ reverseStart, fade })}`);
       assert.deepEqual(slide.to, entering ? { translateX: 0, scale: 1 } : { translateX: 14, scale: 0.988 });
       if (click === 1) assert.deepEqual(slide.from, entering ? { translateX: 18, scale: 0.985 } : { translateX: 0, scale: 1 });
       else assert.ok(slide.from.translateX > 0 && slide.from.translateX < (entering ? 14 : 18)
-        && slide.from.scale > (entering ? 0.988 : 0.985) && slide.from.scale < 1, 'reverse slide starts at current transform');
+        && slide.from.scale > (entering ? 0.988 : 0.985) && slide.from.scale < 1
+        && Math.abs(slide.from.translateX - reverseStart.translateX) < 0.01
+        && Math.abs(slide.from.scale - reverseStart.scale) < 0.0001, 'reverse slide starts at current transform');
       const companion = wide ? get('primary', 'margin-right') : get('scrim', 'opacity');
       if (click === 1) assert.equal(companion.duration, entering ? (wide ? 220 : 200) : 170);
       assert.equal(companion.easing, easing);
@@ -204,9 +211,9 @@ export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide 
     assert.equal(last.panelOpacity, Number(settledOpen));
     assert.equal(last.primaryMargin, wide && settledOpen ? 372 : 0);
     assert.equal(last.scrimOpacity, !wide && settledOpen ? 1 : 0);
-    return capture;
+    return reverse ? { ...capture, reverseStart } : capture;
   } finally {
-    await toggle.evaluate(button => { delete button.__rcMotionCapture; });
+    await toggle.evaluate(button => { delete button.__rcMotionCapture; delete button.__rcMotionReverseStart; });
   }
 }
 
@@ -312,11 +319,11 @@ export async function checkWorkPanelLayout({ page, report, captureDirectory }) {
 
 /** Independent task rows navigate by session identity instead of impersonating a task group. */
 export async function checkParallelPanelTasks({ page, until, report, captureDirectory, change, initial }) {
-  const rows = page.locator('.bot-work-panel [data-group="legacy"] button[data-session-id]');
+  const rows = page.locator('.bot-work-panel button.bot-work-panel-row[data-session-id]');
   const parallel = { ...initial.sessions[0], sessionId: 'rc-independent-work', title: '三处界面改动一起提交到当前分支',
     origin: { ...initial.sessions[0].origin, anchorMessageId: 'rc-message-9498' } };
   const viewport = page.viewportSize(), theme = await page.evaluate(() => document.documentElement.dataset.theme);
-  const workspace = page.locator('.matter-detail').filter({ hasText: '只读历史' });
+  const workspace = page.locator('.bot-task-workspace');
   const parent = page.locator('.bot-crumb-parent');
   const cases = [];
   try {
@@ -325,7 +332,7 @@ export async function checkParallelPanelTasks({ page, until, report, captureDire
     for (const [width, appearance] of [[1280, 'dark'], [760, 'light']]) {
       await page.setViewportSize({ width, height: 860 });
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
-      await legacySessionEntry(page, initial.sessions[0]);
+      await workPanelSessionEntry(page, initial.sessions[0]);
       const ids = await rows.evaluateAll(nodes => nodes.map(node => node.dataset.sessionId));
       assert.equal(new Set(ids).size, 2);
       const bounds = await rows.evaluateAll(nodes => nodes.map(node => ({ left: node.getBoundingClientRect().left,
@@ -336,15 +343,14 @@ export async function checkParallelPanelTasks({ page, until, report, captureDire
       for (const session of [initial.sessions[0], parallel]) {
         await rows.filter({ has: page.getByText(session.title, { exact: true }) }).click();
         await page.locator('.bot-main-head').getByRole('heading', { name: session.title, exact: true }).waitFor();
-        await workspace.getByText(session.sessionId, { exact: true }).waitFor();
-        assert.equal(await workspace.getByRole('textbox').count(), 0);
+        await workspace.waitFor();
         await parent.click();
         await workspace.waitFor({ state: 'hidden' });
-        await legacySessionEntry(page, initial.sessions[0]);
+        await workPanelSessionEntry(page, initial.sessions[0]);
       }
       cases.push({ width, appearance, sameLevel: true, uniqueRows: true, independentNavigation: true });
     }
-    report.parallelWork = { unclaimedGroup: true, readOnly: true, cases };
+    report.parallelWork = { unifiedList: true, taskWorkspace: true, cases };
   } finally {
     if (await parent.isVisible()) await parent.click();
     await page.setViewportSize(viewport); await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);

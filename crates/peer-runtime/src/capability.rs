@@ -22,6 +22,9 @@ impl CapabilityError {
                 "The shell policy blocked a command classified as destructive."
             }
             "invalid_cwd" => "The shell host could not use the working directory.",
+            "git_path_not_found" => "The Git query path does not exist or cannot be read.",
+            "file_unavailable" => "The requested file path does not exist or cannot be read.",
+            "read_scope_invalid" => "The requested read path is not a valid file or directory.",
             "automation_high_risk_blocked" => {
                 "The automation policy blocked the high-risk shell call."
             }
@@ -68,6 +71,7 @@ impl From<peer_store::ResourceError> for CapabilityError {
 pub enum ProviderPermission {
     Read,
     ConversationGoal,
+    ProjectControl,
     WorkingPlan,
     UserInput,
     FileWrite,

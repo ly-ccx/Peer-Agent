@@ -8,11 +8,17 @@ mod claims;
 mod closure;
 mod database;
 mod materialization;
+mod owners;
 mod scopes;
 mod settlement;
+pub use owners::{
+    OwnedResourceClaim, ResourceAcquire, ResourceBlocker, StoppedWorktreeClaim,
+    WorktreeOperationIntent, WorktreeReconciliation,
+};
 pub use scopes::{
-    ResourceIdentity, directory_resource, file_metadata_identity, file_resource,
-    provider_execution_scopes, provider_file_scopes, resource_conflicts,
+    ResourceIdentity, checkout_write_scope, directory_resource, file_metadata_identity,
+    file_resource, git_common_dir, provider_execution_scopes, provider_file_scopes,
+    resource_conflicts,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

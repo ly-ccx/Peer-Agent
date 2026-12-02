@@ -3,14 +3,14 @@ import { INTERACTIVE_INSPECT_CAPABILITY } from '@peer-agent/protocol';
 import { DELEGATION_CAPABILITY_IDS, MEMORY_CAPABILITY_IDS } from './tool-specs.mjs';
 
 /**
- * project_agent 回合能看见、能执行的能力。
- * 这是白名单的唯一定义。后续卡片只往这个数组追加 capabilityId。
- * 调度 id 来自 tool-specs，桌面执行闸与以后的 TUI 都调用这里。
+ * Compatibility host ceiling for Bot chat and Matter. Native direct turns
+ * use the Rust provider projection and its durable authorization chain.
  */
 export const PROJECT_AGENT_ALLOWED_CAPABILITIES = Object.freeze([
   'local.file.list',
   'local.file.read',
   'local.git.query',
+  'local.tool-result.read',
   INTERACTIVE_INSPECT_CAPABILITY,
   'local.image.read',
   'local.file.search',
@@ -22,11 +22,11 @@ export const PROJECT_AGENT_ALLOWED_CAPABILITIES = Object.freeze([
 
 const ALLOWED = new Set(PROJECT_AGENT_ALLOWED_CAPABILITIES);
 
-/** permission-gate 在该模式下应拒绝的 kind。本卡不改 permission-gate，执行闸在授权前用这份名单兜底。 */
+/** The compatibility route keeps its existing write and browser ceiling. */
 const DENIED_PERMISSION_KINDS = new Set(['file-write', 'shell']);
 
 export function isProjectAgentTurn({ mode, role } = {}) {
-  return mode === 'project_agent' || role === 'project_agent';
+  return mode === 'project_agent' || role === 'project_agent' || role === 'matter_thread';
 }
 
 export function isProjectAgentCapabilityAllowed(capabilityId) {

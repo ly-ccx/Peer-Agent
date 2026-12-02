@@ -53,7 +53,7 @@
           <span data-i18n="hero.line1">An AI colleague</span>
           <span class="line-muted" data-i18n="hero.line2">for each project.</span>
         </h1>
-        <p class="intro" data-i18n="hero.body">Bind a repository or folder to a Project Bot. Give it an outcome in the main conversation. It follows the work in the background, brings choices that need you to the Work Panel, and leaves a compact delivery card when the result has been verified.</p>
+        <p class="intro" data-i18n="hero.body">Bind a repository or folder to a Project Bot and tell it what you want to achieve. It can use tools within your permissions or delegate longer work in the background. Follow Matters and delegated tasks in the Work Panel, and open the delivery card when a result is verified.</p>
         <div class="actions">
           <a class="button primary" href="#get">
             <span data-i18n="hero.download">Get the 0.1 preview</span>
@@ -213,7 +213,7 @@
                     </div>
                   </div>
                   <div class="sim-wp-section">
-                    <h4 data-i18n="sim.wpTasks">Matters</h4>
+                    <h4 data-i18n="sim.wpTasks">Selected Matter</h4>
                     <div id="sim-wp-tasks">
                       <div class="sim-task-item">
                         <div class="sim-task-top"><span id="sim-matter-name">#12 · Router startup</span></div>
@@ -222,14 +222,14 @@
                     </div>
                   </div>
                   <div class="sim-wp-section">
-                    <h4 data-i18n="sim.wpAgents">Runs</h4>
+                    <h4 data-i18n="sim.wpAgents">Runs for this Matter</h4>
                     <div id="sim-wp-agents">
                       <div class="sim-task-item"><div class="sim-task-top"><span>Run · startup trace</span><span class="cli-muted">Completed</span></div></div>
                       <div class="sim-task-item"><div class="sim-task-top"><span>Run · router fix</span><span class="cli-muted">Waiting for scope</span></div></div>
                     </div>
                   </div>
                   <div class="sim-wp-section">
-                    <h4 data-i18n="sim.wpMaterials">Deliverables</h4>
+                    <h4 data-i18n="sim.wpMaterials">Deliverables for this Matter</h4>
                     <div id="sim-wp-materials">
                       <div class="sim-material-row"><span>startup-trace.md</span><span>Preview</span></div>
                     </div>
@@ -366,20 +366,20 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg><span data-i18n="bento.radar.kicker">Work Panel</span></div>
             <h3 data-i18n="bento.radar.title">Start with what needs you.</h3>
-            <p data-i18n="bento.radar.body">Needs you sits at the top in amber, followed by Active Matters, Delivered, Cancelled and Unclaimed sessions. Waiting work names what it is waiting for. Failed runs keep their recorded outcome.</p>
+            <p data-i18n="bento.radar.body">The Work Panel on Desktop and in the terminal lists Matters and delegated tasks in compact, single-line rows. Open an item under Needs You, In Progress or Closed to see its details. Approvals for the Bot’s direct tool use appear in the conversation.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row">
               <div><strong>Peer-Agent</strong> <span class="fine" data-i18n="bento.radar.row1Sub">Choose the scope of the fix</span></div>
-              <span class="mini-tag azure" data-i18n="bento.radar.row1">Needs you</span>
+              <span class="mini-tag azure" data-i18n="bento.radar.row1">Needs You</span>
             </div>
             <div class="mini-row">
               <div><strong>Docs &amp; Website</strong> <span class="fine" data-i18n="bento.radar.row2Sub">Waiting for the compatibility check</span></div>
-              <span class="mini-tag" data-i18n="bento.radar.row2">Waiting</span>
+              <span class="mini-tag" data-i18n="bento.radar.row2">In Progress</span>
             </div>
             <div class="mini-row">
               <div><strong>Architecture Research</strong> <span class="fine" data-i18n="bento.radar.row3Sub">Open the report and references</span></div>
-              <span class="mini-tag good" data-i18n="bento.radar.row3">Delivered</span>
+              <span class="mini-tag good" data-i18n="bento.radar.row3">Closed</span>
             </div>
           </div>
         </article>
@@ -387,8 +387,8 @@
         <article class="bento-card bento-span-5">
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#git-branch"></use></svg><span data-i18n="bento.wt.kicker">Git lineage</span></div>
-            <h3 data-i18n="bento.wt.title">See where the work started.</h3>
-            <p data-i18n="bento.wt.body">For Git work, the Matter shows recorded lineage when available. One write Run can be active per Matter. Read-only research can overlap, and a review can overlap with an isolated write when the review has a fixed commit.</p>
+            <h3 data-i18n="bento.wt.title">Keep Git writes in a separate worktree.</h3>
+            <p data-i18n="bento.wt.body">Delegated Git writes use a separate worktree by default, protecting uncommitted changes in your main folder. For multi-repository work, choose which repositories may change. Review the recorded base commit and evidence before integrating the result.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><code>main@a4c921b</code><span class="mini-tag" data-i18n="bento.wt.base">Base branch and commit</span></div>
@@ -400,7 +400,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layers"></use></svg><span data-i18n="bento.route.kicker">From the terminal</span></div>
             <h3 data-i18n="bento.route.title">The same work, in a native terminal.</h3>
-            <p data-i18n="bento.route.body">Open Peer Frost v2 Terminal Edition with peer. Read a Matter, enter a Run, resolve Needs You or send a comment to the Matter’s own thread. Choose Obsidian or Paper.</p>
+            <p data-i18n="bento.route.body">Open Peer Frost v2 Terminal Edition with peer. Read a Matter, open a Run, resolve Needs You or comment in the Matter thread. Use F5 to toggle saved tool steps and Shift+F5 to open earlier ones.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><span data-i18n="bento.route.r1">Open or focus the Work Panel</span><kbd class="mini-tag">F4 / F6</kbd></div>
@@ -414,7 +414,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg><span data-i18n="bento.pane.kicker">Peer Frost v2 Desktop</span></div>
             <h3 data-i18n="bento.pane.title">Read the work beside the conversation.</h3>
-            <p data-i18n="bento.pane.body">Open Markdown, source with line numbers and diffs. Confirm eligible file links outside the project for a single read-only preview. The Work Panel docks on wide layouts and opens within the Bot area on narrow ones.</p>
+            <p data-i18n="bento.pane.body">Open Markdown, source with line numbers and diffs beside the chat. Customize the 19° peek-in cat’s coat, headwear and neckwear for each Bot. The theme color carries through to the avatar backdrop and chat bubbles.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><code>startup.md</code><span class="mini-tag" data-i18n="bento.pane.docs">Markdown preview</span></div>

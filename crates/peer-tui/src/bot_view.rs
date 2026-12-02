@@ -8,7 +8,8 @@
 //! - Rounded elevated composer frame with pill action focus in placeholder + bottom status bar.
 
 use crate::{
-    Composer,
+    BotProcessDisclosure, Composer,
+    bot_direct_process::direct_process_lines,
     bot_work_panel::{BotWorkPanelView, render_bot_work_panel},
     bounded_cache::{ByteBudgetLru, ReadingAnchor},
     classic_view::{ApprovalCard, approval_dock_height, render_approval_dock},
@@ -63,6 +64,7 @@ pub struct BotMessageView {
     pub marks: Vec<String>,
     pub card_number: Option<usize>,
     pub card_summary: Option<String>,
+    pub direct_steps: Vec<peer_protocol::BotDirectStep>,
 }
 
 impl BotMessageView {
@@ -78,6 +80,7 @@ impl BotMessageView {
             marks: Vec::new(),
             card_number: None,
             card_summary: None,
+            direct_steps: Vec::new(),
         }
     }
 }
@@ -148,6 +151,7 @@ pub struct BotShellView<'a> {
     pub is_running: bool,
     pub lease_banner: Option<&'a str>,
     pub messages: &'a [BotMessageView],
+    pub process: Option<&'a BotProcessDisclosure>,
     pub live_activity: Option<&'a str>,
     pub tasks: &'a [BotTaskRow],
     pub memory_policy: &'a [String],
@@ -1239,6 +1243,7 @@ fn render_conversation_body(
     active_bot_name: Option<&str>,
     workspace_path: Option<&str>,
     messages: &[BotMessageView],
+    process: Option<&BotProcessDisclosure>,
     cards: &[BotCardRow],
     tasks: &[BotTaskRow],
     show_inline_tasks: bool,
@@ -1464,6 +1469,7 @@ fn render_conversation_body(
     let mut rendered_card_ids = Vec::new();
     let mut all_lines: Vec<(Line<'static>, Vec<LineLink>)> = Vec::new();
 
+    let mut process_focus_row = None;
     for (msg_idx, msg) in messages.iter().enumerate() {
         if let Some(frost) = frost {
             if let Some((_, delivery)) = frost.deliveries.iter().find(|(id, _)| id == &msg.id) {
@@ -1748,6 +1754,14 @@ fn render_conversation_body(
             ));
         }
 
+        if let Some(process) = process.filter(|_| !msg.direct_steps.is_empty()) {
+            let lines = direct_process_lines(msg, process, body_indent, width, palette, locale);
+            if process.focused(&msg.id) {
+                process_focus_row = Some((all_lines.len(), lines.len()));
+            }
+            all_lines.extend(lines.into_iter().map(|line| (line, Vec::new())));
+        }
+
         if let Some(cnum) = msg.card_number
             && frost.is_some()
             && !(card_focus && focused_card_num == Some(cnum))
@@ -1922,8 +1936,11 @@ fn render_conversation_body(
 
     let max_back = all_lines.len().saturating_sub(height);
     let back = anchor.lines_back().min(max_back);
-    let end = all_lines.len().saturating_sub(back);
-    let start = end.saturating_sub(height);
+    let mut start = all_lines.len().saturating_sub(back).saturating_sub(height);
+    if let Some((row, count)) = process_focus_row {
+        start = start.clamp((row + count.min(height)).saturating_sub(height), row);
+    }
+    let end = (start + height).min(all_lines.len());
     let visible_slice: Vec<(Line<'static>, Vec<LineLink>)> = all_lines
         .into_iter()
         .skip(start)
@@ -2531,6 +2548,7 @@ pub fn render_bot_shell_with_links(
                     view.active_bot_name,
                     view.workspace_path,
                     view.messages,
+                    view.process,
                     view.cards,
                     view.tasks,
                     frost.is_none() && side_panel_area.is_none(),
@@ -3113,6 +3131,7 @@ mod tests {
                     is_running: false,
                     lease_banner: Some("SHOULD NOT APPEAR ON LIST PAGE"),
                     messages: &[],
+                    process: None,
                     live_activity: None,
                     tasks: &[],
                     memory_policy: &[],
@@ -3172,6 +3191,7 @@ mod tests {
             marks: vec!["验证通过".into()],
             card_number: None,
             card_summary: None,
+            direct_steps: Vec::new(),
         }];
         for (w, h) in [(120, 40), (40, 14), (16, 8)] {
             let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -3195,6 +3215,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &msgs,
+                        process: None,
                         live_activity: None,
                         tasks: &[],
                         memory_policy: &[],
@@ -3279,6 +3300,7 @@ mod tests {
                             is_running: false,
                             lease_banner: None,
                             messages: &[],
+                            process: None,
                             live_activity: None,
                             tasks: &[],
                             memory_policy: &[],
@@ -3412,6 +3434,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &[],
+                        process: None,
                         live_activity: None,
                         tasks: &[],
                         memory_policy: &[],
@@ -3514,6 +3537,7 @@ mod tests {
                             is_running: false,
                             lease_banner: None,
                             messages: &[],
+                            process: None,
                             live_activity: None,
                             tasks: &[],
                             memory_policy: &[],
@@ -3610,6 +3634,7 @@ mod tests {
                     is_running: false,
                     lease_banner: None,
                     messages: &[],
+                    process: None,
                     live_activity: None,
                     tasks: &tasks,
                     memory_policy: &[],
@@ -3666,6 +3691,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &[],
+                        process: None,
                         live_activity: None,
                         tasks: &tasks,
                         memory_policy: &[],
@@ -3707,6 +3733,7 @@ mod tests {
             marks: vec![],
             card_number: None,
             card_summary: None,
+            direct_steps: Vec::new(),
         }];
         let terminal_only_tasks = &tasks[2..];
         let mut hidden_term = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -3731,6 +3758,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &terminal_only_msgs,
+                        process: None,
                         live_activity: None,
                         tasks: terminal_only_tasks,
                         memory_policy: &[],
@@ -3785,6 +3813,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &[],
+                        process: None,
                         live_activity: None,
                         tasks: &[],
                         memory_policy: &[],
@@ -3836,6 +3865,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &[],
+                        process: None,
                         live_activity: None,
                         tasks: &[],
                         memory_policy: &[],
@@ -3895,6 +3925,7 @@ mod tests {
                         is_running: false,
                         lease_banner: None,
                         messages: &[],
+                        process: None,
                         live_activity: None,
                         tasks: &[],
                         memory_policy: &[],
@@ -3943,6 +3974,7 @@ mod tests {
             reply_to_echo: None,
             card_number: None,
             card_summary: None,
+            direct_steps: Vec::new(),
             marks: Vec::new(),
             created_at: None,
         }];
@@ -3968,6 +4000,7 @@ mod tests {
                     is_running: false,
                     lease_banner: None,
                     messages: &msgs,
+                    process: None,
                     live_activity: None,
                     tasks: &[],
                     memory_policy: &[],
@@ -4039,6 +4072,7 @@ mod tests {
                     is_running: false,
                     lease_banner: None,
                     messages: &[],
+                    process: None,
                     live_activity: None,
                     tasks: &[],
                     memory_policy: &[],
@@ -4081,6 +4115,7 @@ mod tests {
             location: "/Users/yinliang/Documents/Develop/peer-dev/Peer-Agent".into(),
             reason: "Outside workspace file read requires approval.".into(),
             risk: "l1_local_read".into(),
+            once_only: false,
             arguments: "{\"operation\":\"snapshot\",\"limit\":30}".into(),
         };
 
@@ -4106,6 +4141,7 @@ mod tests {
                         is_running: true,
                         lease_banner: None,
                         messages: &[],
+                        process: None,
                         live_activity: None,
                         tasks: &[],
                         memory_policy: &[],
@@ -4174,6 +4210,7 @@ mod tests {
             marks: vec![],
             card_number: None,
             card_summary: None,
+            direct_steps: Vec::new(),
         }];
         let active_tasks = [BotTaskRow {
             number: 1,
@@ -4238,6 +4275,7 @@ mod tests {
                         is_running: true,
                         lease_banner: None,
                         messages: &msgs,
+                        process: None,
                         live_activity: None,
                         tasks: &active_tasks,
                         memory_policy: &[],
@@ -4304,6 +4342,7 @@ mod tests {
                         is_running: true,
                         lease_banner: None,
                         messages: &msgs,
+                        process: None,
                         live_activity: None,
                         tasks: &active_tasks,
                         memory_policy: &[],

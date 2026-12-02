@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod bot_direct_step;
+pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};
 mod conversation_shell;
 mod local_read;
 mod native_process;
@@ -62,10 +64,11 @@ pub use goal_facts::GoalFactProjector;
 mod execution_identity;
 pub use evidence_refs::{
     EvidenceRefError, collect_tool_evidence_refs, collect_tool_result_evidence_refs,
-    javascript_trim,
+    javascript_trim, retired_tool_dispatch,
 };
 pub use execution_identity::{
-    ExecutionResourceScope, SessionExecutionIdentity, normalize_execution_resource_scope,
+    ExecutionResourceOwner, ExecutionResourceScope, SessionExecutionIdentity,
+    WorktreeResourceAction, normalize_execution_resource_scope,
     normalize_session_execution_identity,
 };
 
@@ -180,7 +183,7 @@ mod conversation_execution;
 pub use conversation_execution::{
     ConversationDispatchPhase, ConversationExecution, ConversationExecutionIdentity,
     ConversationExecutionPhase, ConversationPendingTool, ConversationStopObservation,
-    normalize_conversation_execution,
+    ConversationToolAdmission, normalize_conversation_execution,
 };
 
 pub mod memory;

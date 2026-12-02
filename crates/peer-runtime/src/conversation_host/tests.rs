@@ -5,6 +5,7 @@ use crate::model::{
     ModelConfig,
     wire::{GenerationOptions, Wire},
 };
+use peer_store::EvidenceIndexStore;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -136,7 +137,18 @@ fn model(endpoint: String) -> NativeModel {
     .unwrap()
 }
 fn tool_stream(name: &str, args: Value) -> String {
-    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ordinary-upstream","type":"function","function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]});
+    tool_batch_stream(&[(name, args)])
+}
+fn tool_batch_stream(calls: &[(&str, Value)]) -> String {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, args))| {
+            json!({"index":index,"id":format!("ordinary-upstream-{index}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})
+        })
+        .collect();
+    let call =
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
     format!(
         "data: {call}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23}}}}\n\ndata: [DONE]\n\n"
     )
@@ -1227,6 +1239,164 @@ async fn delegated_git_query_reads_outside_configuration_without_a_prompt_under_
         message["permissionGrants"][0]["metadata"]["policyRevision"],
         "bot:ws-full:bot-ws-full:1"
     );
+}
+
+fn read_only_bot(root: &tempfile::TempDir) -> NativeConversationRuntime {
+    seed_bot_policy(root, "ws-read-scope", LocalAccessLevel::FullLocal);
+    let access = ConversationAccess::for_bot(root.path(), "ws-read-scope").unwrap();
+    NativeConversationRuntime::new(root.path(), access).with_delegated_contract(
+        DelegatedTaskContract {
+            session_id: "read-scope-task".into(),
+            title: "Observe paths".into(),
+            goal: "Report which paths contain a repository.".into(),
+            read_only: true,
+            turn_budget: Some(3),
+            ..Default::default()
+        },
+    )
+}
+
+fn read_scope_options<'a>(workspace: &'a Path, allowlist: &'a [String]) -> ConversationOptions<'a> {
+    ConversationOptions {
+        workspace,
+        conversation_id: None,
+        resume_from: None,
+        prompt: "Observe both paths and report the results.",
+        image_paths: &[],
+        provider_id: "fixture",
+        mode: RuntimeMode::Chat,
+        effort: "default",
+        persist_model_selection: false,
+        allowlist: Some(allowlist),
+        max_turns: Some(3),
+    }
+}
+
+#[tokio::test]
+async fn delegated_git_query_settles_missing_path_and_continues_the_same_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let missing = outside.path().join("absent-private-directory");
+    assert!(!missing.exists());
+    let runtime = read_only_bot(&root);
+    let (endpoint, served) = server(vec![
+        tool_batch_stream(&[
+            ("git_query", json!({"path": "."})),
+            ("git_query", json!({"path": missing})),
+        ]),
+        stream("text"),
+    ]);
+    let outcome = runtime
+        .execute_delegated(
+            &read_scope_options(workspace.path(), &["local.git.query".into()]),
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.turns, 2);
+    assert_eq!(outcome.content, "Native complete.");
+
+    let requests = served.join().unwrap();
+    let results: Vec<Value> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["status"], "failed");
+    assert_eq!(results[0]["error"]["code"], "git_not_repository");
+    assert_eq!(results[1]["status"], "failed");
+    assert_eq!(results[1]["error"]["code"], "git_path_not_found");
+
+    let store = ConversationStore::new(root.path());
+    let existing = canonical_tool(root.path(), &outcome.session_id);
+    assert_eq!(existing["permissionGrants"][0]["granted"], true);
+    let absent = last_tool_message(root.path(), &outcome.session_id);
+    let result = &absent["segments"][0]["result"];
+    assert_eq!(result["error"]["code"], "git_path_not_found");
+    assert_eq!(
+        result["error"]["message"],
+        "The Git query path does not exist or cannot be read."
+    );
+    assert_eq!(result["evidence"]["dispatchOutcome"], "not_dispatched");
+    assert!(result["evidence"].get("nativeProcess").is_none());
+    let grants = absent["permissionGrants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["granted"], false);
+    assert_eq!(grants[0]["reason"], "git_path_not_found");
+    assert_eq!(
+        result["evidence"]["permissionGrantId"],
+        grants[0]["grantId"]
+    );
+    let call = result["toolCallId"].as_str().unwrap();
+    let evidence = EvidenceIndexStore::new(root.path())
+        .find(&[format!("tool-result://{call}")], None)
+        .unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0]["toolCallId"], call);
+    assert_eq!(evidence[0]["conversationId"], outcome.session_id);
+    let run = store
+        .read_conversation_execution(&outcome.session_id)
+        .unwrap()
+        .unwrap();
+    assert!(run.pending_tools.is_empty());
+    assert!(run.handles.is_empty());
+    assert!(run.permits_new_run(), "{run:?}");
+}
+
+#[tokio::test]
+async fn delegated_git_query_fails_closed_with_a_missing_workspace_or_unreadable_policy() {
+    for remove_workspace in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let target = root.path().join("missing-query-target");
+        let runtime = read_only_bot(&root);
+        let workspace_to_move = workspace.clone();
+        let policy = root.path().join("project-runtime/bot-access.sqlite");
+        let (endpoint, served) = server_with_reply_gate(
+            vec![tool_stream("git_query", json!({"path":target}))],
+            move |_| {
+                if remove_workspace {
+                    std::fs::rename(
+                        &workspace_to_move,
+                        workspace_to_move.with_extension("moved"),
+                    )
+                    .unwrap();
+                } else {
+                    std::fs::write(&policy, b"not a policy store").unwrap();
+                }
+            },
+        );
+        let outcome = runtime
+            .execute_delegated(
+                &read_scope_options(&workspace, &["local.git.query".into()]),
+                &model(endpoint),
+                &mut NoInput,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.error,
+            Some(if remove_workspace {
+                "invalid_workspace"
+            } else {
+                "access_policy_unavailable"
+            })
+        );
+        assert_eq!(outcome.turns, 1);
+        assert_eq!(served.join().unwrap().len(), 1);
+        let message = canonical_tool(root.path(), &outcome.session_id);
+        assert_eq!(message["permissionGrants"], json!([]));
+        assert!(message["segments"][0].get("result").is_none());
+    }
 }
 
 #[cfg(unix)]

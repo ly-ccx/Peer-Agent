@@ -68,7 +68,7 @@ fn init_committed_task_repo(workspace: &Path) {
 }
 
 struct LiveTestClient {
-    reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
+    reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
     writer: tokio::io::WriteHalf<DuplexStream>,
     next_id: u64,
     notifications: VecDeque<Value>,
@@ -83,9 +83,12 @@ impl LiveTestClient {
     }
 
     async fn read_frame(&mut self) -> Value {
-        let mut raw = String::new();
-        let n = self.reader.read_line(&mut raw).await.expect("read line");
-        assert!(n > 0, "unexpected EOF waiting for RPC frame");
+        let raw = self
+            .reader
+            .next_line()
+            .await
+            .expect("read line")
+            .expect("unexpected EOF waiting for RPC frame");
         serde_json::from_str(&raw).expect("parse rpc frame")
     }
 
@@ -331,7 +334,7 @@ async fn spawn_live_server(
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
     let mut client = LiveTestClient {
-        reader: BufReader::new(client_read),
+        reader: BufReader::new(client_read).lines(),
         writer: client_write,
         next_id: 1,
         notifications: VecDeque::new(),
@@ -1471,7 +1474,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     assert_eq!(cancelled["ok"], true, "cancelSession failed: {cancelled}");
     assert_eq!(cancelled["session"]["status"], "cancelled");
 
-    // 2. confirmResult manual_completion wrong token -> fail; valid reviewToken -> ok
+    // 3. confirmResult manual_completion wrong token -> fail; valid reviewToken -> ok
     let bad_confirm = client
         .call(
             "project.bot.confirmResult",
@@ -1498,28 +1501,38 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
         .await;
     assert_eq!(manual_ok["ok"], true, "manual confirm failed: {manual_ok}");
 
-    // Wait for worker s1 to finish so result_acceptance can run
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let sess = client
-            .call(
-                "project.bot.getSession",
-                json!({ "workspaceId": ws_id, "sessionId": s1.session_id }),
-            )
-            .await;
-        if matches!(
-            sess["session"]["status"].as_str(),
-            Some("completed" | "result_ready")
-        ) && sess["session"]["origin"]["phase"].as_str() == Some("completed")
-        {
-            break;
+    // The resumed Worker must dispatch the write and finish before acceptance.
+    // Bound the full wait, including RPC reads, without treating it as a latency test.
+    let mut last_session = Value::Null;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            last_session = client
+                .call(
+                    "project.bot.getSession",
+                    json!({ "workspaceId": ws_id, "sessionId": s1.session_id, "detail": "report" }),
+                )
+                .await;
+            let session = &last_session["session"];
+            assert!(
+                !matches!(session["status"].as_str(), Some("failed" | "cancelled")),
+                "manual review worker stopped before completion: {last_session}"
+            );
+            if matches!(
+                session["status"].as_str(),
+                Some("completed" | "result_ready")
+            ) && session["origin"]["phase"] == "completed"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for s1 to complete: {sess}"
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for s1 to complete: {last_session}"));
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("manual_work.txt")).unwrap(),
+        "manual work done\n"
+    );
 
     let accepted = client
         .call(
@@ -2935,23 +2948,40 @@ async fn heartbeat_does_not_replay_failed_turn_until_explicit_retry() {
 
 #[tokio::test]
 async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifies() {
+    const FOCUS: &str = "Check verification liveness";
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let workspace = temp.path().join("verify-workspace");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&workspace).unwrap();
     fs::write(workspace.join("README.md"), "Retained Worker evidence").unwrap();
+    // Establish the Desktop policy store before either the heartbeat or the
+    // verifier can open it. The test controls cancellation after model dispatch.
+    let policies = PolicyStore::new(&home);
+    let at = peer_project_agent::now_iso();
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, &at, None)
+        .unwrap();
 
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         socket.local_addr().unwrap()
     );
-    let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+    let (requested_tx, mut requested_rx) = tokio::sync::oneshot::channel();
     let verifier = tokio::spawn(async move {
         let (mut stream, _) = socket.accept().await.unwrap();
         let request = read_http_request(&mut stream).await;
-        assert!(request.contains("Check verification liveness"), "{request}");
+        let (_, body) = request.split_once("\r\n\r\n").expect("HTTP body");
+        let body: Value = serde_json::from_str(body).expect("model request JSON");
+        assert!(
+            body["messages"].as_array().unwrap().iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(FOCUS))
+            }),
+            "unexpected model request before the explicit verifier: {body}"
+        );
         requested_tx.send(()).unwrap();
         let mut data = [0];
         assert_eq!(
@@ -2977,13 +3007,25 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         .await;
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
     let parent = created["profile"]["agentConversationId"].as_str().unwrap();
+    policies.read_or_register(ws, &at).unwrap();
     let plan_id = "plan-explicit-verify";
     let sid = "explicit-verify";
     let fixture = NativeProjectHost::new(&home, "test-fixture", Some(1)).unwrap();
+    let mut profile = fixture.profiles().read(ws).unwrap();
+    profile.acceptance_policy = Some("confirm".into());
+    fixture.profiles().save(profile).unwrap();
+    let revision = "2026-11-26T00:00:00.000Z";
+    // Start with the Worker report already delivered and awaiting acceptance.
+    // Maintenance must not send a competing model request for this revision.
+    fixture.conversations().append_message_idempotent(parent, &json!({
+        "id": "reply-explicit-verify-fixture", "role": "assistant", "kind": "agent_reply",
+        "content": "Durable worker report", "createdAt": revision, "sources": [sid],
+        "meta": {"sessionStates": [{"sessionId": sid, "status": "result_ready", "sourceRevision": revision}]}
+    }), revision, None).unwrap();
     fixture.supervisor().save_plan_json(&json!({
         "planId": plan_id, "conversationId": sid, "title": "Explicit verify fixture",
         "targetWorkspacePath": workspace, "status": "completed",
-        "updatedAt": "2026-11-26T00:00:00.000Z",
+        "updatedAt": revision,
         "successCriteria": [{"id":"exists","kind":"file-exists","path":"README.md"}],
         "delegationOrigin": {
             "workspaceId": ws, "sessionId": sid, "parentConversationId": parent, "phase": "completed",
@@ -2996,13 +3038,19 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
     client
         .send(
             &json!({"jsonrpc":"2.0", "id": verify_id, "method":"project.bot.verifySession",
-        "params":{"workspaceId":ws, "sessionId":sid, "focus":"Check verification liveness"}}),
+        "params":{"workspaceId":ws, "sessionId":sid, "focus":FOCUS}}),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(5), requested_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut requested_rx => break result.expect("verifier mock exited without accepting the request"),
+                frame = client.read_frame() => {
+                    assert_ne!(frame["id"], verify_id, "verification settled before model dispatch: {frame}");
+                }
+            }
+        }
+    }).await.expect("explicit verifier never reached the model");
     assert_eq!(
         fixture.supervisor().read_plan(plan_id).unwrap()["delegationOrigin"]["phase"],
         "verifying"
@@ -4114,4 +4162,587 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
         .await;
     assert_eq!(response["ok"], true);
     client.shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn adr145_direct_approval_waits_for_desktop_decision_and_stays_out_of_work_cards() {
+    check_adr145_desktop_direct_approval("approve", "approved", false).await;
+}
+
+#[tokio::test]
+async fn adr145_legacy_desktop_bot_denial_does_not_dispatch_the_write() {
+    check_adr145_desktop_direct_approval("deny", "denied", true).await;
+}
+
+async fn check_adr145_desktop_direct_approval(
+    decision: &'static str,
+    expected_state: &str,
+    legacy_bot: bool,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let checkout = temp.path().join("checkout");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let request = request.split_once("\r\n\r\n").unwrap().1;
+            let body: Value = serde_json::from_str(request).unwrap();
+            let response = if turn == 0 {
+                let names: Vec<_> = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect();
+                assert!(names.contains(&"write_file"));
+                for excluded in ["update_plan", "request_parent_input", "notify_parent"] {
+                    assert!(!names.contains(&excluded));
+                }
+                sse_tool_call_response(
+                    "direct-write",
+                    "write_file",
+                    r#"{"path":"direct.txt","content":"approved on Desktop"}"#,
+                )
+            } else {
+                assert!(
+                    body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["role"] == "tool")
+                );
+                sse_text_response(if decision == "approve" {
+                    "The file is ready."
+                } else {
+                    "The write was declined."
+                })
+            };
+            write_sse_reply(&mut socket, &response).await;
+        }
+    });
+    let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":checkout,"name":"Direct approval","startFamiliarize":false,
+            }),
+        )
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let workspace = created["profile"]["workspaceId"].as_str().unwrap();
+    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    if legacy_bot {
+        let index = home.join("conversations/index.jsonl");
+        let contents = fs::read_to_string(&index).unwrap();
+        let mut changed = false;
+        let mut updated = String::new();
+        for row in contents.lines() {
+            let mut metadata: Value = serde_json::from_str(row).unwrap();
+            if metadata["id"] == conversation {
+                assert_eq!(metadata["role"], "project_agent");
+                metadata["mode"] = json!("chat");
+                changed = true;
+            }
+            updated.push_str(&metadata.to_string());
+            updated.push('\n');
+        }
+        assert!(changed);
+        fs::write(index, updated).unwrap();
+    }
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    let submitted = client.call("project.bot.submitInput", json!({
+        "workspaceId":workspace,"inputId":"submit-direct","surface":"desktop","text":"Write direct.txt",
+    })).await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+
+    let card = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let response = client
+                .call(
+                    "project.bot.listApprovals",
+                    json!({
+                        "workspaceId":workspace,"conversationId":conversation,"directTurn":true,
+                    }),
+                )
+                .await;
+            if let Some(card) = response["directCards"]
+                .as_array()
+                .and_then(|cards| cards.first())
+            {
+                break card.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("live Desktop approval did not appear");
+    let approval_id = card["refs"]["approvalId"].as_str().unwrap();
+    assert!(card["refs"]["turnId"].is_string() && card["refs"]["toolCallId"].is_string());
+    assert!(
+        card["approvalReview"]
+            .as_str()
+            .unwrap()
+            .contains("direct.txt")
+    );
+    assert!(!checkout.join("direct.txt").exists());
+
+    let current = client
+        .call(
+            "project.bot.readConversation",
+            json!({
+                "workspaceId":workspace,"view":"cards",
+            }),
+        )
+        .await;
+    assert_eq!(current["ok"], true, "{current}");
+    assert!(
+        !current["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["refs"]["approvalId"] == approval_id)
+    );
+    let approvals = client
+        .call(
+            "project.bot.listApprovals",
+            json!({"workspaceId":workspace}),
+        )
+        .await;
+    assert_eq!(approvals["approvals"], json!([]), "{approvals}");
+    let work = client
+        .call("project.bot.listSessions", json!({"workspaceId":workspace}))
+        .await;
+    assert!(
+        work["sessions"].as_array().is_some_and(Vec::is_empty),
+        "{work}"
+    );
+    let receipt = client.call("project.bot.decideApproval", json!({
+        "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":"once",
+    })).await;
+    assert_eq!(receipt["approval"]["state"], expected_state, "{receipt}");
+    assert!(receipt["approval"]["planId"].is_null() && receipt["approval"]["sessionId"].is_null());
+
+    tokio::time::timeout(Duration::from_secs(8), model_server)
+        .await
+        .unwrap()
+        .unwrap();
+    if decision == "approve" {
+        assert_eq!(
+            fs::read_to_string(checkout.join("direct.txt")).unwrap(),
+            "approved on Desktop"
+        );
+    } else {
+        assert!(!checkout.join("direct.txt").exists());
+    }
+    let reply = expect_direct_reply_step(
+        &mut client,
+        json!({"workspaceId":workspace,"view":"interactions","presentationOnly":true}),
+        "direct.txt",
+    )
+    .await;
+    assert_eq!(reply["turnId"], card["refs"]["turnId"]);
+    assert_eq!(
+        reply["directSteps"][0]["toolCallId"],
+        card["refs"]["toolCallId"]
+    );
+    assert_eq!(
+        reply["directSteps"][0]["status"],
+        if decision == "approve" {
+            "succeeded"
+        } else {
+            "skipped"
+        }
+    );
+    assert!(!reply.to_string().contains("approved on Desktop"));
+    let full = client
+        .call(
+            "project.bot.readConversation",
+            json!({
+                "workspaceId":workspace,"processFor":reply["id"],
+            }),
+        )
+        .await;
+    let call = &full["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "agent_turn")
+        .unwrap()["rounds"][0]["toolCalls"][0];
+    assert_eq!(call["toolCallId"], card["refs"]["toolCallId"]);
+    if decision == "approve" {
+        assert!(
+            call["evidenceRef"]
+                .as_str()
+                .is_some_and(|reference| reference.starts_with("tool-result://"))
+        );
+    }
+
+    drop(client);
+    handle.abort();
+}
+
+async fn direct_approval_card(
+    client: &mut LiveTestClient,
+    workspace: &str,
+    conversation: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let result = client
+                .call(
+                    "project.bot.listApprovals",
+                    json!({
+                        "workspaceId":workspace,"conversationId":conversation,"directTurn":true,
+                    }),
+                )
+                .await;
+            if let Some(card) = result["directCards"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|card| card["approvalReview"].is_string())
+            {
+                return card.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("open direct approval")
+}
+
+async fn expect_direct_reply_step(
+    client: &mut LiveTestClient,
+    scope: Value,
+    target: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let result = client
+                .call("project.bot.readConversation", scope.clone())
+                .await;
+            if let Some(reply) = result["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| {
+                    row["kind"] == "agent_reply" && row["directSteps"][0]["target"] == target
+                })
+            {
+                assert_eq!(reply["directSteps"].as_array().unwrap().len(), 1);
+                assert!(reply["rounds"].is_null(), "{reply}");
+                return reply.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing direct step for {target:?} in {scope}"))
+}
+
+async fn expect_thread_reply(client: &mut LiveTestClient, scope: Value, reply: &str) {
+    let wait = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let result = client
+                .call("project.bot.readConversation", scope.clone())
+                .await;
+            if result["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["content"] == reply)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    if wait.is_err() {
+        let last = client
+            .call("project.bot.readConversation", scope.clone())
+            .await;
+        let status = client
+            .call(
+                "project.bot.hostStatus",
+                json!({"workspaceId":scope["workspaceId"]}),
+            )
+            .await;
+        panic!("expected thread reply {reply:?}, history: {last}, status: {status}");
+    }
+}
+
+#[tokio::test]
+async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
+    let home = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    let (endpoint, observed, stop) = spawn_mock_sse_queue(
+        vec![
+            sse_tool_call_response(
+                "alpha-call",
+                "write_file",
+                r#"{"path":"alpha.txt","content":"alpha"}"#,
+            ),
+            sse_tool_call_response(
+                "beta-call",
+                "write_file",
+                r#"{"path":"beta.txt","content":"beta"}"#,
+            ),
+            sse_text_response("Beta completed first."),
+            sse_text_response("Alpha completed second."),
+        ],
+        "Unexpected redispatch.",
+    )
+    .await;
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":checkout.path(),"name":"Parked Bot","startFamiliarize":false
+            }),
+        )
+        .await;
+    let ws = bot["profile"]["workspaceId"].as_str().unwrap();
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":150}),
+        )
+        .await;
+    let mut matters = Vec::new();
+    for (label, input) in [("Alpha", "alpha-input"), ("Beta", "beta-input")] {
+        let matter = client.call("project.matter.create", json!({
+            "workspaceId":ws,"operationId":format!("create-{input}"),
+            "brief":{"title":label,"goal":"Check approvals","doneMeans":"Write the named marker"}
+        })).await;
+        let matter = matter["matterId"].as_str().unwrap().to_owned();
+        let accepted = client.call("project.bot.submitInput", json!({
+            "workspaceId":ws,"matterId":matter,"inputId":input,"surface":"desktop","text":format!("Write {label}")
+        })).await;
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        let card = direct_approval_card(&mut client, ws, &matter).await;
+        assert_eq!(card["refs"]["conversationId"], matter);
+        matters.push((
+            matter,
+            card["refs"]["approvalId"].as_str().unwrap().to_owned(),
+        ));
+    }
+    assert_eq!(observed.lock().await.len(), 2);
+    let first = &matters[0];
+    let second = &matters[1];
+    let decision = client
+        .call(
+            "project.bot.decideApproval",
+            json!({
+                "workspaceId":ws,"approvalId":second.1,"decision":"approve","duration":"once"
+            }),
+        )
+        .await;
+    assert!(
+        decision["approval"]["state"] == "approved" || decision["decisionPending"] == true,
+        "{decision}"
+    );
+    expect_thread_reply(
+        &mut client,
+        json!({"workspaceId":ws,"matterId":second.0}),
+        "Beta completed first.",
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(checkout.path().join("beta.txt")).unwrap(),
+        "beta"
+    );
+    assert!(!checkout.path().join("alpha.txt").exists());
+    assert_eq!(
+        direct_approval_card(&mut client, ws, &first.0).await["refs"]["approvalId"],
+        first.1
+    );
+    let decision = client
+        .call(
+            "project.bot.decideApproval",
+            json!({
+                "workspaceId":ws,"approvalId":first.1,"decision":"approve","duration":"once"
+            }),
+        )
+        .await;
+    assert!(
+        decision["approval"]["state"] == "approved" || decision["decisionPending"] == true,
+        "{decision}"
+    );
+    expect_thread_reply(
+        &mut client,
+        json!({"workspaceId":ws,"matterId":first.0}),
+        "Alpha completed second.",
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(checkout.path().join("alpha.txt")).unwrap(),
+        "alpha"
+    );
+    for (matter, target) in [(first, "alpha.txt"), (second, "beta.txt")] {
+        let reply = expect_direct_reply_step(
+            &mut client,
+            json!({"workspaceId":ws,"matterId":matter.0}),
+            target,
+        )
+        .await;
+        assert_eq!(reply["directSteps"][0]["status"], "succeeded");
+    }
+    assert_eq!(observed.lock().await.len(), 4);
+    let approvals = ApprovalStore::new(home.path())
+        .list(Some(ws), None)
+        .unwrap();
+    for (_, id) in matters {
+        assert_eq!(
+            approvals
+                .iter()
+                .find(|row| row["approvalId"] == id)
+                .unwrap()["state"],
+            "approved"
+        );
+    }
+    client.shutdown(handle).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
+    let home = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    let (endpoint, observed, stop) = spawn_mock_sse_queue(
+        vec![
+            sse_tool_call_response(
+                "before-takeover",
+                "write_file",
+                r#"{"path":"handoff.txt","content":"one effect"}"#,
+            ),
+            sse_text_response("The original write completed."),
+        ],
+        "Unexpected provider replay.",
+    )
+    .await;
+    let (mut first, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
+    let bot = first
+        .call(
+            "project.bot.create",
+            json!({
+                "path":checkout.path(),"name":"Takeover Bot","startFamiliarize":false
+            }),
+        )
+        .await;
+    let ws = bot["profile"]["workspaceId"].as_str().unwrap();
+    let conversation = bot["profile"]["agentConversationId"].as_str().unwrap();
+    first
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":120}),
+        )
+        .await;
+    let accepted = first.call("project.bot.submitInput", json!({
+        "workspaceId":ws,"inputId":"handoff-input","surface":"desktop","text":"Write the handoff marker."
+    })).await;
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    let old_card = direct_approval_card(&mut first, ws, conversation).await;
+    let store = peer_store::ConversationStore::new(home.path());
+    let old_run = store
+        .read_conversation_execution(conversation)
+        .unwrap()
+        .unwrap();
+    let requester =
+        NativeProjectHost::new_for_surface(home.path(), HostSurface::Tui, "test", None).unwrap();
+    assert!(requester.request_takeover(ws).unwrap());
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while requester.active_lease(ws).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("old host yielded the lease");
+    first.shutdown(handle).await;
+    assert!(!checkout.path().join("handoff.txt").exists());
+    let (mut second, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    second
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":120}),
+        )
+        .await;
+    let new_card = direct_approval_card(&mut second, ws, conversation).await;
+    assert_eq!(new_card["refs"]["turnId"], old_card["refs"]["turnId"]);
+    assert_eq!(
+        new_card["refs"]["toolCallId"],
+        old_card["refs"]["toolCallId"]
+    );
+    assert_ne!(
+        new_card["refs"]["approvalId"],
+        old_card["refs"]["approvalId"]
+    );
+    let new_run = store
+        .read_conversation_execution(conversation)
+        .unwrap()
+        .unwrap();
+    assert_ne!(old_run.owner.host_id, new_run.owner.host_id);
+    assert_eq!(observed.lock().await.len(), 1);
+    assert!(!checkout.path().join("handoff.txt").exists());
+    let decision = second.call("project.bot.decideApproval", json!({
+        "workspaceId":ws,"approvalId":new_card["refs"]["approvalId"],"decision":"approve","duration":"once",
+    })).await;
+    assert_eq!(decision["approval"]["state"], "approved", "{decision}");
+    expect_thread_reply(
+        &mut second,
+        json!({"workspaceId":ws}),
+        "The original write completed.",
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(checkout.path().join("handoff.txt")).unwrap(),
+        "one effect"
+    );
+    let reply = expect_direct_reply_step(
+        &mut second,
+        json!({"workspaceId":ws,"view":"interactions","presentationOnly":true}),
+        "handoff.txt",
+    )
+    .await;
+    assert_eq!(reply["turnId"], old_card["refs"]["turnId"]);
+    assert_eq!(
+        reply["directSteps"][0]["toolCallId"],
+        old_card["refs"]["toolCallId"]
+    );
+    let approvals = second
+        .call("project.bot.listApprovals", json!({"workspaceId":ws}))
+        .await;
+    assert_eq!(approvals["approvals"], json!([]), "{approvals}");
+    let requests = observed.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["tool_call_id"] == old_card["refs"]["toolCallId"]
+            }),
+        "{}",
+        requests[1]["messages"]
+    );
+    second.shutdown(handle).await;
+    stop.cancel();
 }

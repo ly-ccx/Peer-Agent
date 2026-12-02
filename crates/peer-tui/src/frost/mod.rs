@@ -9,29 +9,24 @@ pub use theme::{frost_ansi, frost_palette, terminal_supports_truecolor};
 pub enum MatterGroup {
     NeedsYou,
     Active,
-    Delivered,
-    Cancelled,
-    Legacy,
+    Closed,
 }
 
 impl MatterGroup {
-    pub const ALL: [Self; 5] = [
-        Self::NeedsYou,
-        Self::Active,
-        Self::Delivered,
-        Self::Cancelled,
-        Self::Legacy,
-    ];
-    pub const fn collapsible(self) -> bool {
-        matches!(self, Self::Delivered | Self::Cancelled | Self::Legacy)
+    pub const ALL: [Self; 3] = [Self::NeedsYou, Self::Active, Self::Closed];
+
+    pub const fn preview(self) -> usize {
+        if matches!(self, Self::Closed) { 3 } else { 5 }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkTarget {
     Matter(String),
-    Legacy(String),
+    Session(String),
+    Card(String),
     Group(MatterGroup),
+    More(MatterGroup),
 }
 
 #[derive(Clone, Debug)]
@@ -40,7 +35,6 @@ pub struct WorkRow {
     pub number: Option<u64>,
     pub title: String,
     pub status: String,
-    pub reason: String,
     pub when: String,
 }
 
@@ -54,6 +48,7 @@ pub struct WorkGroup {
 #[derive(Default)]
 pub struct WorkView {
     pub groups: Vec<WorkGroup>,
+    pub collapsed: Vec<MatterGroup>,
     pub expanded: Vec<MatterGroup>,
     pub selected: Option<WorkTarget>,
     pub focused: bool,
@@ -63,22 +58,34 @@ pub struct WorkView {
 }
 
 impl WorkView {
+    pub fn visible_rows<'a>(&self, group: &'a WorkGroup) -> &'a [WorkRow] {
+        let limit = if self.collapsed.contains(&group.kind) {
+            0
+        } else if self.expanded.contains(&group.kind) {
+            group.rows.len()
+        } else {
+            group.kind.preview().min(group.rows.len())
+        };
+        &group.rows[..limit]
+    }
+
+    pub fn has_more(&self, group: &WorkGroup) -> bool {
+        !self.collapsed.contains(&group.kind) && group.rows.len() > group.kind.preview()
+    }
+
     pub fn targets(&self) -> impl Iterator<Item = WorkTarget> + '_ {
-        self.groups.iter().flat_map(|group| {
-            let rows_visible = !group.kind.collapsible() || self.expanded.contains(&group.kind);
-            group
-                .kind
-                .collapsible()
-                .then_some(WorkTarget::Group(group.kind))
-                .into_iter()
-                .chain(
-                    group
-                        .rows
-                        .iter()
-                        .filter(move |_| rows_visible)
-                        .map(|row| row.target.clone()),
-                )
-        })
+        self.groups
+            .iter()
+            .filter(|group| !group.rows.is_empty())
+            .flat_map(|group| {
+                std::iter::once(WorkTarget::Group(group.kind))
+                    .chain(
+                        self.visible_rows(group)
+                            .iter()
+                            .map(|row| row.target.clone()),
+                    )
+                    .chain(self.has_more(group).then_some(WorkTarget::More(group.kind)))
+            })
     }
 
     pub fn count(&self, kind: MatterGroup) -> usize {
@@ -91,6 +98,7 @@ impl WorkView {
 
 #[derive(Clone, Debug, Default)]
 pub struct MatterDetail {
+    pub thread: Vec<crate::BotMessageView>,
     pub number: u64,
     pub title: String,
     pub status: String,

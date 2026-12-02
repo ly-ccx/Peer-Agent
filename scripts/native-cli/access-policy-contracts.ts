@@ -10,6 +10,9 @@ for(const level of ['ask_before_local','session_local','restricted_local','full_
 for(const capabilityId of [...PROJECT_AGENT_ALLOWED_CAPABILITIES,'local.file.write','local.shell.exec','unknown'])for(const role of ['project_agent','work_session'])for(const permissionKind of [undefined,'file-write','shell','browser','browser-launch','browser_navigation']){
  const input={role,capabilityId,...(permissionKind?{permissionKind}:{})};modes.push({input,expected:evaluateProjectAgentTurn(input)});
 }
+for(const capabilityId of ['local.file.read','local.tool-result.read','local.file.write','local.shell.exec','local.delegation.worker_question','local.mcp.example']){
+ const input={role:'matter_thread',capabilityId};modes.push({input,expected:evaluateProjectAgentTurn(input)});
+}
 const caps=new URL('../../packages/protocol/contracts/native-cli/project-agent-capabilities.json',import.meta.url);
 const catalog={schemaVersion:1,capabilities:PROJECT_AGENT_ALLOWED_CAPABILITIES};
 if(process.argv.includes('--update'))writeFileSync(caps,JSON.stringify(catalog,null,2)+'\n');else assert.deepEqual(JSON.parse(readFileSync(caps,'utf8')),catalog);

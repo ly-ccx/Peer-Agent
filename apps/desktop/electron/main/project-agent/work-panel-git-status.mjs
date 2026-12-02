@@ -21,6 +21,14 @@ async function openablePath(repoRoot, workspacePath, path) {
   } catch { return undefined; }
 }
 
+export async function presentWorkPanelGit(status, workspacePath) {
+  const entries = await Promise.all(status.entries.map(async entry => {
+    const openPath = await openablePath(status.repoRoot, workspacePath, entry.path);
+    return openPath === undefined ? entry : { ...entry, openPath };
+  }));
+  return { ...status, entries };
+}
+
 export function summarizeWorkPanelGit({ repositoryPath: repoRoot, records, filtersDisabled, observedAt }) {
   let branch = null, headShort = null, unborn = false, detached = false;
   let stagedCount = 0, unstagedCount = 0, untrackedCount = 0, totalEntries = 0;
@@ -52,7 +60,7 @@ export function summarizeWorkPanelGit({ repositoryPath: repoRoot, records, filte
     }
   }
   return { kind: 'status', isGitRepo: true, repoRoot, branch, headShort, detached, unborn,
-    clean: totalEntries ? false : filtersDisabled ? null : true, filtersDisabled,
+    clean: totalEntries ? false : filtersDisabled || (!headShort && !unborn) ? null : true, filtersDisabled,
     changedCount: totalEntries, stagedCount, unstagedCount, untrackedCount, entries,
     truncated: totalEntries > entries.length, totalEntries, observedAt };
 }
@@ -67,12 +75,7 @@ export function createWorkPanelGitStatus({ resolveWorkspacePath, scopeToWorkspac
         throw Object.assign(new Error('git_not_repository'), { reason: 'git_not_repository' });
       }
     } });
-    const status = summarizeWorkPanelGit(observation);
-    status.entries = await Promise.all(status.entries.map(async entry => {
-      const openPath = await openablePath(status.repoRoot, observation.workspacePath, entry.path);
-      return openPath === undefined ? entry : { ...entry, openPath };
-    }));
-    return status;
+    return presentWorkPanelGit(summarizeWorkPanelGit(observation), observation.workspacePath);
   }
 
   function enqueue(path) {

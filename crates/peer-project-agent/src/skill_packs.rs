@@ -2,8 +2,7 @@
 //!
 //! All governed handlers remain registered in `ProjectCapabilityProvider`; this module
 //! controls only which subset is projected into a turn's `RuntimeProjection` so normal
-//! turns stay compact (~14 tools instead of 43) while preserving full backward compatibility
-//! and strict `RuntimeMode::ProjectAgent` read-only/orchestration security ceilings.
+//! turns keep infrequently used coordination tools in on-demand packs.
 
 use peer_runtime::providers::RuntimeProjection;
 use serde_json::{Value, json};
@@ -230,6 +229,39 @@ pub fn build_allowlist(initial_packs: &[String], activated_packs: &[String]) -> 
         }
     }
     out
+}
+
+pub(crate) fn direct_allowlist(
+    mode: ToolProjectionMode,
+    initial_packs: &[String],
+    activated_packs: &[String],
+    registered_project_tools: &[String],
+    memory_current: bool,
+) -> Vec<String> {
+    let mut capabilities: Vec<_> = CORE_CAPABILITIES
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
+    let mut local: Vec<_> = crate::verifier::WORKER_CAPABILITY_CEILING
+        .iter()
+        .filter(|id| !CORE_CAPABILITIES.contains(id))
+        .map(|id| (*id).to_owned())
+        .collect();
+    local.sort_unstable();
+    capabilities.extend(local);
+    let mut extras = if mode == ToolProjectionMode::Full {
+        let mut tools = registered_project_tools.to_vec();
+        tools.sort_unstable();
+        tools
+    } else {
+        build_allowlist(initial_packs, activated_packs)
+    };
+    extras.retain(|id| !capabilities.contains(id));
+    capabilities.extend(extras);
+    if !memory_current {
+        capabilities.retain(|cap| !is_memory_capability(cap));
+    }
+    capabilities
 }
 
 pub fn is_memory_capability(capability: &str) -> bool {

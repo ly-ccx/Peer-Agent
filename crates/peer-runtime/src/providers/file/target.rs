@@ -479,6 +479,7 @@ mod tests {
                 operation: Operation::Write,
                 snapshots: Default::default(),
                 target: Some(target),
+                write_scope: None,
                 port: None,
                 #[cfg(feature = "test-fixtures")]
                 test_root: root.clone(),

@@ -1,3 +1,5 @@
+import { DirectProcess } from '../conversation/DirectProcess';
+import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
@@ -75,8 +77,8 @@ function ActivityRow({ activity, isZh, onEvidence, onQuote }: {
   </li>;
 }
 
-export function MatterDetailView({ workspaceId, matterId, read, hidden, workIndex, i18n, isZh, onRun, onEvidence }: {
-  workspaceId: string; matterId: string; read: MatterDetailRead; hidden: boolean;
+export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, onRun, onEvidence }: {
+  workspaceId: string; matterId: string; focusDecision?: boolean; read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean;
   onRun: (run: MatterRun) => void; onEvidence: (ref: string) => void;
 }) {
@@ -96,6 +98,15 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
   const lifecycle = useRef(createMatterOperationIds());
   const submitLock = useRef(false);
   const decision = matter?.needsYouDecision;
+  const decisionCard = useRef<HTMLDivElement>(null);
+  const focusedRequest = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!hidden && focusDecision && decision && focusedRequest.current !== decision.requestId) {
+      focusedRequest.current = decision.requestId;
+      decisionCard.current?.scrollIntoView({ block: 'nearest' });
+      decisionCard.current?.focus({ preventScroll: true });
+    }
+  }, [hidden, focusDecision, decision]);
 
   useLayoutEffect(() => {
     if (hidden || !focusRestore.current || !scroll.current) return;
@@ -198,7 +209,7 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
           </section>
           <section className="matter-section">
             <div className="matter-caption"><span>{isZh ? '③ 协作与决定' : '③ Discussion and decisions'}</span></div>
-            {decision ? <div className="matter-decision">
+            {decision ? <div className="matter-decision" tabIndex={-1} ref={decisionCard}>
               <div className="matter-caption"><span className="matter-badge" data-status="needsYou">Needs You · {isZh ? '快捷决策' : 'Quick decision'}</span>
                 <span>{isZh ? '点选或在下方回复' : 'Choose an option or reply below'}</span></div>
               <p>{decision.context}</p>
@@ -213,6 +224,7 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
             </ol>
             {detail.nextActivitySeq !== null ? <button className="matter-text-button" type="button" onClick={() => void read.loadActivities()}>
               {isZh ? '加载更多活动' : 'Load more activity'}</button> : null}
+            {hidden ? null : <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
             <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId} blocker={read.deliveryBlocker ?? null}
               i18n={i18n} reload={() => void read.reload()} />
             {read.pendingInputsErrorCode ? <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p> : null}
@@ -220,6 +232,8 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
             {read.messages.length ? <ol className="matter-timeline">
               {read.messages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
                 <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
+                  {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])}
+                    steps={message.directSteps} i18n={i18n} /> : null}
                   {message.pending ? <small>{i18n.t('projectAgent.chat.receivedWaiting')}</small> : null}</div>
                 <MatterTime value={message.createdAt} isZh={isZh} /></li>)}
             </ol> : null}

@@ -15,7 +15,7 @@ const isVisibleScroller = (node: HTMLDivElement | null): node is HTMLDivElement 
 
 /** Geometry/reading only. Navigation memory is bounded and never persists conversation facts. */
 export function useConversationWindow(rows: readonly BotConversationViewRow[], highlightedId: string | null, highlightRequestId: number, followRequestId = 0,
-  options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean;
+  options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean; historyRevision?: number;
     rememberReading?: (anchorId?: string) => void; canRememberReading?: () => boolean; onFollowLatest?: () => void; locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean> }) {
   const initial = useRef(conversationReadingMemory.read(options.identity));
   const firstFrame = useRef(Boolean(initial.current?.viewportHeight));
@@ -199,6 +199,18 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     previousFollow.current = followRequestId; followLatest();
   }, [followRequestId]);
 
+  const previousHistory = useRef(options.historyRevision);
+  useLayoutEffect(() => {
+    if (previousHistory.current === options.historyRevision) return;
+    previousHistory.current = options.historyRevision;
+    if (!pinned.current && reading.current) {
+      resizePoint.current = null;
+      restoration.current++;
+      pendingRestore.current = reading.current;
+      setRestoreStatus('none');
+    }
+  }, [options.historyRevision]);
+
   useLayoutEffect(() => {
     const node = scrollerRef.current;
     if (!node) return;
@@ -207,7 +219,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     hidden.current = false;
     if (wasHidden && locateHighlighted(node)) return;
     reconcilePosition(node, offsets, wasHidden);
-  }, [keys, offsets, height]);
+  }, [keys, offsets, height, options.historyRevision]);
 
   useLayoutEffect(() => {
     const node = scrollerRef.current;
@@ -261,7 +273,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   };
   useEffect(() => {
     if (options.ready && pendingRestore.current && restoreStatus === 'none' && !highlightedId) void restoreReading();
-  }, [options.ready, keys, highlightedId]);
+  }, [options.ready, keys, highlightedId, options.historyRevision]);
   const locateReference = async () => {
     if (!highlightedId || !latest.current.ready) return;
     const ticket = ++referenceRequest.current, intent = navigationEpoch.current;
@@ -304,6 +316,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     onPointerDown: (event: React.PointerEvent<HTMLElement>) => { if (event.target === event.currentTarget) userGesture('unknown'); },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (event.defaultPrevented || isImeKey(event.nativeEvent) || (event.target as HTMLElement).closest('input,textarea,select,[contenteditable=true]')) return;
+      if (event.key === ' ' && (event.target as HTMLElement).closest('button')) return;
       if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || event.key === ' ' && event.shiftKey) userGesture('up');
       else if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) userGesture('down');
     },

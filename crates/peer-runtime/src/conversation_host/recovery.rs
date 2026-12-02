@@ -74,7 +74,9 @@ impl NativeConversationRuntime {
             self.settle_confirmed(&store, &mut guard, cancel, deadline)
                 .await?;
             guard.commit_usage(&store, &now())?;
-            return recovered_explorer(&self.home, &store, &guard);
+            let recovered = recovered_explorer(&self.home, &store, &guard)?;
+            resource_claims::reconcile_stopped_claims(&self.home, conversation)?;
+            return Ok(recovered);
         }
         if self.live.ownership(&initial.identity).ok() == Some(Ownership::Live) {
             return Err(HostError("native_execution_owner_live"));
@@ -199,7 +201,11 @@ impl NativeConversationRuntime {
         {
             guard.finish_stop(&store, &now())?;
         }
-        recovered_explorer(&self.home, &store, &guard)
+        let recovered = recovered_explorer(&self.home, &store, &guard)?;
+        if recovered.stop.is_some() {
+            resource_claims::reconcile_stopped_claims(&self.home, conversation)?;
+        }
+        Ok(recovered)
     }
     async fn cancel_prepared(
         &self,
@@ -222,7 +228,11 @@ impl NativeConversationRuntime {
             control(cancel, deadline)?;
             guard.cancel_prepared(store, &pending.tool_call_id, &now())?;
             let approvals = peer_store::ApprovalStore::new(&self.home);
-            for row in approvals.list(None, None)? {
+            let workspace = pending
+                .admission
+                .as_ref()
+                .map(|binding| binding.workspace_id.as_str());
+            for row in approvals.list(workspace, None)? {
                 control(cancel, deadline)?;
                 if row["state"] == "open"
                     && row["approvalId"]
@@ -234,12 +244,17 @@ impl NativeConversationRuntime {
                     && row["conversationId"] == run.identity.conversation_id
                     && row["streamId"] == run.identity.stream_id
                     && row["capabilityId"] == pending.capability_id
-                    && row["argsDigest"] == pending.args_digest
+                    && (row["argsDigest"] == pending.args_digest
+                        || row["operationArgsDigest"] == pending.args_digest)
                 {
                     guard.current(store)?;
                     approvals.decide(
                         &row,
-                        peer_store::ApprovalState::Cancelled,
+                        if peer_store::ApprovalStore::is_project_turn(&row) {
+                            peer_store::ApprovalState::Stale
+                        } else {
+                            peer_store::ApprovalState::Cancelled
+                        },
                         peer_store::ApprovalDecision::Policy,
                         &now(),
                         Some("permission_cancelled"),

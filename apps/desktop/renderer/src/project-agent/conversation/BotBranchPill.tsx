@@ -34,6 +34,8 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
   const [repoKey, setRepoKey] = useState<string>();
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
+  const forceRefresh = useRef(false);
+  const [readFailed, setReadFailed] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
@@ -43,13 +45,22 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
     let disposed = false;
     const ticket = slot?.begin('git');
     setVerified(false);
-    void clientApi.projectAgentGitOverview({ workspaceId }).then(result => {
-      if (result.ok) {
-        ticket?.commit(result);
-        if (!disposed) { setOverview(result); setVerified(true); }
-      } else ticket?.fail(result.code);
-    }).catch(() => ticket?.fail());
-    return () => { disposed = true; };
+    // Let the selected Bot commit its conversation before starting Git discovery.
+    const timer = setTimeout(() => {
+      const force = forceRefresh.current;
+      forceRefresh.current = false;
+      const failed = (code?: BotGitErrorCode) => {
+        ticket?.fail(code);
+        if (!disposed) setReadFailed(true);
+      };
+      void clientApi.projectAgentGitOverview({ workspaceId, ...(force ? { refresh: true } : {}) }).then(result => {
+        if (result.ok) {
+          ticket?.commit(result);
+          if (!disposed) { setOverview(result); setVerified(true); setReadFailed(false); }
+        } else failed(result.code);
+      }).catch(() => failed());
+    }, 48);
+    return () => { disposed = true; clearTimeout(timer); };
   }, [workspaceId, refresh, slot]);
 
   useEffect(() => {
@@ -109,7 +120,11 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
     }
   }
 
-  if (!overview || !activeRepo || overview.mode === 'none') return null;
+  if (overview?.mode === 'none') return null;
+  if (!overview || !activeRepo) return <span className="bot-branch-trigger" role="status" aria-busy={!readFailed}>
+    <PeerIcon name="gitBranch" size={15} />
+    <bdi className="bot-branch-ref">{i18n.t(readFailed ? 'projectAgent.workPanel.gitUnknown' : 'projectAgent.git.loading')}</bdi>
+  </span>;
   const multi = overview.mode === 'multi';
   const caption = multi ? i18n.t('projectAgent.git.repos', { count: overview.repos.length }) : gitBranchLabel(activeRepo, i18n);
   const fullCaption = multi ? overview.repos.map(repo => `${repo.name}: ${gitBranchLabel(repo, i18n)}`).join(' · ') : caption;
@@ -131,7 +146,10 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
       <header>
         <span><PeerIcon name="gitBranch" size={15} />{i18n.t('projectAgent.git.title')}</span>
         <button type="button" className="ui-button is-icon is-compact" title={i18n.t('projectAgent.workPanel.gitRefresh')}
-          aria-label={i18n.t('projectAgent.workPanel.gitRefresh')} onClick={() => setRefresh(value => value + 1)}>
+          aria-label={i18n.t('projectAgent.workPanel.gitRefresh')} onClick={() => {
+            forceRefresh.current = true;
+            setRefresh(value => value + 1);
+          }}>
           <PeerIcon name="repeat" size={14} />
         </button>
       </header>

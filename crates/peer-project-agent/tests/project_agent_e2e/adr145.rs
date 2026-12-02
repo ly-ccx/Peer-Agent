@@ -1,0 +1,548 @@
+use super::*;
+use peer_project_agent::{
+    SubmitInputRequest,
+    matter::{Brief, MatterService},
+};
+use peer_protocol::LocalAccessLevel;
+use peer_store::PolicyStore;
+
+fn new_matter(host: &NativeProjectHost, home: &std::path::Path, workspace: &str) -> String {
+    let brief: Brief = serde_json::from_value(json!({
+        "title":"Direct tool parity",
+        "goal":"Verify the real Matter entry point",
+        "doneMeans":"The reply uses the scoped conversation",
+    }))
+    .unwrap();
+    let created = MatterService::new(home)
+        .create_user(workspace, "parity-matter", brief)
+        .unwrap();
+    let matter = created.receipt["matterId"].as_str().unwrap().to_owned();
+    host.submit_matter_input(
+        &SubmitInputRequest {
+            workspace_id: workspace,
+            input_id: "matter-parity-input",
+            surface: "tui",
+            text: "Check the current checkout.",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec![],
+            attachment_refs: vec![],
+            attachments: vec![],
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        },
+        &matter,
+    )
+    .unwrap();
+    matter
+}
+
+#[tokio::test]
+async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes() {
+    for level in [
+        LocalAccessLevel::RestrictedLocal,
+        LocalAccessLevel::AskBeforeLocal,
+        LocalAccessLevel::SessionLocal,
+        LocalAccessLevel::FullLocal,
+    ] {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("Parity"))
+            .unwrap();
+        let workspace_id = &entry.workspace_id;
+        PolicyStore::new(home.path())
+            .initialize(level, &peer_project_agent::now_iso(), None)
+            .unwrap();
+        host.submit_user_input(
+            workspace_id,
+            "main-parity-input",
+            "Check the current checkout.",
+            None,
+        )
+        .unwrap();
+
+        let mock = start_mock_server(vec![
+            Box::new(|_| sse_text("Main chat checked.")),
+            Box::new(|_| sse_text("Matter checked.")),
+        ]);
+        let model = mock_model(&mock.endpoint);
+        let cancel = CancellationToken::new();
+
+        let main = host
+            .tick_foreground(workspace_id, &model, json!({}), &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            main.last_turn.unwrap().end,
+            TurnEndKind::ReplyCommitted { .. }
+        ));
+        let matter = new_matter(&host, home.path(), workspace_id);
+        let thread = host
+            .tick_foreground(workspace_id, &model, json!({}), &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            thread.last_turn.unwrap().end,
+            TurnEndKind::ReplyCommitted { .. }
+        ));
+        assert!(
+            host.conversations()
+                .read_conversation_execution(&matter)
+                .unwrap()
+                .is_some()
+        );
+
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{level:?}");
+        let first = &requests[0];
+        let second = &requests[1];
+        assert_eq!(first["tools"].to_string(), second["tools"].to_string());
+        let stable = request_text_for_role(first, "system");
+        assert_eq!(stable, request_text_for_role(second, "system"));
+        let names = tool_names_from_request(first);
+        for name in [
+            "read_file",
+            "list_files",
+            "search_files",
+            "batch_search",
+            "git_query",
+            "read_tool_result",
+            "write_file",
+            "edit_file",
+            "bash",
+            "shell_stop",
+            "web_fetch",
+            "web_search",
+            "spawn_session",
+            "update_matter",
+        ] {
+            assert!(
+                names.iter().any(|item| item == name),
+                "{level:?} missing {name}"
+            );
+        }
+        for name in [
+            "update_plan",
+            "request_parent_input",
+            "notify_parent",
+            "browser_navigate",
+        ] {
+            assert!(
+                !names.iter().any(|item| item == name),
+                "invalid direct tool {name}"
+            );
+        }
+
+        if level == LocalAccessLevel::AskBeforeLocal {
+            for wire in [Wire::Chat, Wire::Responses, Wire::Anthropic, Wire::Gemini] {
+                let encoder = NativeModel::new(
+                    ModelConfig {
+                        endpoint: mock.endpoint.clone(),
+                        model: "baseline-fixture".into(),
+                        provider: "fixture".into(),
+                        wire,
+                        generation: GenerationOptions::default(),
+                    },
+                    None,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+                let bytes = encoder
+                    .tool_definition_bytes(first["tools"].as_array().unwrap())
+                    .unwrap();
+                println!(
+                    "{wire:?}: {bytes} bytes, estimated {} tokens (ceil UTF-8 bytes / 3), stable system {} bytes",
+                    bytes.div_ceil(3),
+                    stable.len()
+                );
+                assert!(bytes < 96 * 1024);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn adr145_single_file_write_and_four_step_hint_use_real_direct_calls() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(workspace.path(), Some("Direct"))
+        .unwrap();
+    let workspace_id = &entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    host.runner()
+        .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
+    host.submit_user_input(
+        workspace_id,
+        "direct-write",
+        "Write marker.txt and verify it.",
+        None,
+    )
+    .unwrap();
+    let mock = start_mock_server(vec![
+        Box::new(|_| {
+            sse_tool_call(
+                "write",
+                "write_file",
+                &json!({"path":"marker.txt","content":"durable"}),
+            )
+        }),
+        Box::new(|_| sse_tool_call("read-one", "read_file", &json!({"path":"marker.txt"}))),
+        Box::new(|_| sse_tool_call("read-two", "read_file", &json!({"path":"marker.txt"}))),
+        Box::new(|_| sse_tool_call("read-three", "read_file", &json!({"path":"marker.txt"}))),
+        Box::new(|_| sse_tool_call("read-four", "read_file", &json!({"path":"marker.txt"}))),
+        Box::new(|_| sse_text("The marker was written and verified.")),
+    ]);
+    let outcome = host
+        .tick_foreground(
+            workspace_id,
+            &mock_model(&mock.endpoint),
+            json!({}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .last_turn
+        .unwrap();
+    assert!(
+        matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("marker.txt")).unwrap(),
+        "durable"
+    );
+    assert!(host.supervisor().list_sessions(workspace_id).is_empty());
+    let approval = peer_store::ApprovalStore::new(home.path())
+        .list(Some(workspace_id), None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(approval["turnId"], outcome.turn_id);
+    assert_eq!(approval["conversationId"], conversation);
+    assert_eq!(approval["state"], "approved");
+    assert!(approval["planId"].is_null() && approval["sessionId"].is_null());
+
+    let requests = mock.requests.lock().unwrap();
+    let stable = request_text_for_role(&requests[0], "system");
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(request_text_for_role(request, "system"), stable);
+        assert_eq!(
+            request_text_for_role(request, "user").contains("project-agent.foreground-cost"),
+            i == 4
+        );
+    }
+}
+
+#[tokio::test]
+async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    fs::write(workspace.path().join("marker.txt"), "committed").unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace.path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "marker.txt"]);
+    git(&[
+        "-c",
+        "user.name=Peer Test",
+        "-c",
+        "user.email=peer@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "baseline",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(workspace.path(), Some("Handoff"))
+        .unwrap();
+    let workspace_id = &entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    host.runner()
+        .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
+    host.submit_user_input(
+        workspace_id,
+        "direct-handoff",
+        "Edit this marker, then delegate the next changes in an isolated checkout.",
+        None,
+    )
+    .unwrap();
+    let mock = start_mock_server(vec![
+        Box::new(|_| sse_tool_call("inspect-marker", "read_file", &json!({"path":"marker.txt"}))),
+        Box::new(|_| {
+            sse_tool_call(
+                "write",
+                "write_file",
+                &json!({"path":"marker.txt","content":"uncommitted","allow_overwrite":true}),
+            )
+        }),
+        Box::new(|_| {
+            sse_tool_call(
+                "handoff",
+                "spawn_session",
+                &json!({
+                    "title":"Implement remaining change",
+                    "brief":"Create remaining.txt containing next. The first edit is settled.",
+                    "kind":"code","readOnly":false,"isolation":"worktree","capabilityPreset":"code_edit",
+                    "successCriteria":[{"kind":"file-exists","path":"remaining.txt","description":"remaining.txt exists"}],
+                }),
+            )
+        }),
+        Box::new(|req| {
+            assert_eq!(last_tool_result_json(req).unwrap()["ok"], true);
+            sse_tool_call(
+                "late-write",
+                "write_file",
+                &json!({"path":"late.txt","content":"must remain absent"}),
+            )
+        }),
+        Box::new(|req| {
+            assert_eq!(
+                last_tool_result_json(req).unwrap()["error"],
+                "project_handoff_write_admission_closed"
+            );
+            sse_text("The marker is updated. The remaining work is queued in its own checkout.")
+        }),
+    ]);
+    let outcome = host
+        .tick_foreground(
+            workspace_id,
+            &mock_model(&mock.endpoint),
+            json!({}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .last_turn
+        .unwrap();
+    assert!(
+        matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("marker.txt")).unwrap(),
+        "uncommitted"
+    );
+    assert!(!workspace.path().join("late.txt").exists());
+    assert_eq!(outcome.spawned_session_ids.len(), 1);
+    let plan = host
+        .supervisor()
+        .find_plan_by_session(workspace_id, &outcome.spawned_session_ids[0])
+        .unwrap();
+    let brief = plan["goal"].as_str().unwrap();
+    assert!(brief.contains(&head));
+    assert!(brief.contains("marker.txt"));
+    assert!(brief.contains("Uncommitted changes in the direct checkout are absent"));
+    let rows = host
+        .conversations()
+        .read_recent_committed_by_kind(&conversation, "direct_tool_step", 30, 512 * 1024)
+        .unwrap();
+    let receipt = rows
+        .iter()
+        .find(|row| row["directHandoff"].is_object())
+        .unwrap();
+    assert_eq!(receipt["directHandoff"]["git"]["head"], head);
+    assert_eq!(
+        receipt["directHandoff"]["git"]["paths"],
+        json!(["marker.txt"])
+    );
+    assert!(receipt["directHandoff"]["settled"][0]["evidenceRef"].is_string());
+}
+
+#[tokio::test]
+async fn adr145_mounted_skill_runs_with_shared_effect_evidence_and_records_encoder_capacity() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let skill = home.path().join("skills/fixture-skill");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "---\nname: Fixture Skill\ndescription: Read the fixture guide\n---\nThe mounted guide is available.\n").unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, _) = host
+        .bind_workspace(workspace.path(), Some("Mounted"))
+        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "mounted-fixture",
+        "Read the mounted guide.",
+        None,
+    )
+    .unwrap();
+    let mock = start_mock_server(vec![
+        Box::new(|req| {
+            assert!(tool_names_from_request(req).contains(&"skill__fixture-skill".to_owned()));
+            sse_tool_call("read-skill", "skill__fixture-skill", &json!({}))
+        }),
+        Box::new(|req| {
+            assert!(latest_autonomy_tool_result(req).contains("The mounted guide is available."));
+            sse_text("I read the guide.")
+        }),
+    ]);
+    let report = host
+        .tick_foreground(
+            &entry.workspace_id,
+            &mock_model(&mock.endpoint),
+            json!({}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.last_turn.unwrap().end,
+        TurnEndKind::ReplyCommitted { .. }
+    ));
+    let requests = mock.requests.lock().unwrap();
+    let definitions = requests[0]["tools"].as_array().unwrap();
+    let mounted: Vec<_> = definitions
+        .iter()
+        .filter(|definition| definition["function"]["name"] == "skill__fixture-skill")
+        .cloned()
+        .collect();
+    for wire in [Wire::Chat, Wire::Responses, Wire::Anthropic, Wire::Gemini] {
+        let encoder = NativeModel::new(
+            ModelConfig {
+                endpoint: mock.endpoint.clone(),
+                model: "baseline-fixture".into(),
+                provider: "fixture".into(),
+                wire,
+                generation: GenerationOptions::default(),
+            },
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let bytes = encoder.tool_definition_bytes(definitions).unwrap();
+        let mounted_bytes = encoder.tool_definition_bytes(&mounted).unwrap();
+        println!(
+            "{wire:?} one mounted skill: {bytes} total tool bytes / {} estimated input tokens, {mounted_bytes} mounted tool bytes",
+            bytes.div_ceil(3)
+        );
+        assert!(mounted_bytes < 24 * 1024);
+    }
+}
+
+#[tokio::test]
+async fn adr145_long_mcp_inventory_projects_an_omitted_alias_on_demand() {
+    let home = tempdir().unwrap();
+    let checkout = tempdir().unwrap();
+    let tools: Vec<_> = [("alpha", 12), ("beta", 12), ("gamma", 12), ("overlong", 34)].into_iter().map(|(name, fields)| {
+        let properties: serde_json::Map<_,_> = (0..fields).map(|index| (format!("field_{index}"),
+            json!({"type":"string","description":format!("{name}-{index} {}", "P".repeat(900))}))).collect();
+        json!({"name":name,"description":format!("Tool {name}"),
+            "inputSchema":{"type":"object","properties":properties}})
+    }).collect();
+    fs::write(
+        home.path().join("mcp-registry.json"),
+        json!({
+            "version": 1,
+            "servers": [{"id":"long","name":"Long MCP fixture","enabled":true,
+                "transport":"stdio","command":"/usr/bin/true","args":[],"tools":tools}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, _) = host
+        .bind_workspace(checkout.path(), Some("Mounted capacity"))
+        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "capacity-input",
+        "Find the gamma mounted tool.",
+        None,
+    )
+    .unwrap();
+    let mock = start_mock_server(vec![
+        Box::new(|request| {
+            let names = tool_names_from_request(request);
+            assert!(
+                names.contains(&"activate_mounted_tools".to_owned()),
+                "{names:?}"
+            );
+            assert!(names.contains(&"mcp__long__alpha".to_owned()), "{names:?}");
+            assert!(!names.contains(&"mcp__long__gamma".to_owned()), "{names:?}");
+            sse_tool_call(
+                "mount-gamma",
+                "activate_mounted_tools",
+                &json!({"query":"gamma","aliases":["mcp__long__gamma"]}),
+            )
+        }),
+        Box::new(|request| {
+            let names = tool_names_from_request(request);
+            assert!(names.contains(&"mcp__long__gamma".to_owned()), "{names:?}");
+            assert!(latest_autonomy_tool_result(request).contains("mcp__long__gamma"));
+            let definitions = request["tools"].as_array().unwrap();
+            let gamma = definitions
+                .iter()
+                .find(|row| row["function"]["name"] == "mcp__long__gamma")
+                .unwrap();
+            assert_eq!(
+                gamma["function"]["parameters"]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                12
+            );
+            let mounted_bytes = definitions
+                .iter()
+                .filter(|row| {
+                    row["function"]["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("mcp__")
+                })
+                .collect::<Vec<_>>();
+            assert!(serde_json::to_vec(&mounted_bytes).unwrap().len() <= 24 * 1024);
+            sse_tool_call(
+                "mount-overlong",
+                "activate_mounted_tools",
+                &json!({"aliases":["mcp__long__overlong"]}),
+            )
+        }),
+        Box::new(|request| {
+            assert!(!tool_names_from_request(request).contains(&"mcp__long__overlong".to_owned()));
+            assert!(
+                latest_autonomy_tool_result(request).contains("project_tool_definition_capacity")
+            );
+            sse_text("Gamma is available.")
+        }),
+    ]);
+    let report = host
+        .tick_foreground(
+            &entry.workspace_id,
+            &mock_model(&mock.endpoint),
+            json!({}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.last_turn.unwrap().end,
+        TurnEndKind::ReplyCommitted { .. }
+    ));
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(
+        request_text_for_role(&requests[0], "system"),
+        request_text_for_role(&requests[1], "system")
+    );
+}

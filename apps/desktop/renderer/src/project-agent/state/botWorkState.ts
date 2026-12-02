@@ -8,6 +8,7 @@ export interface BotWorkIndex {
   readonly byId: ReadonlyMap<string, DrawerSession>;
   readonly byAnchor: ReadonlyMap<string, readonly string[]>;
   readonly available: boolean;
+  readonly more?: { readonly loading: boolean; readonly load: () => Promise<void> };
 }
 export function indexBotWork(sessions: readonly DrawerSession[], available: boolean): BotWorkIndex {
   const byId = new Map(sessions.map(session => [session.sessionId, session]));

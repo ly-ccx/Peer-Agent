@@ -11,6 +11,22 @@ pub enum EvidenceRefError {
     LimitExceeded,
 }
 
+/// A retired prepared dispatch may share its logical call with a fresh post-
+/// takeover attempt. Only the final attempt owns the usual tool-result ref.
+pub fn retired_tool_dispatch(result: &Value) -> Option<&str> {
+    let evidence = &result["evidence"];
+    let dispatch = evidence["retiredDispatchId"].as_str()?;
+    let id = dispatch.strip_prefix("dispatch-")?;
+    (result["status"] == "cancelled"
+        && evidence["dispatchOutcome"] == "not_dispatched"
+        && id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        }))
+    .then_some(dispatch)
+}
+
 /// Collects known fields from a governed execution only, in insertion order.
 /// Arbitrary tool output and assistant text never register themselves as Evidence.
 /// These refs do not prove a successful execution, delivery or acceptance.
@@ -50,7 +66,11 @@ pub fn collect_tool_result_evidence_refs(
         if id.len() > 8192 - "tool-result://".len() {
             return Err(EvidenceRefError::LimitExceeded);
         }
-        add(&format!("tool-result://{id}"))?;
+        if let Some(dispatch) = retired_tool_dispatch(result) {
+            add(&format!("tool-attempt://{id}/{dispatch}"))?;
+        } else {
+            add(&format!("tool-result://{id}"))?;
+        }
     }
     let evidence = &result["evidence"];
     let preview = &result["outputPreview"];

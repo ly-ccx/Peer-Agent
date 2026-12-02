@@ -744,10 +744,6 @@
   margin-bottom: var(--space-4);
 }
 
-.bot-reply > .bot-reply-body:has(> .bot-reply-anchors) {
-  min-width: min(240px, 100%);
-}
-
 .bot-reply-marks {
   gap: 6px 8px;
   padding-top: 2px;
@@ -809,7 +805,8 @@
   --graphite-soft: var(--bot-reply-secondary);
   --za-text-soft: var(--bot-reply-secondary);
   box-sizing: border-box;
-  width: 100%;
+  align-self: flex-start;
+  width: fit-content;
   max-width: 100%;
   min-width: 0;
   padding: 10px var(--bot-reply-inline-padding, 14px);
@@ -827,7 +824,7 @@
   gap: 12px;
 }
 
-.bot-narration .markdown-content {
+.bot-narration:not(.bot-continuous-paragraphs) .markdown-content {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -836,7 +833,10 @@
 
 .bot-narration .markdown-content > * { margin: 0; }
 .bot-narration:not(.bot-continuous-paragraphs) .markdown-content > :is(ul, ol) { padding-left: 32px; }
-.bot-reply > .bot-reply-body { align-self: flex-start; }
+.bot-reply-body .markdown-content pre code,
+.bot-narration .markdown-content > .code-block-wrapper pre code {
+  white-space: pre;
+}
 
 /* New public paragraphs enter once; incoming characters have no artificial delay. */
 .bot-narration:not(.bot-continuous-paragraphs)[data-live="true"] .markdown-content > *,

@@ -111,12 +111,51 @@ impl ApprovalStore {
         request: &HostApproval<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, StoreError> {
+        self.open_bound(request, None, cancel)
+    }
+
+    pub fn is_project_turn(row: &Value) -> bool {
+        row["turnId"].as_str().is_some_and(|id| !id.is_empty())
+            && row["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
+            && row["planId"].is_null()
+            && row["sessionId"].is_null()
+    }
+
+    pub fn open_project_turn(
+        &self,
+        request: &HostApproval<'_>,
+        tool_call_id: &str,
+        operation_digest: &str,
+        scope: &Value,
+    ) -> Result<Value, StoreError> {
+        if request.workspace_id.is_none()
+            || request.plan_id.is_some()
+            || request.session_id.is_some()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        self.open_bound(request, Some((tool_call_id, operation_digest, scope)), None)
+    }
+
+    fn open_bound(
+        &self,
+        request: &HostApproval<'_>,
+        project_tool: Option<(&str, &str, &Value)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, StoreError> {
         let mut row = json!({"approvalId":request.approval_id,"workspaceId":request.workspace_id,"conversationId":request.conversation_id,"streamId":request.stream_id,"planId":request.plan_id,"capabilityId":request.capability_id,"summary":request.capability_id,"riskLevel":null,"argsDigest":request.args_digest,"createdAt":request.created_at,"state":"open","policyRevision":request.policy_revision});
         if let Some(v) = request.session_id {
             row["sessionId"] = json!(v)
         }
         if let Some(v) = request.deadline_at {
             row["deadlineAt"] = json!(v)
+        }
+        if let Some((call, operation_digest, scope)) = project_tool {
+            row["sessionId"] = Value::Null;
+            row["turnId"] = json!(request.stream_id);
+            row["toolCallId"] = json!(call);
+            row["operationArgsDigest"] = json!(operation_digest);
+            row["approvalScope"] = scope.clone();
         }
         validate(&row, request.workspace_id)?;
         self.mutate(row, None, cancel)
@@ -304,9 +343,17 @@ impl ApprovalStore {
                 .as_str()
                 .and_then(parse_time)
                 .is_some_and(|v| v <= now);
+            let eligible_with_fresh_decision = Self::is_project_turn(&row)
+                && row["createdAt"]
+                    .as_str()
+                    .and_then(parse_time)
+                    .is_some_and(|created| {
+                        created <= now && now < created + time::Duration::minutes(30)
+                    });
             if !expired && preserve(&row) {
                 continue;
             }
+            let expired = expired && !eligible_with_fresh_decision;
             changed.push(self.decide(
                 &row,
                 if expired {
@@ -494,6 +541,26 @@ fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
         {
             return Err(bad);
         }
+    }
+    if (row.get("turnId").is_some() || row.get("toolCallId").is_some())
+        && (!nonempty(&row["turnId"], 200)
+            || !nonempty(&row["toolCallId"], 200)
+            || row["turnId"] != row["streamId"]
+            || !row["sessionId"].is_null()
+            || !row["planId"].is_null()
+            || workspace.is_none()
+            || !nonempty(&row["conversationId"], 200))
+    {
+        return Err(bad);
+    }
+    if let Some(digest) = row.get("operationArgsDigest")
+        && (!ApprovalStore::is_project_turn(row)
+            || digest
+                .as_str()
+                .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !(row["approvalScope"].is_string() || row["approvalScope"].is_object()))
+    {
+        return Err(bad);
     }
     if row["summary"]
         .as_str()

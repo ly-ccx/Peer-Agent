@@ -1,0 +1,1006 @@
+use super::*;
+use crate::{
+    supervisor::isolation_tests::{Fixture, commit, git, init, tree},
+    test_model::*,
+};
+use peer_store::ExecutionResourceStore;
+
+fn reviewed(f: &Fixture, plan: &mut Value) {
+    let supervisor = f.host.supervisor();
+    // Exercise the real criterion Evidence register and diff artifact path.
+    plan["successCriteria"] = json!([{
+        "id":"scope", "kind":"file-contains", "path":"file", "expect":"worker",
+    }]);
+    let snapshot = supervisor.observe_delivery_review(plan);
+    assert!(snapshot.is_some());
+    supervisor.evaluate_deterministic_criteria(plan);
+    let mut refs = supervisor.indexed_evidence_refs_for_plan(plan);
+    let diff_ref = supervisor
+        .finish_delivery_review(plan, snapshot, &refs)
+        .expect("review evidence");
+    refs.insert(diff_ref);
+    SessionSupervisor::complete_worker_plan(plan, refs);
+    plan["resultAcceptance"] = json!({
+        "acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user",
+    });
+    supervisor.save_plan_json(plan).unwrap();
+}
+
+fn worker_commit(plan: &Value) -> String {
+    let worktree = tree(&plan["deliveryBinding"]);
+    fs::write(worktree.join("file"), "worker").unwrap();
+    git(worktree, &["add", "file"]);
+    commit(worktree, "worker change")
+}
+
+fn stopped_reason(outcome: HandoffOutcome) -> &'static str {
+    match outcome {
+        HandoffOutcome::Stopped { reason, .. } => reason,
+        other => panic!("expected handoff to stop, got {other:?}"),
+    }
+}
+
+#[test]
+fn adr144_handoff_requires_prior_review_for_exact_commit_and_preserves_receipts_after_cleanup() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let base = init(repo);
+    let (summary, mut plan) = f.spawn("auto", None, None);
+    worker_commit(&plan);
+    let supervisor = f.host.supervisor();
+    plan["status"] = json!("completed");
+    plan["delegationOrigin"]["phase"] = json!("completed");
+    plan["resultAcceptance"] = json!({"acceptedAt":now_iso()});
+    supervisor.save_plan_json(&plan).unwrap();
+    let handoff = || {
+        supervisor
+            .handoff_worktree(&f.scope, &summary.session_id, true)
+            .unwrap()
+    };
+    assert_eq!(stopped_reason(handoff()), "handoff_evidence_required");
+    reviewed(&f, &mut plan);
+    let task_head = commit(tree(&plan["deliveryBinding"]), "unreviewed tip");
+    assert_eq!(stopped_reason(handoff()), "handoff_evidence_required");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), base);
+    reviewed(&f, &mut plan);
+    assert_eq!(
+        handoff(),
+        HandoffOutcome::Merged {
+            commit_sha: task_head.clone()
+        }
+    );
+    assert_eq!(fs::read(repo.join("file")).unwrap(), b"worker");
+    let before_cleanup = supervisor.read_plan(&summary.plan_id).unwrap();
+    let worktree = tree(&plan["deliveryBinding"]);
+    assert!(
+        supervisor
+            .cleanup_worktree(&f.scope, &summary.session_id, true, false)
+            .unwrap()
+    );
+    assert!(!worktree.exists());
+    let after = supervisor.read_plan(&summary.plan_id).unwrap();
+    for key in [
+        "deliveryBinding",
+        "deliveryReview",
+        "deliveryHandoff",
+        "evidenceRefs",
+    ] {
+        assert_eq!(before_cleanup[key], after[key], "{key}");
+    }
+    assert_eq!(after["worktreeCleanup"]["taskHead"], task_head);
+    assert_eq!(
+        after["worktreeOperationHistory"].as_array().unwrap().len(),
+        2
+    );
+    let report = supervisor
+        .read_report(&f.scope, &summary.session_id)
+        .unwrap();
+    assert_eq!(report.changed_files, ["file"]);
+    assert!(
+        supervisor
+            .cleanup_worktree(&f.scope, &summary.session_id, true, false)
+            .unwrap()
+    );
+    assert_eq!(
+        handoff(),
+        HandoffOutcome::Merged {
+            commit_sha: task_head
+        }
+    );
+}
+
+#[test]
+fn adr144_handoff_stops_on_detachment_branch_switch_tip_drift_and_dirt() {
+    for scenario in ["detached", "branch", "tip", "dirty"] {
+        let f = Fixture::new();
+        let repo = f.workspace.path();
+        let base = init(repo);
+        if scenario == "detached" {
+            git(repo, &["switch", "--detach"]);
+        }
+        let (summary, mut plan) = f.spawn("auto", None, None);
+        let incoming = worker_commit(&plan);
+        reviewed(&f, &mut plan);
+        let (reason, expected) = match scenario {
+            "detached" => ("target_branch_unbound", base),
+            "branch" => {
+                git(repo, &["switch", "-c", "elsewhere"]);
+                ("target_branch_changed", base)
+            }
+            "tip" => ("target_tip_changed", commit(repo, "drift")),
+            "dirty" => {
+                fs::write(repo.join("file"), "local uncommitted changes").unwrap();
+                ("target_workspace_dirty", base)
+            }
+            _ => unreachable!(),
+        };
+        let bytes = fs::read(repo.join("file")).unwrap();
+        let result = f
+            .host
+            .supervisor()
+            .handoff_worktree(&f.scope, &summary.session_id, true)
+            .unwrap();
+        assert_eq!(stopped_reason(result), reason);
+        assert_eq!(fs::read(repo.join("file")).unwrap(), bytes);
+        assert_eq!(git(repo, &["rev-parse", "HEAD"]), expected);
+        assert_eq!(
+            git(tree(&plan["deliveryBinding"]), &["rev-parse", "HEAD"]),
+            incoming
+        );
+    }
+}
+
+#[test]
+fn adr144_handoff_conflict_restores_main_and_retains_worktree() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    git(repo, &["branch", "baseline"]);
+    fs::write(repo.join("file"), "target").unwrap();
+    git(repo, &["add", "file"]);
+    let before = commit(repo, "target");
+    let (summary, mut plan) = f.spawn("auto", None, Some("baseline"));
+    assert_eq!(plan["deliveryBinding"]["expectedTargetTip"], before);
+    let incoming = worker_commit(&plan);
+    reviewed(&f, &mut plan);
+    let supervisor = f.host.supervisor();
+    assert_eq!(
+        stopped_reason(
+            supervisor
+                .handoff_worktree(&f.scope, &summary.session_id, true)
+                .unwrap()
+        ),
+        "merge_conflict"
+    );
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+    assert_eq!(git(repo, &["ls-files", "--unmerged"]), "");
+    assert_eq!(git(repo, &["status", "--porcelain"]), "");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), before);
+    assert_eq!(fs::read(repo.join("file")).unwrap(), b"target");
+    assert_eq!(
+        git(tree(&plan["deliveryBinding"]), &["rev-parse", "HEAD"]),
+        incoming
+    );
+    let claims = ExecutionResourceStore::open_existing(&supervisor.data_home)
+        .unwrap()
+        .snapshot()
+        .unwrap();
+    assert!(claims.is_empty());
+}
+
+#[test]
+fn adr144_cleanup_gates_active_dirty_and_unknown_and_supports_explicit_discard() {
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (summary, mut plan) = f.spawn("auto", None, None);
+    let supervisor = f.host.supervisor();
+    let cleanup = || supervisor.cleanup_worktree(&f.scope, &summary.session_id, true, false);
+    let discard = || supervisor.discard_worktree(&f.scope, &summary.session_id, true);
+    assert_eq!(discard().unwrap_err().code, "worktree_cleanup_not_admitted");
+    worker_commit(&plan);
+    reviewed(&f, &mut plan);
+    let worktree = tree(&plan["deliveryBinding"]).to_owned();
+    fs::write(worktree.join("unsaved"), "retain").unwrap();
+    assert_eq!(cleanup().unwrap_err().code, "worktree_cleanup_dirty");
+    assert_eq!(fs::read(worktree.join("unsaved")).unwrap(), b"retain");
+    fs::remove_file(worktree.join("unsaved")).unwrap();
+    plan["runner"]["blockedReason"] = json!("execution_outcome_unknown");
+    supervisor.save_plan_json(&plan).unwrap();
+    assert_eq!(
+        discard().unwrap_err().code,
+        "worktree_cleanup_reconciliation_required"
+    );
+    assert!(worktree.exists());
+    plan["runner"]["blockedReason"] = Value::Null;
+    plan["deliveryReview"] = Value::Null;
+    supervisor.save_plan_json(&plan).unwrap();
+    assert!(discard().unwrap());
+    let after = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(after["worktreeCleanup"]["discarded"], true);
+    assert_eq!(after["evidenceRefs"], plan["evidenceRefs"]);
+}
+
+#[tokio::test]
+async fn adr144_restart_reconciles_preparation_and_retains_unknown_write_scope() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    let (prepared, mut plan) = f.spawn("auto", None, None);
+    let original = plan["deliveryBinding"].clone();
+    let supervisor = f.host.supervisor();
+    worktree::block_binding(
+        &mut plan["deliveryBinding"],
+        "prepare",
+        "preparation_pending",
+    );
+    supervisor.publish_isolation_result(&mut plan).unwrap();
+
+    let (partial, mut incomplete) = f.spawn("auto", None, None);
+    let partial_path = tree(&incomplete["deliveryBinding"]).to_owned();
+    git(
+        repo,
+        &["worktree", "remove", partial_path.to_str().unwrap()],
+    );
+    fs::create_dir(&partial_path).unwrap();
+    fs::write(partial_path.join("partial"), "preserve").unwrap();
+    worktree::block_binding(
+        &mut incomplete["deliveryBinding"],
+        "prepare",
+        "preparation_pending",
+    );
+    supervisor
+        .publish_isolation_result(&mut incomplete)
+        .unwrap();
+
+    let (writing, mut writer) = f.spawn("auto", None, None);
+    fs::write(
+        tree(&writer["deliveryBinding"]).join("unsaved"),
+        "write was started",
+    )
+    .unwrap();
+    writer["status"] = json!("executing");
+    writer["delegationOrigin"]["phase"] = json!("running");
+    supervisor.save_plan_json(&writer).unwrap();
+
+    let (legacy, mut old) = f.spawn("none", None, None);
+    old.as_object_mut().unwrap().remove("deliveryBinding");
+    old["status"] = json!("executing");
+    old["delegationOrigin"]["phase"] = json!("running");
+    let original_root = old["targetWorkspacePath"].clone();
+    supervisor.save_plan_json(&old).unwrap();
+    let reopened = SessionSupervisor::new(&supervisor.data_home, None);
+    for _ in 0..2 {
+        reopened
+            .recover_workspace(&f.scope, &CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        reopened.read_plan(&prepared.plan_id).unwrap()["deliveryBinding"],
+        original
+    );
+    assert_eq!(
+        reopened.read_plan(&partial.plan_id).unwrap()["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+        "worktree_identity_mismatch"
+    );
+    assert_eq!(fs::read(partial_path.join("partial")).unwrap(), b"preserve");
+    let writer = reopened.read_plan(&writing.plan_id).unwrap();
+    assert_eq!(
+        writer["runner"]["blockedReason"],
+        "worktree_write_reconciliation_required"
+    );
+    assert!(tree(&writer["deliveryBinding"]).join("unsaved").exists());
+    let legacy = supervisor.read_plan(&legacy.plan_id).unwrap();
+    assert_eq!(legacy["delegationOrigin"]["phase"], "queued");
+    assert_eq!(legacy["targetWorkspacePath"], original_root);
+    assert!(legacy["deliveryBinding"].is_null());
+}
+
+#[tokio::test]
+async fn adr144_restart_finalizes_applied_merge_and_targeted_partial_cleanup() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let before = init(repo);
+    let (summary, mut plan) = f.spawn("auto", None, None);
+    let incoming = worker_commit(&plan);
+    reviewed(&f, &mut plan);
+    let supervisor = f.host.supervisor();
+    let handle = supervisor
+        .worktree_handle_from_plan(&plan, true)
+        .unwrap()
+        .unwrap();
+    let common = GoalWorktreeAdapter::canonical_common(&handle).unwrap();
+    let merge = MergeIntent {
+        before,
+        incoming: incoming.clone(),
+    };
+    supervisor
+        .begin_worktree_operation(
+            &mut plan,
+            common.clone(),
+            WorktreeAction::Handoff {
+                merge: merge.clone(),
+            },
+        )
+        .unwrap();
+    assert!(
+        supervisor
+            .admit_worktree_operation(&mut plan, &[&handle.worktree_path, &handle.repository_root])
+            .unwrap()
+    );
+    assert_eq!(
+        supervisor.worktrees.merge(&handle, &merge),
+        HandoffOutcome::Merged {
+            commit_sha: incoming.clone()
+        }
+    );
+    supervisor
+        .recover_workspace(&f.scope, &CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let mut plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(plan["deliveryHandoff"]["commitSha"], incoming);
+    assert!(plan["worktreeOperation"].is_null());
+
+    let cleanup = supervisor
+        .worktrees
+        .plan_cleanup(&handle, false)
+        .unwrap()
+        .unwrap();
+    supervisor
+        .begin_worktree_operation(
+            &mut plan,
+            common,
+            WorktreeAction::Cleanup {
+                cleanup,
+                changed_files: vec!["file".to_owned()],
+            },
+        )
+        .unwrap();
+    assert!(
+        supervisor
+            .admit_worktree_operation(&mut plan, &[&handle.worktree_path])
+            .unwrap()
+    );
+    fs::remove_dir_all(&handle.worktree_path).unwrap();
+    assert!(git(repo, &["worktree", "list", "--porcelain"]).contains("prunable"));
+    let reopened = SessionSupervisor::new(&supervisor.data_home, None);
+    for _ in 0..2 {
+        reopened
+            .recover_workspace(&f.scope, &CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let landed = reopened.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(landed["worktreeCleanup"]["status"], "cleaned");
+    assert_eq!(
+        landed["worktreeOperationHistory"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(landed["deliveryHandoff"]["commitSha"], incoming);
+    assert!(!git(repo, &["worktree", "list", "--porcelain"]).contains("prunable"));
+}
+
+#[derive(Default)]
+struct CaptureApproval(Vec<Value>);
+
+impl PermissionInput for CaptureApproval {
+    fn decide<'a>(
+        &'a mut self,
+        prompt: Value,
+        _cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = peer_runtime::session_host::LocalPermissionDecision>
+                + 'a,
+        >,
+    > {
+        self.0.push(prompt);
+        Box::pin(async { peer_runtime::session_host::LocalPermissionDecision::ApproveSession })
+    }
+}
+
+#[tokio::test]
+async fn adr144_bound_worker_records_cross_root_rejections_and_isolates_child_temp() {
+    let f = Fixture::new();
+    let repo = f.workspace.path().canonicalize().unwrap();
+    let head = init(&repo);
+    let supervisor = f.host.supervisor();
+    let spawn = || {
+        let mut request = f.request("auto", None, None);
+        request.required_capabilities = vec!["file-write".to_owned(), "shell".to_owned()];
+        let summary = supervisor.spawn_session(request, true).unwrap();
+        let plan = supervisor.read_plan(&summary.plan_id).unwrap();
+        (summary, plan)
+    };
+    let (summary, plan) = spawn();
+    let worktree = tree(&plan["deliveryBinding"]);
+    let (second, other) = spawn();
+    let other_tree = tree(&other["deliveryBinding"]);
+    supervisor.promote_queued(&f.scope, true).unwrap();
+
+    let mut tools = vec![
+        (
+            "write_file",
+            json!({"path":repo.join("outside"),"content":"forbidden"}),
+        ),
+        (
+            "write_file",
+            json!({"path":"../outside","content":"forbidden"}),
+        ),
+        (
+            "edit_file",
+            json!({"path":repo.join("file"),"old_string":"initial","new_string":"forbidden"}),
+        ),
+        ("bash", json!({"command":"touch outside","cwd":repo})),
+        ("bash", json!({"command":"cd ../ && touch outside"})),
+        ("bash", json!({"command":"touch ../outside"})),
+        ("bash", json!({"command":"npm run dev --port=5173"})),
+        (
+            "bash",
+            json!({"command":"cargo check --target-dir=../shared"}),
+        ),
+    ];
+    let link = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&repo, worktree.join("escape"))
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&repo, worktree.join("escape"))
+        }
+    };
+    if let Err(error) = link {
+        // Windows requires SeCreateSymbolicLinkPrivilege or Developer Mode.
+        #[cfg(windows)]
+        assert_eq!(error.raw_os_error(), Some(1314));
+        #[cfg(unix)]
+        panic!("symlink test fixture failed: {error}");
+    } else {
+        tools.push((
+            "write_file",
+            json!({"path":"escape/outside","content":"forbidden"}),
+        ));
+        tools.push(("bash", json!({"command":"touch outside","cwd":"escape"})));
+    }
+    let denied = tools.len();
+    let temp_file = supervisor
+        .data_home
+        .canonicalize()
+        .unwrap()
+        .join("goal-plans")
+        .join("worktree-tmp")
+        .join(crate::sha256_hex(summary.plan_id.as_bytes()))
+        .join("scratch");
+    for (name, args) in [
+        ("bash", json!({"command":"printenv TMPDIR"})),
+        ("bash", json!({"command":"printenv TMPDIR"})),
+        (
+            "write_file",
+            json!({"path":"isolated.txt","content":"worker-only"}),
+        ),
+        (
+            "commit_task_changes",
+            json!({"paths":["isolated.txt"],"message":"Task-only commit"}),
+        ),
+        (
+            "write_file",
+            json!({"path":temp_file,"content":"task temporary file"}),
+        ),
+    ] {
+        tools.push((name, args));
+    }
+    let mut steps: Vec<ScriptHandler> = tools
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, args))| {
+            Box::new(move |_: &Value| sse_tool_call(&format!("scope-{idx}"), name, &args))
+                as ScriptHandler
+        })
+        .collect();
+    steps.push(Box::new(|_| sse_text("I completed the in-scope work.")));
+    let server = start_mock_server(steps);
+    let mut permission = CaptureApproval::default();
+    let run = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &summary.session_id,
+            &mock_model(&server.endpoint),
+            None,
+            &mut permission,
+            20,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, "completed", "{:?}", run.stop);
+    assert_eq!(
+        fs::read(worktree.join("isolated.txt")).unwrap(),
+        b"worker-only"
+    );
+    let plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    let cid = plan["delegationOrigin"]["workerConversationId"]
+        .as_str()
+        .unwrap();
+    let messages = crate::read_full_conversation_messages(f.host.conversations(), cid).unwrap();
+    let results: Vec<_> = messages
+        .iter()
+        .flat_map(|message| message["segments"].as_array().into_iter().flatten())
+        .filter(|segment| segment["type"] == "tool-call")
+        .map(|segment| &segment["result"])
+        .collect();
+    assert_eq!(results.len(), denied + 5);
+    for result in &results[..denied] {
+        assert_eq!(result["status"], "denied");
+        assert!(
+            matches!(
+                result["error"]["code"].as_str(),
+                Some("write_scope_denied" | "execution_resource_conflict")
+            ),
+            "{result}"
+        );
+        assert_eq!(result["evidence"]["dispatchOutcome"], "not_dispatched");
+    }
+    let temporary = PathBuf::from(results[denied]["output"]["stdout"].as_str().unwrap().trim());
+    assert!(temporary.is_dir());
+    assert_eq!(results[denied]["status"], "success");
+    assert_eq!(results[denied + 1]["status"], "success");
+    assert_eq!(
+        results[denied + 3]["output"]["commitSha"],
+        git(worktree, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(results[denied + 4]["status"], "success");
+    assert_eq!(temp_file.parent(), Some(temporary.as_path()));
+    assert_eq!(fs::read(temp_file).unwrap(), b"task temporary file");
+    assert_eq!(git(worktree, &["show", "HEAD:isolated.txt"]), "worker-only");
+    let approvals: Vec<_> = permission
+        .0
+        .iter()
+        .filter(|p| p["capabilityId"] == "local.shell.exec")
+        .collect();
+    assert_eq!(
+        approvals.len(),
+        2,
+        "each unsandboxed command must require approval"
+    );
+    assert_eq!(
+        approvals[0]["scopes"][0]["enforcement"],
+        "approval_required_no_os_sandbox"
+    );
+    assert_eq!(approvals[0]["scopes"][0]["temporaryRoot"], json!(temporary));
+    let evidence = EvidenceIndexStore::new(&supervisor.data_home)
+        .list_for_conversation(cid, None)
+        .unwrap();
+    assert!(results.iter().all(|result| {
+        evidence
+            .iter()
+            .any(|row| row["toolCallId"] == result["toolCallId"])
+    }));
+    assert!(!repo.join("outside").exists());
+    assert!(!worktree.parent().unwrap().join("outside").exists());
+    assert_eq!(fs::read(repo.join("file")).unwrap(), b"initial");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+
+    supervisor.promote_queued(&f.scope, true).unwrap();
+    let other_server = start_mock_server(vec![
+        Box::new(|_| sse_tool_call("other-temp", "bash", &json!({"command":"printenv TMPDIR"}))),
+        Box::new(|_| sse_text("This task has its own temporary directory.")),
+    ]);
+    let mut other_permission = CaptureApproval::default();
+    let run = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &second.session_id,
+            &mock_model(&other_server.endpoint),
+            None,
+            &mut other_permission,
+            6,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, "completed");
+    assert_eq!(
+        other_permission.0[0]["scopes"][0]["executionRoot"],
+        json!(other_tree)
+    );
+    assert_ne!(
+        other_permission.0[0]["scopes"][0]["temporaryRoot"],
+        json!(temporary)
+    );
+}
+
+#[tokio::test]
+async fn adr144_restart_preserves_in_progress_merge_and_claims_until_rollback_is_observed() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    git(repo, &["branch", "baseline"]);
+    fs::write(repo.join("file"), "target").unwrap();
+    git(repo, &["add", "file"]);
+    let before = commit(repo, "target");
+    let (summary, mut plan) = f.spawn("auto", None, Some("baseline"));
+    let incoming = worker_commit(&plan);
+    reviewed(&f, &mut plan);
+    let supervisor = f.host.supervisor();
+    let handle = supervisor
+        .worktree_handle_from_plan(&plan, true)
+        .unwrap()
+        .unwrap();
+    let common = GoalWorktreeAdapter::canonical_common(&handle).unwrap();
+    supervisor
+        .begin_worktree_operation(
+            &mut plan,
+            common,
+            WorktreeAction::Handoff {
+                merge: MergeIntent {
+                    before: before.clone(),
+                    incoming: incoming.clone(),
+                },
+            },
+        )
+        .unwrap();
+    assert!(
+        supervisor
+            .admit_worktree_operation(&mut plan, &[&handle.worktree_path, &handle.repository_root])
+            .unwrap()
+    );
+    let merge = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["merge", "--no-edit", &incoming])
+        .status()
+        .unwrap();
+    assert!(!merge.success());
+    assert!(repo.join(".git/MERGE_HEAD").is_file());
+
+    let reopened = SessionSupervisor::new(&supervisor.data_home, None);
+    reopened
+        .recover_workspace(&f.scope, &CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let mut held = reopened.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(held["deliveryHandoff"]["status"], "reconciling");
+    assert!(handle.worktree_path.exists());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), before);
+    assert!(repo.join(".git/MERGE_HEAD").is_file());
+    let store = ExecutionResourceStore::open_existing(&supervisor.data_home).unwrap();
+    let claims = store.snapshot().unwrap();
+    assert_eq!(claims.len(), 3);
+    assert!(claims.iter().all(|claim| claim["state"] == "reconciling"));
+    assert_eq!(
+        reopened
+            .discard_worktree(&f.scope, &summary.session_id, true)
+            .unwrap_err()
+            .code,
+        "worktree_cleanup_reconciliation_required"
+    );
+
+    // The host only resolves unchanged once there is a durable proof that
+    // the original merge process stopped. This simulates a failed abort that
+    // returned to its owner and a later authorized, successful manual abort.
+    held["worktreeOperation"]["mergeProcessStopped"] = json!(true);
+    reopened.save_plan_json(&held).unwrap();
+    git(repo, &["merge", "--abort"]);
+    reopened
+        .recover_workspace(&f.scope, &CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let recovered = reopened.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(recovered["deliveryHandoff"]["reason"], "merge_rolled_back");
+    assert!(recovered["worktreeOperation"].is_null());
+    assert!(store.snapshot().unwrap().is_empty());
+    assert_eq!(git(repo, &["status", "--porcelain"]), "");
+    assert!(handle.worktree_path.exists());
+}
+
+#[tokio::test]
+async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let supervisor = f.host.supervisor();
+    let mut interrupted = Vec::new();
+    for dirty in [true, false] {
+        let (summary, mut plan) = f.spawn("auto", None, None);
+        let root = tree(&plan["deliveryBinding"]).to_owned();
+        // A crash can leave a precreated worker conversation without a run.
+        let worker = f
+            .host
+            .conversations()
+            .create_with_model(
+                &NewConversation {
+                    title: "Precreated worker",
+                    workspace_path: root.to_str(),
+                    mode: "chat",
+                    created_at: &now_iso(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        plan["delegationOrigin"]["workerConversationId"] = worker["id"].clone();
+        plan["status"] = json!("executing");
+        plan["delegationOrigin"]["phase"] = json!("running");
+        supervisor.save_plan_json(&plan).unwrap();
+        if dirty {
+            fs::write(root.join("saved-later"), "preserve my work").unwrap();
+        }
+        interrupted.push((summary, root));
+    }
+    let reopened = SessionSupervisor::new(&supervisor.data_home, None);
+    reopened
+        .recover_workspace(&f.scope, &CancellationToken::new(), true)
+        .await
+        .unwrap();
+    for (summary, _) in &interrupted {
+        let plan = reopened.read_plan(&summary.plan_id).unwrap();
+        assert_eq!(
+            plan["runner"]["blockedReason"],
+            WORKTREE_WRITE_RECONCILIATION
+        );
+        assert_eq!(reopened.summarize(&plan).status, "paused");
+    }
+    let (writer, root) = &interrupted[0];
+    let resume = || {
+        f.host
+            .resume_session_with_anchor(&f.scope, &writer.session_id, "repair-restart")
+    };
+    assert_eq!(resume().unwrap_err().code, WORKTREE_WRITE_RECONCILIATION);
+    assert_eq!(
+        reopened
+            .discard_worktree(&f.scope, &writer.session_id, true)
+            .unwrap_err()
+            .code,
+        WORKTREE_WRITE_RECONCILIATION
+    );
+    assert_eq!(
+        fs::read(root.join("saved-later")).unwrap(),
+        b"preserve my work"
+    );
+    assert!(reopened.read_plan(&writer.plan_id).unwrap()["delegationOrigin"]["lastResumeAnchorMessageId"].is_null());
+
+    git(root, &["add", "saved-later"]);
+    let saved = commit(root, "Save interrupted work");
+    let mut resources = ExecutionResourceStore::open_or_initialize(&supervisor.data_home).unwrap();
+    let scope = peer_store::checkout_write_scope(root).unwrap();
+    let peer_store::ResourceAcquire::Acquired(claim) = resources
+        .acquire_owned(
+            peer_protocol::ExecutionResourceOwner::DirectTurn {
+                workspace_id: "other-workspace".into(),
+                conversation_id: "other-bot".into(),
+                turn_id: "active-turn".into(),
+                tool_call_id: "active-call".into(),
+                host_epoch: "active-host".into(),
+            },
+            &[scope],
+            None,
+            &now_iso(),
+        )
+        .unwrap()
+    else {
+        panic!("expected an uncontested worktree");
+    };
+    assert_eq!(resume().unwrap_err().code, WORKTREE_WRITE_RECONCILIATION);
+    resources.finish_owned(&claim, &now_iso()).unwrap();
+    assert_eq!(resume().unwrap()["status"], "queued");
+    assert_eq!(resume().unwrap()["status"], "queued");
+    let mut recovered = reopened.read_plan(&writer.plan_id).unwrap();
+    assert_eq!(recovered["worktreeWriteRecovery"]["disposition"], "resume");
+    assert_eq!(
+        recovered["worktreeWriteRecovery"]["continuedFromCheckpoint"],
+        false
+    );
+    assert!(recovered["runner"]["blockedReason"].is_null());
+    assert_ne!(
+        recovered["delegationOrigin"]["executionGeneration"],
+        recovered["worktreeWriteRecovery"]["priorExecutionGeneration"]
+    );
+    assert!(reopened.check_execution_isolation(&mut recovered).is_ok());
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), saved);
+
+    let (discarded, discarded_root) = &interrupted[1];
+    assert!(
+        reopened
+            .discard_worktree(&f.scope, &discarded.session_id, true)
+            .unwrap()
+    );
+    assert!(!discarded_root.exists());
+    let plan = reopened.read_plan(&discarded.plan_id).unwrap();
+    assert_eq!(plan["status"], "cancelled");
+    assert_eq!(plan["worktreeWriteRecovery"]["disposition"], "discard");
+    assert_eq!(plan["worktreeCleanup"]["status"], "cleaned");
+
+    f.host.supervisor().promote_queued(&f.scope, true).unwrap();
+    let promoted = reopened.read_plan(&writer.plan_id).unwrap();
+    assert_eq!(promoted["delegationOrigin"]["phase"], "running");
+    let model = start_mock_server(vec![
+        Box::new(|_| {
+            sse_tool_call(
+                "write-after-recovery",
+                "write_file",
+                &json!({"path":"resumed","content":"resumed after recovery"}),
+            )
+        }),
+        Box::new(|_| sse_text("Resumed and wrote to the recovered task worktree.")),
+    ]);
+    let episode = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &writer.session_id,
+            &mock_model(&model.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            8,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(episode.status, "completed", "{:?}", episode.stop);
+    assert_eq!(
+        fs::read(root.join("resumed")).unwrap(),
+        b"resumed after recovery"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), saved);
+}
+
+#[tokio::test]
+async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval() {
+    repaired_handoff(false).await;
+}
+
+#[tokio::test]
+async fn adr144_repaired_target_tip_requires_review_and_a_fresh_handoff_approval() {
+    repaired_handoff(true).await;
+}
+
+async fn repaired_handoff(tip_changed: bool) {
+    let f = Fixture::new();
+    let mut profile = f.host.profiles().read(&f.scope).unwrap();
+    profile.acceptance_policy = Some("confirm".into());
+    profile.auto_handoff_on_policy_accept = tip_changed;
+    f.host.profiles().save(profile).unwrap();
+    let repo = f.workspace.path();
+    init(repo);
+    let supervisor = f.host.supervisor();
+    let mut request = f.request("auto", None, None);
+    if !tip_changed {
+        git(repo, &["branch", "baseline"]);
+        fs::write(repo.join("file"), "worker target").unwrap();
+        git(repo, &["add", "file"]);
+        commit(repo, "target");
+        request.base_ref = Some("baseline".into());
+    }
+    let summary = supervisor.spawn_session(request, true).unwrap();
+    let mut plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    let bound_tip = plan["deliveryBinding"]["expectedTargetTip"].clone();
+    let original = worker_commit(&plan);
+    reviewed(&f, &mut plan);
+    let (target, stopped_reason) = if tip_changed {
+        fs::write(repo.join("target-only"), "new target content").unwrap();
+        git(repo, &["add", "target-only"]);
+        (
+            commit(repo, "advance target after review"),
+            "target_tip_changed",
+        )
+    } else {
+        (git(repo, &["rev-parse", "HEAD"]), "merge_conflict")
+    };
+    let answer_id = |plan: &Value, conflict| {
+        let handoff = &plan["deliveryHandoff"];
+        let question = crate::acceptance::handoff_question_id(
+            plan["resultAcceptance"]["acceptedAt"].as_str().unwrap(),
+            conflict,
+            handoff["updatedAt"].as_str(),
+            handoff["commitSha"].as_str(),
+            handoff["stoppedReason"].as_str(),
+        );
+        format!("card:question:{}:{question}", summary.session_id)
+    };
+    let answer = |id: &str, text: &str| {
+        f.host
+            .handle_handoff_answer(&f.scope, &summary.session_id, id, text)
+            .unwrap()
+    };
+    let first = answer(&answer_id(&plan, false), "合回改动");
+    assert_eq!(first["outcome"]["reason"], stopped_reason);
+    let stopped = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(stopped["deliveryBinding"]["expectedTargetTip"], bound_tip);
+    assert!(stopped["delegationOrigin"]["handoffAuthorizedAt"].is_string());
+    let stale = answer_id(&stopped, true);
+    assert_eq!(answer(&stale, "让任务自己解决")["repairing"], true);
+    let repairing = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert!(repairing["delegationOrigin"]["handoffAuthorizedAt"].is_null());
+    assert!(repairing["deliveryReview"].is_null());
+    assert!(repairing["deliveryHandoff"].is_null());
+    assert_eq!(
+        repairing["handoffRepair"]["priorHandoff"]["stoppedReason"],
+        stopped_reason
+    );
+    assert_eq!(repairing["deliveryBinding"]["expectedTargetTip"], bound_tip);
+
+    let root = tree(&repairing["deliveryBinding"]);
+    let mut responses: Vec<ScriptHandler> = Vec::new();
+    if tip_changed {
+        assert_eq!(repairing["handoffRepair"]["targetTip"], target);
+        let target_commit = target.clone();
+        responses.push(Box::new(move |req| {
+            assert!(req.to_string().contains(&target_commit));
+            sse_tool_call(
+                "repair-files",
+                "write_file",
+                &json!({"path":"delivered", "content":"resolution"}),
+            )
+        }));
+    } else {
+        fs::write(root.join("file"), "worker target").unwrap();
+        fs::write(root.join("delivered"), "resolution").unwrap();
+    }
+    responses.push(Box::new(|req| {
+        assert!(req.to_string().contains("用户要求解决合回问题"));
+        sse_tool_call(
+            "repair-commit",
+            "commit_task_changes",
+            &json!({"paths":["file","delivered"],"message":"Preserve target and finish repair"}),
+        )
+    }));
+    responses.push(Box::new(|_| sse_text("Committed and repaired the merge.")));
+    let model = start_mock_server(responses);
+    let episode = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &summary.session_id,
+            &mock_model(&model.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            8,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        episode.status, "completed",
+        "{:?} {:?}",
+        episode.stop, episode.failure_detail
+    );
+    let repaired = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert!(repaired["deliveryHandoff"].is_null());
+    assert!(repaired["resultAcceptance"].is_null());
+    let new_head = repaired["deliveryReview"]["snapshot"]["taskHead"]
+        .as_str()
+        .unwrap_or_else(|| panic!("delivery review missing after repair: {repaired}"));
+    assert_ne!(new_head, original);
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
+    if tip_changed {
+        assert_eq!(repaired["deliveryReview"]["snapshot"]["targetTip"], target);
+        assert_eq!(repaired["deliveryBinding"]["expectedTargetTip"], target);
+    }
+
+    let decision = f
+        .host
+        .confirm_session_result(&f.scope, &summary.session_id, Some("passed"))
+        .unwrap();
+    assert_eq!(decision.accepted_by.as_deref(), Some("user"));
+    let awaiting = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert!(awaiting["delegationOrigin"]["handoffAuthorizedAt"].is_null());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
+    assert_eq!(answer(&stale, "让任务自己解决")["handled"], false);
+    let handed_off = answer(&answer_id(&awaiting, false), "合回改动");
+    assert_eq!(handed_off["outcome"]["status"], "delivered");
+    assert_eq!(fs::read(repo.join("delivered")).unwrap(), b"resolution");
+    if tip_changed {
+        let delivered = supervisor.read_plan(&summary.plan_id).unwrap();
+        assert_eq!(
+            delivered["delegationOrigin"]["handoffAuthorizedTargetTip"],
+            target
+        );
+        assert_eq!(
+            fs::read(repo.join("target-only")).unwrap(),
+            b"new target content"
+        );
+    }
+}

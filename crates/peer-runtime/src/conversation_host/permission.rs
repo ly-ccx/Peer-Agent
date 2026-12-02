@@ -3,7 +3,7 @@ use super::goal_intake::GoalIntake;
 use super::*;
 use crate::{
     capability::{ProviderPermission, ShellRisk},
-    read_scope::ResolvedReadScope,
+    read_scope::{ReadScopeObservation, ResolvedReadScope},
 };
 use peer_store::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval};
 #[derive(Clone, Copy)]
@@ -11,7 +11,10 @@ pub(super) struct PermissionCall<'a> {
     pub call: &'a str,
     pub capability: &'a str,
     pub tool: &'a str,
+    pub resource_scopes: &'a [peer_protocol::ExecutionResourceScope],
     pub args: &'a Value,
+    pub write_scope: Option<&'a Value>,
+    pub requires_process_approval: bool,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -24,6 +27,7 @@ pub(super) struct ToolGrant {
     pub revision: u64,
     pub scopes: Vec<ResolvedReadScope>,
     pub credential_revision: String,
+    pub admission: Option<peer_protocol::ConversationToolAdmission>,
     /// The user decision that already admitted a read outside the workspace in
     /// this call. The Git configuration sources of the same call join it.
     pub outside_read_decision: Option<&'static str>,
@@ -31,6 +35,7 @@ pub(super) struct ToolGrant {
     goal_intake: GoalIntake,
     pub goal_denial: Option<&'static str>,
     pub prompted: bool,
+    pub read_path_error: Option<HostError>,
 }
 struct DecisionContext<'a> {
     risk_level: &'a str,
@@ -119,6 +124,7 @@ fn evaluate_automation_policy(
         permission,
         ProviderPermission::UserInput
             | ProviderPermission::ConversationGoal
+            | ProviderPermission::ProjectControl
             | ProviderPermission::WorkingPlan
             | ProviderPermission::ShellStop
     ) {
@@ -182,6 +188,7 @@ impl Host<'_> {
     }
     pub(super) fn validate_grant(&self, grant: &ToolGrant, args: &Value) -> Result<(), HostError> {
         self.source_current()?;
+        self.check_delegated_action_gate()?;
         self.validate_grant_binding(grant, args)
     }
     pub(super) fn validate_grant_binding(
@@ -205,6 +212,10 @@ impl Host<'_> {
             || peer_protocol::approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?
                 != grant.digest
+            || grant.admission.as_ref().is_some_and(|binding| {
+                binding.projection_id != projection.id()
+                    || binding.host_epoch != self.run.owner().host_id
+            })
             || !projection.has_capability(&grant.capability)
             || self
                 .credentials
@@ -228,7 +239,7 @@ impl Host<'_> {
         operation: PermissionCall<'_>,
         permission: ProviderPermission,
         risk: Option<ShellRisk>,
-        read_path: Option<PathBuf>,
+        read_path: Option<(PathBuf, &'static str)>,
         hook: (crate::hook_policy::HookDecision, Option<HostError>),
         goal_intake: GoalIntake,
     ) -> Result<ToolGrant, HostError> {
@@ -246,36 +257,60 @@ impl Host<'_> {
         let digest = peer_protocol::approval_args_digest(args)
             .map_err(|_| HostError("permission_arguments_invalid"))?;
         let (level, revision) = self.access.snapshot()?;
-        let (scope, inside) = if let Some(path) = read_path {
+        let admission = self.tool_admission()?;
+        let (scope, inside, read_path_error) = if let Some((path, path_unavailable)) = read_path {
             let workspace = self.workspace.clone();
-            let capability = capability.to_owned();
-            let observed = self
-                .wait_owned(async {
-                    let root = ResolvedReadScope::observe(
-                        workspace.clone(),
-                        capability.clone(),
-                        workspace.clone(),
-                    )
-                    .await?;
-                    let target = ResolvedReadScope::observe(path, capability, workspace).await?;
-                    let inside = root.covers(Path::new(&target.facts.path));
-                    Ok::<_, HostError>((if inside { root } else { target }, inside))
-                })
-                .await??;
-            (Some(observed.0), Some(observed.1))
+            match self
+                .wait_owned(ResolvedReadScope::observe_request(
+                    path,
+                    capability.to_owned(),
+                    workspace,
+                    path_unavailable,
+                ))
+                .await??
+            {
+                ReadScopeObservation::Resolved { scope, inside } => {
+                    (Some(scope), Some(inside), None)
+                }
+                ReadScopeObservation::InvalidTarget(error) => {
+                    self.source_current()?;
+                    self.check_delegated_action_gate()?;
+                    if self.access.snapshot()?.1 != revision {
+                        return Err(HostError("permission_policy_changed"));
+                    }
+                    (None, None, Some(error))
+                }
+            }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let scope_value = scope
             .as_ref()
             .map(|s| s.value())
+            .or_else(|| operation.write_scope.cloned())
             .unwrap_or_else(|| json!(capability));
-        let permitted = automatic(level, permission, risk, inside);
+        let project_control = permission == ProviderPermission::ProjectControl;
+        let permitted = self.direct_reissue.is_none()
+            && !operation.requires_process_approval
+            && (project_control || automatic(level, permission, risk, inside));
+        let automation = self
+            .automation_policy
+            .as_ref()
+            .and_then(|policy| evaluate_automation_policy(policy, capability, permission, risk));
         let mut goal_denial = goal_intake.denial(&self.home);
         let (mut granted, mut reason, terminal, prompted) = if self.worker.is_some()
             && (permission != ProviderPermission::Read || inside == Some(false))
         {
             (false, "explorer_scope_denied", None, false)
+        } else if project_control && self.surface != ExecutionSurface::DirectTurn {
+            (false, "out_of_scope", None, false)
+        } else if self.direct_remote
+            && (!matches!(
+                permission,
+                ProviderPermission::Read | ProviderPermission::ProjectControl
+            ) || inside == Some(false))
+        {
+            (false, "desktop_approval_required", None, false)
         } else if permission == ProviderPermission::UserInput {
             if self.interactive_user_input {
                 (
@@ -298,14 +333,14 @@ impl Host<'_> {
             (false, reason, None, false)
         } else if hook == HookDecision::Deny {
             (false, "hook_denied", None, false)
-        } else if let Some((allowed, auto_reason)) = self
-            .automation_policy
-            .as_ref()
-            .and_then(|policy| evaluate_automation_policy(policy, capability, permission, risk))
+        } else if let Some((false, auto_reason)) = automation {
+            (false, auto_reason, None, false)
+        } else if let Some(error) = read_path_error {
+            (false, error.0, None, false)
+        } else if let Some((true, auto_reason)) = automation
+            && !operation.requires_process_approval
         {
-            if !allowed {
-                (false, auto_reason, None, false)
-            } else if hook == HookDecision::Allow {
+            if hook == HookDecision::Allow {
                 (true, auto_reason, None, false)
             } else {
                 (false, "hook_denied", None, false)
@@ -315,6 +350,8 @@ impl Host<'_> {
                 true,
                 if permission == ProviderPermission::ShellStop {
                     "shell_task_stop_same_scope"
+                } else if project_control {
+                    "host_policy_project_control"
                 } else if permission == ProviderPermission::ConversationGoal {
                     "host_policy_conversation_goal"
                 } else if permission == ProviderPermission::WorkingPlan {
@@ -330,7 +367,10 @@ impl Host<'_> {
                 false,
             )
         } else {
-            let session_key = (self.worker.is_none() && hook == HookDecision::Allow)
+            let session_key = (self.surface != ExecutionSurface::DirectTurn
+                && self.worker.is_none()
+                && !operation.requires_process_approval
+                && hook == HookDecision::Allow)
                 .then(|| self.session_op_key(revision, capability, args))
                 .transpose()?;
             if let Some(key) = session_key.as_deref()
@@ -338,7 +378,9 @@ impl Host<'_> {
             {
                 (true, "approved_for_tui_session", None, false)
             } else {
-                let reason_hint = if hook == HookDecision::Ask {
+                let reason_hint = if operation.requires_process_approval {
+                    "This task command starts a child process without an OS filesystem sandbox. Review the command and its arguments before approving this run."
+                } else if hook == HookDecision::Ask {
                     "Hook policy requires approval before local execution."
                 } else if permission == ProviderPermission::Read && inside == Some(false) {
                     "Outside workspace file read requires approval."
@@ -385,6 +427,7 @@ impl Host<'_> {
             revision,
             scopes: scope.into_iter().collect(),
             credential_revision,
+            admission,
             // A user-approved read outside the workspace covers the Git
             // configuration sources that the same call discovers.
             outside_read_decision: (granted
@@ -398,7 +441,14 @@ impl Host<'_> {
             goal_intake,
             goal_denial,
             prompted,
+            read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
+        if let Some(admission) = &grant.admission {
+            grant.facts["capabilityId"] = json!(capability);
+            grant.facts["metadata"]["admission"] = json!(admission);
+            grant.facts["metadata"]["argsDigest"] = json!(grant.digest);
+            grant.facts["metadata"]["declaredScopes"] = json!(operation.resource_scopes);
+        }
         if let Some(worker) = &self.worker {
             grant.facts["metadata"]["readonlyWorkerId"] = json!(worker.lease.id());
         }
@@ -420,40 +470,70 @@ impl Host<'_> {
             capability,
             args,
             tool,
+            resource_scopes,
+            ..
         } = operation;
         self.source_current()?;
+        if self
+            .direct_reissue
+            .as_ref()
+            .is_some_and(|reissue| &reissue.scope != scope)
+        {
+            return Err(HostError("project_reissue_scope_changed"));
+        }
         let store = ApprovalStore::new(&self.home);
         let id = format!("approval-{call}-{}", uuid::Uuid::new_v4());
         let at = now();
-        let deadline = (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+        let now_utc = time::OffsetDateTime::now_utc();
+        let expiry = now_utc + time::Duration::minutes(5);
+        let expiry = self
+            .direct_reissue
+            .as_ref()
+            .map_or(expiry, |reissue| expiry.min(reissue.expires_at));
+        let wait = Duration::try_from(expiry - now_utc)
+            .map_err(|_| HostError("permission_wait_expired"))?;
+        let deadline = expiry
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| HostError("invalid_host_time"))?;
         let policy = self
             .access
             .policy_revision(&self.identity.stream_id, revision)?;
-        let row = store.open(
-            &HostApproval {
-                approval_id: &id,
-                workspace_id: None,
-                conversation_id: &self.identity.conversation_id,
-                stream_id: &self.identity.stream_id,
-                plan_id: None,
-                session_id: None,
-                capability_id: capability,
-                args_digest: digest,
-                policy_revision: &policy,
-                created_at: &at,
-                deadline_at: Some(&deadline),
-            },
-            None,
-        )?;
+        let direct = self.surface == ExecutionSurface::DirectTurn;
+        if self.direct_remote {
+            return Ok((false, "desktop_approval_required", None));
+        }
+        let bot = if direct {
+            self.access.bot_principal()?
+        } else {
+            None
+        };
+        let request = HostApproval {
+            approval_id: &id,
+            workspace_id: bot.as_ref().map(|bot| bot.workspace_id.as_str()),
+            conversation_id: &self.identity.conversation_id,
+            stream_id: &self.identity.stream_id,
+            plan_id: None,
+            session_id: None,
+            capability_id: capability,
+            args_digest: digest,
+            policy_revision: &policy,
+            created_at: &at,
+            deadline_at: Some(&deadline),
+        };
+        let row = if direct {
+            let operation_digest = peer_protocol::approval_args_digest(args)
+                .map_err(|_| HostError("permission_arguments_invalid"))?;
+            store.open_project_turn(&request, call, &operation_digest, scope)?
+        } else {
+            store.open(&request, None)?
+        };
         let input = self
             .permission
             .take()
             .ok_or(HostError("permission_unavailable"))?;
         let access = self.access.clone();
         let owned = self.owned.clone();
-        let prompt = json!({
+        let mut prompt = json!({
             "approval": row,
             "toolCallId": call,
             "tool": tool,
@@ -463,10 +543,23 @@ impl Host<'_> {
             "riskLevel": ctx.risk_level,
             "arguments": args,
             "scopes": [scope],
+            "executionResourceScopes": resource_scopes,
         });
+        if direct {
+            let run = self
+                .store
+                .read_conversation_execution(&self.identity.conversation_id)?
+                .ok_or(HostError("conversation_execution_changed"))?;
+            let pending = run
+                .pending_tools
+                .iter()
+                .find(|pending| pending.tool_call_id == call)
+                .ok_or(HostError("conversation_execution_changed"))?;
+            prompt["preparedMessageId"] = json!(pending.message_id);
+        }
         let result=self.wait_owned(async {
             let decision=input.decide(prompt,&owned);tokio::pin!(decision);
-            let expiry=tokio::time::sleep(Duration::from_secs(300));tokio::pin!(expiry);
+            let expiry=tokio::time::sleep(wait);tokio::pin!(expiry);
             let mut tick=tokio::time::interval(Duration::from_millis(100));
             loop {tokio::select!{biased;
                 _=owned.cancelled()=>return (LocalPermissionDecision::Cancel,false),
@@ -475,15 +568,25 @@ impl Host<'_> {
                 result=&mut decision=>return (result,false),
             }}
         }).await;
+        input.resume_after_decision().await;
         self.permission = Some(input);
+        if direct && self.project_lease.is_some_and(|lease| !lease()) {
+            return Err(HostError("project_host_lease_changed"));
+        }
         let (mut decision, changed) = match result {
             Ok(decision) => decision,
             Err(error) => (LocalPermissionDecision::Cancel, error.0 != "CANCELLED"),
         };
-        let current = self.source_current();
+        let current = if direct {
+            self.direct_approval_source_current()
+        } else {
+            self.source_current()
+        };
         let cancelled = current == Err(HostError("CANCELLED"));
         if cancelled {
             decision = LocalPermissionDecision::Cancel;
+        } else if direct && time::OffsetDateTime::now_utc() >= expiry {
+            decision = LocalPermissionDecision::Timeout;
         }
         let policy_changed =
             !cancelled && (changed || self.access.snapshot()?.1 != revision || current.is_err());
@@ -553,15 +656,56 @@ impl Host<'_> {
             }
             LocalPermissionDecision::Deny => (false, "denied_in_tui", None),
             LocalPermissionDecision::Unavailable => (false, "tui_approval_unavailable", None),
+            LocalPermissionDecision::Cancel if direct && !cancelled => {
+                (false, "permission_cancelled", None)
+            }
             LocalPermissionDecision::Cancel => {
                 (false, "permission_cancelled", Some(HostError("CANCELLED")))
             }
+            LocalPermissionDecision::Timeout if direct => (false, "permission_wait_expired", None),
             LocalPermissionDecision::Timeout => (
                 false,
                 "permission_wait_expired",
                 Some(HostError("waiting_user")),
             ),
         })
+    }
+
+    /// The workspace pump can durably enqueue a followup while this turn has
+    /// lent its foreground slice. Only append-only user input may join the
+    /// snapshot; any rewrite of the prepared call, scope, or history closes it.
+    fn direct_approval_source_current(&mut self) -> Result<(), HostError> {
+        self.authority()?;
+        let fresh = self
+            .store
+            .read_execution_history(&self.identity.conversation_id)?;
+        if fresh.source_revision == self.expected.source_revision
+            && fresh.history.content_revision == self.expected.history.content_revision
+        {
+            return Ok(());
+        }
+        let additional = fresh
+            .history
+            .messages
+            .strip_prefix(self.expected.history.messages.as_slice())
+            .filter(|rows| {
+                !rows.is_empty()
+                    && rows
+                        .iter()
+                        .all(|row| row["role"] == "user" && row["kind"] == "user_input")
+            })
+            .ok_or(HostError("CONTEXT_SNAPSHOT_CHANGED"))?;
+        if self
+            .expected
+            .history
+            .content_revision
+            .checked_add(additional.len() as u64)
+            != Some(fresh.history.content_revision)
+        {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
+        self.expected = fresh;
+        Ok(())
     }
     /// A read scope that the running Provider discovers. `repository` names
     /// the observed repository when `path` is one of its Git configuration
@@ -606,6 +750,8 @@ impl Host<'_> {
         let grouped = self.access.follows_bot();
         let (granted, reason, terminal) = if self.worker.is_some() && !inside {
             (false, "explorer_scope_denied", None)
+        } else if !inside && self.direct_remote {
+            (false, "desktop_approval_required", None)
         } else if !inside
             && let Some((allowed, auto_reason)) = self.automation_policy.as_ref().and_then(|p| {
                 evaluate_automation_policy(p, &grant.capability, ProviderPermission::Read, None)
@@ -616,14 +762,17 @@ impl Host<'_> {
             (true, "host_policy_read", None)
         } else {
             let config = config_repository.filter(|_| grouped);
-            let read_key = self.worker.is_none().then(|| match config {
-                Some(repository) => self.git_config_key(
-                    grant.revision,
-                    &grant.capability,
-                    &repository.to_string_lossy(),
-                ),
-                None => self.session_read_key(grant.revision, &grant.capability, &scope.facts.path),
-            });
+            let read_key = (self.surface != ExecutionSurface::DirectTurn && self.worker.is_none())
+                .then(|| match config {
+                    Some(repository) => self.git_config_key(
+                        grant.revision,
+                        &grant.capability,
+                        &repository.to_string_lossy(),
+                    ),
+                    None => {
+                        self.session_read_key(grant.revision, &grant.capability, &scope.facts.path)
+                    }
+                });
             if let Some(key) = read_key.as_deref()
                 && self.access.has_session_approval(grant.revision, key)?
             {
@@ -637,9 +786,12 @@ impl Host<'_> {
             } else {
                 self.decide(
                     PermissionCall {
+                        write_scope: None,
+                        requires_process_approval: false,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: "git_query",
+                        resource_scopes: &[],
                         args,
                     },
                     &scope.approval_digest(&grant.digest)?,

@@ -6,6 +6,9 @@ impl FileEffect {
         run: &RunGuard,
         materialization: &mut Option<peer_store::ResourceIdentity>,
     ) -> Result<Value, HostError> {
+        if let Some(scope) = &self.write_scope {
+            scope.check_current()?;
+        }
         let mut changed = false;
         self.write_inner(run, materialization, &mut changed)
             .map_err(|e| {
@@ -88,6 +91,21 @@ impl FileEffect {
         }
         run.check()?;
         parent.verify()?;
+        if let Some(scope) = &self.write_scope {
+            scope.check_current()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if file
+                    .metadata()
+                    .map_err(|_| HostError("file_unavailable"))?
+                    .nlink()
+                    != 1
+                {
+                    return Err(HostError("write_scope_denied"));
+                }
+            }
+        }
         // A failed truncate/write can itself be a partial effect. Retain it;
         // neither cleanup nor an automatic retry establishes non-execution.
         *changed = true;

@@ -94,16 +94,23 @@ impl ConversationStore {
     ) -> Result<ConversationMetadataSnapshot, StoreError> {
         let path = self.directory.join("index.jsonl");
         let before = identity(&path)?.ok_or(StoreError::NotFound)?;
-        let found = crate::conversation_records::find_index_row(&path, conversation_id, None)?
-            .map(|row| row.metadata);
+        let snapshot = self.read_index_snapshot()?;
+        snapshot.check(&path)?;
         if identity(&path)?.as_ref() != Some(&before) {
             return Err(StoreError::VersionChanged);
         }
         Ok(ConversationMetadataSnapshot {
-            metadata: found,
+            metadata: snapshot.metadata(conversation_id).cloned(),
             source_revision: files::fingerprint(&[Some(before)]),
         })
     }
+
+    pub fn read_index_snapshot(
+        &self,
+    ) -> Result<std::sync::Arc<crate::ConversationIndexSnapshot>, StoreError> {
+        crate::conversation_records::read_index_snapshot(&self.directory.join("index.jsonl"))
+    }
+
     /// Construction performs no migration, mkdir or write.
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         Self {
@@ -137,8 +144,10 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         read_stable_snapshot(|| {
-            let records =
-                crate::conversation_records::ConversationRecords::open(&self.directory, id, None)?;
+            let records = crate::conversation_records::ConversationRecords::open_for_read(
+                &self.directory,
+                id,
+            )?;
             let mut result = initial();
             let count = records.scan(None, |line, row, committed| {
                 if let Some(row) = row.filter(|_| committed) {

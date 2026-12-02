@@ -18,7 +18,8 @@ use crate::{
     obligation::read_coordination_snapshot_readonly,
     parse_iso_ms,
     session_projection::{
-        build_session_report, list_sessions_projected, project_completion_review_for_plan,
+        build_session_report, load_workspace_session_coordination, project_card_sessions,
+        project_completion_review_for_plan,
     },
     supervisor::SessionSupervisor,
     utf16_slice,
@@ -353,6 +354,54 @@ fn build_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
             approval_refs(approval, &approval_id),
         ));
     }
+}
+
+/// Project a reviewed approval for its direct reply surface. Workspace cards
+/// use a separate source list and never receive these rows.
+pub fn project_direct_tool_approval_card(approval: &Value, review: &str) -> Option<Value> {
+    let state = approval["state"].as_str()?;
+    let closed = is_closed_approval(state);
+    if !ApprovalStore::is_project_turn(approval) || state != "open" && !closed {
+        return None;
+    }
+    let id = approval["approvalId"].as_str()?;
+    let mut actions = approval_actions(id, "open", "");
+    actions.retain(|action| action["id"] != "allow_task");
+    actions.push(json!({
+        "id": "cancel",
+        "channel": "project-agent:decide-approval",
+        "payload": {"approvalId":id,"decision":"cancel","duration":"denied"}
+    }));
+    if closed {
+        actions.clear();
+    }
+    let mut refs = approval_refs(approval, id);
+    refs.insert("turnId".into(), approval["turnId"].clone());
+    refs.insert("toolCallId".into(), approval["toolCallId"].clone());
+    let mut cards = finish_projected_cards(
+        vec![DraftCard::basic(
+            card_id_of("approval", id),
+            "approval",
+            approval["capabilityId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            closed,
+            if closed {
+                state.to_owned()
+            } else {
+                String::new()
+            },
+            actions,
+            refs,
+        )],
+        &[],
+    );
+    let mut card = cards.pop()?;
+    if !closed {
+        card["approvalReview"] = json!(review);
+    }
+    Some(card)
 }
 
 fn build_plan_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
@@ -786,17 +835,27 @@ pub fn project_workspace_cards(
     let approvals = ApprovalStore::new(data_home)
         .list(Some(workspace_id), None)
         .unwrap_or_default();
-    let approval_refs: Vec<&Value> = approvals.iter().collect();
+    let approval_refs: Vec<&Value> = approvals
+        .iter()
+        .filter(|row| !ApprovalStore::is_project_turn(row))
+        .collect();
 
     let supervisor = SessionSupervisor::new(data_home, None);
-    let plans = supervisor.list_delegated_plans(Some(workspace_id));
+    let summaries = supervisor.projected_delegated_summaries();
+    let plans = supervisor.list_delegated_plans(&summaries, Some(workspace_id));
     let mut plan_by_session: HashMap<String, &Value> = HashMap::new();
     for (summary, plan) in &plans {
         if !summary.session_id.is_empty() {
             plan_by_session.insert(summary.session_id.clone(), plan);
         }
     }
-    let sessions = list_sessions_projected(data_home, Some(workspace_id), None, None, None, None);
+    let buckets = load_workspace_session_coordination(data_home, workspace_id);
+    let sessions = if crate::coordination_log::coordination_erasure_pending(data_home, workspace_id)
+    {
+        Vec::new()
+    } else {
+        project_card_sessions(&supervisor, &summaries, &plans, buckets.as_ref())
+    };
 
     let base_question_states = project_reply_questions(parent_messages, now_ms);
     let has_open_reply_question = base_question_states
@@ -978,7 +1037,11 @@ struct HandoffFact {
 }
 
 fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
-    if sid.is_empty() || plan["status"].as_str() != Some("completed") {
+    if sid.is_empty()
+        || plan["status"].as_str() != Some("completed")
+        || plan["worktreeCleanup"]["status"] == "cleaned"
+        || !plan["worktreeOperation"].is_null()
+    {
         return None;
     }
     let accepted_at = plan["resultAcceptance"]["acceptedAt"]
@@ -991,7 +1054,10 @@ fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
         return None;
     }
     let handoff = &plan["deliveryHandoff"];
-    if matches!(handoff["status"].as_str(), Some("delivered" | "delivering")) {
+    if matches!(
+        handoff["status"].as_str(),
+        Some("delivered" | "delivering" | "nothing_to_merge" | "reconciling")
+    ) {
         return None;
     }
     let conflict = is_handoff_conflict(handoff);

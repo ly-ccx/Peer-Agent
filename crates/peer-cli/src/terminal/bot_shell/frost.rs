@@ -12,6 +12,7 @@ impl BotShellState<'_> {
     }
 
     pub(super) fn switch_bot(&mut self, index: usize) {
+        self.process.clear_focus();
         let Some(row) = self.bots.get(index).cloned() else {
             return;
         };
@@ -62,9 +63,8 @@ impl BotShellState<'_> {
 
     pub(super) fn release_idle_workspace(&self, workspace: &str) {
         let active = self
-            .active_tick
-            .as_ref()
-            .is_some_and(|tick| tick.workspace_id == workspace)
+            .foreground_ticks()
+            .any(|tick| tick.workspace_id == workspace)
             || self
                 .active_workers
                 .values()
@@ -133,6 +133,33 @@ impl BotShellState<'_> {
         }
         let on_matter_surface = self.screen == BotScreen::Conversation;
         if on_matter_surface
+            && !self.matter_panel.is_run()
+            && !self.matter_panel.work_focus()
+            && !self.matter_panel.is_picking()
+        {
+            if key.code == KeyCode::F(5)
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+            {
+                let messages = self.matter_panel.thread().unwrap_or(&self.messages);
+                return (
+                    self.process
+                        .toggle(messages, key.modifiers == KeyModifiers::SHIFT),
+                    None,
+                );
+            }
+            if matches!(
+                key.code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) {
+                self.process.clear_focus();
+            }
+        }
+        if on_matter_surface
             && self.matter_panel.is_run()
             && !self.matter_panel.work_focus()
             && !self.matter_panel.is_picking()
@@ -160,27 +187,22 @@ impl BotShellState<'_> {
             }
             FrostEvent::Handled => {}
             FrostEvent::Open(WorkTarget::Matter(id)) => {
-                if let Err(code) = self.matter_panel.open(&self.host, workspace, &id) {
+                if let Some(card) = self.matter_panel.work_decision(&id).map(str::to_owned) {
+                    self.focus_work_card(&card);
+                } else if let Err(code) = self.matter_panel.open(&self.host, workspace, &id) {
                     self.notice = Some(format!("无法读取任务书（{code}）。"));
                 }
             }
-            FrostEvent::Open(WorkTarget::Legacy(id)) => {
-                if let Ok(report) = self.host.supervisor().read_report(workspace, &id) {
-                    self.coordination.select(&self.home, workspace, &id);
-                    self.screen = BotScreen::TaskDetail {
-                        title: report.summary.title,
-                        body: format!(
-                            "未认领旧会话 · 只读
-{}
-
-{}",
-                            report.summary.status, report.worker_output
-                        ),
-                    };
+            FrostEvent::Open(WorkTarget::Session(id)) => {
+                if let Some(card) = self.matter_panel.work_decision(&id).map(str::to_owned) {
+                    self.focus_work_card(&card);
+                } else {
+                    self.open_task_report(workspace, &id);
                     self.matter_panel.work.focused = false;
                 }
             }
-            FrostEvent::Open(WorkTarget::Group(_)) => {}
+            FrostEvent::Open(WorkTarget::Card(id)) => self.focus_work_card(&id),
+            FrostEvent::Open(WorkTarget::Group(_) | WorkTarget::More(_)) => {}
             FrostEvent::Run(id) => {
                 self.coordination.select_run(&self.home, workspace, &id);
                 self.matter_panel.refresh_detail(&self.host, workspace);
@@ -203,6 +225,15 @@ impl BotShellState<'_> {
             FrostEvent::Command(command) => return (true, self.handle_frost_command(command)),
         }
         (true, None)
+    }
+
+    fn focus_work_card(&mut self, id: &str) {
+        if let Some(index) = self.cards.iter().position(|card| card.card_id == id) {
+            self.selected_card = index;
+            self.selected_card_option = 0;
+            self.card_focus = true;
+            self.matter_panel.work.focused = false;
+        }
     }
 
     fn export_matter(&mut self, workspace: &str) {

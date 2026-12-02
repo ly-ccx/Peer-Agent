@@ -42,13 +42,13 @@ test('only the open coordination card moves the session to needs you and live pr
     },
   })!;
   assert.ok(escalated.coordinationDecision);
-  const lanes = workPanelGroups(indexBotWork([question, handoff, unrelated], true));
-  assert.deepEqual(lanes.map(lane => [lane.lane, lane.roots.map(row => row.id)]),
-    [['needsYou', ['session:technical']], ['doing', ['session:question', 'session:handoff']]]);
+  const lanes = workPanelGroups(null, indexBotWork([question, handoff, unrelated], true));
+  assert.deepEqual(lanes.needsYou, []);
+  assert.deepEqual(lanes.doing.map(row => row.id), ['session:handoff', 'session:question', 'session:technical']);
   const groups = groupDrawerSessions([question, escalated]);
   assert.deepEqual(groups.needsYou, [escalated]);
   assert.deepEqual(groups.running, [question]);
-  assert.equal(workPanelGroups(indexBotWork([escalated], true))[0]?.lane, 'needsYou');
+  assert.equal(workPanelGroups(null, indexBotWork([escalated], true)).needsYou[0]?.lane, 'needsYou');
   assert.equal(mergeTaskDetail(handoff, escalated)?.coordinationDecision, undefined);
   assert.equal(formatDrawerSessionStatus(question, createI18n('en-US')), "Main Bot is handling the sub-agent's question");
   assert.equal(formatDrawerSessionStatus(handoff, createI18n('zh-CN')), '已收到你的决定，主 Bot 正在交接续跑');

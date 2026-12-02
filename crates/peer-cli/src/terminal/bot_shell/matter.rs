@@ -2,9 +2,11 @@
 //! same Core method names and authority as the desktop RPC client.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use peer_core_rpc::request_local_project_matter;
-use peer_project_agent::{NativeProjectHost, matter::MatterService, now_iso, parse_iso_ms};
+use peer_project_agent::{
+    NativeProjectHost, WorkSessionSummary, matter::MatterService, now_iso, parse_iso_ms,
+};
 use peer_tui::{
-    Action, BotRowView, BotTaskRow, Composer, action_for_event,
+    Action, BotCardRow, BotRowView, Composer, action_for_event,
     frost::{
         DetailTarget, FROST_COMMANDS, FrostOverlay, FrostPage, FrostView, MatterActivity,
         MatterDecision, MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow,
@@ -35,6 +37,7 @@ enum Picker {
 pub(super) struct MatterPanel {
     pub(super) work: WorkView,
     visibility: Option<bool>,
+    work_decisions: HashMap<String, String>,
     page: Page,
     matter_id: String,
     doc: Value,
@@ -103,6 +106,149 @@ fn relative(at: &str, now: i64, zh: bool) -> String {
         1..=59 => format!("{minutes}m"),
         60..=1439 => format!("{}h", minutes / 60),
         _ => format!("{}d", minutes / 1440),
+    }
+}
+
+fn project_work(
+    list: &Value,
+    sessions: &[WorkSessionSummary],
+    owners: &[Option<String>],
+    cards: &[BotCardRow],
+    zh: bool,
+) -> (Vec<WorkGroup>, HashMap<String, String>) {
+    let now = parse_iso_ms(&now_iso()).unwrap_or_default();
+    let card_ids: HashSet<_> = cards.iter().map(|card| card.card_id.as_str()).collect();
+    let mut consumed_cards = HashSet::new();
+    let mut decisions = HashMap::new();
+    let mut rows = Vec::new();
+    let mut ids = HashSet::new();
+    for (session, owner) in sessions.iter().zip(owners) {
+        if !ids.insert(&session.session_id) {
+            continue;
+        }
+        // These IDs are assigned by the shell when it admits the corresponding host actions.
+        let decision = session
+            .approval_id
+            .as_ref()
+            .filter(|id| card_ids.contains(id.as_str()))
+            .cloned()
+            .or_else(|| {
+                ["confirm", "handoff"]
+                    .into_iter()
+                    .map(|kind| format!("card:{kind}:{}", session.session_id))
+                    .find(|id| card_ids.contains(id.as_str()))
+            });
+        if let Some(card) = &decision {
+            consumed_cards.insert(card.clone());
+            decisions
+                .entry(owner.as_ref().unwrap_or(&session.session_id).clone())
+                .or_insert_with(|| card.clone());
+        }
+        if owner.is_some() {
+            continue;
+        }
+        let kind = work_kind(&session.status, decision.is_some());
+        rows.push((
+            kind,
+            session.updated_at.as_str(),
+            WorkRow {
+                target: WorkTarget::Session(session.session_id.clone()),
+                number: None,
+                title: session.title.clone(),
+                status: session.status.clone(),
+                when: relative(&session.updated_at, now, zh),
+            },
+        ));
+    }
+
+    let mut matters: HashMap<&str, &Value> = HashMap::new();
+    for key in ["needsYou", "active", "delivered", "cancelled"] {
+        for row in entries(&list[key]) {
+            if let Some(id) = row["matterId"].as_str()
+                && matters
+                    .get(id)
+                    .is_none_or(|previous| row["revision"].as_u64() > previous["revision"].as_u64())
+            {
+                matters.insert(id, row);
+            }
+        }
+    }
+    for (id, row) in matters {
+        let own_decision = row["needsYou"] == true;
+        if own_decision {
+            decisions.remove(id);
+        }
+        let status = text(&row["status"]);
+        let when = text(&row["lastEffectiveChangeAt"]);
+        rows.push((
+            work_kind(status, own_decision || decisions.contains_key(id)),
+            when,
+            WorkRow {
+                target: WorkTarget::Matter(id.to_owned()),
+                number: row["number"].as_u64(),
+                title: text(&row["title"]).to_owned(),
+                status: status.to_owned(),
+                when: relative(when, now, zh),
+            },
+        ));
+    }
+    for card in cards {
+        if !consumed_cards.contains(&card.card_id)
+            && card.card_id.starts_with("card:question:reply:")
+        {
+            rows.push((
+                MatterGroup::NeedsYou,
+                "",
+                WorkRow {
+                    target: WorkTarget::Card(card.card_id.clone()),
+                    number: None,
+                    title: card.title.clone(),
+                    status: "waiting_user".into(),
+                    when: String::new(),
+                },
+            ));
+        }
+    }
+    rows.sort_by_key(|(_, at, row)| {
+        (
+            std::cmp::Reverse(parse_iso_ms(at)),
+            std::cmp::Reverse(row.number),
+        )
+    });
+    let groups = MatterGroup::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let rows: Vec<_> = rows
+                .iter()
+                .filter(|(group, _, _)| *group == kind)
+                .map(|(_, _, row)| row.clone())
+                .collect();
+            (!rows.is_empty()).then_some(WorkGroup {
+                kind,
+                count: rows.len(),
+                rows,
+            })
+        })
+        .collect();
+    (groups, decisions)
+}
+
+fn work_kind(status: &str, needs_you: bool) -> MatterGroup {
+    if needs_you {
+        MatterGroup::NeedsYou
+    } else if matches!(
+        status,
+        "delivered"
+            | "accepted"
+            | "succeeded"
+            | "failed"
+            | "cancelled"
+            | "verification_failed"
+            | "superseded"
+    ) {
+        MatterGroup::Closed
+    } else {
+        MatterGroup::Active
     }
 }
 
@@ -233,6 +379,10 @@ impl MatterPanel {
         matches!(self.page, Page::Chat)
     }
 
+    pub(super) fn thread(&self) -> Option<&[peer_tui::BotMessageView]> {
+        matches!(self.page, Page::Detail).then_some(&self.detail.thread)
+    }
+
     pub(super) fn is_run(&self) -> bool {
         matches!(self.page, Page::Run(_))
     }
@@ -339,7 +489,8 @@ impl MatterPanel {
         &mut self,
         host: &NativeProjectHost,
         workspace: &str,
-        tasks: &[BotTaskRow],
+        sessions: &[WorkSessionSummary],
+        cards: &[BotCardRow],
         zh: bool,
     ) {
         let list = request(
@@ -349,89 +500,50 @@ impl MatterPanel {
             json!({"page":{"limit":100,"deliveredLimit":100}}),
         );
         if list["ok"] != true {
-            self.work.error = Some(format!("Matter · {}", text(&list["code"])));
+            let code = text(&list["code"]);
+            if matches!(
+                code,
+                "NOT_FOUND"
+                    | "MEMORY_ERASURE_PENDING"
+                    | "MEMORY_REFERENCE_UNAVAILABLE"
+                    | "UNSUPPORTED_SCHEMA"
+            ) {
+                self.work.groups.clear();
+                self.work_decisions.clear();
+            }
+            self.work.error = Some(format!("Matter · {code}"));
             return;
         }
-        self.work.error = None;
-        let now = parse_iso_ms(&now_iso()).unwrap_or_default();
-        let needs: HashSet<_> = entries(&list["needsYou"])
-            .filter_map(|row| row["matterId"].as_str())
-            .collect();
-        let legacy_keys: Vec<_> = tasks
+        let session_keys: Vec<_> = sessions
             .iter()
             .map(|task| json!({"sessionId":task.session_id}))
             .collect();
-        let owners = MatterService::new(host.data_home())
-            .session_owners(workspace, &legacy_keys)
-            .ok();
-        let mut groups = Vec::new();
-        for kind in MatterGroup::ALL {
-            let key = match kind {
-                MatterGroup::NeedsYou => "needsYou",
-                MatterGroup::Active => "active",
-                MatterGroup::Delivered => "delivered",
-                MatterGroup::Cancelled => "cancelled",
-                MatterGroup::Legacy => "",
+        let owners =
+            match MatterService::new(host.data_home()).session_owners(workspace, &session_keys) {
+                Ok(owners) => owners,
+                Err(_) => {
+                    self.work.error = Some(
+                        if zh {
+                            "执行归属暂不可用"
+                        } else {
+                            "Execution ownership is unavailable"
+                        }
+                        .into(),
+                    );
+                    return;
+                }
             };
-            let mut rows: Vec<_> = entries(&list[key])
-                .filter_map(|row| {
-                    let id = row["matterId"].as_str()?;
-                    let status = text(&row["status"]);
-                    if (kind == MatterGroup::Active && needs.contains(id))
-                        || (kind == MatterGroup::Delivered && status != "delivered")
-                    {
-                        return None;
-                    }
-                    Some(WorkRow {
-                        target: WorkTarget::Matter(id.to_owned()),
-                        number: row["number"].as_u64(),
-                        title: text(&row["title"]).to_owned(),
-                        status: status.to_owned(),
-                        reason: text(&row["waitReason"]).to_owned(),
-                        when: relative(text(&row["lastEffectiveChangeAt"]), now, zh),
-                    })
-                })
-                .collect();
-            if kind == MatterGroup::Legacy
-                && let Some(owners) = &owners
-            {
-                rows.extend(
-                    tasks
-                        .iter()
-                        .zip(owners)
-                        .filter(|(_, owner)| owner.is_none())
-                        .map(|(task, _)| WorkRow {
-                            target: WorkTarget::Legacy(task.session_id.clone()),
-                            number: None,
-                            title: task.title.clone(),
-                            status: task.status.clone(),
-                            reason: if zh {
-                                "只读详情"
-                            } else {
-                                "Read-only details"
-                            }
-                            .to_owned(),
-                            when: relative(&task.updated_at, now, zh),
-                        }),
-                );
-            }
-            let count = match kind {
-                MatterGroup::Active => list["activeCount"]
-                    .as_u64()
-                    .map_or(rows.len(), |n| (n as usize).saturating_sub(needs.len())),
-                MatterGroup::Cancelled => list["cancelledCount"]
-                    .as_u64()
-                    .map_or(rows.len(), |n| n as usize),
-                _ => rows.len(),
-            };
-            groups.push(WorkGroup { kind, rows, count });
-        }
-        self.work.groups = groups;
+        self.work.error = None;
+        (self.work.groups, self.work_decisions) = project_work(&list, sessions, &owners, cards, zh);
         let selected = self.work.selected.as_ref();
         if !self.work.targets().any(|item| Some(&item) == selected) {
             let first = self.work.targets().next();
             self.work.selected = first;
         }
+    }
+
+    pub(super) fn work_decision(&self, id: &str) -> Option<&str> {
+        self.work_decisions.get(id).map(String::as_str)
     }
 
     pub(super) fn refresh_deliveries(
@@ -506,7 +618,11 @@ impl MatterPanel {
         self.scroll = 0;
         self.detail_scroll = 0;
         self.apply_detail(host, workspace, doc);
-        self.target = self.detail_targets().first().copied().unwrap_or_default();
+        self.target = if self.detail.decision.is_some() {
+            DetailTarget::Option(0)
+        } else {
+            self.detail_targets().first().copied().unwrap_or_default()
+        };
         Ok(())
     }
 
@@ -580,7 +696,15 @@ impl MatterPanel {
         } else {
             runs.first().map_or_else(String::new, |run| run.git.clone())
         };
+        let history = MatterService::new(host.data_home())
+            .thread_history(workspace, &self.matter_id, None, 40)
+            .unwrap_or_default();
+        let thread = entries(&history["messages"])
+            .filter(|row| matches!(row["kind"].as_str(), Some("agent_reply" | "user_input")))
+            .map(super::bot_message)
+            .collect();
         self.detail = MatterDetail {
+            thread,
             number: matter["number"].as_u64().unwrap_or_default(),
             title: text(&matter["title"]).to_owned(),
             status: text(&matter["status"]).to_owned(),
@@ -861,6 +985,14 @@ impl MatterPanel {
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => {
                     match self.work.selected.clone() {
                         Some(WorkTarget::Group(kind)) => {
+                            if self.work.collapsed.contains(&kind) {
+                                self.work.collapsed.retain(|item| *item != kind);
+                            } else {
+                                self.work.collapsed.push(kind);
+                            }
+                            Event::Handled
+                        }
+                        Some(WorkTarget::More(kind)) => {
                             if self.work.expanded.contains(&kind) {
                                 self.work.expanded.retain(|item| *item != kind);
                             } else {
@@ -1010,4 +1142,65 @@ fn retry_operation(retry: &mut Option<(String, String)>, key: String) -> &str {
     retry
         .as_ref()
         .map_or("", |(_, operation)| operation.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, status: &str) -> WorkSessionSummary {
+        serde_json::from_value(json!({
+            "sessionId": id, "workspaceId": "bot", "conversationId": id, "planId": id,
+            "title": id, "status": status, "phase": status, "readOnly": true, "priority": "normal",
+            "updatedAt": "2026-12-02T10:00:01Z", "accepted": status == "accepted",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn unified_work_deduplicates_authoritative_identities_before_the_preview() {
+        let task = session("ordinary", "running");
+        let sessions = [
+            task.clone(),
+            task,
+            session("owned-run", "running"),
+            session("failed", "failed"),
+            session("delivered", "accepted"),
+            session("cancelled", "cancelled"),
+            session("previous", "accepted"),
+        ];
+        let owners = [None, None, Some("brief".into()), None, None, None, None];
+        let brief = json!({ "matterId": "brief", "title": "Brief", "status": "waiting",
+            "revision": 2, "needsYou": true, "lastEffectiveChangeAt": "2026-12-02T10:00:00Z" });
+        let list = json!({ "needsYou": [brief, brief], "active": [
+            { "matterId": "brief", "revision": 1, "status": "in_progress" },
+        ] });
+        let (groups, _) = project_work(&list, &sessions, &owners, &[], false);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| (group.kind, group.count))
+                .collect::<Vec<_>>(),
+            [
+                (MatterGroup::NeedsYou, 1),
+                (MatterGroup::Active, 1),
+                (MatterGroup::Closed, 4)
+            ]
+        );
+        assert_eq!(groups[0].rows[0].target, WorkTarget::Matter("brief".into()));
+        assert_eq!(
+            groups[1].rows[0].target,
+            WorkTarget::Session("ordinary".into())
+        );
+        let work = WorkView {
+            groups,
+            ..WorkView::default()
+        };
+        assert_eq!(work.visible_rows(&work.groups[2]).len(), 3);
+        assert!(
+            work.targets()
+                .any(|target| target == WorkTarget::More(MatterGroup::Closed))
+        );
+        assert!(project_work(&json!({}), &[], &[], &[], false).0.is_empty());
+    }
 }

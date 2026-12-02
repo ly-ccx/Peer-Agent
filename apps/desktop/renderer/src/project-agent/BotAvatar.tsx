@@ -1,12 +1,10 @@
-import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
+import type { BotAvatar as BotAvatarModel, BotAvatarHead, BotAvatarNeck } from '@peer-agent/protocol';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { clientApi } from '../clientApi';
 import { CAT_INK, resolveCatAvatarConfig, type CatCoat } from './botCatParts';
 import { ExecutorIcon, type ExecutorKind } from './ExecutorIcon';
 import { useAvatarMotion } from './state/useAvatarMotion';
 import { botAvatarExpression, botAvatarMotion, type BotAvatarMood } from './state/botAvatarState';
-
-export { botAvatarDisplayColor } from './botCatParts';
 
 export interface BotAvatarProps {
   readonly avatar: BotAvatarModel;
@@ -65,10 +63,10 @@ export function BotAvatar({
     );
   }
 
-  const { shape, coat } = resolveCatAvatarConfig(avatar, workspaceId);
+  const { shape, coat, theme, head, neck } = resolveCatAvatarConfig(avatar, workspaceId);
   const style = {
-    '--cat-bg-light': coat.bgLight,
-    '--cat-bg-dark': coat.bgDark,
+    '--cat-bg-light': theme.bgLight,
+    '--cat-bg-dark': theme.bgDark,
   } as CSSProperties;
 
   return (
@@ -84,7 +82,7 @@ export function BotAvatar({
       style={style}
       ref={motion.ref}
     >
-      <CatPortrait coat={coat} mood={mood} />
+      <CatPortrait coat={coat} mood={mood} head={head} neck={neck} accent={theme.accent} />
       {badge}
     </span>
   );
@@ -121,7 +119,13 @@ function CatMarkings({ coat }: { readonly coat: CatCoat }) {
   }
 }
 
-function CatPortrait({ coat, mood }: { readonly coat: CatCoat; readonly mood: BotAvatarMood }) {
+function CatPortrait({ coat, mood, head, neck, accent }: {
+  readonly coat: CatCoat;
+  readonly mood: BotAvatarMood;
+  readonly head: BotAvatarHead;
+  readonly neck: BotAvatarNeck;
+  readonly accent: string;
+}) {
   const expression = botAvatarExpression(mood);
   const cheekOpacity = expression === 'smile' ? 0.85 : coat.id === 'black' ? 0.45 : 0.65;
   const closedEyes = {
@@ -161,6 +165,12 @@ function CatPortrait({ coat, mood }: { readonly coat: CatCoat; readonly mood: Bo
         <path d="M47 68 L53 68 L50 72 Z" fill={coat.nose} />
         <path d="M43 75 Q46.5 79 50 74 Q53.5 79 57 75" fill="none" stroke={coat.mouth ?? CAT_INK} strokeWidth="2.8" />
         <path d="M16 66 L26 68 M15 74 L25 74 M75 68 L85 66 M75 74 L86 74" stroke={coat.whiskers ?? CAT_INK} strokeWidth="2.4" opacity="0.7" />
+        {neck !== 'none' && <g data-avatar-neck={neck} fill={accent} stroke={CAT_INK}>
+          <CatNeck accessory={neck} accent={accent} />
+        </g>}
+        {head !== 'none' && <g data-avatar-head={head} fill={accent} stroke={CAT_INK}>
+          <CatHead accessory={head} accent={accent} />
+        </g>}
       </g>
       {/* Keep the paw on the frame edge. The head transform puts it below the viewport. */}
       <g transform="rotate(19 75 91)" stroke={CAT_INK} strokeLinecap="round">
@@ -169,4 +179,113 @@ function CatPortrait({ coat, mood }: { readonly coat: CatCoat; readonly mood: Bo
       </g>
     </svg>
   );
+}
+
+// These anchors use the portrait's unrotated coordinates. The shared transform attaches
+// both layers to the cat while keeping the independent paw above the cropped collar.
+function CatNeck({ accessory, accent }: { accessory: Exclude<BotAvatarNeck, 'none'>; accent: string }) {
+  switch (accessory) {
+    case 'bowtie':
+      return (
+        <g transform="translate(43 82)">
+          <path d="M-12 -5 L0 0 L-12 5 Z M12 -5 L0 0 L12 5 Z" strokeWidth="2.2" />
+          <circle r="3.4" fill="#FFFDF9" strokeWidth="2" />
+        </g>
+      );
+    case 'scarf':
+      return (
+        <>
+          <path d="M11 77 Q45 87 87 77 L85 90 Q48 101 8 90 Z" strokeWidth="2.5" />
+          <path d="M34 85 L36 99 L24 96 L24 82 Z" strokeWidth="2.3" />
+        </>
+      );
+    case 'sweater':
+      return (
+        <>
+          <path d="M11 78 Q47 88 86 78 L83 102 L6 102 Z" strokeWidth="2.6" />
+          <path d="M19 83 L17 98 M29 85 L27 100 M39 86 L38 100 M49 87 V100 M59 86 V100 M69 85 L70 98" stroke="#FFFFFF" strokeOpacity="0.45" strokeWidth="2" />
+        </>
+      );
+    case 'moon':
+      return (
+        <>
+          <path d="M11 77 Q46 86 87 77" fill="none" strokeWidth="6.4" />
+          <path d="M11 77 Q46 86 87 77" fill="none" stroke={accent} strokeWidth="3.6" />
+          <circle cx="42" cy="84" r="5" fill="#F8CA4D" strokeWidth="2.2" />
+          <path d="M43.5 81.5 A3 3 0 1 0 43.5 86.5 A2.2 2.2 0 1 1 43.5 81.5Z" fill="#FFF9E0" stroke="none" />
+        </>
+      );
+    case 'sailor':
+      return (
+        <>
+          <path d="M11 77 L41 82 L87 76 L83 96 L41 101 L7 94 Z" strokeWidth="2.4" />
+          <path d="M18 81 L41 85 L77 80" fill="none" stroke="#FFFFFF" strokeWidth="2" />
+        </>
+      );
+    case 'cape':
+      return (
+        <>
+          <path d="M11 77 Q45 87 87 77 L95 102 L2 102 Z" strokeWidth="2.5" />
+          <circle cx="43" cy="84" r="3.2" fill="#F8CA4D" strokeWidth="1.8" />
+        </>
+      );
+  }
+}
+
+function CatHead({ accessory, accent }: { accessory: Exclude<BotAvatarHead, 'none'>; accent: string }) {
+  switch (accessory) {
+    case 'beret':
+      return (
+        <g transform="translate(48 27) rotate(-8)" strokeWidth="2.6">
+          <ellipse cy="4" rx="22" ry="9" />
+          <path d="M0 -5 L3 -10" />
+        </g>
+      );
+    case 'glasses':
+      return (
+        <g strokeWidth="2.4">
+          <circle cx="37" cy="62" r="10.6" fill="#FFFFFF" fillOpacity="0.18" />
+          <circle cx="63" cy="62" r="10.6" fill="#FFFFFF" fillOpacity="0.18" />
+          <path d="M47.6 62 H52.4" fill="none" />
+        </g>
+      );
+    case 'beanie':
+      return (
+        <g transform="translate(49 26)">
+          <path d="M-19 8 C-18 -8 18 -8 19 8 Z" strokeWidth="2.5" />
+          <rect x="-21" y="5" width="42" height="7" rx="3.5" strokeWidth="2.4" />
+          <circle cy="-7" r="4.5" fill="#FFFDF9" strokeWidth="2.2" />
+        </g>
+      );
+    case 'vermeer':
+      return (
+        <>
+          <circle cx="18.4" cy="46" r="4.4" fill="#FFFDF9" strokeWidth="2" />
+          <circle cx="17.2" cy="44.8" r="1.2" fill="#FFFFFF" stroke="none" />
+        </>
+      );
+    case 'straw':
+      return (
+        <g transform="translate(50 26) rotate(-5)" fill="#F2D184" strokeWidth="2.4">
+          <ellipse cy="7" rx="28" ry="6.5" />
+          <path d="M-14 6 C-13 -7 13 -7 14 6 Z" />
+          <path d="M-13 4 H13" stroke={accent} strokeWidth="3.2" />
+        </g>
+      );
+    case 'headphones':
+      return (
+        <>
+          <path d="M11 60 C9 20 92 20 88 60" fill="none" strokeWidth="4" />
+          <rect x="6" y="53" width="10" height="18" rx="4.5" strokeWidth="2.3" />
+          <rect x="83" y="53" width="10" height="18" rx="4.5" strokeWidth="2.3" />
+        </>
+      );
+    case 'crown':
+      return (
+        <g transform="translate(50 26) rotate(-5)">
+          <path d="M-12 7 L-15 -6 L-5 1 L0 -9 L5 1 L15 -6 L12 7 Z" fill="#F9CA4B" strokeWidth="2.4" />
+          <circle cy="2" r="2.2" stroke="none" />
+        </g>
+      );
+  }
 }

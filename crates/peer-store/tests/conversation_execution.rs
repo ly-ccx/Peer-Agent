@@ -248,6 +248,7 @@ fn call() -> ConversationPendingTool {
         args_digest: approval_args_digest(&json!({"path":"a"})).unwrap(),
         phase: Dispatch::Prepared,
         declared_scopes: vec![],
+        admission: None,
         native_process: None,
     }
 }

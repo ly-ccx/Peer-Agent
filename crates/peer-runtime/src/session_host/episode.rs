@@ -17,6 +17,12 @@ pub trait PermissionInput {
         prompt: Value,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>>;
+
+    /// Direct conversation hosts call this after the wait, including on timeout.
+    /// Surfaces that lend their foreground slice must reacquire it here.
+    fn resume_after_decision(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async {})
+    }
 }
 
 pub struct EpisodeOutcome {

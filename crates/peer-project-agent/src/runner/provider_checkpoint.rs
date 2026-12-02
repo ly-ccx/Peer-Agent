@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 pub(super) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProviderCheckpoint {
     conversation_id: String,

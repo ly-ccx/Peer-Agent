@@ -37,7 +37,7 @@ import { isRetiredRecovery, agentFailurePresentation } from '../state/recoveryPr
 
 export function BotMessageList({
   workspaceId,
-  readingIdentity = workspaceId,
+  readingIdentity = workspaceId, historyRevision,
   rememberReading, canRememberReading, detached, onFollowLatest, actionsReady = true,
   workIndex,
   avatar,
@@ -67,6 +67,7 @@ export function BotMessageList({
 }: {
   readonly workspaceId: string;
   readonly readingIdentity?: string;
+  readonly historyRevision?: number;
   readonly rememberReading?: (anchorId?: string) => void;
   readonly canRememberReading?: () => boolean;
   readonly detached?: boolean;
@@ -107,7 +108,7 @@ export function BotMessageList({
   const previousRows = useRef({ keys: new Set(rows.map(conversationRowKey)), followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: new Set(rows.map(conversationRowKey)), followRequestId }; }, [rows, followRequestId]);
-  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest });
+  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest });
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
   if (focusKey && focusedRequest.current?.key !== focusKey) focusedRequest.current = { key: focusKey, epoch: scroll.navigationEpoch, done: false };
@@ -196,7 +197,7 @@ export function BotMessageList({
           <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
         ) : null}
-        {row.type === 'reply' ? <ContinuousReply actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
+        {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
           i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
           onReload={onReload} onOpenDetails={onOpenDetails} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
@@ -251,6 +252,7 @@ export function BotMessageList({
           />
         ) : (
           <ReplyBubble
+            beforeProcessToggle={scroll.holdPosition}
             actionsReady={actionsReady}
             key={row.message.id}
             workspaceId={workspaceId}

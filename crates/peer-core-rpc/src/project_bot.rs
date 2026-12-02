@@ -11,7 +11,8 @@ use peer_project_agent::{
 };
 use peer_protocol::LocalAccessLevel;
 use peer_store::{
-    ConversationListQuery, ConversationStore, PolicyStore, PolicyUpdateError, StoreError,
+    ApprovalStore, ConversationListQuery, ConversationStore, PolicyStore, PolicyUpdateError,
+    StoreError,
 };
 use serde_json::{Value, json};
 use std::{
@@ -863,6 +864,9 @@ pub fn handle_bot_list_approvals(
     ctx: &ServerContext,
     params_val: Value,
 ) -> Result<Value, RpcError> {
+    if params_val["directTurn"] == true {
+        return Ok(list_direct_turn_approval_cards(ctx, &params_val));
+    }
     let filter_obj = params_val.as_object();
     let runtime_root = ctx.config.data_home.join("project-runtime");
     let mut folded: Vec<(String, Value)> = Vec::new();
@@ -914,6 +918,9 @@ pub fn handle_bot_list_approvals(
         .into_iter()
         .map(|(_, record)| record)
         .filter(|record| {
+            if ApprovalStore::is_project_turn(record) {
+                return false;
+            }
             if let Some(st) = state_filter
                 && record["state"].as_str() != Some(st)
             {
@@ -1133,6 +1140,104 @@ pub fn handle_bot_search(ctx: &ServerContext, params_val: Value) -> Result<Value
         .search(query, workspace_id, limit);
 
     Ok(json!({ "ok": true, "items": items, "hits": hits }))
+}
+
+fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value {
+    let (Some(workspace), Some(conversation)) = (
+        params["workspaceId"].as_str(),
+        params["conversationId"].as_str(),
+    ) else {
+        return ok_fail("INVALID_INPUT");
+    };
+    if !is_valid_workspace_id(workspace) {
+        return ok_fail("INVALID_INPUT");
+    }
+    let home = &ctx.config.data_home;
+    let store = ConversationStore::new(home);
+    let mut cards = Vec::new();
+    if let Ok(Some(run)) = store.read_conversation_execution(conversation)
+        && run.attribution["workspaceId"] == workspace
+        && matches!(
+            run.attribution["role"].as_str(),
+            Some("project_agent" | "matter_thread")
+        )
+        && let Ok(approvals) = ApprovalStore::new(home).list(Some(workspace), None)
+    {
+        for approval in approvals {
+            if !ApprovalStore::is_project_turn(&approval)
+                || approval["conversationId"] != conversation
+                || approval["turnId"] != run.identity.stream_id
+            {
+                continue;
+            }
+            if approval["state"] != "open" {
+                if let Some(card) =
+                    peer_project_agent::cards::project_direct_tool_approval_card(&approval, "")
+                {
+                    cards.push(card);
+                }
+                continue;
+            }
+            if run.phase != peer_protocol::ConversationExecutionPhase::Active
+                || approval["approvalId"]
+                    .as_str()
+                    .and_then(|id| ctx.project_host.is_live_approval_mirrored(id))
+                    != Some(false)
+            {
+                continue;
+            }
+            let Some(pending) = run.pending_tools.iter().find(|pending| {
+                approval["toolCallId"] == pending.tool_call_id
+                    && approval["operationArgsDigest"] == pending.args_digest
+                    && (pending.phase == peer_protocol::ConversationDispatchPhase::Prepared
+                        && approval["argsDigest"] == pending.args_digest
+                        || pending.phase == peer_protocol::ConversationDispatchPhase::Dispatching
+                            && pending.capability_id == "local.git.query"
+                            && approval["approvalScope"].is_object()
+                            && approval["argsDigest"] != pending.args_digest)
+                    && pending.admission.as_ref().is_some_and(|admission| {
+                        admission.workspace_id == workspace
+                            && approval["policyRevision"] == admission.policy_revision
+                    })
+            }) else {
+                continue;
+            };
+            let Ok(message) = store.read_committed_message(conversation, &pending.message_id)
+            else {
+                continue;
+            };
+            let Some(step) = message
+                .history
+                .messages
+                .iter()
+                .flat_map(|row| row["segments"].as_array().into_iter().flatten())
+                .find(|step| {
+                    step["type"] == "tool-call"
+                        && step["toolCallId"] == pending.tool_call_id
+                        && peer_protocol::approval_args_digest(&step["args"])
+                            .ok()
+                            .as_deref()
+                            == Some(&pending.args_digest)
+                })
+            else {
+                continue;
+            };
+            let review = json!({
+                "tool":step["tool"], "arguments":step["args"],
+                "approvalScope":approval["approvalScope"], "writeScopes":pending.declared_scopes
+            });
+            let show = serde_json::to_string_pretty(&review).unwrap_or_default();
+            // A truncated command or path must not be offered for confirmation.
+            if show.len() <= 32_768
+                && !show.is_empty()
+                && let Some(card) =
+                    peer_project_agent::cards::project_direct_tool_approval_card(&approval, &show)
+            {
+                cards.push(card);
+            }
+        }
+    }
+    json!({"ok":true,"approvals":[],"directCards":cards})
 }
 
 #[cfg(test)]

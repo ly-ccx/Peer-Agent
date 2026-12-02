@@ -19,6 +19,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { shellHelpVersions } from './native-cli/shell-help-versions.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -150,6 +151,21 @@ for (const [, file] of cargoPackages) {
   if (next !== lock) {
     writeFileSync(abs, next);
     changed.push(file);
+  }
+}
+
+// 6) Native CLI help fixtures — change only the generated version markers.
+for (const { file, key, header } of shellHelpVersions) {
+  const abs = join(root, file);
+  const fixture = readFileSync(abs, 'utf8');
+  const matches = [...fixture.matchAll(header)];
+  if (matches.length !== 1) {
+    throw new Error(`${file}: expected exactly one peer version header for ${key}`);
+  }
+  const next = fixture.replace(header, (_, prefix) => `${prefix}${version}`);
+  if (next !== fixture) {
+    writeFileSync(abs, next);
+    if (!changed.includes(file)) changed.push(file);
   }
 }
 

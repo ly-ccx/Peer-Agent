@@ -129,6 +129,8 @@ export async function checkNativeBotRetry({ page, model, until, report, bot, hom
   await retry(page, bot, original.turnId);
   const expected = 'RC scripted reply: ' + RETRY_INPUT;
   await thread(page).getByText(expected, { exact: true }).waitFor();
+  // A streamed preview can display the whole text before the commit lands.
+  await until(() => history(home, bot).some(row => row.kind === 'agent_reply' && row.content === expected), Boolean);
   const rows = history(home, bot);
   const inputs = rows.filter(row => row.kind === 'user_input' && row.content === RETRY_INPUT);
   assert.equal(inputs.length, 1);

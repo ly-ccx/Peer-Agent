@@ -18,7 +18,7 @@ import { checkBotSelectionQuote } from './bot-selection-quote-checks.mjs';
 import { openWorkPanel } from './bot-work-panel-checks.mjs';
 import { parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
 import { checkBotWorkSurfaces } from './bot-work-surface-checks.mjs';
-import { auditWorkPanel } from './bot-work-panel-audit.mjs';
+import { auditWorkPanel, seedUnifiedWork } from './bot-work-panel-audit.mjs';
 import { checkBotTaskCancellation } from './bot-task-cancel-checks.mjs';
 import { checkBotHistoryMotion, instrumentHistoryReads, seedHistoryFixtures } from './bot-history-motion-checks.mjs';
 import { checkBotChatDetails } from './bot-shell-chat-detail-checks.mjs';
@@ -30,6 +30,7 @@ import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
+import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
 import { checkBotComposerLayout } from './bot-composer-layout-checks.mjs';
 import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
@@ -82,7 +83,8 @@ const startupCommand = path.join(root, 'startup-command.json');
 if (startupOnly) writeFileSync(startupCommand, JSON.stringify({ release: false }));
 const sharedUiOnly = args.includes('--shared-ui-only');
 const focusedTaskWorkspace = args.includes('--task-workspace-only');
-const workSurfaces = l1Smoke || focusedTaskWorkspace || args.includes('--task-detail-only') || args.includes('--completion-review-only') || args.includes('--verification-only') || args.includes('--lifecycle-only') || args.includes('--access-policy-only') || args.includes('--conversation-typography-only') || args.includes('--reply-receipt-only') || args.includes('--work-surfaces') || args.includes('--work-surfaces-only') || args.includes('--history-motion-only') || args.includes('--agent-activity-only') || args.includes('--task-cancel-only') || args.includes('--image-permission-only');
+const historyMotionOnly = args.includes('--history-motion-only');
+const workSurfaces = l1Smoke || focusedTaskWorkspace || historyMotionOnly || args.includes('--task-detail-only') || args.includes('--completion-review-only') || args.includes('--verification-only') || args.includes('--lifecycle-only') || args.includes('--access-policy-only') || args.includes('--conversation-typography-only') || args.includes('--reply-receipt-only') || args.includes('--work-surfaces') || args.includes('--work-surfaces-only') || args.includes('--agent-activity-only') || args.includes('--task-cancel-only') || args.includes('--image-permission-only');
 const workCommand = path.join(root, 'work-command.json');
 const effortCommand = path.join(root, 'effort-command.json');
 writeFileSync(effortCommand, JSON.stringify({ failNext: false }));
@@ -99,13 +101,20 @@ const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
 const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
-  : l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
+  : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
   : workPanelAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
+if (l1Smoke) {
+  const bot = fixture.bots[1];
+  writeBotShellHistory(home, bot.conversationId, botReplyWidthHistory());
+  const profileFile = path.join(home, 'projects', bot.workspaceId, 'profile.json');
+  const profile = JSON.parse(readFileSync(profileFile, 'utf8'));
+  writeFileSync(profileFile, JSON.stringify({ ...profile, avatar: { ...profile.avatar, color: '#61b68c' } }));
+}
 if (focusedInterruptedQueue) {
   const now = Date.now();
   const time = minutesAgo => new Date(now - minutesAgo * 60_000).toISOString();
@@ -130,8 +139,8 @@ if (sharedUiOnly) seedUiAutomation({ home, workspacePath: fixture.bots[0].path }
 const classicUiFixture = sharedUiOnly ? seedClassicUiFixture({ home }) : null;
 const historyFixtures = workSurfaces ? seedHistoryFixtures({ home }) : [];
 const model = await startBotShellModelFixture();
-const fixtureVault = path.join(source, 'target/debug/examples/vault-fixture');
-const nativeCore = path.join(source, 'target/release/peer-native');
+const fixtureVault = process.env.PEER_SMOKE_VAULT_PATH ?? path.join(source, 'target/debug/examples/vault-fixture');
+const nativeCore = process.env.PEER_SMOKE_CORE_PATH ?? path.join(source, 'target/release/peer-native');
 assert.ok(existsSync(fixtureVault), 'native scoped validation must build the fixture vault');
 assert.ok(existsSync(nativeCore), 'native scoped validation must build the release peer-native binary');
 writeFileSync(path.join(home, '.native-cli-fixture'), 'isolated');
@@ -220,6 +229,8 @@ seededMessages[9996] = { ...seededMessages[9996], role: 'assistant', kind: 'agen
     + '4. 最近提交：已核对当前分支与提交记录。\n\n要把这些确认过的事实写入项目记忆吗？' };
 }
 if (workPanelAudit) {
+  seedUnifiedWork(home, fixture.bots[0]);
+  seedUiAutomation({ home, workspacePath: fixture.bots[0].path });
   const exchange = [
     '请梳理这次交付的验收记录。',
     '已整理交付清单。每项结果都附有对应的资料和核对记录。',
@@ -264,6 +275,11 @@ if (archiveBot) writeBotShellHistory(home, archiveBot.conversationId, seededMess
 const liveMessages = seededMessages.length > 4096 && !recoveryOnly
   ? [seededMessages[100], ...seededMessages.slice(-3800)] : seededMessages;
 writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
+if (workPanelAudit) {
+  const lastReply = liveMessages.at(-1);
+  lastReply.resourceReferences = [{ path: '验收记录.md', tool: 'write_file' }];
+  writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
+}
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
 settings.memory = { enabled: false };
 if (focusedQuickChat) {
@@ -302,7 +318,14 @@ const serviceText = readFileSync(applicationService, 'utf8');
 const readSeam = '      if (!page?.ok) return { ...page, recovery };';
 assert.equal(serviceText.split(readSeam).length, 2, 'exact conversation read seam required');
 let observedService = serviceText.replace('function readConversation(payload = {}) {', `function readConversation(payload = {}) {
-    if(payload.workspaceId===globalThis.rcBotWorkWorkspace && (globalThis.rcInteractionReadMode==='all'||globalThis.rcInteractionReadMode==='cards'&&payload.view==='cards'))return {ok:false,code:'CONTROLLED_READ_FAILURE'};`).replace(readSeam, `${readSeam}\n  const result = page;
+    if(payload.workspaceId===globalThis.rcBotWorkWorkspace && (globalThis.rcInteractionReadMode==='all'||globalThis.rcInteractionReadMode==='cards'&&payload.view==='cards'))return {ok:false,code:'CONTROLLED_READ_FAILURE'};
+    // Fixture overlays can change without advancing the native transcript version.
+    if (payload.workspaceId === globalThis.rcBotWorkWorkspace && payload.view === 'interactions' && !payload.before) {
+      payload = { ...payload, sourceVersion: undefined, deltaCursor: undefined };
+    }`).replace(readSeam, `${readSeam}\n  const result = page;
+  if (payload.workspaceId === globalThis.rcBotWorkWorkspace && payload.view === 'interactions' && !payload.before) {
+    delete result.sourceVersion;
+  }
   if (payload.view === 'cards' && globalThis.rcBotWorkWorkspace === payload.workspaceId) {
     const knownCards = new Set((result.cards || []).map(card => card.cardId));
     result.cards = [...(result.cards || []), ...(globalThis.rcBotWorkMessages || []).flatMap(message => message.cards || []).filter(card => {
@@ -533,7 +556,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   validationMode: mode.kind, catalogPerfEnforced,
   ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
-if (workPanelAudit) report.consoleErrors = [];
+if (workPanelAudit || l1Smoke) report.consoleErrors = [];
 if (args.includes('--streaming')) {
   // Move these assertions back into this gate once native Bot checkpoint recovery
   // is available. The old TS test remains the specification and never supplies
@@ -899,15 +922,36 @@ async function runFullSuites() {
 async function runL1Smoke() {
   assert.equal(fixture.scale.bots, 5);
   assert.equal(model.requests.length, 0, 'idle bots must not start a model turn');
+  await checkBotReplyWidths({ page, report, captureDirectory: artifactDirectory ?? root });
   await selectBotByName(page, 'project-000');
   const composer = page.locator('.bot-composer textarea');
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);
-  model.send(STREAM_INPUT, FIRST_PARAGRAPH);
-  await page.locator('.bot-live-reply').getByText(FIRST_PARAGRAPH, { exact: true }).waitFor();
+  const live = page.locator('.bot-live-reply');
+  const thinking = live.locator('.bot-reply-context[data-running="true"]');
+  await thinking.waitFor();
+  const widths = () => live.evaluate(node => ({
+    column: node.getBoundingClientRect().width,
+    status: node.querySelector('.bot-reply-context').getBoundingClientRect().width,
+    paragraphs: [...node.querySelectorAll('.bot-reply-body')].map(body => body.getBoundingClientRect().width),
+  }));
+  const beforeText = await widths();
+  assert.deepEqual(beforeText.paragraphs, []);
+  assert.ok(beforeText.status < beforeText.column / 2, JSON.stringify(beforeText));
+  const initialText = '好。';
+  model.send(STREAM_INPUT, initialText);
+  await live.getByText(initialText, { exact: true }).waitFor();
+  const firstChunk = await widths();
+  assert.ok(firstChunk.paragraphs[0] < 140, JSON.stringify(firstChunk));
+  const continuation = FIRST_PARAGRAPH.repeat(5);
+  model.send(STREAM_INPUT, continuation);
+  await live.getByText(initialText + continuation, { exact: true }).waitFor();
+  const expanded = await widths();
+  assert.ok(Math.abs(expanded.paragraphs[0] - expanded.column) <= 2, JSON.stringify(expanded));
+  report.botReplyStreamingWidths = { beforeText, firstChunk, expanded };
   model.send(STREAM_INPUT, '\n\n' + SECOND_PARAGRAPH);
-  await page.locator('.bot-live-reply').getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
+  await live.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
   model.finish(STREAM_INPUT);
   const reply = page.locator('.bot-thread article[data-kind="agent_reply"]').filter({ hasText: FIRST_PARAGRAPH });
   await reply.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
@@ -935,7 +979,7 @@ try {
   app = await _electron.launch({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
-  if (workPanelAudit) {
+  if (workPanelAudit || l1Smoke) {
     const observeConsole = window => window.on('console', message => {
       if (message.type() === 'error') report.consoleErrors.push(message.text());
     });
@@ -1000,7 +1044,8 @@ try {
     await runL1Smoke();
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
-    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId });
+    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
+      selectFullBot: () => selectBotByName(page, 'project-000') });
   } else if (memoryPolicyOnly) {
     await selectBotByName(page, path.basename(fixture.bots[0].path));
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });
@@ -1097,7 +1142,7 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('#bot-msg-rc-message-9999').waitFor();
     await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand });
-  } else if (args.includes('--history-motion-only')) {
+  } else if (historyMotionOnly) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotHistoryMotion({ page, until, report, captureDirectory: root, commandFile: workCommand,
@@ -1144,11 +1189,12 @@ try {
   // Legacy focused calls historically ran these optional follow-up checks too.
   if (mode.kind === 'legacy' && !ranFullSuites) {
     if (args.includes('--work-surfaces')) await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
-    if (!focusedTaskWorkspace && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
+    if (!focusedTaskWorkspace && !historyMotionOnly && !args.includes('--completion-review-only') && !args.includes('--verification-only') && !args.includes('--conversation-typography-only') && !args.includes('--reply-receipt-only') && !args.includes('--attention-only') && workSurfaces) await checkBotAttention({ page, attentionNative, until, report, captureDirectory: root, home, bots: fixture.bots });
     if (args.includes('--diagnostics')) await checkBotShellDiagnostics({ page, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   }
   assert.deepEqual(report.pageErrors, []);
+  if (l1Smoke) assert.deepEqual(report.consoleErrors, []);
   assert.equal(logs.some(line => line.includes('ERR_PEER_DESKTOP_IPC_UNAUTHORIZED')), false, 'no window role may call a forbidden channel');
   assert.deepEqual(model.errors, [], 'controlled model service must complete without fixture errors');
   report.ok = true;

@@ -3,10 +3,11 @@ import { conversationValuesEqual } from './conversationValueEquality.ts';
 
 type DecisionSnapshot = import('@peer-agent/protocol').BotDecisionSnapshot;
 type DeliveryRead = import('@peer-agent/protocol').BotInputDeliveryRead;
-interface Page extends Partial<DecisionSnapshot>, DeliveryRead {
+type WindowCondition = import('@peer-agent/protocol').BotConversationWindowCondition;
+type WindowVersion = import('@peer-agent/protocol').BotConversationWindowVersion;
+interface Page extends Partial<DecisionSnapshot>, DeliveryRead, WindowVersion {
   readonly ok: boolean;
   readonly code?: string;
-  readonly sourceVersion?: string;
   readonly messages?: readonly Record<string, unknown>[];
   readonly nextCursor?: string | null;
   readonly familiarizeOffer?: unknown;
@@ -52,8 +53,8 @@ export class ConversationCatchUpRequired extends Error {
 export function createConversationPager({ read, publish, seed, onHistoryReplaced }: {
   readonly seed?: ConversationWindow;
   readonly onHistoryReplaced?: () => void;
-  readonly read: (params: { latest: true; limit: number; before?: string }) => Promise<Page>;
-  readonly publish: (snapshot: DeliveryRead & { messages: readonly BotChatMessage[]; hasOlder: boolean; detached: boolean; familiarizeOffer?: unknown; activity?: import('@peer-agent/protocol').ProjectAgentActivity | null; activityRevision?: number }) => void;
+  readonly read: (params: { latest: true; limit: number; before?: string } & WindowCondition) => Promise<Page>;
+  readonly publish: (snapshot: DeliveryRead & { messages: readonly BotChatMessage[]; hasOlder: boolean; detached: boolean; unchanged?: true; historyReplaced?: true; familiarizeOffer?: unknown; activity?: import('@peer-agent/protocol').ProjectAgentActivity | null; activityRevision?: number }) => void;
 }) {
   let latest = seed?.latest;
   let activity: Page['activity'];
@@ -80,7 +81,100 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
     tail = next.then(() => {}, () => {});
     return next;
   };
+  let delta: { target: string; cursor: string; rows: Map<string, BotChatMessage> } | undefined;
+  const readPage = async (params: Pick<WindowCondition, 'sourceVersion' | 'deltaCursor'> & { before?: string }) => {
+    const result = await read({ latest: true, limit: CONVERSATION_PAGE_SIZE, ...params });
+    if (!stopped && (!result?.ok || result.availability)) {
+      throw new Error(result?.code ?? 'Conversation read failed');
+    }
+    return result;
+  };
+  const publishLatest = (page: Page) => {
+    const unchanged = page.status === 'unchanged' ? true : undefined;
+    activity = page.activity;
+    publish({ messages, hasOlder: cursor !== null, detached, unchanged, historyReplaced: page.status === 'refresh' ? true : undefined,
+      pendingInputs: page.pendingInputs, pendingInputsTotal: page.pendingInputsTotal,
+      pendingInputsTruncated: page.pendingInputsTruncated, activity, activityRevision: page.activityRevision,
+      ...(!unchanged ? { familiarizeOffer: latest?.familiarizeOffer } : {}) });
+  };
+  function applyDelta(page: Page, rows: Map<string, BotChatMessage>) {
+    const previous = latest!;
+    const merge = (retained: readonly BotChatMessage[]) => {
+      const ids = new Set(retained.map(message => message.id));
+      return [...retained.map(message => {
+        const incoming = rows.get(message.id);
+        return incoming && !conversationValuesEqual(message, incoming) ? incoming : message;
+      }), ...Array.from(rows.values()).filter(message => !ids.has(message.id))];
+    };
+    const extended = merge(previous.messages);
+    let start = extended.length, publicCount = 0;
+    while (start) {
+      const candidate = extended[--start]!;
+      if (candidate.kind !== 'agent_turn' && ++publicCount === CONVERSATION_PAGE_SIZE) break;
+    }
+    const tail = extended.slice(start);
+    const older = start > 0 ? tail[0]!.id : previous.nextCursor;
+    latest = snapshot({ ...page, nextCursor: older }, tail);
+    rememberBoundary(tail, older, undefined, latest.sourceVersion);
+    if (!detached && rows.size) messages = merge(messages);
+    publishLatest(page);
+  }
+  const conditional = async (sourceVersion: string): Promise<Page | undefined> => {
+    for (let reads = 0; reads < CONVERSATION_REFRESH_PAGE_BUDGET; reads++) {
+      const result = await readPage({ sourceVersion, ...(delta ? { deltaCursor: delta.cursor } : {}) });
+      if (stopped) return;
+      if (result.status === 'unchanged') {
+        if (delta || result.sourceVersion !== sourceVersion) throw new Error('Conversation version did not match');
+        publishLatest(result);
+        return;
+      }
+      if (result.status !== 'delta') { delta = undefined; return result; }
+      if (!result.sourceVersion || result.sourceVersion === sourceVersion || result.baseSourceVersion !== sourceVersion
+        || !Array.isArray(result.messages) || typeof result.hasMore !== 'boolean'
+        || (delta && delta.target !== result.sourceVersion)
+        || (result.hasMore && (!result.nextCursor || result.nextCursor === delta?.cursor))) {
+        delta = undefined;
+        throw new Error('Conversation delta did not match');
+      }
+      const rows = delta?.rows ?? new Map<string, BotChatMessage>();
+      for (const raw of result.messages) {
+        const message = normalizeBotMessage(raw);
+        if (message) rows.set(message.id, message);
+      }
+      if (!result.hasMore) {
+        delta = undefined;
+        applyDelta(result, rows);
+        return;
+      }
+      delta = { target: result.sourceVersion, cursor: result.nextCursor!, rows };
+    }
+    throw new ConversationCatchUpRequired();
+  };
   const page = async (before?: string) => {
+    let firstRead: Page | undefined;
+    if (!before && !bridge && latest?.sourceVersion) {
+      firstRead = await conditional(latest.sourceVersion);
+      if (!firstRead || stopped) return;
+      // Core reserves refresh for a broken history boundary. A continuous
+      // fallback arrives as a regular window and shares the merge path below.
+      if (firstRead.status === 'refresh') {
+        if (!firstRead.sourceVersion || !Array.isArray(firstRead.messages)) throw new Error('Conversation window is incomplete');
+        const previous = new Map(messages.map(message => [message.id, message]));
+        messages = firstRead.messages.flatMap(raw => {
+          const message = normalizeBotMessage(raw);
+          if (!message) return [];
+          const existing = previous.get(message.id);
+          return [existing && conversationValuesEqual(existing, message) ? existing : message];
+        });
+        latest = snapshot(firstRead, messages);
+        cursor = latest.nextCursor;
+        detached = false;
+        boundaries.clear();
+        rememberBoundary(messages, cursor, undefined, latest.sourceVersion);
+        publishLatest(firstRead);
+        return;
+      }
+    }
     // Resume bounded catch-up without publishing a false gap or restarting from the tail.
     const resumed = !before && bridge !== null;
     const work = !before ? bridge : null;
@@ -96,7 +190,8 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
     let reads = 0;
     try {
       while (true) {
-        const result = await read({ latest: true, limit: CONVERSATION_PAGE_SIZE, ...(next ? { before: next } : {}) });
+        const result = firstRead ?? await readPage(next ? { before: next } : {});
+        firstRead = undefined;
         reads++;
         if (stopped) return;
         if (!result?.ok) throw new Error(result?.code ?? 'Conversation read failed');
@@ -218,6 +313,6 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
       }
       return !stopped && isActive() && messages.some(message => message.id === id);
     }),
-    stop: () => { stopped = true; bridge = null; },
+    stop: () => { stopped = true; bridge = null; delta = undefined; },
   };
 }

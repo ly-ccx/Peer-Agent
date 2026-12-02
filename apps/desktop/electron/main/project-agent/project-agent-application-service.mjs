@@ -23,17 +23,18 @@ import {
   collectConversationSearchDocuments,
   createConversationSearchIndex,
   createImageReadAuthority,
+  isDirectTurnApproval,
   createProjectInputDraftStore,
   resolvePermissionPrincipal,
   projectClassicGoals,
   projectHistory,
 } from '@peer-agent/runtime-node';
-import { projectBotRecoveryStatus, projectModelRoutingMenuOption } from '@peer-agent/protocol';
+import { projectBotRecoveryStatus } from '@peer-agent/protocol';
 import { pathOf } from '@peer-agent/runtime-node/storage';
 import { appendObligationLog } from '@peer-agent/runtime-node/obligation-log';
 import { obligationDisplayTitle, selectPendingGrants } from '@peer-agent/runtime-node/execution-obligation';
 import { settleActivePermissionRequest, sharedOneTimeApprovals } from '../runtime-gateway/local-permission-gate.mjs';
-import { projectBotModelViews } from './model-controls.mjs';
+import { createBotModelDirectory } from './model-controls.mjs';
 import { profilePolicyPatch } from './profile-policy.mjs';
 import { parseCoordinationDecision, parseCoordinationLogQuery } from './coordination-requests.mjs';
 import { evidenceRefAllowed, presentEvidence } from './evidence-presenter.mjs';
@@ -112,6 +113,7 @@ export function createProjectAgentApplicationService({
   searchIndex = createConversationSearchIndex(),
   listModels = () => [],
   readModelRouting = () => undefined,
+  modelDirectory = createBotModelDirectory({ listModels, readRouting: readModelRouting }),
   retryTurn = null,
   readActivity = () => null,
   readRecovery = () => null,
@@ -192,14 +194,11 @@ export function createProjectAgentApplicationService({
 
   function decorateBotDetail(result) {
     if (!result?.ok || !result.item) return result;
-    const providers = listModels().filter(model => model.enabled !== false);
     const pathExists = typeof result.pathExists === 'boolean'
       ? result.pathExists
       : isExistingDirectory(typeof result.path === 'string' ? result.path : '');
     return { ...result, pathExists, item: withAgentStatus(result.item),
-      modelOptions: providers.map(projectModelRoutingMenuOption).filter(Boolean),
-      modelViews: projectBotModelViews({ providers, routing: readModelRouting(), projectPolicy: result.item.profile?.modelPolicy }),
-    };
+      ...modelDirectory.project(result.item.profile?.modelPolicy) };
   }
 
   function list(payload = {}) {
@@ -1188,7 +1187,8 @@ export function createProjectAgentApplicationService({
     if (classicCoreBridge?.isAvailable?.()) {
       return classicCoreBridge.projectBotListApprovals(payload || {});
     }
-    return { ok: true, approvals: approvals.list(payload) };
+    if (payload.directTurn === true) return { ok: false, code: 'HOST_OFFLINE' };
+    return { ok: true, approvals: approvals.list(payload).filter(row => !isDirectTurnApproval(row)) };
   }
 
   async function decideApproval(payload = {}) {
@@ -1202,6 +1202,7 @@ export function createProjectAgentApplicationService({
     if (!decision) return { ok: false, code: 'INVALID_INPUT' };
     const listed = approvals.list({ workspaceId: payload.workspaceId });
     let current = listed.find((item) => item.approvalId === payload.approvalId);
+    if (isDirectTurnApproval(current)) return { ok: false, code: 'HOST_OFFLINE' };
     const expireDeadline = record => {
       const at = Date.parse(typeof now === 'function' ? now() : now);
       if (!record || !['open', 'stale'].includes(record.state) || !record.deadlineAt || Date.parse(record.deadlineAt) > (Number.isFinite(at) ? at : Date.now())) return record;

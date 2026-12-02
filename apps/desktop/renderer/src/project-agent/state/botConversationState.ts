@@ -1,3 +1,4 @@
+import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
  * 输入队列落盘的用户消息可能没有 kind，按 user_input 显示。
@@ -48,11 +49,12 @@ export interface BotChatCard {
   readonly cardId: string;
   readonly kind: string;
   readonly content: string;
+  readonly approvalReview?: string;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
   readonly actions?: readonly BotChatCardAction[];
-  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly deadlineAt?: string };
+  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly deadlineAt?: string };
   readonly resolution?: { readonly state: string };
   readonly recovery?: ProjectWorkRecovery;
   readonly recoveryWorkState?: ProjectWorkState;
@@ -79,6 +81,7 @@ export interface BotToolCall {
   readonly name: string;
   readonly input: Readonly<Record<string, unknown>> | null;
   readonly result: Readonly<Record<string, unknown>> | null;
+  readonly evidenceRef?: string;
   readonly startedAtMs?: number;
   readonly endedAtMs?: number;
 }
@@ -105,6 +108,7 @@ export interface BotChatMessage {
   readonly createdAt: string;
   readonly inputId?: string;
   readonly turnId?: string;
+  readonly directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[];
   readonly turnKind?: 'user' | 'wake';
   readonly publicUpdates?: readonly import('@peer-agent/protocol').ProjectAgentPublicUpdate[];
   /** ADR87 D4 display contract version persisted on the agent_turn record; absent means legacy. */
@@ -210,6 +214,8 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
     ...(agentActivity ? { agentActivity } : {}),
     createdAt: readString(raw.createdAt) || readString(raw.at),
     ...(readString(raw.turnId) ? { turnId: readString(raw.turnId) } : {}),
+    ...(kind === 'agent_reply' && typeof raw.turnId === 'string' && Array.isArray(raw.directSteps)
+      ? { directSteps: readDirectSteps(raw.directSteps) } : {}),
     ...(raw.turnKind === 'user' || raw.turnKind === 'wake' ? { turnKind: raw.turnKind } : {}),
     ...(Array.isArray(raw.publicUpdates) ? { publicUpdates: readPublicUpdates(raw.publicUpdates) } : {}),
     ...(typeof raw.displayContract === 'number' ? { displayContract: raw.displayContract } : {}),
@@ -751,6 +757,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
     cards.push({
       cardId,
       kind: readString(record.kind) || 'card',
+      ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
         ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
@@ -764,6 +771,9 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(record.refs && typeof record.refs === 'object' ? { refs: {
         ...(readString((record.refs as Record<string, unknown>).approvalId) ? { approvalId: readString((record.refs as Record<string, unknown>).approvalId) } : {}),
         sessionId: readString((record.refs as Record<string, unknown>).sessionId),
+        conversationId: readString((record.refs as Record<string, unknown>).conversationId),
+        turnId: readString((record.refs as Record<string, unknown>).turnId),
+        toolCallId: readString((record.refs as Record<string, unknown>).toolCallId),
         capabilityId: readString((record.refs as Record<string, unknown>).capabilityId),
         decisionReason: readString((record.refs as Record<string, unknown>).decisionReason),
         deadlineAt: readString((record.refs as Record<string, unknown>).deadlineAt),
@@ -874,6 +884,8 @@ function readRounds(value: unknown): BotToolRound[] {
           ? raw.result as Record<string, unknown>
           : null;
         toolCalls.push({ name, input, result,
+          ...(typeof raw.evidenceRef === 'string' && raw.evidenceRef.startsWith('tool-result://')
+            && raw.evidenceRef.length <= 512 ? { evidenceRef: raw.evidenceRef } : {}),
           ...(typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) && raw.startedAtMs >= 0 && raw.startedAtMs <= 8.64e15 ? { startedAtMs: raw.startedAtMs } : {}),
           ...(typeof raw.endedAtMs === 'number' && Number.isFinite(raw.endedAtMs) && raw.endedAtMs >= 0 && raw.endedAtMs <= 8.64e15 ? { endedAtMs: raw.endedAtMs } : {}),
         });

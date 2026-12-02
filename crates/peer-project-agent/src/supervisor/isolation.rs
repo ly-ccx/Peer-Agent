@@ -20,6 +20,12 @@ impl SessionSupervisor {
     }
 
     pub(super) fn check_execution_isolation(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        if !plan["worktreeOperation"].is_null()
+            || plan["worktreeCleanup"]["status"] == "cleaned"
+            || worktree_write_reconciliation_pending(plan)
+        {
+            return Err(ProjectError::code("worktree_reconciliation_required"));
+        }
         let binding = &plan["deliveryBinding"];
         if binding["isolationDiagnostic"].is_object() {
             return Err(ProjectError::code("ISOLATION_BLOCKED"));
@@ -30,6 +36,16 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_state_changed"));
         }
+        if let Some(reason) = self.execution_isolation_issue(plan) {
+            worktree::block_binding(&mut plan["deliveryBinding"], "verify", reason);
+            self.publish_isolation_result(plan)?;
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn execution_isolation_issue(&self, plan: &Value) -> Option<&'static str> {
+        let binding = &plan["deliveryBinding"];
         let is_worktree = binding["executionIsolation"] == "worktree";
         let target_current = plan["originWorkspacePath"]
             .as_str()
@@ -54,7 +70,7 @@ impl SessionSupervisor {
                 || (check_root
                     && (binding["executionRoot"] != plan["targetWorkspacePath"]
                         || !binding["executionRoot"].is_string())));
-        let reason = if target_required && !target_current {
+        if target_required && !target_current {
             Some("target_not_authorized")
         } else if unverified {
             Some("isolation_binding_unverified")
@@ -65,13 +81,7 @@ impl SessionSupervisor {
             Some("worktree_identity_mismatch")
         } else {
             None
-        };
-        if let Some(reason) = reason {
-            worktree::block_binding(&mut plan["deliveryBinding"], "verify", reason);
-            self.publish_isolation_result(plan)?;
-            return Err(ProjectError::code("ISOLATION_BLOCKED"));
         }
-        Ok(())
     }
 
     pub(super) fn open_plan_approval(&self, plan: &Value) -> Result<(), ProjectError> {
@@ -111,7 +121,11 @@ impl SessionSupervisor {
         if diagnostic.is_object() {
             let reason = diagnostic["reasonCode"].clone();
             plan["status"] = json!("paused");
-            plan["delegationOrigin"]["phase"] = json!("blocked");
+            plan["delegationOrigin"]["phase"] = if reason == "execution_resource_waiting" {
+                json!("queued")
+            } else {
+                json!("blocked")
+            };
             plan["runner"]["status"] = json!("blocked");
             plan["runner"]["blockedReason"] = reason;
             if let Some(task) = plan["tasks"]
@@ -160,6 +174,36 @@ impl SessionSupervisor {
             self.open_plan_approval(plan)?;
         }
         Ok(())
+    }
+
+    pub(super) fn retry_resource_waiting_preparation(
+        &self,
+        plan: &mut Value,
+    ) -> Result<(), ProjectError> {
+        let path = plan["originWorkspacePath"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let workspace = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+            .to_owned();
+        let reuse_only = plan["delegationOrigin"]["workerConversationId"].is_string();
+        let authorized = self.workspace_binding_current(workspace, &path);
+        let binding = &mut plan["deliveryBinding"];
+        if authorized && worktree::verify_target(&path, binding) {
+            self.worktrees.prepare_bound(&id, binding, reuse_only);
+            if binding["isolationDiagnostic"]["reasonCode"] == "execution_resource_waiting" {
+                return Ok(());
+            }
+        } else {
+            worktree::block_binding(binding, "verify", "target_not_authorized");
+        }
+        self.publish_isolation_result(plan)?;
+        self.finish_parent_dispatch(plan)
     }
 
     fn retry_isolation_locked(

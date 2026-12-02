@@ -512,7 +512,7 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
 // 5. project.bot.submitInput
 // ---------------------------------------------------------------------------
 
-pub async fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -1151,6 +1151,10 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
         None => return Ok(ok_fail("NOT_FOUND")),
     };
 
+    let direct = ApprovalStore::is_project_turn(&current);
+    if direct && duration == "task" {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
     // Expire past-deadline open/stale approvals before deciding
     let now_str = now_iso();
     let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
@@ -1401,6 +1405,9 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
             if remember_failed {
                 return Ok(ok_fail("IMAGE_AUTHORIZATION_UNAVAILABLE"));
             }
+            if direct && final_row["state"] == "open" {
+                return Ok(json!({ "ok": true, "approval": final_row, "decisionPending": true }));
+            }
             return Ok(json!({ "ok": true, "approval": final_row }));
         }
         // No live waiter: fail closed by marking expired (`permission_unavailable`).
@@ -1416,6 +1423,10 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
             .unwrap_or(current);
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
         return Ok(json!({ "ok": true, "approval": saved }));
+    }
+
+    if direct {
+        return Ok(ok_fail("permission_unavailable"));
     }
 
     // Stale approval decision + session resume

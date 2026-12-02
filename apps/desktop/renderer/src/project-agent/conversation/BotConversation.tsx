@@ -18,10 +18,11 @@ import { BotWorkPanel } from './BotWorkPanel';
 import { BotConversationComposer, type CiteTaskRequest } from './BotConversationComposer';
 import type { SidebarTaskEntry, MatterTarget } from '../state/botNavigationState';
 import { BotMessageList } from './BotMessageList';
+import { DirectToolApprovalCards } from './DirectToolApprovalCards';
 import { ObligationGrantList } from './ObligationGrantCard';
 import { useObligationGrants } from '../state/useObligationGrants';
 import { BotInputDeliveryControl, BotRecoveryControl } from './BotRecoveryControl';
-import { botAvatarDisplayColor } from '../BotAvatar';
+import { resolveCatTheme } from '../botCatParts';
 import { BotInputContext } from './BotInputContext';
 import '../styles/bot-conversation.css';
 import { taskConversationContext, type TaskConversationContext, type TaskConversationRequest } from '../state/taskConversationState';
@@ -39,7 +40,6 @@ export function BotConversation({
   onReplyArrived,
   onReplyPresenceChange,
   onLocateSession,
-  onOpenHistory,
   onOpenAutomations,
   onOpenProviders,
   onOpenManagement,
@@ -57,7 +57,6 @@ export function BotConversation({
   matterPane,
   selectedMatterId,
   onOpenMatter,
-  onOpenLegacy,
   activeTasks = [],
   historyTotal = 0,
   citeRequest = null,
@@ -75,7 +74,6 @@ export function BotConversation({
   readonly onReplyArrived?: (workspaceId: string) => void;
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
-  readonly onOpenHistory: () => void;
   readonly onOpenAutomations: () => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenManagement: (objectiveId?: string) => void;
@@ -93,7 +91,6 @@ export function BotConversation({
   readonly matterPane?: ReactNode;
   readonly selectedMatterId: string | null;
   readonly onOpenMatter: (target: MatterTarget) => void;
-  readonly onOpenLegacy: (sessionId: string) => void;
   readonly activeTasks?: readonly SidebarTaskEntry[];
   readonly historyTotal?: number;
   readonly citeRequest?: CiteTaskRequest | null;
@@ -168,14 +165,13 @@ export function BotConversation({
     <BotInputContext.Provider value={conversation.answer}>
     <BotWorkPanel workspaceId={workspaceId} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
-      selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} onOpenLegacy={onOpenLegacy}
-      obligationGrants={obligations.grants} onOpenHistory={onOpenHistory} onOpenAutomations={onOpenAutomations}
+      selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
+      obligationGrants={obligations.grants} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {
         const context = taskConversationContext(workspaceId, sessionId, conversation.messages, workIndex);
-        const messageId = context?.messageId ?? workIndex.byId.get(sessionId)?.anchorMessageId;
-        if (messageId) onTaskConversation({ messageId, cardId: context?.question?.cardId });
+        if (context?.messageId && context.question) onTaskConversation({ messageId: context.messageId, cardId: context.question.cardId });
         else onLocateSession(sessionId);
       }}
       onOpenGrant={grantId => {
@@ -184,7 +180,7 @@ export function BotConversation({
         grant?.focus({ preventScroll: true });
       }}>
     <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace || matterPane)} style={{
-      '--bot-message-accent': botAvatarDisplayColor(avatar.kind === 'generated' ? avatar.color : generateAvatar(workspaceId).color),
+      '--bot-message-accent': avatar.kind === 'generated' ? resolveCatTheme(avatar.color).accent : generateAvatar(workspaceId).color,
     } as CSSProperties}>
       {replyDetailsId && replyDetailsTarget ? createPortal(<BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
         fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
@@ -218,6 +214,7 @@ export function BotConversation({
         <BotMessageList key={`thread:${workspaceId}`} ready={conversation.status === 'ready'} locateMessage={conversation.locateMessage}
           workspaceId={workspaceId}
           readingIdentity={conversation.readingIdentity}
+          historyRevision={conversation.historyRevision}
           rememberReading={conversation.rememberReading}
           canRememberReading={conversation.canRememberReading}
           detached={conversation.detached}
@@ -236,6 +233,9 @@ export function BotConversation({
           highlightedId={highlightedId}
           highlightRequestId={highlightRequestId}
           focusTaskRequest={taskRequest?.draft ? null : taskRequest}
+          trailing={viewing && !taskWorkspace && !matterPane && profile.agentConversationId ? <div className="bot-direct-approval-lane">
+            <DirectToolApprovalCards workspaceId={workspaceId} conversationId={profile.agentConversationId} i18n={i18n} />
+          </div> : null}
           i18n={i18n}
           onJump={(messageId) => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }}
           onQuote={(messageId, excerpt) => {

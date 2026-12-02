@@ -190,7 +190,7 @@ impl ConversationStore {
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
     > {
-        self.claim_execution(expected, intent, None, cancel)
+        self.claim_execution(expected, intent, None, None, cancel)
     }
     /// Continue only the exact execution observed before an interactive submit.
     /// The original record and stopped state are checked under the write lock.
@@ -204,13 +204,34 @@ impl ConversationStore {
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
     > {
-        self.claim_execution(expected, intent, Some(stopped), cancel)
+        self.claim_execution(expected, intent, Some(stopped), None, cancel)
+    }
+    /// Host-only entry for the Bot's actual conversation or a Matter thread it owns.
+    pub fn claim_project_turn_execution(
+        &self,
+        expected: &HistorySnapshot,
+        intent: &NewConversationExecution<'_>,
+        workspace: &str,
+        bot_conversation: &str,
+        recovery_from: Option<&ConversationExecution>,
+    ) -> Result<
+        (ConversationExecutionToken, ConversationMetadataPublication),
+        ConversationClaimFailure,
+    > {
+        self.claim_execution(
+            expected,
+            intent,
+            recovery_from,
+            Some((workspace, bot_conversation)),
+            None,
+        )
     }
     fn claim_execution(
         &self,
         expected: &HistorySnapshot,
         intent: &NewConversationExecution<'_>,
         stopped: Option<&ConversationExecution>,
+        project: Option<(&str, &str)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<
         (ConversationExecutionToken, ConversationMetadataPublication),
@@ -236,18 +257,42 @@ impl ConversationStore {
                 return Err(StoreError::StreamStateInvalid);
             }
             let mut metadata = records.row.metadata.clone();
-            if metadata
-                .get("role")
-                .is_some_and(|v| !v.is_null() && v != "chat")
-                || metadata
-                    .get("parentConversationId")
-                    .is_some_and(|v| !v.is_null())
-            {
+            let scope_matches = if let Some((workspace, bot)) = project {
+                let role = metadata["role"].as_str();
+                let mode = metadata["mode"].as_str();
+                let bound = match role {
+                    Some("project_agent") => {
+                        // Desktop's compatibility host created the same bound Bot as chat.
+                        id == bot
+                            && metadata["parentConversationId"].is_null()
+                            && matches!(mode, Some("project_agent" | "chat"))
+                    }
+                    Some("matter_thread") => {
+                        metadata["parentConversationId"] == bot && mode == Some("project_agent")
+                    }
+                    _ => false,
+                };
+                bound
+                    && metadata["workspaceId"] == workspace
+                    && intent.engine == "peer-native"
+                    && intent.selected_model.is_none()
+                    && intent.attribution["role"] == metadata["role"]
+                    && intent.attribution["workspaceId"] == workspace
+            } else {
+                (metadata["role"].is_null() || metadata["role"] == "chat")
+                    && metadata["parentConversationId"].is_null()
+                    && (intent.attribution["role"].is_null()
+                        || intent.attribution["role"] == "chat")
+            };
+            if !scope_matches {
                 return Err(StoreError::OutOfScope);
             }
             let current_run = decode(&metadata, id)?;
             if current_run.as_ref().is_some_and(|run| {
-                !run.permits_new_run() || run.identity.stream_id == intent.stream_id
+                let reissuing = project.is_some()
+                    && stopped == Some(run)
+                    && run.owner.host_id != intent.owner.host_id;
+                !run.permits_new_run() || run.identity.stream_id == intent.stream_id && !reissuing
             }) {
                 return Err(StoreError::ExecutionBusy);
             }
@@ -708,8 +753,15 @@ impl ConversationStore {
         let evidence = crate::EvidenceIndexStore::new(
             token.directory.parent().ok_or(StoreError::InvalidInput)?,
         );
-        let (rows, snapshot) =
-            evidence.find_snapshot(&[format!("tool-result://{call_id}")], None)?;
+        let mut refs = vec![format!("tool-result://{call_id}")];
+        if let Some(call) = token.recovery_control.as_ref().and_then(|run| {
+            run.pending_tools
+                .iter()
+                .find(|call| call.tool_call_id == call_id && call.admission.is_some())
+        }) {
+            refs.push(format!("tool-attempt://{call_id}/{}", call.dispatch_id));
+        }
+        let (rows, snapshot) = evidence.find_snapshot(&refs, None)?;
         self.mutate_execution(token, at, None, |run, history| {
             let i = run
                 .pending_tools
@@ -730,6 +782,7 @@ impl ConversationStore {
                 .find(|s| s["type"] == "tool-call" && s["toolCallId"] == call_id)
                 .ok_or(StoreError::ExecutionInvalid)?;
             let result = &segment["result"];
+            let retired_dispatch = peer_protocol::retired_tool_dispatch(result);
             let grant = message["permissionGrants"]
                 .as_array()
                 .into_iter()
@@ -743,6 +796,11 @@ impl ConversationStore {
                 || !["success", "failed", "denied", "cancelled"]
                     .contains(&result["status"].as_str().unwrap_or(""))
                 || result["error"]["code"] == "execution_outcome_unknown"
+                || retired_dispatch.is_some_and(|dispatch| {
+                    dispatch != pending.dispatch_id
+                        || pending.phase != DispatchPhase::Prepared
+                        || message["recoveredPreparedIntent"]["dispatchId"] != pending.dispatch_id
+                })
                 || result["status"] == "success" && grant["granted"] != true
                 || result["status"] == "success" && pending.phase == DispatchPhase::Prepared
                 || result["evidence"]
@@ -806,7 +864,13 @@ impl ConversationStore {
                 return Err(StoreError::ExecutionInvalid);
             }
             if !rows.iter().any(|r| {
-                r["conversationId"] == run.identity.conversation_id
+                r["evidenceRef"].as_str()
+                    == Some(if retired_dispatch.is_some() {
+                        refs.last().unwrap().as_str()
+                    } else {
+                        refs[0].as_str()
+                    })
+                    && r["conversationId"] == run.identity.conversation_id
                     && r["streamId"] == run.identity.stream_id
                     && r["toolCallId"] == call_id
                     && r["capabilityId"] == pending.capability_id
