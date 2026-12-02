@@ -62,6 +62,21 @@ fn redact_text(text: &str) -> String {
     secret.replace_all(&text, REDACTED).into_owned()
 }
 
+pub(super) fn redacted_observation_reply(text: &str) -> String {
+    redact_text(utf16_prefix(text, SCAN_LIMIT).0)
+}
+
+pub(super) fn observation_text(text: &str, bytes: usize) -> String {
+    if text.len() > SCAN_LIMIT {
+        return String::new();
+    }
+    let clean = redact_text(text)
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    super::clip_utf8_bytes(clean.trim(), bytes).to_owned()
+}
+
 fn utf16_prefix(text: &str, limit: usize) -> (&str, usize) {
     let mut units = 0;
     for (offset, ch) in text.char_indices() {

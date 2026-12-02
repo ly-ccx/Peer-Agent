@@ -41,6 +41,9 @@ fn snapshots_file(data_home: &Path, workspace_id: &str) -> Result<PathBuf, Proje
     if !is_valid_workspace_id(workspace_id) {
         return Err(ProjectError::code("invalid_workspace"));
     }
+    if super::is_global_bot(data_home, workspace_id) {
+        return Ok(data_home.join("memory").join("snapshots.jsonl"));
+    }
     Ok(data_home
         .join("projects")
         .join(workspace_id)

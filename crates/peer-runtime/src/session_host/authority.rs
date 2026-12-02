@@ -183,7 +183,7 @@ impl NativeSessionHost {
             | ProviderPermission::UserInput => {
                 return Err(HostError("out_of_scope"));
             }
-            ProviderPermission::FileWrite => "file-write",
+            ProviderPermission::FileWrite | ProviderPermission::ProjectWrite => "file-write",
             ProviderPermission::Shell | ProviderPermission::ShellStop => "shell",
             ProviderPermission::Mcp => "mcp-tool",
             ProviderPermission::External => "other",
@@ -658,7 +658,7 @@ impl NativeSessionHost {
         if admitted && scope.is_none() {
             return Err(HostError("read_scope_invalid"));
         }
-        let prompt = json!({"confirmation":{"kind":"capability-approval","approvalKind":match call.permission{ProviderPermission::Read|ProviderPermission::ConversationGoal|ProviderPermission::ProjectControl|ProviderPermission::WorkingPlan|ProviderPermission::UserInput|ProviderPermission::Mcp|ProviderPermission::ShellStop|ProviderPermission::External=>"other",ProviderPermission::FileWrite=>"file-write",ProviderPermission::Shell=>"shell-exec"}},"riskLevel":call.shell_risk.map(HostShellRisk::as_str)});
+        let prompt = json!({"confirmation":{"kind":"capability-approval","approvalKind":match call.permission{ProviderPermission::Read|ProviderPermission::ConversationGoal|ProviderPermission::ProjectControl|ProviderPermission::WorkingPlan|ProviderPermission::UserInput|ProviderPermission::Mcp|ProviderPermission::ShellStop|ProviderPermission::External=>"other",ProviderPermission::FileWrite|ProviderPermission::ProjectWrite=>"file-write",ProviderPermission::Shell=>"shell-exec"}},"riskLevel":call.shell_risk.map(HostShellRisk::as_str)});
         let Some(decision) = (if admitted {
             Some(json!({"reason":"admitted_read_root"}))
         } else if call.permission == ProviderPermission::ShellStop {

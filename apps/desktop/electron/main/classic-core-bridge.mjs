@@ -210,6 +210,18 @@ export function createClassicCoreBridge({
     }
   }
 
+  let globalPreferencesRevision;
+  let globalPreferencesRead = 0;
+  async function refreshGlobalBotPreferences() {
+    const request = ++globalPreferencesRead;
+    if (!isAvailable()) return;
+    const result = await projectBotGlobalPreferencesGet();
+    if (request !== globalPreferencesRead || !result?.ok || result.revision === globalPreferencesRevision) return;
+    globalPreferencesRevision = result.revision;
+    const { visible, pinned, revision } = result;
+    broadcast?.('project-agent:global-preferences-changed', { visible, pinned, revision });
+  }
+
   function clearProjectBotHostState(reason = 'reset') {
     hostStatusGeneration++;
     pendingBotChanges.clear();
@@ -339,6 +351,11 @@ export function createClassicCoreBridge({
       }
       return;
     }
+    if (method === 'project.bot.globalPreferences.changed') {
+      void refreshGlobalBotPreferences().catch(() => {});
+      return;
+    }
+
     if (method === 'project.bot.changed') {
       const workspaceIds = Array.isArray(params?.workspaceIds)
         ? params.workspaceIds.filter((id) => typeof id === 'string' && id)
@@ -1397,6 +1414,18 @@ export function createClassicCoreBridge({
     return res;
   }
 
+  async function projectBotEnsureGlobal() {
+    return requireClient().request('project.bot.ensureGlobal', {}, { timeoutMs: 60_000 });
+  }
+
+  async function projectBotGlobalPreferencesGet() {
+    return requireClient().request('project.bot.globalPreferences.get', {});
+  }
+
+  async function projectBotGlobalPreferencesUpdate(params) {
+    return requireClient().request('project.bot.globalPreferences.update', params);
+  }
+
   async function projectBotCreate(params = {}) {
     const res = await requireClient().request('project.bot.create', params || {}, { timeoutMs: 60_000 });
     if (res?.ok && res?.workspaceId && projectBotHostActive) {
@@ -1612,6 +1641,10 @@ export function createClassicCoreBridge({
     configureProjectBotHost,
     projectBotHostStatus,
     projectBotCreate,
+    projectBotEnsureGlobal,
+    projectBotGlobalPreferencesGet,
+    projectBotGlobalPreferencesUpdate,
+    refreshGlobalBotPreferences,
     projectBotDelete,
     projectBotRebindFolder,
     projectBotSubmitInput,

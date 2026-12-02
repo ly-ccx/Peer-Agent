@@ -432,10 +432,15 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
     }
 }
 
-pub(crate) fn verify_target(workspace: &Path, binding: &Value) -> bool {
+pub(crate) fn verify_target(home: &Path, workspace: &Path, binding: &Value) -> bool {
     let Ok(root) = workspace.canonicalize() else {
         return false;
     };
+    if crate::global_bot::non_git_sandbox(home, &root) {
+        return binding["effectiveIsolation"] == "none"
+            && binding["executionRoot"].as_str().map(Path::new) == Some(root.as_path())
+            && binding["repoKey"].is_null();
+    }
     if let Some(key) = binding["repoKey"].as_str() {
         let checkout = if key == "." {
             root.clone()
@@ -566,6 +571,13 @@ impl GoalWorktreeAdapter {
         let Ok(root) = workspace.canonicalize() else {
             return reject(binding, "discovery", "workspace_unavailable", &[]);
         };
+        if crate::global_bot::non_git_sandbox(&self.data_home, &root) {
+            return if requires_git || target.is_some() {
+                reject(binding, "discovery", "git_not_repository", &[])
+            } else {
+                in_place_binding(isolation, &root)
+            };
+        }
         let repos = match discover(&root) {
             Ok(repos) => repos,
             Err("target_not_authorized") if target.is_some() => {

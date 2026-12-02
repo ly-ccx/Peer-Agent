@@ -288,7 +288,7 @@ pub fn coordination_log(
     if plans.is_empty() {
         return Err(ProjectError::code(OUT_OF_SCOPE));
     }
-    let memory_scope = peer_protocol::memory::MemoryScopeKey::project(&query.workspace_id)
+    let memory_scope = crate::bot_memory_scope(home, &query.workspace_id)
         .map_err(|_| ProjectError::code(OUT_OF_SCOPE))?;
     let memory_epoch = || {
         peer_store::memory_governance::MemoryGovernance::existing_revocation_epoch(

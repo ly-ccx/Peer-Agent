@@ -121,6 +121,7 @@ export interface BotCapabilityPolicy {
 }
 
 export interface BotProfile {
+  readonly kind?: 'project' | 'global';
   readonly workspaceId: string;
   readonly displayName: string;
   readonly avatar: BotAvatar;
@@ -142,6 +143,71 @@ export interface BotProfile {
   /** Bot-mounted Skills & MCP overrides inherited by all derived child tasks. */
   readonly capabilityPolicy?: BotCapabilityPolicy | null;
   readonly updatedAt?: string;
+}
+
+export function isGlobalBotProfile(profile: Pick<BotProfile, 'kind'> | null | undefined): boolean {
+  return profile?.kind === 'global';
+}
+
+export interface GlobalBotPreferences {
+  readonly visible: boolean;
+  readonly pinned: boolean;
+  readonly revision: string;
+}
+
+export type GlobalBotPreferencesUpdate = { readonly expectedRevision: string } & (
+  | { readonly visible: boolean; readonly pinned?: boolean }
+  | { readonly visible?: boolean; readonly pinned: boolean }
+);
+
+export type GlobalBotErrorCode =
+  | 'BUILTIN_GLOBAL_BOT_PROTECTED'
+  | 'GLOBAL_BOT_IDENTITY_CONFLICT'
+  | 'GLOBAL_BOT_BOOTSTRAP_INCOMPLETE'
+  | 'PROTECTED_PATH'
+  | 'CORRUPT_REGISTRY'
+  | 'CORRUPT_PROFILE'
+  | 'RUNTIME_UNAVAILABLE'
+  | 'POLICY_UNAVAILABLE'
+  | 'POLICY_RESOURCE_LIMIT'
+  | 'STORE_LOCK_BUSY'
+  | 'STORE_LOCK_OWNERSHIP_CHANGED'
+  | 'STORE_COMMIT_UNCERTAIN'
+  | 'BACKGROUND_READ_FAILED'
+  | 'BACKGROUND_VERSION_CHANGED'
+  | 'BACKGROUND_HISTORY_CORRUPT'
+  | 'BACKGROUND_HISTORY_LIMIT'
+  | 'INVALID_INPUT'
+  | 'INVALID_PATH'
+  | 'INVALID_WORKSPACE'
+  | 'INVALID_SETTINGS'
+  | 'SETTINGS_CONFLICT'
+  | 'IO_ERROR'
+  | 'SERIALIZE_ERROR'
+  | 'ARCHIVED'
+  | 'OUT_OF_SCOPE'
+  | 'NOT_FOUND'
+  | 'AVATAR_EXHAUSTED'
+  | 'CANCELLED';
+
+export type GlobalBotRpcFailure = { readonly ok: false; readonly code: GlobalBotErrorCode };
+
+export type GlobalBotPreferencesResult =
+  | ({ readonly ok: true } & GlobalBotPreferences)
+  | GlobalBotRpcFailure;
+
+export type EnsureGlobalBotResult =
+  | { readonly ok: true; readonly workspaceId: string; readonly profile: BotProfile; readonly created: boolean }
+  | GlobalBotRpcFailure;
+
+export interface GlobalBotRpc {
+  readonly 'project.bot.ensureGlobal': { readonly params: Record<string, never>; readonly result: EnsureGlobalBotResult };
+  readonly 'project.bot.globalPreferences.get': { readonly params: Record<string, never>; readonly result: GlobalBotPreferencesResult };
+  readonly 'project.bot.globalPreferences.update': { readonly params: GlobalBotPreferencesUpdate; readonly result: GlobalBotPreferencesResult };
+}
+
+export interface GlobalBotRpcNotifications {
+  readonly 'project.bot.globalPreferences.changed': GlobalBotPreferences;
 }
 
 export interface BotRowState {

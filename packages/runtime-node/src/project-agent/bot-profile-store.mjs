@@ -20,6 +20,7 @@ import {
 import path from 'node:path';
 
 import {
+  isGlobalBotProfile,
   BOT_AVATAR_COLORS,
   BOT_AVATAR_HEADS,
   BOT_AVATAR_NECKS,
@@ -111,6 +112,11 @@ export function createBotProfileStore({
       const profile = prepare(current);
       if (!profile) return null;
       const next = { ...profile };
+      if (current && Object.hasOwn(current, 'kind')) next.kind = current.kind;
+      else delete next.kind;
+      if (isGlobalBotProfile(current) && (next.status !== 'active' || next.managed !== true || next.deletionCleanup)) {
+        throw Error('BUILTIN_GLOBAL_BOT_PROTECTED');
+      }
       // Profile edits outside the native owner use the same file lock and
       // preserve the native policy field from the latest committed document.
       if (current && Object.hasOwn(current, 'memoryEnabled')) {
@@ -152,7 +158,7 @@ export function createBotProfileStore({
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === exceptWorkspaceId || !isBotWorkspaceId(entry.name)) continue;
       const profile = read(entry.name);
-      if (!profile || profile.status === 'archived') continue;
+      if (!profile || isGlobalBotProfile(profile) || profile.status === 'archived') continue;
       const signature = generatedSignature(profile.avatar, entry.name);
       if (signature) occupied.add(signature);
     }
@@ -218,6 +224,9 @@ export function createBotProfileStore({
     if (!profile || !isBotWorkspaceId(profile.workspaceId)) return fail('INVALID_WORKSPACE');
     const current = read(profile.workspaceId);
     if (!current) return fail('NOT_FOUND');
+    if (isGlobalBotProfile(current) && ((profile.status ?? current.status) !== 'active' || profile.managed === false || profile.deletionCleanup)) {
+      return fail('BUILTIN_GLOBAL_BOT_PROTECTED');
+    }
     const next = {
       ...current,
       ...profile,

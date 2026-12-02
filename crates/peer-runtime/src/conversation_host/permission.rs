@@ -15,6 +15,7 @@ pub(super) struct PermissionCall<'a> {
     pub args: &'a Value,
     pub write_scope: Option<&'a Value>,
     pub requires_process_approval: bool,
+    pub requires_once_approval: bool,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -47,7 +48,7 @@ fn risk_label(permission: ProviderPermission, risk: Option<ShellRisk>) -> &'stat
     match permission {
         ProviderPermission::WorkingPlan => "L0_inert",
         ProviderPermission::Read => "L1_local_read",
-        ProviderPermission::FileWrite => "L2_local_write",
+        ProviderPermission::FileWrite | ProviderPermission::ProjectWrite => "L2_local_write",
         ProviderPermission::Shell | ProviderPermission::External => {
             risk.map_or("L3_external_write", ShellRisk::as_str)
         }
@@ -125,6 +126,7 @@ fn evaluate_automation_policy(
         ProviderPermission::UserInput
             | ProviderPermission::ConversationGoal
             | ProviderPermission::ProjectControl
+            | ProviderPermission::ProjectWrite
             | ProviderPermission::WorkingPlan
             | ProviderPermission::ShellStop
     ) {
@@ -290,8 +292,15 @@ impl Host<'_> {
             .or_else(|| operation.write_scope.cloned())
             .unwrap_or_else(|| json!(capability));
         let project_control = permission == ProviderPermission::ProjectControl;
+        let force_approval =
+            operation.requires_process_approval || operation.requires_once_approval;
+        let global_local_read = self.direct_global
+            && level == LocalAccessLevel::AskBeforeLocal
+            && permission == ProviderPermission::Read
+            && !matches!(capability, "local.web.search" | "local.web.fetch");
         let permitted = self.direct_reissue.is_none()
-            && !operation.requires_process_approval
+            && !force_approval
+            && !global_local_read
             && (project_control || automatic(level, permission, risk, inside));
         let automation = self
             .automation_policy
@@ -302,7 +311,11 @@ impl Host<'_> {
             && (permission != ProviderPermission::Read || inside == Some(false))
         {
             (false, "explorer_scope_denied", None, false)
-        } else if project_control && self.surface != ExecutionSurface::DirectTurn {
+        } else if (permission == ProviderPermission::ProjectWrite
+            && (!self.direct_global || self.direct_remote || !operation.requires_once_approval))
+            || ((project_control || permission == ProviderPermission::ProjectWrite)
+                && self.surface != ExecutionSurface::DirectTurn)
+        {
             (false, "out_of_scope", None, false)
         } else if self.direct_remote
             && (!matches!(
@@ -338,7 +351,7 @@ impl Host<'_> {
         } else if let Some(error) = read_path_error {
             (false, error.0, None, false)
         } else if let Some((true, auto_reason)) = automation
-            && !operation.requires_process_approval
+            && !force_approval
         {
             if hook == HookDecision::Allow {
                 (true, auto_reason, None, false)
@@ -369,7 +382,7 @@ impl Host<'_> {
         } else {
             let session_key = (self.surface != ExecutionSurface::DirectTurn
                 && self.worker.is_none()
-                && !operation.requires_process_approval
+                && !force_approval
                 && hook == HookDecision::Allow)
                 .then(|| self.session_op_key(revision, capability, args))
                 .transpose()?;
@@ -378,7 +391,9 @@ impl Host<'_> {
             {
                 (true, "approved_for_tui_session", None, false)
             } else {
-                let reason_hint = if operation.requires_process_approval {
+                let reason_hint = if operation.requires_once_approval {
+                    "Review the canonical folder and initial Bot settings. This request requires approval for this call only."
+                } else if operation.requires_process_approval {
                     "This task command starts a child process without an OS filesystem sandbox. Review the command and its arguments before approving this run."
                 } else if hook == HookDecision::Ask {
                     "Hook policy requires approval before local execution."
@@ -588,6 +603,9 @@ impl Host<'_> {
         } else if direct && time::OffsetDateTime::now_utc() >= expiry {
             decision = LocalPermissionDecision::Timeout;
         }
+        if operation.requires_once_approval && decision == LocalPermissionDecision::ApproveSession {
+            decision = LocalPermissionDecision::Deny;
+        }
         let policy_changed =
             !cancelled && (changed || self.access.snapshot()?.1 != revision || current.is_err());
         let permitted = matches!(
@@ -788,6 +806,7 @@ impl Host<'_> {
                     PermissionCall {
                         write_scope: None,
                         requires_process_approval: false,
+                        requires_once_approval: false,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: "git_query",

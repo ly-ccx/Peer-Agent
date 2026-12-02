@@ -72,6 +72,7 @@ pub enum ProviderPermission {
     Read,
     ConversationGoal,
     ProjectControl,
+    ProjectWrite,
     WorkingPlan,
     UserInput,
     FileWrite,

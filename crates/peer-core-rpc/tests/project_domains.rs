@@ -18,6 +18,7 @@ struct ProjectTestClient {
     reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
     writer: tokio::io::WriteHalf<DuplexStream>,
     next_id: u64,
+    notifications: Vec<Value>,
 }
 
 impl ProjectTestClient {
@@ -43,6 +44,9 @@ impl ProjectTestClient {
             if msg.get("id").and_then(Value::as_u64) == Some(id) && msg.get("method").is_none() {
                 return msg;
             }
+            if msg.get("id").is_none() && msg.get("method").is_some() {
+                self.notifications.push(msg);
+            }
         }
     }
 }
@@ -66,6 +70,7 @@ async fn spawn_server(
         reader: BufReader::new(client_read),
         writer: client_write,
         next_id: 1,
+        notifications: Vec::new(),
     };
     let init = client
         .call(
@@ -2538,6 +2543,85 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
     );
     let shutdown = client.call("core.shutdown", json!({})).await;
     assert_eq!(shutdown["result"]["ok"], true);
+    drop(client);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn global_bot_rpc_bootstrap_prefs_and_lifecycle() {
+    let home = TempDir::new().unwrap();
+    let (mut client, server) = spawn_server(home.path()).await;
+    let before = client
+        .call("project.bot.globalPreferences.get", json!({}))
+        .await;
+    assert_eq!(before["result"]["visible"], true);
+    assert_eq!(before["result"]["pinned"], true);
+    assert!(!home.path().join("settings.json").exists());
+    assert!(!home.path().join("global-workspace").exists());
+
+    let listed = client.call("project.bot.list", json!({})).await;
+    assert_eq!(listed["result"]["items"], json!([]));
+    assert!(!home.path().join("global-workspace").exists());
+    let created = client.call("project.bot.ensureGlobal", json!({})).await;
+    let workspace = created["result"]["workspaceId"].as_str().unwrap();
+    assert_eq!(created["result"]["created"], true);
+    assert_eq!(created["result"]["profile"]["kind"], "global");
+    let again = client.call("project.bot.ensureGlobal", json!({})).await;
+    assert_eq!(again["result"]["workspaceId"], workspace);
+    assert_eq!(again["result"]["created"], false);
+
+    let update = json!({"visible":false,"expectedRevision":before["result"]["revision"]});
+    let applied = client
+        .call("project.bot.globalPreferences.update", update.clone())
+        .await;
+    assert_eq!(applied["result"]["visible"], false);
+    assert_eq!(applied["result"]["pinned"], true);
+    let change = client
+        .notifications
+        .iter()
+        .find(|notice| notice["method"] == "project.bot.globalPreferences.changed")
+        .expect("notification emitted after commit");
+    assert_eq!(change["params"]["revision"], applied["result"]["revision"]);
+    assert_eq!(change["params"]["visible"], false);
+    let stale = client
+        .call("project.bot.globalPreferences.update", update)
+        .await;
+    assert_eq!(stale["result"]["code"], "SETTINGS_CONFLICT");
+
+    for phase in ["prepare", "finalize", "finalize"] {
+        let res = client
+            .call(
+                "project.bot.delete",
+                json!({"workspaceId":workspace,"phase":phase,"confirmManaged":true}),
+            )
+            .await;
+        assert_eq!(res["result"]["code"], "BUILTIN_GLOBAL_BOT_PROTECTED");
+    }
+    let rebind = client
+        .call(
+            "project.bot.rebindFolder",
+            json!({"workspaceId":workspace,"workspacePath":home.path()}),
+        )
+        .await;
+    assert_eq!(rebind["result"]["code"], "BUILTIN_GLOBAL_BOT_PROTECTED");
+    assert!(home.path().join("global-workspace").is_dir());
+    let managed_root = home.path().join("managed");
+    for name in ["Reports", "Reports-2"] {
+        let created = client.call("project.bot.create", json!({
+            "kind":"managed","managedRoot":managed_root,"name":"Reports","startFamiliarize":false
+        })).await;
+        assert_eq!(
+            created["result"]["profile"]["displayName"], name,
+            "{created}"
+        );
+        assert!(
+            !created["result"]["profile"]
+                .as_object()
+                .unwrap()
+                .contains_key("kind")
+        );
+        assert!(managed_root.join(name).is_dir());
+    }
     drop(client);
     server.await.unwrap().unwrap();
 }

@@ -11,6 +11,7 @@
 mod direct_handoff;
 mod direct_projection;
 mod direct_recovery;
+mod global_tools;
 mod history;
 mod provider_checkpoint;
 mod tool_preview;
@@ -19,8 +20,8 @@ use tool_preview::{INPUT_LIMIT, PreviewBudget, RESULT_LIMIT, ToolPreview};
 
 pub use crate::circuit_breaker::CircuitBreaker;
 use crate::{
-    BotProfileStore, CoordinationHub, InteractiveResultStore, MemoryFilter, MemoryStore,
-    ObjectiveStore, ProjectError, ProjectInput, SessionSupervisor, ToolProjectionMode,
+    BotProfile, BotProfileStore, CoordinationHub, InteractiveResultStore, MemoryFilter,
+    MemoryStore, ObjectiveStore, ProjectError, ProjectInput, SessionSupervisor, ToolProjectionMode,
     TurnProjectionSignals, UserAnchorCandidate, atomic_write,
     circuit_breaker::{CircuitAdmit, CircuitBreakerStore},
     context_delta::{SectionFingerprints, SessionContextTracker, read_context},
@@ -253,7 +254,7 @@ pub struct ProjectAgentRunner {
     retry_delays_ms: Mutex<Vec<u64>>,
     projection_mode: Mutex<ToolProjectionMode>,
     activities: Mutex<Activities>,
-    statuses: Mutex<HashMap<String, String>>,
+    statuses: Arc<Mutex<HashMap<String, String>>>,
     activity_listener: Mutex<Option<ActivityListener>>,
     direct_permission_factory: Mutex<Option<DirectPermissionFactory>>,
 }
@@ -299,7 +300,7 @@ impl ProjectAgentRunner {
             retry_delays_ms: Mutex::new(SAME_PROVIDER_RETRY_DELAYS_MS.to_vec()),
             projection_mode: Mutex::new(ToolProjectionMode::from_env()),
             activities: Mutex::new(Activities::default()),
-            statuses: Mutex::new(HashMap::new()),
+            statuses: Arc::new(Mutex::new(HashMap::new())),
             activity_listener: Mutex::new(None),
             direct_permission_factory: Mutex::new(None),
         }
@@ -341,6 +342,11 @@ impl ProjectAgentRunner {
         {
             activities.latest.insert(workspace.to_owned(), conversation);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn supervisor(&self) -> &Arc<SessionSupervisor> {
+        &self.supervisor
     }
 
     pub fn status_for(&self, workspace_id: &str) -> Option<String> {
@@ -1683,7 +1689,11 @@ fn commit_natural_reply(
             },
         );
     }
-    let mut text = parsed.leading_text;
+    let mut text = if state.cross_project_observation {
+        tool_preview::redacted_observation_reply(&parsed.leading_text)
+    } else {
+        parsed.leading_text
+    };
     let mut generated_receipt = false;
     if state.kind == "user" && (parsed.is_pure_quiet || text.is_empty()) {
         let has_work =
@@ -2495,6 +2505,19 @@ impl ProjectAgentRunner {
             Vec::new()
         };
         let profile = BotProfileStore::new(&self.data_home).read(opts.workspace_id);
+        let global = profile.as_ref().is_some_and(BotProfile::is_global);
+        let non_git_global = global
+            && opts
+                .workspace_path
+                .canonicalize()
+                .is_ok_and(|path| crate::global_bot::non_git_sandbox(&self.data_home, &path));
+        if global {
+            crate::global_bot::validate_published(
+                &self.data_home,
+                opts.workspace_id,
+                Some(opts.workspace_path),
+            )?;
+        }
         let capability_policy = profile.as_ref().and_then(|p| p.capability_policy.clone());
         let overrides = capability_policy
             .as_ref()
@@ -2513,9 +2536,20 @@ impl ProjectAgentRunner {
             self.coordination
                 .holds_generation(opts.workspace_id, &host_epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
+                && (!global
+                    || crate::global_bot::validate_published(
+                        &self.data_home,
+                        opts.workspace_id,
+                        Some(opts.workspace_path),
+                    )
+                    .is_ok())
                 && BotProfileStore::new(&self.data_home)
                     .read(opts.workspace_id)
-                    .is_some_and(|profile| profile.capability_policy == capability_policy)
+                    .is_some_and(|profile| {
+                        profile.is_active()
+                            && profile.is_global() == global
+                            && profile.capability_policy == capability_policy
+                    })
         };
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let runtime = NativeConversationRuntime::new(&self.data_home, access)
@@ -3392,6 +3426,7 @@ impl ProjectAgentRunner {
             worker_model_selection: opts.worker_model_selection.clone(),
             reply_committed_id: None,
             post_reply_rejected: false,
+            cross_project_observation: false,
             work_id: work_id.clone(),
             waiting_session_ids: vec![],
             spawned_session_ids: vec![],
@@ -3481,6 +3516,35 @@ impl ProjectAgentRunner {
                 || Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
                 |factory| factory(opts.workspace_id),
             );
+        let remote = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
+        if global
+            && opts.kind == "user"
+            && !opts.user_inputs.is_empty()
+            && opts
+                .user_inputs
+                .iter()
+                .all(|input| matches!(input.surface.as_str(), "desktop" | "tui" | "quick_chat"))
+            && direct_reissue.is_none()
+            && let Some(main_conversation_id) = profile
+                .as_ref()
+                .and_then(|profile| profile.agent_conversation_id.clone())
+            && (main_conversation_id == opts.conversation_id || thread.is_some())
+        {
+            providers.push(Box::new(global_tools::GlobalTools {
+                home: self.data_home.clone(),
+                workspace_id: opts.workspace_id.to_owned(),
+                conversation_id: opts.conversation_id.to_owned(),
+                main_conversation_id,
+                supervisor: Arc::clone(&self.supervisor),
+                statuses: Arc::clone(&self.statuses),
+                coordination: Arc::clone(&self.coordination),
+                epoch: host_epoch.clone(),
+                review_available: permission_port.supports_project_creation_review(),
+            }));
+        }
         let pending_approval = Arc::new(Mutex::new(None));
         let mut permission = direct_recovery::ContinuationPermission {
             port: permission_port,
@@ -3491,10 +3555,6 @@ impl ProjectAgentRunner {
             .flat_map(|provider| provider.manifests())
             .filter_map(|(_, manifest)| manifest["capabilityId"].as_str().map(str::to_owned))
             .collect();
-        let remote = opts
-            .user_inputs
-            .iter()
-            .any(|input| input.surface == "remote");
         let allowlist = |activated: &[String]| {
             let mut capabilities = crate::skill_packs::direct_allowlist(
                 projection_mode,
@@ -3503,6 +3563,14 @@ impl ProjectAgentRunner {
                 &registered_project_tools,
                 memory_is_current(),
             );
+            if non_git_global {
+                capabilities.retain(|id| id != "local.git.query");
+            }
+            for id in &registered_project_tools {
+                if global_tools::CAPABILITIES.contains(&id.as_str()) && !capabilities.contains(id) {
+                    capabilities.push(id.clone());
+                }
+            }
             if remote {
                 capabilities.retain(|id| {
                     !crate::verifier::WORKER_CAPABILITY_CEILING.contains(&id.as_str())
@@ -3555,7 +3623,10 @@ impl ProjectAgentRunner {
             Err(error) if error.0 == "CANCELLED" && cancel.is_cancelled() => None,
             Err(error) => return Err(error.into()),
         };
-        if let Some(executor) = &direct {
+        if let Some(executor) = &mut direct {
+            if global {
+                executor.require_global_local_approval();
+            }
             memory_send.direct_projection =
                 Some((executor.projection_guard()?, capability_policy.clone()));
         }
@@ -3608,6 +3679,7 @@ impl ProjectAgentRunner {
         let mut public_update_chars = 0usize;
         let mut opening = None;
         let mut budget_exhausted = false;
+        let mut observed_projects = false;
 
         // Pre-flight proactive compaction if conversation history is already >= 85% of context window.
         if let Some(window) = model.context_window()
@@ -3763,6 +3835,7 @@ impl ProjectAgentRunner {
                     Err(err)
                         if err.context_overflow_status.is_some()
                             && !compacted_this_turn
+                            && !observed_projects
                             && resumed_from.is_none()
                             && live_messages.len() > 1 =>
                     {
@@ -3994,6 +4067,17 @@ impl ProjectAgentRunner {
             let calls = std::mem::take(&mut model_turn.calls);
             let had_reply_draft = calls.iter().any(|call| call.name == "post_reply");
             for mut call in calls {
+                if observed_projects
+                    && !matches!(
+                        call.name.as_str(),
+                        "list_project_bots" | "inspect_project_bot"
+                    )
+                {
+                    // Keep observation-derived data in the read/reply path.
+                    budget_exhausted = true;
+                    stop_loop = true;
+                    break;
+                }
                 if cancel.is_cancelled() {
                     final_end = if is_preempted() {
                         TurnEndKind::Preempted
@@ -4058,8 +4142,19 @@ impl ProjectAgentRunner {
                 }
                 let started_at = now_iso();
                 let started_ms = parse_iso_ms(&started_at).unwrap_or(0);
-                let tool_summary = activity_tool_summary(&call.name, &call.arguments);
-                let input_preview = ToolPreview::new(&call.arguments);
+                let observation_call = matches!(
+                    call.name.as_str(),
+                    "list_project_bots" | "inspect_project_bot"
+                );
+                let tool_summary = (!observation_call)
+                    .then(|| activity_tool_summary(&call.name, &call.arguments))
+                    .flatten();
+                let preview_args = if observation_call {
+                    Value::Null
+                } else {
+                    call.arguments.clone()
+                };
+                let input_preview = ToolPreview::new(&preview_args);
                 self.record_activity_tool_start(
                     opts.workspace_id,
                     &call_id,
@@ -4247,10 +4342,28 @@ impl ProjectAgentRunner {
                     }
                     Value::Object(output)
                 };
-                memory_send.remember_dispatch_receipt(&call_id, &cap_id, success, &tool_output);
+                let is_project_observation =
+                    matches!(cap_id.as_str(), global_tools::LIST | global_tools::INSPECT);
+                let completed_observation = is_project_observation
+                    && success
+                    && (tool_output["ok"] == true || tool_output["candidates"].is_array());
+                if completed_observation {
+                    observed_projects = true;
+                    provider_checkpoint = None;
+                    if let Ok(mut state) = turn_state.lock() {
+                        state.cross_project_observation = true;
+                    }
+                } else if !is_project_observation {
+                    memory_send.remember_dispatch_receipt(&call_id, &cap_id, success, &tool_output);
+                }
                 let completed_at = now_iso();
                 let ended_ms = parse_iso_ms(&completed_at).unwrap_or(started_ms);
-                let result_preview = ToolPreview::new(&tool_output);
+                let observation_receipt = json!({"kind":"cross_project_observation","ok":tool_output["ok"],"code":tool_output["code"]});
+                let result_preview = ToolPreview::new(if is_project_observation {
+                    &observation_receipt
+                } else {
+                    &tool_output
+                });
                 self.record_activity_tool_finish(
                     opts.workspace_id,
                     &call_id,
@@ -4320,7 +4433,9 @@ impl ProjectAgentRunner {
             }));
 
             if !assistant_tool_calls.is_empty() {
-                memory_send.remember_calls(&assistant_tool_calls);
+                if !observed_projects {
+                    memory_send.remember_calls(&assistant_tool_calls);
+                }
                 let sanitized = neutralize_tool_call_syntax(&strip_literal_tool_call_blocks(
                     &peer_runtime::canonical_history::sanitize_assistant(&model_turn.content),
                 ));
@@ -4383,6 +4498,13 @@ impl ProjectAgentRunner {
                 round = round.saturating_sub(1);
             }
 
+            if observed_projects && !stop_loop {
+                let reading = [
+                    global_tools::LIST.to_owned(),
+                    global_tools::INSPECT.to_owned(),
+                ];
+                tools_json = direct_projection::reproject(direct, model, &reading, &[], &[])?;
+            }
             if opts.kind == "wake" && (total_tool_calls >= max_tool_calls || round == max_rounds) {
                 budget_exhausted = true;
                 break;
@@ -4419,7 +4541,7 @@ impl ProjectAgentRunner {
             && turn_state
                 .lock()
                 .is_ok_and(|s| s.reply_committed_id.is_none() && s.waiting_session_ids.is_empty());
-        let needs_synthesis = (opts.kind == "user" || wake_synthesis)
+        let needs_synthesis = (opts.kind == "user" || wake_synthesis || observed_projects)
             && !cooperative_yield
             && !cancel.is_cancelled()
             && !matches!(
@@ -4603,6 +4725,15 @@ impl ProjectAgentRunner {
 
         drop(direct);
 
+        if observed_projects {
+            // Keep the committed user reply, but clear derived process text
+            // and all run continuation material before any durable write.
+            rounds_record
+                .iter_mut()
+                .for_each(|round| round["text"] = Value::Null);
+            public_updates.clear();
+            opening = None;
+        }
         let live_partial = self
             .activity_for(opts.workspace_id)
             .map(|a| a.reply_text.trim().to_owned())
@@ -4780,7 +4911,7 @@ impl ProjectAgentRunner {
 
         // Persist durable hidden agent_turn process record for diagnostics and replay.
         let finished_at = now_iso();
-        if matches!(final_end, TurnEndKind::UserStopped) {
+        if matches!(final_end, TurnEndKind::UserStopped) && !observed_projects {
             let raw_partial = if !live_partial.is_empty() {
                 live_partial
             } else {
@@ -5021,6 +5152,7 @@ impl ProjectAgentRunner {
         }
 
         if thread.is_none()
+            && !observed_projects
             && !matches!(
                 final_end,
                 TurnEndKind::Failed { .. }

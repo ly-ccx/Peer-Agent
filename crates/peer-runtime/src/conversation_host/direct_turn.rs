@@ -291,6 +291,7 @@ impl NativeConversationRuntime {
                 direct_writes_closed: false,
                 direct_reissue: recovery.take(),
                 direct_remote: false,
+                direct_global: false,
             },
         })
     }
@@ -299,6 +300,10 @@ impl NativeConversationRuntime {
 impl DirectTurnToolExecutor<'_> {
     pub fn projection(&self) -> &RuntimeProjection {
         &self.host.projection
+    }
+
+    pub fn require_global_local_approval(&mut self) {
+        self.host.direct_global = true;
     }
 
     pub fn restrict_remote(&mut self) {

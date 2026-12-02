@@ -116,6 +116,10 @@ pub(in crate::terminal) fn load_preferences(home: &Path) -> TerminalPreferences 
 
 fn update_settings_key(home: &Path, key: &str, value: Value) -> io::Result<()> {
     let path = settings_path(home);
+    fs::create_dir_all(home)?;
+    let lock =
+        peer_store::DirectoryLock::acquire(&path, std::time::Duration::from_millis(750), None)
+            .map_err(io::Error::other)?;
     let mut map = match fs::read_to_string(&path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Object(obj)) => obj,
@@ -131,13 +135,13 @@ fn update_settings_key(home: &Path, key: &str, value: Value) -> io::Result<()> {
     };
 
     map.insert(key.to_owned(), value);
-    fs::create_dir_all(home)?;
     let encoded = serde_json::to_string_pretty(&Value::Object(map)).map_err(io::Error::other)?;
     let tmp = tempfile::Builder::new()
         .prefix(".settings-")
         .suffix(".tmp")
         .tempfile_in(home)?;
     fs::write(tmp.path(), format!("{encoded}\n"))?;
+    lock.check_owned().map_err(io::Error::other)?;
     tmp.persist(&path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -173,6 +177,92 @@ pub(in crate::terminal) fn save_local_access_level(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn theme_locale_memory_and_global_bot_preferences_share_the_settings_lock() {
+        use peer_project_agent::{
+            GlobalBotPreferencesPatch, NativeProjectHost, global_bot_preferences,
+            memory::policy::{PolicyPatch, PolicyRevisions},
+            update_global_bot_preferences,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let folder = dir.path().join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let host = NativeProjectHost::new(&home, "test", None).unwrap();
+        let (entry, _) = host.bind_workspace(&folder, None).unwrap();
+        fs::write(home.join("settings.json"), r#"{"future":{"value":3}}"#).unwrap();
+        let before = host.memory_policy(&entry.workspace_id);
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let theme = scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..10 {
+                    save_theme_mode(&home, ThemeMode::Light).unwrap();
+                    save_locale(&home, TuiLocale::EnUs).unwrap();
+                }
+            });
+            let prefs = scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..30 {
+                    let prefs = global_bot_preferences(&home).unwrap();
+                    match update_global_bot_preferences(
+                        &home,
+                        GlobalBotPreferencesPatch {
+                            visible: Some(false),
+                            pinned: Some(false),
+                            expected_revision: prefs.revision,
+                        },
+                    ) {
+                        Ok(_) => return,
+                        Err(error) if error.code == "SETTINGS_CONFLICT" => continue,
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+                panic!("preference CAS did not settle");
+            });
+            let memory = scope.spawn(|| {
+                barrier.wait();
+                let mut revision = before.settings_revision;
+                for _ in 0..30 {
+                    let result = host.apply_memory_policy(
+                        &entry.workspace_id,
+                        &PolicyPatch {
+                            global_enabled: Some(false),
+                            ..Default::default()
+                        },
+                        &PolicyRevisions {
+                            settings_revision: Some(revision),
+                            profile_revision: None,
+                        },
+                    );
+                    if result.ok {
+                        return;
+                    }
+                    assert_eq!(
+                        result.settings_commit,
+                        peer_project_agent::memory::policy::CommitStatus::Conflict
+                    );
+                    revision = result.settings_revision;
+                }
+                panic!("memory CAS did not settle");
+            });
+            theme.join().unwrap();
+            prefs.join().unwrap();
+            memory.join().unwrap();
+        });
+        let settings: Value =
+            serde_json::from_slice(&fs::read(home.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["themeMode"], "light");
+        assert_eq!(settings["language"], "en-US");
+        assert_eq!(settings["memory"]["enabled"], false);
+        assert_eq!(
+            settings["globalBot"],
+            json!({"visible":false,"pinned":false})
+        );
+        assert_eq!(settings["future"]["value"], 3);
+    }
 
     #[test]
     fn settings_roundtrip_preserves_unrelated_keys_and_refuses_corrupt_file() {

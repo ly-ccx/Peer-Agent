@@ -1,3 +1,5 @@
+export { isGlobalBotProfile } from './project.ts';
+export type { EnsureGlobalBotResult, GlobalBotErrorCode, GlobalBotPreferences, GlobalBotPreferencesResult, GlobalBotPreferencesUpdate, GlobalBotRpc, GlobalBotRpcFailure, GlobalBotRpcNotifications } from './project.ts';
 export type { BotDirectAction, BotDirectStep } from './bot-direct-step.ts';
 export { WORK_HOOK_SEMANTIC_FLOOR, nativeWorkHasHookFacts } from './work-hook.ts';
 export type { AttentionCard, BotDecisionSnapshot, BotAttentionItem, BotAttentionRequest, BotAttentionResult } from './attention.ts';

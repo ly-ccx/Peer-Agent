@@ -192,12 +192,21 @@ impl BotCapabilityPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotKind {
+    Project,
+    Global,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfile {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BotKind>,
     pub display_name: String,
     pub avatar: BotAvatar,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +258,10 @@ fn default_status() -> String {
 }
 
 impl BotProfile {
+    pub fn is_global(&self) -> bool {
+        self.kind == Some(BotKind::Global)
+    }
+
     pub fn is_active(&self) -> bool {
         self.status == "active"
     }
@@ -372,20 +385,32 @@ impl BotProfileStore {
     }
 
     pub fn read(&self, workspace_id: &str) -> Option<BotProfile> {
+        self.read_strict(workspace_id).ok().flatten()
+    }
+
+    pub(crate) fn read_strict(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<BotProfile>, ProjectError> {
         if !is_valid_workspace_id(workspace_id) {
-            return None;
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
         let target = self.profile_file(workspace_id);
-        let meta = fs::metadata(&target).ok()?;
+        let corrupt = || ProjectError::code("CORRUPT_PROFILE");
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(corrupt()),
+        };
         if !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
-            return None;
+            return Err(corrupt());
         }
-        let raw = fs::read_to_string(&target).ok()?;
-        let parsed: BotProfile = serde_json::from_str(&raw).ok()?;
+        let raw = fs::read(&target).map_err(|_| corrupt())?;
+        let parsed: BotProfile = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
         if parsed.workspace_id != workspace_id || parsed.display_name.is_empty() {
-            return None;
+            return Err(corrupt());
         }
-        Some(parsed)
+        Ok(Some(parsed))
     }
 
     fn occupied_avatars(&self, except_workspace_id: &str) -> HashSet<String> {
@@ -395,6 +420,7 @@ impl BotProfileStore {
                 continue;
             }
             if let Some(profile) = self.read(&id)
+                && !profile.is_global()
                 && profile.status != "archived"
                 && let Some(sig) = generated_signature(&profile.avatar, &id)
             {
@@ -402,6 +428,17 @@ impl BotProfileStore {
             }
         }
         occupied
+    }
+
+    pub(crate) fn propose_project_avatar(&self) -> Result<BotAvatar, ProjectError> {
+        self.choose_generated_avatar(&uuid::Uuid::new_v4().to_string(), "")
+            .map(|(avatar, _)| avatar)
+            .ok_or_else(|| ProjectError::code("AVATAR_EXHAUSTED"))
+    }
+
+    pub(crate) fn proposed_avatar_available(&self, avatar: &BotAvatar) -> bool {
+        generated_signature(avatar, "")
+            .is_some_and(|signature| !self.occupied_avatars("").contains(&signature))
     }
 
     fn choose_generated_avatar(
@@ -454,18 +491,42 @@ impl BotProfileStore {
             .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let _lock =
             peer_store::DirectoryLock::acquire(&path, std::time::Duration::from_millis(750), None)?;
-        Self::write_locked(&path, profile)
+        Self::write_locked(&path, profile, &_lock, false)
     }
 
-    fn write_locked(path: &Path, profile: &BotProfile) -> Result<BotProfile, ProjectError> {
+    fn write_locked(
+        path: &Path,
+        profile: &BotProfile,
+        lock: &peer_store::DirectoryLock,
+        bootstrap: bool,
+    ) -> Result<BotProfile, ProjectError> {
         let mut document = serde_json::to_value(profile)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
+        if !bootstrap {
+            document
+                .as_object_mut()
+                .expect("serialized profile object")
+                .remove("kind");
+        }
         // Ordinary profile mutations must not roll back a newer policy update.
         match fs::read(path) {
             Ok(bytes) => {
                 let stored: Map<String, Value> = serde_json::from_slice(&bytes)
                     .map_err(|_| ProjectError::code("invalid_memory_profile"))?;
                 let target = document.as_object_mut().expect("serialized profile object");
+                if !bootstrap {
+                    target.remove("kind");
+                    if let Some(kind) = stored.get("kind") {
+                        target.insert("kind".into(), kind.clone());
+                    }
+                    if stored.get("kind").and_then(Value::as_str) == Some("global")
+                        && (profile.status != "active"
+                            || !profile.managed
+                            || profile.deletion_cleanup.is_some())
+                    {
+                        return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
+                    }
+                }
                 target.remove("memoryEnabled");
                 if let Some(flag) = stored.get("memoryEnabled") {
                     if !flag.is_boolean() {
@@ -480,7 +541,7 @@ impl BotProfileStore {
         let mut body = serde_json::to_string_pretty(&document)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         body.push('\n');
-        atomic_write(path, body.as_bytes())?;
+        crate::atomic_write_guarded(path, body.as_bytes(), || Ok(lock.check_owned()?))?;
         serde_json::from_value(document).map_err(|_| ProjectError::code("invalid_memory_profile"))
     }
 
@@ -497,19 +558,33 @@ impl BotProfileStore {
         if conv.is_empty() {
             return Err(ProjectError::code("CONVERSATION_REQUIRED"));
         }
-        if let Some(existing) = self.read(input.workspace_id) {
+        let path = self.profile_file(input.workspace_id);
+        let lock = self.lock_profile(input.workspace_id, false)?;
+        if let Some(existing) = self.read_strict(input.workspace_id)? {
             return Ok((existing, false));
         }
         let (avatar, avatar_salt) = self
             .choose_generated_avatar(input.workspace_id, input.avatar_salt)
             .ok_or_else(|| ProjectError::code("AVATAR_EXHAUSTED"))?;
+        let profile = Self::initial_profile(input, name, conv, avatar, Some(avatar_salt));
+        Ok((Self::write_locked(&path, &profile, &lock, false)?, true))
+    }
+
+    fn initial_profile(
+        input: &CreateBotProfile<'_>,
+        name: String,
+        conv: &str,
+        avatar: BotAvatar,
+        avatar_salt: Option<String>,
+    ) -> BotProfile {
         let at = now_iso();
-        let profile = BotProfile {
+        BotProfile {
             schema_version: 1,
             workspace_id: input.workspace_id.to_owned(),
+            kind: None,
             display_name: name,
             avatar,
-            avatar_salt: Some(avatar_salt),
+            avatar_salt,
             managed: input.managed,
             agent_conversation_id: Some(conv.to_owned()),
             proactivity: Some("inherit".to_owned()),
@@ -528,8 +603,80 @@ impl BotProfileStore {
             created_at: Some(at.clone()),
             updated_at: Some(at),
             extra: Map::new(),
+        }
+    }
+
+    fn lock_profile(
+        &self,
+        workspace: &str,
+        recoverable: bool,
+    ) -> Result<peer_store::DirectoryLock, ProjectError> {
+        fs::create_dir_all(self.project_dir(workspace))
+            .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+        let path = self.profile_file(workspace);
+        let timeout = std::time::Duration::from_secs(3);
+        if recoverable {
+            Ok(peer_store::DirectoryLock::acquire_recoverable(
+                &path, timeout, None,
+            )?)
+        } else {
+            Ok(peer_store::DirectoryLock::acquire(&path, timeout, None)?)
+        }
+    }
+
+    pub(crate) fn bootstrap_global(
+        &self,
+        input: &CreateBotProfile<'_>,
+    ) -> Result<BotProfile, ProjectError> {
+        let lock = self.lock_profile(input.workspace_id, true)?;
+        let current = self.read_strict(input.workspace_id)?;
+        let mut profile = match current {
+            Some(profile) if profile.is_active() && profile.deletion_cleanup.is_none() => profile,
+            Some(_) => return Err(ProjectError::code("ARCHIVED")),
+            None => Self::initial_profile(
+                input,
+                "Peer".to_owned(),
+                input.agent_conversation_id,
+                BotAvatar::Generated {
+                    shape: "star".to_owned(),
+                    color: "#6474e5".to_owned(),
+                    variant: Some(0),
+                    head: Some("none".to_owned()),
+                    neck: Some("moon".to_owned()),
+                    backdrop: Some(true),
+                },
+                None,
+            ),
         };
-        Ok((self.write(&profile)?, true))
+        if profile
+            .agent_conversation_id
+            .as_deref()
+            .is_some_and(|id| id != input.agent_conversation_id)
+        {
+            return Err(ProjectError::code("GLOBAL_BOT_IDENTITY_CONFLICT"));
+        }
+        let unchanged = profile.is_global()
+            && profile.managed
+            && profile.agent_conversation_id.is_some()
+            && profile
+                .familiarize
+                .as_ref()
+                .is_some_and(|state| state["kind"] == "skipped")
+            && profile.readme_offer.is_none();
+        if unchanged {
+            return Ok(profile);
+        }
+        profile.kind = Some(BotKind::Global);
+        profile.managed = true;
+        profile.agent_conversation_id = Some(input.agent_conversation_id.to_owned());
+        profile.familiarize = Some(serde_json::json!({ "kind": "skipped" }));
+        profile.readme_offer = None;
+        Self::write_locked(
+            &self.profile_file(input.workspace_id),
+            &profile,
+            &lock,
+            true,
+        )
     }
 
     /// Persist updates to an existing bot profile, preserving immutable `createdAt`.
@@ -572,6 +719,9 @@ impl BotProfileStore {
         let mut profile = self
             .read(workspace_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if profile.is_global() {
+            return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
+        }
         profile.status = "archived".to_owned();
         self.save(profile)
     }
@@ -783,7 +933,7 @@ impl BotProfileStore {
         }
         current.display_name = name;
         current.updated_at = Some(now_iso());
-        Self::write_locked(&path, &current)
+        Self::write_locked(&path, &current, &_lock, false)
     }
 
     pub fn install_avatar(
@@ -969,6 +1119,51 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn ordinary_profile_fixture_is_byte_stable_across_kind_aware_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotProfileStore::new(dir.path());
+        let workspace = "a28421b8-08eb-4d5b-8301-9a782ad86787";
+        let profile_path = store.profile_file(workspace);
+        let original = concat!(
+            "{\n",
+            "  \"schemaVersion\": 1,\n",
+            "  \"workspaceId\": \"a28421b8-08eb-4d5b-8301-9a782ad86787\",\n",
+            "  \"displayName\": \"Ordinary\",\n",
+            "  \"avatar\": {\n",
+            "    \"kind\": \"generated\",\n",
+            "    \"shape\": \"star\",\n",
+            "    \"color\": \"#6474e5\"\n",
+            "  },\n",
+            "  \"managed\": false,\n",
+            "  \"agentConversationId\": \"ordinary-chat\",\n",
+            "  \"autoHandoffOnPolicyAccept\": false,\n",
+            "  \"status\": \"active\",\n",
+            "  \"futureField\": [\n",
+            "    42\n",
+            "  ]\n",
+            "}\n",
+        );
+        crate::atomic_write(&profile_path, original.as_bytes()).unwrap();
+        let (profile, created) = store
+            .create(&CreateBotProfile {
+                workspace_id: workspace,
+                display_name: "ignored",
+                managed: false,
+                agent_conversation_id: "ignored",
+                avatar_salt: "",
+            })
+            .unwrap();
+        assert!(!created && !profile.is_global());
+        assert_eq!(profile.kind, None);
+        assert_eq!(profile.extra["futureField"], serde_json::json!([42]));
+        assert_eq!(std::fs::read(&profile_path).unwrap(), original.as_bytes());
+        let mut encoded =
+            serde_json::to_string_pretty(&serde_json::to_value(profile).unwrap()).unwrap();
+        encoded.push('\n');
+        assert_eq!(encoded.as_bytes(), original.as_bytes());
+    }
 
     #[test]
     fn avatar_hash_and_profile_roundtrip_match_protocol() {

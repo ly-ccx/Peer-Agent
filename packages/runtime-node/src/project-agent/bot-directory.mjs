@@ -336,7 +336,7 @@ export function createBotDirectory({
         page.push({ id: card.cardId, role: 'assistant', kind: 'system_card', content: '', cards: [card] });
       }
     }
-    const familiarizeOffer = !processFor && (before == null || before === '') && !profile.familiarize
+    const familiarizeOffer = !processFor && (before == null || before === '') && profile.kind !== 'global' && !profile.familiarize
       ? FAMILIARIZE_OFFER
       : null;
     return {
@@ -421,7 +421,7 @@ export function createBotDirectory({
       if (typeof readInteractionPage !== 'function') return readConversation(workspaceId, { limit, before, latest: true, presentationOnly: true });
       const page = await readInteractionPage(profile.agentConversationId, { limit, ...(before ? { before } : {}) });
       return page ? { ok: true, messages: page.messages, nextCursor: page.nextCursor, sourceVersion: page.sourceVersion,
-        ...(!before && !profile.familiarize ? { familiarizeOffer: FAMILIARIZE_OFFER } : {}) } : fail('NOT_FOUND');
+        ...(!before && profile.kind !== 'global' && !profile.familiarize ? { familiarizeOffer: FAMILIARIZE_OFFER } : {}) } : fail('NOT_FOUND');
     },
     listSessions: (workspaceId) => sessionsOf(workspaceId),
     getSession: (sessionId) => getSession(sessionId),

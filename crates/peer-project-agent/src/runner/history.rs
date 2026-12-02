@@ -32,7 +32,8 @@ fn anchored(message: &Value, key: &str, anchors: &[String]) -> bool {
 }
 
 pub(super) fn model_row(message: &Value) -> bool {
-    compaction_marker(message).is_none()
+    message["meta"]["crossProjectObservation"] != true
+        && compaction_marker(message).is_none()
         && !matches!(message["kind"].as_str(), Some("agent_turn" | "system_card"))
         && matches!(message["role"].as_str(), Some("user" | "assistant"))
         && (!message["content"].as_str().unwrap_or("").trim().is_empty()
@@ -114,6 +115,9 @@ impl TurnHistory {
             .strip_prefix("input-")
             .is_some_and(|id| deferred.contains(id));
         self.quoted_messages.observe(&row, || {
+            if row["meta"]["crossProjectObservation"] == true {
+                return false;
+            }
             !is_deferred && !anchors.iter().any(|anchor| anchor == id)
         });
         if kind == "user_input" && is_deferred {

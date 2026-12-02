@@ -1180,6 +1180,7 @@ impl<'a> BotShellState<'a> {
                     Ok(res) => {
                         self.screen = BotScreen::Conversation;
                         match res.kind {
+                            FamiliarizeKind::Skipped => (),
                             FamiliarizeKind::Research { .. } => {
                                 self.notice = Some(
                                     if res.reused {

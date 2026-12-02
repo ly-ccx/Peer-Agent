@@ -386,5 +386,5 @@ impl DirectoryGuard {
     }
 }
 
-mod memory;
+pub(crate) mod memory;
 pub(crate) use memory::{MemoryDirectory, MemoryFile, MemoryFileKey};

@@ -224,6 +224,9 @@ impl<'a> Inventory<'a> {
             ));
         }
         for project in projects {
+            if crate::memory::is_global_bot(root, &project.workspace_id) {
+                continue;
+            }
             let scope = MemoryScopeKey::project(&project.workspace_id).map_err(governance_error)?;
             let bound = Some(PathBuf::from(project.real_path));
             let profile = checked_path(

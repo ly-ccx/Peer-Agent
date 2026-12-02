@@ -12,6 +12,11 @@ use crate::{
 use peer_store::{ConversationStore, ResourceReservation};
 use std::{future::Future, pin::Pin, time::Duration};
 pub trait PermissionInput {
+    /// The host can present a typed, local, one-time project creation review.
+    fn supports_project_creation_review(&self) -> bool {
+        false
+    }
+
     fn decide<'a>(
         &'a mut self,
         prompt: Value,

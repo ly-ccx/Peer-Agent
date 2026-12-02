@@ -450,6 +450,21 @@ pub(crate) fn unknown_scope(root: &Path, workspace: &str) -> EffectiveMemoryPoli
     closed(root, workspace, "invalid_memory_scope")
 }
 
+pub(crate) fn inspect_memory_policy(root: &Path, workspace: &str) -> EffectiveMemoryPolicy {
+    let settings = Document::read(root, "settings.json");
+    let profile = Document::read(root, &profile_name(workspace));
+    let global = settings_switches(&settings);
+    let project = project_switch(&profile, workspace);
+    combine(
+        workspace,
+        settings.revision,
+        profile.revision,
+        global,
+        project,
+        memory_root_status(root),
+    )
+}
+
 pub fn effective_memory_policy(root: &Path, workspace: &str) -> EffectiveMemoryPolicy {
     match PolicyGate::open(root, workspace) {
         Ok((_, policy)) => policy,

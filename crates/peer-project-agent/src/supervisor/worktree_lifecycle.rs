@@ -80,7 +80,7 @@ impl SessionSupervisor {
             .as_str()
             .map_or(repo.as_path(), Path::new);
         if !self.workspace_binding_current(workspace_id, origin)
-            || !worktree::verify_target(origin, binding)
+            || !worktree::verify_target(&self.data_home, origin, binding)
             || (require_tree && !worktree::verify_binding(binding))
         {
             return Err(ProjectError::code("ISOLATION_BLOCKED"));
@@ -174,7 +174,7 @@ impl SessionSupervisor {
         let workspace_id = origin["workspaceId"].as_str().ok_or_else(blocked)?;
         if root.canonicalize().as_deref().ok() != Some(root)
             || !self.workspace_binding_current(workspace_id, workspace)
-            || !worktree::verify_target(workspace, binding)
+            || !worktree::verify_target(&self.data_home, workspace, binding)
         {
             return Err(blocked());
         }
@@ -595,7 +595,7 @@ impl SessionSupervisor {
             let path = Path::new(path);
             let mut binding = binding.clone();
             if self.workspace_binding_current(workspace_id, path)
-                && worktree::verify_target(path, &binding)
+                && worktree::verify_target(&self.data_home, path, &binding)
             {
                 self.worktrees.prepare_bound(id, &mut binding, true);
             } else {

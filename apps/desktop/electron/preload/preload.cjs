@@ -281,6 +281,14 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadAccessPolicy: (params) => ipcRenderer.invoke('project-agent:read-access-policy', params),
   projectAgentUpdateAccessPolicy: (params) => ipcRenderer.invoke('project-agent:update-access-policy', params),
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
+  projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
+  projectAgentGlobalPreferencesGet: () => ipcRenderer.invoke('project-agent:global-preferences-get'),
+  projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
+  onProjectAgentGlobalPreferencesChanged: (callback) => {
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on('project-agent:global-preferences-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:global-preferences-changed', listener);
+  },
   projectAgentCreate: (params) => ipcRenderer.invoke('project-agent:create', params),
   projectAgentUpdateProfile: (params) => ipcRenderer.invoke('project-agent:update-profile', params),
   projectAgentRebindFolder: (params) => ipcRenderer.invoke('project-agent:rebind-folder', params),

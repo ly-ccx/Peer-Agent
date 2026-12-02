@@ -154,7 +154,11 @@ export function registerDesktopProjectAgent({
     classicCoreBridge?.isProjectBotHostOwnedOrPending?.() === true
     || classicCoreBridge?.isProjectBotHostActive?.() === true
   );
-  const ownsProject = workspaceId => runtimeEnabled() && !rustBotHostOwned() && profileStore.read(workspaceId)?.status === 'active' && holdsLease(workspaceId) === true;
+  function isStockProject(workspaceId) {
+    const profile = profileStore.read(workspaceId);
+    return profile?.status === 'active' && profile.kind !== 'global';
+  }
+  const ownsProject = workspaceId => runtimeEnabled() && !rustBotHostOwned() && isStockProject(workspaceId) && holdsLease(workspaceId) === true;
   const executionScheduler = agentTurnExecutor?.executionScheduler ?? goalRunner?.executionScheduler ?? createExecutionScheduler();
   executionScheduler.configure({ rootDir: runtimeRoot, getConcurrency: () => readRuntimePolicy()?.projectAgent?.concurrency, isWorkspaceReady: workspaceId => host?.isReady(workspaceId) === true,
     isPlanRecoveryHeld: plan => host?.sessionHeld(plan?.delegationOrigin?.workspaceId, plan?.delegationOrigin?.sessionId) === true });
@@ -231,6 +235,9 @@ export function registerDesktopProjectAgent({
       const watcher = watch(directory, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
         if (directory === dataHome) modelDirectory.invalidate();
+        if (directory === dataHome && filename === 'settings.json') {
+          void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
+        }
         const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
         if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
       });
@@ -446,14 +453,14 @@ export function registerDesktopProjectAgent({
     rootDir: runtimeRoot,
     readLeaseEpoch,
     holdsLease: ownsProject,
-    acquireLease: workspaceId => { if (runtimeEnabled() && !rustBotHostOwned() && profileStore.read(workspaceId)?.status === 'active') return acquireLease?.(workspaceId); },
+    acquireLease: workspaceId => { if (runtimeEnabled() && !rustBotHostOwned() && isStockProject(workspaceId)) return acquireLease?.(workspaceId); },
     readMessages: readCanonicalMessages,
     readInputFacts: inputFacts || readCanonicalMessages,
     restoreQueue: workspaceId => { interactive.recoverWorkspace(workspaceId); applyStartupApprovalRecovery({approvalStore, goalPlanStore, canRecover: row => row.workspaceId === workspaceId}); return supervisor.recoverQueue(workspaceId); },
     recoverTasks: workspaceId => goalRunner?.recoverContextCheckpoints?.({ workspaceId, deferPump: true }),
     restoreWatches:objectiveWatches.restore,stopWatches:objectiveWatches.stopWorkspace,
     activateSessions: workspaceId => supervisor.resumeRecovered(workspaceId),
-    listWorkspaceIds: () => (rustBotHostOwned() ? [] : directory.workspaceIds()),
+    listWorkspaceIds: () => (rustBotHostOwned() ? [] : directory.workspaceIds().filter(isStockProject)),
     readOwnedWorkspaceIds: ids => (runtimeEnabled() && !rustBotHostOwned()) ? ids.filter(id => holdsLease(id) === true) : [],
     resolveConversationId,
     hasMessage,
@@ -696,6 +703,10 @@ export function registerDesktopProjectAgent({
         }],
         activeWorkspace: folder,
       });
+    },
+    readManagedRoot: () => {
+      const root = getSettings()?.projectAgent?.managedRoot;
+      return typeof root === 'string' && root.trim() ? path.resolve(root.trim()) : null;
     },
     createManaged: (name) => createManagedFolder({
       name,

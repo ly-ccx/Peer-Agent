@@ -72,52 +72,54 @@ pub(crate) fn managed_prompt_indexes(
     let Ok(governance) = open_memory_governance(home) else {
         return Vec::new();
     };
-    let Ok(project) = MemoryScopeKey::project(workspace) else {
+    let Ok(scope) = crate::bot_memory_scope(home, workspace) else {
         return Vec::new();
     };
-    [
-        (project, Some(workspace_path)),
-        (MemoryScopeKey::global(), None),
-    ]
-    .into_iter()
-    .filter_map(|(scope, path)| {
-        let source = MemoryMarkdown::open(home, scope, path, &governance).ok()?;
-        let index = source.admit("MEMORY.md", None, now_ms).ok()?;
-        let mut refs = Vec::new();
-        let text = index
-            .body()
-            .lines()
-            .take(80)
-            .filter(|line| {
-                let Some((_, link)) = line.split_once("](topics/") else {
-                    return true;
-                };
-                let Some((filename, _)) = link.split_once(')') else {
-                    return false;
-                };
-                if refs.len() >= 20 {
-                    return false;
-                }
-                match source.admit(filename, None, now_ms) {
-                    Ok(document) => {
-                        refs.push(document.reference);
-                        true
+    let mut scopes = Vec::new();
+    if scope != MemoryScopeKey::global() {
+        scopes.push((scope, Some(workspace_path)));
+    }
+    scopes.push((MemoryScopeKey::global(), None));
+    scopes
+        .into_iter()
+        .filter_map(|(scope, path)| {
+            let source = MemoryMarkdown::open(home, scope, path, &governance).ok()?;
+            let index = source.admit("MEMORY.md", None, now_ms).ok()?;
+            let mut refs = Vec::new();
+            let text = index
+                .body()
+                .lines()
+                .take(80)
+                .filter(|line| {
+                    let Some((_, link)) = line.split_once("](topics/") else {
+                        return true;
+                    };
+                    let Some((filename, _)) = link.split_once(')') else {
+                        return false;
+                    };
+                    if refs.len() >= 20 {
+                        return false;
                     }
-                    Err(_) => false,
-                }
+                    match source.admit(filename, None, now_ms) {
+                        Ok(document) => {
+                            refs.push(document.reference);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .chars()
+                .take(4000)
+                .collect();
+            refs.push(index.reference.clone());
+            Some(ManagedPromptIndex {
+                index: (index.reference, text),
+                refs,
             })
-            .collect::<Vec<_>>()
-            .join("\n")
-            .chars()
-            .take(4000)
-            .collect();
-        refs.push(index.reference.clone());
-        Some(ManagedPromptIndex {
-            index: (index.reference, text),
-            refs,
         })
-    })
-    .collect()
+        .collect()
 }
 
 pub(crate) struct ManagedPromptIndex {
@@ -157,7 +159,7 @@ impl MatterService {
         if !policy.use_memory {
             return Ok(true);
         }
-        let key = MemoryScopeKey::project(scope).map_err(|_| invalid())?;
+        let key = crate::bot_memory_scope(&self.home, scope).map_err(|_| invalid())?;
         let refs = self.read(scope, |read| {
             Ok(read
                 .ok_or(MatterStoreError::NotFound)?

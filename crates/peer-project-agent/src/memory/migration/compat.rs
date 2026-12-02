@@ -65,6 +65,9 @@ fn scopes(root: &Path) -> Result<Vec<Scope>> {
         bound: None,
     }];
     for registered in ProjectRegistry::new(root).diagnostic_snapshot()? {
+        if crate::memory::is_global_bot(root, &registered.workspace_id) {
+            continue;
+        }
         scopes.push(Scope {
             key: MemoryScopeKey::project(&registered.workspace_id).map_err(governance_error)?,
             bound: Some(PathBuf::from(registered.real_path)),

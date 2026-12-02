@@ -106,7 +106,7 @@ impl Host<'_> {
             tool_call_id: None,
             host_epoch: self.run.owner().host_id.clone(),
         };
-        let scope = checkout_scope(&self.workspace)?;
+        let scope = self.checkout_scope_for(&self.workspace)?;
         let mut store = ExecutionResourceStore::open_or_initialize(&self.home)?;
         match store.acquire_owned(owner, &[scope], None, &now())? {
             ResourceAcquire::Acquired(token) => {
@@ -185,6 +185,35 @@ impl Host<'_> {
             }))
     }
 
+    fn isolated_non_git_root(&self, path: &Path) -> bool {
+        let global_root = self.direct_global
+            || (self.managed_worker()
+                && std::fs::canonicalize(&self.home)
+                    .is_ok_and(|home| self.workspace == home.join("global-workspace")));
+        global_root
+            && path.starts_with(&self.workspace)
+            && std::fs::symlink_metadata(self.workspace.join(".git"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    fn checkout_scope_for(&self, path: &Path) -> Result<ExecutionResourceScope, HostError> {
+        if self.isolated_non_git_root(path) {
+            Ok(ExecutionResourceScope::Directory {
+                path: path_string(&self.workspace)?,
+            })
+        } else {
+            checkout_scope(path)
+        }
+    }
+
+    fn git_common_dir_for(&self, path: &Path) -> Result<Option<PathBuf>, HostError> {
+        if self.isolated_non_git_root(path) {
+            Ok(None)
+        } else {
+            Ok(peer_store::git_common_dir(path)?)
+        }
+    }
+
     pub(super) fn governed_effect_scopes(
         &self,
         effect: &dyn PreparedEffect,
@@ -202,7 +231,7 @@ impl Host<'_> {
                 if let Some(binding) = binding {
                     binding.check_workspace(&self.workspace)?;
                 }
-                let common = peer_store::git_common_dir(&self.workspace)?;
+                let common = self.git_common_dir_for(&self.workspace)?;
                 for scope in &scopes {
                     let path = match scope {
                         ExecutionResourceScope::File { path }
@@ -230,9 +259,22 @@ impl Host<'_> {
                     }
                 }
                 let mut scopes = scopes;
-                let checkout = checkout_scope(&self.workspace)?;
+                let checkout = self.checkout_scope_for(&self.workspace)?;
                 if !scopes.contains(&checkout) {
                     scopes.push(checkout);
+                }
+                Ok(scopes)
+            }
+            ProviderPermission::ProjectWrite => {
+                if self.surface != ExecutionSurface::DirectTurn
+                    || !self.direct_global
+                    || self.direct_remote
+                    || !matches!(
+                        scopes.as_slice(),
+                        [ExecutionResourceScope::Directory { .. }]
+                    )
+                {
+                    return Err(HostError("execution_resource_scope_denied"));
                 }
                 Ok(scopes)
             }
@@ -245,8 +287,8 @@ impl Host<'_> {
                 }
                 let mut claims = Vec::new();
                 for root in roots {
-                    claims.push(checkout_scope(root)?);
-                    if let Some(path) = peer_store::git_common_dir(root)? {
+                    claims.push(self.checkout_scope_for(root)?);
+                    if let Some(path) = self.git_common_dir_for(root)? {
                         claims.push(ExecutionResourceScope::GitCommonDir {
                             path: path_string(&path)?,
                         });
@@ -271,7 +313,10 @@ impl Host<'_> {
         }
         let needs_claim = matches!(
             effect.permission(),
-            ProviderPermission::FileWrite | ProviderPermission::Shell | ProviderPermission::Mcp
+            ProviderPermission::FileWrite
+                | ProviderPermission::ProjectWrite
+                | ProviderPermission::Shell
+                | ProviderPermission::Mcp
         ) && (self.surface == ExecutionSurface::DirectTurn
             || self.managed_worker());
         if grant.admission.is_some() || needs_claim {
@@ -353,8 +398,8 @@ impl Host<'_> {
         if self.surface != ExecutionSurface::DirectTurn && self.claims.worker.is_none() {
             return Ok(());
         }
-        let mut scopes = vec![checkout_scope(&self.workspace)?];
-        if let Some(common) = peer_store::git_common_dir(&self.workspace)? {
+        let mut scopes = vec![self.checkout_scope_for(&self.workspace)?];
+        if let Some(common) = self.git_common_dir_for(&self.workspace)? {
             scopes.push(ExecutionResourceScope::GitCommonDir {
                 path: path_string(&common)?,
             });

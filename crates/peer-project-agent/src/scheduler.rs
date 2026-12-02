@@ -424,7 +424,17 @@ impl ExecutionScheduler {
                 let decision = store.inspect(&legacy, None)?;
                 return Ok(decision["blocker"]["code"].as_str().map(str::to_owned));
             }
-            let scope = peer_store::checkout_write_scope(path)?;
+            let root = std::fs::canonicalize(path).map_err(|_| peer_store::ResourceError::Scope)?;
+            let scope = if crate::global_bot::non_git_sandbox(home, &root) {
+                peer_protocol::ExecutionResourceScope::Directory {
+                    path: root
+                        .to_str()
+                        .ok_or(peer_store::ResourceError::Scope)?
+                        .into(),
+                }
+            } else {
+                peer_store::checkout_write_scope(path)?
+            };
             Ok(store
                 .inspect_owned_resources(&[scope])?
                 .map(|blocker| blocker.code))
