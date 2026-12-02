@@ -268,15 +268,43 @@ async fn quoted_proactive_reply_routes_followup_and_replacement_without_parallel
 #[tokio::test]
 async fn quoted_user_message_includes_only_anchored_work_and_verified_successors() {
     let fixture = QuoteFixture::new();
-    const ORIGINAL: &str = "input-original";
-    fixture.append(&fixture.parent, json!({
-        "id":ORIGINAL,"kind":"user_input","role":"user","inputId":"original","content":"Do the original task."
-    }));
-    let original = fixture.session(ORIGINAL, "original", "Original work");
+    let input_id = format!("migrate.v1:{}", "a".repeat(117));
+    assert_eq!(input_id.len(), 128);
+    let anchor = input_message_id(&input_id).unwrap();
+    fixture
+        .host
+        .submit_user_input(
+            &fixture.workspace_id,
+            &input_id,
+            "Do the original task.",
+            None,
+        )
+        .unwrap();
+    fixture
+        .host
+        .inputs()
+        .consume(
+            &fixture.workspace_id,
+            &fixture.parent,
+            fixture.host.conversations(),
+            true,
+        )
+        .unwrap();
+    fixture
+        .host
+        .inputs()
+        .mark_executed(
+            &fixture.workspace_id,
+            std::slice::from_ref(&input_id),
+            &[],
+            true,
+        )
+        .unwrap();
+    let original = fixture.session(&anchor, &input_id, "Original work");
     let successor = fixture.session("input-retry", "retry", "Replacement work");
     // inputId carries the first input of a Rust batch, even when this task
     // was explicitly anchored to another input in that batch.
-    let unrelated = fixture.session("input-parallel", "original", "Parallel work");
+    let unrelated = fixture.session("input-parallel", &input_id, "Parallel work");
     let mut root_plan = fixture
         .host
         .supervisor()
@@ -303,9 +331,10 @@ async fn quoted_user_message_includes_only_anchored_work_and_verified_successors
     let right = successor.session_id;
     let mut allowed = vec![original.session_id, right.clone()];
     allowed.sort();
+    let expected_quote = anchor.clone();
     fixture
         .run(
-            &[("quote-user", &[ORIGINAL]), ("plain-batched", &[])],
+            &[("quote-user", &[&anchor]), ("plain-batched", &[])],
             vec![
                 Box::new({
                     let wrong = wrong.clone();
@@ -323,7 +352,7 @@ async fn quoted_user_message_includes_only_anchored_work_and_verified_successors
                     let allowed: Vec<_> = allowed.iter().map(String::as_str).collect();
                     assert_quote_denial(
                         req,
-                        ORIGINAL,
+                        &expected_quote,
                         Some(&wrong),
                         &allowed,
                         "outside_quoted_scope",
