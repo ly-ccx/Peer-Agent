@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import {
   PEER_CORE_PROTOCOL_VERSION,
@@ -37,6 +40,195 @@ function makeTempDataHome() {
   };
 }
 
+const STDERR_BURST_BYTES = 4 * 1024 * 1024;
+const daemonStderrFixture = String.raw`
+  import { writeFileSync } from 'node:fs';
+  import net from 'node:net';
+  import path from 'node:path';
+  import { createInterface } from 'node:readline';
+
+  const [mode, endpoint, burstBytes] = process.argv.slice(1);
+  if (mode !== 'ready') {
+    const tail = 'x'.repeat(5000) + 'startup failure';
+    process.stderr.write(tail, () => {
+      if (mode === 'early-exit') process.exit(17);
+    });
+    setTimeout(() => process.exit(17), 15_000);
+  } else {
+    const server = net.createServer(socket => {
+      createInterface({ input: socket }).on('line', async line => {
+        const request = JSON.parse(line);
+        const result = { ok: true, pid: process.pid, protocolVersion: 1 };
+        if (request.method === 'core.ping') {
+          // Reply only once every byte has been written to the real stderr pipe.
+          const chunk = Buffer.alloc(64 * 1024, 0x78);
+          result.bytes = 0;
+          try {
+            while (result.bytes < Number(burstBytes)) {
+              await new Promise((resolve, reject) => process.stderr.write(chunk, error => {
+                if (error) reject(error);
+                else resolve();
+              }));
+              result.bytes += chunk.length;
+            }
+          } catch (error) {
+            result.error = error.code;
+          }
+        }
+        socket.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n');
+      });
+    });
+    const descriptor = { version: 1, endpoint, authToken: 'fixture', pid: process.pid };
+    server.listen(endpoint, () => {
+      writeFileSync(path.join(process.env.PEER_AGENT_HOME, 'core-daemon.json'), JSON.stringify(descriptor));
+      process.stdout.write(JSON.stringify({ ok: true, daemon: true }) + '\n');
+    });
+    process.stderr.on('error', () => {});
+    // Upper bound for the fixture if the test process dies before cleanup.
+    setTimeout(() => process.exit(0), 15_000).unref();
+  }
+`;
+
+function fixtureDaemonArgs(mode, endpoint) {
+  return ['--input-type=module', '--eval', daemonStderrFixture, mode, endpoint, String(STDERR_BURST_BYTES)];
+}
+
+function fixtureDaemonEndpoint(home) {
+  return process.platform === 'win32' ? `\\\\.\\pipe\\peer-stderr-${randomUUID()}` : path.join(home, 'c.sock');
+}
+
+test('daemon stderr drains a multi-megabyte burst after readiness', { timeout: 10_000 }, async () => {
+  const home = makeTempDataHome();
+  let daemon;
+  const client = createPeerCoreClient({
+    binaryPath: process.execPath,
+    dataHome: home.dir,
+    transport: 'daemon',
+    requestTimeoutMs: 5_000,
+    logger: {},
+    spawnImpl(binary, args, options) {
+      assert.deepEqual(args, ['core', '--daemon']);
+      daemon = spawn(binary, fixtureDaemonArgs('ready', fixtureDaemonEndpoint(home.dir)), options);
+      return daemon;
+    },
+  });
+  try {
+    await client.start();
+    const result = await client.ping();
+    assert.equal(result.error, undefined);
+    assert.equal(result.bytes, STDERR_BURST_BYTES);
+    assert.equal(daemon.stderr.readableFlowing, true);
+    assert.ok(daemon.stderr.readableLength <= daemon.stderr.readableHighWaterMark);
+    assert.equal(daemon.stderr.destroyed, false);
+    assert.equal((await client.ping()).bytes, STDERR_BURST_BYTES);
+  } finally {
+    await client.dispose();
+    if (daemon?.exitCode === null && daemon.signalCode === null) {
+      const closed = once(daemon, 'close');
+      daemon.ref();
+      daemon.kill();
+      await closed;
+    }
+    home.cleanup();
+  }
+});
+
+test('daemon stderr drain lets the launcher exit while the daemon survives', { timeout: 10_000 }, async () => {
+  const home = makeTempDataHome();
+  const launch = `
+    import { spawn } from 'node:child_process';
+    import { createPeerCoreClient } from ${JSON.stringify(new URL('./peer-core-client.mjs', import.meta.url).href)};
+    const [dataHome, ...args] = process.argv.slice(1);
+    const client = createPeerCoreClient({
+      binaryPath: process.execPath, dataHome, transport: 'daemon', logger: {},
+      spawnImpl(binary, _args, options) { return spawn(binary, args, options); },
+    });
+    await client.start();
+    await client.dispose();
+  `;
+  try {
+    await promisify(execFile)(process.execPath, [
+      '--input-type=module', '--eval', launch, home.dir,
+      ...fixtureDaemonArgs('ready', fixtureDaemonEndpoint(home.dir)),
+    ], { timeout: 8_000, windowsHide: true });
+    const daemon = readPeerCoreDaemonDescriptor(home.dir);
+    assert.ok(daemon, 'launcher exits without stopping the daemon');
+    assert.doesNotThrow(() => process.kill(daemon.pid, 0));
+  } finally {
+    const daemon = readPeerCoreDaemonDescriptor(home.dir);
+    if (daemon) process.kill(daemon.pid);
+    home.cleanup();
+  }
+});
+
+test('daemon stderr retains the last 2 KiB on early exit and stdio fallback still logs', async () => {
+  const home = makeTempDataHome();
+  const messages = [];
+  const attempts = [];
+  const client = createPeerCoreClient({
+    binaryPath: resolveTestBinary(),
+    dataHome: home.dir,
+    transport: 'daemon',
+    fallbackToStdio: true,
+    logger: { warn: (...args) => messages.push(args) },
+    spawnImpl(binary, args, options) {
+      attempts.push(args[1]);
+      if (args[1] === '--daemon') {
+        return spawn(process.execPath, fixtureDaemonArgs('early-exit', 'unused'), options);
+      }
+      const child = spawn(binary, args, options);
+      // A diagnostic line flowing through the stdio reader after fallback.
+      child.once('spawn', () => child.stderr.emit('data', Buffer.from('stdio diagnostic\n')));
+      return child;
+    },
+  });
+  try {
+    await client.start();
+    assert.deepEqual(attempts, ['--daemon', '--stdio']);
+    assert.equal(client.status().transport, 'stdio');
+    const startupDetail = messages[0][1].match(/daemon exited early \(17\): (.*)$/u)?.[1];
+    assert.equal(Buffer.byteLength(startupDetail), 2048);
+    assert.ok(startupDetail.endsWith('startup failure'));
+    assert.deepEqual(messages[1], ['[peer-core:stderr]', 'stdio diagnostic']);
+  } finally {
+    await client.dispose();
+    home.cleanup();
+  }
+});
+
+test('daemon stderr retains startup diagnostics on readiness timeout', { timeout: 10_000 }, async () => {
+  const home = makeTempDataHome();
+  let daemon;
+  const client = createPeerCoreClient({
+    binaryPath: process.execPath,
+    dataHome: home.dir,
+    transport: 'daemon',
+    daemonReadyTimeoutMs: 2_000,
+    logger: {},
+    spawnImpl(binary, _args, options) {
+      daemon = spawn(binary, fixtureDaemonArgs('timeout', 'unused'), options);
+      return daemon;
+    },
+  });
+  try {
+    await assert.rejects(client.start(), error => {
+      const detail = error.message.match(/failed to become ready within 2000ms: (.*)$/u)?.[1];
+      assert.equal(Buffer.byteLength(detail), 2048);
+      assert.ok(detail.endsWith('startup failure'));
+      return true;
+    });
+  } finally {
+    await client.dispose();
+    if (daemon?.exitCode === null && daemon.signalCode === null) {
+      const closed = once(daemon, 'close');
+      daemon.ref();
+      daemon.kill();
+      await closed;
+    }
+    home.cleanup();
+  }
+});
+
 test('isPeerCoreClassicEnabled defaults on and respects explicit kill-switch env vars', () => {
   assert.equal(isPeerCoreClassicEnabled({}), true);
   assert.equal(isPeerCoreClassicEnabled({ PEER_CORE_CLASSIC: '0' }), false);
@@ -61,6 +253,7 @@ test('connects to real peer core --stdio, registers external capabilities, and l
   const client = createPeerCoreClient({
     binaryPath,
     dataHome: home.dir,
+    transport: isPeerCoreDaemonEnabled({ PEER_CORE_DAEMON: '0' }) ? 'daemon' : 'stdio',
     clientInfo: { name: 'peer-desktop-test', version: '0.1.0-test' },
     externalCapabilities: [
       {

@@ -2842,10 +2842,10 @@ impl ProjectAgentRunner {
         let objectives = match objectives {
             Some(Ok(items)) => items,
             Some(Err(error)) => {
-                eprintln!(
+                peer_runtime::diagnostics::stderr_line(format_args!(
                     "project-agent context read degraded: objectives ({})",
                     error.code
-                );
+                ));
                 Vec::new()
             }
             None => Vec::new(),

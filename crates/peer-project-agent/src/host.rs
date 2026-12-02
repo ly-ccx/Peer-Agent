@@ -1045,10 +1045,10 @@ impl NativeProjectHost {
         ) {
             // The card already carries the input anchors and retry action.
             let err = ProjectError::from(err);
-            eprintln!(
+            peer_runtime::diagnostics::stderr_line(format_args!(
                 "project-host failed to record failure timing for {turn_id}: {}",
                 err.code
-            );
+            ));
         }
         self.runner.set_error_status(workspace_id);
         Ok(true)

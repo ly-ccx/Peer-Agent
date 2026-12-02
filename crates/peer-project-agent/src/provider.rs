@@ -1625,10 +1625,10 @@ pub(crate) fn commit_composed_reply(
             revision,
             state.holds_lease,
         ) {
-            eprintln!(
+            peer_runtime::diagnostics::stderr_line(format_args!(
                 "project delivery settlement pending: {sid} revision {revision}: {}",
                 error.code
-            );
+            ));
         }
     }
     for k in composed.report_fact_keys {

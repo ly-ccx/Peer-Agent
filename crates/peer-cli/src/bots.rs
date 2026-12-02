@@ -60,7 +60,7 @@ pub fn list_json(standalone: bool) -> io::Result<CliExit> {
         writeln!(io::stderr(), "peer bots: data home unavailable")?;
         return Ok(CliExit::Runtime);
     };
-    crate::core_rpc::report_memory_guard(&home)?;
+    crate::core_rpc::report_memory_guard(&home);
     let force_standalone = standalone || env_truthy("PEER_STANDALONE");
     let payload = if !force_standalone && let Some(items) = try_list_via_daemon(&home) {
         items
