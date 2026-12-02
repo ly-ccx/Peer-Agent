@@ -37,7 +37,7 @@ import { isRetiredRecovery, agentFailurePresentation } from '../state/recoveryPr
 
 export function BotMessageList({
   workspaceId,
-  readingIdentity = workspaceId,
+  readingIdentity = workspaceId, historyRevision,
   rememberReading, canRememberReading, detached, onFollowLatest, actionsReady = true,
   workIndex,
   avatar,
@@ -67,6 +67,7 @@ export function BotMessageList({
 }: {
   readonly workspaceId: string;
   readonly readingIdentity?: string;
+  readonly historyRevision?: number;
   readonly rememberReading?: (anchorId?: string) => void;
   readonly canRememberReading?: () => boolean;
   readonly detached?: boolean;
@@ -107,7 +108,7 @@ export function BotMessageList({
   const previousRows = useRef({ keys: new Set(rows.map(conversationRowKey)), followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: new Set(rows.map(conversationRowKey)), followRequestId }; }, [rows, followRequestId]);
-  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest });
+  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest });
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
   if (focusKey && focusedRequest.current?.key !== focusKey) focusedRequest.current = { key: focusKey, epoch: scroll.navigationEpoch, done: false };

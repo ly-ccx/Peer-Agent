@@ -54,7 +54,8 @@ import { createManagedFolder } from './managed-folder.mjs';
 import { createEvidenceReader } from './evidence-reader.mjs';
 import { createEvidenceDeliveryProjection, createScopedExternalEvidenceReader } from './evidence-deliveries.mjs';
 import { createProjectAgentIpcRegistrations } from '../ipc/register-project-agent-ipc.mjs';
-import { createWorkPanelGitStatus } from './work-panel-git-status.mjs';
+import { readFileRevision } from '../file-revision.mjs';
+import { createBotModelDirectory } from './model-controls.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
 import { createProjectObjectivesIpcRegistrations } from '../ipc/register-project-objectives-ipc.mjs';
 import { createProjectObjectivesService } from './project-objectives-service.mjs';
@@ -208,14 +209,28 @@ export function registerDesktopProjectAgent({
   };
   // Observe externally applied CLI/CAS updates, including standalone updates.
   // Decisions and revisions still come from Native Core after invalidation.
+  const modelFile = path.join(dataHome, 'llm-providers.json');
+  const settingsFile = path.join(dataHome, 'settings.json');
+  const modelDirectory = createBotModelDirectory({
+    listModels,
+    readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
+    revision: () => {
+      // Keep the legacy migration retry path live if its lock is held.
+      if (existsSync(`${modelFile}.lock`)) return undefined;
+      const models = readFileRevision(modelFile);
+      const routing = readFileRevision(settingsFile);
+      return models === undefined || routing === undefined ? undefined : `${models}|${routing}`;
+    },
+  });
   const policyWatchers = [
-    [dataHome, false, name => name === 'settings.json'],
+    [dataHome, false, name => name === 'settings.json' || name === 'llm-providers.json'],
     [path.join(dataHome, 'projects'), true, name => path.basename(name) === 'profile.json'],
     [runtimeRoot, false, name => name === 'memory-format.json'],
   ].flatMap(([directory, recursive, matches]) => {
     try {
       const watcher = watch(directory, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
+        if (directory === dataHome) modelDirectory.invalidate();
         const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
         if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
       });
@@ -566,7 +581,7 @@ export function registerDesktopProjectAgent({
     inputQueue,
     sessions: supervisor,
     listModels,
-    readModelRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
+    modelDirectory,
     readActivity: workspaceId => (
       classicCoreBridge?.isProjectBotHostActive?.()
         ? classicCoreBridge.readProjectBotActivity(workspaceId)
@@ -775,6 +790,11 @@ export function registerDesktopProjectAgent({
   const botGit = createBotGitService({
     resolveWorkspaceRoot: resolveBotWorkspaceRoot,
     withUserDirectoryMutation: executionScheduler.withUserDirectoryMutation,
+    scopeRevision: workspaceId => {
+      const result = accessAuthority.read(workspaceId);
+      const policy = result.ok ? result.policy : undefined;
+      return policy ? `${policy.conversationId}:${policy.revision}:${policy.accessLevel}` : null;
+    },
   });
   if (typeof onReady === 'function') {
     const readInteractiveResult = createInteractiveTextReader({ resultStore: interactive.resultStore, assertOwner: owner => {
@@ -907,7 +927,7 @@ export function registerDesktopProjectAgent({
   });
   return [
     ...createProjectAgentIpcRegistrations({ projectAgent,
-      readGitStatus: createWorkPanelGitStatus({ resolveWorkspacePath: resolveBotWorkspaceRoot, scopeToWorkspace: true }),
+      readGitStatus: botGit.readGitStatus,
       botGit,
     }),
     ...createProjectMemoryIpcRegistrations({ memory }),

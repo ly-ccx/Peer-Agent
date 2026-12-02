@@ -7,6 +7,21 @@ export interface BotConversationReadAvailability {
   readonly code?: string;
 }
 
+/** A continuation is valid only with the original version of the latest window. */
+export interface BotConversationWindowCondition {
+  readonly sourceVersion?: string;
+  readonly deltaCursor?: string;
+}
+
+/** Wire metadata for the Rust interaction window. No status denotes a regular window. */
+export interface BotConversationWindowVersion {
+  readonly status?: 'unchanged' | 'delta' | 'refresh';
+  readonly sourceVersion?: string;
+  readonly baseSourceVersion?: string;
+  readonly hasMore?: boolean;
+  readonly availability?: 'rebuilding' | 'version_changed' | 'damaged';
+}
+
 /** Small durable accounting event; full results and provider checkpoints remain referenced. */
 export interface CoordinationUsageObservation {
   readonly kind: 'usage_observed';

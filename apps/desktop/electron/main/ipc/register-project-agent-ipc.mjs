@@ -54,18 +54,24 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
     diagnostics: assertFunction(projectAgent?.diagnostics, 'projectAgent.diagnostics'),
   };
 
+  async function invalidateGitAfter(payload, operation) {
+    const result = await operation;
+    if (result?.ok || result?.archived) botGit?.invalidateWorkspace(payload?.workspaceId);
+    return result;
+  }
+
   return Object.freeze([
     owner('project-agent-ipc', (ipc) => {
       ipc.handle('project-agent:list-attention', (_event, payload) => ports.listAttention(payload));
       ipc.handle('project-agent:list', (_event, payload) => ports.list(payload));
       ipc.handle('project-agent:get', (_event, payload) => ports.get(payload));
       ipc.handle('project-agent:read-access-policy', (_event, payload) => ports.readAccessPolicy(payload));
-      ipc.handle('project-agent:update-access-policy', (_event, payload) => ports.updateAccessPolicy(payload));
+      ipc.handle('project-agent:update-access-policy', (_event, payload) => invalidateGitAfter(payload, ports.updateAccessPolicy(payload)));
       ipc.handle('project-agent:read-avatar', (_event, payload) => ports.readAvatar(payload));
       ipc.handle('project-agent:create', (event, payload) => ports.create(payload, event.sender));
       ipc.handle('project-agent:update-profile', (event, payload) => ports.updateProfile(payload, event.sender));
-      ipc.handle('project-agent:rebind-folder', (event, payload) => ports.rebindFolder(payload, event.sender));
-      ipc.handle('project-agent:delete', (_event, payload) => ports.deleteBot(payload));
+      ipc.handle('project-agent:rebind-folder', (event, payload) => invalidateGitAfter(payload, ports.rebindFolder(payload, event.sender)));
+      ipc.handle('project-agent:delete', (_event, payload) => invalidateGitAfter(payload, ports.deleteBot(payload)));
       ipc.handle('project-agent:submit-input', (_event, payload) => ports.submitInput(payload));
       ipc.handle('project-agent:read-input-draft', (_event, payload) => ports.readInputDraft(payload));
       ipc.handle('project-agent:write-input-draft', (_event, payload) => ports.writeInputDraft(payload));

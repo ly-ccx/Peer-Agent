@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createWorkPanelGitRead } from '@peer-agent/runtime-node/git-read';
-import { summarizeWorkPanelGit } from './work-panel-git-status.mjs';
+import { presentWorkPanelGit, summarizeWorkPanelGit } from './work-panel-git-status.mjs';
 
 const REPO_LIMIT = 16;
 const LOCAL = 'refs/heads/';
@@ -132,14 +132,65 @@ function operationError(error) {
   return fallbackError;
 }
 
+const OBSERVATION_TTL_MS = 1500;
+const CACHE_LIMIT = 128;
+
+async function stamp(path, directory = false) {
+  try {
+    const info = await lstat(path, { bigint: true });
+    if (info.isSymbolicLink() || (directory && !info.isDirectory())) throw fail('invalid_repository');
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) { if (error.code === 'ENOENT') return 'missing'; throw error; }
+}
+
+async function bindingStamp(repo) {
+  const marks = await Promise.all([
+    stamp(join(repo.directory, '.git')),
+    stamp(join(repo.gitDir, 'commondir')),
+    ...[...new Set([repo.directory, repo.gitDir, repo.commonDir])].map(async dir => {
+      if (await realpath(dir) !== dir) throw fail('invalid_repository');
+      const { dev, ino } = await lstat(dir, { bigint: true });
+      return `${dev}:${ino}`;
+    }),
+  ]);
+  return marks.join('|');
+}
+
+function remember(cache, key, value) {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+}
+
 /** @typedef {import('@peer-agent/protocol').BotGitOverview} BotGitOverview */
 /** @typedef {import('@peer-agent/protocol').BotGitBranches} BotGitBranches */
 /** @typedef {import('@peer-agent/protocol').BotGitMutation} BotGitMutation */
 
-export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMutation }) {
+export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMutation,
+  scopeRevision = () => '', clock = Date.now }) {
   if (typeof withUserDirectoryMutation !== 'function') throw new TypeError('Git mutation requires resource admission');
   const readStatus = createWorkPanelGitRead({ timeoutMs: 3000, maxBytes: 512 * 1024 });
   const mutations = new Set();
+  const discoveries = new Map();
+  const observations = new Map();
+  const scopes = new Map();
+
+  function invalidate(root) {
+    discoveries.delete(root);
+    for (const [directory, entry] of observations) {
+      if (inside(root, directory) || inside(root, entry.commonDir)) observations.delete(directory);
+    }
+  }
+
+  function currentScope(workspaceId) {
+    const root = resolveWorkspaceRoot(workspaceId);
+    const revision = root && scopeRevision(workspaceId);
+    const previous = scopes.get(workspaceId);
+    if (previous && (root !== previous.root || revision !== previous.revision)) invalidate(previous.root);
+    if (root && revision != null) remember(scopes, workspaceId, { root, revision });
+    else scopes.delete(workspaceId);
+    return { root, revision };
+  }
 
   async function scope(payload, ...keys) {
     const fields = ['workspaceId', ...keys];
@@ -147,10 +198,12 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
       || Object.keys(payload).length !== fields.length || fields.some(key => !Object.hasOwn(payload, key))
       || !isScopeKey(payload.workspaceId)) throw fail('invalid_workspace');
     const { workspaceId } = payload;
-    const root = resolveWorkspaceRoot(workspaceId);
-    if (typeof root !== 'string' || !isAbsolute(root) || /[\x00\r\n]/u.test(root)) throw fail('invalid_workspace');
+    const { root, revision } = currentScope(workspaceId);
+    if (revision == null || typeof root !== 'string' || !isAbsolute(root) || /[\x00\r\n]/u.test(root)) throw fail('invalid_workspace');
     async function assertCurrent() {
-      if (await realpath(root) !== root || resolveWorkspaceRoot(workspaceId) !== root) throw fail('invalid_workspace');
+      const canonical = await realpath(root);
+      const latest = currentScope(workspaceId);
+      if (canonical !== root || latest.root !== root || latest.revision !== revision) throw fail('invalid_workspace');
     }
     await assertCurrent();
     return { root, assertCurrent };
@@ -172,6 +225,33 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
       matches.push(...batch.filter(Boolean));
     }
     return matches.slice(0, REPO_LIMIT);
+  }
+
+  async function discoverForRead(root) {
+    const rootStamp = await stamp(root, true);
+    const previous = discoveries.get(root);
+    if (previous?.rootStamp === rootStamp) {
+      if (!previous.repos) return previous.flight;
+      if (previous.expires > clock() && (await Promise.all(previous.repos.map(async repo => {
+        try { return await bindingStamp(repo) === repo.binding; } catch { return false; }
+      }))).every(Boolean) && discoveries.get(root) === previous) return previous.repos;
+      // Concurrent callers can finish the filesystem checks in either order.
+      if (discoveries.get(root) !== previous) return discoverForRead(root);
+    }
+    const entry = { rootStamp, expires: 0 };
+    entry.flight = discover(root).then(repos => Promise.all(repos.map(async repo => ({
+      ...repo, binding: await bindingStamp(repo),
+    })))).then(repos => {
+      if (discoveries.get(root) !== entry) throw fail(fallbackError);
+      entry.repos = repos;
+      entry.expires = clock() + OBSERVATION_TTL_MS;
+      return repos;
+    }).catch(error => {
+      if (discoveries.get(root) === entry) discoveries.delete(root);
+      throw error;
+    });
+    remember(discoveries, root, entry);
+    return entry.flight;
   }
 
   async function containsDocumentWorktree(workspaceId, target) {
@@ -207,43 +287,103 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
     return repo;
   }
 
-  async function observe(repo, assertCurrent) {
-    const status = summarizeWorkPanelGit(await readStatus({ path: repo.directory }, { authorize: async directory => {
-      await assertCurrent();
+  async function observe(repo) {
+    const raw = await readStatus({ path: repo.directory }, { worktree: repo, authorize: async directory => {
       if (![repo.directory, repo.gitDir, repo.commonDir].includes(directory)) throw fail('invalid_repository');
-    } }));
+    } });
+    const status = summarizeWorkPanelGit(raw);
     const { branch, detached, unborn, headShort, changedCount, stagedCount, unstagedCount, untrackedCount, clean } = status;
-    const [upstream, defaultRef] = await Promise.all([
-      branch && !unborn ? optionalGit(repo.directory, ['rev-parse', '--symbolic-full-name', '@{upstream}'], repo) : null,
-      defaultBranch(repo),
-    ]);
-    let compareRef = null, ahead = null, behind = null;
-    if (!unborn) {
-      for (const ref of new Set([upstream, defaultRef])) {
-        if (!ref?.startsWith('refs/')) continue;
-        const counts = await optionalGit(repo.directory, ['rev-list', '--left-right', '--count', `HEAD...${ref}`, '--'], repo);
-        if (!/^\d+\s+\d+$/u.test(counts ?? '')) continue;
-        [ahead, behind] = counts.split(/\s+/).map(Number);
-        compareRef = refLabel(ref);
-        break;
+    const upstream = /(?:^|\0)# branch\.upstream ([^\0]+)/u.exec(raw.records)?.[1] ?? null;
+    const counts = /(?:^|\0)# branch\.ab \+(\d+) -(\d+)\0/u.exec(raw.records);
+    const defaultRef = await defaultBranch(repo);
+    let compareRef = counts ? upstream : null;
+    let ahead = counts ? Number(counts[1]) : null;
+    let behind = counts ? Number(counts[2]) : null;
+    if (!counts && !unborn && defaultRef?.startsWith('refs/')) {
+      const fallback = await optionalGit(repo.directory, ['rev-list', '--left-right', '--count', `HEAD...${defaultRef}`, '--'], repo);
+      if (/^\d+\s+\d+$/u.test(fallback ?? '')) {
+        [ahead, behind] = fallback.split(/\s+/).map(Number);
+        compareRef = refLabel(defaultRef);
       }
     }
-    return { repoKey: repo.repoKey, name: repo.name, branch, detached, unborn, headShort,
-      upstream: refLabel(upstream), defaultRef: refLabel(defaultRef), compareRef, ahead, behind,
-      changedCount, stagedCount, unstagedCount, untrackedCount, clean };
+    return { status, overview: { branch, detached, unborn, headShort, upstream, defaultRef: refLabel(defaultRef),
+      compareRef, ahead, behind, changedCount, stagedCount, unstagedCount, untrackedCount, clean } };
+  }
+
+  async function observeShared(repo, assertCurrent) {
+    const { directory, gitDir, commonDir, binding } = repo;
+    if (await bindingStamp(repo) !== binding) throw fail('invalid_repository');
+    const stateStamp = () => Promise.all([
+      join(gitDir, 'HEAD'), join(gitDir, 'index'), join(gitDir, 'config.worktree'),
+      join(commonDir, 'config'), join(commonDir, 'packed-refs'),
+    ].map(file => stamp(file))).then(parts => parts.join('|'));
+    const state = await stateStamp();
+    await assertCurrent();
+    let entry = observations.get(directory);
+    if (!entry || entry.binding !== binding || entry.state !== state || (entry.settled && entry.expires <= clock())) {
+      const fresh = { binding, state, commonDir, settled: false, expires: 0 };
+      const current = () => observations.get(directory) === fresh;
+      fresh.flight = observe(repo).then(async observation => {
+        if (!current() || await bindingStamp(repo) !== binding || await stateStamp() !== state || !current()) {
+          throw fail(fallbackError);
+        }
+        fresh.settled = true;
+        fresh.expires = clock() + OBSERVATION_TTL_MS;
+        return { ...observation, current };
+      }).catch(error => {
+        if (current()) observations.delete(directory);
+        throw error;
+      });
+      entry = fresh;
+      remember(observations, directory, entry);
+    }
+    return entry.flight;
+  }
+
+  async function readScope(payload) {
+    const refresh = Object.hasOwn(payload ?? {}, 'refresh');
+    if (refresh && payload.refresh !== true) throw fail('invalid_workspace');
+    const admitted = await scope(payload, ...(refresh ? ['refresh'] : []));
+    if (refresh) invalidate(admitted.root);
+    return admitted;
   }
 
   /** @returns {Promise<BotGitOverview>} */
   async function overview(payload) {
     try {
-      const { root, assertCurrent } = await scope(payload);
-      const repositories = await discover(root);
-      const results = await Promise.allSettled(repositories.map(repo => observe(repo, assertCurrent)));
-      const repos = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+      const { root, assertCurrent } = await readScope(payload);
+      const repositories = await discoverForRead(root);
       await assertCurrent();
+      const results = await Promise.allSettled(repositories.map(async repo => ({
+        repo, observation: await observeShared(repo, assertCurrent),
+      })));
+      await assertCurrent();
+      const repos = results.flatMap(result => {
+        if (result.status !== 'fulfilled' || !result.value.observation.current()) return [];
+        const { repo, observation } = result.value;
+        return [{ repoKey: repo.repoKey, name: repo.name, ...observation.overview }];
+      });
       if (repositories.length && !repos.length) return { ok: false, code: fallbackError };
       return { ok: true, mode: !repos.length ? 'none' : repos[0].repoKey === '.' ? 'single' : 'multi', repos };
     } catch (error) { return { ok: false, code: operationError(error) }; }
+  }
+
+  async function readGitStatus(payload) {
+    const unavailable = kind => ({ kind, isGitRepo: false, observedAt: new Date().toISOString() });
+    try {
+      const { root, assertCurrent } = await readScope(payload);
+      const [repo] = await discoverForRead(root);
+      await assertCurrent();
+      if (repo?.repoKey !== '.') return unavailable('not-git');
+      const { status, current } = await observeShared(repo, assertCurrent);
+      const result = await presentWorkPanelGit(status, root);
+      if (await bindingStamp(repo) !== repo.binding) return unavailable('unavailable');
+      await assertCurrent();
+      if (!current()) return unavailable('unavailable');
+      return result;
+    } catch (error) {
+      return unavailable(error?.gitCode === 'invalid_workspace' ? 'invalid-workspace' : 'unavailable');
+    }
   }
 
   /** @returns {Promise<BotGitBranches>} */
@@ -311,10 +451,16 @@ export function createBotGitService({ resolveWorkspaceRoot, withUserDirectoryMut
               '--no-overwrite-ignore', ...args], { ...repo, writing: true });
             return { ok: true, branch };
           } catch (error) { return { ok: false, code: operationError(error) }; }
+          finally { invalidate(commonDir); observations.delete(directory); }
         });
       } finally { mutations.delete(commonDir); }
     } catch (error) { return { ok: false, code: operationError(error) }; }
   }
 
-  return { overview, branches, containsDocumentWorktree, switchBranch: payload => mutate(payload, false), createBranch: payload => mutate(payload, true) };
+  return { overview, branches, readGitStatus, containsDocumentWorktree,
+    invalidateWorkspace(workspaceId) {
+      const previous = scopes.get(workspaceId);
+      if (previous) invalidate(previous.root);
+      scopes.delete(workspaceId);
+    }, switchBranch: payload => mutate(payload, false), createBranch: payload => mutate(payload, true) };
 }

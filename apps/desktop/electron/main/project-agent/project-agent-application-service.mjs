@@ -28,12 +28,12 @@ import {
   projectClassicGoals,
   projectHistory,
 } from '@peer-agent/runtime-node';
-import { projectBotRecoveryStatus, projectModelRoutingMenuOption } from '@peer-agent/protocol';
+import { projectBotRecoveryStatus } from '@peer-agent/protocol';
 import { pathOf } from '@peer-agent/runtime-node/storage';
 import { appendObligationLog } from '@peer-agent/runtime-node/obligation-log';
 import { obligationDisplayTitle, selectPendingGrants } from '@peer-agent/runtime-node/execution-obligation';
 import { settleActivePermissionRequest, sharedOneTimeApprovals } from '../runtime-gateway/local-permission-gate.mjs';
-import { projectBotModelViews } from './model-controls.mjs';
+import { createBotModelDirectory } from './model-controls.mjs';
 import { profilePolicyPatch } from './profile-policy.mjs';
 import { parseCoordinationDecision, parseCoordinationLogQuery } from './coordination-requests.mjs';
 import { evidenceRefAllowed, presentEvidence } from './evidence-presenter.mjs';
@@ -112,6 +112,7 @@ export function createProjectAgentApplicationService({
   searchIndex = createConversationSearchIndex(),
   listModels = () => [],
   readModelRouting = () => undefined,
+  modelDirectory = createBotModelDirectory({ listModels, readRouting: readModelRouting }),
   retryTurn = null,
   readActivity = () => null,
   readRecovery = () => null,
@@ -192,14 +193,11 @@ export function createProjectAgentApplicationService({
 
   function decorateBotDetail(result) {
     if (!result?.ok || !result.item) return result;
-    const providers = listModels().filter(model => model.enabled !== false);
     const pathExists = typeof result.pathExists === 'boolean'
       ? result.pathExists
       : isExistingDirectory(typeof result.path === 'string' ? result.path : '');
     return { ...result, pathExists, item: withAgentStatus(result.item),
-      modelOptions: providers.map(projectModelRoutingMenuOption).filter(Boolean),
-      modelViews: projectBotModelViews({ providers, routing: readModelRouting(), projectPolicy: result.item.profile?.modelPolicy }),
-    };
+      ...modelDirectory.project(result.item.profile?.modelPolicy) };
   }
 
   function list(payload = {}) {

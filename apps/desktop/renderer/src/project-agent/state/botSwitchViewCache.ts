@@ -116,7 +116,7 @@ export function createBotSwitchViewCache() {
           current,
           commit(value: BotSwitchSections[K]) {
             if (!current()) return false;
-            const bytes = serializedBytes(value);
+            const bytes = previous?.value === value ? previous.bytes : serializedBytes(value);
             update(section, bytes <= (section === 'timeline' ? BOT_TIMELINE_BYTES : SECTION_BYTES)
               ? { value, bytes, revision: ticket, phase: 'ready', readAt: performance.now() }
               : { bytes: 0, revision: ticket, phase: 'ready' });

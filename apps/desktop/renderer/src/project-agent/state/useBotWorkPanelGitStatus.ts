@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import { BOT_GIT_REFRESH } from './botGitRefresh';
 import type { BotGitRepository } from '@peer-agent/protocol';
@@ -10,6 +10,7 @@ export type BotWorkPanelGitView = { readonly path: string | null; readonly statu
 
 export function useBotWorkPanelGitStatus(workspaceId: string, workspacePath: string | null, open: boolean, workRevision: string, slot?: BotSwitchSlot | null) {
   const [attempt, setAttempt] = useState(0);
+  const forceRefresh = useRef<{ workspaceId: string } | null>(null);
   const [view, setView] = useState<{ owner: string; path: string | null; status?: GitStatus; repos?: readonly BotGitRepository[]; loading: boolean; error?: boolean }>();
   useEffect(() => {
     if (!open || !workspaceId) { setView(undefined); return; }
@@ -32,7 +33,9 @@ export function useBotWorkPanelGitStatus(workspaceId: string, workspacePath: str
     // Coalesce short bursts of session transitions; no polling while idle or closed.
     const timer = setTimeout(async () => {
       try {
-        const result = await clientApi.projectAgentReadGitStatus({ workspaceId });
+        const refresh = forceRefresh.current?.workspaceId === workspaceId;
+        forceRefresh.current = null;
+        const result = await clientApi.projectAgentReadGitStatus({ workspaceId, ...(refresh ? { refresh: true } : {}) });
         if (result.kind === 'unavailable') update({ loading: false, error: true }, true);
         else if (result.kind === 'status') update({ loading: false, status: result });
         else if (result.kind === 'not-git' && (!disposed || ticket?.current())) {
@@ -56,5 +59,8 @@ export function useBotWorkPanelGitStatus(workspaceId: string, workspacePath: str
   const cached = slot?.read('workGit')?.value;
   const known = current ?? (open && cached?.path === workspacePath ? cached : undefined);
   return { status: known?.status, repos: known?.repos, loading: current?.loading ?? false, error: current?.error ?? false,
-    reload: () => setAttempt(value => value + 1) };
+    reload: () => {
+      forceRefresh.current = { workspaceId };
+      setAttempt(value => value + 1);
+    } };
 }
