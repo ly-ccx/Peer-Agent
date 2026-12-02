@@ -409,7 +409,7 @@ fn is_ack_or_command_snippet(compact: &str) -> bool {
     false
 }
 
-fn build_draft_title(content: &str) -> (&'static str, String) {
+pub(crate) fn build_draft_title(content: &str) -> (&'static str, String) {
     let compact = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if is_ack_or_command_snippet(&compact) {
         return ("fallback", "未命名沟通".to_owned());
@@ -423,7 +423,7 @@ fn build_draft_title(content: &str) -> (&'static str, String) {
     }
 }
 
-fn check_execution_available(meta: &Value, id: &str) -> Result<(), StoreError> {
+pub(crate) fn check_execution_available(meta: &Value, id: &str) -> Result<(), StoreError> {
     if conversation_execution::decode(meta, id)?.is_some_and(|run| !run.permits_new_run()) {
         return Err(StoreError::ExecutionBusy);
     }
@@ -660,7 +660,7 @@ impl ConversationStore {
         if files::identity(&path)?.is_none() {
             return Ok(Vec::new());
         }
-        let rows = log::read(&path, None)?;
+        let rows = log::read_records(&path, None)?;
         Ok(rows.into_iter().map(normalize_meta).collect())
     }
 
@@ -857,7 +857,7 @@ impl ConversationStore {
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
         let mut index = if files::identity(&file)?.is_some() {
-            log::read(&file, None)?
+            log::read_records(&file, None)?
         } else {
             Vec::new()
         };
@@ -899,7 +899,7 @@ impl ConversationStore {
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&meta, "created");
         Ok(meta)
     }
@@ -976,11 +976,11 @@ impl ConversationStore {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let rows = self.read_index_rows()?;
-        let Some(meta) = rows.into_iter().find(|row| row["id"] == id) else {
+        let Some(row) = crate::conversation_records::find_index_row(&self.index_path(), id, None)?
+        else {
             return Ok(None);
         };
-        let meta = with_message_count(meta);
+        let meta = with_message_count(normalize_meta(row.metadata));
         let body_path = self.directory.join(format!("{id}.jsonl"));
         let stream_path = self.directory.join(format!("{id}.stream.json"));
 
@@ -1046,7 +1046,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1061,7 +1061,7 @@ impl ConversationStore {
         index[pos]["updatedAt"] = json!(now);
         preview(&mut index[pos], &[]);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1073,7 +1073,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1081,7 +1081,7 @@ impl ConversationStore {
         index[pos]["mode"] = json!(normalize_mode(Some(mode)));
         index[pos]["updatedAt"] = json!(now_iso()?);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1093,7 +1093,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1101,7 +1101,7 @@ impl ConversationStore {
         index[pos]["fastMode"] = json!(fast_mode);
         index[pos]["updatedAt"] = json!(now_iso()?);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1117,14 +1117,14 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
         index[pos]["preferredExecutionIsolation"] = json!(normalize_isolation(Some(isolation)));
         index[pos]["updatedAt"] = json!(now_iso()?);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1144,13 +1144,13 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
         index[pos]["workspacePath"] = json!(trimmed);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1168,7 +1168,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1199,7 +1199,7 @@ impl ConversationStore {
         }
         index[pos]["updatedAt"] = json!(now_iso()?);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1212,49 +1212,30 @@ impl ConversationStore {
         if !valid_id(id, false) || !message.is_object() {
             return Err(StoreError::InvalidInput);
         }
-        let directory = self.write_directory()?;
-        let _held = crate::conversation_write::locks(&directory, Some(id), None)?;
-        let index_file = directory.join("index.jsonl");
-        let mut index = log::read(&index_file, None)?;
-        let Some(pos) = find_position(&index, id) else {
-            return Ok(None);
-        };
-
         if is_empty_user_message(message) {
-            return Ok(Some(with_message_count(normalize_meta(index[pos].clone()))));
+            return self
+                .read_metadata(id)
+                .map(|snapshot| {
+                    snapshot
+                        .metadata
+                        .map(|meta| with_message_count(normalize_meta(meta)))
+                })
+                .or_else(|error| match error {
+                    StoreError::NotFound => Ok(None),
+                    other => Err(other),
+                });
         }
-        check_execution_available(&index[pos], id)?;
-
-        let body_file = directory.join(format!("{id}.jsonl"));
-        let line = encode_jsonl_messages(std::slice::from_ref(message))?;
-        log::append(&body_file, &line, None)?;
-
-        let missing_title = index[pos]["title"].as_str().is_none_or(|s| s.is_empty());
-        if missing_title
-            && message["role"].as_str() == Some("user")
-            && let Some(content) = message["content"].as_str()
-            && !peer_protocol::javascript_trim(content).is_empty()
-        {
-            let (source, draft) = build_draft_title(content);
-            index[pos]["title"] = json!(draft);
-            index[pos]["titleSource"] = json!(source);
+        match self.commit_classic_message(id, message, &now_iso()?) {
+            Ok((meta, already_committed)) => {
+                let meta = normalize_meta(meta);
+                if !already_committed {
+                    self.write_change_event(&meta, "messages-updated");
+                }
+                Ok(Some(meta))
+            }
+            Err(StoreError::NotFound) => Ok(None),
+            Err(error) => Err(error),
         }
-
-        let next_count = if let Some(prev) = index[pos]["messageCount"].as_u64() {
-            prev + 1
-        } else {
-            decode_jsonl_messages(&body_file)?.len() as u64
-        };
-        let next_rev = index[pos]["contentRevision"].as_u64().unwrap_or(0) + 1;
-        index[pos]["messageCount"] = json!(next_count);
-        index[pos]["contentRevision"] = json!(next_rev);
-        index[pos]["contextSnapshot"] = Value::Null;
-        index[pos]["updatedAt"] = json!(now_iso()?);
-        preview(&mut index[pos], std::slice::from_ref(message));
-        let meta = normalize_meta(index[pos].clone());
-        log::replace(&index_file, &log::encode(&index)?, None)?;
-        self.write_change_event(&meta, "messages-updated");
-        Ok(Some(meta))
     }
 
     pub fn update_last_message(
@@ -1268,7 +1249,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, Some(id), None)?;
         let index_file = directory.join("index.jsonl");
-        let mut index = log::read(&index_file, None)?;
+        let mut index = log::read_records(&index_file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1290,7 +1271,7 @@ impl ConversationStore {
         index[pos]["updatedAt"] = json!(now_iso()?);
         preview(&mut index[pos], &messages);
         let mut out = normalize_meta(index[pos].clone());
-        log::replace(&index_file, &log::encode(&index)?, None)?;
+        log::replace_records(&index_file, &index, None)?;
         self.write_change_event(&out, "messages-updated");
         if let Some(obj) = out.as_object_mut() {
             obj.insert("messages".into(), Value::Array(messages));
@@ -1310,7 +1291,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, Some(id), None)?;
         let index_file = directory.join("index.jsonl");
-        let mut index = log::read(&index_file, None)?;
+        let mut index = log::read_records(&index_file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1335,7 +1316,7 @@ impl ConversationStore {
         index[pos]["updatedAt"] = json!(now_iso()?);
         preview(&mut index[pos], &durable);
         let mut out = normalize_meta(index[pos].clone());
-        log::replace(&index_file, &log::encode(&index)?, None)?;
+        log::replace_records(&index_file, &index, None)?;
         self.write_change_event(&out, "messages-updated");
         if let Some(obj) = out.as_object_mut() {
             obj.insert("messages".into(), Value::Array(durable));
@@ -1354,7 +1335,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1367,7 +1348,7 @@ impl ConversationStore {
         }
         index[pos]["updatedAt"] = json!(now);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1379,7 +1360,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1407,7 +1388,7 @@ impl ConversationStore {
         }
         index[pos]["updatedAt"] = json!(now);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1419,7 +1400,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1427,7 +1408,7 @@ impl ConversationStore {
         index[pos]["pinnedOrder"] = Value::Null;
         index[pos]["updatedAt"] = json!(now_iso()?);
         let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }
@@ -1436,7 +1417,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
 
         let mut pinned: Vec<(i64, String)> = index
             .iter()
@@ -1478,7 +1459,7 @@ impl ConversationStore {
                 row["pinnedOrder"] = order.clone();
             }
         }
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
 
         self.list_conversations_view(&ConversationListQuery {
             statuses: Some(vec!["active".to_owned()]),
@@ -1502,7 +1483,7 @@ impl ConversationStore {
         if files::identity(&file)?.is_none() {
             return Ok(json!({ "archivedIds": [], "archivedCount": 0 }));
         }
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let now = now_iso()?;
         let mut archived_ids = Vec::new();
         for row in &mut index {
@@ -1534,7 +1515,7 @@ impl ConversationStore {
             row["updatedAt"] = json!(now);
         }
         if !archived_ids.is_empty() {
-            log::replace(&file, &log::encode(&index)?, None)?;
+            log::replace_records(&file, &index, None)?;
         }
         Ok(json!({
             "archivedCount": archived_ids.len(),
@@ -1549,7 +1530,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read(&file, None)?;
+        let mut index = log::read_records(&file, None)?;
         let Some(pos) = find_position(&index, id) else {
             return Ok(None);
         };
@@ -1564,7 +1545,7 @@ impl ConversationStore {
         index[pos]["lifetimeUsage"] = next_usage.clone();
         index[pos]["updatedAt"] = json!(now_iso()?);
         let updated = normalize_meta(index[pos].clone());
-        log::replace(&file, &log::encode(&index)?, None)?;
+        log::replace_records(&file, &index, None)?;
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(next_usage))
     }

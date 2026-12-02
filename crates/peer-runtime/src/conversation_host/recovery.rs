@@ -263,7 +263,7 @@ impl NativeConversationRuntime {
             control(cancel, deadline)?;
             guard.current(store)?;
             let history =
-                store.read_committed(&run.identity.conversation_id, None, 8 * 1024 * 1024)?;
+                store.read_committed_message(&run.identity.conversation_id, &pending.message_id)?;
             let Some(message) =
                 history.history.messages.iter().find(|m| {
                     m["id"] == pending.message_id && m["streamId"] == run.identity.stream_id

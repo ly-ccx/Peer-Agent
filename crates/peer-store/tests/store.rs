@@ -122,7 +122,7 @@ fn recent_committed_kind_scans_long_history_and_excludes_live_suffix() {
     let dir = root.path().join("conversations");
     let body = format!(
         "{{\"id\":\"old\",\"kind\":\"agent_turn\"}}\n{}{{\"id\":\"recent\",\"kind\":\"agent_turn\"}}\n{{\"id\":\"live\",\"kind\":\"agent_turn\"}}\n{{\"id\":\"suffix\",\"kind\":\"agent_turn\"}}\n",
-        "{\"kind\":\"agent_reply\",\"role\":\"assistant\",\"content\":\"old reply\",\"meta\":[1,2,3,4]}\n".repeat(10_000),
+        "{\"id\":\"legacy\",\"kind\":\"agent_reply\",\"role\":\"assistant\",\"content\":\"old reply\",\"meta\":[1,2,3,4]}\n".repeat(10_000),
     );
     fs::write(dir.join("c.jsonl"), body).unwrap();
     fs::write(

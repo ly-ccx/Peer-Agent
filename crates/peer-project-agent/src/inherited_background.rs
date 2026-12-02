@@ -18,7 +18,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 const MAX_BACKGROUND_CHARS: usize = 64_000;
-const MAX_READ_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,47 +84,42 @@ fn is_valid_iso_timestamp(value: &str) -> bool {
     !trimmed.is_empty() && OffsetDateTime::parse(trimmed, &Rfc3339).is_ok()
 }
 
-fn build_data(
-    conversation_id: &str,
-    content_revision: u64,
-    excluded_from_message_id: Option<String>,
-    rows: &[Value],
-    captured_at: &str,
-) -> Result<InheritedBackgroundData, ProjectError> {
-    if !is_valid_iso_timestamp(captured_at) {
-        return Err(ProjectError::code("BACKGROUND_INVALID_TIME"));
-    }
-
-    let summary_index = rows
-        .iter()
-        .rposition(|row| js_truthy(row.get("_compaction")));
-    if let Some(idx) = summary_index {
-        let summary_row = &rows[idx];
-        let is_user = summary_row.get("role").and_then(Value::as_str) == Some("user");
-        let valid_text = summary_row
-            .get("content")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !javascript_trim(s).is_empty());
-        if !is_user || !valid_text {
-            return Err(ProjectError::code("BACKGROUND_SUMMARY_INVALID"));
+#[derive(Default)]
+struct BackgroundProjection {
+    compacted: bool,
+    covered_message_ids: Vec<String>,
+    effective_ids: Vec<String>,
+    entries: Vec<InheritedBackgroundEntry>,
+    missing_items: Vec<InheritedBackgroundMissingItem>,
+    character_count: usize,
+    error: Option<ProjectError>,
+}
+impl BackgroundProjection {
+    fn observe(&mut self, row: &Value) {
+        if js_truthy(row.get("_compaction")) {
+            self.compacted = true;
+            self.covered_message_ids.append(&mut self.effective_ids);
+            self.entries.clear();
+            self.missing_items.clear();
+            self.character_count = 0;
+            self.error = if row["role"] != "user"
+                || row["content"]
+                    .as_str()
+                    .is_none_or(|text| javascript_trim(text).is_empty())
+            {
+                Some(ProjectError::code("BACKGROUND_SUMMARY_INVALID"))
+            } else {
+                None
+            };
+        }
+        self.effective_ids
+            .push(row["id"].as_str().unwrap_or("").to_owned());
+        if self.error.is_none() {
+            self.error = self.project(row).err();
         }
     }
 
-    let mut covered_message_ids = Vec::new();
-    let effective_rows = if let Some(idx) = summary_index {
-        for row in &rows[..idx] {
-            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-            covered_message_ids.push(id.to_owned());
-        }
-        &rows[idx..]
-    } else {
-        rows
-    };
-
-    let mut missing_items = Vec::new();
-    let mut entries = Vec::new();
-
-    for row in effective_rows {
+    fn project(&mut self, row: &Value) -> Result<(), ProjectError> {
         let Some(id) = row
             .get("id")
             .and_then(Value::as_str)
@@ -140,14 +134,14 @@ fn build_data(
             return Err(ProjectError::code("BACKGROUND_MESSAGE_INVALID"));
         }
         if role == "system" || role == "developer" {
-            continue;
+            return Ok(());
         }
         if role == "tool" {
-            missing_items.push(InheritedBackgroundMissingItem {
+            self.missing_items.push(InheritedBackgroundMissingItem {
                 source_message_id: id.to_owned(),
                 reason: "tool_result_requires_evidence_resolver".to_owned(),
             });
-            continue;
+            return Ok(());
         }
         let has_tool_calls = row
             .get("tool_calls")
@@ -163,7 +157,7 @@ fn build_data(
                     })
                 });
         if has_tool_calls || has_non_text_segments {
-            missing_items.push(InheritedBackgroundMissingItem {
+            self.missing_items.push(InheritedBackgroundMissingItem {
                 source_message_id: id.to_owned(),
                 reason: "tool_material_requires_evidence_resolver".to_owned(),
             });
@@ -178,7 +172,7 @@ fn build_data(
             Some(v) if !v.is_null() && !v.is_string()
         );
         if has_attachments || non_string_content {
-            missing_items.push(InheritedBackgroundMissingItem {
+            self.missing_items.push(InheritedBackgroundMissingItem {
                 source_message_id: id.to_owned(),
                 reason: "attachment_material_requires_evidence_resolver".to_owned(),
             });
@@ -192,44 +186,52 @@ fn build_data(
             } else {
                 "text"
             };
-            entries.push(InheritedBackgroundEntry {
+            self.character_count += content.chars().count();
+            if self.character_count > MAX_BACKGROUND_CHARS {
+                return Err(ProjectError::code("BACKGROUND_BUDGET_EXCEEDED"));
+            }
+            self.entries.push(InheritedBackgroundEntry {
                 source_message_id: id.to_owned(),
                 source_role: role.to_owned(),
                 kind: kind.to_owned(),
                 text: content.to_owned(),
             });
         }
+
+        Ok(())
     }
 
-    let character_count: usize = entries.iter().map(|e| e.text.chars().count()).sum();
-    if character_count > MAX_BACKGROUND_CHARS {
-        return Err(ProjectError::code("BACKGROUND_BUDGET_EXCEEDED"));
+    fn finish(
+        self,
+        history: peer_protocol::PersistedHistory,
+        captured_at: &str,
+    ) -> Result<InheritedBackgroundData, ProjectError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let requires_missing_confirmation = !self.missing_items.is_empty();
+        let status = if requires_missing_confirmation {
+            "partial"
+        } else if self.compacted {
+            "compacted"
+        } else {
+            "full"
+        };
+        Ok(InheritedBackgroundData {
+            schema_version: 1,
+            source_conversation_id: history.conversation_id,
+            source_revision: history.content_revision,
+            captured_at: captured_at.to_owned(),
+            excluded_from_message_id: history.excluded_from_message_id,
+            covered_message_ids: self.covered_message_ids,
+            entries: self.entries,
+            missing_items: self.missing_items,
+            character_count: self.character_count,
+            status: status.to_owned(),
+            requires_missing_confirmation,
+            scope: None,
+        })
     }
-
-    let status = if !missing_items.is_empty() {
-        "partial"
-    } else if summary_index.is_some() {
-        "compacted"
-    } else {
-        "full"
-    }
-    .to_owned();
-    let requires_missing_confirmation = !missing_items.is_empty();
-
-    Ok(InheritedBackgroundData {
-        schema_version: 1,
-        source_conversation_id: conversation_id.to_owned(),
-        source_revision: content_revision,
-        captured_at: captured_at.to_owned(),
-        excluded_from_message_id,
-        covered_message_ids,
-        entries,
-        missing_items,
-        character_count,
-        status,
-        requires_missing_confirmation,
-        scope: None,
-    })
 }
 
 fn is_valid_snapshot_id(id: &str) -> bool {
@@ -331,33 +333,35 @@ pub fn capture_inherited_background(
     conversation_id: &str,
     captured_at: &str,
 ) -> Result<CapturedBackground, ProjectError> {
+    if !is_valid_iso_timestamp(captured_at) {
+        return Err(ProjectError::code("BACKGROUND_INVALID_TIME"));
+    }
     let store = ConversationStore::new(data_home);
-    let snap1 = store
-        .read_committed(conversation_id, None, MAX_READ_BUDGET_BYTES)
-        .map_err(|e| match e {
+    let (projection, source) = store
+        .fold_committed(
+            conversation_id,
+            BackgroundProjection::default,
+            |projection, row, _| {
+                projection.observe(&row);
+                Ok(())
+            },
+        )
+        .map_err(|error| match error {
             StoreError::NotFound => ProjectError::code("NOT_FOUND"),
-            _ => ProjectError::new("SNAPSHOT_FAILED", e.code()),
+            _ => ProjectError::new("SNAPSHOT_FAILED", error.code()),
         })?;
-    let data = build_data(
-        &snap1.history.conversation_id,
-        snap1.history.content_revision,
-        snap1.history.excluded_from_message_id.clone(),
-        &snap1.history.messages,
-        captured_at,
-    )?;
+    let data = projection.finish(source.history, captured_at)?;
     let data_json = serde_json::to_string(&data)
         .map_err(|e| ProjectError::new("SNAPSHOT_FAILED", e.to_string()))?;
     let content_hash = sha256_hex(data_json.as_bytes());
-
-    let snap2 = store
-        .read_committed(conversation_id, None, MAX_READ_BUDGET_BYTES)
-        .map_err(|e| match e {
+    // Verify the scan source again immediately before publishing the artifact.
+    let (_, observed) = store
+        .fold_committed(conversation_id, || (), |_, _, _| Ok(()))
+        .map_err(|error| match error {
             StoreError::NotFound => ProjectError::code("BACKGROUND_VERSION_CHANGED"),
-            _ => ProjectError::new("SNAPSHOT_FAILED", e.code()),
+            _ => ProjectError::new("SNAPSHOT_FAILED", error.code()),
         })?;
-    if snap2.source_revision != snap1.source_revision
-        || snap2.history.content_revision != snap1.history.content_revision
-    {
+    if observed.source_revision != source.source_revision {
         return Err(ProjectError::code("BACKGROUND_VERSION_CHANGED"));
     }
 

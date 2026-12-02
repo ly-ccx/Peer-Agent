@@ -1,0 +1,266 @@
+//! Project only the committed history needed by a Bot turn.
+use super::{MAX_BOT_HISTORY_MESSAGES, UserAnchorCandidate, compaction_marker};
+use peer_store::{ConversationStore, StoreError};
+use serde_json::Value;
+use std::collections::{HashSet, VecDeque};
+
+const CONTEXT_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct TurnHistory {
+    pub users: Vec<UserAnchorCandidate>,
+    pub user_ids: HashSet<String>,
+    pub answered_ids: HashSet<String>,
+    pub report_keys: HashSet<String>,
+    pub reported_revisions: HashSet<String>,
+    pub model_rows: Vec<Value>,
+    pub retry_rows: Vec<Value>,
+    pub yield_row: Option<Value>,
+    boundary: Option<(usize, Value)>,
+    live: VecDeque<(Value, usize)>,
+    live_bytes: usize,
+    ordinal: usize,
+}
+
+fn anchored(message: &Value, key: &str, anchors: &[String]) -> bool {
+    message[key].as_array().into_iter().flatten().any(|id| {
+        id.as_str()
+            .is_some_and(|id| anchors.iter().any(|anchor| anchor == id))
+    })
+}
+
+pub(super) fn model_row(message: &Value) -> bool {
+    compaction_marker(message).is_none()
+        && !matches!(message["kind"].as_str(), Some("agent_turn" | "system_card"))
+        && matches!(message["role"].as_str(), Some("user" | "assistant"))
+        && (!message["content"].as_str().unwrap_or("").trim().is_empty()
+            || (message["role"] == "user"
+                && message["attachments"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())))
+}
+
+impl TurnHistory {
+    fn observe_reply(&mut self, row: &Value) {
+        self.answered_ids.extend(
+            row["replyTo"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        );
+        let keys: Vec<_> = row["meta"]["reportFactKeys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        self.report_keys
+            .extend(keys.iter().map(|key| (*key).to_owned()));
+        if row["role"] != "assistant" {
+            return;
+        }
+        for source in [&row["sources"], &row["meta"]["sources"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let prefix = crate::reply::result_fact_key(source, "");
+            self.reported_revisions.extend(
+                keys.iter()
+                    .filter(|key| key.strip_prefix(&prefix).is_some_and(|rev| !rev.is_empty()))
+                    .map(|key| (*key).to_owned()),
+            );
+            self.reported_revisions.extend(
+                row["meta"]["sessionStates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|state| {
+                        state["sessionId"] == source
+                            && matches!(
+                                state["status"].as_str(),
+                                Some("result_ready" | "completed")
+                            )
+                    })
+                    .filter_map(|state| {
+                        state["sourceRevision"]
+                            .as_str()
+                            .filter(|rev| !rev.is_empty())
+                    })
+                    .map(|revision| crate::reply::result_fact_key(source, revision)),
+            );
+        }
+    }
+
+    fn observe(&mut self, row: Value, bytes: usize, anchors: &[String], deferred: &HashSet<&str>) {
+        let ordinal = self.ordinal;
+        self.ordinal += 1;
+        let kind = row["kind"].as_str().unwrap_or("");
+        let id = row["id"].as_str().unwrap_or("");
+        if kind == "user_input"
+            && id
+                .strip_prefix("input-")
+                .is_some_and(|id| deferred.contains(id))
+        {
+            return;
+        }
+        if compaction_marker(&row).is_some() {
+            self.boundary = Some((ordinal, row));
+            self.live.clear();
+            self.live_bytes = 0;
+            return;
+        }
+        if (kind == "user_input" || (kind.is_empty() && row["role"] == "user"))
+            && self.user_ids.insert(id.to_owned())
+        {
+            self.users.push(UserAnchorCandidate {
+                message_id: id.to_owned(),
+                input_id: row["inputId"]
+                    .as_str()
+                    .or_else(|| id.strip_prefix("input-"))
+                    .map(str::to_owned),
+                text: row["content"].as_str().unwrap_or("").to_owned(),
+            });
+        }
+        if kind == "agent_reply" {
+            self.observe_reply(&row);
+            if anchored(&row, "replyTo", anchors) {
+                self.yield_row = None;
+                self.retry_rows.clear();
+            }
+        }
+        if kind == "agent_turn" {
+            let outcome = &row["meta"]["diagnosticTiming"]["outcome"];
+            if row["turnKind"] == "user"
+                && !anchors.is_empty()
+                && row["userInputs"].as_array().is_some_and(|ids| {
+                    ids.len() == anchors.len()
+                        && ids.iter().zip(anchors).all(|(id, anchor)| id == anchor)
+                })
+            {
+                self.yield_row = (outcome == "yielded").then(|| serde_json::json!({
+                    "id": id,
+                    "kind": "agent_turn",
+                    "turnKind": "user",
+                    "turnId": row["turnId"],
+                    "userInputs": row["userInputs"],
+                    "meta": {"yieldCount": row["meta"]["yieldCount"], "diagnosticTiming": {"outcome": "yielded"}}
+                }));
+            }
+            let anchor_key = if row["userInputs"].is_array() {
+                "userInputs"
+            } else {
+                "replyTo"
+            };
+            if matches!(outcome.as_str(), Some("stopped" | "error"))
+                && anchored(&row, anchor_key, anchors)
+            {
+                self.retry_rows.clear();
+                self.retry_rows.push(row);
+            }
+            return;
+        }
+        if model_row(&row) {
+            while !self.live.is_empty()
+                && (self.live.len() >= MAX_BOT_HISTORY_MESSAGES
+                    || self.live_bytes + bytes > CONTEXT_WINDOW_BYTES)
+            {
+                self.live_bytes -= self.live.pop_front().unwrap().1;
+            }
+            self.live.push_back((row, bytes));
+            self.live_bytes += bytes;
+        }
+    }
+}
+
+pub(super) fn read_turn_history(
+    store: &ConversationStore,
+    id: &str,
+    anchors: &[String],
+    deferred: &HashSet<&str>,
+) -> Result<TurnHistory, StoreError> {
+    let (mut history, source) =
+        store.fold_committed(id, TurnHistory::default, |history, row, bytes| {
+            history.observe(row, bytes, anchors, deferred);
+            Ok(())
+        })?;
+
+    let retained: HashSet<_> = history
+        .boundary
+        .as_ref()
+        .into_iter()
+        .flat_map(|(_, marker)| {
+            compaction_marker(marker).unwrap()["historySelection"]["retainedMessageIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        })
+        .collect();
+    let retry_turn = history
+        .retry_rows
+        .first()
+        .and_then(|row| row["turnId"].as_str().or_else(|| row["id"].as_str()));
+    if (!retained.is_empty() && history.live.len() < MAX_BOT_HISTORY_MESSAGES)
+        || retry_turn.is_some()
+    {
+        let ((retained_rows, stopped_card, _), second) = store.fold_committed(
+            id,
+            || (VecDeque::<(Value, usize)>::new(), None, (0, 0)),
+            |(rows, stopped_card, (ordinal, total_bytes)), row, bytes| {
+                let before = history
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|(at, _)| *ordinal < *at);
+                *ordinal += 1;
+                if retry_turn.is_some_and(|id| row["turnId"] == id)
+                    && row["kind"] == "system_card"
+                    && row["card"] == "agent_stopped"
+                {
+                    *stopped_card = Some(row);
+                } else if let Some(id) = row["id"].as_str()
+                    && before
+                    && retained.contains(id)
+                    && model_row(&row)
+                    && !(row["kind"] == "user_input"
+                        && id
+                            .strip_prefix("input-")
+                            .is_some_and(|id| deferred.contains(id)))
+                {
+                    while !rows.is_empty()
+                        && (rows.len() + history.live.len() >= MAX_BOT_HISTORY_MESSAGES
+                            || *total_bytes + history.live_bytes + bytes > CONTEXT_WINDOW_BYTES)
+                    {
+                        *total_bytes -= rows.pop_front().unwrap().1;
+                    }
+                    if rows.len() + history.live.len() < MAX_BOT_HISTORY_MESSAGES
+                        && (history.live.is_empty()
+                            || *total_bytes + history.live_bytes + bytes <= CONTEXT_WINDOW_BYTES)
+                    {
+                        rows.push_back((row, bytes));
+                        *total_bytes += bytes;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if source.source_revision != second.source_revision {
+            return Err(StoreError::VersionChanged);
+        }
+        history
+            .model_rows
+            .extend(retained_rows.into_iter().map(|(row, _)| row));
+        history.retry_rows.extend(stopped_card);
+    }
+    history
+        .model_rows
+        .extend(history.boundary.take().map(|(_, marker)| marker));
+    history
+        .model_rows
+        .extend(history.live.drain(..).map(|(row, _)| row));
+    Ok(history)
+}

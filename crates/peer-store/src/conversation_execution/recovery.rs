@@ -70,7 +70,8 @@ impl ConversationRecovery {
         {
             return Err(StoreError::ExecutionChanged);
         }
-        let snapshot = store.read_committed(&run.identity.conversation_id, None, log::MAX_BYTES)?;
+        let snapshot =
+            store.read_committed_message(&run.identity.conversation_id, &pending.message_id)?;
         let row = snapshot
             .history
             .messages

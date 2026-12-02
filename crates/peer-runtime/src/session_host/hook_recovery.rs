@@ -213,7 +213,7 @@ impl NativeSessionHost {
                 let capability = required("capabilityId")?;
                 let dispatch = required("dispatchId")?;
                 let store = ConversationStore::new(&self.home);
-                let snapshot = store.read_committed(conversation, None, 8 * 1024 * 1024)?;
+                let snapshot = store.read_committed_message(conversation, &intent.message_id)?;
                 let Some(message) = snapshot
                     .history
                     .messages

@@ -238,19 +238,16 @@ impl ConversationStore {
         let id = &expected.history.conversation_id;
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, Some(id), None)?;
-        let current = self.read_committed(id, None, 8 * 1024 * 1024)?;
+        let current = self.read_execution_history(id)?;
+        let records = crate::conversation_records::ConversationRecords::open(&directory, id, None)?;
         if current.source_revision != expected.source_revision
-            || current.history.excluded_from_message_id.is_some()
+            || records.snapshot(Vec::new()).source_revision != current.source_revision
+            || records.excluded().is_some()
         {
             return Err(StoreError::ContextConflict);
         }
-        let index = directory.join("index.jsonl");
-        let mut rows = log::read(&index, None)?;
-        let position = rows
-            .iter()
-            .position(|r| r["id"] == *id)
-            .ok_or(StoreError::NotFound)?;
-        let model = context_model_key(&rows[position]);
+        let mut metadata = records.row.metadata.clone();
+        let model = context_model_key(&metadata);
         if !valid(snapshot, id, &model)
             || integer(&snapshot["contentRevision"]) != Some(current.history.content_revision)
         {
@@ -291,7 +288,7 @@ impl ConversationStore {
             })
             .transpose()?
             .or_else(|| {
-                rows[position]
+                metadata
                     .get("contextSnapshot")
                     .filter(|v| !v.is_null())
                     .cloned()
@@ -321,21 +318,22 @@ impl ConversationStore {
         if bytes.len() > 65536 {
             return Err(StoreError::HistoryLimit);
         }
-        current.check_index(&index)?;
+        metadata["contextSnapshot"] = next;
+        let (index, encoded) = records.prepare_index(&metadata, None)?;
+        records.check()?;
         log::replace(&file, &bytes, None)?;
         before_index()?;
-        rows[position]["contextSnapshot"] = next;
-        current
-            .check_index(&index)
-            .map_err(|_| StoreError::ContextCommitUncertain)?;
-        log::replace(&index, &log::encode(&rows)?, None)
-            .map_err(|_| StoreError::ContextCommitUncertain)?;
-        let after = self.read_committed(id, None, 8 * 1024 * 1024)?;
-        if after.history.messages != current.history.messages
-            || after.history.excluded_from_message_id.is_some()
-        {
-            return Err(StoreError::ContextConflict);
-        }
-        Ok(after)
+        log::publish_replacement(&records.index, index, &records.row.version, None, || {
+            records.check()
+        })
+        .map_err(|_| StoreError::ContextCommitUncertain)?;
+        records
+            .published_snapshot(
+                records.revision,
+                Some(&encoded),
+                None,
+                current.history.messages,
+            )
+            .map_err(|_| StoreError::ContextCommitUncertain)
     }
 }

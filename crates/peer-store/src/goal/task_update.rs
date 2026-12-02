@@ -366,56 +366,62 @@ pub(super) fn observed_scoped_evidence(
     }
     let store = ConversationStore::new(home);
     let pending = store.read_conversation_execution(conversation)?;
-    let history = store.read_committed(conversation, None, log::MAX_BYTES)?;
-    let mut found = HashSet::new();
-    for msg in &history.history.messages {
-        log::check_cancel(cancel)?;
-        if msg["role"] != "assistant" || msg["pending"] == true {
-            continue;
-        }
-        if verifier.as_ref().is_some_and(|scope| {
-            msg["nativeVerifierId"] != scope.id
-                || msg["nativeGoalPlanId"] != plan
-                || msg["streamId"] != scope.stream
-                || msg["kind"] != "agent_activity"
-        }) {
-            continue;
-        }
-        for segment in msg["segments"].as_array().into_iter().flatten() {
-            if segment["type"] != "tool-call" {
-                continue;
+    let (found, _) = store
+        .fold_committed(conversation, HashSet::new, |found, msg, _| {
+            log::check_cancel(cancel)?;
+            if msg["role"] != "assistant" || msg["pending"] == true {
+                return Ok(());
             }
-            let Some(call) = segment["toolCallId"].as_str() else {
-                continue;
-            };
             if verifier.as_ref().is_some_and(|scope| {
-                !msg["permissionGrants"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|grant| {
-                        grant["toolCallId"] == call
-                            && grant["granted"] == true
-                            && grant["metadata"]["readonlyWorkerId"] == scope.id
-                    })
+                msg["nativeVerifierId"] != scope.id
+                    || msg["nativeGoalPlanId"] != plan
+                    || msg["streamId"] != scope.stream
+                    || msg["kind"] != "agent_activity"
             }) {
-                continue;
+                return Ok(());
             }
-            if pending.as_ref().is_some_and(|run| {
-                run.pending_tools
-                    .iter()
-                    .any(|active| active.tool_call_id == call)
-            }) {
-                continue;
-            }
-            for row in records.iter().filter(|row| row["toolCallId"] == call) {
-                let reference = row["evidenceRef"].as_str().ok_or(GoalError::Invalid)?;
-                if supports_reference(msg, segment, row, call, reference)? {
-                    found.insert(reference.to_owned());
+            for segment in msg["segments"].as_array().into_iter().flatten() {
+                if segment["type"] != "tool-call" {
+                    continue;
+                }
+                let Some(call) = segment["toolCallId"].as_str() else {
+                    continue;
+                };
+                if verifier.as_ref().is_some_and(|scope| {
+                    !msg["permissionGrants"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|grant| {
+                            grant["toolCallId"] == call
+                                && grant["granted"] == true
+                                && grant["metadata"]["readonlyWorkerId"] == scope.id
+                        })
+                }) {
+                    continue;
+                }
+                if pending.as_ref().is_some_and(|run| {
+                    run.pending_tools
+                        .iter()
+                        .any(|active| active.tool_call_id == call)
+                }) {
+                    continue;
+                }
+                for row in records.iter().filter(|row| row["toolCallId"] == call) {
+                    let reference = row["evidenceRef"].as_str().ok_or(StoreError::GoalCorrupt)?;
+                    if supports_reference(&msg, segment, row, call, reference)
+                        .map_err(|_| StoreError::GoalCorrupt)?
+                    {
+                        found.insert(reference.to_owned());
+                    }
                 }
             }
-        }
-    }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            StoreError::GoalCorrupt => GoalError::Invalid,
+            other => other.into(),
+        })?;
     Ok(found)
 }
 

@@ -1133,75 +1133,69 @@ impl BotDirectory {
                 familiarize_offer,
             });
         };
-        let (all_messages, source_version) =
-            match self
-                .conversations
-                .read_committed(conv_id, None, 8 * 1024 * 1024)
-            {
-                Ok(s) => (s.history.messages, s.source_revision),
-                Err(peer_store::StoreError::NotFound) => {
-                    return Ok(InteractionPage {
-                        messages: Vec::new(),
-                        next_cursor: None,
-                        source_version: "0".to_owned(),
-                        familiarize_offer,
-                    });
-                }
-                Err(peer_store::StoreError::HistoryLimit) => {
-                    match self
-                        .conversations
-                        .read_conversation_window(conv_id, None, None, true)
-                    {
-                        Ok(Some(page)) => {
-                            let msgs = page["window"].as_array().cloned().unwrap_or_default();
-                            let rev = page["meta"]["contentRevision"]
-                                .as_u64()
-                                .map(|r| format!("window-rev-{r}"))
-                                .unwrap_or_else(|| format!("window-len-{}", msgs.len()));
-                            (msgs, rev)
+        let cap = limit.clamp(1, 200);
+        let page = self.conversations.fold_committed(
+            conv_id,
+            || (std::collections::VecDeque::new(), false, false),
+            |(visible, found_cursor, has_more), row, _| {
+                if !*found_cursor && is_visible_bot_message(&row) {
+                    if before_message_id.is_some_and(|cursor| row["id"] == cursor) {
+                        *found_cursor = true;
+                    } else {
+                        if visible.len() == cap {
+                            visible.pop_front();
+                            *has_more = true;
                         }
-                        Ok(None) => {
-                            return Ok(InteractionPage {
-                                messages: Vec::new(),
-                                next_cursor: None,
-                                source_version: "0".to_owned(),
-                                familiarize_offer,
-                            });
-                        }
-                        Err(e) => return Err(e.into()),
+                        visible.push_back(row);
                     }
                 }
-                Err(e) => return Err(e.into()),
-            };
-        let visible: Vec<_> = all_messages
-            .iter()
-            .filter(|message| is_visible_bot_message(message))
-            .collect();
-        let end = match before_message_id {
-            Some(cursor_id) => visible
-                .iter()
-                .position(|m| m["id"].as_str() == Some(cursor_id))
-                .unwrap_or(visible.len()),
-            None => visible.len(),
+                Ok(())
+            },
+        );
+        let ((selected, _, has_more), source) = match page {
+            Ok(value) => value,
+            Err(StoreError::NotFound) => {
+                return Ok(InteractionPage {
+                    messages: Vec::new(),
+                    next_cursor: None,
+                    source_version: "0".to_owned(),
+                    familiarize_offer,
+                });
+            }
+            Err(error) => return Err(error.into()),
         };
-        let cap = limit.clamp(1, 200);
-        let start = end.saturating_sub(cap);
-        let selected = &visible[start..end];
+        let source_version = source.source_revision;
         let turn_ids: HashSet<_> = selected
             .iter()
             .filter_map(|row| row["turnId"].as_str())
             .collect();
-        let turns = all_messages
-            .iter()
-            .filter_map(|row| {
-                let id = row["id"].as_str()?;
-                (message_kind(row) == "agent_turn" && turn_ids.contains(id)).then_some((id, row))
-            })
-            .collect::<HashMap<_, _>>();
+        let mut turns = HashMap::new();
+        if !turn_ids.is_empty() {
+            let (linked, observed) =
+                self.conversations
+                    .fold_committed(conv_id, HashMap::new, |turns, mut row, _| {
+                        if message_kind(&row) == "agent_turn"
+                            && let Some(id) = row["id"].as_str().filter(|id| turn_ids.contains(id))
+                        {
+                            let id = id.to_owned();
+                            // The process view owns rounds. The interaction page
+                            // only carries the public narration and timing.
+                            if let Some(record) = row.as_object_mut() {
+                                record.remove("rounds");
+                            }
+                            turns.insert(id, row);
+                        }
+                        Ok(())
+                    })?;
+            if source_version != observed.source_revision {
+                return Err(StoreError::VersionChanged.into());
+            }
+            turns = linked;
+        }
         let mut page = Vec::with_capacity(selected.len() + turns.len());
         let mut included = HashSet::new();
-        for message in selected {
-            let mut presentation = (*message).clone();
+        for message in &selected {
+            let mut presentation = message.clone();
             let turn = message["turnId"].as_str().and_then(|id| turns.get(id));
             if let Some(turn) = turn {
                 if let Some(kind) = turn["turnKind"].as_str() {
@@ -1222,7 +1216,7 @@ impl BotDirectory {
             let Some(turn) = turns.get(turn_id) else {
                 continue;
             };
-            let mut turn = (*turn).clone();
+            let mut turn = turn.clone();
             crate::runner::hydrate_agent_turn_record(&self.data_home, workspace_id, &mut turn);
             if !turn["publicUpdates"]
                 .as_array()
@@ -1246,9 +1240,9 @@ impl BotDirectory {
                 "meta": { "workId": turn["meta"]["workId"] },
             }));
         }
-        let next_cursor = if start > 0 {
+        let next_cursor = if has_more {
             selected
-                .first()
+                .front()
                 .and_then(|m| m["id"].as_str())
                 .map(str::to_owned)
         } else {
@@ -1842,20 +1836,34 @@ impl BotDirectory {
             .read(workspace_id)
             .filter(BotProfile::is_active)?;
         let conv_id = profile.agent_conversation_id?;
-        let snap = self
+        let (facts, _) = self
             .conversations
-            .read_committed(&conv_id, None, 8 * 1024 * 1024)
+            .fold_committed(&conv_id, Vec::new, |facts, row, _| {
+                let kind = message_kind(&row);
+                if row.get("_compaction").is_none_or(|v| !v.is_object())
+                    && row.get("compaction").is_none_or(|v| !v.is_object())
+                    && (matches!(kind, "user_input" | "agent_reply")
+                        || (kind.is_empty()
+                            && matches!(row["role"].as_str(), Some("user" | "assistant"))))
+                {
+                    facts.push(json!({
+                        "id": row["id"], "role": row["role"], "kind": kind,
+                        "inputId": row["inputId"], "answerTo": row["answerTo"],
+                        "question": row["question"], "createdAt": row["createdAt"],
+                    }));
+                }
+                Ok(())
+            })
             .ok()?;
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let states = project_reply_questions(&snap.history.messages, now_ms);
+        let states = project_reply_questions(&facts, now_ms);
         let state = states.get(question_id).map(|s| s.state)?;
         if state == QuestionState::Open {
             let queued = InputQueue::new(&self.data_home)
                 .list_unconsumed_meta(workspace_id)
                 .unwrap_or_default();
             if !queued.is_empty() {
-                let merged =
-                    project_reply_questions_with_queued(&snap.history.messages, &queued, now_ms);
+                let merged = project_reply_questions_with_queued(&facts, &queued, now_ms);
                 return merged.get(question_id).map(|s| s.state);
             }
         }

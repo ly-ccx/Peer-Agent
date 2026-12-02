@@ -53,6 +53,7 @@ pub use mcp_credentials::{McpCredentialBinding, McpCredentialStore, McpCredentia
 mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;
+mod conversation_records;
 mod conversation_terminal;
 mod conversation_write;
 pub use context_accounting::context_model_key;

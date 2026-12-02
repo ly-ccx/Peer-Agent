@@ -1807,6 +1807,14 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
     let (entry, profile) = host.bind_workspace(ws.path(), Some("CompactBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
 
+    let metadata = host
+        .conversations()
+        .read_metadata(&conv_id)
+        .unwrap()
+        .metadata
+        .unwrap();
+    kxt_history::seed_conversation(home.path(), &conv_id, metadata);
+
     // Seed prior conversation history
     host.conversations()
         .append_message_idempotent(
@@ -1907,7 +1915,7 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
 
     let raw = host
         .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .read_execution_history(&conv_id)
         .unwrap()
         .history
         .messages;
@@ -5728,8 +5736,8 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     let index_path = home.path().join("conversations/index.jsonl");
     let conv_id_clone = conv_id.clone();
     let server = start_mock_server(vec![Box::new(move |_req| {
-        // Sabotage index.jsonl messageCount after consume() wrote the user input so
-        // persist_fallback_reply fails with StoreError::CommitUncertain on commit.
+        // Sabotage the index after consumption so the missing canonical rows
+        // block fallback publication and leave the pending input unsettled.
         let mut rows: Vec<Value> = fs::read_to_string(&index_path)
             .unwrap()
             .lines()
@@ -5753,9 +5761,9 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     assert!(
         matches!(
             report.last_turn.as_ref().map(|t| &t.end),
-            Some(TurnEndKind::Failed { code }) if code == "STORE_COMMIT_UNCERTAIN"
+            Some(TurnEndKind::Failed { code }) if code == "BACKGROUND_HISTORY_MISSING"
         ),
-        "expected Failed(STORE_COMMIT_UNCERTAIN), got {:?}",
+        "expected Failed(BACKGROUND_HISTORY_MISSING), got {:?}",
         report.last_turn
     );
 
@@ -12388,3 +12396,7 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     );
     host.close();
 }
+
+#[path = "../../peer-store/tests/support/kxt_history.rs"]
+#[allow(dead_code)]
+mod kxt_history;
