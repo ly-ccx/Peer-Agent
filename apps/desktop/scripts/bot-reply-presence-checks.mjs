@@ -30,8 +30,9 @@ export async function checkReplyPresence({ page, reply, report, until, state, qu
     const quote = [...footerNode.querySelectorAll(':scope > button')].find(item => item !== buttonNode && item.textContent.trim() === '引用');
     const quoteRight = quote ? quote.getBoundingClientRect().right : null;
     return { bodyRight: body.right, bodyLeft: body.left, textLeft, textRight, footerLeft: footer.left, actionLeft: button.left,
-      columnRight: column.right, fits: button.left >= column.left && button.right <= column.right && (quoteRight === null || quoteRight <= column.right + 1),
-      aligned: Math.abs(textLeft - footer.left) <= 1 && Math.abs(textLeft - anchor.left) <= 1 && (quoteRight === null || Math.abs(quoteRight - textRight) <= 2),
+      columnRight: column.right, fits: button.left >= column.left && button.right <= column.right && footer.right <= column.right + 1,
+      aligned: Math.abs(textLeft - footer.left) <= 1 && Math.abs(textLeft - anchor.left) <= 1
+        && (quoteRight === null || Math.abs(quoteRight - Math.max(textRight, footer.right)) <= 2),
       unifiedActivity: !footerNode.querySelector('.bot-context-running') || footerNode.querySelector('button .bot-context-running') !== null,
       stableHeight: footer.height >= 28 && button.height >= 28, singleAction: footerNode.querySelectorAll(':scope > button:not(:disabled)').length >= 1 };
   }), value => value?.aligned);

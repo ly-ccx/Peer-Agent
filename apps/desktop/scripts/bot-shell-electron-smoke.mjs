@@ -30,6 +30,7 @@ import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
+import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
 import { checkBotComposerLayout } from './bot-composer-layout-checks.mjs';
 import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
@@ -106,6 +107,13 @@ const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale:
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
+if (l1Smoke) {
+  const bot = fixture.bots[1];
+  writeBotShellHistory(home, bot.conversationId, botReplyWidthHistory());
+  const profileFile = path.join(home, 'projects', bot.workspaceId, 'profile.json');
+  const profile = JSON.parse(readFileSync(profileFile, 'utf8'));
+  writeFileSync(profileFile, JSON.stringify({ ...profile, avatar: { ...profile.avatar, color: '#61b68c' } }));
+}
 if (focusedInterruptedQueue) {
   const now = Date.now();
   const time = minutesAgo => new Date(now - minutesAgo * 60_000).toISOString();
@@ -533,7 +541,7 @@ const report = { schemaVersion: 1, sourceHead: execFileSync('git', ['rev-parse',
   validationMode: mode.kind, catalogPerfEnforced,
   ...(l2Shard ? { shard: mode.index, assignedSuites: mode.suites, completedSuites: [] } : {}),
   checks: [], pageErrors: [], receiptSamples: [], scope: 'Source Electron main, preload and renderer with Rust Peer Core, durable input and scripted loopback HTTP/SSE' };
-if (workPanelAudit) report.consoleErrors = [];
+if (workPanelAudit || l1Smoke) report.consoleErrors = [];
 if (args.includes('--streaming')) {
   // Move these assertions back into this gate once native Bot checkpoint recovery
   // is available. The old TS test remains the specification and never supplies
@@ -899,15 +907,36 @@ async function runFullSuites() {
 async function runL1Smoke() {
   assert.equal(fixture.scale.bots, 5);
   assert.equal(model.requests.length, 0, 'idle bots must not start a model turn');
+  await checkBotReplyWidths({ page, report, captureDirectory: artifactDirectory ?? root });
   await selectBotByName(page, 'project-000');
   const composer = page.locator('.bot-composer textarea');
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);
-  model.send(STREAM_INPUT, FIRST_PARAGRAPH);
-  await page.locator('.bot-live-reply').getByText(FIRST_PARAGRAPH, { exact: true }).waitFor();
+  const live = page.locator('.bot-live-reply');
+  const thinking = live.locator('.bot-reply-context[data-running="true"]');
+  await thinking.waitFor();
+  const widths = () => live.evaluate(node => ({
+    column: node.getBoundingClientRect().width,
+    status: node.querySelector('.bot-reply-context').getBoundingClientRect().width,
+    paragraphs: [...node.querySelectorAll('.bot-reply-body')].map(body => body.getBoundingClientRect().width),
+  }));
+  const beforeText = await widths();
+  assert.deepEqual(beforeText.paragraphs, []);
+  assert.ok(beforeText.status < beforeText.column / 2, JSON.stringify(beforeText));
+  const initialText = '好。';
+  model.send(STREAM_INPUT, initialText);
+  await live.getByText(initialText, { exact: true }).waitFor();
+  const firstChunk = await widths();
+  assert.ok(firstChunk.paragraphs[0] < 140, JSON.stringify(firstChunk));
+  const continuation = FIRST_PARAGRAPH.repeat(5);
+  model.send(STREAM_INPUT, continuation);
+  await live.getByText(initialText + continuation, { exact: true }).waitFor();
+  const expanded = await widths();
+  assert.ok(Math.abs(expanded.paragraphs[0] - expanded.column) <= 2, JSON.stringify(expanded));
+  report.botReplyStreamingWidths = { beforeText, firstChunk, expanded };
   model.send(STREAM_INPUT, '\n\n' + SECOND_PARAGRAPH);
-  await page.locator('.bot-live-reply').getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
+  await live.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
   model.finish(STREAM_INPUT);
   const reply = page.locator('.bot-thread article[data-kind="agent_reply"]').filter({ hasText: FIRST_PARAGRAPH });
   await reply.getByText(SECOND_PARAGRAPH, { exact: true }).waitFor();
@@ -935,7 +964,7 @@ try {
   app = await _electron.launch({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
-  if (workPanelAudit) {
+  if (workPanelAudit || l1Smoke) {
     const observeConsole = window => window.on('console', message => {
       if (message.type() === 'error') report.consoleErrors.push(message.text());
     });
@@ -1149,6 +1178,7 @@ try {
   }
   }
   assert.deepEqual(report.pageErrors, []);
+  if (l1Smoke) assert.deepEqual(report.consoleErrors, []);
   assert.equal(logs.some(line => line.includes('ERR_PEER_DESKTOP_IPC_UNAUTHORIZED')), false, 'no window role may call a forbidden channel');
   assert.deepEqual(model.errors, [], 'controlled model service must complete without fixture errors');
   report.ok = true;
