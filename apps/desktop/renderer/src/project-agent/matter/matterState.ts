@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { MatterActivity, MatterDetail, MatterGroup, MatterList, MatterListPage, MatterRun, MatterSummary } from '@peer-agent/protocol';
+import type { BotInputDeliveryRead, MatterActivity, MatterDetail, MatterGroup, MatterList, MatterListPage, MatterRun, MatterSummary } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { createConversationRefresh } from '../state/conversationRefresh';
 
@@ -87,13 +87,13 @@ export function mergeActivities(current: readonly MatterActivity[], next: readon
 export const matterRunKey = (run: MatterRun) => `${run.sessionId}:${run.followUpEpoch}`;
 export const matterDisplayTitle = (matter: Pick<MatterSummary, 'number' | 'title'>) => `#${matter.number} ${matter.title}`;
 
-type ThreadMessage = { id: string; kind: string; content: string; createdAt: string };
-type DetailSnapshot = { value: MatterDetail | null; messages: readonly ThreadMessage[]; threadError: string | null; error: string | null };
+type ThreadMessage = { id: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true };
+type DetailSnapshot = BotInputDeliveryRead & { value: MatterDetail | null; messages: readonly ThreadMessage[]; threadError: string | null; error: string | null };
 
 function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage[] {
   return rows.flatMap(row => typeof row.id === 'string' && typeof row.content === 'string' && typeof row.createdAt === 'string'
     && (row.kind === 'agent_reply' || row.kind === 'user_input')
-    ? [{ id: row.id, kind: row.kind, content: row.content, createdAt: row.createdAt }] : []);
+    ? [{ id: row.id, inputId: typeof row.inputId === 'string' ? row.inputId : undefined, kind: row.kind, content: row.content, createdAt: row.createdAt }] : []);
 }
 
 export function useMatterDetail(workspaceId: string | null, matterId: string | null) {
@@ -126,19 +126,30 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
         current = { ...result, runs: [...new Map(runs.map(run => [matterRunKey(run), run])).values()], nextRunOffset,
           activities: mergeActivities(previousActivities, result.activities) };
         const value = current;
-        setSnapshot(old => ({ matterId, value, error: null, threadError: old.matterId === matterId ? old.threadError : null,
+        setSnapshot(old => ({ ...(old.matterId === matterId ? old : {}), matterId, value, error: null, threadError: old.matterId === matterId ? old.threadError : null,
           messages: old.matterId === matterId ? old.messages : [] }));
       } catch (error) {
         if (!live) return;
         const code = error instanceof Error ? error.message : 'MATTER_UNAVAILABLE';
         if (['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA'].includes(code)) current = null;
-        setSnapshot(old => ({ matterId, value: current, error: code, threadError: null, messages: current && old.matterId === matterId ? old.messages : [] }));
+        setSnapshot(old => ({ ...(current && old.matterId === matterId ? old : {}), matterId, value: current, error: code, threadError: null, messages: current && old.matterId === matterId ? old.messages : [] }));
       }
       if (!live || !current) return;
       try {
         const thread = await clientApi.projectAgentReadConversation({ workspaceId, matterId, limit: 30 });
-        if (live) setSnapshot(old => ({ ...old, messages: thread.ok ? threadMessages(thread.messages ?? []) : [],
-          threadError: thread.ok ? null : thread.code ?? 'MATTER_UNAVAILABLE' }));
+        if (live) setSnapshot(old => {
+          if (thread.code === 'MATTER_HISTORY_WITHHELD') {
+            return { ...old, messages: [], pendingInputs: [], deliveryBlocker: null, threadError: thread.code };
+          }
+          return {
+            ...old,
+            messages: thread.ok ? threadMessages(thread.messages ?? []) : old.messages,
+            pendingInputs: thread.ok && thread.pendingInputs ? thread.pendingInputs : old.pendingInputs,
+            ...(thread.ok && 'deliveryBlocker' in thread ? { deliveryBlocker: thread.deliveryBlocker } : {}),
+            pendingInputsErrorCode: thread.ok ? thread.pendingInputsErrorCode : old.pendingInputsErrorCode,
+            threadError: thread.ok ? null : thread.code ?? 'MATTER_UNAVAILABLE',
+          };
+        });
       } catch {
         if (live) setSnapshot(old => ({ ...old, threadError: 'MATTER_UNAVAILABLE' }));
       }
@@ -148,11 +159,12 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       if (event.workspaceId === workspaceId && event.matterId === matterId) void reader.request();
     });
     const offBot = clientApi.onProjectAgentChanged?.(event => {
-      if (event.memoryPolicyChanged && event.workspaceIds?.includes(workspaceId)) {
+      if (event.workspaceIds?.length && !event.workspaceIds.includes(workspaceId)) return;
+      if (event.memoryPolicyChanged) {
         current = null;
         setSnapshot({ matterId, value: null, messages: [], error: null, threadError: null });
-        void reader.request();
       }
+      void reader.request();
     });
     const offThread = clientApi.onProjectAgentConversationChanged?.(event => {
       if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
@@ -162,10 +174,15 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
   }, [workspaceId, matterId]);
   const reload = useCallback(() => refresh.current?.request(), []);
   const loadRuns = () => { runPages.current++; return reload(); };
-  return {
-    ...(snapshot.matterId === matterId ? snapshot : { value: null, messages: [], threadError: null, error: null }),
-    reload, loadActivities: reload, loadRuns,
-  };
+  const current: DetailSnapshot = snapshot.matterId === matterId ? snapshot : { value: null, messages: [], threadError: null, error: null };
+  const seen = new Set(current.messages.flatMap(message => [message.id, message.inputId ? `input-${message.inputId}` : message.id]));
+  const waiting = (current.pendingInputs ?? []).flatMap((item): ThreadMessage[] => {
+    const id = `input-${item.inputId}`;
+    if (item.threadTarget.kind !== 'matter' || item.threadTarget.matterId !== matterId || seen.has(id)) return [];
+    seen.add(id);
+    return [{ id, kind: 'user_input', content: item.text, createdAt: item.createdAt, pending: true }];
+  });
+  return { ...current, messages: [...current.messages, ...waiting], reload, loadActivities: reload, loadRuns };
 }
 
 /** Keep the same identity on ambiguous transport failures. A changed payload is a new operation. */

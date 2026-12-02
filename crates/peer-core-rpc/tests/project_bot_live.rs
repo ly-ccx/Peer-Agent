@@ -3162,13 +3162,41 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
     let ws = TempDir::new().unwrap();
     let ws_dir = ws.path().to_string_lossy().into_owned();
 
-    let failing_loader: ModelLoader = Arc::new(|_home, _provider_id, _effort, _fast, _cancel| {
-        Box::pin(async {
-            Err(peer_core_rpc::RpcError::internal_error(
-                "oauth token expired at https://private-proxy.example with Bearer private-token",
-            ))
-        })
-    });
+    let load_checked = Arc::new(AtomicUsize::new(0));
+    let checked = Arc::clone(&load_checked);
+    let failing_loader: ModelLoader = Arc::new(
+        move |home, _provider_id, _effort, _fast, _cancel| {
+            let checked = Arc::clone(&checked);
+            Box::pin(async move {
+                let host =
+                    NativeProjectHost::new_for_surface(&home, HostSurface::Tui, "read-only", None)
+                        .unwrap();
+                let entry = host.registry().list().unwrap().pop().unwrap();
+                assert_eq!(
+                    host.inputs()
+                        .read_cursor(&entry.workspace_id)
+                        .unwrap()
+                        .as_deref(),
+                    Some("inp-model-err-1")
+                );
+                let id = host
+                    .profiles()
+                    .read(&entry.workspace_id)
+                    .unwrap()
+                    .agent_conversation_id
+                    .unwrap();
+                let snapshot = host
+                    .conversations()
+                    .read_committed_message(&id, "input-inp-model-err-1")
+                    .unwrap();
+                assert_eq!(snapshot.history.messages[0]["content"], "还在吗？");
+                checked.fetch_add(1, Ordering::SeqCst);
+                Err(peer_core_rpc::RpcError::internal_error(
+                    "oauth token expired at https://private-proxy.example with Bearer private-token",
+                ))
+            })
+        },
+    );
 
     let (mut client, handle) = spawn_live_server(home.path(), Some(failing_loader)).await;
     client
@@ -3231,6 +3259,28 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+
+    assert_eq!(load_checked.load(Ordering::SeqCst), 1);
+    let page = client
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":ws_id,"view":"interactions"}),
+        )
+        .await;
+    assert_eq!(page["pendingInputs"], json!([]));
+    assert_eq!(page["deliveryBlocker"]["stage"], "model");
+    assert_eq!(page["deliveryBlocker"]["errorCode"], "MODEL_UNAVAILABLE");
+    assert_eq!(page["deliveryBlocker"]["pendingCount"], 1);
+    let blocker = page["deliveryBlocker"].to_string();
+    assert!(!blocker.contains("还在吗") && !blocker.contains("private-token"));
+    assert!(
+        client
+            .take_matching_notification(|event| {
+                event["method"] == "project.bot.changed"
+                    && event["params"]["workspaceIds"] == json!([ws_id])
+            })
+            .is_some()
+    );
 
     // Subsequent heartbeats must NOT spam duplicate error cards for the same input.
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -3867,4 +3917,174 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     drop(rows);
     client.shutdown(handle).await;
     stop.cancel();
+}
+
+#[tokio::test]
+async fn external_lease_preserves_pending_echo_and_cursor_faults_stay_visible() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let terminal =
+        NativeProjectHost::new_for_surface(home.path(), HostSurface::Tui, "test", None).unwrap();
+    let (entry, _) = terminal
+        .bind_workspace(workspace.path(), Some("Foreign lease"))
+        .unwrap();
+    let ws = entry.workspace_id;
+    terminal.ensure_lease(&ws).unwrap();
+    let (mut client, handle) = spawn_live_server(home.path(), None).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled": true, "heartbeatIntervalMs": 60}),
+        )
+        .await;
+    let submitted = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": ws, "inputId": "receipt", "text": "?", "surface": "desktop"
+            }),
+        )
+        .await;
+    assert_eq!(submitted["ok"], true);
+    let query = json!({"workspaceId":ws,"view":"interactions"});
+    let page = client
+        .call("project.bot.readConversation", query.clone())
+        .await;
+    assert_eq!(page["pendingInputs"][0]["text"], "?");
+    assert_eq!(page["pendingInputs"][0]["inputId"], "receipt");
+    assert_eq!(page["deliveryBlocker"]["leaseOwnerSurface"], "tui");
+    assert_eq!(
+        page["deliveryBlocker"]["suggestedActions"],
+        json!(["take_over"])
+    );
+    let diagnostics = client.call("project.bot.diagnostics", json!({})).await;
+    assert_eq!(
+        diagnostics["report"]["bots"][0]["inputDeliveryBlocker"]["leaseOwnerSurface"],
+        "tui"
+    );
+    assert!(!diagnostics.to_string().contains("pendingInputs"));
+
+    let cursor = home
+        .path()
+        .join("project-runtime")
+        .join(&ws)
+        .join("input-cursor.json");
+    fs::write(&cursor, r#"{"inputId":"absent"}"#).unwrap();
+    terminal.release_lease(&ws).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = client
+            .call("project.bot.hostStatus", json!({"workspaceId":ws}))
+            .await;
+        if status["inputDeliveryBlockers"][&ws]["errorCode"] == "CORRUPT_INPUT_CURSOR" {
+            assert!(status["inputDeliveryBlockers"][&ws]["pendingCount"].is_null());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queue blocker was not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let broken = client
+        .call("project.bot.readConversation", query.clone())
+        .await;
+    assert!(broken.get("pendingInputs").is_none());
+    assert_eq!(broken["pendingInputsErrorCode"], "CORRUPT_INPUT_CURSOR");
+    fs::remove_file(cursor).unwrap();
+    loop {
+        let page = client
+            .call("project.bot.readConversation", query.clone())
+            .await;
+        if page["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|m| m["id"] == "input-receipt"))
+        {
+            assert_eq!(page["pendingInputs"], json!([]));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "receipt was not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client.shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let (mut client, handle) = spawn_live_server(home.path(), None).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({"path":workspace.path(),"startFamiliarize":false}),
+        )
+        .await;
+    let ws = created["profile"]["workspaceId"].as_str().unwrap();
+    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    let body = home
+        .path()
+        .join("conversations")
+        .join(format!("{conversation}.jsonl"));
+    let original = fs::read(&body).unwrap_or_default();
+    fs::write(&body, b"corrupt /private/hidden-provider-token\n").unwrap();
+    let submitted = client.call("project.bot.submitInput", json!({"workspaceId":ws,"inputId":"write-blocked","text":"private message body","surface":"desktop"})).await;
+    assert_eq!(submitted["ok"], true);
+    let card = json!({"id":"card-injected","role":"assistant","kind":"system_card","card":"agent_unavailable","createdAt":peer_project_agent::now_iso()});
+    assert!(
+        peer_store::ConversationStore::new(home.path())
+            .append_message_idempotent(
+                conversation,
+                &card,
+                card["createdAt"].as_str().unwrap(),
+                None
+            )
+            .is_err()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = client
+            .call("project.bot.hostStatus", json!({"workspaceId":ws}))
+            .await;
+        if status["inputDeliveryBlockers"][ws]["stage"] == "commit" {
+            assert_eq!(status["inputDeliveryBlockers"][ws]["pendingCount"], 1);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let diagnostic = client.call("project.bot.diagnostics", json!({})).await;
+    assert_eq!(
+        diagnostic["report"]["bots"][0]["inputDeliveryBlocker"]["errorCode"],
+        "BACKGROUND_HISTORY_CORRUPT"
+    );
+    for private in ["private message body", "/private/", "hidden-provider-token"] {
+        assert!(!diagnostic.to_string().contains(private), "{diagnostic}");
+    }
+    assert!(
+        client
+            .take_matching_notification(|event| {
+                event["method"] == "project.bot.changed"
+                    && event["params"]["workspaceIds"] == json!([ws])
+            })
+            .is_some()
+    );
+    fs::write(&body, original).unwrap();
+    let response = client
+        .call(
+            "project.bot.retry",
+            json!({"workspaceId":ws,"delivery":true}),
+        )
+        .await;
+    assert_eq!(response["ok"], true);
+    client.shutdown(handle).await;
 }

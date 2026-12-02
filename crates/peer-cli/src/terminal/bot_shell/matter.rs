@@ -308,6 +308,7 @@ impl MatterPanel {
         });
         FrostView {
             page,
+            host_notice: None,
             work: &self.work,
             deliveries: &self.deliveries,
             branch: &self.branch,

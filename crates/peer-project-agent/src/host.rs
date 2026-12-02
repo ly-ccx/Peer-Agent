@@ -16,8 +16,10 @@ use crate::{
     ProjectRecoveryBarrier, ProjectRegistry, ProjectRegistryEntry, QuestionState,
     RecoveryDiagnostic, SessionSupervisor, SpawnCriterion, SpawnSessionRequest, SubmitInputRequest,
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
-    get_session_projected, handoff_question_id, is_handoff_conflict, now_iso, parse_iso_ms,
-    project_completion_review_for_plan,
+    get_session_projected, handoff_question_id,
+    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    input_queue::ConsumeOutcome,
+    is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
     runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnAdmission, TurnEndKind},
     task_result_references,
 };
@@ -107,6 +109,7 @@ pub struct ForegroundTickReport {
     pub workspace_id: String,
     pub held_lease: bool,
     pub inputs_consumed: usize,
+    pub delivery_commit_failed: bool,
     pub bot_turns_run: usize,
     pub promoted_session_ids: Vec<String>,
     pub wake_turns_run: usize,
@@ -135,6 +138,7 @@ pub struct FailureHold {
     pub hold_until_ms: i64,
     pub consecutive_holds: u32,
     pub last_error: String,
+    pub updated_at: String,
 }
 
 struct WakeAdmission<'a> {
@@ -171,6 +175,18 @@ impl Drop for ActiveWakeGuard<'_> {
 type MatterChangedListener = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
 
 pub type InputsConsumedListener = Arc<dyn Fn(&str, &str, usize) + Send + Sync>;
+
+/// Delivered under a specific, recovered lease epoch before model preparation.
+pub struct PreparedInputDelivery {
+    epoch: String,
+    inputs: ConsumeOutcome,
+}
+
+impl PreparedInputDelivery {
+    pub fn has_pending_execution(&self) -> bool {
+        !self.inputs.pending_execution.is_empty()
+    }
+}
 
 pub struct NativeProjectHost {
     data_home: PathBuf,
@@ -500,7 +516,7 @@ impl NativeProjectHost {
     }
 
     pub fn has_pending_work(&self, workspace_id: &str) -> bool {
-        self.inputs.has_pending(workspace_id)
+        self.has_runnable_input(workspace_id).unwrap_or(true)
             || self
                 .supervisor
                 .list_sessions(workspace_id)
@@ -514,15 +530,24 @@ impl NativeProjectHost {
             || self.has_due_delivery(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
     }
 
-    /// Read-only inspection of an existing active lease holder (never creates files or steals lease).
-    pub fn leases_status_readonly(&self, workspace_id: &str) -> Option<String> {
-        let record = self.leases.inspect(workspace_id).ok()??;
+    pub fn active_lease(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<HostLeaseRecord>, ProjectError> {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let hb_ms = parse_iso_ms(&record.heartbeat_at).unwrap_or(0);
-        if now_ms.saturating_sub(hb_ms) > 30_000 {
-            return None;
-        }
-        Some(record.host_id)
+        Ok(self.leases.inspect(workspace_id)?.filter(|record| {
+            parse_iso_ms(&record.heartbeat_at).is_some_and(|heartbeat| {
+                now_ms.saturating_sub(heartbeat) < peer_store::HOST_LEASE_STALE_MS
+            })
+        }))
+    }
+
+    /// Read-only inspection of an existing active lease holder.
+    pub fn leases_status_readonly(&self, workspace_id: &str) -> Option<String> {
+        self.active_lease(workspace_id)
+            .ok()
+            .flatten()
+            .map(|record| record.host_id)
     }
 
     pub fn release_lease(&self, workspace_id: &str) -> Result<(), ProjectError> {
@@ -619,6 +644,43 @@ impl NativeProjectHost {
         })
     }
 
+    pub fn prepare_input_delivery(
+        &self,
+        workspace_id: &str,
+    ) -> Result<PreparedInputDelivery, ProjectError> {
+        let epoch = self
+            .lease_epoch(workspace_id)
+            .filter(|epoch| self.holds_lease_generation(workspace_id, epoch))
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        if !self.recovery.is_ready(workspace_id, true) {
+            return Err(ProjectError::code("RECOVERY_REQUIRED"));
+        }
+        let parent = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .and_then(|profile| profile.agent_conversation_id)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let inputs =
+            self.inputs
+                .consume_with_route(workspace_id, &self.conversations, true, |input| {
+                    if !self.holds_lease_generation(workspace_id, &epoch) {
+                        return Err(ProjectError::code("LEASE_REQUIRED"));
+                    }
+                    Ok(input.thread_target.conversation(&parent).to_owned())
+                })?;
+        for input in &inputs.consumed {
+            let thread = input.thread_target.conversation(&parent);
+            self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, thread));
+            if let Ok(listener) = self.inputs_consumed_listener.lock()
+                && let Some(listener) = listener.as_ref()
+            {
+                listener(workspace_id, thread, 1);
+            }
+        }
+        Ok(PreparedInputDelivery { epoch, inputs })
+    }
+
     async fn run_user_input_phase(
         &self,
         workspace_id: &str,
@@ -626,11 +688,13 @@ impl NativeProjectHost {
         verifier_model: Option<&NativeModel>,
         worker_model_selection: &Value,
         cancel: &CancellationToken,
+        prepared: Option<PreparedInputDelivery>,
     ) -> Result<Option<(String, PathBuf, ForegroundTickReport, bool)>, ProjectError> {
         let mut report = ForegroundTickReport {
             workspace_id: workspace_id.to_owned(),
             held_lease: false,
             inputs_consumed: 0,
+            delivery_commit_failed: false,
             bot_turns_run: 0,
             promoted_session_ids: Vec::new(),
             wake_turns_run: 0,
@@ -652,40 +716,32 @@ impl NativeProjectHost {
             .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
         let ws_path = PathBuf::from(&ws_entry.path);
 
-        match self.ensure_lease(workspace_id)? {
-            LeaseStatus::Acquired { .. } => {
-                report.held_lease = true;
-            }
-            LeaseStatus::HeldByOther(_) => {
+        let delivery = if let Some(prepared) = prepared {
+            if !self.holds_lease_generation(workspace_id, &prepared.epoch) {
                 return Ok(None);
             }
-        }
-
-        // Run 7-phase startup recovery barrier once per lease acquisition epoch.
-        if !self
-            .recovery
-            .is_ready(workspace_id, self.holds_lease(workspace_id))
-        {
-            Box::pin(self.recover_workspace_barrier(workspace_id, cancel)).await?;
-        }
-
-        self.pump_matter(workspace_id, &conv_id);
-
-        // Step 1: Consume pending durable inputs into bot conversation.
-        let consumed =
-            self.inputs
-                .consume_with_route(workspace_id, &self.conversations, true, |input| {
-                    Ok(input.thread_target.conversation(&conv_id).to_owned())
-                })?;
-        report.inputs_consumed = consumed.consumed.len();
-        if !consumed.consumed.is_empty()
-            && let Ok(guard) = self.inputs_consumed_listener.lock()
-            && let Some(listener) = guard.as_ref()
-        {
-            for input in &consumed.consumed {
-                listener(workspace_id, input.thread_target.conversation(&conv_id), 1);
+            prepared
+        } else {
+            if matches!(
+                self.ensure_lease(workspace_id)?,
+                LeaseStatus::HeldByOther(_)
+            ) {
+                return Ok(None);
             }
-        }
+            if !self
+                .recovery
+                .is_ready(workspace_id, self.holds_lease(workspace_id))
+            {
+                Box::pin(self.recover_workspace_barrier(workspace_id, cancel)).await?;
+            }
+            self.prepare_input_delivery(workspace_id)?
+        };
+        let PreparedInputDelivery {
+            epoch,
+            inputs: consumed,
+        } = delivery;
+        report.held_lease = true;
+        report.inputs_consumed = consumed.consumed.len();
 
         if self.takeover_requested(workspace_id) {
             report.held_lease = false;
@@ -694,7 +750,8 @@ impl NativeProjectHost {
         }
 
         // Step 2: Run main Bot turn for each pending user input (user input priority).
-        let has_newly_consumed = !consumed.consumed.is_empty();
+        self.pump_matter(workspace_id, &conv_id);
+
         let mut pending = consumed.pending_execution;
         // Closing a turn and advancing the execution cursor are separate durable writes.
         // On restart, or on a new send after a failed turn, reconcile already-delivered
@@ -707,6 +764,12 @@ impl NativeProjectHost {
                 .collect();
             let mut settled = Vec::new();
             for thread in threads {
+                if self.is_wake_held(
+                    &Self::thread_hold_key(workspace_id, &conv_id, thread),
+                    parse_iso_ms(&now_iso()).unwrap_or(0),
+                ) {
+                    continue;
+                }
                 let inputs: Vec<_> = pending
                     .iter()
                     .filter(|input| input.thread_target.conversation(&conv_id) == thread)
@@ -727,20 +790,14 @@ impl NativeProjectHost {
                 recovered = true;
             }
         }
-        if has_newly_consumed || recovered {
-            for input in &consumed.consumed {
-                let target = input.thread_target.conversation(&conv_id);
-                self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &conv_id, target));
-            }
-            if recovered {
-                self.clear_failure_hold(workspace_id);
-            }
-        }
+        let mut blocked_threads = HashSet::new();
         for (idx, input) in pending.iter().enumerate() {
             let input_conversation = input.thread_target.conversation(&conv_id);
             let hold_key = Self::thread_hold_key(workspace_id, &conv_id, input_conversation);
-            if self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0)) {
-                return Ok(Some((conv_id, ws_path, report, true)));
+            if blocked_threads.contains(input_conversation)
+                || self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0))
+            {
+                continue;
             }
             let deferred: Vec<_> = pending[idx + 1..]
                 .iter()
@@ -766,6 +823,10 @@ impl NativeProjectHost {
             let retry_turn = self
                 .inputs
                 .explicit_retry_turn(workspace_id, &input.input_id)?;
+            if !self.holds_lease_generation(workspace_id, &epoch) {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            let timed_trial = self.begin_timed_failure_trial(&hold_key);
             let outcome = Box::pin(self.runner.run_turn_with_verifier(
                 &RunTurnOptions {
                     workspace_id,
@@ -777,6 +838,7 @@ impl NativeProjectHost {
                     worker_model_selection: worker_model_selection.clone(),
                     holds_lease: true,
                     manual_trial: is_newly_consumed
+                        || timed_trial
                         || retry_turn.is_some()
                         || recovered && idx == 0
                         || report.continue_user_inputs,
@@ -791,9 +853,13 @@ impl NativeProjectHost {
                 cancel,
             ))
             .await?;
+            if !self.holds_lease_generation(workspace_id, &epoch) {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
             self.record_failure_hold(&hold_key, &outcome, parse_iso_ms(&now_iso()).unwrap_or(0));
             self.publish_matter_changes(workspace_id, &outcome.matter_changes);
             self.pump_matter(workspace_id, &conv_id);
+            report.delivery_commit_failed |= outcome.delivery_commit_failed;
             report.bot_turns_run += 1;
             let should_mark_executed = !matches!(
                 outcome.end,
@@ -808,11 +874,19 @@ impl NativeProjectHost {
                     | crate::runner::TurnEndKind::UserStopped
                     | crate::runner::TurnEndKind::Yielded
             );
-            let failed_with_followup = !should_mark_executed
-                && !matches!(outcome.end, crate::runner::TurnEndKind::Yielded)
-                && (idx + 1 < pending.len()
-                    || !self.inputs.list_unconsumed_meta(workspace_id)?.is_empty());
-            let settled_failure = failed_with_followup
+            let same_thread_successor = (!deferred.is_empty() && outcome.failure_hold.is_none())
+                || self
+                    .inputs
+                    .unread_inputs(workspace_id)
+                    .is_ok_and(|(inputs, through)| {
+                        inputs[through..]
+                            .iter()
+                            .any(|next| next.thread_target == input.thread_target)
+                    });
+            let settled_failure = stop_tick
+                && !should_mark_executed
+                && !matches!(outcome.end, TurnEndKind::Yielded)
+                && same_thread_successor
                 && !self
                     .settled_user_inputs(
                         workspace_id,
@@ -830,19 +904,19 @@ impl NativeProjectHost {
                     true,
                 )?;
             }
-            report.continue_user_inputs = false;
-            if (settled_failure || matches!(outcome.end, crate::runner::TurnEndKind::UserStopped))
+            if (settled_failure || matches!(outcome.end, TurnEndKind::UserStopped))
                 && self.inputs.has_pending(workspace_id)
             {
-                // Hold protects background wakes and repeated attempts. The successor
-                // is a separate user input and can make its own trial.
                 self.clear_failure_hold(&hold_key);
                 report.continue_user_inputs = true;
             }
+            let ends_slice = matches!(outcome.end, TurnEndKind::Yielded | TurnEndKind::UserStopped);
             report.last_turn = Some(outcome);
-            if stop_tick && !(settled_failure && idx + 1 < pending.len() && !cancel.is_cancelled())
-            {
+            if ends_slice || cancel.is_cancelled() {
                 return Ok(Some((conv_id, ws_path, report, true)));
+            }
+            if stop_tick && !settled_failure {
+                blocked_threads.insert(input_conversation);
             }
         }
 
@@ -931,7 +1005,7 @@ impl NativeProjectHost {
             {
                 continue;
             }
-            if status.as_deref() == Some("stopped")
+            if matches!(status.as_deref(), Some("stopped" | "done"))
                 || (status.as_deref() == Some("error") && has_successor && failures.contains(turn))
             {
                 settled.push(item.input_id.clone());
@@ -974,16 +1048,11 @@ impl NativeProjectHost {
         let Some(conv_id) = profile.agent_conversation_id else {
             return Ok(false);
         };
-        let consumed =
-            self.inputs
-                .consume_with_route(workspace_id, &self.conversations, true, |input| {
-                    Ok(input.thread_target.conversation(&conv_id).to_owned())
-                })?;
-        let Some(first) = consumed.pending_execution.first() else {
+        let pending = self.inputs.pending_execution(workspace_id)?;
+        let Some(first) = pending.first() else {
             return Ok(false);
         };
-        let anchors: Vec<String> = consumed
-            .pending_execution
+        let anchors: Vec<String> = pending
             .iter()
             .filter(|input| input.thread_target == first.thread_target)
             .map(|inp| format!("input-{}", inp.input_id))
@@ -1081,6 +1150,23 @@ impl NativeProjectHost {
         self.failure_holds.lock().ok()?.get(workspace_id).cloned()
     }
 
+    pub fn clear_workspace_failure_holds(&self, workspace_id: &str) {
+        let matter_prefix = format!("{workspace_id}/matter/");
+        if let Ok(mut holds) = self.failure_holds.lock() {
+            holds.retain(|key, _| key != workspace_id && !key.starts_with(&matter_prefix));
+        }
+    }
+
+    pub fn any_failure_trial_due(&self, workspace_id: &str, now_ms: i64) -> bool {
+        let matter_prefix = format!("{workspace_id}/matter/");
+        self.failure_holds.lock().is_ok_and(|holds| {
+            holds.iter().any(|(key, hold)| {
+                (key == workspace_id || key.starts_with(&matter_prefix))
+                    && now_ms >= hold.hold_until_ms
+            })
+        })
+    }
+
     pub fn clear_failure_hold(&self, workspace_id: &str) -> bool {
         self.failure_holds
             .lock()
@@ -1090,6 +1176,58 @@ impl NativeProjectHost {
     fn is_wake_held(&self, workspace_id: &str, now_ms: i64) -> bool {
         self.failure_hold(workspace_id)
             .is_some_and(|hold| now_ms < hold.hold_until_ms)
+    }
+
+    fn begin_timed_failure_trial(&self, key: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let Ok(mut holds) = self.failure_holds.lock() else {
+            return false;
+        };
+        let Some(hold) = holds
+            .get_mut(key)
+            .filter(|hold| now_ms >= hold.hold_until_ms)
+        else {
+            return false;
+        };
+        // A trial that fails before producing a new signal stays rate-limited.
+        hold.hold_until_ms = now_ms.saturating_add(60_000);
+        true
+    }
+
+    pub fn input_failure_hold(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+    ) -> Option<InputDeliveryBlocker> {
+        let parent = self.profiles.read(workspace_id)?.agent_conversation_id?;
+        let hold = self.failure_hold(&Self::thread_hold_key(
+            workspace_id,
+            &parent,
+            thread.conversation(&parent),
+        ))?;
+        let code = match hold.reason.as_str() {
+            "usage_limit" => "MODEL_USAGE_LIMIT",
+            "circuit_open" => "MODEL_CIRCUIT_OPEN",
+            "auth_rejected" => "MODEL_AUTH_REJECTED",
+            _ => return None,
+        };
+        let count = self
+            .inputs
+            .pending_execution(workspace_id)
+            .ok()?
+            .iter()
+            .filter(|input| &input.thread_target == thread)
+            .count();
+        if count == 0 {
+            return None;
+        }
+        let mut blocker = InputDeliveryBlocker::new(
+            InputDeliveryStage::Execution,
+            code,
+            u32::try_from(count).ok(),
+        );
+        blocker.updated_at = hold.updated_at;
+        Some(blocker)
     }
 
     fn record_failure_hold(&self, workspace_id: &str, outcome: &AgentTurnOutcome, now_ms: i64) {
@@ -1141,6 +1279,7 @@ impl NativeProjectHost {
                 hold_until_ms,
                 consecutive_holds: count,
                 last_error: last_error.to_owned(),
+                updated_at: now_iso(),
             },
         );
     }
@@ -1172,6 +1311,20 @@ impl NativeProjectHost {
         Ok(true)
     }
 
+    fn has_runnable_input(&self, workspace_id: &str) -> Result<bool, ProjectError> {
+        let parent = self
+            .profiles
+            .read(workspace_id)
+            .and_then(|profile| profile.agent_conversation_id);
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.inputs.has_runnable(workspace_id, |input| {
+            parent.as_deref().is_some_and(|parent| {
+                let target = input.thread_target.conversation(parent);
+                !self.is_wake_held(&Self::thread_hold_key(workspace_id, parent, target), now_ms)
+            })
+        })
+    }
+
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
@@ -1182,7 +1335,7 @@ impl NativeProjectHost {
         cancel: &CancellationToken,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
         // User-input priority preemption: skip wake turns if fresh user inputs await execution.
-        if self.inputs.has_pending(workspace_id)
+        if self.has_runnable_input(workspace_id)?
             || cancel.is_cancelled()
             || !self.holds_lease(workspace_id)
         {
@@ -1209,21 +1362,42 @@ impl NativeProjectHost {
             self.publish_matter_changes(workspace_id, &changes);
         }
         pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
-        let matter_sessions: HashSet<_> = self
+        let matter_targets: HashMap<_, String> = self
             .supervisor
             .list_workspace_plans(workspace_id)
             .into_iter()
             .filter_map(|plan| {
                 let origin = &plan["delegationOrigin"];
-                origin["matterId"].as_str()?;
-                origin["sessionId"].as_str().map(str::to_owned)
+                Some((
+                    origin["sessionId"].as_str()?.to_owned(),
+                    origin["matterId"].as_str()?.to_owned(),
+                ))
             })
             .collect();
+        let matter_target = |event: &Value| {
+            crate::wake_envelope::wake_event_session_id(event).and_then(|id| matter_targets.get(id))
+        };
+        // Queue admission records Matter wake sources durably. A held Matter
+        // still fences the compatibility inbox cursor until it can be retried.
+        if let Some(index) = root_batch.events.iter().position(|event| {
+            matter_target(event).is_some_and(|target| {
+                self.is_wake_held(
+                    &Self::thread_hold_key(workspace_id, conv_id, target),
+                    now_ms,
+                )
+            })
+        }) {
+            root_batch.events.truncate(index);
+            root_batch.through_seq = root_batch
+                .events
+                .last()
+                .and_then(|event| event["seq"].as_u64())
+                .unwrap_or_else(|| self.inbox.read_cursor(workspace_id).seq);
+        }
         let original_events = root_batch.events.len();
-        root_batch.events.retain(|event| {
-            crate::wake_envelope::wake_event_session_id(event)
-                .is_none_or(|id| !matter_sessions.contains(id))
-        });
+        root_batch
+            .events
+            .retain(|event| matter_target(event).is_none());
         let filtered_matter_hints = root_batch.events.len() < original_events;
         let mut target = conv_id.to_owned();
         let main_held = self.is_wake_held(workspace_id, now_ms);
@@ -1321,7 +1495,7 @@ impl NativeProjectHost {
             self.reconcile_deliveries(workspace_id, conv_id, now_ms, false, &batch.events)?
                 .due
         };
-        ready.retain(|session| !matter_sessions.contains(&session.session_id));
+        ready.retain(|session| !matter_targets.contains_key(&session.session_id));
         if let Some(failed) = failed.as_ref().filter(|failed| failed.retry_requested) {
             let pending = self
                 .inbox
@@ -1449,13 +1623,14 @@ impl NativeProjectHost {
             active: &self.active_wakes,
             workspace_id,
         };
-        if self.inputs.has_pending(workspace_id) || cancel.is_cancelled() {
+        if self.has_runnable_input(workspace_id)? || cancel.is_cancelled() {
             return Ok(None);
         }
         self.supervisor.admit_coordination_wakes(&mut events)?;
         if events.is_empty() {
             return Ok(None);
         }
+        let timed_trial = self.begin_timed_failure_trial(&hold_key);
         let outcome = Box::pin(self.runner.run_turn_with_verifier(
             &RunTurnOptions {
                 workspace_id,
@@ -1466,7 +1641,7 @@ impl NativeProjectHost {
                 wake_events: &events,
                 worker_model_selection,
                 holds_lease: true,
-                manual_trial: retry_turn.is_some(),
+                manual_trial: timed_trial || retry_turn.is_some(),
             },
             model,
             verifier_model,
@@ -1606,6 +1781,24 @@ impl NativeProjectHost {
         worker_model_selection: Value,
         cancel: &CancellationToken,
     ) -> Result<ForegroundTickReport, ProjectError> {
+        self.tick_foreground_after_delivery(
+            workspace_id,
+            (model, verifier_model),
+            worker_model_selection,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    pub async fn tick_foreground_after_delivery(
+        &self,
+        workspace_id: &str,
+        (model, verifier_model): (&NativeModel, Option<&NativeModel>),
+        worker_model_selection: Value,
+        cancel: &CancellationToken,
+        prepared: Option<PreparedInputDelivery>,
+    ) -> Result<ForegroundTickReport, ProjectError> {
         let Some((conv_id, ws_path, mut report, stopped)) = self
             .run_user_input_phase(
                 workspace_id,
@@ -1613,6 +1806,7 @@ impl NativeProjectHost {
                 verifier_model,
                 &worker_model_selection,
                 cancel,
+                prepared,
             )
             .await?
         else {
@@ -1620,6 +1814,7 @@ impl NativeProjectHost {
                 workspace_id: workspace_id.to_owned(),
                 held_lease: false,
                 inputs_consumed: 0,
+                delivery_commit_failed: false,
                 bot_turns_run: 0,
                 promoted_session_ids: Vec::new(),
                 wake_turns_run: 0,
@@ -1755,7 +1950,14 @@ impl NativeProjectHost {
         cancel: &CancellationToken,
     ) -> Result<HostTickReport, ProjectError> {
         let Some((conv_id, ws_path, fg, stopped)) = self
-            .run_user_input_phase(workspace_id, model, None, &worker_model_selection, cancel)
+            .run_user_input_phase(
+                workspace_id,
+                model,
+                None,
+                &worker_model_selection,
+                cancel,
+                None,
+            )
             .await?
         else {
             return Ok(HostTickReport {
@@ -2251,8 +2453,24 @@ impl NativeProjectHost {
         let trimmed = anchor_or_input_id.trim();
         let input_id = trimmed.strip_prefix("input-").unwrap_or(trimmed);
         // The anchor-only surface explicitly retries the last interrupted turn for this input.
-        self.inputs
-            .requeue_for_retry(workspace_id, input_id, true, Some(""))
+        let requeued = self
+            .inputs
+            .requeue_for_retry(workspace_id, input_id, true, Some(""))?;
+        if requeued
+            && let Some(parent) = self
+                .profiles
+                .read(workspace_id)
+                .and_then(|p| p.agent_conversation_id)
+            && let Some(input) = self
+                .inputs
+                .list(workspace_id)?
+                .into_iter()
+                .find(|input| input.input_id == input_id)
+        {
+            let thread = input.thread_target.conversation(&parent);
+            self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, thread));
+        }
+        Ok(requeued)
     }
 
     /// Execute the 7-phase workspace recovery barrier (`lease` -> `inputs` -> `inbox` -> `queue` -> `tasks` -> `watch` -> `digest`).
@@ -2297,15 +2515,14 @@ impl NativeProjectHost {
                                     .as_deref()
                                     .filter(|_| self.inputs.has_pending(workspace_id))
                                 {
-                                    let pending =
-                                        self.inputs.mark_executed(workspace_id, &[], &[], true)?;
+                                    let pending = self.inputs.pending_execution(workspace_id)?;
                                     // A standalone stopped input settles even when no
                                     // model can load. The foreground phase reconciles a
                                     // backlog and grants its next input a fresh trial.
                                     if pending.len() == 1 {
                                         let settled = self.settled_user_inputs(
                                             workspace_id,
-                                            conv_id,
+                                            pending[0].thread_target.conversation(conv_id),
                                             &pending,
                                             None,
                                             false,
@@ -3515,60 +3732,106 @@ impl NativeProjectHost {
                 .inbox
                 .request_wake_retry(workspace_id, conv_id, trimmed)?
         {
-            self.runner.reset_circuit_breaker_for(workspace_id);
+            self.runner
+                .reset_circuit_breaker_for_thread(workspace_id, None);
             self.clear_failure_hold(workspace_id);
             return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
         }
-        let mut target_inputs: Vec<String> = Vec::new();
-        if let Some(ref conv_id) = profile.agent_conversation_id
-            && let Ok(messages) =
-                crate::read_full_conversation_messages(&self.conversations, conv_id)
-        {
-            for msg in messages.iter().rev() {
-                let matches_turn =
-                    msg["turnId"].as_str() == Some(trimmed) || msg["id"].as_str() == Some(trimmed);
-                if !matches_turn {
-                    continue;
-                }
-                for key in ["userInputs", "replyTo"] {
-                    if let Some(arr) = msg[key].as_array() {
-                        for val in arr {
-                            if let Some(raw) = val.as_str() {
-                                let iid = raw.strip_prefix("input-").unwrap_or(raw);
-                                if !iid.is_empty() && !target_inputs.iter().any(|s| s == iid) {
-                                    target_inputs.push(iid.to_owned());
-                                }
-                            }
-                        }
+        let parent = profile
+            .agent_conversation_id
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let inputs = self.inputs.list(workspace_id)?;
+        let mut threads: HashSet<_> = inputs
+            .iter()
+            .map(|input| input.thread_target.conversation(&parent))
+            .collect();
+        threads.insert(&parent);
+        for thread in threads {
+            let records = self.conversations.fold_committed(
+                thread,
+                || (false, Vec::new()),
+                |(found, anchors), row, _| {
+                    if row["turnId"] == trimmed || row["id"] == trimmed {
+                        *found = true;
+                        anchors.extend(["userInputs", "replyTo"].iter().flat_map(|key| {
+                            row[*key]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|value| {
+                                    value.as_str()?.strip_prefix("input-").map(str::to_owned)
+                                })
+                        }));
                     }
-                }
-                if !target_inputs.is_empty() {
-                    break;
-                }
-            }
-        }
-        self.runner.reset_circuit_breaker_for(workspace_id);
-        self.clear_failure_hold(workspace_id);
-        let mut requeued = 0usize;
-        if target_inputs.is_empty() {
-            if self.retry_stopped_input(workspace_id, trimmed)? {
-                requeued += 1;
-            }
-        } else {
-            for iid in &target_inputs {
-                if self
-                    .inputs
-                    .requeue_for_retry(workspace_id, iid, true, Some(trimmed))?
-                {
+                    Ok(())
+                },
+            );
+            let ((matched, anchors), _) = match records {
+                Ok(value) => value,
+                Err(StoreError::NotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let mut requeued = 0;
+            for input in inputs.iter().filter(|input| {
+                input.thread_target.conversation(&parent) == thread
+                    && anchors.contains(&input.input_id)
+            }) {
+                if self.inputs.requeue_for_retry(
+                    workspace_id,
+                    &input.input_id,
+                    true,
+                    Some(trimmed),
+                )? {
                     requeued += 1;
                 }
             }
+            if requeued > 0 {
+                self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, thread));
+                self.runner.reset_circuit_breaker_for_thread(
+                    workspace_id,
+                    (thread != parent).then_some(thread),
+                );
+                return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": requeued }));
+            }
+            if matched {
+                return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
+            }
         }
-        Ok(json!({
-            "ok": true,
-            "turnId": trimmed,
-            "requeued": requeued,
-        }))
+        if self.retry_stopped_input(workspace_id, trimmed)? {
+            return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 1 }));
+        }
+        Err(ProjectError::code("NOT_FOUND"))
+    }
+
+    pub fn retry_input_delivery(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+    ) -> Result<(), ProjectError> {
+        let parent = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .and_then(|profile| profile.agent_conversation_id)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let target = thread.conversation(&parent);
+        if !thread.is_main() {
+            let metadata = self.conversations.read_metadata(target)?.metadata;
+            if metadata.as_ref().is_none_or(|meta| {
+                meta["workspaceId"] != workspace_id || meta["role"] != "matter_thread"
+            }) {
+                return Err(ProjectError::code("NOT_FOUND"));
+            }
+        }
+        // Retry schedules work through the existing lease gate. It cannot take over.
+        self.clear_failure_hold(&Self::thread_hold_key(workspace_id, &parent, target));
+        if self.holds_lease(workspace_id) {
+            self.runner.reset_circuit_breaker_for_thread(
+                workspace_id,
+                if thread.is_main() { None } else { Some(target) },
+            );
+        }
+        Ok(())
     }
 
     /// Deliver a user's question answer directly to an existing delegated session when the Bot agent is offline.
@@ -3791,6 +4054,14 @@ mod tests {
         let mut rewound = cursor;
         rewound["inputId"] = json!(TAIL_INPUT);
         fs::write(&cursor_file, rewound.to_string()).unwrap();
+        let projection = host
+            .directory()
+            .pending_input_projection(ws, &ConversationThreadTarget::MainChat);
+        assert_eq!(
+            projection["pendingInputs"],
+            json!([]),
+            "durable originals must win while the cursor lags"
+        );
         assert_eq!(consume().consumed.len(), PENDING.len());
         assert_eq!(fs::read(&history_file).unwrap(), saved_body);
         for input in PENDING {

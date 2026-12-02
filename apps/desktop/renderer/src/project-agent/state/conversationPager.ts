@@ -2,7 +2,8 @@ import { CONVERSATION_PAGE_SIZE, normalizeBotMessage, type BotChatMessage } from
 import { conversationValuesEqual } from './conversationValueEquality.ts';
 
 type DecisionSnapshot = import('@peer-agent/protocol').BotDecisionSnapshot;
-interface Page extends Partial<DecisionSnapshot> {
+type DeliveryRead = import('@peer-agent/protocol').BotInputDeliveryRead;
+interface Page extends Partial<DecisionSnapshot>, DeliveryRead {
   readonly ok: boolean;
   readonly messages?: readonly Record<string, unknown>[];
   readonly nextCursor?: string | null;
@@ -20,7 +21,7 @@ export class ConversationCatchUpRequired extends Error {
 /** Recent reads and older reads share one cursor owner; stopping drops late results. */
 export function createConversationPager({ read, publish }: {
   readonly read: (params: { latest: true; limit: number; before?: string }) => Promise<Page>;
-  readonly publish: (snapshot: { messages: readonly BotChatMessage[]; hasOlder: boolean; familiarizeOffer?: unknown; activity?: import('@peer-agent/protocol').ProjectAgentActivity | null; activityRevision?: number }) => void;
+  readonly publish: (snapshot: DeliveryRead & { messages: readonly BotChatMessage[]; hasOlder: boolean; familiarizeOffer?: unknown; activity?: import('@peer-agent/protocol').ProjectAgentActivity | null; activityRevision?: number }) => void;
 }) {
   let messages: BotChatMessage[] = [];
   let cursor: string | null = null;
@@ -91,7 +92,13 @@ export function createConversationPager({ read, publish }: {
     if (nextMessages.length !== messages.length || nextMessages.some((message, index) => message !== messages[index])) messages = nextMessages;
     if (before || !initialized || !known.size) cursor = first!.nextCursor ?? null;
     initialized = true;
-    publish({ messages, hasOlder: cursor !== null, ...(!before && !resumed ? { familiarizeOffer: first!.familiarizeOffer, activity: first!.activity, activityRevision: first!.activityRevision } : {}) });
+    publish({ messages, hasOlder: cursor !== null,
+      ...(!before && first ? {
+        pendingInputs: first.pendingInputs,
+        pendingInputsTotal: first.pendingInputsTotal,
+        pendingInputsTruncated: first.pendingInputsTruncated,
+      } : {}),
+      ...(!before && !resumed ? { familiarizeOffer: first!.familiarizeOffer, activity: first!.activity, activityRevision: first!.activityRevision } : {}) });
   };
   return {
     refresh: () => serial(() => page()),

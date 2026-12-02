@@ -1,6 +1,7 @@
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
-import type { BotRecoveryStatus, ProjectRecoveryView } from '@peer-agent/protocol';
+import type { BotInputDeliveryBlocker, BotRecoveryStatus, ProjectRecoveryView } from '@peer-agent/protocol';
+import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { useBotRecovery } from '../state/useBotRecovery';
 import { useQuestionDismissal } from './useQuestionDismissal';
@@ -144,5 +145,69 @@ export function BotRecoveryControl({ workspaceId, status, settled, i18n, onRetry
         </details> : null}
       </div>
     </div> : null}
+  </section>;
+}
+
+export function BotInputDeliveryControl({ workspaceId, matterId, blocker, i18n, reload, openSettings }: {
+  readonly workspaceId: string;
+  readonly matterId?: string;
+  readonly blocker: BotInputDeliveryBlocker | null;
+  readonly i18n: I18nRuntime;
+  readonly reload: () => void;
+  readonly openSettings?: () => void;
+}) {
+  const recovery = useBotRecovery(workspaceId);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<TranslationKey | null>(null);
+  const dismissal = useQuestionDismissal(!blocker, undefined, node =>
+    node.parentElement?.querySelector<HTMLTextAreaElement>('textarea:not(:disabled)') ?? null);
+  const lastBlocker = useRef(blocker);
+  if (blocker) lastBlocker.current = blocker;
+  const display = blocker ?? lastBlocker.current;
+  const title = display?.heldByOtherHost
+    ? display.leaseOwnerSurface === 'tui' ? 'projectAgent.delivery.terminal' : 'projectAgent.delivery.otherHost'
+    : display?.stage === 'model' ? 'projectAgent.delivery.model' : 'projectAgent.delivery.blocked';
+  const actions = display?.suggestedActions ?? [];
+  const retry = async () => {
+    setBusy(true); setFeedback(null);
+    try {
+      const result = await clientApi.projectAgentRetry({ workspaceId, delivery: true, ...(matterId ? { matterId } : {}) });
+      if (!result.ok) setFeedback('projectAgent.delivery.actionFailed');
+    } catch { setFeedback('projectAgent.delivery.actionFailed'); }
+    finally { reload(); setBusy(false); }
+  };
+  const exportDiagnostics = async () => {
+    setBusy(true); setFeedback(null);
+    try {
+      const result = await clientApi.projectAgentDiagnostics({ action: 'export' });
+      setFeedback(!result.ok ? 'developer.diagnostics.failed'
+        : result.cancelled ? 'developer.diagnostics.cancelled' : 'developer.diagnostics.saved');
+    } catch { setFeedback('developer.diagnostics.failed'); }
+    finally { setBusy(false); }
+  };
+  if (!dismissal.present) return null;
+  const disabled = busy || recovery.busy;
+  return <section ref={dismissal.ref} className="bot-recovery-control" aria-label={i18n.t('recovery.title')} data-tone="blocked"
+    inert={!blocker || undefined} aria-hidden={!blocker || undefined} onClickCapture={dismissal.captureFocus}>
+    <div className="bot-recovery-head">
+      <PeerIcon name="pause" size={14} className="bot-recovery-mark" />
+      <div className="bot-recovery-heading">
+        <p role="status" className="bot-recovery-title">{i18n.t(title, { code: display?.errorCode ?? '' })}</p>
+        {recovery.handoff ? <p role="status" className="bot-recovery-note">{i18n.t('recovery.handoff')}</p> : null}
+        {recovery.error || feedback ? <p role="status" className="bot-recovery-note">
+          {i18n.t(feedback ?? 'projectAgent.delivery.actionFailed')}
+        </p> : null}
+      </div>
+      <div className="bot-recovery-actions">
+        {actions.includes('take_over') ? <button type="button" className="bot-recovery-toggle" disabled={disabled || recovery.handoff}
+          onClick={() => void recovery.takeover()}>{i18n.t('projectAgent.delivery.takeover')}</button> : null}
+        {actions.includes('open_settings') && openSettings ? <button type="button" className="bot-recovery-toggle" onClick={openSettings}>
+          {i18n.t('projectAgent.delivery.openModelSettings')}</button> : null}
+        {actions.includes('retry') ? <button type="button" className="bot-recovery-link" disabled={disabled}
+          onClick={() => void retry()}>{i18n.t('projectAgent.history.retry')}</button> : null}
+        {actions.includes('open_diagnostics') ? <button type="button" className="bot-recovery-link" disabled={disabled}
+          onClick={() => void exportDiagnostics()}>{i18n.t('projectAgent.delivery.exportDiagnostics')}</button> : null}
+      </div>
+    </div>
   </section>;
 }

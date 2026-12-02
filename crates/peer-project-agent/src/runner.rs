@@ -117,6 +117,13 @@ pub struct AgentTurnOutcome {
     pub matter_changes: Vec<Value>,
     pub tool_calls: usize,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
+    pub(crate) delivery_commit_failed: bool,
+}
+
+impl AgentTurnOutcome {
+    pub fn has_thread_failure_hold(&self) -> bool {
+        self.failure_hold.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +247,14 @@ impl ProjectAgentRunner {
 
     pub fn reset_circuit_breaker_for(&self, workspace_id: &str) {
         let _ = self.breaker_store.reset_manual(workspace_id);
+    }
+
+    pub(crate) fn reset_circuit_breaker_for_thread(
+        &self,
+        workspace_id: &str,
+        matter_id: Option<&str>,
+    ) {
+        let _ = self.breaker_store.reset_thread(workspace_id, matter_id);
     }
 
     pub fn reset_circuit_breaker(&self) {
@@ -504,7 +519,7 @@ impl ProjectAgentRunner {
             (format!("代理暂时不可用：{reason}"), m)
         };
         let at = now_iso();
-        let _ = ctx.conv_store.append_message_idempotent(
+        let card = ctx.conv_store.append_message_idempotent(
             ctx.conversation_id,
             &json!({
                 "id": format!("{}-card", ctx.turn_id),
@@ -535,6 +550,9 @@ impl ProjectAgentRunner {
             &at,
             None,
         );
+        if card.is_err() {
+            ctx.failure_card_write_failed.store(true, Ordering::SeqCst);
+        }
         TurnEndKind::Failed {
             code: code.to_owned(),
         }
@@ -552,6 +570,7 @@ struct TurnFailureCtx<'a> {
     now_ms: i64,
     preempted: Option<&'a AtomicBool>,
     failure_hold: Mutex<Option<FailureHoldSignal>>,
+    failure_card_write_failed: AtomicBool,
 }
 
 impl TurnFailureCtx<'_> {
@@ -2305,7 +2324,19 @@ impl ProjectAgentRunner {
             .coordination_trace_generation(opts.workspace_id);
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
-        let provider_scope = format!("provider:{}", model.provider());
+        let conv_store = ConversationStore::new(&self.data_home);
+        let thread = conv_store
+            .read_metadata(opts.conversation_id)
+            .ok()
+            .and_then(|snapshot| snapshot.metadata)
+            .filter(|meta| {
+                meta["role"] == "matter_thread" && meta["workspaceId"] == opts.workspace_id
+            })
+            .map(|_| opts.conversation_id.to_owned());
+        let provider_scope = match &thread {
+            Some(id) => format!("matter:{id}\0provider:{}", model.provider()),
+            None => format!("provider:{}", model.provider()),
+        };
         let manual_trial = opts.manual_trial;
 
         let mut trial_guard = TrialGuard {
@@ -2322,7 +2353,7 @@ impl ProjectAgentRunner {
                 now_ms,
             ) {
                 Ok(CircuitAdmit::Blocked { open_until }) => {
-                    if opts.kind == "user" && manual_trial {
+                    let delivery_commit_failed = if opts.kind == "user" && manual_trial {
                         let conv_store = ConversationStore::new(&self.data_home);
                         let anchors: Vec<String> = opts
                             .user_inputs
@@ -2332,7 +2363,7 @@ impl ProjectAgentRunner {
                         let content =
                             "代理熔断保护生效中，暂时无法处理这条消息。请稍后再试，或点击重试。";
                         let at = now_iso();
-                        let _ = conv_store.append_message_idempotent(
+                        let card = conv_store.append_message_idempotent(
                             opts.conversation_id,
                             &json!({
                                 "id": format!("{turn_id}-card"),
@@ -2367,7 +2398,10 @@ impl ProjectAgentRunner {
                             None,
                         );
                         self.set_error_status(opts.workspace_id);
-                    }
+                        card.is_err()
+                    } else {
+                        false
+                    };
                     return Ok(AgentTurnOutcome {
                         turn_id,
                         end: TurnEndKind::CircuitOpen,
@@ -2376,6 +2410,7 @@ impl ProjectAgentRunner {
                         coordination_event_ids: vec![],
                         matter_changes: vec![],
                         tool_calls: 0,
+                        delivery_commit_failed,
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
                         }),
@@ -2393,7 +2428,6 @@ impl ProjectAgentRunner {
             (WAKE_MAX_BOT_ROUNDS, WAKE_MAX_BOT_TOOL_CALLS)
         };
 
-        let conv_store = ConversationStore::new(&self.data_home);
         match conv_store.recover_pending_runtime_usage() {
             // An active foreign writer already owns the shared settlement.
             Ok(()) | Err(peer_store::StoreError::LockBusy) => {}
@@ -2413,14 +2447,6 @@ impl ProjectAgentRunner {
                 .open(&conv_file);
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let thread = conv_store
-            .read_metadata(opts.conversation_id)
-            .ok()
-            .and_then(|snapshot| snapshot.metadata)
-            .filter(|meta| {
-                meta["role"] == "matter_thread" && meta["workspaceId"] == opts.workspace_id
-            })
-            .map(|_| opts.conversation_id.to_owned());
         let matter_context = thread
             .as_deref()
             .map(|id| {
@@ -3296,6 +3322,7 @@ impl ProjectAgentRunner {
             now_ms,
             preempted,
             failure_hold: Mutex::new(None),
+            failure_card_write_failed: AtomicBool::new(false),
         };
 
         let mut unobserved_agent_messages: Vec<_> = agent_messages
@@ -4486,6 +4513,9 @@ impl ProjectAgentRunner {
             );
         }
 
+        let delivery_commit_failed = opts.kind == "user"
+            && matches!(final_end, TurnEndKind::Failed { .. })
+            && (stored.is_err() || failure_ctx.failure_card_write_failed.load(Ordering::SeqCst));
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();
         Ok(AgentTurnOutcome {
             turn_id,
@@ -4495,6 +4525,7 @@ impl ProjectAgentRunner {
             coordination_event_ids,
             matter_changes: snapshot.matter_changes,
             tool_calls: total_tool_calls,
+            delivery_commit_failed,
             failure_hold,
         })
     }

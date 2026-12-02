@@ -20,7 +20,7 @@ import type { SidebarTaskEntry, MatterTarget } from '../state/botNavigationState
 import { BotMessageList } from './BotMessageList';
 import { ObligationGrantList } from './ObligationGrantCard';
 import { useObligationGrants } from '../state/useObligationGrants';
-import { BotRecoveryControl } from './BotRecoveryControl';
+import { BotInputDeliveryControl, BotRecoveryControl } from './BotRecoveryControl';
 import { botAvatarDisplayColor } from '../BotAvatar';
 import { BotInputContext } from './BotInputContext';
 import '../styles/bot-conversation.css';
@@ -40,6 +40,7 @@ export function BotConversation({
   onLocateSession,
   onOpenHistory,
   onOpenAutomations,
+  onOpenProviders,
   onOpenManagement,
   onInspect,
   focusMessageId = null,
@@ -74,6 +75,7 @@ export function BotConversation({
   readonly onLocateSession: (sessionId: string) => void;
   readonly onOpenHistory: () => void;
   readonly onOpenAutomations: () => void;
+  readonly onOpenProviders?: () => void;
   readonly onOpenManagement: (objectiveId?: string) => void;
   readonly onInspect?: (inspect: BotInspect) => void;
   readonly focusMessageId?: string | null;
@@ -188,13 +190,20 @@ export function BotConversation({
         disclosure={detailsDisclosure}
         relatedTurns={relatedTurns} onOpenRelatedReply={id => onInspect?.({ replyId: id, fromReplyId: replyDetailsId, evidence: null, rounds: null })}
         onOpenEvidence={openEvidence} onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
+      <BotInputDeliveryControl workspaceId={workspaceId} blocker={conversation.inputDelivery.deliveryBlocker ?? null}
+        i18n={i18n} reload={conversation.reload} openSettings={onOpenProviders} />
       {recoveryShown ? <BotRecoveryControl key={workspaceId} workspaceId={workspaceId} status={conversation.runtimeRecovery} settled={!recoveryNeeded}
         i18n={i18n} onRetry={conversation.reload} onClosed={() => setRecoveryShown(false)} /> : null}
-      {conversation.status === 'ready' && (conversation.cardsError && !conversation.runtimeRecovery || conversation.refreshError || conversation.catchUpRequired) ? <div className="bot-thread-feedback" role="status">
+      {conversation.status === 'ready' && (conversation.cardsError && !conversation.runtimeRecovery || conversation.refreshError || conversation.catchUpRequired || conversation.inputDelivery.pendingInputsErrorCode || conversation.inputDelivery.pendingInputsTruncated) ? <div className="bot-thread-feedback" role="status">
         <div>
           {conversation.catchUpRequired ? <p>{i18n.t('resources.catchUp')}</p> : null}
           {conversation.cardsError && !conversation.runtimeRecovery ? <p>{i18n.t('projectAgent.chat.cardsUnavailable')}</p> : null}
           {conversation.refreshError ? <p>{i18n.t('projectAgent.chat.refreshFailed')}</p> : null}
+          {conversation.inputDelivery.pendingInputsErrorCode ? <p>{i18n.t('projectAgent.delivery.queueUnavailable')}</p> : null}
+          {conversation.inputDelivery.pendingInputsTruncated ? <p>{i18n.t('projectAgent.delivery.truncated', {
+            count: conversation.inputDelivery.pendingInputs?.length ?? 0,
+            total: conversation.inputDelivery.pendingInputsTotal ?? 0,
+          })}</p> : null}
         </div>
         <button type="button" onClick={conversation.reload}>{i18n.t(conversation.catchUpRequired ? 'resources.continueRead' : 'projectAgent.history.retry')}</button>
       </div> : null}

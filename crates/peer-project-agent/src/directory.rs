@@ -8,7 +8,8 @@ pub(crate) use search::DirectorySearch;
 
 use crate::{
     BotProfile, BotProfileStore, FollowUpProjection, InputQueue, ProjectError, ProjectRegistry,
-    QueuedInputMeta, atomic_write, cards, is_valid_workspace_id, now_iso, parse_iso_ms,
+    QueuedInputMeta, atomic_write, cards, is_valid_workspace_id, matter::ConversationThreadTarget,
+    now_iso, parse_iso_ms,
 };
 use peer_runtime::tool_markup::strip_literal_tool_call_blocks;
 use peer_store::{ApprovalStore, ConversationStore, StoreError};
@@ -1483,6 +1484,92 @@ impl BotDirectory {
         out
     }
 
+    /// Only the conversations read path may project this payload.
+    pub fn pending_input_projection(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+    ) -> Value {
+        match self.read_pending_inputs(workspace_id, thread) {
+            Ok((rows, total)) => json!({
+                "pendingInputsTruncated": total > rows.len(),
+                "pendingInputs": rows,
+                "pendingInputsTotal": total,
+            }),
+            Err(error) => json!({
+                "pendingInputsErrorCode": crate::input_delivery::InputDeliveryBlocker::new(
+                    crate::input_delivery::InputDeliveryStage::Queue, error.code, None,
+                ).error_code,
+            }),
+        }
+    }
+
+    fn read_pending_inputs(
+        &self,
+        workspace_id: &str,
+        thread: &ConversationThreadTarget,
+    ) -> Result<(Vec<Value>, usize), ProjectError> {
+        const LIMIT: usize = 50;
+        const PREVIEW_CHARS: usize = 4_096;
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let (inputs, delivered) = InputQueue::new(&self.data_home).unread_inputs(workspace_id)?;
+        let mut queued: Vec<_> = inputs
+            .into_iter()
+            .skip(delivered)
+            .filter(|row| &row.thread_target == thread)
+            .collect();
+        if queued.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if let Some(parent) = profile.agent_conversation_id {
+            let ids: HashSet<_> = queued.iter().map(|row| row.input_id.as_str()).collect();
+            // The cursor can lag a successful append. Check committed history by exact ID.
+            let result = self.conversations.fold_committed(
+                thread.conversation(&parent),
+                HashSet::new,
+                |present, message, _| {
+                    if let Some(id) = message["id"]
+                        .as_str()
+                        .and_then(|id| id.strip_prefix("input-"))
+                        && ids.contains(id)
+                    {
+                        present.insert(id.to_owned());
+                    }
+                    Ok(())
+                },
+            );
+            match result {
+                Ok((present, _)) => queued.retain(|row| !present.contains(&row.input_id)),
+                Err(StoreError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let total = queued.len();
+        let rows = queued
+            .into_iter()
+            .skip(total.saturating_sub(LIMIT))
+            .map(|row| {
+                let mut chars = row.text.chars();
+                let mut text: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+                if chars.next().is_some() {
+                    text.push('…');
+                }
+                json!({
+                    "inputId": row.input_id,
+                    "createdAt": row.created_at,
+                    "text": text,
+                    "threadTarget": thread,
+                    "surface": row.surface,
+                })
+            })
+            .collect();
+        Ok((rows, total))
+    }
+
     /// Canonical readConversation entry point serving default paginated view, `view: "cards"`,
     /// `view: "interactions"` (coordination-isolated), and `processFor` trace drilldown.
     pub fn read_conversation(&self, workspace_id: &str, opts: &ReadConversationOptions) -> Value {
@@ -1499,7 +1586,10 @@ impl BotDirectory {
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {
             let size = opts.limit.filter(|&l| l > 0).unwrap_or(50).min(100);
-            return match self.read_interactions(workspace_id, size, before) {
+            let pending = before.is_none().then(|| {
+                self.pending_input_projection(workspace_id, &ConversationThreadTarget::MainChat)
+            });
+            let mut result = match self.read_interactions(workspace_id, size, before) {
                 Ok(page) => {
                     let mut out = json!({
                         "ok": true,
@@ -1508,14 +1598,16 @@ impl BotDirectory {
                         "sourceVersion": page.source_version,
                     });
                     if let Some(offer) = page.familiarize_offer {
-                        out.as_object_mut()
-                            .unwrap()
-                            .insert("familiarizeOffer".into(), json!(offer));
+                        out["familiarizeOffer"] = json!(offer);
                     }
                     out
                 }
                 Err(err) => json!({ "ok": false, "code": err.code }),
             };
+            if let Some(Value::Object(pending)) = pending {
+                result.as_object_mut().unwrap().extend(pending);
+            }
+            return result;
         }
 
         let parent_messages =

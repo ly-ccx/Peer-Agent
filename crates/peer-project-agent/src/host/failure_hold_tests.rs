@@ -142,3 +142,84 @@ async fn circuit_open_activates_failure_hold_and_pauses_subsequent_wake_drain() 
     assert_eq!(skipped.wake_turns_run, 0);
     assert_eq!(failing.requests.lock().unwrap().len(), 5);
 }
+
+#[tokio::test]
+async fn auth_held_matter_keeps_its_execution_slot_while_main_chat_completes() {
+    use crate::{
+        SubmitInputRequest,
+        matter::{ConversationThreadTarget, MatterService},
+    };
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, _) = host
+        .bind_workspace(workspace.path(), Some("Threads"))
+        .unwrap();
+    let ws = &entry.workspace_id;
+    let matter = MatterService::new(home.path()).create_user(
+        ws, "create-test-matter",
+        serde_json::from_value(json!({"title": "Held Matter", "goal": "Demonstrate scoped admission", "doneMeans": "The thread replies"})).unwrap(),
+    ).unwrap();
+    let matter_id = matter.receipt["matterId"].as_str().unwrap();
+    host.submit_matter_input(
+        &SubmitInputRequest {
+            workspace_id: ws,
+            input_id: "matter-first",
+            surface: "desktop",
+            text: "First Matter input",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec![],
+            attachment_refs: vec![],
+            attachments: vec![],
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        },
+        matter_id,
+    )
+    .unwrap();
+    let rejected = start_http_mock_server(vec![Box::new(|_| {
+        (
+            401,
+            "application/json",
+            json!({"error":{"message":"Wrong credentials"}}).to_string(),
+        )
+    })]);
+    let cancel = CancellationToken::new();
+    host.tick_foreground(ws, &mock_model(&rejected.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    let key = format!("{ws}/matter/{matter_id}");
+    let held = host.failure_hold(&key).expect("Matter scoped hold");
+    assert_eq!(held.hold_until_ms, i64::MAX);
+    assert_eq!(held.reason, "auth_rejected");
+    let through = host.inbox().read_cursor(ws).seq;
+    host.submit_user_input(ws, "main-next", "?", None).unwrap();
+
+    let healthy = start_mock_server(vec![Box::new(|_| sse_text("Main chat completed"))]);
+    let report = host
+        .tick_foreground(ws, &mock_model(&healthy.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(report.bot_turns_run, 1);
+    assert_eq!(host.failure_hold(&key), Some(held));
+    let snapshot = host.inputs().diagnostic_snapshot(ws).unwrap();
+    assert_eq!(snapshot.cursor.as_deref(), Some("main-next"));
+    assert_eq!(snapshot.executed_cursor, None);
+    assert_eq!(snapshot.execution_depth, 1);
+    assert_eq!(host.inbox().read_cursor(ws).seq, through);
+
+    host.retry_input_delivery(ws, &ConversationThreadTarget::Matter(matter_id.into()))
+        .unwrap();
+    let resumed = start_mock_server(vec![Box::new(|_| sse_text("Matter recovered"))]);
+    let report = host
+        .tick_foreground(ws, &mock_model(&resumed.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(report.bot_turns_run, 1);
+    let snapshot = host.inputs().diagnostic_snapshot(ws).unwrap();
+    assert_eq!(snapshot.executed_cursor.as_deref(), Some("main-next"));
+    assert_eq!(snapshot.execution_depth, 0);
+}

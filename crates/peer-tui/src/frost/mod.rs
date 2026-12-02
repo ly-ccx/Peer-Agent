@@ -194,6 +194,7 @@ pub const FROST_COMMANDS: [(&str, &str, &str); 9] = [
 
 pub struct FrostView<'a> {
     pub page: FrostPage<'a>,
+    pub host_notice: Option<&'a str>,
     pub work: &'a WorkView,
     pub deliveries: &'a [(String, MatterDelivery)],
     pub branch: &'a str,

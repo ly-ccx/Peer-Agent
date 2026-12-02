@@ -135,18 +135,25 @@ pub(crate) fn topbar(
     frame.render_widget(Paragraph::new(split_line(spans, right, area)), area);
 }
 
-pub(crate) fn lease_notice(frame: &mut Frame<'_>, area: Rect, view: &BotShellView<'_>) {
+pub(crate) fn lease_notice(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &BotShellView<'_>,
+    notice: Option<&str>,
+) {
     let p = view.palette;
-    let msg = match (view.lease_banner == Some("desktop"), view.locale.is_zh()) {
-        (true, true) => "桌面端当前持有执行权 · 仍可直接发消息，按 Ctrl+T 或 /takeover 接管",
-        (false, true) => "他端当前持有执行权 · 仍可直接发消息，按 Ctrl+T 或 /takeover 接管",
-        (true, false) => {
-            "Desktop holds execution · You can still send messages · Ctrl+T or /takeover"
-        }
-        (false, false) => {
-            "Another host holds execution · You can still send messages · Ctrl+T or /takeover"
-        }
-    };
+    let msg = notice.unwrap_or(
+        match (view.lease_banner == Some("desktop"), view.locale.is_zh()) {
+            (true, true) => "桌面端当前持有执行权 · 仍可直接发消息，按 Ctrl+T 或 /takeover 接管",
+            (false, true) => "他端当前持有执行权 · 仍可直接发消息，按 Ctrl+T 或 /takeover 接管",
+            (true, false) => {
+                "Desktop holds execution · You can still send messages · Ctrl+T or /takeover"
+            }
+            (false, false) => {
+                "Another host holds execution · You can still send messages · Ctrl+T or /takeover"
+            }
+        },
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("⏐ ", fg(p.warning)),

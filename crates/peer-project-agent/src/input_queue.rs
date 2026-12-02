@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -130,8 +130,29 @@ pub struct ConsumeOutcome {
     pub pending_execution: Vec<ProjectInput>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingProbe {
+    Empty,
+    Pending { count: usize, unread: usize },
+    Blocked { code: &'static str },
+}
+
+impl PendingProbe {
+    pub fn count(self) -> Option<u32> {
+        match self {
+            Self::Empty => Some(0),
+            Self::Pending { count, .. } => u32::try_from(count).ok(),
+            Self::Blocked { .. } => None,
+        }
+    }
+}
+
 pub struct InputQueue {
     runtime_root: PathBuf,
+}
+
+fn has_user_content(text: &str, attachments: Option<&Vec<Value>>) -> bool {
+    !peer_protocol::javascript_trim(text).is_empty() || attachments.is_some_and(|a| !a.is_empty())
 }
 
 fn valid_surface(surface: &str) -> bool {
@@ -194,37 +215,50 @@ impl InputQueue {
     }
 
     fn read_inputs_unlocked(&self, workspace_id: &str) -> Result<Vec<ProjectInput>, ProjectError> {
+        self.scan_inputs(workspace_id, None).map(|(rows, _)| rows)
+    }
+
+    fn scan_inputs(
+        &self,
+        workspace_id: &str,
+        delivered: Option<&str>,
+    ) -> Result<(Vec<ProjectInput>, bool), ProjectError> {
         let file = self.queue_file(workspace_id)?;
         let meta = match fs::metadata(&file) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
             Err(e) => return Err(ProjectError::new("IO_ERROR", e.to_string())),
         };
         if !meta.is_file() || meta.len() > MAX_QUEUE_BYTES {
             return Err(ProjectError::code("INPUT_QUEUE_LIMIT"));
         }
-        let raw =
-            fs::read_to_string(&file).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+        let raw = fs::read(&file).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for line in raw.lines() {
-            if line.trim().is_empty() {
+        let mut damaged_suffix = false;
+        for line in raw.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let Ok(row) = serde_json::from_str::<ProjectInput>(line) else {
+            let Ok(row) = serde_json::from_slice::<ProjectInput>(line) else {
+                damaged_suffix = true;
                 continue;
             };
             if row.workspace_id != workspace_id
                 || !is_valid_input_id(&row.input_id)
                 || !valid_surface(&row.surface)
             {
+                damaged_suffix = true;
                 continue;
             }
             if seen.insert(row.input_id.clone()) {
+                if delivered == Some(&row.input_id) {
+                    damaged_suffix = false;
+                }
                 out.push(row);
             }
         }
-        Ok(out)
+        Ok((out, damaged_suffix))
     }
 
     fn read_cursor_state(&self, workspace_id: &str) -> Result<CursorState, ProjectError> {
@@ -291,11 +325,7 @@ impl InputQueue {
                     &request.attachments,
                 )?)
             };
-            if text.is_empty()
-                && request.attachment_refs.is_empty()
-                && normalized_attachments.is_none()
-                && request.task_refs.is_empty()
-            {
+            if !has_user_content(request.text, normalized_attachments.as_ref()) {
                 return Err(ProjectError::code("EMPTY_INPUT"));
             }
             if text.len() > MAX_TEXT_BYTES {
@@ -340,10 +370,26 @@ impl InputQueue {
                 .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
             line.push('\n');
             let mut handle = OpenOptions::new()
+                .read(true)
                 .create(true)
                 .append(true)
                 .open(&file)
                 .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+            if handle
+                .metadata()
+                .map_err(|_| ProjectError::code("IO_ERROR"))?
+                .len()
+                > 0
+            {
+                let mut last = [0];
+                handle
+                    .seek(SeekFrom::End(-1))
+                    .and_then(|_| handle.read_exact(&mut last))
+                    .map_err(|_| ProjectError::code("IO_ERROR"))?;
+                if last[0] != b'\n' {
+                    return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
+                }
+            }
             handle
                 .write_all(line.as_bytes())
                 .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
@@ -419,39 +465,110 @@ impl InputQueue {
         Ok(rows.into_iter().skip(start).collect())
     }
 
-    /// Read-only check for unconsumed or delivered-but-unexecuted user inputs.
-    pub fn has_pending(&self, workspace_id: &str) -> bool {
-        let ws = workspace_id.trim();
-        if !is_valid_workspace_id(ws) {
-            return false;
+    /// Runtime validation ignores malformed historical rows covered by delivery.
+    /// Damage in the unread suffix and invalid cursor identities remain explicit.
+    fn delivery_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(Vec<ProjectInput>, CursorState, usize, usize), ProjectError> {
+        let cursor = self.read_checked_cursor(workspace_id)?;
+        let (inputs, damaged_suffix) =
+            self.scan_inputs(workspace_id, cursor.input_id.as_deref())?;
+        let (delivered, executed) = Self::cursor_offsets(&inputs, &cursor)?;
+        if damaged_suffix {
+            return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
         }
-        let Ok(inputs) = self.read_inputs_unlocked(ws) else {
-            return false;
-        };
-        if inputs.is_empty() {
-            return false;
-        }
-        let Ok(cursor) = self.read_cursor_state(ws) else {
-            return false;
-        };
-        let Some(delivered_id) = cursor.input_id.as_deref() else {
-            return true;
-        };
-        let Some(delivered_idx) = inputs.iter().position(|r| r.input_id == delivered_id) else {
-            return true;
-        };
-        if delivered_idx + 1 < inputs.len() {
-            return true;
-        }
-        let start = cursor
-            .executed_input_id
-            .as_deref()
-            .and_then(|id| inputs.iter().position(|r| r.input_id == id))
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        inputs[start..=delivered_idx]
+        if inputs[delivered..]
             .iter()
-            .any(|item| !cursor.completed_input_ids.contains(&item.input_id))
+            .any(|item| !has_user_content(&item.text, item.attachments.as_ref()))
+        {
+            return Err(ProjectError::code("INVALID_QUEUED_INPUT"));
+        }
+        Ok((inputs, cursor, delivered, executed))
+    }
+
+    fn cursor_offsets(
+        inputs: &[ProjectInput],
+        cursor: &CursorState,
+    ) -> Result<(usize, usize), ProjectError> {
+        let offset = |id: Option<&str>| match id {
+            None => Ok(0),
+            Some(id) => inputs
+                .iter()
+                .position(|item| item.input_id == id)
+                .map(|index| index + 1)
+                .ok_or_else(|| ProjectError::code("CORRUPT_INPUT_CURSOR")),
+        };
+        let delivered = offset(cursor.input_id.as_deref())?;
+        let executed = offset(cursor.executed_input_id.as_deref())?;
+        if executed > delivered {
+            return Err(ProjectError::code("CORRUPT_INPUT_CURSOR"));
+        }
+        // Legacy queues may omit old, independently settled identities.
+        // A completion or retry may never authorize skipping a known unread row.
+        if inputs[delivered..].iter().any(|row| {
+            cursor.completed_input_ids.contains(&row.input_id)
+                || cursor.explicit_retries.contains_key(&row.input_id)
+        }) {
+            return Err(ProjectError::code("CORRUPT_INPUT_CURSOR"));
+        }
+        Ok((delivered, executed))
+    }
+
+    pub fn pending_probe(&self, workspace_id: &str) -> PendingProbe {
+        match self.delivery_snapshot(workspace_id) {
+            Ok((inputs, cursor, delivered, executed)) => {
+                let unread = inputs.len() - delivered;
+                let count = unread
+                    + inputs[executed..delivered]
+                        .iter()
+                        .filter(|item| !cursor.completed_input_ids.contains(&item.input_id))
+                        .count();
+                if count == 0 {
+                    PendingProbe::Empty
+                } else {
+                    PendingProbe::Pending { count, unread }
+                }
+            }
+            Err(err) => PendingProbe::Blocked { code: err.code },
+        }
+    }
+
+    pub fn has_pending(&self, workspace_id: &str) -> bool {
+        self.pending_probe(workspace_id) != PendingProbe::Empty
+    }
+
+    pub(crate) fn unread_inputs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(Vec<ProjectInput>, usize), ProjectError> {
+        let (inputs, _, delivered, _) = self.delivery_snapshot(workspace_id)?;
+        Ok((inputs, delivered))
+    }
+
+    pub(crate) fn has_runnable(
+        &self,
+        workspace_id: &str,
+        mut can_execute: impl FnMut(&ProjectInput) -> bool,
+    ) -> Result<bool, ProjectError> {
+        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
+        Ok(inputs.len() > delivered
+            || inputs[executed..delivered].iter().any(|input| {
+                !cursor.completed_input_ids.contains(&input.input_id) && can_execute(input)
+            }))
+    }
+
+    pub(crate) fn pending_execution(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ProjectInput>, ProjectError> {
+        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
+        Ok(inputs
+            .into_iter()
+            .take(delivered)
+            .skip(executed)
+            .filter(|input| !cursor.completed_input_ids.contains(&input.input_id))
+            .collect())
     }
 
     pub fn read_cursor(&self, workspace_id: &str) -> Result<Option<String>, ProjectError> {
@@ -493,16 +610,7 @@ impl InputQueue {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
         self.with_lock(ws, || {
-            let inputs = self.read_inputs_unlocked(ws)?;
-            let mut cursor = self.read_cursor_state(ws)?;
-            let start = match cursor.input_id.as_deref() {
-                Some(last_id) => inputs
-                    .iter()
-                    .position(|row| row.input_id == last_id)
-                    .map(|idx| idx + 1)
-                    .unwrap_or(0),
-                None => 0,
-            };
+            let (inputs, mut cursor, start, _) = self.delivery_snapshot(ws)?;
             let mut consumed = Vec::new();
             for item in &inputs[start..] {
                 let msg_id = input_message_id(&item.input_id)?;
@@ -548,12 +656,14 @@ impl InputQueue {
                 if item.history_confirmed == Some(true) {
                     msg["historyConfirmed"] = json!(true);
                 }
-                conversations.append_message_idempotent(
-                    &route(item)?,
-                    &msg,
-                    &item.created_at,
-                    None,
-                )?;
+                conversations
+                    .append_message_idempotent(&route(item)?, &msg, &item.created_at, None)
+                    .map_err(|error| match error.code() {
+                        "BACKGROUND_HISTORY_CORRUPT"
+                        | "BACKGROUND_HISTORY_LIMIT"
+                        | "BACKGROUND_VERSION_CHANGED" => ProjectError::from(error),
+                        _ => ProjectError::code("INPUT_COMMIT_FAILED"),
+                    })?;
                 cursor.input_id = Some(item.input_id.clone());
                 cursor.consumed_at = Some(now_iso());
                 self.write_cursor_state(ws, &cursor)?;
@@ -582,7 +692,8 @@ impl InputQueue {
         let ws = workspace_id.trim();
         self.with_lock(ws, || {
             let inputs = self.read_inputs_unlocked(ws)?;
-            let mut cursor = self.read_cursor_state(ws)?;
+            let mut cursor = self.read_checked_cursor(ws)?;
+            Self::cursor_offsets(&inputs, &cursor)?;
             self.compute_pending_execution(
                 ws,
                 &inputs,
@@ -698,7 +809,8 @@ impl InputQueue {
         }
         self.with_lock(ws, || {
             let inputs = self.read_inputs_unlocked(ws)?;
-            let mut cursor = self.read_cursor_state(ws)?;
+            let mut cursor = self.read_checked_cursor(ws)?;
+            Self::cursor_offsets(&inputs, &cursor)?;
             let Some(delivered_idx) = cursor
                 .input_id
                 .as_deref()
@@ -747,36 +859,10 @@ impl InputQueue {
     }
 
     fn read_inputs_strict(&self, workspace_id: &str) -> Result<Vec<ProjectInput>, ProjectError> {
-        let file = self.queue_file(workspace_id)?;
-        let meta = match fs::metadata(&file) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(ProjectError::code("CORRUPT_INPUT_QUEUE")),
-        };
-        if !meta.is_file() || meta.len() > MAX_QUEUE_BYTES {
-            return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
+        match self.scan_inputs(workspace_id, None) {
+            Ok((rows, false)) => Ok(rows),
+            _ => Err(ProjectError::code("CORRUPT_INPUT_QUEUE")),
         }
-        let raw =
-            fs::read_to_string(&file).map_err(|_| ProjectError::code("CORRUPT_INPUT_QUEUE"))?;
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for line in raw.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let row: ProjectInput = serde_json::from_str(line)
-                .map_err(|_| ProjectError::code("CORRUPT_INPUT_QUEUE"))?;
-            if row.workspace_id != workspace_id
-                || !is_valid_input_id(&row.input_id)
-                || !valid_surface(&row.surface)
-            {
-                return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
-            }
-            if seen.insert(row.input_id.clone()) {
-                out.push(row);
-            }
-        }
-        Ok(out)
     }
 
     fn read_checked_cursor(&self, workspace_id: &str) -> Result<CursorState, ProjectError> {
@@ -826,26 +912,12 @@ impl InputQueue {
         }
         let inputs = self.read_inputs_strict(ws)?;
         let state = self.read_checked_cursor(ws)?;
-        let delivered = state
-            .input_id
-            .as_deref()
-            .and_then(|id| inputs.iter().position(|r| r.input_id == id));
-        let executed = state
-            .executed_input_id
-            .as_deref()
-            .and_then(|id| inputs.iter().position(|r| r.input_id == id));
-        let depth = match delivered {
-            Some(d) => inputs.len().saturating_sub(d + 1),
-            None => inputs.len(),
-        };
-        let start_exec = executed.map(|e| e + 1).unwrap_or(0);
-        let execution_depth = match delivered {
-            Some(d) if start_exec <= d => inputs[start_exec..=d]
-                .iter()
-                .filter(|item| !state.completed_input_ids.contains(&item.input_id))
-                .count(),
-            _ => 0,
-        };
+        let (delivered, executed) = Self::cursor_offsets(&inputs, &state)?;
+        let depth = inputs.len() - delivered;
+        let execution_depth = inputs[executed..delivered]
+            .iter()
+            .filter(|item| !state.completed_input_ids.contains(&item.input_id))
+            .count();
         Ok(InputDiagnosticSnapshot {
             depth,
             execution_depth,
@@ -1021,6 +1093,98 @@ mod tests {
         assert_eq!(
             queue.diagnostic_snapshot("ws-h").unwrap_err().code,
             "CORRUPT_INPUT_QUEUE"
+        );
+    }
+
+    #[test]
+    fn runtime_probe_distinguishes_historical_damage_from_unread_corruption() {
+        let home = tempdir().unwrap();
+        let queue = InputQueue::new(home.path());
+        let ws = "probe-ws";
+        let request = |id| SubmitInputRequest {
+            workspace_id: ws,
+            input_id: id,
+            surface: "desktop",
+            text: "?",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec![],
+            attachment_refs: vec![],
+            attachments: vec![],
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        assert_eq!(queue.pending_probe(ws), PendingProbe::Empty);
+        let first = queue.submit_input(&request("first")).unwrap();
+        let file = queue.queue_file(ws).unwrap();
+        fs::write(
+            &file,
+            format!("malformed historical row\n{}\n", json!(first)),
+        )
+        .unwrap();
+        queue
+            .write_cursor_state(
+                ws,
+                &CursorState {
+                    input_id: Some(first.input_id.clone()),
+                    executed_input_id: Some(first.input_id),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let next = queue.submit_input(&request("next")).unwrap();
+        assert_eq!(
+            queue.pending_probe(ws),
+            PendingProbe::Pending {
+                count: 1,
+                unread: 1
+            }
+        );
+        assert_eq!(
+            queue.diagnostic_snapshot(ws).unwrap_err().code,
+            "CORRUPT_INPUT_QUEUE"
+        );
+
+        let mut poison = next;
+        poison.input_id = "poison".into();
+        poison.text = "\u{feff}".into();
+        poison.task_refs = vec!["only-task-ref".into()];
+        writeln!(
+            OpenOptions::new().append(true).open(&file).unwrap(),
+            "{}",
+            json!(poison)
+        )
+        .unwrap();
+        assert_eq!(
+            queue.pending_probe(ws),
+            PendingProbe::Blocked {
+                code: "INVALID_QUEUED_INPUT"
+            }
+        );
+        let mut rejected = request("ref-only");
+        rejected.text = "\u{feff}";
+        rejected.attachment_refs = vec!["only-ref".into()];
+        assert_eq!(
+            queue.submit_input(&rejected).unwrap_err().code,
+            "EMPTY_INPUT"
+        );
+
+        fs::write(queue.cursor_file(ws).unwrap(), r#"{"inputId":"missing"}"#).unwrap();
+        assert_eq!(
+            queue.pending_probe(ws),
+            PendingProbe::Blocked {
+                code: "CORRUPT_INPUT_CURSOR"
+            }
+        );
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(file).unwrap();
+        assert_eq!(
+            queue.pending_probe(ws),
+            PendingProbe::Blocked {
+                code: "INPUT_QUEUE_LIMIT"
+            }
         );
     }
 

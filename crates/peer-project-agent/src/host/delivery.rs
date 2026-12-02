@@ -361,6 +361,7 @@ mod tests {
             matter_changes: Vec::new(),
             tool_calls: 16,
             failure_hold: None,
+            delivery_commit_failed: false,
         };
         let now = 1_000;
         let attempts = host

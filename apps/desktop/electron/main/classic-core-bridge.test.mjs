@@ -4237,3 +4237,43 @@ test('Rust Desktop host lets Main Bot directly publish an interactive reply card
     cleanup();
   }
 });
+
+test('Bot changes publish after the refreshed cache and a late full response preserves newer scoped state', async () => {
+  const pending = [];
+  const events = [];
+  const client = {
+    isReady: () => true,
+    request(method, params) {
+      assert.equal(method, 'project.bot.hostStatus');
+      return new Promise(resolve => pending.push({ params, resolve }));
+    },
+  };
+  const bridge = createClassicCoreBridge({
+    getClient: () => client,
+    broadcast(channel, payload) {
+      if (channel === 'project-agent:changed') events.push({ payload, recovery: bridge.readProjectBotRecovery('ws') });
+    },
+  });
+  const snapshot = status => ({ enabled: true, ownedWorkspaces: [], recoveryStatus: { ws: { status } } });
+  const stale = bridge.projectBotHostStatus();
+  bridge.handleNotification('project.bot.changed', { workspaceIds: ['ws'] });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, []);
+  assert.deepEqual(pending[1].params, { workspaceId: 'ws' });
+  pending[1].resolve(snapshot('failed'));
+  await new Promise(setImmediate);
+  assert.deepEqual(events, [{ payload: { workspaceIds: ['ws'] }, recovery: { status: 'failed' } }]);
+  pending[0].resolve(snapshot('ready'));
+  await stale;
+  assert.deepEqual(bridge.readProjectBotRecovery('ws'), { status: 'failed' });
+
+  bridge.handleNotification('project.bot.changed', { workspaceIds: ['ws'] });
+  await new Promise(setImmediate);
+  bridge.handleNotification('project.bot.changed', { workspaceIds: ['ws'], memoryPolicyChanged: true });
+  pending[2].resolve(snapshot('failed'));
+  await new Promise(setImmediate);
+  assert.equal(events.length, 1);
+  pending[3].resolve(snapshot('ready'));
+  await new Promise(setImmediate);
+  assert.deepEqual(events[1], { payload: { workspaceIds: ['ws'], memoryPolicyChanged: true }, recovery: { status: 'ready' } });
+});

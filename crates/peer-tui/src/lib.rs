@@ -21,8 +21,8 @@ mod view;
 pub mod wordmark;
 
 pub use bot_view::{
-    BotCardRow, BotMessageView, BotRowView, BotScreen, BotShellView, BotTaskRow, render_bot_shell,
-    render_bot_shell_with_links,
+    BotCardRow, BotMessageView, BotRowView, BotScreen, BotShellView, BotTaskRow,
+    merge_received_inputs, render_bot_shell, render_bot_shell_with_links,
 };
 pub use bot_work_panel::{
     BotWorkMaterialItem, BotWorkPanelView, BotWorkTaskItem, render_bot_work_panel,

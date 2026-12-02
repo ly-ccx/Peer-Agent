@@ -438,6 +438,32 @@ impl CircuitBreakerStore {
         self.save_scope(workspace_id, scope_key, state, scope)
     }
 
+    pub fn reset_thread(
+        &self,
+        workspace_id: &str,
+        matter_id: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        let prefix = matter_id.map(|id| format!("matter:{id}\0"));
+        let in_thread = |key: &str| match &prefix {
+            Some(prefix) => key.starts_with(prefix),
+            None => !key.starts_with("matter:"),
+        };
+        if let Ok(mut trials) = self.trials.lock() {
+            let workspace_prefix = format!("{workspace_id}\0");
+            trials.retain(|key| !key.strip_prefix(&workspace_prefix).is_some_and(in_thread));
+        }
+        let mut state = self.read(workspace_id);
+        state.provider_scopes.retain(|key, _| !in_thread(key));
+        if state
+            .scope_key
+            .as_deref()
+            .map_or(matter_id.is_none(), in_thread)
+        {
+            state.apply_top_scope(&CircuitScopeState::default());
+        }
+        self.write_state(workspace_id, &state)
+    }
+
     pub fn reset_manual(&self, workspace_id: &str) -> Result<(), ProjectError> {
         if let Ok(mut trials) = self.trials.lock() {
             let prefix = format!("{workspace_id}\0");

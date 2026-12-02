@@ -13,8 +13,9 @@ use crate::{
 };
 use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
-    NativeProjectHost, ProjectAgentActivity, ProjectError, is_valid_workspace_id,
-    needs_recovery_attention, now_iso, now_iso_offset_ms, sha256_json,
+    NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
+    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    is_valid_workspace_id, needs_recovery_attention, now_iso, now_iso_offset_ms, sha256_json,
     supervisor::frozen_worker_selection,
 };
 use peer_protocol::{HostSurface, approval_args_digest};
@@ -41,6 +42,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+const MODEL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(20);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const MAINTENANCE_TICKS: u64 = 12; // 12 * 5s = 60s
 const DEFAULT_PERMISSION_WAIT: Duration = Duration::from_secs(300);
@@ -271,6 +273,8 @@ pub struct ProjectHostRuntime {
     active_maintenance: Mutex<HashMap<String, CancellationToken>>,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     recovery_status: Mutex<HashMap<String, Value>>,
+    input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
+    observed_leases: Mutex<HashMap<String, peer_protocol::HostLeaseRecord>>,
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     wakes: Mutex<WorkspaceWakes>,
@@ -312,6 +316,8 @@ impl ProjectHostRuntime {
             active_maintenance: Mutex::new(HashMap::new()),
             live_approvals: Arc::new(Mutex::new(HashMap::new())),
             recovery_status: Mutex::new(HashMap::new()),
+            input_delivery_blockers: Mutex::new(HashMap::new()),
+            observed_leases: Mutex::new(HashMap::new()),
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
             wakes: Mutex::new(WorkspaceWakes::default()),
@@ -378,6 +384,123 @@ impl ProjectHostRuntime {
         let key = format!("{workspace_id}:{turn_id}");
         if let Ok(mut g) = self.in_flight_retries.lock() {
             g.remove(&key);
+        }
+    }
+
+    pub fn input_delivery_blocker(&self, workspace_id: &str) -> Option<InputDeliveryBlocker> {
+        let stored = self
+            .input_delivery_blockers
+            .lock()
+            .ok()?
+            .get(workspace_id)
+            .cloned();
+        let lease = self.host.active_lease(workspace_id).ok().flatten();
+        if let Some(owner) = lease.filter(|owner| owner.host_id != self.host.host_id()) {
+            let probe = self.host.inputs().pending_probe(workspace_id);
+            if probe != PendingProbe::Empty {
+                let current = InputDeliveryBlocker::held(owner.surface, probe.count());
+                return stored
+                    .filter(|value| value.same_condition(&current))
+                    .or(Some(current));
+            }
+        }
+        stored.filter(|blocker| !blocker.held_by_other_host)
+    }
+
+    pub fn input_delivery_blocker_for(
+        &self,
+        workspace_id: &str,
+        thread: &peer_project_agent::matter::ConversationThreadTarget,
+    ) -> Option<InputDeliveryBlocker> {
+        self.input_delivery_blocker(workspace_id)
+            .or_else(|| self.host.input_failure_hold(workspace_id, thread))
+    }
+
+    fn set_delivery_blocker(&self, workspace_id: &str, blocker: InputDeliveryBlocker) {
+        let mut blockers = self
+            .input_delivery_blockers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if blockers
+            .get(workspace_id)
+            .is_some_and(|previous| previous.same_condition(&blocker))
+        {
+            return;
+        }
+        blockers.insert(workspace_id.to_owned(), blocker);
+        drop(blockers);
+        self.emit_changed(vec![workspace_id.to_owned()]);
+    }
+
+    fn block_delivery(&self, workspace_id: &str, stage: InputDeliveryStage, code: &str) {
+        self.set_delivery_blocker(
+            workspace_id,
+            InputDeliveryBlocker::new(
+                stage,
+                code,
+                self.host.inputs().pending_probe(workspace_id).count(),
+            ),
+        );
+    }
+
+    fn clear_delivery_blocker(&self, workspace_id: &str, stages: &[InputDeliveryStage]) {
+        let mut blockers = self
+            .input_delivery_blockers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if blockers
+            .get(workspace_id)
+            .is_some_and(|blocker| stages.contains(&blocker.stage))
+        {
+            blockers.remove(workspace_id);
+            drop(blockers);
+            self.emit_changed(vec![workspace_id.to_owned()]);
+        }
+    }
+
+    fn observe_delivery_lease(&self, workspace_id: &str) {
+        let Ok(current) = self.host.active_lease(workspace_id) else {
+            return;
+        };
+        let mut observed = self
+            .observed_leases
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let previous = observed.get(workspace_id);
+        let changed = match (previous, current.as_ref()) {
+            (Some(a), Some(b)) => {
+                a.host_id != b.host_id || a.surface != b.surface || a.acquired_at != b.acquired_at
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            if let Some(owner) = &current {
+                observed.insert(workspace_id.to_owned(), owner.clone());
+            } else {
+                observed.remove(workspace_id);
+            }
+        }
+        drop(observed);
+        if changed {
+            self.emit_changed(vec![workspace_id.to_owned()]);
+        }
+        if let Some(owner) = current.filter(|owner| owner.host_id != self.host.host_id()) {
+            let probe = self.host.inputs().pending_probe(workspace_id);
+            if probe != PendingProbe::Empty {
+                self.set_delivery_blocker(
+                    workspace_id,
+                    InputDeliveryBlocker::held(owner.surface, probe.count()),
+                );
+                return;
+            }
+        }
+        if self.input_delivery_blockers.lock().is_ok_and(|blockers| {
+            blockers
+                .get(workspace_id)
+                .is_some_and(|blocker| blocker.held_by_other_host)
+        }) {
+            self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Lease]);
         }
     }
 
@@ -589,7 +712,14 @@ impl ProjectHostRuntime {
         let mut agent_statuses = serde_json::Map::new();
         let mut recovery_attention = serde_json::Map::new();
         let mut rec_out = serde_json::Map::new();
+        let mut blockers = serde_json::Map::new();
         for ws in &target_ids {
+            if let Some(blocker) = self.input_delivery_blocker_for(
+                ws,
+                &peer_project_agent::matter::ConversationThreadTarget::MainChat,
+            ) {
+                blockers.insert(ws.clone(), json!(blocker));
+            }
             if let Some(act) = self.host.runner().activity_for(ws)
                 && let Ok(v) = serde_json::to_value(act)
             {
@@ -617,6 +747,7 @@ impl ProjectHostRuntime {
             "interactiveResultsEnabled": self.host.is_interactive_publishing_available(),
             "ownedWorkspaces": owned,
             "recoveryStatus": rec_out,
+            "inputDeliveryBlockers": blockers,
             "activities": activities,
             "agentStatuses": agent_statuses,
             "recoveryAttention": recovery_attention,
@@ -730,17 +861,26 @@ impl ProjectHostRuntime {
 
     async fn ensure_workspace_ready(&self, workspace_id: &str, cancel: &CancellationToken) -> bool {
         if self.is_yield_cooled_down(workspace_id) {
+            self.observe_delivery_lease(workspace_id);
             return false;
         }
-        let acquired = match self.host.ensure_lease(workspace_id) {
+        let lease = self.host.ensure_lease(workspace_id);
+        self.observe_delivery_lease(workspace_id);
+        let acquired = match lease {
             Ok(LeaseStatus::Acquired { .. }) => true,
             Ok(LeaseStatus::HeldByOther(_)) => false,
             Err(err) => {
                 self.set_recovery_failed(workspace_id, &err);
+                self.block_delivery(workspace_id, InputDeliveryStage::Lease, err.code);
                 return false;
             }
         };
         if !acquired {
+            return false;
+        }
+        self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Lease]);
+        if let PendingProbe::Blocked { code } = self.host.inputs().pending_probe(workspace_id) {
+            self.block_delivery(workspace_id, InputDeliveryStage::Queue, code);
             return false;
         }
         if !self
@@ -755,13 +895,20 @@ impl ProjectHostRuntime {
             {
                 Ok(_) => self.set_recovery_ready(workspace_id),
                 Err(err) => {
-                    self.set_recovery_failed(workspace_id, &err);
+                    if !cancel.is_cancelled() {
+                        self.set_recovery_failed(workspace_id, &err);
+                        self.block_delivery(workspace_id, InputDeliveryStage::Recovery, err.code);
+                    }
                     return false;
                 }
             }
         } else {
             self.set_recovery_ready(workspace_id);
         }
+        self.clear_delivery_blocker(
+            workspace_id,
+            &[InputDeliveryStage::Recovery, InputDeliveryStage::Queue],
+        );
         true
     }
 
@@ -778,7 +925,13 @@ impl ProjectHostRuntime {
                 break;
             }
             let ws_id = profile.workspace_id;
+            self.observe_delivery_lease(&ws_id);
             if self.host.holds_lease(&ws_id) {
+                if let PendingProbe::Blocked { code } = self.host.inputs().pending_probe(&ws_id) {
+                    self.block_delivery(&ws_id, InputDeliveryStage::Queue, code);
+                } else {
+                    self.clear_delivery_blocker(&ws_id, &[InputDeliveryStage::Queue]);
+                }
                 if self.host.takeover_requested(&ws_id) {
                     self.quiesce_workspace(&ws_id).await;
                     let _ = self.host.release_lease(&ws_id);
@@ -804,6 +957,7 @@ impl ProjectHostRuntime {
                     }
                     Err(err) => {
                         self.set_recovery_failed(&ws_id, &err);
+                        self.block_delivery(&ws_id, InputDeliveryStage::Lease, err.code);
                     }
                 }
             } else if self.ensure_workspace_ready(&ws_id, &cancel).await {
@@ -902,12 +1056,14 @@ impl ProjectHostRuntime {
         if let Ok(paused) = self.heartbeat_paused_inputs.lock()
             && let Some(paused_cursor) = paused.get(workspace_id)
         {
-            let has_new_unread = self
-                .host
-                .inputs()
-                .diagnostic_snapshot(workspace_id)
-                .map(|snap| snap.depth > 0 || &snap.cursor != paused_cursor)
-                .unwrap_or(false);
+            let has_new_unread = self.host.inputs().pending_probe(workspace_id);
+            let has_new_unread =
+                matches!(has_new_unread, PendingProbe::Pending { unread: 1.., .. })
+                    || self
+                        .host
+                        .inputs()
+                        .read_cursor(workspace_id)
+                        .is_ok_and(|cursor| &cursor != paused_cursor);
             let has_queued_sessions = self
                 .host
                 .supervisor()
@@ -915,10 +1071,7 @@ impl ProjectHostRuntime {
                 .iter()
                 .any(|s| s.status == "queued");
             let now_ms = peer_project_agent::parse_iso_ms(&now_iso()).unwrap_or(0);
-            let wake_trial_due = self
-                .host
-                .failure_hold(workspace_id)
-                .is_some_and(|hold| now_ms >= hold.hold_until_ms);
+            let wake_trial_due = self.host.any_failure_trial_due(workspace_id, now_ms);
             return !has_new_unread && !has_queued_sessions && !wake_trial_due;
         }
         false
@@ -1055,52 +1208,31 @@ impl ProjectHostRuntime {
             return;
         }
 
-        let bot_model = match self
-            .load_model_for_role(workspace_id, "project_agent", loop_cancel)
-            .await
-        {
-            Ok((model, _)) => model,
-            Err(_) => {
-                if let Some(parent) = conv_id.as_deref()
-                    && self
-                        .host
-                        .settle_held_coordination(workspace_id, parent)
-                        .unwrap_or(false)
-                {
-                    self.emit_changed(vec![workspace_id.to_owned()]);
-                }
-
-                // Even without a configured model, still promote any queued sessions if possible.
-                if let Ok(promoted) = self.host.supervisor().promote_queued(workspace_id, true)
-                    && !promoted.start.is_empty()
-                {
-                    for sid in promoted.start {
-                        self.spawn_worker_session(workspace_id, &sid);
-                    }
-                    self.emit_changed(vec![workspace_id.to_owned()]);
-                }
-                if !loop_cancel.is_cancelled() && self.host.inputs().has_pending(workspace_id) {
-                    if self
-                        .host
-                        .record_host_input_failure(workspace_id, "MODEL_UNAVAILABLE")
-                        .unwrap_or(false)
-                    {
-                        let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
-                        if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
-                            paused.insert(workspace_id.to_owned(), cursor);
-                        }
-                        self.emit_conversation_changed(workspace_id, conv_id.as_deref());
-                        self.emit_changed(vec![workspace_id.to_owned()]);
-                    }
-                    stderr_line(format_args!(
-                        "project-host tick failed for {workspace_id}: MODEL_UNAVAILABLE"
-                    ));
-                }
+        let mut prepared = match self.host.prepare_input_delivery(workspace_id) {
+            Ok(delivery) => {
+                self.clear_delivery_blocker(
+                    workspace_id,
+                    &[InputDeliveryStage::Consume, InputDeliveryStage::Commit],
+                );
+                Some(delivery)
+            }
+            Err(error) => {
+                let stage = match error.code {
+                    "INPUT_COMMIT_FAILED"
+                    | "BACKGROUND_HISTORY_CORRUPT"
+                    | "BACKGROUND_HISTORY_LIMIT"
+                    | "BACKGROUND_VERSION_CHANGED" => InputDeliveryStage::Commit,
+                    "CORRUPT_INPUT_CURSOR"
+                    | "CORRUPT_INPUT_QUEUE"
+                    | "INVALID_QUEUED_INPUT"
+                    | "INPUT_QUEUE_LIMIT" => InputDeliveryStage::Queue,
+                    _ => InputDeliveryStage::Consume,
+                };
+                self.block_delivery(workspace_id, stage, error.code);
                 return;
             }
         };
 
-        let worker_sel = self.worker_selection_json(workspace_id, loop_cancel).await;
         let turn_cancel = loop_cancel.child_token();
         if let Ok(mut turns) = self.active_turns.lock() {
             turns.insert(
@@ -1115,34 +1247,91 @@ impl ProjectHostRuntime {
             turns: &self.active_turns,
             workspace_id,
         };
-
-        let profile = self.host.profiles().read(workspace_id);
-        let verifier_model = if has_role_model_config(
-            &self.data_home,
-            "verifier",
-            profile.as_ref().and_then(|p| p.model_policy.as_ref()),
-        ) {
-            match self
-                .load_model_for_role(workspace_id, "verifier", &turn_cancel)
-                .await
-            {
-                Ok((model, _)) => Some(model),
-                Err(_) => Some(bot_model.clone()),
+        let model_result = tokio::select! {
+            biased;
+            _ = turn_cancel.cancelled() => return,
+            result = tokio::time::timeout(
+                MODEL_PREPARATION_TIMEOUT,
+                self.load_model_for_role(workspace_id, "project_agent", &turn_cancel),
+            ) => result,
+        };
+        let bot_model = match model_result {
+            Ok(Ok((model, _))) => {
+                self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Model]);
+                model
             }
-        } else {
-            Some(bot_model.clone())
+            result => {
+                turn_cancel.cancel();
+                if prepared
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.has_pending_execution())
+                {
+                    let code = if result.is_err() {
+                        "MODEL_PREPARATION_TIMEOUT"
+                    } else {
+                        "MODEL_UNAVAILABLE"
+                    };
+                    stderr_line(format_args!(
+                        "project-host tick failed for {workspace_id}: {code}"
+                    ));
+                    self.block_delivery(workspace_id, InputDeliveryStage::Model, code);
+                    self.pause_after_failure(workspace_id);
+                    if self
+                        .host
+                        .record_host_input_failure(workspace_id, code)
+                        .unwrap_or(false)
+                    {
+                        self.emit_conversation_changed(workspace_id, conv_id.as_deref());
+                    }
+                }
+                if let Ok(promoted) = self
+                    .host
+                    .supervisor()
+                    .promote_queued(workspace_id, self.host.holds_lease(workspace_id))
+                    && !promoted.start.is_empty()
+                {
+                    for sid in promoted.start {
+                        self.spawn_worker_session(workspace_id, &sid);
+                    }
+                    self.emit_changed(vec![workspace_id.to_owned()]);
+                }
+                return;
+            }
+        };
+
+        let (worker_sel, verifier_model) = tokio::select! {
+            biased;
+            _ = turn_cancel.cancelled() => return,
+            result = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT, async {
+                let worker = self.worker_selection_json(workspace_id, &turn_cancel).await;
+                let profile = self.host.profiles().read(workspace_id);
+                let verifier = if has_role_model_config(
+                    &self.data_home, "verifier", profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                ) {
+                    self.load_model_for_role(workspace_id, "verifier", &turn_cancel).await.ok().map(|(model, _)| model)
+                } else { None };
+                (worker, verifier)
+            }) => match result {
+                Ok((worker, verifier)) => (worker, verifier.unwrap_or_else(|| bot_model.clone())),
+                Err(_) => {
+                    turn_cancel.cancel();
+                    self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
+                    self.pause_after_failure(workspace_id);
+                    return;
+                }
+            },
         };
         // The serialized workspace pump owns one stop token for the whole chain.
         // External wakes cannot replace it or run a concurrent slice.
         loop {
             let had_failure_hold = self.host.failure_hold(workspace_id).is_some();
             let inbox_cursor = self.host.inbox().read_cursor(workspace_id).seq;
-            let tick_res = Box::pin(self.host.tick_foreground_with_verifier(
+            let tick_res = Box::pin(self.host.tick_foreground_after_delivery(
                 workspace_id,
-                &bot_model,
-                verifier_model.as_ref(),
+                (&bot_model, Some(&verifier_model)),
                 worker_sel.clone(),
                 &turn_cancel,
+                prepared.take(),
             ))
             .await;
             let resume = tick_res.as_ref().is_ok_and(|report| {
@@ -1178,6 +1367,13 @@ impl ProjectHostRuntime {
         }
     }
 
+    fn pause_after_failure(&self, workspace_id: &str) {
+        let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
+        if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
+            paused.insert(workspace_id.to_owned(), cursor);
+        }
+    }
+
     fn publish_tick_result(
         self: &Arc<Self>,
         workspace_id: &str,
@@ -1198,11 +1394,38 @@ impl ProjectHostRuntime {
                             | peer_project_agent::TurnEndKind::CircuitOpen
                     )
                 );
+                let held = report
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.has_thread_failure_hold());
+                if report.delivery_commit_failed {
+                    self.block_delivery(
+                        workspace_id,
+                        InputDeliveryStage::Commit,
+                        "INPUT_COMMIT_FAILED",
+                    );
+                } else if ended_in_failure
+                    && !held
+                    && report.bot_turns_run > 0
+                    && self.host.inputs().has_pending(workspace_id)
+                {
+                    self.block_delivery(
+                        workspace_id,
+                        InputDeliveryStage::Execution,
+                        "INPUT_EXECUTION_FAILED",
+                    );
+                } else {
+                    self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Execution]);
+                }
                 let inbox_advanced = self.host.inbox().read_cursor(workspace_id).seq > inbox_cursor;
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
-                if ended_in_failure && !delivery_retry_scheduled && !report.continue_user_inputs {
+                if ended_in_failure
+                    && !held
+                    && !delivery_retry_scheduled
+                    && !report.continue_user_inputs
+                {
                     let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
                         paused.insert(workspace_id.to_owned(), cursor);
@@ -1244,16 +1467,20 @@ impl ProjectHostRuntime {
                         "LEASE_REQUIRED" | "LEASE_HELD_BY_OTHER" | "BOT_NOT_BOUND"
                     )
                     && self.host.inputs().has_pending(workspace_id)
-                    && self
+                {
+                    let stage = if err.code == "INPUT_COMMIT_FAILED" {
+                        InputDeliveryStage::Commit
+                    } else {
+                        InputDeliveryStage::Execution
+                    };
+                    self.block_delivery(workspace_id, stage, err.code);
+                    if self
                         .host
                         .record_host_input_failure(workspace_id, err.code)
                         .unwrap_or(false)
-                {
-                    let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
-                    if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
-                        paused.insert(workspace_id.to_owned(), cursor);
+                    {
+                        self.emit_conversation_changed(workspace_id, conv_id);
                     }
-                    self.emit_conversation_changed(workspace_id, conv_id);
                 }
                 self.emit_changed(vec![workspace_id.to_owned()]);
                 stderr_line(format_args!(

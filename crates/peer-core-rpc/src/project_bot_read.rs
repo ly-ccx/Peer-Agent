@@ -82,6 +82,32 @@ pub fn handle_bot_list_obligation_grants(
     ))
 }
 
+fn remove_delivered_pending(page: &mut Value) {
+    let delivered: std::collections::HashSet<String> = page["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            row["id"]
+                .as_str()?
+                .strip_prefix("input-")
+                .map(str::to_owned)
+        })
+        .collect();
+    if let Some(pending) = page.get_mut("pendingInputs").and_then(Value::as_array_mut) {
+        let before = pending.len();
+        pending.retain(|row| {
+            row["inputId"]
+                .as_str()
+                .is_none_or(|id| !delivered.contains(id))
+        });
+        let removed = (before - pending.len()) as u64;
+        if let Some(total) = page["pendingInputsTotal"].as_u64() {
+            page["pendingInputsTotal"] = json!(total.saturating_sub(removed));
+        }
+    }
+}
+
 pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
@@ -104,9 +130,29 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         }
         let service = peer_project_agent::matter::MatterService::new(&ctx.config.data_home);
         let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-        return Ok(service
-            .thread_history(workspace_id, id, params["before"].as_str(), limit)
-            .unwrap_or_else(crate::project_matter::error));
+        // Read queue first so a concurrent delivery can also appear in this history page.
+        let before = params["before"].as_str();
+        let thread_target =
+            peer_project_agent::matter::ConversationThreadTarget::Matter(id.to_owned());
+        let pending = before.is_none().then(|| {
+            BotDirectory::new(&ctx.config.data_home)
+                .pending_input_projection(workspace_id, &thread_target)
+        });
+        let mut page = service
+            .thread_history(workspace_id, id, before, limit)
+            .unwrap_or_else(crate::project_matter::error);
+        // A withheld or unauthorized Matter cannot disclose its queued inputs.
+        if page["ok"] == true
+            && let Some(Value::Object(pending)) = pending
+        {
+            page.as_object_mut().unwrap().extend(pending);
+            page["deliveryBlocker"] = json!(
+                ctx.project_host
+                    .input_delivery_blocker_for(workspace_id, &thread_target)
+            );
+        }
+        remove_delivered_pending(&mut page);
+        return Ok(page);
     }
     let process_for = match params.get("processFor").filter(|v| !v.is_null()) {
         None => None,
@@ -140,7 +186,18 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
-    Ok(BotDirectory::new(&ctx.config.data_home).read_conversation(workspace_id, &opts))
+    let mut page = BotDirectory::new(&ctx.config.data_home).read_conversation(workspace_id, &opts);
+    if opts.view.as_deref() == Some("interactions")
+        && opts.before.is_none()
+        && page["code"] != "NOT_FOUND"
+    {
+        page["deliveryBlocker"] = json!(ctx.project_host.input_delivery_blocker_for(
+            workspace_id,
+            &peer_project_agent::matter::ConversationThreadTarget::MainChat
+        ));
+    }
+    remove_delivered_pending(&mut page);
+    Ok(page)
 }
 
 pub fn handle_bot_list_sessions(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

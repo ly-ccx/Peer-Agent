@@ -813,7 +813,10 @@ export function createProjectAgentApplicationService({
         ? (classicCoreBridge.needsProjectBotRecoveryAttention?.(payload.workspaceId) === true
           || recoveryControl?.needsAttention?.(payload.workspaceId) === true)
         : (recoveryControl?.needsAttention?.(payload.workspaceId) === true);
-      page = { ...page, recoveryAttention };
+      page = { ...page, recoveryAttention,
+        ...(payload.view === 'interactions' && !payload.before && !classicCoreBridge?.isAvailable?.()
+          ? { pendingInputsErrorCode: 'INPUT_QUEUE_UNAVAILABLE' } : {}),
+      };
       // The JS compatibility host retains inline bytes in storage for model consumers.
       // Neither history reader needs to ship the body or a host filesystem path with a blob ref.
       if (Array.isArray(page.messages)) page.messages = page.messages.map(message => {
@@ -1524,10 +1527,10 @@ export function createProjectAgentApplicationService({
   async function retry(payload = {}) {
     if (!open()) return disabled();
     if (rustBotHostActive()) {
-      if (typeof payload.workspaceId !== 'string' || !payload.workspaceId || !payload.turnId) {
+      if (typeof payload.workspaceId !== 'string' || !payload.workspaceId || (!payload.turnId && payload.delivery !== true)) {
         return { ok: false, code: 'NOT_FOUND' };
       }
-      const key = `${payload.workspaceId}:${payload.turnId}`;
+      const key = payload.delivery === true ? JSON.stringify([payload.workspaceId, 'delivery', payload.matterId]) : JSON.stringify([payload.workspaceId, 'turn', payload.turnId]);
       if (retrying.has(key)) return retrying.get(key);
       const promise = Promise.resolve().then(() => classicCoreBridge.projectBotRetry(payload)).finally(() => retrying.delete(key));
       retrying.set(key, promise);

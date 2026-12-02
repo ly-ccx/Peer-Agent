@@ -189,3 +189,28 @@ test('read fences and an inactive snapshot publish together with the canonical r
   assert.equal(snapshots[0]!.activityRevision, 4);
   assert.equal(snapshots[0]!.messages[0]!.content, '正式回复');
 });
+
+test('a failed refresh retains the last published pending input and its canonical successor replaces it', async () => {
+  const receipt = { inputId: 'question', text: '?', createdAt: '2026-12-02T08:00:00.000Z',
+    threadTarget: { kind: 'main_chat' }, surface: 'desktop' } as const;
+  let phase: 'queued' | 'unavailable' | 'committed' = 'queued';
+  const snapshots: Parameters<Parameters<typeof createConversationPager>[0]['publish']>[0][] = [];
+  const pager = createConversationPager({
+    read: async () => {
+      if (phase === 'unavailable') return { ok: false, pendingInputsErrorCode: 'CORRUPT_INPUT_CURSOR' };
+      if (phase === 'queued') return { ok: true, pendingInputs: [receipt], messages: [] };
+      return { ok: true, pendingInputs: [], messages: [{ id: 'input-question', inputId: 'question',
+        content: '?', createdAt: receipt.createdAt, role: 'user', kind: 'user_input' }] };
+    },
+    publish: next => snapshots.push(next),
+  });
+  await pager.refresh();
+  phase = 'unavailable';
+  await assert.rejects(pager.refresh());
+  assert.equal(snapshots.length, 1);
+  assert.deepEqual(snapshots[0]!.pendingInputs, [receipt]);
+  phase = 'committed';
+  await pager.refresh();
+  assert.deepEqual(snapshots[1]!.pendingInputs, []);
+  assert.equal(snapshots[1]!.messages[0]?.id, 'input-question');
+});

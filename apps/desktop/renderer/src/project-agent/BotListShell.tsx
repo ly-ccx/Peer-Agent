@@ -964,6 +964,7 @@ export function BotListShell({
                   onTaskConversation={openTaskConversation}
                   onOpenHistory={() => setMeHistoryOpen(true)}
                   onOpenAutomations={onOpenAutomations}
+                  onOpenProviders={onOpenProviders}
                   onOpenManagement={(objectiveId) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement) drawerTriggerRef.current = trigger;

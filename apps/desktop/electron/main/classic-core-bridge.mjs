@@ -117,7 +117,14 @@ export function createClassicCoreBridge({
   let projectBotHostDesiredEnabled = false;
   let botHostConfigureSeq = 0;
   let botHostConfigureQueue = Promise.resolve();
-  let hostStatusRefreshTimer = null;
+  let hostStatusRequestSeq = 0;
+  let hostStatusAppliedSeq = 0;
+  let fullHostStatusAppliedSeq = 0;
+  let hostStatusGeneration = 0;
+  const scopedHostStatusAppliedSeq = new Map();
+  const pendingBotChanges = new Set();
+  let pendingMemoryPolicyChange = false;
+  let hostStatusRefresh = null;
   const botOwnedWorkspaces = new Set();
   const botActivities = new Map();
   const botAgentStatuses = new Map();
@@ -145,20 +152,14 @@ export function createClassicCoreBridge({
     botRecoveryAttention.clear();
   }
 
-  function applyMapSnapshot(target, sourceObj, scopedWorkspaceId) {
-    const obj = sourceObj && typeof sourceObj === 'object' ? sourceObj : null;
-    if (scopedWorkspaceId) {
-      if (obj && Object.hasOwn(obj, scopedWorkspaceId)) {
-        target.set(scopedWorkspaceId, obj[scopedWorkspaceId]);
-      } else {
-        target.delete(scopedWorkspaceId);
-      }
-      return;
-    }
-    target.clear();
-    if (!obj) return;
-    for (const [key, value] of Object.entries(obj)) {
-      if (key) target.set(key, value);
+  function applyMapSnapshot(target, sourceObj, scopedWorkspaceId, requestSeq) {
+    const source = Object.entries(sourceObj && typeof sourceObj === 'object' ? sourceObj : {});
+    const keys = scopedWorkspaceId ? [scopedWorkspaceId] : new Set([...target.keys(), ...source.map(([id]) => id)]);
+    const values = new Map(source);
+    for (const id of keys) {
+      if ((scopedHostStatusAppliedSeq.get(id) ?? 0) > requestSeq) continue;
+      if (values.has(id)) target.set(id, values.get(id));
+      else target.delete(id);
     }
   }
 
@@ -172,15 +173,19 @@ export function createClassicCoreBridge({
     };
   }
 
-  function applyProjectBotHostStatus(snapshot, scopedWorkspaceId = null) {
-    if (!snapshot || typeof snapshot !== 'object') return;
-    projectBotHostActive = snapshot.enabled === true;
-    if (Array.isArray(snapshot.ownedWorkspaces)) {
-      botOwnedWorkspaces.clear();
-      for (const id of snapshot.ownedWorkspaces) {
-        if (typeof id === 'string' && id) botOwnedWorkspaces.add(id);
+  function applyProjectBotHostStatus(snapshot, scopedWorkspaceId, requestSeq, generation) {
+    if (!snapshot || typeof snapshot !== 'object' || generation !== hostStatusGeneration) return;
+    if (requestSeq >= hostStatusAppliedSeq) {
+      hostStatusAppliedSeq = requestSeq;
+      projectBotHostActive = snapshot.enabled === true;
+      if (Array.isArray(snapshot.ownedWorkspaces)) {
+        botOwnedWorkspaces.clear();
+        for (const id of snapshot.ownedWorkspaces) {
+          if (typeof id === 'string' && id) botOwnedWorkspaces.add(id);
+        }
       }
     }
+    if (requestSeq < fullHostStatusAppliedSeq) return;
     const normalizedActivities = snapshot.activities && typeof snapshot.activities === 'object'
       ? Object.fromEntries(
         Object.entries(snapshot.activities).flatMap(([key, value]) => {
@@ -189,17 +194,27 @@ export function createClassicCoreBridge({
         }),
       )
       : snapshot.activities;
-    applyMapSnapshot(botActivities, normalizedActivities, scopedWorkspaceId);
-    applyMapSnapshot(botAgentStatuses, snapshot.agentStatuses, scopedWorkspaceId);
-    applyMapSnapshot(botRecoveryStatus, snapshot.recoveryStatus, scopedWorkspaceId);
-    applyMapSnapshot(botRecoveryAttention, snapshot.recoveryAttention, scopedWorkspaceId);
+    applyMapSnapshot(botActivities, normalizedActivities, scopedWorkspaceId, requestSeq);
+    applyMapSnapshot(botAgentStatuses, snapshot.agentStatuses, scopedWorkspaceId, requestSeq);
+    applyMapSnapshot(botRecoveryStatus, snapshot.recoveryStatus, scopedWorkspaceId, requestSeq);
+    applyMapSnapshot(botRecoveryAttention, snapshot.recoveryAttention, scopedWorkspaceId, requestSeq);
+    if (scopedWorkspaceId) {
+      if ((scopedHostStatusAppliedSeq.get(scopedWorkspaceId) ?? 0) <= requestSeq) {
+        scopedHostStatusAppliedSeq.set(scopedWorkspaceId, requestSeq);
+      }
+    } else {
+      fullHostStatusAppliedSeq = requestSeq;
+      for (const [id, applied] of scopedHostStatusAppliedSeq) {
+        if (applied <= requestSeq) scopedHostStatusAppliedSeq.delete(id);
+      }
+    }
   }
 
   function clearProjectBotHostState(reason = 'reset') {
-    if (hostStatusRefreshTimer) {
-      clearTimeout(hostStatusRefreshTimer);
-      hostStatusRefreshTimer = null;
-    }
+    hostStatusGeneration++;
+    pendingBotChanges.clear();
+    pendingMemoryPolicyChange = false;
+    scopedHostStatusAppliedSeq.clear();
     const wasActive = projectBotHostActive || projectBotHostDesiredEnabled;
     projectBotHostActive = false;
     projectBotHostDesiredEnabled = false;
@@ -209,15 +224,30 @@ export function createClassicCoreBridge({
     }
   }
 
-  function scheduleProjectBotHostStatusRefresh() {
-    if (!projectBotHostActive || !isAvailable() || hostStatusRefreshTimer) return;
-    hostStatusRefreshTimer = setTimeout(() => {
-      hostStatusRefreshTimer = null;
-      if (projectBotHostActive && isAvailable()) {
-        void projectBotHostStatus().catch(() => {});
+  function pushBotChanges(workspaceIds, memoryPolicyChanged = false) {
+    for (const id of workspaceIds) pendingBotChanges.add(id);
+    pendingMemoryPolicyChange ||= memoryPolicyChanged;
+    if (hostStatusRefresh || pendingBotChanges.size === 0) return;
+    const generation = hostStatusGeneration;
+    hostStatusRefresh = Promise.resolve().then(async () => {
+      while (generation === hostStatusGeneration && pendingBotChanges.size > 0) {
+        const ids = [...pendingBotChanges];
+        const memory = pendingMemoryPolicyChange;
+        pendingBotChanges.clear();
+        pendingMemoryPolicyChange = false;
+        if (isAvailable()) await projectBotHostStatus(ids.length === 1 ? { workspaceId: ids[0] } : {}).catch(() => {});
+        if (generation === hostStatusGeneration && pendingBotChanges.size > 0) {
+          // A newer change landed during the read. Keep this batch for the next snapshot.
+          for (const id of ids) pendingBotChanges.add(id);
+          pendingMemoryPolicyChange ||= memory;
+        } else if (generation === hostStatusGeneration) {
+          broadcast?.('project-agent:changed', { workspaceIds: ids, ...(memory ? { memoryPolicyChanged: true } : {}) });
+        }
       }
-    }, 150);
-    hostStatusRefreshTimer.unref?.();
+    }).finally(() => {
+      hostStatusRefresh = null;
+      pushBotChanges([]);
+    });
   }
 
   function isProjectBotHostActive() {
@@ -313,10 +343,7 @@ export function createClassicCoreBridge({
       const workspaceIds = Array.isArray(params?.workspaceIds)
         ? params.workspaceIds.filter((id) => typeof id === 'string' && id)
         : [];
-      if (workspaceIds.length > 0) {
-        broadcast?.('project-agent:changed', { workspaceIds, ...(params?.memoryPolicyChanged === true ? { memoryPolicyChanged: true } : {}) });
-      }
-      scheduleProjectBotHostStatusRefresh();
+      pushBotChanges(workspaceIds, params?.memoryPolicyChanged === true);
       return;
     }
 
@@ -1336,10 +1363,12 @@ export function createClassicCoreBridge({
       try {
         // Enabling includes lease acquisition and cold recovery for every Bot.
         // Keep the bridge alive for recovery of a large existing profile set.
+        const requestSeq = ++hostStatusRequestSeq;
+        const generation = hostStatusGeneration;
         const res = await requireClient().request('project.bot.hostConfigure', params || {}, {
           timeoutMs: params.enabled ? 120_000 : 60_000,
         });
-        applyProjectBotHostStatus(res, null);
+        applyProjectBotHostStatus(res, null, requestSeq, generation);
         if (res?.enabled !== true) {
           if (mySeq === botHostConfigureSeq) {
             projectBotHostDesiredEnabled = false;
@@ -1361,8 +1390,10 @@ export function createClassicCoreBridge({
   }
 
   async function projectBotHostStatus(params = {}) {
+    const requestSeq = ++hostStatusRequestSeq;
+    const generation = hostStatusGeneration;
     const res = await requireClient().request('project.bot.hostStatus', params || {});
-    applyProjectBotHostStatus(res, typeof params?.workspaceId === 'string' ? params.workspaceId : null);
+    applyProjectBotHostStatus(res, typeof params?.workspaceId === 'string' ? params.workspaceId : null, requestSeq, generation);
     return res;
   }
 
@@ -1446,7 +1477,7 @@ export function createClassicCoreBridge({
       if (res.acquired || res.alreadyHost) {
         botOwnedWorkspaces.add(params.workspaceId);
       }
-      scheduleProjectBotHostStatusRefresh();
+      pushBotChanges([params.workspaceId]);
     }
     return res;
   }

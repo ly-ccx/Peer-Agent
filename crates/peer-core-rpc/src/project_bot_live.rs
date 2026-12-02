@@ -1635,6 +1635,30 @@ pub async fn handle_retry(ctx: &ServerContext, params: Value) -> Result<Value, R
         .get("workspaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if params.get("delivery").and_then(Value::as_bool) == Some(true) {
+        use peer_project_agent::matter::ConversationThreadTarget;
+        if !is_valid_workspace_id(workspace_id) || params.get("turnId").is_some() {
+            return Ok(ok_fail("INVALID_INPUT"));
+        }
+        let thread = match params.get("matterId") {
+            None => ConversationThreadTarget::MainChat,
+            Some(Value::String(id)) if is_valid_workspace_id(id) => {
+                ConversationThreadTarget::Matter(id.to_owned())
+            }
+            _ => return Ok(ok_fail("INVALID_INPUT")),
+        };
+        ctx.project_host.wait_workspace_idle(workspace_id).await;
+        if let Err(error) = ctx
+            .project_host
+            .host()
+            .retry_input_delivery(workspace_id, &thread)
+        {
+            return Ok(ok_fail(error.code));
+        }
+        ctx.project_host.resume_workspace(workspace_id);
+        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+        return Ok(json!({ "ok": true }));
+    }
     let turn_id = params
         .get("turnId")
         .and_then(Value::as_str)

@@ -60,6 +60,6 @@ export function userReceipt(
   if (responded) return { labelKey: 'projectAgent.chat.replied', taskMarks };
   if (replyWait === 'deliveryIssue') return { labelKey: 'projectAgent.chat.reply.deliveryIssue', taskMarks };
   if (replyWait === 'waiting') return { labelKey: 'projectAgent.chat.receivedWaiting', taskMarks };
-  if (message.pending === 'received') return { labelKey: 'projectAgent.chat.received', taskMarks };
+  if (message.pending === 'received') return { labelKey: 'projectAgent.chat.receivedWaiting', taskMarks };
   return { labelKey: message.inputId && !taskMarks.length ? 'projectAgent.chat.received' : null, taskMarks };
 }

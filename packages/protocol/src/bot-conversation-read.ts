@@ -34,3 +34,30 @@ export function projectBotRecoveryStatus(error: unknown, phase = 'unknown'): Bot
   return { state: 'blocked', reason: held ? 'reconciliation_required' : conflict ? 'history_conflict' : 'recovery_failed', code,
     phase: /^[a-z_]{1,40}$/.test(phase) ? phase : 'unknown', retryable: !conflict && !held };
 }
+
+export interface BotPendingInput {
+  readonly inputId: string;
+  readonly createdAt: string;
+  readonly text: string;
+  readonly threadTarget: { readonly kind: 'main_chat' } | { readonly kind: 'matter'; readonly matterId: string };
+  readonly surface: 'desktop' | 'quick_chat' | 'tui' | 'remote';
+}
+
+export interface BotInputDeliveryBlocker {
+  readonly stage: 'lease' | 'recovery' | 'queue' | 'consume' | 'commit' | 'model' | 'execution';
+  readonly errorCode: string;
+  readonly pendingCount: number | null;
+  readonly leaseOwnerSurface: 'desktop' | 'tui' | null;
+  readonly heldByOtherHost: boolean;
+  readonly updatedAt: string;
+  readonly suggestedActions: readonly ('take_over' | 'retry' | 'open_diagnostics' | 'open_settings')[];
+}
+
+/** Pending text is authorized conversation data. Diagnostics carry only the blocker. */
+export interface BotInputDeliveryRead {
+  readonly pendingInputs?: readonly BotPendingInput[];
+  readonly pendingInputsTotal?: number;
+  readonly pendingInputsTruncated?: boolean;
+  readonly pendingInputsErrorCode?: string;
+  readonly deliveryBlocker?: BotInputDeliveryBlocker | null;
+}

@@ -269,6 +269,7 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
     ] {
         submit(runtime, workspace, input);
         if error == "TICK_FAILED" {
+            runtime.host.prepare_input_delivery(workspace).unwrap();
             runtime.publish_tick_result(
                 workspace,
                 Some(&conversation),
