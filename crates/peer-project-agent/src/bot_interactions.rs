@@ -45,7 +45,29 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         if let Some(attachments) = row.get_mut("attachments").and_then(Value::as_array_mut) {
             for attachment in attachments {
                 if let Some(fields) = attachment.as_object_mut() {
-                    fields.remove("dataUrl");
+                    let field = ["dataUrl", "url", "text"].into_iter().find(|key| {
+                        fields
+                            .get(*key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|body| {
+                                *key == "dataUrl"
+                                    || *key == "url" && body.starts_with("data:")
+                                    || *key == "text" && body.len() > 2048
+                            })
+                    });
+                    if let Some(field) = field {
+                        let bytes = fields
+                            .remove(field)
+                            .and_then(|body| body.as_str().map(str::len))
+                            .unwrap_or(0);
+                        fields.insert(
+                            "contentFragment".to_owned(),
+                            json!({
+                                "attachmentId": fields.get("id"), "field": field,
+                                "nextByte": 0, "byteLength": bytes,
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -133,7 +155,7 @@ fn fragment_body(row: &mut Value) {
             let bytes = text.len();
             row[key] = Value::String(text[..next].to_owned());
             row["contentFragment"] = json!({
-                "messageId": row["id"], "nextByte": next, "byteLength": bytes,
+                "messageId": row["id"], "field": key, "nextByte": next, "byteLength": bytes,
             });
         }
     }

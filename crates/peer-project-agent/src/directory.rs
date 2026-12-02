@@ -180,6 +180,7 @@ pub struct ReadConversationOptions {
     pub view: Option<String>,
     pub source_version: Option<String>,
     pub delta_cursor: Option<String>,
+    pub accept_fragments: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1155,7 +1156,12 @@ impl BotDirectory {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        self.read_interaction_window(&profile, limit, before_message_id, false, None, None)
+        self.read_interaction_window(
+            &profile,
+            limit,
+            before_message_id,
+            &ReadConversationOptions::default(),
+        )
     }
 
     fn read_interaction_window(
@@ -1163,9 +1169,7 @@ impl BotDirectory {
         profile: &BotProfile,
         limit: usize,
         before: Option<&str>,
-        presentation_only: bool,
-        offered_version: Option<&str>,
-        delta_cursor: Option<&str>,
+        opts: &ReadConversationOptions,
     ) -> Result<InteractionPage, ProjectError> {
         use peer_store::InteractionChange;
         let workspace_id = &profile.workspace_id;
@@ -1175,14 +1179,15 @@ impl BotDirectory {
         let query = json!([
             cap,
             before,
-            presentation_only,
-            profile.familiarize.is_none()
+            opts.presentation_only,
+            profile.familiarize.is_none(),
+            opts.accept_fragments,
         ])
         .to_string();
         let empty = || {
             let source_version =
                 crate::bot_interactions::empty_source_version(&self.data_home, profile, &query);
-            let change = match offered_version {
+            let change = match opts.source_version.as_deref() {
                 Some(offered) if offered == source_version => InteractionChange::Unchanged,
                 Some(_) => InteractionChange::Refresh,
                 None => InteractionChange::Window,
@@ -1208,7 +1213,14 @@ impl BotDirectory {
             Err(StoreError::NotFound) => return Ok(empty()),
             Err(error) => return Err(error.into()),
         };
-        let window = reader.window(cap, before, &query, offered_version, delta_cursor)?;
+        let window = reader.window(peer_store::InteractionQuery {
+            limit: cap,
+            before,
+            scope_key: &query,
+            source_version: opts.source_version.as_deref(),
+            delta_cursor: opts.delta_cursor.as_deref(),
+            accept_fragments: opts.accept_fragments,
+        })?;
         let selected = window.messages;
         let turns = window.turns;
         let mut page = Vec::with_capacity(selected.len() + turns.len());
@@ -1281,6 +1293,8 @@ impl BotDirectory {
         &self,
         workspace_id: &str,
         message: &str,
+        attachment: Option<&str>,
+        field: Option<&str>,
         offset: usize,
     ) -> Result<Value, ProjectError> {
         let profile = self
@@ -1294,7 +1308,7 @@ impl BotDirectory {
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         self.conversations
             .interaction_reader(workspace_id, id, crate::bot_interactions::project)?
-            .content_fragment(message, offset)?
+            .content_fragment(message, attachment, field, offset)?
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))
     }
 
@@ -1637,14 +1651,7 @@ impl BotDirectory {
             let pending = before.is_none().then(|| {
                 self.pending_input_projection(workspace_id, &ConversationThreadTarget::MainChat)
             });
-            let mut result = match self.read_interaction_window(
-                &profile,
-                size,
-                before,
-                opts.presentation_only,
-                opts.source_version.as_deref(),
-                opts.delta_cursor.as_deref(),
-            ) {
+            let mut result = match self.read_interaction_window(&profile, size, before, opts) {
                 Ok(page) => {
                     use peer_store::InteractionChange;
                     let mut out = match page.change {
@@ -2205,6 +2212,98 @@ mod tests {
             .unwrap();
         assert_eq!(older.messages.len(), 1);
         assert_eq!(older.messages[0]["id"], "input-1");
+    }
+
+    #[test]
+    fn legacy_windows_keep_large_text_and_inline_images_with_opt_in_fragments() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host.bind_workspace(project.path(), None).unwrap();
+        let conversation = profile.agent_conversation_id.unwrap();
+        let at = "2026-11-19T01:00:00.000Z";
+        let body = "界".repeat(20_000);
+        let file_text = "attachment ".repeat(32_000);
+        let image_url = "data:image/png;base64,QUJD";
+        let prior = json!({"id":"prior", "role":"assistant","kind":"agent_reply","content":"older","createdAt":at});
+        let large = json!({
+            "id":"large","role":"user","kind":"user_input","content":body,"createdAt":at,
+            "attachments":[
+                {"id":"large-text","kind":"text","text":file_text,"name":"text.txt"},
+                {"id":"small-image","kind":"image","dataUrl":image_url,"name":"image.png"},
+            ],
+        });
+        for row in [prior, large] {
+            host.conversations()
+                .append_message_idempotent(&conversation, &row, at, None)
+                .unwrap();
+        }
+        let directory = host.directory();
+        let legacy = directory
+            .read_interactions(&workspace.workspace_id, 1, None)
+            .unwrap();
+        assert_eq!(legacy.next_cursor.as_deref(), Some("large"));
+        assert_eq!(legacy.messages[0]["content"], body);
+        assert_eq!(legacy.messages[0]["attachments"][0]["text"], file_text);
+        assert_eq!(legacy.messages[0]["attachments"][1]["dataUrl"], image_url);
+        let older = directory
+            .read_interactions(&workspace.workspace_id, 1, legacy.next_cursor.as_deref())
+            .unwrap();
+        assert_eq!(older.messages[0]["id"], "prior");
+
+        let page = directory.read_conversation(
+            &workspace.workspace_id,
+            &ReadConversationOptions {
+                view: Some("interactions".into()),
+                limit: Some(1),
+                accept_fragments: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(page["ok"], true);
+        assert_eq!(page["nextCursor"], "large");
+        assert_eq!(page["messages"][0]["contentFragment"]["field"], "content");
+        assert!(page["messages"][0]["attachments"][0]["text"].is_null());
+        assert!(page["messages"][0]["attachments"][1]["dataUrl"].is_null());
+        assert_eq!(
+            page["messages"][0]["attachments"][0]["contentFragment"]["byteLength"],
+            file_text.len()
+        );
+
+        let image = (0..1000)
+            .find_map(|_| {
+                match directory.read_interaction_fragment(
+                    &workspace.workspace_id,
+                    "large",
+                    Some("small-image"),
+                    Some("dataUrl"),
+                    0,
+                ) {
+                    Ok(fragment) => Some(fragment),
+                    Err(error) if error.code == "INTERACTION_MODEL_REBUILDING" => {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        None
+                    }
+                    Err(error) => panic!("fragment: {error}"),
+                }
+            })
+            .expect("published model");
+        assert_eq!(image["text"], image_url);
+        let file = directory
+            .read_interaction_fragment(
+                &workspace.workspace_id,
+                "large",
+                Some("large-text"),
+                Some("text"),
+                0,
+            )
+            .unwrap();
+        assert_eq!(file["text"], &file_text[..32 * 1024]);
+        assert_eq!(file["nextByte"], 32 * 1024);
+        let again = directory
+            .read_interactions(&workspace.workspace_id, 1, None)
+            .unwrap();
+        assert_eq!(again.messages, legacy.messages);
     }
 
     #[test]

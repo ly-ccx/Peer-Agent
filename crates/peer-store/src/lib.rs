@@ -80,7 +80,7 @@ pub use goal::{
 mod history;
 mod interaction_model;
 pub use interaction_model::{
-    InteractionChange, InteractionReader, InteractionRecord, InteractionWindow,
+    InteractionChange, InteractionQuery, InteractionReader, InteractionRecord, InteractionWindow,
 };
 mod hook_config;
 pub use hook_config::{HookConfig, HookDefinition, HookPhase};

@@ -23,7 +23,7 @@ use std::{
 
 const TAIL_BYTES: u64 = 1024 * 1024;
 const WINDOW_BYTES: usize = 256 * 1024;
-const MODEL_SCHEMA: u32 = 4;
+const MODEL_SCHEMA: u32 = 5;
 type ProjectRecord = fn(&Path, &str, Value) -> InteractionRecord;
 
 #[derive(Default)]
@@ -43,6 +43,15 @@ pub enum InteractionChange {
         base_source_version: String,
         continuation: Option<String>,
     },
+}
+
+pub struct InteractionQuery<'a> {
+    pub limit: usize,
+    pub before: Option<&'a str>,
+    pub scope_key: &'a str,
+    pub source_version: Option<&'a str>,
+    pub delta_cursor: Option<&'a str>,
+    pub accept_fragments: bool,
 }
 
 pub struct InteractionWindow {
@@ -153,7 +162,7 @@ impl ConversationStore {
             Sha256::digest(format!("{projection_version}:{index}:{scope_epoch}"))
         );
         let model = root
-            .join("cache/read-models/interactions/rust-v4")
+            .join("cache/read-models/interactions/rust-v5")
             .join(format!("{namespace}.sqlite"));
         Ok(InteractionReader {
             records,
@@ -224,14 +233,15 @@ impl InteractionReader<'_> {
         Ok(())
     }
 
-    pub fn window(
-        &self,
-        limit: usize,
-        before: Option<&str>,
-        query: &str,
-        offered_version: Option<&str>,
-        continuation: Option<&str>,
-    ) -> Result<InteractionWindow, StoreError> {
+    pub fn window(&self, query: InteractionQuery<'_>) -> Result<InteractionWindow, StoreError> {
+        let InteractionQuery {
+            limit,
+            before,
+            scope_key: query,
+            source_version: offered_version,
+            delta_cursor: continuation,
+            accept_fragments,
+        } = query;
         let source_version = query_version(&self.version, query);
         let refreshing = offered_version.is_some();
         let mut window = match self.checked_model() {
@@ -270,7 +280,8 @@ impl InteractionReader<'_> {
                 if let Some((prev, after)) = delta {
                     let rows =
                         query_rows(&db, published.count.saturating_add(1), after, limit, true)?;
-                    let (messages, last, has_more) = bounded_page(rows, limit, false)?;
+                    let (messages, last, has_more) =
+                        self.bounded_page(rows, limit, false, accept_fragments)?;
                     let turns = linked_turns(&db, &messages)?;
                     InteractionWindow {
                         messages,
@@ -296,7 +307,8 @@ impl InteractionReader<'_> {
                         published.count.saturating_add(1)
                     };
                     let rows = query_rows(&db, before_seq, 0, limit, false)?;
-                    let (messages, _, has_more) = bounded_page(rows, limit, true)?;
+                    let (messages, _, has_more) =
+                        self.bounded_page(rows, limit, true, accept_fragments)?;
                     let turns = linked_turns(&db, &messages)?;
                     InteractionWindow {
                         messages,
@@ -316,7 +328,7 @@ impl InteractionReader<'_> {
                 let mut before_found = before.is_none();
                 let mut visible = Vec::new();
                 let mut turns = HashMap::new();
-                for (_, row) in tail.rows {
+                for (offset, _, row) in tail.rows {
                     if let Some(turn) = row.turn {
                         turns.insert(message_id(&turn)?.to_owned(), turn);
                     }
@@ -326,7 +338,7 @@ impl InteractionReader<'_> {
                         if before.is_some_and(|id| message["id"] == id) {
                             before_found = true;
                         } else {
-                            visible.push(message);
+                            visible.push((offset, message));
                         }
                     }
                 }
@@ -339,9 +351,16 @@ impl InteractionReader<'_> {
                     .into_iter()
                     .rev()
                     .take(limit + 1)
-                    .map(|message| Ok((0, encode(&message)?)))
+                    .map(|(offset, message)| {
+                        Ok(WindowRow {
+                            seq: 0,
+                            offset,
+                            payload: encode(&message)?,
+                        })
+                    })
                     .collect::<Result<Vec<_>, StoreError>>()?;
-                let (messages, _, has_more) = bounded_page(page, limit, true)?;
+                let (messages, _, has_more) =
+                    self.bounded_page(page, limit, true, accept_fragments)?;
                 let mut has_more = has_more || !tail.complete;
                 if messages.is_empty() {
                     has_more = false;
@@ -369,7 +388,13 @@ impl InteractionReader<'_> {
         Ok(window)
     }
 
-    pub fn content_fragment(&self, id: &str, offset: usize) -> Result<Option<Value>, StoreError> {
+    pub fn content_fragment(
+        &self,
+        id: &str,
+        attachment_id: Option<&str>,
+        field: Option<&str>,
+        offset: usize,
+    ) -> Result<Option<Value>, StoreError> {
         let (db, _) = self.checked_model()?;
         let position: Option<u64> = db
             .query_row("SELECT offset FROM visible WHERE id=?1", [id], |r| r.get(0))
@@ -380,10 +405,16 @@ impl InteractionReader<'_> {
             return Ok(None);
         };
         let row = self.read_public_record(id, position)?;
-        let text = row["content"]
-            .as_str()
-            .or_else(|| row["text"].as_str())
-            .ok_or(StoreError::NotFound)?;
+        let text = match (attachment_id, field) {
+            (None, None) => row["content"].as_str().or_else(|| row["text"].as_str()),
+            (None, Some(field @ ("content" | "text"))) => row[field].as_str(),
+            (Some(attachment_id), Some(field @ ("text" | "dataUrl" | "url"))) => row["attachments"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == attachment_id))
+                .and_then(|row| row[field].as_str()),
+            _ => return Err(StoreError::InvalidInput),
+        }
+        .ok_or(StoreError::NotFound)?;
         if offset > text.len() || !text.is_char_boundary(offset) {
             return Err(StoreError::InvalidInput);
         }
@@ -393,7 +424,8 @@ impl InteractionReader<'_> {
         }
         self.check()?;
         Ok(Some(serde_json::json!({
-            "messageId":id, "byteOffset":offset, "nextByte":(end < text.len()).then_some(end),
+            "messageId":id, "attachmentId":attachment_id, "field":field,
+            "byteOffset":offset, "nextByte":(end < text.len()).then_some(end),
             "byteLength":text.len(), "text":&text[offset..end],
         })))
     }
@@ -469,7 +501,11 @@ impl InteractionReader<'_> {
                 .transpose()?,
             Err(StoreError::ReadModelRebuilding) => {
                 let tail = self.tail()?;
-                let value = tail.rows.into_iter().rev().find_map(|(_, row)| row.visible);
+                let value = tail
+                    .rows
+                    .into_iter()
+                    .rev()
+                    .find_map(|(_, _, row)| row.visible);
                 if value.is_none() && !tail.complete {
                     return Err(StoreError::ReadModelRebuilding);
                 }
@@ -500,7 +536,7 @@ impl InteractionReader<'_> {
                 let found: HashSet<_> = tail
                     .rows
                     .into_iter()
-                    .filter_map(|(id, _)| {
+                    .filter_map(|(_, id, _)| {
                         id.strip_prefix("input-")
                             .filter(|id| ids.contains(id))
                             .map(str::to_owned)
@@ -545,7 +581,7 @@ impl InteractionReader<'_> {
                 let tail = self.tail()?;
                 let mut facts = Vec::new();
                 let mut latest = None;
-                for (_, row) in tail.rows {
+                for (_, _, row) in tail.rows {
                     if let Some(fact) = row.card_fact {
                         facts.push(fact);
                     }
@@ -597,6 +633,53 @@ impl InteractionReader<'_> {
         Ok(rows)
     }
 
+    fn bounded_page(
+        &self,
+        rows: Vec<WindowRow>,
+        limit: usize,
+        reverse: bool,
+        accept_fragments: bool,
+    ) -> Result<(Vec<Value>, Option<u64>, bool), StoreError> {
+        let budget = if accept_fragments {
+            WINDOW_BYTES
+        } else {
+            log::MAX_BYTES
+        };
+        let mut bytes = 0;
+        let mut more = false;
+        let mut messages = Vec::new();
+        let mut last = None;
+        for row in rows {
+            if messages.len() == limit {
+                more = true;
+                break;
+            }
+            let mut size = row.payload.len();
+            let mut message = decode(&row.payload)?;
+            if !accept_fragments && requires_canonical(&message) {
+                message = self.read_public_record(message_id(&message)?, row.offset)?;
+                if let Some(fields) = message.as_object_mut() {
+                    fields.remove("rounds");
+                }
+                size = encode(&message)?.len();
+            }
+            if bytes + size > budget && (accept_fragments || !messages.is_empty()) {
+                more = true;
+                break;
+            }
+            last = Some(row.seq);
+            bytes += size;
+            messages.push(message);
+        }
+        if more && messages.is_empty() {
+            return Err(StoreError::HistoryLimit);
+        }
+        if reverse {
+            messages.reverse();
+        }
+        Ok((messages, last, more))
+    }
+
     fn tail(&self) -> Result<Tail, StoreError> {
         // A provisional boundary can precede the tail by any number of rows.
         if self.records.marker.is_some() {
@@ -643,15 +726,23 @@ impl InteractionReader<'_> {
                 + 1
         };
         let mut rows = Vec::new();
-        for line in bytes[first..].split(|&byte| byte == b'\n') {
+        let mut offset = start + first as u64;
+        for line in bytes[first..].split_inclusive(|&byte| byte == b'\n') {
+            let position = offset;
+            offset += line.len() as u64;
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let value = peer_protocol::decode_json_bounded(line, log::RECORD_LIMITS)
-                .map_err(|_| StoreError::HistoryCorrupt)?
-                .value;
+            let value =
+                peer_protocol::decode_json_bounded(&line[..line.len() - 1], log::RECORD_LIMITS)
+                    .map_err(|_| StoreError::HistoryCorrupt)?
+                    .value;
             let id = message_id(&value)?.to_owned();
-            rows.push((id, (self.project)(&self.root, self.workspace, value)));
+            rows.push((
+                position,
+                id,
+                (self.project)(&self.root, self.workspace, value),
+            ));
         }
         if start == 0 {
             verify_count(&self.records, rows.len() as u64)?;
@@ -670,7 +761,7 @@ impl InteractionReader<'_> {
 
 struct Tail {
     complete: bool,
-    rows: Vec<(String, InteractionRecord)>,
+    rows: Vec<(u64, String, InteractionRecord)>,
 }
 
 fn verify_count(records: &ConversationRecords<'_>, actual: u64) -> Result<(), StoreError> {
@@ -716,52 +807,46 @@ fn open_model(path: &Path) -> Result<(Connection, Published), StoreError> {
     Ok((db, source))
 }
 
+struct WindowRow {
+    seq: u64,
+    offset: u64,
+    payload: String,
+}
+
+fn requires_canonical(message: &Value) -> bool {
+    !message["contentFragment"].is_null()
+        || message["attachments"]
+            .as_array()
+            .is_some_and(|attachments| {
+                attachments
+                    .iter()
+                    .any(|attachment| !attachment["contentFragment"].is_null())
+            })
+}
+
 fn query_rows(
     db: &Connection,
     before: u64,
     lower: u64,
     limit: usize,
     ascending: bool,
-) -> Result<Vec<(u64, String)>, StoreError> {
+) -> Result<Vec<WindowRow>, StoreError> {
     let sql = if ascending {
-        "SELECT seq,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3"
+        "SELECT seq,offset,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3"
     } else {
-        "SELECT seq,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq DESC LIMIT ?3"
+        "SELECT seq,offset,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq DESC LIMIT ?3"
     };
     let mut stmt = db.prepare(sql).map_err(invalid)?;
     let rows = stmt
         .query_map(params![before, lower, limit + 1], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok(WindowRow {
+                seq: r.get(0)?,
+                offset: r.get(1)?,
+                payload: r.get(2)?,
+            })
         })
         .map_err(invalid)?;
     rows.map(|r| r.map_err(invalid)).collect()
-}
-
-fn bounded_page(
-    rows: Vec<(u64, String)>,
-    limit: usize,
-    reverse: bool,
-) -> Result<(Vec<Value>, Option<u64>, bool), StoreError> {
-    let mut bytes = 0;
-    let mut more = false;
-    let mut messages = Vec::new();
-    let mut last = None;
-    for (seq, row) in rows {
-        if messages.len() == limit || bytes + row.len() > WINDOW_BYTES {
-            more = true;
-            break;
-        }
-        last = Some(seq);
-        bytes += row.len();
-        messages.push(decode(&row)?);
-    }
-    if more && messages.is_empty() {
-        return Err(StoreError::HistoryLimit);
-    }
-    if reverse {
-        messages.reverse();
-    }
-    Ok((messages, last, more))
 }
 
 fn linked_turns(db: &Connection, messages: &[Value]) -> Result<HashMap<String, Value>, StoreError> {
@@ -1089,6 +1174,24 @@ mod tests {
     use serde_json::json;
     use std::{io::Write, time::Duration};
 
+    fn read(
+        reader: &InteractionReader<'_>,
+        limit: usize,
+        before: Option<&str>,
+        scope_key: &str,
+        source_version: Option<&str>,
+        delta_cursor: Option<&str>,
+    ) -> Result<InteractionWindow, StoreError> {
+        reader.window(InteractionQuery {
+            limit,
+            before,
+            scope_key,
+            source_version,
+            delta_cursor,
+            accept_fragments: false,
+        })
+    }
+
     struct Fixture {
         home: tempfile::TempDir,
         dir: PathBuf,
@@ -1177,24 +1280,22 @@ mod tests {
     fn missing_and_corrupt_projection_recover_with_a_verified_canonical_window() {
         let fixture = Fixture::new();
         let reader = fixture.reader();
-        let tail = reader.window(1, None, "latest", None, None).unwrap();
+        let tail = read(&reader, 1, None, "latest", None, None).unwrap();
         assert_eq!(tail.messages[0]["id"], "reply-2");
         assert!(tail.has_more);
         fixture.ready(&reader);
-        let unchanged = reader
-            .window(1, None, "latest", Some(&tail.source_version), None)
-            .unwrap();
+        let unchanged = read(&reader, 1, None, "latest", Some(&tail.source_version), None).unwrap();
         assert_eq!(unchanged.change, InteractionChange::Unchanged);
         assert!(unchanged.messages.is_empty());
-        let before = reader
-            .window(
-                1,
-                Some("reply-2"),
-                "before",
-                Some(&tail.source_version),
-                None,
-            )
-            .unwrap();
+        let before = read(
+            &reader,
+            1,
+            Some("reply-2"),
+            "before",
+            Some(&tail.source_version),
+            None,
+        )
+        .unwrap();
         assert_eq!(before.change, InteractionChange::Refresh);
         assert_eq!(before.messages[0]["id"], "input-1");
         let candidates = HashSet::from(["missing", "1"]);
@@ -1207,8 +1308,7 @@ mod tests {
         corrupt.write_all(b"not a sqlite database").unwrap();
         corrupt.persist(&reader.model).unwrap();
         assert_eq!(
-            reader
-                .window(1, None, "latest", None, None)
+            read(&reader, 1, None, "latest", None, None)
                 .unwrap()
                 .messages[0]["id"],
             "reply-2"
@@ -1222,15 +1322,13 @@ mod tests {
         let fixture = Fixture::new();
         let reader = fixture.reader();
         fixture.ready(&reader);
-        let base = reader.window(1, None, "latest", None, None).unwrap();
+        let base = read(&reader, 1, None, "latest", None, None).unwrap();
         fixture.append("reply-3", 3);
         fixture.append("reply-4", 4);
         assert!(matches!(reader.check(), Err(StoreError::VersionChanged)));
         let reader = fixture.reader();
         fixture.ready(&reader);
-        let first = reader
-            .window(1, None, "latest", Some(&base.source_version), None)
-            .unwrap();
+        let first = read(&reader, 1, None, "latest", Some(&base.source_version), None).unwrap();
         let InteractionChange::Delta {
             continuation: Some(cursor),
             ..
@@ -1239,9 +1337,15 @@ mod tests {
             panic!("expected bounded delta, got {:?}", first.change);
         };
         assert_eq!(first.messages[0]["id"], "reply-3");
-        let second = reader
-            .window(1, None, "latest", Some(&base.source_version), Some(cursor))
-            .unwrap();
+        let second = read(
+            &reader,
+            1,
+            None,
+            "latest",
+            Some(&base.source_version),
+            Some(cursor),
+        )
+        .unwrap();
         assert!(matches!(
             second.change,
             InteractionChange::Delta {
@@ -1254,9 +1358,15 @@ mod tests {
 
         fixture.replace(&["input-1", "reply-2", "reply-3", "reply-9"], 4);
         let reader = fixture.reader();
-        let refresh = reader
-            .window(1, None, "latest", Some(&second.source_version), None)
-            .unwrap();
+        let refresh = read(
+            &reader,
+            1,
+            None,
+            "latest",
+            Some(&second.source_version),
+            None,
+        )
+        .unwrap();
         assert_eq!(refresh.change, InteractionChange::Refresh);
         assert_ne!(refresh.source_version, second.source_version);
         assert_eq!(refresh.messages[0]["id"], "reply-9");
@@ -1267,7 +1377,7 @@ mod tests {
         let fixture = Fixture::new();
         let reader = fixture.reader();
         fixture.ready(&reader);
-        let old = reader.window(2, None, "latest", None, None).unwrap();
+        let old = read(&reader, 2, None, "latest", None, None).unwrap();
         let marker = fixture.dir.join("bot.stream.json");
         fs::write(
             &marker,
@@ -1276,13 +1386,11 @@ mod tests {
         .unwrap();
         let reader = fixture.reader();
         assert!(matches!(
-            reader.window(2, None, "latest", Some(&old.source_version), None),
+            read(&reader, 2, None, "latest", Some(&old.source_version), None),
             Err(StoreError::ReadModelRebuilding)
         ));
         fixture.ready(&reader);
-        let refresh = reader
-            .window(2, None, "latest", Some(&old.source_version), None)
-            .unwrap();
+        let refresh = read(&reader, 2, None, "latest", Some(&old.source_version), None).unwrap();
         assert_eq!(refresh.change, InteractionChange::Refresh);
         assert_eq!(refresh.messages.len(), 1);
         assert_eq!(refresh.messages[0]["id"], "input-1");
@@ -1290,12 +1398,12 @@ mod tests {
         fs::remove_file(marker).unwrap();
         fs::write(fixture.dir.join("bot.jsonl"), b"{\"id\":\"input-1\"}").unwrap();
         assert!(matches!(
-            fixture.reader().window(2, None, "latest", None, None),
+            read(&fixture.reader(), 2, None, "latest", None, None),
             Err(StoreError::HistoryCorrupt)
         ));
         fs::write(fixture.dir.join("bot.jsonl"), b"{\"id\":\"input-1\"}\n").unwrap();
         assert!(matches!(
-            fixture.reader().window(2, None, "latest", None, None),
+            read(&fixture.reader(), 2, None, "latest", None, None),
             Err(StoreError::HistoryMissing)
         ));
         fs::write(fixture.dir.join("index.jsonl"), b"{\"id\":").unwrap();
@@ -1338,7 +1446,7 @@ mod tests {
         .unwrap();
         drop(file);
         assert!(matches!(
-            fixture.reader().window(1, None, "latest", None, None),
+            read(&fixture.reader(), 1, None, "latest", None, None),
             Err(StoreError::ReadModelRebuilding | StoreError::VersionChanged)
         ));
     }

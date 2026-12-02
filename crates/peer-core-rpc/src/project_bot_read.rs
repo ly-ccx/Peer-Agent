@@ -173,6 +173,8 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             match BotDirectory::new(&ctx.config.data_home).read_interaction_fragment(
                 workspace_id,
                 message.unwrap(),
+                params["fragmentAttachmentId"].as_str(),
+                params["fragmentField"].as_str(),
                 offset.unwrap(),
             ) {
                 Ok(fragment) => json!({"ok":true, "fragment":fragment}),
@@ -215,6 +217,7 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
     let opts = ReadConversationOptions {
         source_version,
         delta_cursor,
+        accept_fragments: params["acceptFragments"].as_bool() == Some(true),
         limit: params
             .get("limit")
             .and_then(Value::as_u64)
