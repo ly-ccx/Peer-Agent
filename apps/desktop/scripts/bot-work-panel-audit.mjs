@@ -118,11 +118,12 @@ export async function auditWorkPanel({ page, app, report, directory, workspaceId
       assert.equal(frames.length, 2);
       audit.themeFrames.push({ appearance, wide, frames });
     }
+    const motionOptions = { wide, scaleFactor: report.nativeDisplay.scaleFactor };
     audit.motion[mode] = {
-      close: await recordPanelMotion(page, toggle, false, { wide }),
-      reverseEntrance: await recordPanelMotion(page, toggle, true, { wide, reverse: true }),
-      open: await recordPanelMotion(page, toggle, true, { wide }),
-      reverseExit: await recordPanelMotion(page, toggle, false, { wide, reverse: true }),
+      close: await recordPanelMotion(page, toggle, false, motionOptions),
+      reverseEntrance: await recordPanelMotion(page, toggle, true, { ...motionOptions, reverse: true }),
+      open: await recordPanelMotion(page, toggle, true, motionOptions),
+      reverseExit: await recordPanelMotion(page, toggle, false, { ...motionOptions, reverse: true }),
     };
     audit.reducedMotion[mode] = await auditReducedMotion(page, toggle, wide);
   }

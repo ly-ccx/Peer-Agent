@@ -147,10 +147,11 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
     void cast.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
   });
   await cast.send('Page.startScreencast', { format: 'png', everyNthFrame: 2 });
-  samples.panelClose = await recordPanelMotion(page, panelToggle, false);
-  samples.panelOpen = await recordPanelMotion(page, panelToggle, true);
-  await recordPanelMotion(page, panelToggle, false);
-  samples.panelReverse = await recordPanelMotion(page, panelToggle, true, { reverse: true });
+  const motionOptions = { scaleFactor: report.nativeDisplay.scaleFactor };
+  samples.panelClose = await recordPanelMotion(page, panelToggle, false, motionOptions);
+  samples.panelOpen = await recordPanelMotion(page, panelToggle, true, motionOptions);
+  await recordPanelMotion(page, panelToggle, false, motionOptions);
+  samples.panelReverse = await recordPanelMotion(page, panelToggle, true, { ...motionOptions, reverse: true });
   await page.setViewportSize(viewport);
   const workReply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, workReply); await openReplyDetails(page, workReply);

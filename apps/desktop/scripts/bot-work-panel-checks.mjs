@@ -141,13 +141,13 @@ export async function waitForWorkPanelMotion(page) {
 }
 
 /** Sample real CSS transitions and compositor values from trusted input. */
-export async function recordPanelMotion(page, toggle, open, { wide = false, reverse = false } = {}) {
+export async function recordPanelMotion(page, toggle, open, { scaleFactor, wide = false, reverse = false }) {
   const panel = page.locator('.bot-work-panel');
   await waitForWorkPanelMotion(page);
   assert.equal(await toggle.getAttribute('aria-expanded'), String(!open));
   if (open) await panel.waitFor({ state: 'hidden' });
   const hit = reverse ? await toggle.boundingBox() : null;
-  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1 });
+  await toggle.evaluate(installMotionCapture, { kind: 'panel', expectedClicks: reverse ? 2 : 1, scaleFactor });
   try {
     if (hit) {
       await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);

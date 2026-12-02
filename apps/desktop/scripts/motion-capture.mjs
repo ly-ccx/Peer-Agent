@@ -1,7 +1,7 @@
 /** Browser-side validation only: bounded trusted input, then a full observation
  * interval. DOM state and CSS remain the measured facts, never timer-derived.
  * Self-contained so Playwright can serialize this function into the renderer. */
-export function installMotionCapture(node, { kind, expectedClicks }) {
+export function installMotionCapture(node, { kind, expectedClicks, scaleFactor = 1 }) {
   node.__rcMotionCapture = new Promise(resolve => {
     const samples = [], transitions = [], seen = new WeakSet(), start = performance.now();
     const panel = kind === 'panel' ? document.querySelector('.bot-work-panel') : null;
@@ -52,9 +52,9 @@ export function installMotionCapture(node, { kind, expectedClicks }) {
             const key = property === 'margin-right' ? 'marginRight' : property;
             const value = frame => {
               if (property !== 'transform') return frame[key];
-              // Chromium exposes transform keyframe translations in device pixels.
+              // Chromium uses the native backing scale for keyframes, even with an emulated viewport.
               const matrix = new DOMMatrixReadOnly(frame[key]);
-              return { translateX: matrix.m41 / devicePixelRatio, scale: Number(matrix.a.toFixed(6)) };
+              return { translateX: matrix.m41 / scaleFactor, scale: Number(matrix.a.toFixed(6)) };
             };
             transitions.push({ click: clicks, target, property, duration: animation.effect.getComputedTiming().duration,
               easing: animation.effect.getTiming().easing, from: value(frames[0]), to: value(frames.at(-1)) });
