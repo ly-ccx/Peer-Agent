@@ -23,7 +23,7 @@ A **Matter** is a numbered brief for one outcome. Open it from the Work Panel to
 | Execution and evidence | The Runs that worked on the Matter, the evidence behind the result, and the reason for any wait. |
 | Discussion and decisions | The Matter’s own thread for comments, follow-ups and decisions. |
 
-The Work Panel puts **Needs you** at the top in amber. **Active Matters** show running, waiting with a reason, and pending work. **Delivered**, **Cancelled** and **Unclaimed sessions** keep the other work in reach. A failed run stays visible with its failure. A failed run cannot count as a delivery.
+The Work Panel brings Matters and delegated tasks into one list. **Needs You** appears when work awaits a decision. **In Progress** includes running, queued and waiting work. **Closed** includes delivered, successful, failed and cancelled work. Open an item for its current details, or use **History** on Desktop to search the Bot’s archive.
 
 Workers bring routine questions to the main Bot. If it can decide within the agreed scope, work proceeds. A product trade-off, destructive action or missing preference can bring up a **Needs You** decision. Choose an option on Desktop or press the option number shown in the terminal. Peer records the choice and routes it back to the work. Open a Run’s collapsed **Coordination Log** to see what was discussed. Tool permissions still use their own approval controls.
 

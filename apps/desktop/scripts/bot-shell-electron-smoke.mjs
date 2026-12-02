@@ -18,7 +18,7 @@ import { checkBotSelectionQuote } from './bot-selection-quote-checks.mjs';
 import { openWorkPanel } from './bot-work-panel-checks.mjs';
 import { parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
 import { checkBotWorkSurfaces } from './bot-work-surface-checks.mjs';
-import { auditWorkPanel } from './bot-work-panel-audit.mjs';
+import { auditWorkPanel, seedUnifiedWork } from './bot-work-panel-audit.mjs';
 import { checkBotTaskCancellation } from './bot-task-cancel-checks.mjs';
 import { checkBotHistoryMotion, instrumentHistoryReads, seedHistoryFixtures } from './bot-history-motion-checks.mjs';
 import { checkBotChatDetails } from './bot-shell-chat-detail-checks.mjs';
@@ -138,8 +138,8 @@ if (sharedUiOnly) seedUiAutomation({ home, workspacePath: fixture.bots[0].path }
 const classicUiFixture = sharedUiOnly ? seedClassicUiFixture({ home }) : null;
 const historyFixtures = workSurfaces ? seedHistoryFixtures({ home }) : [];
 const model = await startBotShellModelFixture();
-const fixtureVault = path.join(source, 'target/debug/examples/vault-fixture');
-const nativeCore = path.join(source, 'target/release/peer-native');
+const fixtureVault = process.env.PEER_SMOKE_VAULT_PATH ?? path.join(source, 'target/debug/examples/vault-fixture');
+const nativeCore = process.env.PEER_SMOKE_CORE_PATH ?? path.join(source, 'target/release/peer-native');
 assert.ok(existsSync(fixtureVault), 'native scoped validation must build the fixture vault');
 assert.ok(existsSync(nativeCore), 'native scoped validation must build the release peer-native binary');
 writeFileSync(path.join(home, '.native-cli-fixture'), 'isolated');
@@ -228,6 +228,8 @@ seededMessages[9996] = { ...seededMessages[9996], role: 'assistant', kind: 'agen
     + '4. 最近提交：已核对当前分支与提交记录。\n\n要把这些确认过的事实写入项目记忆吗？' };
 }
 if (workPanelAudit) {
+  seedUnifiedWork(home, fixture.bots[0]);
+  seedUiAutomation({ home, workspacePath: fixture.bots[0].path });
   const exchange = [
     '请梳理这次交付的验收记录。',
     '已整理交付清单。每项结果都附有对应的资料和核对记录。',
@@ -272,6 +274,11 @@ if (archiveBot) writeBotShellHistory(home, archiveBot.conversationId, seededMess
 const liveMessages = seededMessages.length > 4096 && !recoveryOnly
   ? [seededMessages[100], ...seededMessages.slice(-3800)] : seededMessages;
 writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
+if (workPanelAudit) {
+  const lastReply = liveMessages.at(-1);
+  lastReply.resourceReferences = [{ path: '验收记录.md', tool: 'write_file' }];
+  writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
+}
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
 settings.memory = { enabled: false };
 if (focusedQuickChat) {
@@ -1029,7 +1036,8 @@ try {
     await runL1Smoke();
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
-    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId });
+    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
+      selectFullBot: () => selectBotByName(page, 'project-000') });
   } else if (memoryPolicyOnly) {
     await selectBotByName(page, path.basename(fixture.bots[0].path));
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });

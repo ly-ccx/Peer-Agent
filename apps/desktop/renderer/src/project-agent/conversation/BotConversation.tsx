@@ -39,7 +39,6 @@ export function BotConversation({
   onReplyArrived,
   onReplyPresenceChange,
   onLocateSession,
-  onOpenHistory,
   onOpenAutomations,
   onOpenProviders,
   onOpenManagement,
@@ -57,7 +56,6 @@ export function BotConversation({
   matterPane,
   selectedMatterId,
   onOpenMatter,
-  onOpenLegacy,
   activeTasks = [],
   historyTotal = 0,
   citeRequest = null,
@@ -75,7 +73,6 @@ export function BotConversation({
   readonly onReplyArrived?: (workspaceId: string) => void;
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
-  readonly onOpenHistory: () => void;
   readonly onOpenAutomations: () => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenManagement: (objectiveId?: string) => void;
@@ -93,7 +90,6 @@ export function BotConversation({
   readonly matterPane?: ReactNode;
   readonly selectedMatterId: string | null;
   readonly onOpenMatter: (target: MatterTarget) => void;
-  readonly onOpenLegacy: (sessionId: string) => void;
   readonly activeTasks?: readonly SidebarTaskEntry[];
   readonly historyTotal?: number;
   readonly citeRequest?: CiteTaskRequest | null;
@@ -168,14 +164,13 @@ export function BotConversation({
     <BotInputContext.Provider value={conversation.answer}>
     <BotWorkPanel workspaceId={workspaceId} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
-      selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} onOpenLegacy={onOpenLegacy}
-      obligationGrants={obligations.grants} onOpenHistory={onOpenHistory} onOpenAutomations={onOpenAutomations}
+      selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
+      obligationGrants={obligations.grants} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {
         const context = taskConversationContext(workspaceId, sessionId, conversation.messages, workIndex);
-        const messageId = context?.messageId ?? workIndex.byId.get(sessionId)?.anchorMessageId;
-        if (messageId) onTaskConversation({ messageId, cardId: context?.question?.cardId });
+        if (context?.messageId && context.question) onTaskConversation({ messageId: context.messageId, cardId: context.question.cardId });
         else onLocateSession(sessionId);
       }}
       onOpenGrant={grantId => {

@@ -41,7 +41,7 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
       setLoading(true);
       const ticket = slot?.begin('matter');
       try {
-        const read = (page?: MatterListPage) => clientApi.projectMatter({ method: 'list', workspaceId, page });
+        const read = (page?: MatterListPage) => clientApi.projectMatter({ method: 'list', workspaceId, page: { limit: 100, deliveredLimit: 100, ...page } });
         const first = await read();
         if (!first.ok) throw Error(first.code);
         ticket?.commit(normalizeMatterList(first));
@@ -79,8 +79,8 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
     return () => { live = false; reader.stop(); offMatter?.(); offBot?.(); };
   }, [workspaceId, slot]);
   const reload = useCallback(() => refresh.current?.request(), []);
-  const loadMore = (group: MatterGroup) => {
-    pages.current[group] = (pages.current[group] ?? 0) + 1;
+  const loadMore = (groups: readonly MatterGroup[]) => {
+    for (const group of groups) pages.current[group] = (pages.current[group] ?? 0) + 1;
     return reload();
   };
   return { ...snapshot, loading, reload, loadMore };

@@ -396,8 +396,8 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.drain(0.2)
         assert all('工作现场' not in row for row in current_screen(bytes(matter.captured), *matter.size).splitlines()[1:4])
         matter.send(b'\x1b[17~')  # F6 opens and focuses the same dock.
-        matter.wait_screen('⚑需你处理(1)')
-        matter.send(b'\x1b[B\x1b[A\r')
+        matter.wait_screen('1待确认')
+        matter.send(b'\x1b[B\r')
         matter.wait_screen('①约定与产物')
         matter.wait_screen('Settingssurviverestart')
         matter.wait_screen('Keepbothfields?')
@@ -410,7 +410,7 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.wait_screen('发到#1·Checkpersistence')
         matter.send(b'1')
         settled = matter.wait_screen(f'#{decision_seq}你·已决定')
-        assert '快捷决策' not in settled and '⚑ 需你处理 (1)' not in settled
+        assert '快捷决策' not in settled and '1 待确认' not in settled
         (output / 'frost-settled.ansi').write_bytes(matter.captured)
         matter.send(b'\tMatter thread only\r')  # Tab focuses the independent composer.
         matter.wait_screen(f'#{decision_seq + 1}你·评论')

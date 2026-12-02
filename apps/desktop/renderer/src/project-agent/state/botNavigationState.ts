@@ -7,13 +7,13 @@ import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, Matter
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
-export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'>;
+export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { readonly focusDecision?: boolean };
 
 export type ShellView =
   | { readonly kind: 'bot'; readonly workspaceId: string }
   | { readonly kind: 'matter'; readonly workspaceId: string; readonly matter: MatterTarget }
   | { readonly kind: 'task'; readonly workspaceId: string; readonly sessionId: string;
-      readonly matterRun?: { readonly matter: MatterTarget; readonly run: MatterRun }; readonly legacy?: true };
+      readonly matterRun?: { readonly matter: MatterTarget; readonly run: MatterRun } };
 
 export interface NavigationState {
   readonly stack: readonly ShellView[];
@@ -70,7 +70,7 @@ export function viewsEqual(a: ShellView | null, b: ShellView | null): boolean {
   if (a.kind !== b.kind || a.workspaceId !== b.workspaceId) return false;
   if (a.kind === 'matter' && b.kind === 'matter') return a.matter.matterId === b.matter.matterId;
   if (a.kind === 'task' && b.kind === 'task') {
-    return a.sessionId === b.sessionId && a.legacy === b.legacy
+    return a.sessionId === b.sessionId
       && a.matterRun?.matter.matterId === b.matterRun?.matter.matterId
       && a.matterRun?.run.followUpEpoch === b.matterRun?.run.followUpEpoch;
   }
