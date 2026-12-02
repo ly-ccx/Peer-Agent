@@ -472,6 +472,7 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    delegated_write_scope: Option<crate::providers::WriteScope>,
     parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,6 +511,7 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            delegated_write_scope: None,
             parent_notice: None,
         }
     }
@@ -521,6 +523,21 @@ impl NativeConversationRuntime {
         self.delegated_contract = Some(contract);
         self
     }
+    /// The calling supervisor supplies the execution root only after checking
+    /// the durable binding and current workspace authorization.
+    pub fn with_verified_delivery_scope(
+        mut self,
+        execution_root: &Path,
+        task: &str,
+    ) -> Result<Self, HostError> {
+        self.delegated_write_scope = Some(crate::providers::WriteScope::open(
+            &self.home,
+            execution_root,
+            task,
+        )?);
+        Ok(self)
+    }
+
     pub fn with_parent_notice_handler(
         mut self,
         notify: impl Fn(
@@ -539,7 +556,13 @@ impl NativeConversationRuntime {
         mut self,
         gate: impl Fn() -> Result<(), HostError> + Send + Sync + 'static,
     ) -> Self {
-        self.delegated_action_gate = Some(Arc::new(gate));
+        let previous = self.delegated_action_gate.take();
+        self.delegated_action_gate = Some(Arc::new(move || {
+            if let Some(previous) = &previous {
+                previous()?;
+            }
+            gate()
+        }));
         self
     }
 
@@ -1118,6 +1141,10 @@ impl NativeConversationRuntime {
         if !workspace.is_dir() || workspace.to_str().is_none() {
             return Err(HostError("invalid_workspace"));
         }
+        let scope = self.delegated_write_scope.as_ref().filter(|_| delegated);
+        if let Some(scope) = scope {
+            scope.check_workspace(&workspace)?;
+        }
         let at = now();
         let mut user_message = user_input::message(
             &workspace,
@@ -1146,6 +1173,16 @@ impl NativeConversationRuntime {
             return Err(HostError("CANCELLED"));
         }
         let hooks = Arc::new(peer_store::HookConfig::observe(&self.home, &workspace)?);
+        if scope.is_some()
+            && [
+                peer_store::HookPhase::PreToolUse,
+                peer_store::HookPhase::PostToolUse,
+            ]
+            .into_iter()
+            .any(|phase| !hooks.rules(phase).is_empty())
+        {
+            return Err(HostError("unconfined_hooks_require_separate_authority"));
+        }
         let skills = Arc::new(peer_store::SkillCatalog::observe_with_overrides(
             &self.home,
             &workspace,
@@ -1255,6 +1292,9 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if let Some(scope) = scope {
+            providers.confine_writes(scope.clone());
+        }
         providers.add_ordinary_tools(options.mode, interactive_user_input);
         if matches!(options.mode, RuntimeMode::Chat | RuntimeMode::Goal)
             && surface != ExecutionSurface::DelegatedVerification

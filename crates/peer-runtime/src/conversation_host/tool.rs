@@ -241,11 +241,14 @@ impl Host<'_> {
             .await?;
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_prepared");
+        let write_scope = effect.write_scope_facts();
         let operation = permission::PermissionCall {
             call: &call_id,
             capability: &capability,
             args: &args,
             tool: &call.name,
+            write_scope: write_scope.as_ref(),
+            requires_process_approval: effect.requires_process_approval(),
             resource_scopes: &scopes,
         };
         let mut hook =

@@ -49,7 +49,8 @@ impl SessionSupervisor {
     pub(super) fn check_recovery_gates(&self, plan: &Value) -> Result<(), ProjectError> {
         let origin = &plan["delegationOrigin"];
         let runner = &plan["runner"];
-        if origin["supersededBy"].is_string()
+        if worktree_write_reconciliation_pending(plan)
+            || origin["supersededBy"].is_string()
             || origin["cancellation"].is_object()
             || origin["takeover"].is_object()
             || runner["waitingOnUser"] == true

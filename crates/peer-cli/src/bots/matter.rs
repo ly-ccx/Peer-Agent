@@ -132,6 +132,27 @@ pub(crate) fn delivery_binding_lines(binding: &Value, zh: bool) -> Vec<String> {
         };
         lines.push(recovery.to_owned());
     }
+    if let Some(status) = binding["deliveryHandoff"]["status"].as_str() {
+        let reason = text(&binding["deliveryHandoff"]["reason"]);
+        lines.push(
+            format!(
+                "{} {status} {reason}",
+                if zh { "合回状态" } else { "Handoff" },
+            )
+            .trim_end()
+            .to_owned(),
+        );
+    }
+    if let Some(status) = binding["worktreeCleanup"]["status"].as_str() {
+        lines.push(format!(
+            "{} {status}",
+            if zh {
+                "工作树清理"
+            } else {
+                "Worktree cleanup"
+            },
+        ));
+    }
     lines
 }
 

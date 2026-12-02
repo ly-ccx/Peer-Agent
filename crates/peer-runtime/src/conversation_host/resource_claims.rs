@@ -198,27 +198,42 @@ impl Host<'_> {
                 if scopes.is_empty() {
                     return Err(HostError("execution_resource_scope_unknown"));
                 }
+                let binding = self.providers.write_scope();
+                if let Some(binding) = binding {
+                    binding.check_workspace(&self.workspace)?;
+                }
+                let common = peer_store::git_common_dir(&self.workspace)?;
                 for scope in &scopes {
                     let path = match scope {
                         ExecutionResourceScope::File { path }
                         | ExecutionResourceScope::Directory { path } => path,
+                        ExecutionResourceScope::GitCommonDir { path }
+                            if binding.is_some()
+                                && effect.requires_process_approval()
+                                && common.as_deref() == Some(Path::new(path)) =>
+                        {
+                            continue;
+                        }
                         _ => return Err(HostError("execution_resource_scope_unknown")),
                     };
                     let path = Path::new(path);
-                    if !path.starts_with(&self.workspace)
-                        || path.strip_prefix(&self.workspace).is_ok_and(|relative| {
-                            relative
-                                .components()
-                                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
-                        })
-                        || peer_store::git_common_dir(&self.workspace)?
-                            .is_some_and(|git| path.starts_with(git))
+                    if !binding.map_or_else(
+                        || path.starts_with(&self.workspace),
+                        |binding| binding.contains(path),
+                    ) || path.strip_prefix(&self.workspace).is_ok_and(|relative| {
+                        relative
+                            .components()
+                            .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+                    }) || common.as_ref().is_some_and(|git| path.starts_with(git))
                     {
                         return Err(HostError("execution_resource_scope_denied"));
                     }
                 }
                 let mut scopes = scopes;
-                scopes.push(checkout_scope(&self.workspace)?);
+                let checkout = checkout_scope(&self.workspace)?;
+                if !scopes.contains(&checkout) {
+                    scopes.push(checkout);
+                }
                 Ok(scopes)
             }
             ProviderPermission::Shell | ProviderPermission::Mcp => {

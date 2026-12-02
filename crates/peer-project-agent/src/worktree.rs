@@ -11,6 +11,10 @@ use peer_store::{
     ExecutionResourceStore, OwnedResourceClaim, ResourceAcquire, WorktreeOperationIntent,
     WorktreeReconciliation,
 };
+mod commit_provider;
+mod lifecycle;
+pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
+pub(crate) use lifecycle::{CleanupIntent, DeliverySnapshot, MergeIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -93,6 +97,10 @@ fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
             "submodule.recurse=false",
             "-c",
             "maintenance.auto=false",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "commit.gpgsign=false",
         ])
         .args(args)
         .current_dir(cwd)
@@ -105,12 +113,12 @@ fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
 }
 
 fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
-    let overrides = local_checkout_overrides(cwd)?;
+    let overrides = local_checkout_overrides(cwd, args)?;
     let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
     run_git(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>())
 }
 
-fn local_checkout_overrides(cwd: &Path) -> Result<Vec<String>, ProjectError> {
+fn local_checkout_overrides(cwd: &Path, args: &[&str]) -> Result<Vec<String>, ProjectError> {
     // Git can launch configured clean/smudge/process commands even for checkout
     // and status. Preparation may only affect Git metadata and the new checkout.
     let config = git_output(
@@ -120,7 +128,7 @@ fn local_checkout_overrides(cwd: &Path) -> Result<Vec<String>, ProjectError> {
             "--null",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
+            r"^(filter\..*\.(clean|smudge|process)|merge\..*\.driver)$",
         ],
     )
     .map_err(|_| ProjectError::code("GIT_FILTER_CONFIG_UNAVAILABLE"))?;
@@ -132,6 +140,12 @@ fn local_checkout_overrides(cwd: &Path) -> Result<Vec<String>, ProjectError> {
     };
     let mut overrides = Vec::new();
     for key in keys.split_terminator('\0') {
+        if key.starts_with("merge.") {
+            if args.first() == Some(&"merge") {
+                return Err(ProjectError::code("GIT_MERGE_DRIVER_UNSUPPORTED"));
+            }
+            continue;
+        }
         if overrides.len() >= 256 || key.contains('=') || key.chars().any(char::is_control) {
             return Err(ProjectError::code("GIT_FILTER_CONFIG_UNAVAILABLE"));
         }
@@ -479,9 +493,11 @@ pub(crate) enum Baseline<'a> {
     Frozen(&'a str),
 }
 
+#[derive(Clone)]
 pub struct GoalWorktreeAdapter {
     data_home: PathBuf,
     worktrees_root: PathBuf,
+    management_locks: PathBuf,
     branch_prefix: String,
 }
 
@@ -494,6 +510,7 @@ impl GoalWorktreeAdapter {
         Self {
             data_home: data_home.as_ref().to_owned(),
             worktrees_root: data_home.as_ref().join("goal-plans").join("worktrees"),
+            management_locks: data_home.as_ref().join("goal-plans").join("worktree-locks"),
             branch_prefix: prefix.trim_end_matches('/').to_owned(),
         }
     }
@@ -611,15 +628,17 @@ impl GoalWorktreeAdapter {
         binding["baseSha"] = json!(sha);
         binding["baseCommit"] = json!(sha);
         binding["baselineCommit"] = json!(sha);
-        if target_branch.is_some() && !frozen_review {
-            binding["targetTip"] = json!(resolve_commit(&repo.root, "HEAD"));
-        }
         binding["targetBranch"] = if frozen_review {
             Value::Null
         } else {
             json!(target_branch)
         };
         binding["mainTreeDirty"] = json!(dirty);
+        if binding["targetBranch"].is_string() {
+            let tip = json!(resolve_commit(&repo.root, "HEAD"));
+            binding["targetTip"] = tip.clone();
+            binding["expectedTargetTip"] = tip;
+        }
         if isolate {
             let slug = safe_segment(slug, "task").replace('.', "-");
             let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
@@ -661,6 +680,14 @@ impl GoalWorktreeAdapter {
         let common = Path::new(binding["repoCommonDir"].as_str().ok_or(invalid)?);
         let branch = binding["taskBranch"].as_str().ok_or(invalid)?;
         let base = binding["baseSha"].as_str().ok_or(invalid)?;
+        if git_path(repo, "--show-toplevel").as_deref() != Some(repo)
+            || git_path(repo, "--git-common-dir").as_deref() != Some(common)
+        {
+            return Err(invalid);
+        }
+        let _management = self
+            .common_lock(common)
+            .map_err(|error| ("prepare", error.code))?;
         let path = self.worktree_dir(plan_id);
         self.with_management_claim(
             WorktreeResourceAction::Prepare,
@@ -731,11 +758,12 @@ impl GoalWorktreeAdapter {
             return Err(ProjectError::code("task_branch_conflict"));
         }
         let path_arg = git_path_arg(&path).ok_or_else(io_error)?;
-        let overrides = local_checkout_overrides(repo)?;
+        let checkout = ["worktree", "add", "-b", branch, &path_arg, base];
+        let overrides = local_checkout_overrides(repo, &checkout)?;
         let args = overrides
             .iter()
             .flat_map(|key| ["-c", key.as_str()])
-            .chain(["worktree", "add", "-b", branch, &path_arg, base])
+            .chain(checkout)
             .collect::<Vec<_>>();
         claim.dispatch(WorktreeOperationIntent::Prepare {
             base: base.into(),
@@ -848,11 +876,13 @@ impl GoalWorktreeAdapter {
 
     /// Safely merge the worktree task branch into the target workspace branch only when
     /// target workspace is clean and on `target_branch`. Never auto-pushes or force-merges.
-    pub fn handoff_merge(&self, handle: &WorktreeHandle) -> Result<HandoffOutcome, ProjectError> {
+    #[cfg(test)]
+    fn handoff_merge(&self, handle: &WorktreeHandle) -> Result<HandoffOutcome, ProjectError> {
         self.handoff_bound(handle, &handle.baseline_commit)
     }
 
-    pub(crate) fn handoff_bound(
+    #[cfg(test)]
+    fn handoff_bound(
         &self,
         handle: &WorktreeHandle,
         expected_tip: &str,
@@ -868,6 +898,7 @@ impl GoalWorktreeAdapter {
         )
     }
 
+    #[cfg(test)]
     fn merge_claimed(
         handle: &WorktreeHandle,
         expected_tip: &str,
@@ -986,7 +1017,8 @@ impl GoalWorktreeAdapter {
     }
 
     /// Remove worktree only if clean; dirty worktrees are preserved for recovery.
-    pub fn cleanup_if_clean(&self, handle: &WorktreeHandle) -> Result<bool, ProjectError> {
+    #[cfg(test)]
+    fn cleanup_if_clean(&self, handle: &WorktreeHandle) -> Result<bool, ProjectError> {
         self.with_management_claim(
             WorktreeResourceAction::Cleanup,
             &handle.branch,
@@ -1080,7 +1112,7 @@ impl GoalWorktreeAdapter {
         };
         let mut store =
             ExecutionResourceStore::open_or_initialize(&self.data_home).map_err(resource_error)?;
-        let completed = recovery::reconcile(&mut store, &owner, checkout, repository, branch)?;
+        let _completed = recovery::reconcile(&mut store, &owner, checkout, repository, branch)?;
         let token = match store
             .acquire_owned(owner, &scopes, None, &now_iso())
             .map_err(resource_error)?
@@ -1098,7 +1130,8 @@ impl GoalWorktreeAdapter {
             token,
             dispatched: false,
             stopped: true,
-            completed,
+            #[cfg(test)]
+            completed: _completed,
         };
         match run(&mut claim) {
             Err(error) if claim.dispatched => {
@@ -1138,6 +1171,7 @@ struct ManagementClaim {
     token: OwnedResourceClaim,
     dispatched: bool,
     stopped: bool,
+    #[cfg(test)]
     completed: Option<WorktreeOperationIntent>,
 }
 impl ManagementClaim {
@@ -1149,8 +1183,9 @@ impl ManagementClaim {
         Ok(())
     }
 
+    #[cfg(test)]
     fn checkout_git(&mut self, cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
-        let overrides = local_checkout_overrides(cwd)?;
+        let overrides = local_checkout_overrides(cwd, args)?;
         let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
         self.run_git(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>())
     }
@@ -1166,6 +1201,7 @@ impl ManagementClaim {
     }
 }
 
+#[cfg(test)]
 fn verify_handle(handle: &WorktreeHandle) -> bool {
     git_path(&handle.repository_root, "--git-common-dir").is_some_and(|common| {
         verify_worktree(
@@ -1205,10 +1241,16 @@ mod tests {
         run_git(&handle.worktree_path, &["add", "new.txt"]).unwrap();
         run_git(&handle.worktree_path, &["commit", "-m", "add new"]).unwrap();
 
-        let merged = adapter.handoff_merge(&handle).unwrap();
+        let task = adapter.delivery_snapshot(&handle).unwrap().unwrap();
+        let merge = adapter
+            .plan_merge(&handle, &handle.baseline_commit, &task.task_head)
+            .unwrap()
+            .unwrap();
+        let merged = adapter.merge(&handle, &merge);
         assert!(matches!(merged, HandoffOutcome::Merged { .. }));
         assert!(repo.join("new.txt").exists());
-        assert!(adapter.cleanup_if_clean(&handle).unwrap());
+        let cleanup = adapter.plan_cleanup(&handle, false).unwrap().unwrap();
+        assert!(adapter.cleanup(&handle, &cleanup).unwrap());
     }
     #[test]
     fn management_entries_compete_with_checkout_and_common_dir_claims() {

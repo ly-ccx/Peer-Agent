@@ -13,6 +13,8 @@ pub(super) struct PermissionCall<'a> {
     pub tool: &'a str,
     pub resource_scopes: &'a [peer_protocol::ExecutionResourceScope],
     pub args: &'a Value,
+    pub write_scope: Option<&'a Value>,
+    pub requires_process_approval: bool,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -185,6 +187,7 @@ impl Host<'_> {
     }
     pub(super) fn validate_grant(&self, grant: &ToolGrant, args: &Value) -> Result<(), HostError> {
         self.source_current()?;
+        self.check_delegated_action_gate()?;
         self.validate_grant_binding(grant, args)
     }
     pub(super) fn validate_grant_binding(
@@ -283,8 +286,10 @@ impl Host<'_> {
         let scope_value = scope
             .as_ref()
             .map(|s| s.value())
+            .or_else(|| operation.write_scope.cloned())
             .unwrap_or_else(|| json!(capability));
-        let permitted = automatic(level, permission, risk, inside);
+        let permitted =
+            !operation.requires_process_approval && automatic(level, permission, risk, inside);
         let automation = self
             .automation_policy
             .as_ref()
@@ -320,7 +325,9 @@ impl Host<'_> {
             (false, auto_reason, None, false)
         } else if let Some(error) = read_path_error {
             (false, error.0, None, false)
-        } else if let Some((true, auto_reason)) = automation {
+        } else if let Some((true, auto_reason)) = automation
+            && !operation.requires_process_approval
+        {
             if hook == HookDecision::Allow {
                 (true, auto_reason, None, false)
             } else {
@@ -348,6 +355,7 @@ impl Host<'_> {
         } else {
             let session_key = (self.surface != ExecutionSurface::DirectTurn
                 && self.worker.is_none()
+                && !operation.requires_process_approval
                 && hook == HookDecision::Allow)
                 .then(|| self.session_op_key(revision, capability, args))
                 .transpose()?;
@@ -356,7 +364,9 @@ impl Host<'_> {
             {
                 (true, "approved_for_tui_session", None, false)
             } else {
-                let reason_hint = if hook == HookDecision::Ask {
+                let reason_hint = if operation.requires_process_approval {
+                    "This task command starts a child process without an OS filesystem sandbox. Review the command and its arguments before approving this run."
+                } else if hook == HookDecision::Ask {
                     "Hook policy requires approval before local execution."
                 } else if permission == ProviderPermission::Read && inside == Some(false) {
                     "Outside workspace file read requires approval."
@@ -447,6 +457,7 @@ impl Host<'_> {
             args,
             tool,
             resource_scopes,
+            ..
         } = operation;
         self.source_current()?;
         let store = ApprovalStore::new(&self.home);
@@ -676,6 +687,8 @@ impl Host<'_> {
             } else {
                 self.decide(
                     PermissionCall {
+                        write_scope: None,
+                        requires_process_approval: false,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: "git_query",

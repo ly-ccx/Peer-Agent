@@ -68,10 +68,10 @@ impl InputDiagnostic {
         if INVALID_ARGUMENTS.matches_record(error) {
             return Some(INVALID_ARGUMENTS);
         }
-        shell::recorded(error)
+        shell::recorded(error).or_else(|| crate::providers::write_scope::recorded(error))
     }
 
-    fn matches_record(self, error: &Value) -> bool {
+    pub(crate) fn matches_record(self, error: &Value) -> bool {
         error["code"] == self.code
             && error["reasonCode"] == self.reason
             && error["field"] == self.field

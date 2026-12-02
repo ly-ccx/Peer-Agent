@@ -61,7 +61,11 @@ fn reusable_workspace(plan: &Value) -> bool {
             .or_else(|| plan["originWorkspacePath"].as_str())
             .is_some_and(|path| Path::new(path).is_dir());
     }
-    plan["deliveryHandoff"]["status"] != "merged"
+    !matches!(
+        plan["deliveryHandoff"]["status"].as_str(),
+        Some("merged" | "delivered" | "reconciling")
+    ) && plan["worktreeCleanup"]["status"] != "cleaned"
+        && plan["worktreeOperation"].is_null()
         && worktree::verify_binding(&plan["deliveryBinding"])
 }
 
@@ -192,6 +196,9 @@ impl SessionSupervisor {
         } else {
             derive_session_status(&plan)
         };
+        if worktree_write_reconciliation_pending(&plan) {
+            return Err(ProjectError::code(WORKTREE_WRITE_RECONCILIATION));
+        }
         if status == "blocked" {
             return Err(ProjectError::code("ISOLATION_BLOCKED"));
         }

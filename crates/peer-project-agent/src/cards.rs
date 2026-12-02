@@ -986,7 +986,11 @@ struct HandoffFact {
 }
 
 fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
-    if sid.is_empty() || plan["status"].as_str() != Some("completed") {
+    if sid.is_empty()
+        || plan["status"].as_str() != Some("completed")
+        || plan["worktreeCleanup"]["status"] == "cleaned"
+        || !plan["worktreeOperation"].is_null()
+    {
         return None;
     }
     let accepted_at = plan["resultAcceptance"]["acceptedAt"]
@@ -999,7 +1003,10 @@ fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
         return None;
     }
     let handoff = &plan["deliveryHandoff"];
-    if matches!(handoff["status"].as_str(), Some("delivered" | "delivering")) {
+    if matches!(
+        handoff["status"].as_str(),
+        Some("delivered" | "delivering" | "nothing_to_merge" | "reconciling")
+    ) {
         return None;
     }
     let conflict = is_handoff_conflict(handoff);

@@ -2418,7 +2418,7 @@ impl NativeProjectHost {
                 }),
                 HandoffOutcome::Stopped { reason, detail } => json!({
                     "action": "merge",
-                    "status": "stopped",
+                    "status": if reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
                     "reason": reason,
                     "detail": detail,
                 }),
@@ -3443,7 +3443,12 @@ impl NativeProjectHost {
         }
         let accepted_at = plan["resultAcceptance"]["acceptedAt"].as_str();
         let worktree_path = plan["deliveryBinding"]["worktreePath"].as_str();
-        if accepted_at.is_none() || worktree_path.is_none() || plan["status"] != "completed" {
+        if accepted_at.is_none()
+            || worktree_path.is_none()
+            || plan["status"] != "completed"
+            || plan["worktreeCleanup"]["status"] == "cleaned"
+            || !plan["worktreeOperation"].is_null()
+        {
             return Ok(json!({ "handled": false }));
         }
         let handoff = plan
@@ -3479,15 +3484,28 @@ impl NativeProjectHost {
             let instruction = format!(
                 "用户要求解决合回问题：{stopped_reason}。在自己的 worktree 中整合目标分支 {target_branch}，解决冲突并重新验证，再交回结果。"
             );
+            let origin = &plan["delegationOrigin"];
+            let next = |key: &str| {
+                origin[key]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .filter(|value| *value <= 9_007_199_254_740_991)
+                    .ok_or_else(|| ProjectError::code("session_message_limit"))
+            };
+            let epoch = next("followUpEpoch")?;
+            let seq = next("pendingSteerSeq")?;
             let child_conv = plan["conversationId"].as_str().unwrap_or(sid);
             self.conversations.append_message_idempotent(
                 child_conv,
                 &json!({
-                    "id": format!("handoff-repair-{}", uuid::Uuid::new_v4()),
+                    "id": format!("handoff-repair-{question_id}"),
                     "role": "user",
                     "kind": "user_input",
                     "content": instruction,
                     "createdAt": at,
+                    "followUpEpoch": epoch,
+                    "steerSeq": seq,
                 }),
                 &at,
                 None,
@@ -3501,13 +3519,35 @@ impl NativeProjectHost {
             plan["status"] = json!("executing");
             plan["resultAcceptance"] = Value::Null;
             plan["qualityReview"] = Value::Null;
+            plan["handoffRepair"] = json!({
+                "requestedAt":at, "priorHandoff":std::mem::take(&mut plan["deliveryHandoff"]),
+            });
+            for key in [
+                "deliveryReview",
+                "verificationReport",
+                "criterionResults",
+                "modelReviews",
+            ] {
+                plan[key] = Value::Null;
+            }
             plan["tasks"] = Value::Array(tasks);
             plan["delegationOrigin"]["phase"] = json!("queued");
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = json!(at);
+            // This answer authorizes work on the task branch. The next
+            // reviewed result has its own handoff card and authorization.
+            plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
+            plan["delegationOrigin"]["independentVerifier"] = Value::Null;
+            plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
+            plan["delegationOrigin"]["executionGeneration"] =
+                json!(uuid::Uuid::new_v4().to_string());
+            plan["delegationOrigin"]["continueWorkerConversation"] = Value::Null;
+            plan["delegationOrigin"]["followUpPrompt"] = Value::Null;
+            plan["delegationOrigin"]["pendingSteerEpoch"] = json!(epoch);
+            plan["delegationOrigin"]["pendingSteerSeq"] = json!(seq);
+            plan["delegationOrigin"]["workerTurnsUsed"] = json!(0);
             plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
             plan["runner"] = json!({
                 "enabled": true,
-                "status": "paused",
+                "status": "running",
                 "phase": "orient",
                 "intent": "execute",
                 "turnCount": 0,
@@ -3680,7 +3720,7 @@ impl NativeProjectHost {
         {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
-        let mut plan = self
+        let plan = self
             .supervisor
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?;
@@ -3717,11 +3757,11 @@ impl NativeProjectHost {
             &anchor_id,
             &format!("恢复任务「{}」", summary.title),
         )?;
-        plan["delegationOrigin"]["lastResumeAnchorMessageId"] = json!(anchor_id);
-        plan["updatedAt"] = json!(now_iso());
-        self.supervisor.save_plan_json(&plan)?;
+        if !self.holds_lease(workspace_id) {
+            return Err(ProjectError::code("AGENT_OFFLINE"));
+        }
         self.supervisor
-            .resume_session(workspace_id, session_id, true)?;
+            .resume_session_anchored(workspace_id, session_id, &anchor_id)?;
         let projected = get_session_projected(&self.data_home, session_id, Some("report"))
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         Ok(projected)

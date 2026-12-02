@@ -19,6 +19,7 @@ base64 = "=0.22.1"
 flate2 = "=1.1.11"
 rusqlite = { version = "=0.37.0", features = ["bundled", "limits"] }
 tempfile = "3.23.0"
+fs2 = "0.4.3"
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }
 uuid = { version = "=1.18.1", features = ["v4"] }
 tokio = { version = "=1.48.0", features = ["rt", "macros", "sync", "time", "process"] }

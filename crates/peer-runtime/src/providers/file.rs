@@ -40,6 +40,7 @@ struct FileEffect {
     operation: Operation,
     snapshots: Snapshots,
     target: Option<target::Target>,
+    write_scope: Option<write_scope::WriteScope>,
     port: Option<EffectAdmission>,
     #[cfg(feature = "test-fixtures")]
     test_root: PathBuf,
@@ -222,15 +223,27 @@ impl CapabilityProvider for FileProvider {
         capability: &str,
         args: Value,
         workspace: &Path,
-        _home: &Path,
+        home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        self.prepare_in_scope(capability, args, workspace, home, None)
+            .map_err(|error| error.error)
+    }
+
+    fn prepare_in_scope(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        _home: &Path,
+        scope: Option<&write_scope::WriteScope>,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         let operation = match capability {
             "local.file.read" => Operation::Read,
             "local.file.list" => Operation::List,
             "local.file.search" => Operation::Search,
             "local.file.edit" => Operation::Edit,
             "local.file.write" => Operation::Write,
-            _ => return Err(HostError("tool_not_projected")),
+            _ => return Err(HostError("tool_not_projected").into()),
         };
         validate_shape(
             &args,
@@ -249,7 +262,10 @@ impl CapabilityProvider for FileProvider {
         } else {
             string(&args, "path")?
         };
-        let path = if operation == Operation::Write {
+        let scope = scope.filter(|_| operation.write());
+        let path = if let Some(scope) = scope {
+            scope.file(&canonical_workspace, raw_path)?
+        } else if operation == Operation::Write {
             target::resolve_write(&canonical_workspace, raw_path)?
         } else {
             match resolve(&canonical_workspace, raw_path) {
@@ -257,23 +273,23 @@ impl CapabilityProvider for FileProvider {
                 Err(HostError("file_parent_unavailable")) => {
                     target::resolve_write(&canonical_workspace, raw_path)?
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         };
         match operation {
             Operation::Write => {
                 if string(&args, "content")?.len() > WRITE_BYTES {
-                    return Err(HostError("file_write_too_large"));
+                    return Err(HostError("file_write_too_large").into());
                 }
                 if args.get("allow_overwrite").is_some_and(|v| !v.is_boolean()) {
-                    return Err(HostError("tool_arguments_invalid"));
+                    return Err(HostError("tool_arguments_invalid").into());
                 }
             }
             Operation::Edit => {
                 string(&args, "old_string")?;
                 string(&args, "new_string")?;
                 if args.get("replace_all").is_some_and(|v| !v.is_boolean()) {
-                    return Err(HostError("tool_arguments_invalid"));
+                    return Err(HostError("tool_arguments_invalid").into());
                 }
             }
             Operation::Search => {
@@ -281,7 +297,7 @@ impl CapabilityProvider for FileProvider {
                 if args.get("case_sensitive").is_some_and(|v| !v.is_boolean())
                     || args.get("max_results").is_some_and(|v| !v.is_number())
                 {
-                    return Err(HostError("tool_arguments_invalid"));
+                    return Err(HostError("tool_arguments_invalid").into());
                 }
             }
             Operation::Read => {
@@ -290,7 +306,7 @@ impl CapabilityProvider for FileProvider {
                         v.as_u64()
                             .is_none_or(|n| n == 0 || n > 9_007_199_254_740_991)
                     }) {
-                        return Err(HostError("invalid_line_range"));
+                        return Err(HostError("invalid_line_range").into());
                     }
                 }
                 if args["end_line"]
@@ -298,7 +314,7 @@ impl CapabilityProvider for FileProvider {
                     .zip(args["start_line"].as_u64())
                     .is_some_and(|(e, s)| e < s)
                 {
-                    return Err(HostError("invalid_line_range"));
+                    return Err(HostError("invalid_line_range").into());
                 }
             }
             Operation::List => {}
@@ -316,6 +332,7 @@ impl CapabilityProvider for FileProvider {
             operation,
             snapshots: self.snapshots.clone(),
             target,
+            write_scope: scope.cloned(),
             port: None,
             #[cfg(feature = "test-fixtures")]
             test_root: _home.into(),
@@ -382,6 +399,12 @@ impl FileEffect {
     }
 }
 impl PreparedEffect for FileEffect {
+    fn write_scope_facts(&self) -> Option<Value> {
+        self.write_scope
+            .as_ref()
+            .map(|scope| scope.facts("provider_path_checks"))
+    }
+
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {
         Ok((!self.operation.write()).then_some(self.path.as_path()))
     }
@@ -502,6 +525,7 @@ mod tests {
             operation: Operation::Write,
             snapshots: Default::default(),
             target: Some(target::Target::inspect(&target).unwrap()),
+            write_scope: None,
             port: None,
             #[cfg(feature = "test-fixtures")]
             test_root: home.path().into(),
@@ -551,6 +575,7 @@ mod tests {
             operation: Operation::Read,
             snapshots,
             target: None,
+            write_scope: None,
             port: None,
             #[cfg(feature = "test-fixtures")]
             test_root: home.path().into(),
