@@ -1,3 +1,6 @@
+#[path = "project_agent_e2e/quoted_scope.rs"]
+mod quoted_scope;
+
 #[path = "support/project_agent_model.rs"]
 mod test_model;
 use test_model::*;

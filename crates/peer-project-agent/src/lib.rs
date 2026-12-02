@@ -34,6 +34,7 @@ pub mod obligation;
 pub mod profile;
 pub mod provider;
 pub mod quiet_reply;
+mod quote_scope;
 pub mod recovery;
 pub mod registry;
 pub mod reply;
