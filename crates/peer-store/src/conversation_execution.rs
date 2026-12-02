@@ -325,7 +325,7 @@ impl ConversationStore {
         cancel: Option<&AtomicBool>,
     ) -> Result<ConversationMetadataPublication, StoreError> {
         let current = records.snapshot(Vec::new());
-        let publish_error = |error: StoreError| error.log_version_change("conversation", "publish");
+        let publish_error = |error: StoreError| error.log_storage_error("conversation", "publish");
         let (index, encoded) = records
             .prepare_index(metadata, cancel)
             .map_err(publish_error)?;
@@ -834,7 +834,7 @@ impl ConversationStore {
             }
             Ok(())
         })
-        .map_err(|error| error.log_version_change("conversation", "settle"))
+        .map_err(|error| error.log_storage_error("conversation", "settle"))
     }
     pub fn stop_conversation_admission(
         &self,

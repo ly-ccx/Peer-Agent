@@ -448,7 +448,7 @@ impl EvidenceIndexStore {
             }
             Ok(())
         })
-        .map_err(|error| error.log_version_change("evidence", "find"))?;
+        .map_err(|error| error.log_storage_error("evidence", "find"))?;
         if let Some(snapshot) = &mut snapshot {
             snapshot.proofs = proofs;
         }
@@ -465,7 +465,7 @@ impl EvidenceIndexStore {
     ) -> Result<(), StoreError> {
         snapshot
             .verify_proofs(&self.file)
-            .map_err(|error| error.log_version_change("evidence", phase))
+            .map_err(|error| error.log_storage_error("evidence", phase))
     }
 
     pub fn register(
@@ -526,11 +526,11 @@ impl EvidenceIndexStore {
             );
             if snapshot
                 .current(&file)
-                .map_err(|error| error.log_version_change("evidence", "register"))?
+                .map_err(|error| error.log_storage_error("evidence", "register"))?
                 .version()
                 != snapshot.version()
             {
-                return Err(StoreError::VersionChanged.log_version_change("evidence", "register"));
+                return Err(StoreError::VersionChanged.log_storage_error("evidence", "register"));
             }
             scan?;
         }
@@ -561,7 +561,7 @@ impl EvidenceIndexStore {
         if !changes.is_empty() {
             let encoded = log::encode(&changes)?;
             log::append_to_limit(&file, &encoded, u64::MAX, cancel)
-                .map_err(|error| error.log_version_change("evidence", "append"))?;
+                .map_err(|error| error.log_storage_error("evidence", "append"))?;
         }
         Ok(saved)
     }
@@ -585,10 +585,12 @@ fn merge(mut current: Value, incoming: &Value) -> Result<Value, StoreError> {
             "toolCallId",
             "capabilityId",
             "toolName",
-            "createdAt",
         ]
         .iter()
         .any(|key| current[*key] != incoming[*key])
+            // A stream-bound key is a single dispatch. A streamless criterion
+            // can be observed again under the same synthetic tool-result key.
+            || current["streamId"].is_string() && current["createdAt"] != incoming["createdAt"]
             || ["planId", "bodyPreview"].iter().any(|key| {
                 current
                     .get(key)

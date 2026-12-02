@@ -227,7 +227,7 @@ pub(crate) fn replace_checked(
     path: &Path,
     bytes: &[u8],
     cancel: Option<&AtomicBool>,
-    check_before_publish: impl FnOnce() -> Result<(), StoreError>,
+    check_before_publish: impl FnMut() -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     check_cancel(cancel)?;
     let before = files::identity(path)?;
@@ -243,25 +243,40 @@ pub(crate) fn replacement(path: &Path) -> Result<tempfile::NamedTempFile, StoreE
 
 pub(crate) fn publish_replacement(
     path: &Path,
-    temp: tempfile::NamedTempFile,
+    mut temp: tempfile::NamedTempFile,
     before: &Option<files::FileIdentity>,
     cancel: Option<&AtomicBool>,
-    check_before_publish: impl FnOnce() -> Result<(), StoreError>,
+    mut check_before_publish: impl FnMut() -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     temp.as_file()
         .sync_all()
         .map_err(|_| StoreError::ReadFailed)?;
-    check_cancel(cancel)?;
-    if &files::identity(path)? != before {
-        return Err(StoreError::VersionChanged);
-    }
-    check_before_publish()?;
-    if before.is_none() {
-        temp.persist_noclobber(path)
-            .map_err(|_| StoreError::VersionChanged)?;
-    } else {
+    let mut sharing_retries = 0;
+    loop {
+        check_cancel(cancel)?;
+        if &files::identity(path)? != before {
+            return Err(StoreError::VersionChanged);
+        }
+        check_before_publish()?;
+        if before.is_none() {
+            temp.persist_noclobber(path)
+                .map_err(|_| StoreError::VersionChanged)?;
+            break;
+        }
         // Cooperative read-check-rename, matching the existing Store contract.
-        temp.persist(path).map_err(|_| StoreError::ReadFailed)?;
+        match temp.persist(path) {
+            Ok(_) => break,
+            Err(error)
+                if crate::lock::windows_lock_conflict(&error.error) && sharing_retries < 20 =>
+            {
+                // Windows may deny replacement while a reader holds the old file.
+                // Retry only the unpublished temp, after rechecking the sources.
+                temp = error.file;
+                sharing_retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return Err(StoreError::ReadFailed),
+        }
     }
     sync_dir(path.parent().ok_or(StoreError::InvalidInput)?)
         .map_err(|_| StoreError::CommitUncertain)

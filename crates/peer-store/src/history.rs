@@ -58,7 +58,7 @@ pub(crate) fn read_stable_snapshot<T>(
             result => return result,
         }
     }
-    read().map_err(|error| error.log_version_change("conversation", "read"))
+    read().map_err(|error| error.log_storage_error("conversation", "read"))
 }
 
 fn rows(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Vec<Value>, StoreError> {
