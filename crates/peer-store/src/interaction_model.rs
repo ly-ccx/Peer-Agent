@@ -610,6 +610,16 @@ impl InteractionReader<'_> {
             });
         };
         let start = version.size.saturating_sub(TAIL_BYTES);
+        // A bounded suffix cannot reconcile a body write ahead of its index.
+        // The background validator can settle the record count without
+        // accepting any unproven tail as a committed window.
+        if start > 0
+            && self.records.row.version.as_ref().is_some_and(|index| {
+                version.modified_ns > index.modified_ns || version.changed_ns > index.changed_ns
+            })
+        {
+            return Err(StoreError::ReadModelRebuilding);
+        }
         file.seek(SeekFrom::Start(start))
             .map_err(|_| StoreError::ReadFailed)?;
         let mut bytes = Vec::new();
@@ -1294,6 +1304,42 @@ mod tests {
                 .store()
                 .interaction_reader("workspace", "bot", project),
             Err(StoreError::HistoryCorrupt)
+        ));
+    }
+
+    #[test]
+    fn a_large_body_ahead_of_its_index_cannot_publish_a_tail() {
+        let fixture = Fixture::new();
+        let mut file = fs::File::create(fixture.dir.join("bot.jsonl")).unwrap();
+        writeln!(
+            &mut file,
+            "{}",
+            json!({"id":"old", "content":"x".repeat(TAIL_BYTES as usize)})
+        )
+        .unwrap();
+        writeln!(
+            &mut file,
+            "{}",
+            json!({"id":"indexed", "content":"last proven row"})
+        )
+        .unwrap();
+        drop(file);
+        fixture.metadata(2, 2);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.dir.join("bot.jsonl"))
+            .unwrap();
+        writeln!(
+            &mut file,
+            "{}",
+            json!({"id":"unindexed", "content":"new row"})
+        )
+        .unwrap();
+        drop(file);
+        assert!(matches!(
+            fixture.reader().window(1, None, "latest", None, None),
+            Err(StoreError::ReadModelRebuilding | StoreError::VersionChanged)
         ));
     }
 
