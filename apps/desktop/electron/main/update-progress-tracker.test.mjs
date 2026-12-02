@@ -124,6 +124,26 @@ test('resets on differential fallback and transitions immediately into verificat
   assert.equal(sample.bytesPerSecond, undefined);
 });
 
+test('a faster full download still replaces the differential attempt before or during verification', () => {
+  for (const previousBytes of [500_000, 1_000_000]) {
+    const transfer = fixture(100_000_000);
+    transfer.advance(25);
+    transfer.observe(previousBytes, 1_000_000, 100_000);
+    assert.equal(transfer.tracker.progress.downloadStage, previousBytes === 1_000_000 ? 'verifying' : 'downloading');
+
+    transfer.advance(60);
+    transfer.observe(2_000_000, 100_000_000, 2_000_000);
+    const [time, sample] = transfer.events.at(-1);
+    assert.equal(time, 60);
+    assert.equal(sample.isFallbackFull, true);
+    assert.equal(sample.downloadStage, 'downloading');
+    assert.equal(sample.percent, 2);
+    assert.equal(sample.transferredBytes, 2_000_000);
+    assert.equal(sample.totalBytes, 100_000_000);
+    assert.equal(sample.bytesPerSecond, 2_000_000);
+  }
+});
+
 test('missing transfer total exposes downloaded bytes without using the estimate as a denominator', () => {
   const transfer = fixture(100 * MB);
   transfer.advance(100);

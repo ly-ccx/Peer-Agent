@@ -75,7 +75,9 @@ export function createUpdateProgressTracker(packageSizeBytes, publish, {
     const previous = progress;
     const reportedBytes = nonnegative(sample?.transferred);
     const total = nonnegative(sample?.total) || undefined;
-    const fallback = observedTotal > 0 && total > observedTotal * 1.15 && reportedBytes < previous.transferredBytes;
+    // Each SDK transfer attempt has a fixed total. A fast full download may already
+    // have moved more bytes by the time it reports its first sample.
+    const fallback = reportedBytes !== undefined && observedTotal > 0 && total > observedTotal * 1.15;
     if (!fallback && (previous.downloadStage === 'verifying'
         || (previous.isFallbackFull && total < observedTotal / 1.15))) return;
     if (total !== undefined) observedTotal = total;
