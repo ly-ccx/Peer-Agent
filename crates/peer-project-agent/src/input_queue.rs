@@ -20,6 +20,8 @@ use std::{
     time::Duration,
 };
 
+mod projection;
+
 const MAX_QUEUE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 200_000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);

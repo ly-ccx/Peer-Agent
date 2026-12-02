@@ -1,0 +1,165 @@
+//! Public Bot projection of canonical message records. Private turn data
+//! remains in the process reader, including for legacy inline traces.
+use crate::directory::{is_visible_bot_message, message_kind};
+use crate::profile::BotProfile;
+use peer_store::InteractionRecord;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs, io::BufReader, path::Path};
+
+pub(crate) fn empty_source_version(root: &Path, profile: &BotProfile, query: &str) -> String {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let identity = json!([
+        root,
+        profile.workspace_id,
+        profile.agent_conversation_id,
+        query
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string()))
+}
+
+pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRecord {
+    let kind = message_kind(&row);
+    let turn = (kind == "agent_turn").then(|| {
+        let mut turn = json!({
+            "id": row["id"], "kind": "agent_turn", "turnId": row["turnId"],
+            "turnKind": row["turnKind"], "createdAt": row["createdAt"],
+            "replyTo": row["replyTo"], "displayContract": row["displayContract"],
+            "traceRef": row["traceRef"], "publicUpdates": row["publicUpdates"],
+            "meta": {
+                "workId": row["meta"]["workId"],
+                "diagnosticTiming": { "startedAt": row["meta"]["diagnosticTiming"]["startedAt"] }
+            }
+        });
+        hydrate_public_turn(home, workspace, &mut turn);
+        turn
+    });
+    let summary = kind != "agent_activity";
+    let card_fact = card_fact(&row);
+    let visible = is_visible_bot_message(&row).then(|| {
+        let mut row = row;
+        if let Some(object) = row.as_object_mut() {
+            object.remove("rounds");
+        }
+        if let Some(attachments) = row.get_mut("attachments").and_then(Value::as_array_mut) {
+            for attachment in attachments {
+                if let Some(fields) = attachment.as_object_mut() {
+                    fields.remove("dataUrl");
+                }
+            }
+        }
+        fragment_body(&mut row);
+        row
+    });
+    InteractionRecord {
+        visible,
+        turn,
+        card_fact,
+        summary,
+    }
+}
+
+fn card_fact(row: &Value) -> Option<Value> {
+    let kind = message_kind(row);
+    let card = matches!(
+        row["card"].as_str(),
+        Some("agent_stopped" | "agent_unavailable")
+    );
+    let conversation_boundary = matches!(kind, "agent_reply" | "user_input")
+        || kind.is_empty() && matches!(row["role"].as_str(), Some("user" | "assistant"));
+    if !card && !conversation_boundary && kind != "agent_turn" && row["answerTo"].is_null() {
+        return None;
+    }
+    let fields = row.as_object()?;
+    let mut projection = serde_json::Map::new();
+    for key in [
+        "id",
+        "kind",
+        "type",
+        "messageKind",
+        "role",
+        "turnId",
+        "answerTo",
+        "inputId",
+        "question",
+        "card",
+        "createdAt",
+        "at",
+        "replyTo",
+        "userInputs",
+        "displayContract",
+        "_compaction",
+        "compaction",
+    ] {
+        if let Some(value) = fields.get(key) {
+            projection.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Some(meta) = fields.get("meta").and_then(Value::as_object) {
+        projection.insert(
+            "meta".into(),
+            Value::Object(
+                [
+                    "workId",
+                    "intentBindings",
+                    "intentScopes",
+                    "diagnosticTiming",
+                ]
+                .into_iter()
+                .filter_map(|key| Some((key.to_owned(), meta.get(key)?.clone())))
+                .collect(),
+            ),
+        );
+    }
+    if card || row["question"].is_object() {
+        for key in ["content", "text"] {
+            if let Some(value) = fields.get(key) {
+                projection.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    Some(Value::Object(projection))
+}
+
+fn fragment_body(row: &mut Value) {
+    const FRAGMENT_BYTES: usize = 32 * 1024;
+    for key in ["content", "text"] {
+        if let Some(text) = row[key].as_str().filter(|text| text.len() > FRAGMENT_BYTES) {
+            let mut next = FRAGMENT_BYTES;
+            while !text.is_char_boundary(next) {
+                next -= 1;
+            }
+            let bytes = text.len();
+            row[key] = Value::String(text[..next].to_owned());
+            row["contentFragment"] = json!({
+                "messageId": row["id"], "nextByte": next, "byteLength": bytes,
+            });
+        }
+    }
+}
+
+fn hydrate_public_turn(home: &Path, workspace_id: &str, turn: &mut Value) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PublicTrace {
+        public_updates: Option<Vec<Value>>,
+    }
+    if !turn["publicUpdates"].is_null() {
+        return;
+    }
+    let trace_id = turn["traceRef"]
+        .as_str()
+        .or_else(|| turn["turnId"].as_str())
+        .or_else(|| turn["id"].as_str());
+    let Some(path) = trace_id.and_then(|id| crate::runner::turn_trace_path(home, workspace_id, id))
+    else {
+        return;
+    };
+    if let Ok(file) = fs::File::open(path)
+        && let Ok(trace) = serde_json::from_reader::<_, PublicTrace>(BufReader::new(file))
+        && let Some(updates) = trace.public_updates
+    {
+        turn["publicUpdates"] = Value::Array(updates);
+    }
+}

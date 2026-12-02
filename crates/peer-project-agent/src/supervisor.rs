@@ -5,8 +5,8 @@
 //! Matches `packages/runtime-node/src/project-agent/session-supervisor.mjs` (ADR 80, 85, 88, 91, 103, 116).
 
 use crate::{
-    BotListSession, BotProfileStore, INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_INSPECT_TOOL,
-    InteractiveContentBridge, ObjectiveStore, ProjectError, ProjectInbox,
+    BotListSession, BotProfile, BotProfileStore, INTERACTIVE_INSPECT_CAPABILITY,
+    INTERACTIVE_INSPECT_TOOL, InteractiveContentBridge, ObjectiveStore, ProjectError, ProjectInbox,
     WorkSessionInteractiveContext, WorkSessionInteractiveProvider,
     acceptance::{
         AcceptanceDecision, AcceptanceFacts, HostAuthorityFacts, compute_verification_verdict,
@@ -49,11 +49,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -1072,6 +1072,23 @@ impl SessionSupervisor {
         }
         if let Some(cache) = parent_anchors {
             let map = cache.entry(parent_conv_id.to_owned()).or_insert_with(|| {
+                let workspace = origin["workspaceId"].as_str().unwrap_or("");
+                if self
+                    .profiles
+                    .read(workspace)
+                    .filter(BotProfile::is_active)
+                    .is_some_and(|profile| {
+                        profile.agent_conversation_id.as_deref() == Some(parent_conv_id)
+                    })
+                    && let Ok(reader) = self.conversations.interaction_reader(
+                        workspace,
+                        parent_conv_id,
+                        crate::bot_interactions::project,
+                    )
+                    && let Ok(anchors) = reader.anchor_texts()
+                {
+                    return anchors;
+                }
                 crate::read_full_conversation_messages(&self.conversations, parent_conv_id)
                     .ok()
                     .map(|msgs| {
@@ -1330,7 +1347,7 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        if let Ok(plan) = self.read_plan(&summary.plan_id) {
+        if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
             started_at = plan["sessionExecution"]["startedAt"]
                 .as_str()
                 .map(str::to_owned);
@@ -1749,6 +1766,101 @@ impl SessionSupervisor {
             .collect()
     }
 
+    /// The projection cache is stamped by the catalog and plan directory.
+    /// Canonical writes publish both by replacement. Direct command lookups
+    /// continue through the supervisor's existing fresh reads.
+    pub(crate) fn projected_delegated_summaries(&self) -> Arc<Vec<WorkSessionSummary>> {
+        type CatalogEntry = (
+            PathBuf,
+            Arc<Mutex<Option<(String, Arc<Vec<WorkSessionSummary>>)>>>,
+        );
+        static CACHE: OnceLock<Mutex<VecDeque<CatalogEntry>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(Mutex::default);
+        let slot = {
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = entries
+                .iter()
+                .position(|(p, _)| p == &self.goal_plans_dir)
+                .and_then(|index| entries.remove(index))
+                .unwrap_or_else(|| (self.goal_plans_dir.clone(), Arc::new(Mutex::new(None))));
+            let slot = Arc::clone(&entry.1);
+            entries.push_front(entry);
+            entries.truncate(4);
+            slot
+        };
+        let stamp = || {
+            let directory = fs::symlink_metadata(&self.goal_plans_dir).ok()?;
+            let index = fs::symlink_metadata(self.index_file()).ok()?;
+            if !directory.is_dir() || !index.is_file() {
+                return None;
+            }
+            Some(format!(
+                "{}:{}",
+                peer_store::file_stat_token(&directory),
+                peer_store::file_stat_token(&index)
+            ))
+        };
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let before = stamp();
+        if let Some((version, summaries)) = slot.as_ref()
+            && before.as_ref() == Some(version)
+        {
+            return Arc::clone(summaries);
+        }
+        let summaries = Arc::new(self.all_delegated_summaries());
+        if let Some(before) = before.filter(|v| stamp().as_ref() == Some(v))
+            && summaries.len() <= 4096
+        {
+            *slot = Some((before, Arc::clone(&summaries)));
+        }
+        summaries
+    }
+
+    fn read_projection_plan(&self, plan_id: &str) -> Result<Arc<Value>, ProjectError> {
+        type PlanEntry = (PathBuf, String, u64, Arc<Value>);
+        static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(Mutex::default);
+        let path = self.plan_file(plan_id);
+        let meta = fs::symlink_metadata(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
+        let prepare = || self.read_plan(plan_id).map(Arc::new);
+        if !meta.is_file() || meta.len() > LARGE_PLAN_THRESHOLD {
+            return prepare();
+        }
+        let stamp = peer_store::file_stat_token(&meta);
+        {
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = entries
+                .iter()
+                .position(|(p, v, _, _)| p == &path && v == &stamp)
+            {
+                let entry = entries.remove(index).expect("cached plan position");
+                let value = Arc::clone(&entry.3);
+                entries.push_front(entry);
+                return Ok(value);
+            }
+        }
+        let value = prepare()?;
+        if fs::symlink_metadata(&path)
+            .ok()
+            .is_some_and(|after| peer_store::file_stat_token(&after) == stamp)
+        {
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|(p, _, _, _)| p != &path);
+            entries.push_front((path, stamp, meta.len(), Arc::clone(&value)));
+            let mut bytes = 0u64;
+            let keep = entries
+                .iter()
+                .take(2048)
+                .take_while(|(_, _, size, _)| {
+                    bytes += size;
+                    bytes <= 12 * 1024 * 1024
+                })
+                .count();
+            entries.truncate(keep);
+        }
+        Ok(value)
+    }
+
     pub fn list_workspace_plans(&self, workspace_id: &str) -> Vec<Value> {
         self.list_sessions(workspace_id)
             .into_iter()
@@ -1758,15 +1870,16 @@ impl SessionSupervisor {
 
     pub(crate) fn list_delegated_plans(
         &self,
+        all: &[WorkSessionSummary],
         workspace_id: Option<&str>,
-    ) -> Vec<(WorkSessionSummary, Value)> {
+    ) -> Vec<(WorkSessionSummary, Arc<Value>)> {
         let mut items = Vec::new();
-        for summary in self.all_delegated_summaries() {
+        for summary in all {
             if workspace_id.is_some_and(|ws| summary.workspace_id != ws) {
                 continue;
             }
-            if let Ok(plan) = self.read_plan(&summary.plan_id) {
-                items.push((summary, plan));
+            if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
+                items.push((summary.clone(), plan));
             }
         }
         items.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
@@ -1781,16 +1894,23 @@ impl SessionSupervisor {
             .unwrap_or_default()
     }
 
-    pub(crate) fn conversation_created_at(&self, conversation_id: &str) -> String {
-        if conversation_id.trim().is_empty() {
-            return String::new();
-        }
+    pub(crate) fn indexed_child_messages(
+        &self,
+        index: Option<&peer_store::ConversationIndexSnapshot>,
+        id: &str,
+    ) -> Vec<Value> {
+        let Some(index) = index else {
+            return Vec::new();
+        };
         self.conversations
-            .read_metadata(conversation_id)
+            .read_indexed_full_messages(index, id)
             .ok()
-            .and_then(|snap| snap.metadata)
-            .and_then(|m| m["createdAt"].as_str().map(str::to_owned))
+            .flatten()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn conversation_index(&self) -> Option<Arc<peer_store::ConversationIndexSnapshot>> {
+        self.conversations.read_index_snapshot().ok()
     }
 
     pub(crate) fn list_retained_unknowns(&self, plan: &Value) -> Vec<Value> {
@@ -1920,7 +2040,7 @@ impl SessionSupervisor {
     }
 
     pub fn list_bot_sessions(&self, workspace_id: &str) -> Vec<BotListSession> {
-        let all_summaries = self.all_delegated_summaries();
+        let all_summaries = self.projected_delegated_summaries();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
         let mut items: Vec<BotListSession> = all_summaries

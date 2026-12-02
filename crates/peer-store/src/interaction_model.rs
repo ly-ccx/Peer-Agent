@@ -1,0 +1,1318 @@
+//! Disposable, source-fenced Bot interaction projection. Canonical history
+//! and its writer/lease checks remain the authority for execution.
+use crate::{
+    ConversationStore, StoreError,
+    conversation_records::{ConversationRecords, message_id},
+    durable_jsonl as log, files,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+
+const TAIL_BYTES: u64 = 1024 * 1024;
+const WINDOW_BYTES: usize = 256 * 1024;
+const MODEL_SCHEMA: u32 = 4;
+type ProjectRecord = fn(&Path, &str, Value) -> InteractionRecord;
+
+#[derive(Default)]
+pub struct InteractionRecord {
+    pub visible: Option<Value>,
+    pub turn: Option<Value>,
+    pub card_fact: Option<Value>,
+    pub summary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InteractionChange {
+    Window,
+    Unchanged,
+    Refresh,
+    Delta {
+        base_source_version: String,
+        continuation: Option<String>,
+    },
+}
+
+pub struct InteractionWindow {
+    pub messages: Vec<Value>,
+    pub turns: HashMap<String, Value>,
+    pub has_more: bool,
+    pub source_version: String,
+    pub change: InteractionChange,
+}
+
+pub struct InteractionReader<'a> {
+    records: ConversationRecords<'a>,
+    model: PathBuf,
+    workspace: &'a str,
+    root: PathBuf,
+    scope: [(PathBuf, Option<files::FileIdentity>); 3],
+    #[cfg(windows)]
+    physical_sources: [Option<(u64, u64)>; 3],
+    projection_version: String,
+    scope_epoch: String,
+    version: String,
+    project: ProjectRecord,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Published {
+    schema: u32,
+    version: String,
+    projection_version: String,
+    scope_epoch: String,
+    provisional: bool,
+    revision: u64,
+    body_key: Option<(u64, u64)>,
+    bytes: u64,
+    count: u64,
+    hash: [u8; 32],
+    previous: Option<AppendBoundary>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppendBoundary {
+    version: String,
+    count: u64,
+}
+
+fn invalid(_: rusqlite::Error) -> StoreError {
+    StoreError::HistoryCorrupt
+}
+
+fn query_version(source: &str, query: &str) -> String {
+    format!("{source}.{:x}", Sha256::digest(query))
+}
+
+impl ConversationStore {
+    pub fn interaction_reader<'a>(
+        &self,
+        workspace: &'a str,
+        id: &'a str,
+        project: ProjectRecord,
+    ) -> Result<InteractionReader<'a>, StoreError> {
+        if !crate::valid_id(id, false) || !crate::valid_id(workspace, true) {
+            return Err(StoreError::InvalidInput);
+        }
+        let home = self.directory.parent().ok_or(StoreError::InvalidInput)?;
+        let root = fs::canonicalize(home).map_err(|_| StoreError::ReadFailed)?;
+        let records = match ConversationRecords::open_for_read(&self.directory, id) {
+            Ok(records) => records,
+            Err(StoreError::NotFound)
+                if files::identity(&self.directory.join(format!("{id}.jsonl")))?.is_some() =>
+            {
+                return Err(StoreError::HistoryMissing);
+            }
+            Err(error) => return Err(error),
+        };
+        let index = files::fingerprint(std::slice::from_ref(&records.row.version));
+        let source = records.snapshot(Vec::new()).source_revision;
+        let scope = serde_json::to_vec(&(MODEL_SCHEMA, &root, workspace, id))
+            .map_err(|_| StoreError::InvalidInput)?;
+        let namespace = format!("{:x}", Sha256::digest(scope));
+        let scope_path = |path: PathBuf| -> Result<_, StoreError> {
+            Ok((path.clone(), files::identity(&path)?))
+        };
+        let scope = [
+            scope_path(root.join("projects").join(workspace).join("profile.json"))?,
+            scope_path(root.join("projects/registry.json"))?,
+            scope_path(root.join("project-runtime").join(workspace).join("turns"))?,
+        ];
+        #[cfg(windows)]
+        let physical_sources = physical_sources(&records)?;
+        #[cfg(windows)]
+        let source = format!(
+            "{source}:{:?}:{:?}",
+            physical_sources[1], physical_sources[2]
+        );
+        #[cfg(windows)]
+        let index = format!("{index}:{:?}", physical_sources[0]);
+        let scopes = scope.each_ref().map(|(_, id)| id.clone());
+        let projection_version = format!(
+            "{:x}",
+            Sha256::digest(format!(
+                "{namespace}:{source}:{}",
+                files::fingerprint(&scopes[2..])
+            ))
+        );
+        let scope_epoch = files::fingerprint(&scopes);
+        let version = format!(
+            "{:x}",
+            Sha256::digest(format!("{projection_version}:{index}:{scope_epoch}"))
+        );
+        let model = root
+            .join("cache/read-models/interactions/rust-v4")
+            .join(format!("{namespace}.sqlite"));
+        Ok(InteractionReader {
+            records,
+            model,
+            workspace,
+            root,
+            scope,
+            #[cfg(windows)]
+            physical_sources,
+            projection_version,
+            scope_epoch,
+            version,
+            project,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn physical_sources(
+    records: &ConversationRecords<'_>,
+) -> Result<[Option<(u64, u64)>; 3], StoreError> {
+    let key = |path: &Path| {
+        if files::identity(path)?.is_some() {
+            crate::platform::physical_file_key(path).map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    Ok([
+        key(&records.index)?,
+        key(&records.body)?,
+        key(&records.stream)?,
+    ])
+}
+
+impl InteractionReader<'_> {
+    fn open_model(&self) -> Result<(Connection, Published), StoreError> {
+        open_model(&self.model)
+    }
+
+    fn checked_model(&self) -> Result<(Connection, Published), StoreError> {
+        match self.open_model() {
+            Ok((db, published)) if published.projection_version == self.projection_version => {
+                Ok((db, published))
+            }
+            _ => {
+                schedule(self)?;
+                Err(StoreError::ReadModelRebuilding)
+            }
+        }
+    }
+
+    pub fn source_revision(&self) -> &str {
+        &self.version
+    }
+
+    pub fn check(&self) -> Result<(), StoreError> {
+        self.records.check()?;
+        #[cfg(windows)]
+        if physical_sources(&self.records)? != self.physical_sources {
+            return Err(StoreError::VersionChanged);
+        }
+        for (path, identity) in &self.scope {
+            if files::identity(path)? != *identity {
+                return Err(StoreError::VersionChanged);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn window(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+        query: &str,
+        offered_version: Option<&str>,
+        continuation: Option<&str>,
+    ) -> Result<InteractionWindow, StoreError> {
+        let source_version = query_version(&self.version, query);
+        let refreshing = offered_version.is_some();
+        let mut window = match self.checked_model() {
+            Ok((db, published)) => {
+                if offered_version == Some(source_version.as_str()) && continuation.is_none() {
+                    self.check()?;
+                    return Ok(InteractionWindow {
+                        messages: Vec::new(),
+                        turns: HashMap::new(),
+                        has_more: false,
+                        source_version,
+                        change: InteractionChange::Unchanged,
+                    });
+                }
+                let delta = published
+                    .previous
+                    .filter(|prev| {
+                        before.is_none()
+                            && offered_version.is_some_and(|offered| {
+                                offered == query_version(&prev.version, query)
+                            })
+                    })
+                    .and_then(|prev| {
+                        let after = match continuation {
+                            Some(cursor) => {
+                                let (target, row) = cursor.rsplit_once('.')?;
+                                if target != source_version {
+                                    return None;
+                                }
+                                row.parse::<u64>().ok()?
+                            }
+                            None => prev.count,
+                        };
+                        (after >= prev.count && after <= published.count).then_some((prev, after))
+                    });
+                if let Some((prev, after)) = delta {
+                    let rows =
+                        query_rows(&db, published.count.saturating_add(1), after, limit, true)?;
+                    let (messages, last, has_more) = bounded_page(rows, limit, false)?;
+                    let turns = linked_turns(&db, &messages)?;
+                    InteractionWindow {
+                        messages,
+                        turns,
+                        has_more,
+                        source_version: source_version.clone(),
+                        change: InteractionChange::Delta {
+                            base_source_version: query_version(&prev.version, query),
+                            continuation: last
+                                .filter(|_| has_more)
+                                .map(|last| format!("{source_version}.{last}")),
+                        },
+                    }
+                } else {
+                    let before_seq = if let Some(anchor) = before {
+                        db.query_row("SELECT seq FROM visible WHERE id=?1", [anchor], |r| {
+                            r.get::<_, u64>(0)
+                        })
+                        .optional()
+                        .map_err(invalid)?
+                        .unwrap_or(published.count.saturating_add(1))
+                    } else {
+                        published.count.saturating_add(1)
+                    };
+                    let rows = query_rows(&db, before_seq, 0, limit, false)?;
+                    let (messages, _, has_more) = bounded_page(rows, limit, true)?;
+                    let turns = linked_turns(&db, &messages)?;
+                    InteractionWindow {
+                        messages,
+                        turns,
+                        has_more,
+                        source_version,
+                        change: if refreshing {
+                            InteractionChange::Refresh
+                        } else {
+                            InteractionChange::Window
+                        },
+                    }
+                }
+            }
+            Err(StoreError::ReadModelRebuilding) => {
+                let tail = self.tail()?;
+                let mut before_found = before.is_none();
+                let mut visible = Vec::new();
+                let mut turns = HashMap::new();
+                for (_, row) in tail.rows {
+                    if let Some(turn) = row.turn {
+                        turns.insert(message_id(&turn)?.to_owned(), turn);
+                    }
+                    if let Some(message) = row.visible
+                        && (before.is_none() || !before_found)
+                    {
+                        if before.is_some_and(|id| message["id"] == id) {
+                            before_found = true;
+                        } else {
+                            visible.push(message);
+                        }
+                    }
+                }
+                if !tail.complete && (!before_found || visible.is_empty()) {
+                    return Err(StoreError::ReadModelRebuilding);
+                }
+                // With a complete source, mirror the legacy behavior for an
+                // unknown anchor and give its latest window.
+                let page = visible
+                    .into_iter()
+                    .rev()
+                    .take(limit + 1)
+                    .map(|message| Ok((0, encode(&message)?)))
+                    .collect::<Result<Vec<_>, StoreError>>()?;
+                let (messages, _, has_more) = bounded_page(page, limit, true)?;
+                let mut has_more = has_more || !tail.complete;
+                if messages.is_empty() {
+                    has_more = false;
+                }
+                InteractionWindow {
+                    messages,
+                    turns,
+                    has_more,
+                    source_version,
+                    change: if refreshing {
+                        InteractionChange::Refresh
+                    } else {
+                        InteractionChange::Window
+                    },
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        if matches!(window.change, InteractionChange::Delta { .. }) && window.messages.is_empty() {
+            // Canonical additions which only change internal rows need a new
+            // version even though the public delta body is empty.
+            window.has_more = false;
+        }
+        self.check()?;
+        Ok(window)
+    }
+
+    pub fn content_fragment(&self, id: &str, offset: usize) -> Result<Option<Value>, StoreError> {
+        let (db, _) = self.checked_model()?;
+        let position: Option<u64> = db
+            .query_row("SELECT offset FROM visible WHERE id=?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(invalid)?;
+        let Some(position) = position else {
+            self.check()?;
+            return Ok(None);
+        };
+        let row = self.read_public_record(id, position)?;
+        let text = row["content"]
+            .as_str()
+            .or_else(|| row["text"].as_str())
+            .ok_or(StoreError::NotFound)?;
+        if offset > text.len() || !text.is_char_boundary(offset) {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut end = (offset + 32 * 1024).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.check()?;
+        Ok(Some(serde_json::json!({
+            "messageId":id, "byteOffset":offset, "nextByte":(end < text.len()).then_some(end),
+            "byteLength":text.len(), "text":&text[offset..end],
+        })))
+    }
+
+    /// Display-only anchor texts. A cold cache leaves historical lookup to
+    /// the caller's existing canonical compatibility path.
+    pub fn anchor_texts(&self) -> Result<HashMap<String, String>, StoreError> {
+        let (db, _) = self.checked_model()?;
+        let mut statement = db
+            .prepare("SELECT id,offset,payload FROM visible")
+            .map_err(invalid)?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(invalid)?;
+        let mut anchors = HashMap::new();
+        for row in rows {
+            let (id, offset, payload) = row.map_err(invalid)?;
+            let mut value = decode(&payload)?;
+            if !value["contentFragment"].is_null() {
+                value = self.read_public_record(&id, offset)?;
+            }
+            if let Some(text) = value["content"].as_str() {
+                anchors.insert(id, text.to_owned());
+            }
+        }
+        self.check()?;
+        Ok(anchors)
+    }
+
+    fn read_public_record(&self, id: &str, position: u64) -> Result<Value, StoreError> {
+        let (mut file, file_version) =
+            files::open(&self.records.body, u64::MAX)?.ok_or(StoreError::HistoryMissing)?;
+        if Some(file_version) != self.records.body_version {
+            return Err(StoreError::VersionChanged);
+        }
+        file.seek(SeekFrom::Start(position))
+            .map_err(|_| StoreError::ReadFailed)?;
+        let mut bytes = Vec::new();
+        BufReader::new(file)
+            .take(log::MAX_BYTES as u64 + 2)
+            .read_until(b'\n', &mut bytes)
+            .map_err(|_| StoreError::ReadFailed)?;
+        if bytes.last() != Some(&b'\n') || bytes.len() > log::MAX_BYTES + 1 {
+            return Err(StoreError::HistoryCorrupt);
+        }
+        let row = peer_protocol::decode_json_bounded(&bytes[..bytes.len() - 1], log::RECORD_LIMITS)
+            .map_err(|_| StoreError::HistoryCorrupt)?
+            .value;
+        if message_id(&row)? != id {
+            return Err(StoreError::VersionChanged);
+        }
+        self.check()?;
+        Ok(row)
+    }
+
+    pub fn latest_visible(&self) -> Result<Option<Value>, StoreError> {
+        let value = match self.checked_model() {
+            Ok((db, _)) => db
+                .query_row(
+                    "SELECT payload FROM visible ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(invalid)?
+                .map(|s| decode(&s))
+                .transpose()?,
+            Err(StoreError::ReadModelRebuilding) => {
+                let tail = self.tail()?;
+                let value = tail.rows.into_iter().rev().find_map(|(_, row)| row.visible);
+                if value.is_none() && !tail.complete {
+                    return Err(StoreError::ReadModelRebuilding);
+                }
+                value
+            }
+            Err(e) => return Err(e),
+        };
+        self.check()?;
+        Ok(value)
+    }
+
+    pub fn delivered(&self, ids: &HashSet<&str>) -> Result<HashSet<String>, StoreError> {
+        let found = match self.checked_model() {
+            Ok((db, _)) => {
+                let mut statement = db
+                    .prepare("SELECT 1 FROM deliveries WHERE id=?1")
+                    .map_err(invalid)?;
+                let mut found = HashSet::new();
+                for id in ids {
+                    if statement.exists([id]).map_err(invalid)? {
+                        found.insert((*id).to_owned());
+                    }
+                }
+                found
+            }
+            Err(StoreError::ReadModelRebuilding) => {
+                let tail = self.tail()?;
+                let found: HashSet<_> = tail
+                    .rows
+                    .into_iter()
+                    .filter_map(|(id, _)| {
+                        id.strip_prefix("input-")
+                            .filter(|id| ids.contains(id))
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                if !tail.complete && found.len() != ids.len() {
+                    return Err(StoreError::ReadModelRebuilding);
+                }
+                found
+            }
+            Err(e) => return Err(e),
+        };
+        self.check()?;
+        Ok(found)
+    }
+
+    pub fn directory_facts(&self) -> Result<(Vec<Value>, Option<Value>), StoreError> {
+        let (facts, latest) = match self.checked_model() {
+            Ok((db, _)) => {
+                let mut stmt = db
+                    .prepare("SELECT payload FROM card_facts ORDER BY seq")
+                    .map_err(invalid)?;
+                let records = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(invalid)?;
+                let rows = records
+                    .map(|raw| decode(&raw.map_err(invalid)?))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let latest = db
+                    .query_row(
+                        "SELECT payload FROM visible WHERE summary=1 ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(invalid)?
+                    .map(|raw| decode(&raw))
+                    .transpose()?;
+                (rows, latest)
+            }
+            Err(StoreError::ReadModelRebuilding) => {
+                let tail = self.tail()?;
+                let mut facts = Vec::new();
+                let mut latest = None;
+                for (_, row) in tail.rows {
+                    if let Some(fact) = row.card_fact {
+                        facts.push(fact);
+                    }
+                    if let Some(message) = row.visible.filter(|_| row.summary) {
+                        latest = Some(message);
+                    }
+                }
+                (facts, latest)
+            }
+            Err(e) => return Err(e),
+        };
+        self.check()?;
+        Ok((facts, latest))
+    }
+
+    pub fn card_facts(&self) -> Result<Vec<Value>, StoreError> {
+        let rows = match self.checked_model() {
+            Ok((db, _)) => {
+                let mut stmt = db
+                    .prepare("SELECT payload FROM card_facts ORDER BY seq")
+                    .map_err(invalid)?;
+                let records = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(invalid)?;
+                records
+                    .map(|raw| decode(&raw.map_err(invalid)?))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            Err(StoreError::ReadModelRebuilding) => {
+                // Card projection is a low-priority read. Its legacy response
+                // includes older resolved facts, so preserve them even when
+                // the disposable projection has yet to be published.
+                let mut rows = Vec::new();
+                let count = self.records.scan(None, |_, row, committed| {
+                    if let Some(fact) = row
+                        .filter(|_| committed)
+                        .and_then(|row| (self.project)(&self.root, self.workspace, row).card_fact)
+                    {
+                        rows.push(fact);
+                    }
+                    Ok(())
+                })?;
+                verify_count(&self.records, count)?;
+                rows
+            }
+            Err(e) => return Err(e),
+        };
+        self.check()?;
+        Ok(rows)
+    }
+
+    fn tail(&self) -> Result<Tail, StoreError> {
+        // A provisional boundary can precede the tail by any number of rows.
+        if self.records.marker.is_some() {
+            return Err(StoreError::ReadModelRebuilding);
+        }
+        let Some((mut file, version)) = files::open(&self.records.body, u64::MAX)? else {
+            verify_count(&self.records, 0)?;
+            return Ok(Tail {
+                complete: true,
+                rows: Vec::new(),
+            });
+        };
+        let start = version.size.saturating_sub(TAIL_BYTES);
+        file.seek(SeekFrom::Start(start))
+            .map_err(|_| StoreError::ReadFailed)?;
+        let mut bytes = Vec::new();
+        file.take(TAIL_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|_| StoreError::ReadFailed)?;
+        self.check()?;
+        if bytes.len() as u64 != version.size - start {
+            return Err(StoreError::VersionChanged);
+        }
+        if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+            return Err(StoreError::HistoryCorrupt);
+        }
+        let first = if start == 0 {
+            0
+        } else {
+            bytes
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .ok_or(StoreError::ReadModelRebuilding)?
+                + 1
+        };
+        let mut rows = Vec::new();
+        for line in bytes[first..].split(|&byte| byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let value = peer_protocol::decode_json_bounded(line, log::RECORD_LIMITS)
+                .map_err(|_| StoreError::HistoryCorrupt)?
+                .value;
+            let id = message_id(&value)?.to_owned();
+            rows.push((id, (self.project)(&self.root, self.workspace, value)));
+        }
+        if start == 0 {
+            verify_count(&self.records, rows.len() as u64)?;
+        } else if self.records.row.metadata["messageCount"]
+            .as_u64()
+            .is_some_and(|count| count <= rows.len() as u64)
+        {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok(Tail {
+            complete: start == 0,
+            rows,
+        })
+    }
+}
+
+struct Tail {
+    complete: bool,
+    rows: Vec<(String, InteractionRecord)>,
+}
+
+fn verify_count(records: &ConversationRecords<'_>, actual: u64) -> Result<(), StoreError> {
+    if records.row.metadata["messageCount"].is_number() && records.indexed_count(actual)? != actual
+    {
+        return Err(StoreError::VersionChanged);
+    }
+    if records.revision > 0 && records.body_version.is_none() {
+        return Err(StoreError::HistoryMissing);
+    }
+    Ok(())
+}
+
+fn encode(message: &Value) -> Result<String, StoreError> {
+    serde_json::to_string(message).map_err(|_| StoreError::HistoryCorrupt)
+}
+
+fn decode(raw: &str) -> Result<Value, StoreError> {
+    serde_json::from_str(raw).map_err(|_| StoreError::HistoryCorrupt)
+}
+
+fn open_model(path: &Path) -> Result<(Connection, Published), StoreError> {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Err(StoreError::NotFound);
+    }
+    let db =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(invalid)?;
+    let raw: String = db
+        .query_row("SELECT payload FROM source", [], |r| r.get(0))
+        .map_err(invalid)?;
+    let source: Published = serde_json::from_str(&raw).map_err(|_| StoreError::HistoryCorrupt)?;
+    let tables: u32 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'
+        AND name IN ('source','visible','turns','deliveries','card_facts')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(invalid)?;
+    if source.schema != MODEL_SCHEMA || tables != 5 {
+        return Err(StoreError::HistoryCorrupt);
+    }
+    Ok((db, source))
+}
+
+fn query_rows(
+    db: &Connection,
+    before: u64,
+    lower: u64,
+    limit: usize,
+    ascending: bool,
+) -> Result<Vec<(u64, String)>, StoreError> {
+    let sql = if ascending {
+        "SELECT seq,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3"
+    } else {
+        "SELECT seq,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq DESC LIMIT ?3"
+    };
+    let mut stmt = db.prepare(sql).map_err(invalid)?;
+    let rows = stmt
+        .query_map(params![before, lower, limit + 1], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(invalid)?;
+    rows.map(|r| r.map_err(invalid)).collect()
+}
+
+fn bounded_page(
+    rows: Vec<(u64, String)>,
+    limit: usize,
+    reverse: bool,
+) -> Result<(Vec<Value>, Option<u64>, bool), StoreError> {
+    let mut bytes = 0;
+    let mut more = false;
+    let mut messages = Vec::new();
+    let mut last = None;
+    for (seq, row) in rows {
+        if messages.len() == limit || bytes + row.len() > WINDOW_BYTES {
+            more = true;
+            break;
+        }
+        last = Some(seq);
+        bytes += row.len();
+        messages.push(decode(&row)?);
+    }
+    if more && messages.is_empty() {
+        return Err(StoreError::HistoryLimit);
+    }
+    if reverse {
+        messages.reverse();
+    }
+    Ok((messages, last, more))
+}
+
+fn linked_turns(db: &Connection, messages: &[Value]) -> Result<HashMap<String, Value>, StoreError> {
+    let mut turns = HashMap::new();
+    let mut stmt = db
+        .prepare("SELECT payload FROM turns WHERE id=?1")
+        .map_err(invalid)?;
+    for id in messages
+        .iter()
+        .filter_map(|message| message["turnId"].as_str())
+    {
+        if turns.contains_key(id) {
+            continue;
+        }
+        let row = stmt
+            .query_row([id], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(invalid)?;
+        if let Some(raw) = row {
+            turns.insert(id.to_owned(), decode(&raw)?);
+        }
+    }
+    Ok(turns)
+}
+
+struct BuildRequest {
+    directory: PathBuf,
+    workspace: String,
+    id: String,
+    version: String,
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    project: ProjectRecord,
+}
+
+type ActiveBuilds = Mutex<HashMap<PathBuf, (String, Arc<AtomicBool>)>>;
+type BuildFailures = Mutex<VecDeque<(PathBuf, String, StoreError)>>;
+
+fn schedule(reader: &InteractionReader<'_>) -> Result<(), StoreError> {
+    static WORKER: OnceLock<Option<mpsc::SyncSender<BuildRequest>>> = OnceLock::new();
+    static ACTIVE: OnceLock<ActiveBuilds> = OnceLock::new();
+    static FAILURES: OnceLock<BuildFailures> = OnceLock::new();
+    let failures = FAILURES.get_or_init(Mutex::default);
+    if let Some((_, _, error)) = failures
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(path, version, _)| path == &reader.model && version == &reader.version)
+    {
+        return Err(*error);
+    }
+    let active = ACTIVE.get_or_init(Mutex::default);
+    let worker = WORKER.get_or_init(|| {
+        let (send, recv) = mpsc::sync_channel::<BuildRequest>(8);
+        std::thread::Builder::new()
+            .name("peer-interaction-index".to_owned())
+            .spawn(move || {
+                while let Ok(request) = recv.recv() {
+                    let result = build(&request);
+                    if let Err(error) = result
+                        && !matches!(
+                            error,
+                            StoreError::VersionChanged
+                                | StoreError::Cancelled
+                                | StoreError::NotFound
+                        )
+                    {
+                        eprintln!("{} store=interaction phase=build", error.code());
+                    }
+                    if let Err(
+                        error @ (StoreError::HistoryCorrupt
+                        | StoreError::HistoryMissing
+                        | StoreError::StreamStateInvalid
+                        | StoreError::StreamTargetMissing
+                        | StoreError::HistoryLimit),
+                    ) = result
+                    {
+                        let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
+                        failures.retain(|(path, _, _)| path != &request.path);
+                        failures.push_front((request.path.clone(), request.version.clone(), error));
+                        failures.truncate(16);
+                    }
+                    let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+                    if active
+                        .get(&request.path)
+                        .is_some_and(|(_, cancel)| Arc::ptr_eq(cancel, &request.cancel))
+                    {
+                        active.remove(&request.path);
+                    }
+                }
+            })
+            .ok()?;
+        Some(send)
+    });
+    let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((version, cancel)) = active.get(&reader.model) {
+        if version == &reader.version {
+            return Ok(());
+        }
+        cancel.store(true, Ordering::Release);
+    }
+    if let Some(worker) = worker {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = BuildRequest {
+            directory: reader
+                .records
+                .body
+                .parent()
+                .expect("conversation directory")
+                .to_owned(),
+            workspace: reader.workspace.to_owned(),
+            id: reader.records.id.to_owned(),
+            version: reader.version.clone(),
+            path: reader.model.clone(),
+            project: reader.project,
+            cancel: Arc::clone(&cancel),
+        };
+        if worker.try_send(request).is_ok() {
+            active.insert(reader.model.clone(), (reader.version.clone(), cancel));
+        }
+    }
+    Ok(())
+}
+
+fn prefix_state(
+    reader: &InteractionReader<'_>,
+    old: &Published,
+) -> Result<Option<Sha256>, StoreError> {
+    let Some((file, before)) = files::open(&reader.records.body, u64::MAX)? else {
+        return Err(StoreError::VersionChanged);
+    };
+    let mut hash = Sha256::new();
+    let copied =
+        std::io::copy(&mut file.take(old.bytes), &mut hash).map_err(|_| StoreError::ReadFailed)?;
+    reader.check()?;
+    if Some(before) != reader.records.body_version || copied != old.bytes {
+        return Err(StoreError::VersionChanged);
+    }
+    Ok((<[u8; 32]>::from(hash.clone().finalize()) == old.hash).then_some(hash))
+}
+
+fn build(request: &BuildRequest) -> Result<(), StoreError> {
+    log::check_cancel(Some(&request.cancel))?;
+    let store = ConversationStore {
+        directory: request.directory.clone(),
+    };
+    let reader = store.interaction_reader(&request.workspace, &request.id, request.project)?;
+    if reader.version != request.version {
+        return Err(StoreError::VersionChanged);
+    }
+    let parent = reader.model.parent().ok_or(StoreError::InvalidInput)?;
+    let directory = log::directory(parent)?;
+    let candidate =
+        tempfile::NamedTempFile::new_in(&directory).map_err(|_| StoreError::ReadFailed)?;
+    #[cfg(not(windows))]
+    let body_key = reader
+        .records
+        .body_version
+        .as_ref()
+        .map(|body| (body.dev, body.ino));
+    #[cfg(windows)]
+    let body_key = reader.physical_sources[1];
+    let previous = open_model(&reader.model)
+        .ok()
+        .map(|(_, source)| source)
+        .filter(|old| {
+            !old.provisional
+                && reader.records.marker.is_none()
+                && old.body_key == body_key
+                && old.scope_epoch == reader.scope_epoch
+                && old.revision < reader.records.revision
+                && reader
+                    .records
+                    .body_version
+                    .as_ref()
+                    .is_some_and(|body| body.size > old.bytes)
+        });
+    let mut hash = Sha256::new();
+    let mut prefix = None;
+    let mut seq = 0;
+    let mut offset = 0;
+    if let Some(previous) = previous
+        && let Some(verified) = prefix_state(&reader, &previous)?
+        && fs::copy(&reader.model, candidate.path()).is_ok()
+        && open_model(candidate.path()).is_ok_and(|(_, found)| found.version == previous.version)
+    {
+        hash = verified;
+        seq = previous.count;
+        offset = previous.bytes;
+        prefix = Some(AppendBoundary {
+            version: previous.version,
+            count: seq,
+        });
+    }
+    let mut db = Connection::open(candidate.path()).map_err(invalid)?;
+    let tx = db.transaction().map_err(invalid)?;
+    if prefix.is_some() {
+        tx.execute("DELETE FROM source", []).map_err(invalid)?;
+    } else {
+        tx.execute_batch(
+            "CREATE TABLE source(payload TEXT NOT NULL);
+             CREATE TABLE visible(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+               payload TEXT NOT NULL, summary INTEGER NOT NULL, turn_id TEXT, offset INTEGER NOT NULL);
+             CREATE INDEX summary_head ON visible(seq) WHERE summary=1;
+             CREATE INDEX visible_turn ON visible(turn_id);
+             CREATE TABLE turns(id TEXT PRIMARY KEY, payload TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE deliveries(id TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE card_facts(seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+        ).map_err(invalid)?;
+    }
+    let base_count = seq;
+    let base_offset = offset;
+    let mut delta_safe = prefix.is_some();
+    {
+        let mut visible = tx
+            .prepare("INSERT INTO visible VALUES(?1,?2,?3,?4,?5,?6)")
+            .map_err(invalid)?;
+        let mut turns = tx
+            .prepare("INSERT OR REPLACE INTO turns VALUES(?1,?2)")
+            .map_err(invalid)?;
+        let mut old_turn = tx
+            .prepare("SELECT 1 FROM visible WHERE turn_id=?1 AND seq<=?2")
+            .map_err(invalid)?;
+        let mut deliveries = tx
+            .prepare("INSERT OR IGNORE INTO deliveries VALUES(?1)")
+            .map_err(invalid)?;
+        let mut cards = tx
+            .prepare("INSERT INTO card_facts VALUES(?1,?2)")
+            .map_err(invalid)?;
+        let mut project = |line: &[u8], row: Option<Value>, committed| {
+            let start = offset;
+            hash.update(line);
+            offset += line.len() as u64;
+            if row.is_some() {
+                seq += 1;
+            }
+            if seq.is_multiple_of(128) {
+                reader.check()?;
+            }
+            if let Some(row) = row.filter(|_| committed) {
+                if let Some(input) = message_id(&row)?.strip_prefix("input-") {
+                    deliveries.execute([input]).map_err(invalid)?;
+                }
+                let record = (reader.project)(&reader.root, reader.workspace, row);
+                if let Some(message) = record.visible {
+                    visible
+                        .execute(params![
+                            seq,
+                            message_id(&message)?,
+                            encode(&message)?,
+                            record.summary,
+                            message["turnId"].as_str(),
+                            start,
+                        ])
+                        .map_err(invalid)?;
+                }
+                if let Some(turn) = record.turn {
+                    let id = message_id(&turn)?;
+                    if delta_safe && old_turn.exists(params![id, base_count]).map_err(invalid)? {
+                        delta_safe = false;
+                    }
+                    turns
+                        .execute(params![id, encode(&turn)?])
+                        .map_err(invalid)?;
+                }
+                if let Some(fact) = record.card_fact {
+                    cards
+                        .execute(params![seq, encode(&fact)?])
+                        .map_err(invalid)?;
+                }
+            }
+            Ok(())
+        };
+        if let Some(_prefix) = &prefix {
+            let observed =
+                log::scan_records_from(&reader.records.body, base_offset, None, |line, row| {
+                    if let Some(record) = &row {
+                        message_id(record)?;
+                    }
+                    project(line, row, true)
+                })?;
+            if observed != reader.records.body_version {
+                return Err(StoreError::VersionChanged);
+            }
+        } else {
+            reader.records.scan(Some(&request.cancel), project)?;
+        }
+    }
+    let count = seq;
+    verify_count(&reader.records, count)?;
+    let source = Published {
+        schema: MODEL_SCHEMA,
+        version: reader.version.clone(),
+        projection_version: reader.projection_version.clone(),
+        scope_epoch: reader.scope_epoch.clone(),
+        provisional: reader.records.stream_version.is_some(),
+        revision: reader.records.revision,
+        body_key,
+        bytes: offset,
+        count,
+        hash: hash.finalize().into(),
+        previous: prefix.filter(|_| delta_safe),
+    };
+    let data = serde_json::to_string(&source).map_err(|_| StoreError::HistoryCorrupt)?;
+    tx.execute("INSERT INTO source VALUES(?1)", [data])
+        .map_err(invalid)?;
+    tx.commit().map_err(invalid)?;
+    db.close().map_err(|(_, err)| invalid(err))?;
+    candidate
+        .as_file()
+        .sync_all()
+        .map_err(|_| StoreError::ReadFailed)?;
+    reader.check()?;
+    log::check_cancel(Some(&request.cancel))?;
+    candidate
+        .persist(&reader.model)
+        .map_err(|_| StoreError::ReadFailed)?;
+    crate::platform::sync_dir(&directory).map_err(|_| StoreError::ReadFailed)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{io::Write, time::Duration};
+
+    struct Fixture {
+        home: tempfile::TempDir,
+        dir: PathBuf,
+    }
+
+    fn project(_: &Path, _: &str, row: Value) -> InteractionRecord {
+        if row["kind"] == "agent_turn" {
+            return InteractionRecord {
+                turn: Some(json!({"id": row["id"], "publicUpdates": row["publicUpdates"]})),
+                ..Default::default()
+            };
+        }
+        InteractionRecord {
+            visible: Some(row),
+            summary: true,
+            ..Default::default()
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path().join("conversations");
+            fs::create_dir(&dir).unwrap();
+            let result = Self { home, dir };
+            result.replace(&["input-1", "reply-2"], 2);
+            result
+        }
+
+        fn store(&self) -> ConversationStore {
+            ConversationStore::new(self.home.path())
+        }
+
+        fn reader(&self) -> InteractionReader<'_> {
+            self.store()
+                .interaction_reader("workspace", "bot", project)
+                .unwrap()
+        }
+
+        fn metadata(&self, count: usize, revision: usize) {
+            let mut replacement = tempfile::NamedTempFile::new_in(&self.dir).unwrap();
+            writeln!(
+                &mut replacement,
+                "{}",
+                json!({
+                    "id":"bot", "contentRevision":revision, "messageCount":count,
+                })
+            )
+            .unwrap();
+            replacement.persist(self.dir.join("index.jsonl")).unwrap();
+        }
+
+        fn replace(&self, ids: &[&str], revision: usize) {
+            let mut body = tempfile::NamedTempFile::new_in(&self.dir).unwrap();
+            for id in ids {
+                writeln!(&mut body, "{}", json!({"id":id,"content":id})).unwrap();
+            }
+            body.persist(self.dir.join("bot.jsonl")).unwrap();
+            self.metadata(ids.len(), revision);
+        }
+
+        fn append(&self, id: &str, count: usize) {
+            let mut body = fs::OpenOptions::new()
+                .append(true)
+                .open(self.dir.join("bot.jsonl"))
+                .unwrap();
+            writeln!(&mut body, "{}", json!({"id":id,"content":id})).unwrap();
+            self.metadata(count, count);
+        }
+
+        fn ready(&self, reader: &InteractionReader<'_>) {
+            for _ in 0..500 {
+                match reader.checked_model() {
+                    Ok(_) => return,
+                    Err(StoreError::ReadModelRebuilding) => {
+                        std::thread::sleep(Duration::from_millis(4))
+                    }
+                    Err(error) => panic!("read model: {error}"),
+                }
+            }
+            panic!("model failed to publish in {}", self.home.path().display());
+        }
+    }
+
+    #[test]
+    fn missing_and_corrupt_projection_recover_with_a_verified_canonical_window() {
+        let fixture = Fixture::new();
+        let reader = fixture.reader();
+        let tail = reader.window(1, None, "latest", None, None).unwrap();
+        assert_eq!(tail.messages[0]["id"], "reply-2");
+        assert!(tail.has_more);
+        fixture.ready(&reader);
+        let unchanged = reader
+            .window(1, None, "latest", Some(&tail.source_version), None)
+            .unwrap();
+        assert_eq!(unchanged.change, InteractionChange::Unchanged);
+        assert!(unchanged.messages.is_empty());
+        let before = reader
+            .window(
+                1,
+                Some("reply-2"),
+                "before",
+                Some(&tail.source_version),
+                None,
+            )
+            .unwrap();
+        assert_eq!(before.change, InteractionChange::Refresh);
+        assert_eq!(before.messages[0]["id"], "input-1");
+        let candidates = HashSet::from(["missing", "1"]);
+        assert_eq!(
+            reader.delivered(&candidates).unwrap(),
+            HashSet::from(["1".to_owned()])
+        );
+
+        let mut corrupt = tempfile::NamedTempFile::new_in(reader.model.parent().unwrap()).unwrap();
+        corrupt.write_all(b"not a sqlite database").unwrap();
+        corrupt.persist(&reader.model).unwrap();
+        assert_eq!(
+            reader
+                .window(1, None, "latest", None, None)
+                .unwrap()
+                .messages[0]["id"],
+            "reply-2"
+        );
+        fixture.ready(&reader);
+        assert!(open_model(&reader.model).is_ok());
+    }
+
+    #[test]
+    fn verified_append_continues_in_order_and_rewrites_replace_the_window() {
+        let fixture = Fixture::new();
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let base = reader.window(1, None, "latest", None, None).unwrap();
+        fixture.append("reply-3", 3);
+        fixture.append("reply-4", 4);
+        assert!(matches!(reader.check(), Err(StoreError::VersionChanged)));
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let first = reader
+            .window(1, None, "latest", Some(&base.source_version), None)
+            .unwrap();
+        let InteractionChange::Delta {
+            continuation: Some(cursor),
+            ..
+        } = &first.change
+        else {
+            panic!("expected bounded delta, got {:?}", first.change);
+        };
+        assert_eq!(first.messages[0]["id"], "reply-3");
+        let second = reader
+            .window(1, None, "latest", Some(&base.source_version), Some(cursor))
+            .unwrap();
+        assert!(matches!(
+            second.change,
+            InteractionChange::Delta {
+                continuation: None,
+                ..
+            }
+        ));
+        assert_eq!(second.messages[0]["id"], "reply-4");
+        assert!(!second.has_more);
+
+        fixture.replace(&["input-1", "reply-2", "reply-3", "reply-9"], 4);
+        let reader = fixture.reader();
+        let refresh = reader
+            .window(1, None, "latest", Some(&second.source_version), None)
+            .unwrap();
+        assert_eq!(refresh.change, InteractionChange::Refresh);
+        assert_ne!(refresh.source_version, second.source_version);
+        assert_eq!(refresh.messages[0]["id"], "reply-9");
+    }
+
+    #[test]
+    fn provisional_and_damaged_sources_never_match_an_old_window() {
+        let fixture = Fixture::new();
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let old = reader.window(2, None, "latest", None, None).unwrap();
+        let marker = fixture.dir.join("bot.stream.json");
+        fs::write(
+            &marker,
+            br#"{"version":1,"conversationId":"bot","messageId":"reply-2","patch":{}}"#,
+        )
+        .unwrap();
+        let reader = fixture.reader();
+        assert!(matches!(
+            reader.window(2, None, "latest", Some(&old.source_version), None),
+            Err(StoreError::ReadModelRebuilding)
+        ));
+        fixture.ready(&reader);
+        let refresh = reader
+            .window(2, None, "latest", Some(&old.source_version), None)
+            .unwrap();
+        assert_eq!(refresh.change, InteractionChange::Refresh);
+        assert_eq!(refresh.messages.len(), 1);
+        assert_eq!(refresh.messages[0]["id"], "input-1");
+
+        fs::remove_file(marker).unwrap();
+        fs::write(fixture.dir.join("bot.jsonl"), b"{\"id\":\"input-1\"}").unwrap();
+        assert!(matches!(
+            fixture.reader().window(2, None, "latest", None, None),
+            Err(StoreError::HistoryCorrupt)
+        ));
+        fs::write(fixture.dir.join("bot.jsonl"), b"{\"id\":\"input-1\"}\n").unwrap();
+        assert!(matches!(
+            fixture.reader().window(2, None, "latest", None, None),
+            Err(StoreError::HistoryMissing)
+        ));
+        fs::write(fixture.dir.join("index.jsonl"), b"{\"id\":").unwrap();
+        assert!(matches!(
+            fixture
+                .store()
+                .interaction_reader("workspace", "bot", project),
+            Err(StoreError::HistoryCorrupt)
+        ));
+    }
+
+    #[test]
+    fn cancelled_build_cannot_replace_the_published_snapshot() {
+        let fixture = Fixture::new();
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let bytes = fs::read(&reader.model).unwrap();
+        let request = BuildRequest {
+            directory: fixture.dir.clone(),
+            workspace: "workspace".into(),
+            id: "bot".into(),
+            version: reader.version.clone(),
+            path: reader.model.clone(),
+            cancel: Arc::new(AtomicBool::new(true)),
+            project,
+        };
+        assert!(matches!(build(&request), Err(StoreError::Cancelled)));
+        assert_eq!(fs::read(&reader.model).unwrap(), bytes);
+    }
+}

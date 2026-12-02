@@ -22,6 +22,7 @@ mod project_bot_live;
 mod project_bot_ops;
 mod project_bot_read;
 mod project_host;
+mod project_io;
 mod project_matter;
 pub mod protocol;
 pub mod server;

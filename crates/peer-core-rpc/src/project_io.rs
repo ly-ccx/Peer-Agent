@@ -1,0 +1,431 @@
+//! Bounded admission and priority for synchronous project projections.
+use crate::{
+    project, project_bot, project_bot_live, project_bot_ops, project_bot_read, project_matter,
+    protocol::RpcError, server::ServerContext,
+};
+use peer_project_agent::{BotProfileStore, is_valid_workspace_id};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
+};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
+
+type Reply = Result<Value, RpcError>;
+type Handler = fn(&ServerContext, Value) -> Reply;
+type Flight = watch::Sender<Option<Arc<Reply>>>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Lane {
+    Interactive,
+    Background,
+    Write,
+}
+
+pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)> {
+    use Lane::{Background, Interactive, Write};
+    let entry: (Lane, Handler) = match method {
+        "project.bot.get" => (Interactive, project_bot_read::handle_bot_get),
+        "project.bot.listSessions" => (Interactive, project_bot_read::handle_bot_list_sessions),
+        "project.bot.listObligationGrants" => (
+            Interactive,
+            project_bot_read::handle_bot_list_obligation_grants,
+        ),
+        "project.bot.readConversation" => {
+            let latest = params["view"] == "interactions"
+                && ["before", "processFor", "fragmentFor", "matterId"]
+                    .into_iter()
+                    .all(|field| params[field].is_null());
+            (
+                if latest { Interactive } else { Background },
+                project_bot_read::handle_bot_read_conversation,
+            )
+        }
+        "project.bot.hostStatus" => (Interactive, project_bot_live::handle_host_status),
+        "project.bot.readInputDraft" => (Interactive, project_bot_ops::handle_bot_read_input_draft),
+        "project.access.read" => (Interactive, project_bot::handle_access_read),
+        "project.objectives.list" => (Interactive, project::handle_objectives_list),
+        "project.bot.list" => (Background, project_bot_read::handle_bot_list),
+        "project.bot.listAttention" => (Background, project_bot_read::handle_bot_list_attention),
+        "project.bot.getSession" => (Background, project_bot_read::handle_bot_get_session),
+        "project.bot.listApprovals" => (Background, project_bot::handle_bot_list_approvals),
+        "project.bot.listHistory" => (Background, project_bot::handle_bot_list_history),
+        "project.bot.search" => (Background, project_bot::handle_bot_search),
+        "project.bot.diagnostics" => (Background, project_bot_ops::handle_bot_diagnostics),
+        "project.bot.readEvidence" => (Background, project_bot_ops::handle_bot_read_evidence),
+        "project.session.coordination_log" => {
+            (Background, project_bot_read::handle_coordination_log)
+        }
+        "project.profile.readAvatar" => (Background, project_bot::handle_profile_read_avatar),
+        "project.profile.readUnknownOutcomePolicy" => (
+            Background,
+            project::handle_profile_read_unknown_outcome_policy,
+        ),
+        "project.memory.policy" => (Background, project::handle_memory_policy),
+        "project.memory.governanceStatus" => (Background, project::handle_memory_governance_status),
+        "project.memory.list" => (Background, project::handle_memory_list),
+        "project.matter.list" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "list", params)
+        }),
+        "project.matter.get" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "get", params)
+        }),
+        "project.matter.export_markdown" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "export_markdown", params)
+        }),
+        "project.bot.markRead" => (Write, project_bot::handle_bot_mark_read),
+        "project.bot.submitInput" => (Write, project_bot_live::handle_submit_input),
+        "project.bot.continueHistory" => (Write, project_bot_ops::handle_bot_continue_history),
+        "project.bot.writeInputDraft" => (Write, project_bot_ops::handle_bot_write_input_draft),
+        "project.access.update" => (Write, project_bot::handle_access_update),
+        "project.profile.update" => (Write, project_bot::handle_profile_update),
+        "project.profile.setUnknownOutcomePolicy" => {
+            (Write, project::handle_profile_set_unknown_outcome_policy)
+        }
+        "project.objectives.update" => (Write, |ctx, params| {
+            project::handle_objectives_command(ctx, params, "update")
+        }),
+        "project.objectives.pause" => (Write, |ctx, params| {
+            project::handle_objectives_command(ctx, params, "pause")
+        }),
+        "project.objectives.resume" => (Write, |ctx, params| {
+            project::handle_objectives_command(ctx, params, "resume")
+        }),
+        "project.objectives.delete" => (Write, |ctx, params| {
+            project::handle_objectives_command(ctx, params, "close")
+        }),
+        "project.matter.create" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "create", params)
+        }),
+        "project.matter.update" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "update", params)
+        }),
+        "project.matter.comment" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "comment", params)
+        }),
+        "project.matter.answer_decision" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "answer_decision", params)
+        }),
+        "project.matter.reopen" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "reopen", params)
+        }),
+        "project.matter.cancel" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "cancel", params)
+        }),
+        "project.matter.claim_session" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "claim_session", params)
+        }),
+        _ => return None,
+    };
+    Some(entry)
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ReadKey {
+    method: Arc<str>,
+    params: String,
+    conversation: String,
+    scope: Vec<Option<String>>,
+}
+
+pub(crate) struct ProjectIo {
+    interactive: Arc<Semaphore>,
+    background: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    queued: [Arc<Semaphore>; 3],
+    write_keys: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    reads: Mutex<HashMap<ReadKey, Flight>>,
+}
+
+impl Default for ProjectIo {
+    fn default() -> Self {
+        Self {
+            interactive: Arc::new(Semaphore::new(3)),
+            background: Arc::new(Semaphore::new(2)),
+            writes: Arc::new(Semaphore::new(2)),
+            queued: [32, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
+            write_keys: Mutex::default(),
+            reads: Mutex::default(),
+        }
+    }
+}
+
+fn busy() -> RpcError {
+    let mut error = RpcError::internal_error("Project I/O queue is full");
+    error.data = Some(serde_json::json!({ "code": "PROJECT_IO_BUSY", "retryable": true }));
+    error
+}
+
+enum Work {
+    Done(Reply),
+    Joined(ReadKey, Value, watch::Receiver<Option<Arc<Reply>>>),
+}
+
+enum ReadAdmission<'a> {
+    Lead(FlightGuard<'a>),
+    Follow(watch::Receiver<Option<Arc<Reply>>>),
+}
+
+impl ProjectIo {
+    fn admit(&self, lane: Lane) -> Result<OwnedSemaphorePermit, RpcError> {
+        Arc::clone(&self.queued[lane as usize])
+            .try_acquire_owned()
+            .map_err(|_| busy())
+    }
+
+    pub(crate) async fn write_key(&self, params: &Value) -> OwnedMutexGuard<()> {
+        let workspace = params["workspaceId"].as_str().map(str::trim).unwrap_or("");
+        let lock = {
+            let mut keys = self.write_keys.lock().unwrap_or_else(|e| e.into_inner());
+            keys.retain(|_, key| key.strong_count() > 0);
+            let slot = keys.entry(workspace.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    async fn permit(&self, lane: Lane) -> Result<OwnedSemaphorePermit, RpcError> {
+        let slots = match lane {
+            Lane::Interactive => &self.interactive,
+            Lane::Background => &self.background,
+            Lane::Write => &self.writes,
+        };
+        Arc::clone(slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| RpcError::shutting_down())
+    }
+
+    fn read_flight(&self, key: &ReadKey) -> ReadAdmission<'_> {
+        let mut flights = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = flights.get(key) {
+            return ReadAdmission::Follow(active.subscribe());
+        }
+        let (send, _) = watch::channel(None);
+        flights.insert(key.clone(), send.clone());
+        ReadAdmission::Lead(FlightGuard {
+            pool: self,
+            key: key.clone(),
+            send,
+        })
+    }
+
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        context: Arc<ServerContext>,
+        method: Arc<str>,
+        lane: Lane,
+        params: Value,
+        handle: Handler,
+    ) -> Reply {
+        let admission = Arc::new(self.admit(lane)?);
+        let worker_admission = Arc::clone(&admission);
+        let write = if matches!(lane, Lane::Write) {
+            Some(self.write_key(&params).await)
+        } else {
+            None
+        };
+        let permit = self.permit(lane).await?;
+        let pool = Arc::clone(self);
+        let worker_context = Arc::clone(&context);
+        let worker_method = Arc::clone(&method);
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _admission = worker_admission;
+            let _write = write;
+            let Some(key) = read_key(&worker_context.config.data_home, &worker_method, &params)
+            else {
+                return Work::Done(handle(&worker_context, params));
+            };
+            let flight = match pool.read_flight(&key) {
+                ReadAdmission::Follow(recv) => return Work::Joined(key, params, recv),
+                ReadAdmission::Lead(flight) => flight,
+            };
+            let result = handle(&worker_context, params);
+            flight.send.send_replace(Some(Arc::new(result.clone())));
+            Work::Done(result)
+        })
+        .await
+        .map_err(|e| RpcError::internal_error(e.to_string()))?;
+        match work {
+            Work::Done(result) => result,
+            Work::Joined(key, params, mut receive) => {
+                if receive.borrow().is_none() {
+                    let _ = receive.changed().await;
+                }
+                let answer = receive.borrow().clone();
+                let permit = self.permit(lane).await?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _admission = admission;
+                    if let Some(answer) = answer
+                        && read_key(&context.config.data_home, &method, &params).as_ref()
+                            == Some(&key)
+                    {
+                        return answer.as_ref().clone();
+                    }
+                    handle(&context, params)
+                })
+                .await
+                .map_err(|e| RpcError::internal_error(e.to_string()))?
+            }
+        }
+    }
+}
+
+struct FlightGuard<'a> {
+    pool: &'a ProjectIo,
+    key: ReadKey,
+    send: Flight,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
+    if !matches!(
+        method.as_ref(),
+        "project.bot.get" | "project.bot.readConversation"
+    ) || method.as_ref() == "project.bot.readConversation"
+        && (params["view"] != "interactions" || !params["matterId"].is_null())
+    {
+        return None;
+    }
+    let workspace = params["workspaceId"]
+        .as_str()
+        .filter(|v| is_valid_workspace_id(v))?;
+    let profile = BotProfileStore::new(home)
+        .read(workspace)
+        .filter(|p| p.is_active())?;
+    let cid = profile.agent_conversation_id.as_deref()?;
+    if !is_valid_workspace_id(cid) {
+        return None;
+    }
+    let runtime = home.join("project-runtime").join(workspace);
+    let conversations = home.join("conversations");
+    let mut paths = vec![
+        home.join("projects/registry.json"),
+        home.join("projects").join(workspace).join("profile.json"),
+        conversations.join("index.jsonl"),
+        conversations.join(format!("{cid}.jsonl")),
+        conversations.join(format!("{cid}.stream.json")),
+        runtime.join("input-queue.jsonl"),
+        runtime.join("input-cursor.json"),
+        runtime.join("host.lease"),
+        runtime.join("turns"),
+        runtime.join("recovery.json"),
+    ];
+    if method.as_ref() == "project.bot.get" {
+        paths.extend([
+            home.join("goal-plans/index.jsonl"),
+            home.join("approvals"),
+            runtime.join("read-cursor.json"),
+            runtime.join("coordination-v2/head.json"),
+        ]);
+    }
+    Some(ReadKey {
+        method: Arc::clone(method),
+        params: params.to_string(),
+        conversation: cid.to_owned(),
+        scope: paths
+            .into_iter()
+            .map(|path| {
+                fs::symlink_metadata(path)
+                    .ok()
+                    .map(|meta| peer_store::file_stat_token(&meta))
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::{sync::oneshot, time::timeout};
+
+    #[tokio::test]
+    async fn saturated_background_reads_leave_interactive_and_write_capacity() {
+        let io = ProjectIo::default();
+        let _first = io.permit(Lane::Background).await.unwrap();
+        let _second = io.permit(Lane::Background).await.unwrap();
+        let _queued: Vec<_> = (0..32)
+            .map(|_| io.admit(Lane::Background).unwrap())
+            .collect();
+        assert!(io.admit(Lane::Background).is_err());
+        assert!(io.admit(Lane::Interactive).is_ok());
+        assert!(io.admit(Lane::Write).is_ok());
+        assert!(
+            timeout(Duration::from_millis(50), io.permit(Lane::Interactive))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_one_waiter_keeps_the_same_in_flight_result_for_another() {
+        let io = ProjectIo::default();
+        let key = ReadKey {
+            method: "project.bot.readConversation".into(),
+            params: "{}".into(),
+            conversation: "conversation".into(),
+            scope: vec![Some("scope-generation".into())],
+        };
+        let ReadAdmission::Lead(active) = io.read_flight(&key) else {
+            panic!("first caller owns the flight");
+        };
+        let ReadAdmission::Follow(cancelled) = io.read_flight(&key) else {
+            panic!("equivalent waiter joins");
+        };
+        let ReadAdmission::Follow(mut waiting) = io.read_flight(&key) else {
+            panic!("equivalent waiter joins");
+        };
+        drop(cancelled);
+        active
+            .send
+            .send_replace(Some(Arc::new(Ok(json!({"ok":true})))));
+        drop(active);
+        waiting.changed().await.unwrap();
+        assert!(waiting.borrow().as_ref().unwrap().is_ok());
+        assert!(matches!(io.read_flight(&key), ReadAdmission::Lead(_)));
+    }
+
+    #[tokio::test]
+    async fn pending_writes_follow_their_scope_without_blocking_another_scope() {
+        let io = Arc::new(ProjectIo::default());
+        let a = json!({"workspaceId":"a"});
+        let b = json!({"workspaceId":"b"});
+        let first = io.write_key(&a).await;
+        let (ready, waiting) = oneshot::channel();
+        let another = Arc::clone(&io);
+        let queued = tokio::spawn(async move {
+            let _ = ready.send(());
+            another.write_key(&a).await
+        });
+        waiting.await.unwrap();
+        let _other = timeout(Duration::from_millis(50), io.write_key(&b))
+            .await
+            .unwrap();
+        assert!(!queued.is_finished());
+        drop(first);
+        let _ordered = timeout(Duration::from_secs(1), queued)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

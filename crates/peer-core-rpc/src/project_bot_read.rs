@@ -154,6 +154,32 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         remove_delivered_pending(&mut page);
         return Ok(page);
     }
+    if let Some(fragment) = params.get("fragmentFor").filter(|v| !v.is_null()) {
+        let message = fragment
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 200);
+        let offset = params
+            .get("fragmentByteOffset")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        if params["view"] != "interactions"
+            || message.is_none()
+            || offset.is_none()
+            || !params["processFor"].is_null()
+        {
+            return Ok(json!({"ok": false, "code":"INVALID_INPUT"}));
+        }
+        return Ok(
+            match BotDirectory::new(&ctx.config.data_home).read_interaction_fragment(
+                workspace_id,
+                message.unwrap(),
+                offset.unwrap(),
+            ) {
+                Ok(fragment) => json!({"ok":true, "fragment":fragment}),
+                Err(error) => json!({"ok":false, "code":error.code}),
+            },
+        );
+    }
     let process_for = match params.get("processFor").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => {
@@ -163,7 +189,32 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             Some(s.to_owned())
         }
     };
+    let source_version = match params.get("sourceVersion").filter(|v| !v.is_null()) {
+        None => None,
+        Some(value) => {
+            let Some(version) = value.as_str().filter(|v| !v.is_empty() && v.len() <= 512) else {
+                return Ok(json!({ "ok": false, "code": "INVALID_INPUT" }));
+            };
+            Some(version.to_owned())
+        }
+    };
+    let delta_cursor = match params.get("deltaCursor").filter(|v| !v.is_null()) {
+        None => None,
+        Some(value) => {
+            let Some(cursor) = value.as_str().filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 512
+                    && source_version.is_some()
+                    && params["before"].is_null()
+            }) else {
+                return Ok(json!({ "ok": false, "code": "INVALID_INPUT" }));
+            };
+            Some(cursor.to_owned())
+        }
+    };
     let opts = ReadConversationOptions {
+        source_version,
+        delta_cursor,
         limit: params
             .get("limit")
             .and_then(Value::as_u64)

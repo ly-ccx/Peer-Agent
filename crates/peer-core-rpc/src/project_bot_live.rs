@@ -512,7 +512,7 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
 // 5. project.bot.submitInput
 // ---------------------------------------------------------------------------
 
-pub async fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)

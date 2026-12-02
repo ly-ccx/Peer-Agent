@@ -5,7 +5,7 @@ use peer_protocol::{JsonDecodeError, JsonLimits, decode_json_bounded, javascript
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -59,13 +59,38 @@ pub(crate) const RECORD_LIMITS: JsonLimits = JsonLimits {
 pub(crate) fn scan_records(
     path: &Path,
     cancel: Option<&AtomicBool>,
+    visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
+) -> Result<Option<files::FileIdentity>, StoreError> {
+    scan_records_from(path, 0, cancel, visit)
+}
+
+pub(crate) fn scan_records_from(
+    path: &Path,
+    offset: u64,
+    cancel: Option<&AtomicBool>,
     mut visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
 ) -> Result<Option<files::FileIdentity>, StoreError> {
     check_cancel(cancel)?;
-    let Some((file, before)) = files::open(path, u64::MAX)? else {
-        return Ok(None);
+    let Some((mut file, before)) = files::open(path, u64::MAX)? else {
+        return if offset == 0 {
+            Ok(None)
+        } else {
+            Err(StoreError::VersionChanged)
+        };
     };
-    let mut reader = BufReader::new(file.take(before.size));
+    if offset > before.size {
+        return Err(StoreError::VersionChanged);
+    }
+    if offset > 0 {
+        let mut ending = [0];
+        file.seek(SeekFrom::Start(offset - 1))
+            .and_then(|_| file.read_exact(&mut ending))
+            .map_err(|_| StoreError::ReadFailed)?;
+        if ending != *b"\n" {
+            return Err(StoreError::HistoryCorrupt);
+        }
+    }
+    let mut reader = BufReader::new(file.take(before.size - offset));
     let mut line = Vec::new();
     let mut read = 0;
     let scan = (|| {
@@ -108,7 +133,7 @@ pub(crate) fn scan_records(
         return Err(StoreError::VersionChanged);
     }
     scan?;
-    if read != before.size {
+    if read != before.size - offset {
         return Err(StoreError::VersionChanged);
     }
     Ok(Some(before))

@@ -4,12 +4,13 @@ use peer_protocol::{PersistedHistory, decode_json_bounded};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
 
+#[derive(Clone)]
 pub(crate) struct IndexRow {
     pub metadata: Value,
     pub version: Option<files::FileIdentity>,
@@ -36,6 +37,91 @@ pub(crate) fn find_index_row(
         version,
         digest,
     }))
+}
+
+/// A stable read of shared conversation metadata. Each row is hashed from
+/// its original bytes and the whole snapshot is fenced by the index identity.
+pub struct ConversationIndexSnapshot {
+    version: Option<files::FileIdentity>,
+    rows: HashMap<String, IndexRow>,
+}
+
+impl ConversationIndexSnapshot {
+    pub fn metadata(&self, id: &str) -> Option<&Value> {
+        self.rows.get(id).map(|row| &row.metadata)
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), StoreError> {
+        if files::identity(path)? != self.version {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok(())
+    }
+}
+
+type IndexVersion = (files::SourceRevision, Arc<ConversationIndexSnapshot>);
+type IndexSlot = Arc<Mutex<Option<IndexVersion>>>;
+type CachedIndex = (PathBuf, IndexSlot);
+
+pub(crate) fn read_index_snapshot(
+    path: &Path,
+) -> Result<Arc<ConversationIndexSnapshot>, StoreError> {
+    static CACHE: OnceLock<Mutex<VecDeque<CachedIndex>>> = OnceLock::new();
+    const MAX_CACHED_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_CACHED_ROOTS: usize = 2;
+    let cache = CACHE.get_or_init(Mutex::default);
+    let slot = {
+        let mut entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = entries
+            .iter()
+            .position(|(p, _)| p == path)
+            .and_then(|index| entries.remove(index))
+            .unwrap_or_else(|| (path.to_owned(), Arc::new(Mutex::new(None))));
+        let slot = Arc::clone(&entry.1);
+        entries.push_front(entry);
+        entries.truncate(MAX_CACHED_ROOTS);
+        slot
+    };
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let version = files::SourceRevision::read(path)?;
+    if let Some((_, data)) = slot.as_ref().filter(|(cached, _)| cached == &version) {
+        return Ok(Arc::clone(data));
+    }
+    let mut rows = HashMap::new();
+    let identity = log::scan_records(path, None, |bytes, row| {
+        if let Some(metadata) = row {
+            let id = message_id(&metadata)?.to_owned();
+            if rows.insert(id, (metadata, digest(bytes))).is_some() {
+                return Err(StoreError::HistoryCorrupt);
+            }
+        }
+        Ok(())
+    })?;
+    if files::SourceRevision::read(path)? != version {
+        return Err(StoreError::VersionChanged);
+    }
+    let snapshot = Arc::new(ConversationIndexSnapshot {
+        version: identity.clone(),
+        rows: rows
+            .into_iter()
+            .map(|(id, (metadata, digest))| {
+                (
+                    id,
+                    IndexRow {
+                        metadata,
+                        digest,
+                        version: identity.clone(),
+                    },
+                )
+            })
+            .collect(),
+    });
+    if version.size() <= MAX_CACHED_BYTES {
+        *slot = Some((version, Arc::clone(&snapshot)));
+    }
+    Ok(snapshot)
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -124,9 +210,26 @@ impl<'a> ConversationRecords<'a> {
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, StoreError> {
         let index = directory.join("index.jsonl");
+        let row = find_index_row(&index, id, cancel)?.ok_or(StoreError::NotFound)?;
+        Self::from_index_row(directory, id, index, row)
+    }
+
+    pub fn open_for_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
+        let index = directory.join("index.jsonl");
+        let snapshot = read_index_snapshot(&index)?;
+        snapshot.check(&index)?;
+        let row = snapshot.rows.get(id).cloned().ok_or(StoreError::NotFound)?;
+        Self::from_index_row(directory, id, index, row)
+    }
+
+    fn from_index_row(
+        directory: &Path,
+        id: &'a str,
+        index: PathBuf,
+        row: IndexRow,
+    ) -> Result<Self, StoreError> {
         let body = directory.join(format!("{id}.jsonl"));
         let stream = directory.join(format!("{id}.stream.json"));
-        let row = find_index_row(&index, id, cancel)?.ok_or(StoreError::NotFound)?;
         let revision = if row.metadata["contentRevision"].is_null() {
             0
         } else {
