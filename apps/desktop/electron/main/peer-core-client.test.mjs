@@ -398,11 +398,18 @@ test('daemon upgrade hands a workspace lease from native rc.48 to the current bi
   timeout: 20_000,
 }, async (t) => {
   const home = makeTempDataHome();
+  const children = [];
+  const spawnOwnedFixture = (binary, args, options) => {
+    const child = spawn(binary, args, options);
+    children.push(child);
+    return child;
+  };
   const oldCore = upgradeClient(home.dir, {
     binaryPath: process.env.PEER_CORE_RC48_BINARY_PATH,
     expectedServerVersion: olderVersion,
+    spawnImpl: spawnOwnedFixture,
   });
-  const newCore = upgradeClient(home.dir);
+  const newCore = upgradeClient(home.dir, { spawnImpl: spawnOwnedFixture });
   try {
     const workspace = path.join(home.dir, 'workspace');
     mkdirSync(workspace);
@@ -428,6 +435,13 @@ test('daemon upgrade hands a workspace lease from native rc.48 to the current bi
   } finally {
     await oldCore.dispose({ shutdownDaemon: true });
     await newCore.dispose({ shutdownDaemon: true });
+    for (const child of children) {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+      const exited = once(child, 'exit');
+      child.ref();
+      child.kill('SIGKILL');
+      await exited;
+    }
     home.cleanup();
   }
 });

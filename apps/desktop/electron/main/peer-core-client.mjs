@@ -759,13 +759,14 @@ export function createPeerCoreClient(options = {}) {
 
     try {
       const versionMatches = expectedServerVersion === null || descriptor.serverVersion === expectedServerVersion;
+      const initializeTimeoutMs = versionMatches ? daemonReadyTimeoutMs : daemonConnectTimeoutMs;
       const initResult = await sendRequestOnChannel(daemonChannel, 'core.initialize', {
         protocolVersion: PEER_CORE_PROTOCOL_VERSION,
         client: clientInfo,
         externalCapabilities: versionMatches ? externalCapabilities : [],
         authToken: descriptor.authToken,
       }, {
-        timeoutMs: expectedServerVersion === null ? requestTimeoutMs : daemonConnectTimeoutMs,
+        timeoutMs: expectedServerVersion === null ? requestTimeoutMs : initializeTimeoutMs,
       });
       if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
         throw new Error('peer_core_disposed_during_startup');
