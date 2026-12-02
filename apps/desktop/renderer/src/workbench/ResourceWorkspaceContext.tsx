@@ -5,7 +5,6 @@ import { interactionLayers } from '../app/components/interactionLayers';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { BotDocumentReference, EvidenceDelivery, ResourceEditDraftInfo } from '@peer-agent/protocol';
 import { normalizeDeliveryBinding } from './deliveryBindingState';
-import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
 import { MAIN_MIN_WIDTH, WORKBENCH_MIN_WIDTH, useWorkbench } from './WorkbenchContext';
 import { WorkbenchPanel } from '../app/components/deferredPanels';
@@ -53,31 +52,20 @@ export const useResourceWorkspace = () => useContext(Context);
 export function useBotResourceOwner(
   workspaceId: string | null,
   onOwner: (owner: BotResourceOwner | null) => void,
-  conversationHint?: string,
+  conversationId?: string,
+  path?: string,
 ) {
-  useLayoutEffect(() => {
-    onOwner(workspaceId ? { workspaceId, conversationId: null, path: null } : null);
-  }, [workspaceId, onOwner, conversationHint]);
-  useEffect(() => {
-    if (!workspaceId) return undefined;
-    let disposed = false;
-    const refresh = () => {
-      void clientApi.projectAgentGet({ workspaceId }).then(result => {
-        if (disposed || !result.ok) return;
-        const conversationId = result.profile?.agentConversationId ?? result.item?.profile.agentConversationId;
-        if (!conversationId || !result.path) return;
-        onOwner({ workspaceId, conversationId, path: result.path });
-      }).catch(() => {});
-    };
-    refresh();
-    const offChanged = clientApi.onProjectAgentChanged?.(event => {
-      if (event.workspaceIds?.includes(workspaceId)) refresh();
-    });
-    return () => {
-      disposed = true;
-      offChanged?.();
-    };
-  }, [workspaceId, onOwner, conversationHint]);
+  const last = useRef<{ consumer: typeof onOwner; owner: BotResourceOwner | null } | null>(null);
+  const publish = useCallback((id: string | null, conversation?: string, workspacePath?: string) => {
+    const owner = id ? { workspaceId: id, conversationId: workspacePath ? conversation ?? null : null, path: workspacePath ?? null } : null;
+    const previous = last.current?.owner;
+    if (last.current?.consumer === onOwner && previous?.workspaceId === owner?.workspaceId
+      && previous?.conversationId === owner?.conversationId && previous?.path === owner?.path) return;
+    last.current = { consumer: onOwner, owner };
+    onOwner(owner);
+  }, [onOwner]);
+  useLayoutEffect(() => { publish(workspaceId, conversationId, path); }, [workspaceId, conversationId, path, publish]);
+  return publish;
 }
 
 export function BotResourceLayout({ owner, active, isZh, children }: {
@@ -122,7 +110,9 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   }, [exitLayout, workbench.open, owner?.conversationId, ready, active, presence.cancelExit]);
   const { setOpen } = workbench;
   // A regular Bot switch restores metadata, not an open settings/resource surface.
-  useLayoutEffect(() => { setOpen(false); }, [owner?.workspaceId, owner?.conversationId, setOpen]);
+  useLayoutEffect(() => {
+    if (workbench.open) setOpen(false);
+  }, [owner?.workspaceId, owner?.conversationId, setOpen]);
   useLayoutEffect(() => {
     const element = layoutElement;
     if (!element) return;

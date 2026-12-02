@@ -91,7 +91,7 @@
 }
 .bot-work-panel-scrim[data-motion-open="true"] { opacity: 1; pointer-events: auto; }
 @starting-style {
-  .bot-work-panel[data-motion-open="true"] { opacity: 0; transform: translate3d(18px, 0, 0) scale(0.985); }
+  .bot-work-panel[data-motion-open="true"]:not([data-warm-entry]) { opacity: 0; transform: translate3d(18px, 0, 0) scale(0.985); }
   .bot-work-panel-scrim[data-motion-open="true"] { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {

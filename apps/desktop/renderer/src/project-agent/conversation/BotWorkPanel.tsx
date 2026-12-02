@@ -20,6 +20,7 @@ import { BOT_WORK_PANEL_MIN_WIDTH, workPanelActivity, workPanelCards, workPanelD
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import { useBotWorkPanelData } from '../state/useBotWorkPanelData';
 import { useBotWorkPanelObjectives } from '../state/useBotWorkPanelObjectives';
+import { useBotSwitchSlot } from '../state/useBotSwitchView';
 import { useBotWorkPanelGitStatus } from '../state/useBotWorkPanelGitStatus';
 import { BotWorkGitSection } from './BotWorkGitSection';
 import { BotWorkSessionRow } from './BotWorkSessionRow';
@@ -54,6 +55,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
   readonly obligationGrants: readonly ObligationGrantView[];
   readonly children: ReactNode;
 }) {
+  const switchSlot = useBotSwitchSlot(workspaceId);
   const id = useId();
   const layout = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -78,13 +80,28 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     if (anchor.focus && document.activeElement === document.body) target.focus({ preventScroll: true });
   }, [matters.value]);
   const panel = useRef<HTMLElement>(null);
+  const warmEntry = useRef(Boolean(switchSlot?.read('matter')?.value));
+  useLayoutEffect(() => {
+    if (!warmEntry.current) return;
+    let settled: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      settled = requestAnimationFrame(() => {
+        warmEntry.current = false;
+        panel.current?.removeAttribute('data-warm-entry');
+      });
+    });
+    return () => { cancelAnimationFrame(frame); if (settled !== undefined) cancelAnimationFrame(settled); };
+  }, []);
   const scrim = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const explicitFocus = useRef(false);
-  const [wide, setWide] = useState(false);
+  const [wide, setWide] = useState(() => {
+    const geometry = switchSlot?.read('layout')?.value;
+    return Boolean(geometry && typeof window !== 'undefined' && geometry.windowWidth === window.innerWidth && geometry.wide);
+  });
   const [choices, setChoices] = useState<{ wide?: boolean; compact?: boolean }>({});
-  const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(null);
+  const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(() => wide ? 'wide' : null);
   const open = choices[wide ? 'wide' : 'compact'] ?? wide;
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
@@ -103,13 +120,17 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
       // A wide visit ends the compact visit, even if a resource later shrinks the body again.
       if (canMakeRoom) setChoices(current => current.compact ? { ...current, compact: false } : current);
       if (!canMakeRoom && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+      const geometry = switchSlot?.read('layout')?.value;
+      if (switchSlot && (geometry?.windowWidth !== window.innerWidth || geometry.wide !== canMakeRoom)) {
+        switchSlot.begin('layout').commit({ windowWidth: window.innerWidth, wide: canMakeRoom });
+      }
       setWide(canMakeRoom);
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(stage);
     return () => observer.disconnect();
-  }, [choices.compact]);
+  }, [choices.compact, switchSlot]);
   useLayoutEffect(() => {
     if (open && explicitFocus.current) { explicitFocus.current = false; closeButton.current?.focus({ preventScroll: true }); }
   }, [open]);
@@ -133,7 +154,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
   const references = activity?.resourceReferences;
   const workRevision = JSON.stringify([recovering, Boolean(activity), [...workIndex.byId.values()]
     .map(session => [session.sessionId, session.status]).sort(([a], [b]) => a!.localeCompare(b!))]);
-  const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open, workRevision);
+  const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open, workRevision, switchSlot);
   const materials = useMemo(() => workPanelMaterialSections(workPanelMaterials(workspaceId, workIndex, data.items, messages,
     { resourceReferences: references })), [workspaceId, workIndex, data.items, messages, references]);
   const cards = useMemo(() => workPanelCards(messages), [messages]);
@@ -153,7 +174,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
       else { explicitFocus.current = true; setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true })); }
     }}><PeerIcon name="listPanel" size={14} />{needsYou ? <span className="bot-work-panel-notice" aria-hidden="true" /> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
-      data-motion-open={open} data-work-panel-wide={wide} hidden={!open && !paintedMode}
+      data-motion-open={open} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }

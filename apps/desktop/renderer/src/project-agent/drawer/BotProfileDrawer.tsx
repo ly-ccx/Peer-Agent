@@ -12,6 +12,8 @@ import type { ResourceConversation } from '../../workbench/resourceConversationS
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { watchVisualMotion } from '../../app/state/visualMotion';
+import { botSwitchViewCache } from '../state/botSwitchViewCache';
+import { readBotDetails } from '../state/botDetails';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from './EvidenceView';
 import { PeerIcon } from '../../ui/icons';
@@ -123,8 +125,8 @@ export function BotProfileDrawer({
   const visible = memory.open && (!embedded || workspace.detailsVisible);
   const motionEnabled = useMotionAllowed();
   const [width, setWidth] = useState(() => (typeof window === 'undefined' ? 1200 : window.innerWidth));
-  const [path, setPath] = useState('');
-  const [pathExists, setPathExists] = useState<boolean | undefined>(undefined);
+  const [path, setPath] = useState(modelControls.path ?? '');
+  const [pathExists, setPathExists] = useState(modelControls.pathExists);
   const [rebinding, setRebinding] = useState(false);
   const [rebindFeedback, setRebindFeedback] = useState<{ readonly kind: 'error' | 'success'; readonly message: string } | null>(null);
   const [memories, setMemories] = useState<readonly DrawerMemoryItem[]>([]);
@@ -242,40 +244,27 @@ export function BotProfileDrawer({
   useEffect(() => {
     setRebindFeedback(null);
     setRebinding(false);
-    setPathExists(undefined);
-  }, [workspaceId]);
-
-  const loadDetails = useCallback(async (isCancelled: () => boolean = () => false) => {
-    const got = await clientApi.projectAgentGet({ workspaceId });
-    if (isCancelled()) return;
-    if (got?.ok && typeof got.path === 'string') {
-      setPath(got.path);
-      setPathExists(typeof got.pathExists === 'boolean' ? got.pathExists : undefined);
-    } else {
-      setPath('');
-      setPathExists(undefined);
-    }
-    const memoriesResult = await clientApi.projectMemoryList({ workspaceId });
-    if (isCancelled()) return;
-    setMemories(readMemoryItems(memoriesResult?.items));
   }, [workspaceId]);
 
   useEffect(() => {
+    setPath(modelControls.path ?? '');
+    setPathExists(modelControls.pathExists);
+  }, [modelControls.path, modelControls.pathExists]);
+
+  useEffect(() => {
+    if (!memory.open) return;
     let cancelled = false;
-    void loadDetails(() => cancelled);
-    return () => {
-      cancelled = true;
+    const refreshMemories = () => {
+      void clientApi.projectMemoryList({ workspaceId }).then(result => {
+        if (!cancelled) setMemories(readMemoryItems(result?.items));
+      }).catch(() => {});
     };
-  }, [loadDetails, memory.open]);
-
-  useEffect(() => {
-    if (!memory.open) return undefined;
-    return clientApi.onProjectAgentChanged((event) => {
-      if (event.workspaceIds?.includes(workspaceId)) {
-        void loadDetails();
-      }
+    refreshMemories();
+    const off = clientApi.onProjectAgentChanged(event => {
+      if (event.workspaceIds?.includes(workspaceId)) refreshMemories();
     });
-  }, [loadDetails, memory.open, workspaceId]);
+    return () => { cancelled = true; off?.(); };
+  }, [memory.open, workspaceId]);
 
   const handleRebindFolder = async () => {
     if (rebinding) return;
@@ -292,6 +281,10 @@ export function BotProfileDrawer({
             : 'projectAgent.drawer.rebindError.failed';
         setRebindFeedback({ kind: 'error', message: i18n.t(key) });
         return;
+      }
+      if (!result.unchanged) {
+        readBotDetails.invalidate(workspaceId);
+        botSwitchViewCache.get(workspaceId)?.bindPath(result.path);
       }
       if (typeof result.path === 'string') setPath(result.path);
       setPathExists(result.pathExists ?? true);

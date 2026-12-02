@@ -51,9 +51,9 @@ export function useBotCapabilities(
   profile: BotProfile | null,
   onProfile: (profile: BotProfile) => void,
 ): BotCapabilitiesState {
-  const [rawSkills, setRawSkills] = useState<readonly SkillSummary[]>([]);
-  const [rawMcps, setRawMcps] = useState<readonly LocalMcpServerView[]>([]);
-  const [rawBuiltins, setRawBuiltins] = useState<readonly CapabilityManifest[]>([]);
+  const [catalog, setCatalog] = useState<{ workspaceId: string; path: string; skills: readonly SkillSummary[];
+    mcps: readonly LocalMcpServerView[]; builtins: readonly CapabilityManifest[] }>();
+  const scoped = catalog?.workspaceId === workspaceId && catalog?.path === workspacePath ? catalog : undefined;
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -62,14 +62,11 @@ export function useBotCapabilities(
   policyRef.current = profile?.capabilityPolicy;
 
   const refresh = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     if (!workspaceId) {
-      setRawSkills([]);
-      setRawMcps([]);
-      setRawBuiltins([]);
       setLoading(false);
       return;
     }
-    const seq = ++requestSeqRef.current;
     setLoading(true);
     try {
       const [skillsRes, mcpsRes, capsRes] = await Promise.all([
@@ -78,9 +75,8 @@ export function useBotCapabilities(
         clientApi.listCapabilities().catch(() => [] as CapabilityManifest[]),
       ]);
       if (seq !== requestSeqRef.current) return;
-      setRawSkills(Array.isArray(skillsRes) ? skillsRes : []);
-      setRawMcps(Array.isArray(mcpsRes) ? mcpsRes : []);
-      setRawBuiltins(Array.isArray(capsRes) ? capsRes : []);
+      setCatalog({ workspaceId, path: workspacePath, skills: Array.isArray(skillsRes) ? skillsRes : [],
+        mcps: Array.isArray(mcpsRes) ? mcpsRes : [], builtins: Array.isArray(capsRes) ? capsRes : [] });
       setError('');
     } finally {
       if (seq === requestSeqRef.current) {
@@ -103,9 +99,9 @@ export function useBotCapabilities(
   }, [workspaceId, refresh]);
 
   const policy = profile?.capabilityPolicy ?? null;
-  const skills = useMemo(() => mergeBotSkills(rawSkills, policy), [rawSkills, policy]);
-  const mcps = useMemo(() => mergeBotMcps(rawMcps, policy), [rawMcps, policy]);
-  const builtins = useMemo(() => summarizeBuiltinCapabilities(rawBuiltins), [rawBuiltins]);
+  const skills = useMemo(() => mergeBotSkills(scoped?.skills ?? [], policy), [scoped?.skills, policy]);
+  const mcps = useMemo(() => mergeBotMcps(scoped?.mcps ?? [], policy), [scoped?.mcps, policy]);
+  const builtins = useMemo(() => summarizeBuiltinCapabilities(scoped?.builtins ?? []), [scoped?.builtins]);
 
   const mountedSkillCount = useMemo(
     () => skills.filter((item) => item.effectiveEnabled).length,

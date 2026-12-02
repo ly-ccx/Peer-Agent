@@ -6,6 +6,7 @@ import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import type { BotGitBranches, BotGitErrorCode, BotGitMutation, BotGitOverview, BotGitRepository } from '@peer-agent/protocol';
 import { refreshBotGit } from '../state/botGitRefresh';
+import { useBotSwitchSlot } from '../state/useBotSwitchView';
 import { gitBranchLabel, gitChangeLabel } from './BotWorkGitSection';
 import '../styles/bot-branch-pill.css';
 
@@ -25,7 +26,9 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
   readonly workspaceId: string;
   readonly i18n: I18nRuntime;
 }) {
-  const [overview, setOverview] = useState<Overview>();
+  const slot = useBotSwitchSlot(workspaceId);
+  const [overview, setOverview] = useState<Overview | undefined>(() => slot?.read('git')?.value);
+  const [verified, setVerified] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [open, setOpen] = useState(false);
   const [repoKey, setRepoKey] = useState<string>();
@@ -38,11 +41,16 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
 
   useEffect(() => {
     let disposed = false;
+    const ticket = slot?.begin('git');
+    setVerified(false);
     void clientApi.projectAgentGitOverview({ workspaceId }).then(result => {
-      if (!disposed && result.ok) setOverview(result);
-    }).catch(() => {});
+      if (result.ok) {
+        ticket?.commit(result);
+        if (!disposed) { setOverview(result); setVerified(true); }
+      } else ticket?.fail(result.code);
+    }).catch(() => ticket?.fail());
     return () => { disposed = true; };
-  }, [workspaceId, refresh]);
+  }, [workspaceId, refresh, slot]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -85,6 +93,7 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
     onClose: () => setOpen(false), onEnter: () => panel.current?.querySelector('input')?.focus({ preventScroll: true }) });
 
   async function mutate(action: () => Promise<BotGitMutation>) {
+    if (!verified) return unavailable;
     if (running.current) return { ok: false, code: 'repository_busy' } as const;
     running.current = true;
     setBusy(true);
@@ -135,7 +144,7 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
         </button>
       )}</div> : null}
       <BranchActions key={activeRepo.repoKey} repo={activeRepo} workspaceId={workspaceId} i18n={i18n}
-        busy={busy} refresh={refresh} mutate={mutate} />
+        busy={busy || !verified} refresh={refresh} mutate={mutate} />
     </div>, document.body) : null}
   </>;
 });

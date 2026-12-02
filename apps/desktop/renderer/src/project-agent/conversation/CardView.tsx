@@ -20,6 +20,7 @@ import type { BotWorkIndex } from '../state/botWorkState';
  * 所有动作通过应用服务，由宿主校验状态与项目归属。
  */
 export function CardView({
+  actionsReady = true,
   workspaceId,
   cards,
   i18n,
@@ -27,6 +28,7 @@ export function CardView({
   onOpenWork,
   onDone,
 }: {
+  readonly actionsReady?: boolean;
   readonly workspaceId: string;
   readonly cards: readonly BotChatCard[];
   readonly i18n: I18nRuntime;
@@ -39,7 +41,7 @@ export function CardView({
   return (
     <div className="bot-cards">
       {presence.visible.map((card) => (
-        <CardItem key={card.cardId} workspaceId={workspaceId} card={card} i18n={i18n}
+        <CardItem actionsReady={actionsReady} key={card.cardId} workspaceId={workspaceId} card={card} i18n={i18n}
           workIndex={workIndex} onOpenWork={onOpenWork} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
       ))}
     </div>
@@ -57,6 +59,7 @@ export function CardDiagnostics({ cards, i18n }: { readonly cards: readonly BotC
 }
 
 function CardItem({
+  actionsReady,
   workspaceId,
   card: sourceCard,
   i18n,
@@ -65,6 +68,7 @@ function CardItem({
   onDone,
   onClosed,
 }: {
+  readonly actionsReady: boolean;
   readonly workspaceId: string;
   readonly card: BotChatCard;
   readonly i18n: I18nRuntime;
@@ -158,9 +162,9 @@ function CardItem({
               key={`${action.id}-${index}`}
               type="button"
               data-primary={planApproval && action.id === 'approve' ? 'true' : undefined}
-              disabled={busy || waitingForFacts || resolved}
+              disabled={!actionsReady || busy || waitingForFacts || resolved}
               onClick={() => {
-                if (sending.current || waitingForFacts || resolved) return;
+                if (!actionsReady || sending.current || waitingForFacts || resolved) return;
                 if (question && action.channel === 'project-agent:submit-input') dismissal.captureFocus();
                 sending.current = true;
                 setBusy(true); setError('');

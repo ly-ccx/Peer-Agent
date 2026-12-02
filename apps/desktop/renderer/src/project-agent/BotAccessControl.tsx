@@ -20,7 +20,7 @@ export const BotAccessControl = memo(function BotAccessControl({ workspaceId, i1
         description: accessLevelTitle(level, isZh), icon: <PeerIcon name={ACCESS_ICONS[level]} size={20} strokeWidth={1.75} />,
         tone: level === 'full_local' ? 'danger' : undefined }))}
       placeholder={i18n.t('projectAgent.access.loading')}
-      disabled={access.loading || access.busy || !access.view?.policy}
+      disabled={access.loading || access.error || access.busy || !access.view?.policy}
       ariaLabel={i18n.t('projectAgent.access.label')} title={i18n.t('projectAgent.access.scope')} menuPlacement="up"
       onChange={level => {
         if (!isLocalAccessLevel(level)) return;
