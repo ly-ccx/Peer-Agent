@@ -160,8 +160,8 @@ export function BotListShell({
   const [errorCode, setErrorCode] = useState('');
   const [inspect, setInspect] = useState<BotInspect | null>(null);
   const [taskContext, setTaskContext] = useState<TaskConversationContext | null>(null);
-  const [taskRequest, setTaskRequest] = useState<(TaskConversationRequest & { readonly workspaceId: string }) | null>(null);
-  const [citeRequest, setCiteRequest] = useState<(CiteTaskRequest & { readonly workspaceId: string }) | null>(null);
+  const [taskRequest, setTaskRequest] = useState<(TaskConversationRequest & { readonly viewIdentity: string }) | null>(null);
+  const [citeRequest, setCiteRequest] = useState<(CiteTaskRequest & { readonly viewIdentity: string }) | null>(null);
   const [nav, setNav] = useState<NavigationState>(() => initialNavigationState(list.openedId));
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const inspectorOpen = inspectorTab !== null;
@@ -176,8 +176,9 @@ export function BotListShell({
   const openBotAttention = useCallback((workspaceId: string) => { setAttention({ workspaceId }); }, []);
   const attentionRequestRef = useRef(0);
   const handledNotificationRef = useRef<number | null>(null);
-  const [attentionFocus, setAttentionFocus] = useState<{ workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null } | null>(null);
-  const focusTarget = resolveBotMessageFocus(notificationFocus, attentionFocus);
+  const [attentionFocus, setAttentionFocus] = useState<{
+    workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null; viewIdentity?: string;
+  } | null>(null);
   const [meHistoryOpen, setMeHistoryOpen] = useState(false);
   const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'overview', sessionId: null });
   const drawerEntered = useRef(false);
@@ -187,6 +188,10 @@ export function BotListShell({
   const opened = list.catalog.find((item) => item.workspaceId === list.openedId) ?? null;
   const { slot: switchView, generation: switchGeneration } = useSelectedBotSwitchView(opened?.workspaceId ?? null, opened?.profile.agentConversationId);
   const switchKey = switchView?.readingIdentity();
+  const requestedFocus = resolveBotMessageFocus(notificationFocus, attentionFocus);
+  // A scope reset starts a fresh view without replaying navigation from its old generation.
+  const focusTarget = requestedFocus === attentionFocus && attentionFocus?.viewIdentity && attentionFocus.viewIdentity !== switchKey
+    ? null : requestedFocus;
   const warmThread = useMemo(() => Boolean(switchView?.read('timeline')?.value), [switchView, switchGeneration]);
   const work = useBotWorkSessions(switchView, switchGeneration, activePage === 'chat');
   const modelControls = useBotModels(opened?.workspaceId ?? null, opened?.profile ?? null, list.updateProfile, switchView, switchGeneration);
@@ -565,18 +570,18 @@ export function BotListShell({
   };
 
   const handleCiteToBot = useCallback((ref: InputDraftTaskRef, prefillText?: string) => {
-    if (!opened) return;
+    if (!opened || !switchKey) return;
     setCiteRequest((current) => ({
-      workspaceId: opened.workspaceId,
+      viewIdentity: switchKey,
       ref,
       prefillText,
       id: (current?.id ?? 0) + 1,
     }));
     openBotView(opened.workspaceId);
-  }, [opened, openBotView]);
+  }, [opened, openBotView, switchKey]);
 
   const handleBackToBotFromTask = useCallback((focusMessageId?: string) => {
-    if (!opened) return;
+    if (!opened || !switchKey) return;
     openBotView(opened.workspaceId);
     if (focusMessageId) {
       setAttentionFocus({
@@ -584,18 +589,19 @@ export function BotListShell({
         messageId: focusMessageId,
         requestId: --attentionRequestRef.current,
         notificationRequestId: notificationFocus?.requestId ?? null,
+        viewIdentity: switchKey,
       });
     }
-  }, [opened, openBotView, notificationFocus?.requestId]);
+  }, [opened, openBotView, notificationFocus?.requestId, switchKey]);
 
   const openTaskConversation = useCallback((request: Omit<TaskConversationRequest, 'id'>) => {
-    if (!opened) return;
+    if (!opened || !switchKey) return;
     revealPrimary?.();
     setInspect(null);
     setDrawerMemory(current => closeDrawer(current));
     openBotView(opened.workspaceId);
-    setTaskRequest(current => ({ ...request, workspaceId: opened.workspaceId, id: (current?.id ?? 0) + 1 }));
-  }, [opened, openBotView, revealPrimary]);
+    setTaskRequest(current => ({ ...request, viewIdentity: switchKey, id: (current?.id ?? 0) + 1 }));
+  }, [opened, openBotView, revealPrimary, switchKey]);
 
   const sidebarExpandButton = nav.sidebarCollapsed || resources?.navigationCollapsed ? (
     <button
@@ -971,8 +977,8 @@ export function BotListShell({
                   }}
                   contextSessionId={activeTaskSessionId}
                   onTaskContext={setTaskContext}
-                  taskRequest={taskRequest?.workspaceId === opened.workspaceId ? taskRequest : null}
-                  citeRequest={citeRequest?.workspaceId === opened.workspaceId ? citeRequest : null}
+                  taskRequest={taskRequest?.viewIdentity === switchKey ? taskRequest : null}
+                  citeRequest={citeRequest?.viewIdentity === switchKey ? citeRequest : null}
                   activeTasks={openedActive.items}
                   historyTotal={openedHistoryTotal}
                   replyDetailsId={inspect?.replyId ?? null}
@@ -1163,7 +1169,8 @@ export function BotListShell({
           if (item.messageId) {
             openBotView(item.workspaceId);
             setAttentionFocus({ workspaceId: item.workspaceId, messageId: item.messageId,
-              requestId: --attentionRequestRef.current, notificationRequestId: notificationFocus?.requestId ?? null });
+              requestId: --attentionRequestRef.current, notificationRequestId: notificationFocus?.requestId ?? null,
+              viewIdentity: item.workspaceId === opened?.workspaceId ? switchKey : undefined });
           } else if (item.sessionId) {
             setAttentionFocus(null);
             openTaskView(item.workspaceId, item.sessionId);
