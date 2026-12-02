@@ -43,6 +43,8 @@ export type MatterRun = {
   hostStatus?: string;
   executionMode?: string;
   git?: MatterGit | null;
+  deliveryBinding?: import('./delegation.ts').WorkSessionDeliveryBinding;
+  liveIsolationLost?: boolean;
   briefRevision?: number | null;
 };
 export type MatterActivity = {

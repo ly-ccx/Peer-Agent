@@ -265,6 +265,7 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
   if (isVerificationFailed(session)) return i18n.t('projectAgent.chat.work.verificationFailed');
   if (isAwaitingBotReport(session)) return i18n.t('projectAgent.chat.work.awaitingReport');
+  if (session.status === 'blocked') return i18n.t('projectAgent.lineage.blocked');
   if (['stopping','awaiting_outcome'].includes(session.status)) return i18n.t(`projectAgent.chat.sessionState.${session.status}` as 'projectAgent.chat.sessionState.stopping' | 'projectAgent.chat.sessionState.awaiting_outcome');
   if (session.coordination?.action === 'handoff' && session.coordination.phase === 'stopping') return i18n.t('projectAgent.task.coordination.handoff');
   if (session.resourceBlocker?.kind === 'protection') return i18n.t(session.resourceBlocker.code === 'execution_outcome_unknown'

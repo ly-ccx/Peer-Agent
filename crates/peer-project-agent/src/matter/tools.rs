@@ -44,8 +44,20 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "dispatch_matter_run",
-            "Dispatch work for the current Matter via the host. Supply run with executionMode (write, read_only_review, read_only_research) and instruction. A follow-up also supplies sessionId and expectedEpoch. Concurrent review requires reviewCommit.",
-            json!({"matterId":text,"revision":revision,"run":object}),
+            "Dispatch work for the current Matter via the host. For a blocked isolation binding, retry with its sessionId and expectedEpoch and supply the corrected targetRepo or baseRef. Concurrent review requires reviewCommit.",
+            json!({"matterId":text,"revision":revision,"run":{
+                "type":"object","additionalProperties":false,"required":["executionMode","instruction"],
+                "properties":{
+                    "executionMode":{"type":"string","enum":["write","read_only_review","read_only_research"]},
+                    "instruction":text,
+                    "requiredCapabilities":{"type":"array","items":text,"maxItems":24},
+                    "sessionId":text,"expectedEpoch":{"type":"integer","minimum":0},
+                    "reviewCommit":text,
+                    "isolation":{"type":"string","enum":["auto","none","worktree"],"default":"auto"},
+                    "targetRepo":{"type":"string","description":"Host-authorized checkout key from the candidate list."},
+                    "baseRef":{"type":"string","description":"Locally available named Git ref for a write run. Defaults to the selected checkout HEAD."}
+                }
+            }}),
             &["matterId", "revision", "run"],
         ),
         (

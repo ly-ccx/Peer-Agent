@@ -1,0 +1,295 @@
+//! Durable preparation, activation and recovery of delegated Git bindings.
+
+use super::*;
+
+impl SessionSupervisor {
+    pub(super) fn workspace_binding_current(&self, workspace_id: &str, workspace: &Path) -> bool {
+        // Native ports normally carry the registration's path. A lower-level
+        // caller may run without a registry, but a known scope cannot change roots.
+        crate::ProjectRegistry::new(&self.data_home)
+            .diagnostic_snapshot()
+            .is_ok_and(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.workspace_id == workspace_id)
+                    .is_none_or(|entry| {
+                        workspace.canonicalize().as_deref().ok()
+                            == Some(Path::new(&entry.real_path))
+                    })
+            })
+    }
+
+    pub(super) fn check_execution_isolation(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        let binding = &plan["deliveryBinding"];
+        if binding["isolationDiagnostic"].is_object() {
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
+        if matches!(
+            plan["status"].as_str(),
+            Some("cancelled" | "awaiting_approval" | "failed")
+        ) {
+            return Err(ProjectError::code("session_state_changed"));
+        }
+        let is_worktree = binding["executionIsolation"] == "worktree";
+        let target_current = plan["originWorkspacePath"]
+            .as_str()
+            .is_some_and(|workspace| {
+                let workspace = Path::new(workspace);
+                let scope = plan["delegationOrigin"]["workspaceId"]
+                    .as_str()
+                    .unwrap_or_default();
+                self.workspace_binding_current(scope, workspace)
+                    && worktree::verify_target(workspace, binding)
+            });
+        let target_required = binding["repoKey"].is_string()
+            || (binding["requestedIsolation"] == "auto"
+                && plan["delegationOrigin"]["readOnly"] != true
+                && plan["delegationOrigin"]["workerConversationId"].is_null());
+        let reason = if target_required && !target_current {
+            Some("target_not_authorized")
+        } else if is_worktree
+            && (!worktree::verify_binding(binding)
+                || plan["targetWorkspacePath"] != binding["worktreePath"])
+        {
+            Some("worktree_identity_mismatch")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            worktree::block_binding(&mut plan["deliveryBinding"], "verify", reason);
+            self.publish_isolation_result(plan)?;
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_plan_approval(&self, plan: &Value) -> Result<(), ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        let Some(approval_id) = origin["planApprovalId"].as_str() else {
+            return Ok(());
+        };
+        let plan_id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
+        self.approvals.open(
+            &HostApproval {
+                approval_id,
+                workspace_id: origin["workspaceId"].as_str(),
+                conversation_id: origin["sessionId"].as_str().unwrap_or_default(),
+                stream_id: origin["executionGeneration"].as_str().unwrap_or_default(),
+                plan_id: Some(plan_id),
+                session_id: origin["sessionId"].as_str(),
+                capability_id: "goal.plan",
+                args_digest: &digest,
+                policy_revision: "1",
+                created_at: plan["updatedAt"].as_str().unwrap_or_default(),
+                deadline_at: None,
+            },
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn publish_isolation_result(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        let at = now_iso();
+        plan["updatedAt"] = json!(at);
+        plan["version"] = json!(plan["version"].as_u64().unwrap_or(1).saturating_add(1));
+        plan["targetWorkspacePath"] = plan["deliveryBinding"]["executionRoot"].clone();
+        let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
+        if diagnostic.is_object() {
+            let reason = diagnostic["reasonCode"].clone();
+            plan["status"] = json!("paused");
+            plan["delegationOrigin"]["phase"] = json!("blocked");
+            plan["runner"]["status"] = json!("blocked");
+            plan["runner"]["blockedReason"] = reason;
+            if let Some(task) = plan["tasks"]
+                .as_array_mut()
+                .and_then(|tasks| tasks.first_mut())
+                && task["status"] == "pending"
+            {
+                task["status"] = json!("blocked");
+                plan["progress"]["blocked"] = json!(1);
+            }
+        } else {
+            let approval = plan["workflowKind"] == "plan_approval"
+                && plan["approval"]["decision"] != "approved";
+            if approval && plan["delegationOrigin"]["planApprovalId"].is_null() {
+                plan["delegationOrigin"]["planApprovalId"] = json!(format!(
+                    "plan:{}",
+                    plan["planId"].as_str().unwrap_or_default()
+                ));
+            }
+            plan["status"] = json!(if approval {
+                "awaiting_approval"
+            } else {
+                "accepted"
+            });
+            plan["delegationOrigin"]["phase"] =
+                json!(if plan["delegationOrigin"]["parentDispatch"].is_object() {
+                    "coordination_dispatch_pending"
+                } else if approval {
+                    "awaiting_approval"
+                } else {
+                    "queued"
+                });
+            plan["runner"]["blockedReason"] = Value::Null;
+            plan["runner"]["status"] = json!("idle");
+            if let Some(task) = plan["tasks"]
+                .as_array_mut()
+                .and_then(|tasks| tasks.first_mut())
+                && task["status"] == "blocked"
+            {
+                task["status"] = json!("pending");
+                plan["progress"]["blocked"] = json!(0);
+            }
+        }
+        self.write_plan(plan)?;
+        if plan["status"] == "awaiting_approval" {
+            self.open_plan_approval(plan)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn retry_isolation_locked(
+        &self,
+        plan: &mut Value,
+        workspace: &Path,
+        target_repo: Option<&str>,
+        base_ref: Option<&str>,
+        matter: Option<crate::matter::RunBinding>,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        if origin["phase"] != "blocked"
+            || origin["supersededBy"].is_string()
+            || origin["matterId"].as_str()
+                != matter.as_ref().map(|binding| binding.matter_id.as_str())
+            || plan["originWorkspacePath"]
+                .as_str()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .zip(workspace.canonicalize().ok())
+                .is_none_or(|(old, current)| old != current)
+        {
+            return Err(ProjectError::code("isolation_retry_scope_changed"));
+        }
+        let workspace_id = origin["workspaceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let plan_id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+            .to_owned();
+        if !self.workspace_binding_current(&workspace_id, workspace) {
+            return Err(ProjectError::code("isolation_retry_scope_changed"));
+        }
+        let prior = &plan["deliveryBinding"];
+        if prior["requestedIsolation"].is_null()
+            && prior["priorWorktreePath"].is_string()
+            && target_repo.is_none()
+            && base_ref.is_none()
+        {
+            let mut restored = prior.clone();
+            restored["worktreePath"] = prior["priorWorktreePath"].clone();
+            if worktree::verify_binding(&restored) {
+                restored["executionIsolation"] = json!("worktree");
+                restored["executionRoot"] = restored["worktreePath"].clone();
+                if let Some(fields) = restored.as_object_mut() {
+                    fields.remove("isolationDiagnostic");
+                    fields.remove("priorWorktreePath");
+                }
+                plan["deliveryBinding"] = restored;
+                if let Some(binding) = &matter {
+                    binding.apply(&mut plan["delegationOrigin"]);
+                }
+                self.publish_isolation_result(plan)?;
+            }
+            return Ok(self.summarize(plan));
+        }
+        let requested = prior["requestedIsolation"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("isolation_binding_missing"))?;
+        if prior["taskBranch"].is_string() {
+            if target_repo.is_some_and(|key| prior["repoKey"] != key)
+                || base_ref.is_some_and(|reference| prior["baseRef"] != reference)
+            {
+                worktree::block_binding(
+                    &mut plan["deliveryBinding"],
+                    "verify",
+                    "isolation_binding_frozen",
+                );
+                if let Some(binding) = &matter {
+                    binding.apply(&mut plan["delegationOrigin"]);
+                }
+                self.publish_isolation_result(plan)?;
+                return Ok(self.summarize(plan));
+            }
+        } else {
+            let target_repo = target_repo
+                .or_else(|| prior["repoKey"].as_str())
+                .or_else(|| prior["isolationDiagnostic"]["repoInput"].as_str());
+            let base_ref = base_ref
+                .or_else(|| prior["pendingBaseRef"].as_str())
+                .or_else(|| prior["baseRef"].as_str());
+            let base = matter
+                .as_ref()
+                .and_then(|binding| binding.review_commit.as_deref())
+                .map_or(Baseline::Named(base_ref), Baseline::Frozen);
+            let admission = if plan["delegationOrigin"]["readOnly"] == true {
+                "none"
+            } else {
+                requested
+            };
+            let mut binding = self.worktrees.bind(
+                &plan_id,
+                workspace,
+                plan["title"].as_str().unwrap_or("task"),
+                admission,
+                target_repo,
+                base,
+            );
+            binding["requestedIsolation"] = json!(requested);
+            plan["deliveryBinding"] = binding;
+        }
+        if let Some(binding) = &matter {
+            binding.apply(&mut plan["delegationOrigin"]);
+        }
+        self.write_plan(plan)?;
+        if plan["deliveryBinding"]["taskBranch"].is_string() {
+            let reuse_only = plan["delegationOrigin"]["workerConversationId"].is_string();
+            let binding = &mut plan["deliveryBinding"];
+            if worktree::verify_target(workspace, binding) {
+                self.worktrees.prepare_bound(&plan_id, binding, reuse_only);
+            } else {
+                worktree::block_binding(binding, "verify", "target_not_authorized");
+            }
+        }
+        self.publish_isolation_result(plan)?;
+        self.finish_parent_dispatch(plan)?;
+        let all_plans = self.list_workspace_plans(&workspace_id);
+        let _ = self.scheduler.reconcile(&workspace_id, &all_plans);
+        Ok(self.summarize(plan))
+    }
+
+    pub(crate) fn retry_matter_isolation(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        expected_epoch: u64,
+        workspace: &Path,
+        selection: (Option<&str>, Option<&str>),
+        matter: crate::matter::RunBinding,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let mut plan = self
+            .find_plan_by_session(workspace_id, session_id)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let origin = &plan["delegationOrigin"];
+        if origin["followUpEpoch"].as_u64().unwrap_or_default() != expected_epoch
+            || origin["matterBriefRevision"].as_u64() != Some(matter.brief_revision)
+        {
+            return Err(ProjectError::code("follow_up_claimed"));
+        }
+        self.retry_isolation_locked(&mut plan, workspace, selection.0, selection.1, Some(matter))
+    }
+}

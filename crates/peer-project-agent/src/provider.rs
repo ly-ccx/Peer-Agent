@@ -160,7 +160,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "spawn_session",
                 "local.delegation.spawn_session",
-                "Delegate a new task from a current user input with title, brief, kind, readOnly and successCriteria. To rerun or supersede an existing task with its original specification, supply supersedes (on user turns, any omitted fields are inherited from the superseded task; on wake turns, supply only supersedes).",
+                "Delegate a new task from a current user input with title, brief, kind, readOnly and successCriteria. To rerun or supersede an existing task with its original specification, supply supersedes (on user turns, omitted fields are inherited; on wake turns, supply only supersedes). To retry a blocked isolation binding, supply its sessionId as supersedes, with targetRepo or baseRef as needed.",
                 json!({
                     "type": "object",
                     "anyOf": [{"required": ["title", "brief", "successCriteria", "kind", "readOnly"]}, {"required": ["supersedes"]}],
@@ -191,7 +191,9 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "relatedNoticeId": {"type": "string", "description":"Delegate a helper for this Worker notice under its original user authorization. Supply at most one coordination source."},
                         "relatedRequestId": {"type": "string", "description":"Delegate a helper for this open Worker question under its original user authorization."},
                         "objectiveId": {"type": "string"},
-                        "isolation": {"type": "string", "enum": ["auto", "none", "worktree"]},
+                        "isolation": {"type": "string", "enum": ["auto", "none", "worktree"], "default": "auto"},
+                        "targetRepo": {"type":"string", "description":"Authorized checkout key from the host candidate list. Use a direct child key, or . for the workspace checkout."},
+                        "baseRef": {"type":"string", "description":"Locally available named Git ref. Defaults to the selected checkout HEAD."},
                         "successCriteria": {
                             "type": "array",
                             "minItems": 1,
@@ -2246,12 +2248,25 @@ fn spawn_from_args(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            superseded_plan
-                .as_ref()
-                .and_then(|p| p["deliveryBinding"]["executionIsolation"].as_str())
+            superseded_plan.as_ref().and_then(|p| {
+                p["deliveryBinding"]["requestedIsolation"]
+                    .as_str()
+                    .or_else(|| p["deliveryBinding"]["executionIsolation"].as_str())
+            })
         })
         .unwrap_or("auto")
         .to_owned();
+    let binding = superseded_plan
+        .as_ref()
+        .map(|plan| &plan["deliveryBinding"]);
+    let target_repo = args["targetRepo"]
+        .as_str()
+        .or_else(|| binding.and_then(|binding| binding["repoKey"].as_str()))
+        .map(str::to_owned);
+    let base_ref = args["baseRef"]
+        .as_str()
+        .or_else(|| binding.and_then(|binding| binding["baseRef"].as_str()))
+        .map(str::to_owned);
     let request = SpawnSessionRequest {
         workspace_id: state.workspace_id.clone(),
         workspace_path: state.workspace_path.clone(),
@@ -2270,6 +2285,8 @@ fn spawn_from_args(
         supersedes: superseded_id.map(str::to_owned),
         objective_id,
         isolation,
+        target_repo,
+        base_ref,
         worker_model_selection: state.worker_model_selection.clone(),
     };
     let spawned = match dispatch {
@@ -2891,6 +2908,20 @@ fn execute_project_capability(
                 "queued": spawned.phase == "queued",
                 "approvalId": spawned.approval_id,
             });
+            if let Some(binding) = supervisor
+                .find_plan_by_session(&state.workspace_id, &spawned.session_id)
+                .as_ref()
+                .and_then(crate::session_projection::session_delivery_binding)
+            {
+                result["requestedIsolation"] = binding["requestedIsolation"].clone();
+                result["effectiveIsolation"] = binding["effectiveIsolation"].clone();
+                result["deliveryBinding"] = binding;
+                if spawned.status == "blocked" {
+                    result["nextAction"] = json!(
+                        "Retry this session with supersedes and a current targetRepo candidate or a valid local baseRef after resolving the diagnostic."
+                    );
+                }
+            }
             if let Some(count) = retry_count {
                 result["autoRetryCount"] = json!(count);
                 result["maxAutoRetries"] =

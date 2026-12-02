@@ -21,7 +21,7 @@ use crate::{
         WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES, delegated_access,
         resolve_work_session_profile_with_interactive,
     },
-    worktree::{GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle},
+    worktree::{self, Baseline, GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle},
 };
 use peer_protocol::{
     HostSurface, WorkingPlanSnapshot,
@@ -61,6 +61,7 @@ mod approval_recovery;
 pub(crate) mod autonomy;
 mod coordination_erasure;
 mod followup;
+mod isolation;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod verification;
@@ -240,6 +241,9 @@ fn derive_status_fields(
     }
     if superseded && plan_status != "completed" {
         return "superseded".to_owned();
+    }
+    if phase == Some("blocked") {
+        return "blocked".to_owned();
     }
     if (phase == Some("paused") || runner_status == Some("paused")) && plan_status != "completed" {
         return "paused".to_owned();
@@ -507,6 +511,8 @@ pub struct SpawnSessionRequest {
     pub supersedes: Option<String>,
     pub objective_id: Option<String>,
     pub isolation: String,
+    pub target_repo: Option<String>,
+    pub base_ref: Option<String>,
     pub worker_model_selection: Value,
 }
 
@@ -548,6 +554,8 @@ pub struct WorkSessionSummary {
 pub struct WorkSessionReport {
     pub summary: WorkSessionSummary,
     pub task_brief: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_binding: Option<Value>,
     pub evidence_refs: Vec<String>,
     pub changed_files: Vec<String>,
     pub verdict_outcome: String,
@@ -2188,21 +2196,6 @@ impl SessionSupervisor {
         let at = now_iso();
         let snapshot = create_snapshot_if_allowed(&self.data_home, &req.workspace_id)?;
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
-        let use_worktree = !req.read_only
-            && (req.isolation == "worktree"
-                || match retry {
-                    Some((_, predecessor)) => {
-                        predecessor["deliveryBinding"]["executionIsolation"] == "worktree"
-                    }
-                    None => {
-                        req.isolation == "auto"
-                            && GoalWorktreeAdapter::is_git_repository(&req.workspace_path)
-                    }
-                });
-        let retry_title = retry.map(|(count, _)| {
-            let prefix: String = req.title.chars().take(30).collect();
-            format!("retry-{count}-{}-{prefix}", &plan_id[5..13])
-        });
         let research_root = matter
             .as_ref()
             .filter(|binding| binding.execution_mode == "read_only_research")
@@ -2217,64 +2210,80 @@ impl SessionSupervisor {
             fs::create_dir_all(path)
                 .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
         }
-        let delivery_binding = if let Some(commit) = matter
-            .as_ref()
-            .and_then(|binding| binding.review_commit.as_deref())
+        if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
+            return Err(ProjectError::code("invalid_input"));
+        }
+        if dispatch.is_none()
+            && matter.is_none()
+            && retry.is_none()
+            && fresh_followup_attachments.is_none()
+            && let Some(session) = &req.supersedes
+            && let Ok(mut predecessor) =
+                self.plan_for_bot(&req.workspace_id, &req.parent_conversation_id, session)
+            && predecessor["delegationOrigin"]["phase"] == "blocked"
         {
-            let handle =
-                self.worktrees
-                    .prepare_frozen_review(&plan_id, &req.workspace_path, commit)?;
-            json!({
-                "executionIsolation":"worktree", "targetWorkspacePath":req.workspace_path,
-                "worktreePath":handle.worktree_path, "branch":handle.branch,
-                "baselineCommit":handle.baseline_commit, "readOnlyReview":true,
-            })
-        } else if use_worktree {
-            match self.worktrees.prepare(
-                &plan_id,
+            return self.retry_isolation_locked(
+                &mut predecessor,
                 &req.workspace_path,
-                Some(retry_title.as_deref().unwrap_or(&req.title)),
-            ) {
-                Ok(handle) => {
-                    if let Some((_, predecessor)) = retry {
-                        let binding = &predecessor["deliveryBinding"];
-                        if binding["baselineCommit"] != handle.baseline_commit
-                            || binding["targetBranch"] != handle.target_branch
-                        {
-                            let _ = self.worktrees.cleanup_if_clean(&handle);
-                            return Err(ProjectError::code("retry_workspace_changed"));
-                        }
-                    }
-                    json!({
-                        "executionIsolation": "worktree",
-                        "targetWorkspacePath": req.workspace_path,
-                        "worktreePath": handle.worktree_path,
-                        "branch": handle.branch,
-                        "targetBranch": handle.target_branch,
-                        "targetBranchSource": "workspace_head",
-                        "baselineCommit": handle.baseline_commit,
-                    })
-                }
-                Err(error)
-                    if retry.is_some()
-                        || fresh_followup_attachments.is_some()
-                        || matter.is_some() =>
-                {
-                    return Err(error);
-                }
-                Err(_) => json!({
-                    "executionIsolation": "none",
-                    "targetWorkspacePath": req.workspace_path,
-                }),
+                req.target_repo.as_deref(),
+                req.base_ref.as_deref(),
+                None,
+            );
+        }
+        let delivery_binding =
+            if !self.workspace_binding_current(&req.workspace_id, &req.workspace_path) {
+                let mut binding = json!({"requestedIsolation":req.isolation});
+                worktree::block_binding(&mut binding, "discovery", "target_not_authorized");
+                binding
+            } else if let Some(commit) = matter
+                .as_ref()
+                .and_then(|binding| binding.review_commit.as_deref())
+            {
+                self.worktrees.bind(
+                    &plan_id,
+                    &req.workspace_path,
+                    &req.title,
+                    &req.isolation,
+                    req.target_repo.as_deref(),
+                    Baseline::Frozen(commit),
+                )
+            } else if req.read_only && (req.target_repo.is_some() || req.base_ref.is_some()) {
+                let mut binding = self.worktrees.bind(
+                    &plan_id,
+                    &req.workspace_path,
+                    &req.title,
+                    "none",
+                    req.target_repo.as_deref(),
+                    Baseline::Named(req.base_ref.as_deref()),
+                );
+                binding["requestedIsolation"] = json!(req.isolation);
+                binding
+            } else if req.read_only {
+                worktree::in_place_binding(
+                    &req.isolation,
+                    research_root.as_deref().unwrap_or(&req.workspace_path),
+                )
+            } else {
+                self.worktrees.bind(
+                    &plan_id,
+                    &req.workspace_path,
+                    &req.title,
+                    &req.isolation,
+                    req.target_repo.as_deref(),
+                    Baseline::Named(req.base_ref.as_deref()),
+                )
+            };
+        if let Some((_, predecessor)) = retry {
+            let prior = &predecessor["deliveryBinding"];
+            if prior["executionIsolation"] == "worktree"
+                && delivery_binding["isolationDiagnostic"]["stage"] == "prepare"
+                && (prior["baselineCommit"] != delivery_binding["baselineCommit"]
+                    || prior["targetBranch"] != delivery_binding["targetBranch"])
+            {
+                return Err(ProjectError::code("retry_workspace_changed"));
             }
-        } else if let Some(path) = &research_root {
-            json!({"executionIsolation":"none", "targetWorkspacePath":path})
-        } else {
-            json!({
-                "executionIsolation": "none",
-                "targetWorkspacePath": req.workspace_path,
-            })
-        };
+        }
+        let blocked = delivery_binding["isolationDiagnostic"].is_object();
 
         let conv = self.conversations.create_project_conversation(
             &NewProjectConversation {
@@ -2315,7 +2324,7 @@ impl SessionSupervisor {
             .map(|p| p.plan_approval_str())
             .unwrap_or("never");
         let needs_plan_approval = plan_approval_required(plan_approval_policy, req.read_only);
-        let approval_id = needs_plan_approval.then(|| format!("plan:{plan_id}"));
+        let approval_id = (needs_plan_approval && !blocked).then(|| format!("plan:{plan_id}"));
 
         let criteria: Vec<Value> = req
             .success_criteria
@@ -2341,12 +2350,16 @@ impl SessionSupervisor {
             .collect();
 
         let execution_generation = uuid::Uuid::new_v4().to_string();
-        let initial_phase = if needs_plan_approval {
+        let initial_phase = if blocked {
+            "blocked"
+        } else if needs_plan_approval {
             "awaiting_approval"
         } else {
             "queued"
         };
-        let initial_status = if needs_plan_approval {
+        let initial_status = if blocked {
+            "paused"
+        } else if needs_plan_approval {
             "awaiting_approval"
         } else {
             "accepted"
@@ -2393,7 +2406,9 @@ impl SessionSupervisor {
             binding.apply(&mut origin);
         }
         if let Some(dispatch) = dispatch.as_ref() {
-            origin["phase"] = json!("coordination_dispatch_pending");
+            if !blocked {
+                origin["phase"] = json!("coordination_dispatch_pending");
+            }
             origin["parentDispatch"] = json!(dispatch);
             origin["parentConversationId"] = json!(dispatch.binding.parent_conversation_id);
             if let Some(matter_id) = &dispatch.binding.matter_id {
@@ -2438,16 +2453,13 @@ impl SessionSupervisor {
             "planId": plan_id,
             "conversationId": session_id,
             "originWorkspacePath": req.workspace_path,
-            "targetWorkspacePath": delivery_binding["worktreePath"].as_str()
-                .map(PathBuf::from)
-                .or_else(|| research_root.clone())
-                .unwrap_or_else(|| req.workspace_path.clone()),
+            "targetWorkspacePath": delivery_binding["executionRoot"],
             "title": req.title.trim(),
             "goal": req.brief.trim(),
             "tasks": [{
                 "taskId": "task-1",
                 "title": req.title.trim(),
-                "status": "pending",
+                "status": if blocked { "blocked" } else { "pending" },
                 "evidenceRefs": [],
             }],
             "successCriteria": criteria,
@@ -2473,29 +2485,21 @@ impl SessionSupervisor {
             "modelReviews": [],
             "manualConfirmations": [],
             "evidenceRefs": [],
-            "progress": {"total": 1, "completed": 0, "failed": 0, "blocked": 0, "percent": 0},
+            "progress": {"total": 1, "completed": 0, "failed": 0, "blocked": usize::from(blocked), "percent": 0},
         });
+        if blocked {
+            let reason = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"].clone();
+            plan["runner"] = json!({"status":"blocked","blockedReason":reason});
+        }
         self.write_plan(&plan)?;
         drop(snapshot_admission);
 
-        if let Some(ref aid) = approval_id {
-            let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
-            self.approvals.open(
-                &HostApproval {
-                    approval_id: aid,
-                    workspace_id: Some(&req.workspace_id),
-                    conversation_id: &session_id,
-                    stream_id: &execution_generation,
-                    plan_id: Some(&plan_id),
-                    session_id: Some(&session_id),
-                    capability_id: "goal.plan",
-                    args_digest: &digest,
-                    policy_revision: "1",
-                    created_at: &at,
-                    deadline_at: None,
-                },
-                None,
-            )?;
+        if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending" {
+            self.worktrees
+                .prepare_bound(&plan_id, &mut plan["deliveryBinding"], false);
+            self.publish_isolation_result(&mut plan)?;
+        } else if !blocked {
+            self.open_plan_approval(&plan)?;
         }
         self.finish_parent_dispatch(&mut plan)?;
 
@@ -2518,7 +2522,7 @@ impl SessionSupervisor {
             &req.workspace_id,
             "session_spawned",
             &session_id,
-            json!({"planId": plan_id, "title": req.title, "phase": initial_phase}),
+            json!({"planId": plan_id, "title": req.title, "phase": plan["delegationOrigin"]["phase"]}),
         );
         Ok(self.summarize(&plan))
     }
@@ -2539,7 +2543,8 @@ impl SessionSupervisor {
             .into_iter()
             .filter(|plan| {
                 plan["delegationOrigin"]["phase"] != "queued"
-                    || matter.execution_admitted(workspace_id, plan)
+                    || (!plan["deliveryBinding"]["isolationDiagnostic"].is_object()
+                        && matter.execution_admitted(workspace_id, plan))
             })
             .collect();
         let outcome = self.scheduler.select(workspace_id, &all_plans)?;
@@ -2581,7 +2586,8 @@ impl SessionSupervisor {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
-        ) {
+        ) || plan["delegationOrigin"]["phase"] == "blocked"
+        {
             return Ok(false);
         }
         let at = now_iso();
@@ -2738,6 +2744,15 @@ impl SessionSupervisor {
             .await
             .map_err(|_| ProjectError::code("SCHEDULER_CLOSED"))?;
 
+        let plan = {
+            let _transition = self.transition_lock()?;
+            if !owns_lease() {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            let mut plan = self.read_plan(&plan_id)?;
+            self.check_execution_isolation(&mut plan)?;
+            plan
+        };
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
         let (outcome, worker_conv_id) = if is_legacy_coordinated {
             let outcome = match execute_plan(
@@ -3860,6 +3875,7 @@ impl SessionSupervisor {
         Ok(WorkSessionReport {
             summary: self.summarize(&plan),
             task_brief: plan["goal"].as_str().unwrap_or("").to_owned(),
+            delivery_binding: crate::session_projection::session_delivery_binding(&plan),
             working_plan: WorkingPlanStore::new(&self.data_home)
                 .read(worker_cid)
                 .ok()
@@ -3889,7 +3905,7 @@ impl SessionSupervisor {
 
     fn session_changed_files(&self, plan: &Value) -> Vec<String> {
         let binding = &plan["deliveryBinding"];
-        if binding["executionIsolation"] != "worktree" {
+        if binding["executionIsolation"] != "worktree" || !worktree::verify_binding(binding) {
             return Vec::new();
         }
         let Some(wt) = binding["worktreePath"].as_str() else {
@@ -3959,6 +3975,9 @@ impl SessionSupervisor {
         let Some(wt) = binding["worktreePath"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
+        if !worktree::verify_binding(binding) {
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
         let ws = binding["targetWorkspacePath"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
@@ -4322,6 +4341,9 @@ impl SessionSupervisor {
                 return Ok(self.summarize(&plan));
             }
         }
+        if current == "blocked" && action != "cancel" {
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
         if current == "verifying" && action != "cancel" {
             return Err(ProjectError::code("verifier_in_progress"));
         }
@@ -4523,6 +4545,9 @@ impl SessionSupervisor {
 }
 
 #[cfg(test)]
+mod isolation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::CreateBotProfile;
@@ -4593,6 +4618,8 @@ mod tests {
                     supersedes: None,
                     objective_id: None,
                     isolation: "none".into(),
+                    target_repo: None,
+                    base_ref: None,
                     worker_model_selection: json!({
                         "providerId": "env", "modelProviderId": "worker-config",
                         "modelId": "worker-model", "family": "openai", "reasoningEffort": "high",
@@ -5068,6 +5095,8 @@ mod tests {
                     isolation: "none".into(),
                     objective_id: None,
                     supersedes: None,
+                    target_repo: None,
+                    base_ref: None,
                     worker_model_selection: json!({ "modelProviderId": "m-1" }),
                 },
                 true,
@@ -5157,6 +5186,8 @@ mod tests {
                     isolation: "none".into(),
                     objective_id: None,
                     supersedes: None,
+                    target_repo: None,
+                    base_ref: None,
                     worker_model_selection: json!({ "modelProviderId": "m-1" }),
                 },
                 true,
@@ -5215,6 +5246,8 @@ mod tests {
                     isolation: "none".into(),
                     objective_id: None,
                     supersedes: None,
+                    target_repo: None,
+                    base_ref: None,
                     worker_model_selection: json!({}),
                 },
                 true,

@@ -65,6 +65,8 @@ impl QuoteFixture {
                     supersedes: None,
                     objective_id: None,
                     isolation: "none".into(),
+                    target_repo: None,
+                    base_ref: None,
                     worker_model_selection: json!({}),
                 },
                 true,

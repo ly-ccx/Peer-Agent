@@ -293,6 +293,8 @@ pub(crate) fn spawn_autonomy_fixture(
                 supersedes: None,
                 objective_id: None,
                 isolation: "auto".into(),
+                target_repo: None,
+                base_ref: None,
                 worker_model_selection: json!({}),
             },
             true,

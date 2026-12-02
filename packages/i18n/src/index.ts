@@ -433,6 +433,7 @@ export type TranslationKey =
   | 'projectAgent.task.coordination.blocked'
   | 'projectAgent.task.coordination.handoff'
   | 'projectAgent.chat.sessionState.paused'
+  | 'projectAgent.chat.sessionState.blocked'
   | 'projectAgent.chat.sessionState.queued'
   | 'projectAgent.chat.sessionState.starting'
   | 'projectAgent.chat.work.heading'
@@ -2308,6 +2309,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.task.coordination.blocked': '本次调整未能应用，原有记录已保留。',
     'projectAgent.task.coordination.handoff': '正在接手',
     'projectAgent.chat.sessionState.paused': '已暂停',
+    'projectAgent.chat.sessionState.blocked': '隔离受阻',
     'projectAgent.chat.sessionState.queued': '排队中',
     'projectAgent.chat.sessionState.starting': '正在启动',
     'projectAgent.chat.work.heading': '关联任务',
@@ -3921,6 +3923,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.task.coordination.blocked': 'This adjustment could not be applied. Existing records are retained.',
     'projectAgent.task.coordination.handoff': 'Taking over',
     'projectAgent.chat.sessionState.paused': 'Paused',
+    'projectAgent.chat.sessionState.blocked': 'Isolation blocked',
     'projectAgent.chat.sessionState.queued': 'Queued',
     'projectAgent.chat.sessionState.starting': 'Starting',
     'projectAgent.chat.work.heading': 'Related work',

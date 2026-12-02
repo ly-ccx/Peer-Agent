@@ -42,7 +42,8 @@ fn label(status: &str, zh: bool) -> &str {
     }
     match status {
         "doing" | "running" | "in_progress" | "starting" | "verifying" => "进行中",
-        "waiting" | "waiting_agent" | "blocked" => "等待中",
+        "waiting" | "waiting_agent" => "等待中",
+        "blocked" => "隔离受阻",
         "waiting_user" | "waiting_approval" => "等你处理",
         "pending" | "queued" => "待处理",
         "cancelled" | "canceled" => "已取消",
@@ -775,6 +776,11 @@ pub(crate) fn render_run(
         ]),
         heading,
     );
+    let isolation = if zh {
+        &run.isolation_zh
+    } else {
+        &run.isolation_en
+    };
     let output = if let Some(coordination) = coordination {
         let max_height = if coordination.is_expanded() {
             (body.height / 2).max(1)
@@ -801,6 +807,10 @@ pub(crate) fn render_run(
         body
     };
     let mut lines = Vec::new();
+    if !isolation.is_empty() {
+        body_lines(&mut lines, &isolation.join("\n"), output.width, 100, p);
+        lines.push(Line::default());
+    }
     body_lines(
         &mut lines,
         frost.live_run.unwrap_or(&run.output),

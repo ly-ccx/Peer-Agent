@@ -20,6 +20,121 @@ const GROUPS: [(&str, &str); 4] = [
     ("delivered", "DELIVERED"),
     ("cancelled", "CANCELLED"),
 ];
+pub(crate) fn delivery_binding_lines(binding: &Value, zh: bool) -> Vec<String> {
+    let Some(requested) = binding["requestedIsolation"].as_str() else {
+        return Vec::new();
+    };
+    let diagnostic = &binding["isolationDiagnostic"];
+    let effective = binding["effectiveIsolation"].as_str().unwrap_or(if zh {
+        "待核验"
+    } else {
+        "unverified"
+    });
+    let mut lines = vec![format!(
+        "{} {requested} · {} {effective}",
+        if zh {
+            "请求隔离"
+        } else {
+            "Requested isolation"
+        },
+        if zh {
+            "实际隔离"
+        } else {
+            "Effective isolation"
+        }
+    )];
+    if let Some(repo) = binding["repoRoot"]
+        .as_str()
+        .or(diagnostic["repoInput"].as_str())
+    {
+        lines.push(format!(
+            "{} {repo}",
+            if zh {
+                "目标仓库"
+            } else {
+                "Target repository"
+            }
+        ));
+    }
+    if let Some(sha) = binding["baseSha"].as_str() {
+        let reference = text(&binding["baseRef"]);
+        let sha = sha.chars().take(12).collect::<String>();
+        let target = binding["targetBranch"].as_str().unwrap_or(if zh {
+            "未绑定命名分支"
+        } else {
+            "No named branch bound"
+        });
+        lines.push(format!(
+            "{} {reference}@{sha} · {} {target}",
+            if zh { "切出基线" } else { "Baseline" },
+            if zh { "合回分支" } else { "Target branch" }
+        ));
+    }
+    if let Some(branch) = binding["taskBranch"].as_str() {
+        lines.push(format!(
+            "{} {branch}",
+            if zh { "开发分支" } else { "Task branch" }
+        ));
+    }
+    if binding["mainTreeDirty"] == true
+        && (effective == "worktree" || diagnostic["dirtyNotice"] == true)
+    {
+        lines.push(
+            if zh {
+                "主目录未提交本地修改未纳入本次隔离树。"
+            } else {
+                "Uncommitted changes in the main checkout are excluded from this worktree."
+            }
+            .to_owned(),
+        );
+    } else if effective == "worktree" && binding["mainTreeDirty"].is_null() {
+        lines.push(
+            if zh {
+                "主目录修改状态待核验。"
+            } else {
+                "The main checkout’s change status is unverified."
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(code) = diagnostic["reasonCode"].as_str() {
+        let stage = text(&diagnostic["stage"]);
+        lines.push(format!(
+            "{} {stage} / {code}",
+            if zh {
+                "隔离诊断"
+            } else {
+                "Isolation diagnostic"
+            }
+        ));
+        let candidates = diagnostic["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|candidate| candidate["repoKey"].as_str())
+            .collect::<Vec<_>>();
+        if !candidates.is_empty() {
+            lines.push(format!(
+                "{} {}",
+                if zh {
+                    "可用目标"
+                } else {
+                    "Available repositories"
+                },
+                candidates.join(", ")
+            ));
+        }
+        let recovery = match (code, zh) {
+            ("needs-target", true) => "请选择目标仓库，再请主 Bot 重试。",
+            ("needs-target", false) => "Select a target repository and ask the main Bot to retry.",
+            (_, true) => "请主 Bot 在问题解决后重试。",
+            (_, false) => "Ask the main Bot to retry after resolving the issue.",
+        };
+        lines.push(recovery.to_owned());
+    }
+    lines
+}
+
 pub const USAGE: &str = "Usage: peer bots matter list [--workspace <id>] [--json]\n       peer bots matter show <id|#N> [--workspace <id>] [--json]\n       peer bots matter comment <id|#N> --text <text> [--workspace <id>] [--operation-id <id>] [--json]";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -419,6 +534,11 @@ pub fn detail_lines(value: &Value) -> Vec<String> {
                 run["followUpEpoch"],
                 text(&run["state"])
             ));
+            let binding = delivery_binding_lines(&run["deliveryBinding"], false);
+            if !binding.is_empty() {
+                lines.extend(binding.into_iter().map(|line| format!("  {line}")));
+                continue;
+            }
             lines.push(format!(
                 "  Git {} · {}@{} → {} ({})",
                 text(&git["repo"]),

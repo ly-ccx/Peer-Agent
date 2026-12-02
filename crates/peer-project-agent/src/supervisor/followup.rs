@@ -62,9 +62,7 @@ fn reusable_workspace(plan: &Value) -> bool {
             .is_some_and(|path| Path::new(path).is_dir());
     }
     plan["deliveryHandoff"]["status"] != "merged"
-        && plan["deliveryBinding"]["worktreePath"]
-            .as_str()
-            .is_some_and(|path| Path::new(path).is_dir())
+        && worktree::verify_binding(&plan["deliveryBinding"])
 }
 
 fn queue(plan: &mut Value, at: &str) {
@@ -194,6 +192,9 @@ impl SessionSupervisor {
         } else {
             derive_session_status(&plan)
         };
+        if status == "blocked" {
+            return Err(ProjectError::code("ISOLATION_BLOCKED"));
+        }
         if status == "cancelled" {
             return Err(ProjectError::code("session_cancelled"));
         }
@@ -481,11 +482,16 @@ impl SessionSupervisor {
                 depends_on: serde_json::from_value(origin["dependsOn"].clone()).unwrap_or_default(),
                 supersedes: Some(req.session_id.to_owned()),
                 objective_id: origin["objectiveId"].as_str().map(str::to_owned),
-                isolation: plan["deliveryBinding"]["executionIsolation"]
+                isolation: prior_git["requestedIsolation"]
                     .as_str()
+                    .or_else(|| prior_git["executionIsolation"].as_str())
                     .or_else(|| origin["isolation"].as_str())
                     .unwrap_or("none")
                     .to_owned(),
+                target_repo: prior_git["repoKey"].as_str().map(str::to_owned),
+                base_ref: (prior_git["readOnlyReview"] != true)
+                    .then(|| prior_git["baseRef"].as_str().map(str::to_owned))
+                    .flatten(),
                 worker_model_selection: req
                     .worker_model_selection
                     .unwrap_or_else(|| origin["modelSelection"]["worker"].clone()),

@@ -61,3 +61,29 @@ test('an old report cannot revive a removed delivery binding', () => {
   const old = readDrawerSession({ sessionId: 'task', sourceRevision: 'old', deliveryBinding: { baseCommit: sha } });
   assert.equal(mergeTaskDetail(live, old)?.deliveryBinding, undefined);
 });
+
+test('blocked isolation shows its host diagnostic without inventing an effective mode', () => {
+  const binding = lineage({
+    requestedIsolation: 'worktree',
+    isolationDiagnostic: { stage: 'discovery', reasonCode: 'needs-target', candidates: [
+      { repoKey: 'Peer-Agent', unprojected: '/private' }, { repoKey: 'Peer-Knowledge' },
+    ] },
+  });
+  assert.equal(binding?.effectiveIsolation, undefined);
+  assert.match(stage(binding), /隔离受阻/);
+  assert.match(details(binding), /请求隔离.*实际隔离.*待核验/);
+  assert.match(details(binding), /discovery \/ needs-target/);
+  assert.match(details(binding), /Peer-Agent, Peer-Knowledge/);
+  assert.doesNotMatch(details(binding), /主工作区|private/);
+});
+
+test('verified isolation displays the selected ref and preserves detached and dirty facts', () => {
+  const binding = lineage({
+    requestedIsolation: 'auto', effectiveIsolation: 'worktree', targetBranch: null,
+    repoRoot: '/ws/Peer-Agent', baseRef: 'origin/stable', baseSha: sha, mainTreeDirty: true,
+    taskBranch: 'PeerAgent/task/fix-frozen', worktreePath: '/tmp/task',
+  });
+  assert.equal(binding?.targetBranch, null);
+  assert.match(details(binding), /未绑定命名分支.*origin\/stable@15f4a144/);
+  assert.match(details(binding), /主目录未提交本地修改未纳入本次隔离树/);
+});

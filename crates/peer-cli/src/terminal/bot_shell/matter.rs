@@ -155,13 +155,21 @@ fn run_projection(
         status: text(&raw["state"]).to_owned(),
         model: text(&raw["model"]).to_owned(),
         effort: text(&raw["effort"]).to_owned(),
-        git: lineage(&raw["git"]),
+        git: if raw["liveIsolationLost"] == true {
+            "—".to_owned()
+        } else {
+            lineage(&raw["git"])
+        },
+        isolation_zh: crate::bots::matter::delivery_binding_lines(&raw["deliveryBinding"], true),
+        isolation_en: crate::bots::matter::delivery_binding_lines(&raw["deliveryBinding"], false),
         ..MatterRun::default()
     };
     if result.model.is_empty() {
         result.model = "—".to_owned();
     }
-    if let Ok(report) = host.supervisor().read_report(workspace, sid) {
+    if let Ok(report) = host.supervisor().read_report(workspace, sid)
+        && raw["followUpEpoch"].as_u64() == Some(report.summary.follow_up_epoch.unwrap_or_default())
+    {
         result.status = report.summary.status;
         if let Ok(plan) = host.supervisor().read_plan(&report.summary.plan_id) {
             let worker = &plan["delegationOrigin"]["modelSelection"]["worker"];
