@@ -14,13 +14,14 @@ function browser(kind,expectedClicks) {
       removeEventListener: (_, listener) => listeners.delete(listener), querySelector: () => ({}) };
   };
   const trigger = control(), close = control();
-  const panel={dataset:{motionOpen:'true'},inert:false,querySelector:()=>close,
+  const panel={dataset:{motionOpen:'true'},inert:false,querySelector:()=>close,getAnimations:()=>[],
     parentElement:{querySelector:()=>null,getBoundingClientRect:()=>({right:800})},
     getBoundingClientRect:()=>({right:800,width:352})};
   const node={...trigger,open:true,querySelector:()=>trigger,getBoundingClientRect:()=>({height:100})};
   const context=vm.createContext({performance:{now:()=>now},setTimeout:schedule,clearTimeout:id=>tasks.delete(id),
     requestAnimationFrame:f=>frames?schedule(()=>f(now),16):0,cancelAnimationFrame:id=>tasks.delete(id),
-    getComputedStyle:()=>({opacity:'1',contentVisibility:'visible',transform:'none'}),document:{querySelector:()=>panel},node,options:{kind,expectedClicks}});
+    getComputedStyle:()=>({opacity:'1',contentVisibility:'visible',transform:'none'}),
+    DOMMatrixReadOnly:class { a=1;m41=0; },document:{querySelector:()=>panel},node,options:{kind,expectedClicks}});
   vm.runInContext(`(${installMotionCapture})(node,options)`,context);
   let result;node.__rcMotionCapture.then(v=>{result=JSON.parse(JSON.stringify(v))});
   return {get result(){return result},get listeners(){return trigger.listeners.size + close.listeners.size},get pending(){return tasks.size},

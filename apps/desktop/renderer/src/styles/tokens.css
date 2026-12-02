@@ -405,6 +405,7 @@
   --ui-radius-control: 10px;
   --ui-radius-row: 10px;
   --ui-radius-inset: 12px;
+  --ui-radius-sheet: 14px;
   --ui-radius-panel: 16px;
   --ui-radius-message: 16px;
   --ui-radius-popover: calc(var(--ui-radius-row) + var(--space-2));
@@ -435,8 +436,10 @@
   --ui-surface-inset: var(--paper-base);
   --ui-keycap-bg: var(--chrome-keycap-bg);
   --ui-keycap-fg: var(--chrome-keycap-fg);
-  --ui-work-panel-scrim: rgba(18, 18, 22, 0.08);
-  --ui-work-panel-shadow: -8px 0 24px rgba(15, 15, 20, 0.08), -1px 0 0 rgba(15, 15, 20, 0.04);
+  --ui-work-panel-surface: var(--ui-surface-panel);
+  --ui-work-panel-border: rgba(15, 15, 22, 0.09);
+  --ui-work-panel-scrim: rgba(18, 18, 22, 0.06);
+  --ui-work-panel-shadow: 0 12px 32px rgba(15, 15, 22, 0.10), 0 2px 6px rgba(15, 15, 22, 0.04);
   --ui-matter-row-surface: var(--paper-sunken);
   --state-warning: var(--bot-tone-amber);
   --state-warning-soft: color-mix(in srgb, var(--state-warning) 13%, transparent);
@@ -491,8 +494,10 @@
 [data-theme="dark"] {
   --ui-surface-panel: var(--paper-sheet);
   --ui-matter-row-surface: var(--paper-raised);
-  --ui-work-panel-scrim: rgba(0, 0, 0, 0.24);
-  --ui-work-panel-shadow: -10px 0 28px rgba(0, 0, 0, 0.36), -1px 0 0 rgba(255, 255, 255, 0.04);
+  --ui-work-panel-surface: #1D1D22;
+  --ui-work-panel-border: rgba(255, 255, 255, 0.09);
+  --ui-work-panel-scrim: rgba(0, 0, 0, 0.18);
+  --ui-work-panel-shadow: 0 16px 40px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.24);
   color-scheme: dark;
   /* A × G 黄金分层：深邃黑曜石毛玻璃壳层 + 微亮悬浮纸面，彻底消除发灰发雾与藏青串色 */
   --glass-chrome: hsla(240, 6%, 9%, 0.78);

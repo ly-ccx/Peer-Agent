@@ -66,9 +66,11 @@ test('compact reading notes share the sweep without the hero scale', () => {
   assert.doesNotMatch(reply, /bot-reading-shimmer/);
   const hero = block(css, '.bot-thread-empty.is-reading .bot-reading-shimmer');
   assert.doesNotMatch(hero, /bot-work-panel-note|bot-draft-status/);
-  const overlay = block(panel, '.bot-work-panel[data-work-panel-wide="false"]');
+  const overlay = block(panel, '.bot-work-panel {');
   assert.match(overlay, /position:\s*absolute/);
-  assert.match(overlay, /top:\s*0;\s*right:\s*0;\s*bottom:\s*0;/);
+  assert.match(overlay, /top:\s*var\(--work-panel-gap\);\s*right:\s*var\(--work-panel-gap\);\s*bottom:\s*var\(--work-panel-gap\);/);
+  assert.match(overlay, /border-radius:\s*var\(--ui-radius-sheet\)/);
+  assert.match(work, /className="bot-main-body bot-work-layout"/);
   assert.match(block(panel, '.bot-work-layout'), /position:\s*relative/);
   assert.match(block(panel, '.bot-work-layout'), /overflow:\s*hidden/);
   assert.doesNotMatch(panel, /\.bot-thread\[data-reading="true"\]/);

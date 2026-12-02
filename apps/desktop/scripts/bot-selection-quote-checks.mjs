@@ -1,5 +1,6 @@
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import { scrollToBotMessage, wheelBotConversation } from './bot-reply-details-checks.mjs';
+import { waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 
@@ -39,9 +40,10 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
     return { gap: Math.min(Math.abs(button.bottom - selected.top), Math.abs(button.top - selected.bottom)),
       left: button.left, right: button.right, top: button.top, bottom: button.bottom,
       fits: button.left >= thread.left && button.right <= thread.right && button.top >= thread.top && button.bottom <= thread.bottom,
-      inReply: Boolean(node.closest('.bot-reply')), selectedTop: selected.top };
+      inReply: Boolean(node.closest('.bot-reply')), selectedTop: selected.top, threadWidth: thread.width };
   });
   const cases = [];
+  let workPanelReflow;
   for (const [width, appearance] of [[1280, 'dark'], [760, 'light']]) {
     await page.setViewportSize({ width, height: 860 });
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
@@ -58,6 +60,19 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
       await until(measure, next => next.fits && next.gap <= 12 && next.right <= 760);
       await page.setViewportSize({ width, height: 860 });
       await until(measure, next => next.fits && next.gap <= 12);
+      await waitForWorkPanelMotion(page);
+      const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
+      const expanded = await toggle.getAttribute('aria-expanded') === 'true';
+      const before = await measure();
+      await toggle.press('Enter');
+      await waitForWorkPanelMotion(page);
+      const after = await until(measure, next => next.fits && next.gap <= 12
+        && next.threadWidth === before.threadWidth + (expanded ? 372 : -372));
+      await toggle.press('Enter');
+      await waitForWorkPanelMotion(page);
+      await until(measure, next => next.fits && next.gap <= 12 && next.threadWidth === before.threadWidth);
+      assert.equal(await page.evaluate(() => window.getSelection()?.toString()), phrase);
+      workPanelReflow = { before: before.threadWidth, after: after.threadWidth, selectionPreserved: true };
     }
     await page.keyboard.press('Escape'); await action.waitFor({ state: 'detached' });
     await select(false); // Native selectionchange must also support keyboard-created selections.
@@ -111,6 +126,6 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
   if (await latest.count()) await latest.click();
   await until(() => page.locator('.bot-thread').evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop), gap => gap < 2);
   report.selectionQuote = { anchored: true, scrollTracking: true, offscreenDismissed: true,
-    keyboard: true, mouseClick: true, draftPreserved: true, bodyBoundary: true, widthReflow: true, dockedFits: true, cases,
+    keyboard: true, mouseClick: true, draftPreserved: true, bodyBoundary: true, widthReflow: true, dockedFits: true, cases, workPanelReflow,
     scope: 'Production long Markdown reply, retired question and adjacent reply controls; real browser Range and selectionchange; no model call or user acceptance' };
 }

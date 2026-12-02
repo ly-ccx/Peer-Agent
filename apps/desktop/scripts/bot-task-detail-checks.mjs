@@ -1,4 +1,4 @@
-import { legacySessionEntry, openTaskInspector, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
+import { assertWorkPanelGeometry, legacySessionEntry, openTaskInspector, readWorkPanelGeometry, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -145,6 +145,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await overlay.waitFor({ state: 'attached' });
   await workToggle.press('Enter');
   await waitForWorkPanelMotion(page);
+  assertWorkPanelGeometry(await readWorkPanelGeometry(page), await page.evaluate(() => document.documentElement.dataset.theme));
   const overlayClose = overlay.locator('.matter-icon-button');
   const layering = await overlayClose.evaluate(button => {
     const { left, top, width, height } = button.getBoundingClientRect();
@@ -156,7 +157,10 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await overlayClose.click();
   assert.equal(await workToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(await inspector.isVisible(), true);
-  report.workPanelInspectorLayering = layering;
+  await scope.click();
+  assert.equal(await scope.getAttribute('aria-selected'), 'true');
+  await brief.click();
+  report.workPanelInspectorLayering = { ...layering, inspectorAcceptsInputAfterClose: true };
   await inspector.locator('.bot-inspector-head button').focus(); await page.keyboard.press('Escape');
   await inspector.waitFor({ state: 'hidden' });
   assert.equal(await scene.evaluate((node, previous) => node === previous && node.isConnected, sceneIdentity), true,

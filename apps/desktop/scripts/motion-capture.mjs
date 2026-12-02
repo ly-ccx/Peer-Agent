@@ -3,8 +3,9 @@
  * Self-contained so Playwright can serialize this function into the renderer. */
 export function installMotionCapture(node, { kind, expectedClicks }) {
   node.__rcMotionCapture = new Promise(resolve => {
-    const samples = [], start = performance.now();
+    const samples = [], transitions = [], seen = new WeakSet(), start = performance.now();
     const panel = kind === 'panel' ? document.querySelector('.bot-work-panel') : null;
+    const primary = panel?.parentElement.querySelector('.bot-work-primary');
     const triggers = panel ? [node, panel.querySelector('.matter-icon-button')]
       : [node.querySelector(':scope > summary')];
     let clicks = 0, lastClick = null, raf = 0, finished = false, deadline;
@@ -14,7 +15,7 @@ export function installMotionCapture(node, { kind, expectedClicks }) {
       clearTimeout(deadline); cancelAnimationFrame(raf);
       for (const trigger of triggers) trigger.removeEventListener('click', mark);
       const end = performance.now();
-      resolve({ samples, clicks, timedOut: timeoutPhase !== null, timeoutPhase,
+      resolve({ samples, transitions, clicks, timedOut: timeoutPhase !== null, timeoutPhase,
         lastClickAt: lastClick === null ? null : lastClick - start,
         observationMs: lastClick === null ? null : end - lastClick });
     };
@@ -35,11 +36,30 @@ export function installMotionCapture(node, { kind, expectedClicks }) {
           arrow: getComputedStyle(node.querySelector(':scope > summary > svg:last-child')).transform });
       } else {
         const scrim = panel.parentElement.querySelector('.bot-work-panel-scrim');
-        const rect = panel.getBoundingClientRect();
-        samples.push({ at: Math.round(now - start), panelOpacity: Number(getComputedStyle(panel).opacity),
-          scrimOpacity: scrim ? Number(getComputedStyle(scrim).opacity) : 0,
-          slide: rect.width ? (rect.right - panel.parentElement.getBoundingClientRect().right) / rect.width : 1,
-          open: panel.dataset.motionOpen === 'true', inert: panel.inert });
+        const style = getComputedStyle(panel), scrimStyle = scrim && getComputedStyle(scrim);
+        const transform = new DOMMatrixReadOnly(style.transform === 'none' ? undefined : style.transform);
+        samples.push({ at: Math.round(now - start), click: clicks, panelOpacity: Number(style.opacity),
+          scrimOpacity: scrim ? Number(scrimStyle.opacity) : 0, scrimPointerEvents: scrimStyle?.pointerEvents ?? 'none',
+          translateX: panel.hidden ? null : transform.m41, scale: panel.hidden ? null : transform.a,
+          primaryMargin: primary ? parseFloat(getComputedStyle(primary).marginRight) : 0,
+          open: panel.dataset.motionOpen === 'true', inert: panel.inert, hidden: panel.hidden, pointerEvents: style.pointerEvents });
+        for (const [target, element] of [['panel', panel], ['scrim', scrim], ['primary', primary]]) {
+          for (const animation of element?.getAnimations() ?? []) {
+            const property = animation.transitionProperty;
+            if (!property || seen.has(animation) || !animation.effect) continue;
+            seen.add(animation);
+            const frames = animation.effect.getKeyframes();
+            const key = property === 'margin-right' ? 'marginRight' : property;
+            const value = frame => {
+              if (property !== 'transform') return frame[key];
+              // Chromium exposes transform keyframe translations in device pixels.
+              const matrix = new DOMMatrixReadOnly(frame[key]);
+              return { translateX: matrix.m41 / devicePixelRatio, scale: Number(matrix.a.toFixed(6)) };
+            };
+            transitions.push({ click: clicks, target, property, duration: animation.effect.getComputedTiming().duration,
+              easing: animation.effect.getTiming().easing, from: value(frames[0]), to: value(frames.at(-1)) });
+          }
+        }
       }
       if (clicks >= expectedClicks && now - lastClick >= 480) finish(null);
       else raf = requestAnimationFrame(frame);
