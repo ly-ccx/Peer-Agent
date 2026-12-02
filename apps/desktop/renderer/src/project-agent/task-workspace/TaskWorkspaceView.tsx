@@ -62,10 +62,7 @@ export interface TaskWorkspaceViewProps {
 
 const INSPECTOR_PUSH_MIN = 960;
 
-function formatFailureReason(
-  failure: { readonly code: string; readonly message?: string },
-  isZh: boolean,
-): string {
+function formatFailureReason(code: string, isZh: boolean): string {
   const knownZh: Record<string, string> = {
     tool_not_projected: '所需工具能力未投影到该工作会话',
     WORKER_MODEL_UNAVAILABLE: '工作会话执行模型不可用',
@@ -76,6 +73,7 @@ function formatFailureReason(
     model_http_rejected: '模型服务拒绝了本次请求',
     BACKGROUND_VERSION_CHANGED: '执行期间会话状态发生变更（如应用重启或并发写入）',
     permission_denied: '操作被权限边界拒绝',
+    git_path_not_found: 'Git 查询路径不存在或无法读取',
     verifier_timeout: '独立核验超时（5 分钟）',
     verifier_permission_denied: '核验会话触发了只读边界限制',
     verifier_report_invalid: '核验模型未返回合法的结构化核验结论',
@@ -91,15 +89,17 @@ function formatFailureReason(
     model_http_rejected: 'Model provider rejected the request',
     BACKGROUND_VERSION_CHANGED: 'Conversation state changed mid-run (e.g. app restart or concurrent write)',
     permission_denied: 'Action denied by permission boundary',
+    git_path_not_found: 'Git query path does not exist or cannot be read',
     verifier_timeout: 'Independent verification timed out',
     verifier_permission_denied: 'Verifier attempted an action outside its read-only boundary',
     verifier_report_invalid: 'Verifier did not return a valid structured report',
     verifier_host_interrupted: 'Verification interrupted by host restart',
   };
   const dict = isZh ? knownZh : knownEn;
-  if (dict[failure.code]) return dict[failure.code];
-  if (failure.message && failure.message !== failure.code) return failure.message;
-  return isZh ? `执行中止（${failure.code}）` : `Execution failed (${failure.code})`;
+  if (Object.hasOwn(dict, code)) return dict[code];
+  return isZh
+    ? '子任务在完成确认前中断，请点击「详情」查看失败码与记录'
+    : 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.';
 }
 
 interface TaskFollowUpFeedback {
@@ -510,7 +510,7 @@ export function TaskWorkspaceView({
           <div className="bot-task-notice" data-tone="danger" role="status">
             <PeerIcon name="warning" size={14} />
             <span className="bot-task-notice-text">
-              {formatFailureReason(session.failure, isZh)}
+              {formatFailureReason(session.failure.code, isZh)}
             </span>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('brief')}>
               {isZh ? '详情' : 'Details'}

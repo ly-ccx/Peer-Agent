@@ -65,15 +65,16 @@ const plan = {
   steps: [{ title: 'Verify', status: 'in_progress' }],
 };
 const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
-function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object) {
+function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object,
+  failure?: { code: string; message: string }) {
   const session = readDrawerSession({
-    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: 'running', workingPlan: plan, deliveryBinding,
-    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release' },
+    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: failure ? 'failed' : 'running', workingPlan: plan, deliveryBinding,
+    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release', failure },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
     workspaceId: 'project', workspacePath: '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
     taskReport: { detail: session, state: 'ready' }, profile: { displayName: 'Bot' }, models,
-    inspectorId: 'inspector', inspectorTab: 'coordination', i18n: createI18n(locale), isZh: locale === 'zh-CN',
+    inspectorId: 'inspector', inspectorTab: failure ? 'brief' : 'coordination', i18n: createI18n(locale), isZh: locale === 'zh-CN',
   }));
 }
 
@@ -86,6 +87,39 @@ test('the task stage floats a current plan over the composer and retains the Tou
   const stalePlan = render(2);
   assert.doesNotMatch(stalePlan, /bot-working-plan/);
   assert.match(stalePlan, /bot-touchbar-strip/);
+});
+
+test('localizes a historical Git path failure while keeping its diagnostic in Details', () => {
+  const failure = {
+    code: 'git_path_not_found',
+    message: 'The delegated task ended before the host could confirm completion.',
+  };
+  for (const [locale, label] of [
+    ['zh-CN', 'Git 查询路径不存在或无法读取'],
+    ['en-US', 'Git query path does not exist or cannot be read'],
+  ]) {
+    const markup = render(1, undefined, locale, undefined, failure);
+    assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
+    assert.ok(markup.includes(`class="bot-inspector-brief-text">${failure.message}</p>`));
+    assert.ok(markup.includes(`class="bot-inspector-code">${failure.code}</code>`));
+  }
+});
+
+test('unknown failure codes get a localized banner and preserve the original diagnostic in Details', () => {
+  for (const [code, message] of [
+    ['legacy_worker_error', 'The delegated task ended before the host could confirm completion.'],
+    ['constructor', 'Original diagnostic message'],
+  ]) {
+    for (const [locale, label] of [
+      ['zh-CN', '子任务在完成确认前中断，请点击「详情」查看失败码与记录'],
+      ['en-US', 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.'],
+    ]) {
+      const markup = render(1, undefined, locale, undefined, { code, message });
+      assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
+      assert.ok(markup.includes(`class="bot-inspector-brief-text">${message}</p>`));
+      assert.ok(markup.includes(`class="bot-inspector-code">${code}</code>`));
+    }
+  }
 });
 
 test('the composer and inspector use the same frozen model name and localized effort', () => {
