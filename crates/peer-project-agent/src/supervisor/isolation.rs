@@ -45,8 +45,16 @@ impl SessionSupervisor {
             || (binding["requestedIsolation"] == "auto"
                 && plan["delegationOrigin"]["readOnly"] != true
                 && plan["delegationOrigin"]["workerConversationId"].is_null());
+        let unverified = binding["requestedIsolation"].is_string()
+            && (!matches!(
+                binding["effectiveIsolation"].as_str(),
+                Some("worktree" | "none")
+            ) || binding["effectiveIsolation"] != binding["executionIsolation"]
+                || binding["executionRoot"] != plan["targetWorkspacePath"]);
         let reason = if target_required && !target_current {
             Some("target_not_authorized")
+        } else if unverified {
+            Some("isolation_binding_unverified")
         } else if is_worktree
             && (!worktree::verify_binding(binding)
                 || plan["targetWorkspacePath"] != binding["worktreePath"])
@@ -151,7 +159,7 @@ impl SessionSupervisor {
         Ok(())
     }
 
-    pub(super) fn retry_isolation_locked(
+    fn retry_isolation_locked(
         &self,
         plan: &mut Value,
         workspace: &Path,
@@ -269,6 +277,63 @@ impl SessionSupervisor {
         let all_plans = self.list_workspace_plans(&workspace_id);
         let _ = self.scheduler.reconcile(&workspace_id, &all_plans);
         Ok(self.summarize(plan))
+    }
+
+    pub(crate) fn retry_bot_isolation(
+        &self,
+        state: &crate::provider::TurnExecutionState,
+        session: &str,
+        expected_revision: u64,
+        target_repo: Option<&str>,
+        base_ref: Option<&str>,
+    ) -> Result<(WorkSessionSummary, bool), ProjectError> {
+        if !state.holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        if state.matter.target.is_some() {
+            return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN"));
+        }
+        let _transition = self.transition_lock()?;
+        let mut plan = self.plan_for_bot(&state.workspace_id, &state.conversation_id, session)?;
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN"));
+        }
+        if plan["version"].as_u64() != Some(expected_revision)
+            || plan["delegationOrigin"]["phase"] != "blocked"
+        {
+            return Ok((self.summarize(&plan), false));
+        }
+        if state.current_input_anchors.is_empty() {
+            if state.kind != "wake" {
+                return Err(ProjectError::code("current_user_required"));
+            }
+            self.check_recovery_gates(&plan)?;
+            let anchors = self.summarize(&plan).anchor_message_ids;
+            let messages = crate::read_full_conversation_messages(
+                &self.conversations,
+                &state.conversation_id,
+            )?;
+            if anchors.is_empty()
+                || !anchors.iter().all(|anchor| {
+                    messages.iter().any(|message| {
+                        message["id"] == *anchor
+                            && message["role"] == "user"
+                            && message["kind"] == "user_input"
+                    })
+                })
+            {
+                return Err(ProjectError::code("invalid_anchor"));
+            }
+        }
+        let summary = self.retry_isolation_locked(
+            &mut plan,
+            &state.workspace_path,
+            target_repo,
+            base_ref,
+            None,
+        )?;
+        let queued = summary.phase == "queued";
+        Ok((summary, queued))
     }
 
     pub(crate) fn retry_matter_isolation(

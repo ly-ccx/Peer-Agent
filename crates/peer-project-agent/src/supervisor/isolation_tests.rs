@@ -81,6 +81,31 @@ impl Fixture {
         (summary, plan)
     }
 
+    fn retry(
+        &self,
+        session: &str,
+        revision: u64,
+        target: Option<&str>,
+    ) -> (WorkSessionSummary, bool) {
+        self.host
+            .supervisor()
+            .retry_bot_isolation(
+                &crate::provider::TurnExecutionState {
+                    workspace_id: self.scope.clone(),
+                    workspace_path: self.workspace.path().to_owned(),
+                    conversation_id: self.parent.clone(),
+                    current_input_anchors: vec!["anchor-1".into()],
+                    holds_lease: true,
+                    ..Default::default()
+                },
+                session,
+                revision,
+                target,
+                None,
+            )
+            .unwrap()
+    }
+
     fn blocked(&self, summary: &WorkSessionSummary, plan: &Value, stage: &str, code: &str) {
         let binding = &plan["deliveryBinding"];
         assert_eq!(summary.status, "blocked");
@@ -229,10 +254,15 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
             .is_empty()
     );
     let original = blocked.unwrap();
-    let mut req = f.request("worktree", Some("Peer-Agent"), None);
-    req.supersedes = Some(original.session_id.clone());
     let supervisor = f.host.supervisor();
-    let corrected = supervisor.spawn_session(req, true).unwrap();
+    let revision = supervisor.read_plan(&original.plan_id).unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    let (corrected, queued) = f.retry(&original.session_id, revision, Some("Peer-Agent"));
+    assert!(queued);
+    let (replay, queued) = f.retry(&original.session_id, revision, Some("Peer-Knowledge"));
+    assert!(!queued);
+    assert_eq!(replay.plan_id, original.plan_id);
     assert_eq!(corrected.session_id, original.session_id);
     let plan = supervisor.read_plan(&corrected.plan_id).unwrap();
     let binding = &plan["deliveryBinding"];
@@ -366,15 +396,15 @@ async fn adr144_parallel_same_title_and_invalid_worktree_never_runs_worker() {
     );
 
     fs::remove_dir_all(path).unwrap();
-    let mut retry = f.request("auto", None, None);
-    retry.supersedes = Some(first.session_id.clone());
-    let blocked = supervisor.spawn_session(retry.clone(), true).unwrap();
+    let (blocked, queued) = f.retry(&first.session_id, plan["version"].as_u64().unwrap(), None);
+    assert!(!queued);
     assert_eq!(blocked.session_id, first.session_id);
     let plan = supervisor.read_plan(&first.plan_id).unwrap();
     f.blocked(&blocked, &plan, "prepare", "task_branch_conflict");
     assert!(!path.exists());
     git(repo, &["branch", "-D", first_branch]);
-    let resumed = supervisor.spawn_session(retry, true).unwrap();
+    let (resumed, queued) = f.retry(&first.session_id, plan["version"].as_u64().unwrap(), None);
+    assert!(queued);
     assert_eq!(resumed.session_id, first.session_id);
     let plan = supervisor.read_plan(&first.plan_id).unwrap();
     assert_eq!(plan["deliveryBinding"]["taskBranch"], first_branch);

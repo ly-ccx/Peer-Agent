@@ -386,9 +386,13 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
     match binding["repoCommonDir"].as_str() {
         Some(common) => {
             let execution_root = binding["executionRoot"].as_str().map(Path::new);
-            execution_root.is_none_or(|root| {
-                root == tree && tree.canonicalize().as_deref().ok() == Some(root)
-            }) && verify_worktree(tree, target, Path::new(common), branch, base)
+            binding["repoRoot"] == binding["targetWorkspacePath"]
+                && binding["taskBranch"] == branch
+                && binding["baseSha"] == base
+                && execution_root.is_some_and(|root| {
+                    root == tree && tree.canonicalize().as_deref().ok() == Some(root)
+                })
+                && verify_worktree(tree, target, Path::new(common), branch, base)
         }
         None => git_path(target, "--git-common-dir")
             .is_some_and(|common| verify_worktree(tree, target, &common, branch, base)),

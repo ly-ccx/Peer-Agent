@@ -160,7 +160,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "spawn_session",
                 "local.delegation.spawn_session",
-                "Delegate a new task from a current user input with title, brief, kind, readOnly and successCriteria. To rerun or supersede an existing task with its original specification, supply supersedes (on user turns, omitted fields are inherited; on wake turns, supply only supersedes). To retry a blocked isolation binding, supply its sessionId as supersedes, with targetRepo or baseRef as needed.",
+                "Delegate a new task from a current user input with title, brief, kind, readOnly and successCriteria. To rerun or supersede an existing task with its original specification, supply supersedes (on user turns, omitted fields are inherited; on wake turns, supply only supersedes). To retry a blocked isolation binding, supply its sessionId as supersedes and its isolationRevision as expectedIsolationRevision, with targetRepo or baseRef as needed.",
                 json!({
                     "type": "object",
                     "anyOf": [{"required": ["title", "brief", "successCriteria", "kind", "readOnly"]}, {"required": ["supersedes"]}],
@@ -188,6 +188,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "priority": {"type": "string", "enum": ["high", "normal", "low"]},
                         "dependsOn": {"type": "array", "items": {"type": "string"}},
                         "supersedes": {"type": "string"},
+                        "expectedIsolationRevision": {"type":"integer", "minimum":1, "description":"Use with supersedes to retry the specified blocked binding in place. A stale revision returns the current task without dispatching."},
                         "relatedNoticeId": {"type": "string", "description":"Delegate a helper for this Worker notice under its original user authorization. Supply at most one coordination source."},
                         "relatedRequestId": {"type": "string", "description":"Delegate a helper for this open Worker question under its original user authorization."},
                         "objectiveId": {"type": "string"},
@@ -2834,6 +2835,21 @@ fn coordination_answer_identity(
     })
 }
 
+fn project_isolation_receipt(out: &mut Value, plan: &Value) {
+    let Some(binding) = crate::session_projection::session_delivery_binding(plan) else {
+        return;
+    };
+    out["requestedIsolation"] = binding["requestedIsolation"].clone();
+    out["effectiveIsolation"] = binding["effectiveIsolation"].clone();
+    out["deliveryBinding"] = binding;
+    if plan["delegationOrigin"]["phase"] == "blocked" {
+        out["isolationRevision"] = plan["version"].clone();
+        out["nextAction"] = json!(
+            "Retry with supersedes and expectedIsolationRevision. Supply a current targetRepo candidate or a valid local baseRef as needed."
+        );
+    }
+}
+
 fn execute_project_capability(
     capability: &str,
     args: &Value,
@@ -2881,7 +2897,36 @@ fn execute_project_capability(
         "local.delegation.spawn_session" => {
             let related =
                 args.get("relatedNoticeId").is_some() || args.get("relatedRequestId").is_some();
-            let (spawned, retry_count) = if state.current_input_anchors.is_empty() && !related {
+            let (spawned, retry_count) = if let Some(revision) =
+                args.get("expectedIsolationRevision")
+            {
+                let revision = revision
+                    .as_u64()
+                    .filter(|revision| *revision > 0)
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?;
+                let session = supersedes_target(args)
+                    .filter(|_| !related)
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?;
+                check_quote_scope(&state, supervisor, session)?;
+                let (summary, queued) = supervisor.retry_bot_isolation(
+                    &state,
+                    session,
+                    revision,
+                    args["targetRepo"].as_str(),
+                    args["baseRef"].as_str(),
+                )?;
+                if queued {
+                    state.spawned_session_ids.push(summary.session_id.clone());
+                }
+                (summary, None)
+            } else if let Some(session) = supersedes_target(args)
+                && let Ok(plan) =
+                    supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, session)
+                && plan["delegationOrigin"]["phase"] == "blocked"
+            {
+                check_quote_scope(&state, supervisor, session)?;
+                (supervisor.summarize(&plan), None)
+            } else if state.current_input_anchors.is_empty() && !related {
                 let predecessor = args["supersedes"]
                     .as_str()
                     .filter(|_| state.kind == "wake")
@@ -2908,20 +2953,12 @@ fn execute_project_capability(
                 "queued": spawned.phase == "queued",
                 "approvalId": spawned.approval_id,
             });
-            if let Some(binding) = supervisor
-                .find_plan_by_session(&state.workspace_id, &spawned.session_id)
-                .as_ref()
-                .and_then(crate::session_projection::session_delivery_binding)
+            if let Some(plan) =
+                supervisor.find_plan_by_session(&state.workspace_id, &spawned.session_id)
             {
-                result["requestedIsolation"] = binding["requestedIsolation"].clone();
-                result["effectiveIsolation"] = binding["effectiveIsolation"].clone();
-                result["deliveryBinding"] = binding;
-                if spawned.status == "blocked" {
-                    result["nextAction"] = json!(
-                        "Retry this session with supersedes and a current targetRepo candidate or a valid local baseRef after resolving the diagnostic."
-                    );
-                }
+                project_isolation_receipt(&mut result, &plan);
             }
+
             if let Some(count) = retry_count {
                 result["autoRetryCount"] = json!(count);
                 result["maxAutoRetries"] =
@@ -3012,6 +3049,11 @@ fn execute_project_capability(
                     "independentVerifier": report.independent_verifier,
                     "workerOutput": worker_out,
                 });
+                if let Ok(plan) =
+                    supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)
+                {
+                    project_isolation_receipt(&mut compact_report, &plan);
+                }
                 if let Some(ref question) = report.pending_agent_question {
                     compact_report["pendingAgentQuestion"] = json!(question);
                 }
@@ -3692,5 +3734,97 @@ async fn execute_async_obligation_capability(
             .map_err(Into::into)
         }
         _ => Err(ProjectError::code("tool_not_projected").into()),
+    }
+}
+
+#[cfg(test)]
+mod isolation_tool_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn adr144_spawn_tool_defaults_to_auto_and_retries_by_version() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(4)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Worktrees"))
+            .unwrap();
+        host.ensure_lease(&entry.workspace_id).unwrap();
+        let state = Mutex::new(TurnExecutionState {
+            workspace_id: entry.workspace_id,
+            workspace_path: workspace.path().to_owned(),
+            conversation_id: profile.agent_conversation_id.unwrap(),
+            kind: "user".into(),
+            current_input_anchors: vec!["anchor".into()],
+            valid_user_message_ids: HashSet::from(["anchor".into()]),
+            holds_lease: true,
+            ..Default::default()
+        });
+        for name in ["Repo-A", "Repo-B"] {
+            let repo = workspace.path().join(name);
+            std::fs::create_dir(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            git(&["init", "-b", "main"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                name,
+            ]);
+        }
+        let call = |args: Value| {
+            execute_project_capability(
+                "local.delegation.spawn_session",
+                &args,
+                home.path(),
+                host.supervisor(),
+                host.coordination(),
+                &state,
+                "spawn",
+            )
+            .unwrap_or_else(|failure| panic!("{}", failure.err.code))
+        };
+        let blocked = call(json!({
+            "title":"Test auto", "brief":"Work on Repo-B from origin/not-authorized",
+            "kind":"code", "readOnly":false, "successCriteria":[{"kind":"model_review","description":"Check the outcome"}],
+        }));
+        assert_eq!(blocked["requestedIsolation"], "auto");
+        assert_eq!(blocked["status"], "blocked");
+        assert!(
+            blocked
+                .get("effectiveIsolation")
+                .is_some_and(Value::is_null)
+        );
+        assert_eq!(
+            blocked["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+            "needs-target"
+        );
+        let retry = json!({"supersedes":blocked["sessionId"],
+            "expectedIsolationRevision":blocked["isolationRevision"],"targetRepo":"Repo-A"});
+        let ready = call(retry.clone());
+        assert_eq!(ready["sessionId"], blocked["sessionId"]);
+        assert_eq!(ready["effectiveIsolation"], "worktree");
+        assert_eq!(ready["deliveryBinding"]["repoKey"], "Repo-A");
+        assert_eq!(ready["deliveryBinding"]["baseRef"], "HEAD");
+        assert_eq!(call(retry)["deliveryBinding"], ready["deliveryBinding"]);
+        assert_eq!(state.lock().unwrap().spawned_session_ids.len(), 2);
     }
 }

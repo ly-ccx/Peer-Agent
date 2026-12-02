@@ -2213,23 +2213,6 @@ impl SessionSupervisor {
         if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
             return Err(ProjectError::code("invalid_input"));
         }
-        if dispatch.is_none()
-            && matter.is_none()
-            && retry.is_none()
-            && fresh_followup_attachments.is_none()
-            && let Some(session) = &req.supersedes
-            && let Ok(mut predecessor) =
-                self.plan_for_bot(&req.workspace_id, &req.parent_conversation_id, session)
-            && predecessor["delegationOrigin"]["phase"] == "blocked"
-        {
-            return self.retry_isolation_locked(
-                &mut predecessor,
-                &req.workspace_path,
-                req.target_repo.as_deref(),
-                req.base_ref.as_deref(),
-                None,
-            );
-        }
         let delivery_binding =
             if !self.workspace_binding_current(&req.workspace_id, &req.workspace_path) {
                 let mut binding = json!({"requestedIsolation":req.isolation});
