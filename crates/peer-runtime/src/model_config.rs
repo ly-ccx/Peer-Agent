@@ -179,6 +179,7 @@ fn resolve_with_context(
         .as_object()
         .ok_or(ModelError::new("model_config_invalid"))?
         .clone();
+    flat.remove("reasoningEffortValues");
     flat.extend(
         m.as_object()
             .ok_or(ModelError::new("model_config_invalid"))?

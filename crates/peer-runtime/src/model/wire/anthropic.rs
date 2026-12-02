@@ -162,28 +162,40 @@ pub(super) fn encode(i: &WireInput<'_>) -> Result<Value, ModelError> {
                     body["output_config"] = json!({"effort":effort(o,false)});
                 }
                 "anthropic-enabled-budget" => {
+                    const MAX_THINKING_BUDGET: f64 = 40960.;
+                    const MIN_THINKING_BUDGET: f64 = 1024.;
+                    let is_max = o.effort == "max";
                     let budget = numeric_effort(
                         o,
                         match o.effort.as_str() {
                             "low" => 4096.,
                             "high" | "xhigh" => 32768.,
+                            "max" => MAX_THINKING_BUDGET,
                             _ => 10240.,
                         },
-                        10240.,
+                        if is_max { MAX_THINKING_BUDGET } else { 10240. },
                     );
-                    let (budget, max) = if let Some(limit) = token_limit(o.max_output_tokens) {
-                        if limit < 2. {
-                            (1., limit)
+                    let limit = token_limit(o.max_output_tokens);
+                    // Keep the existing legacy budgets, while a new max request must
+                    // fit the Anthropic minimum and leave room for a reply.
+                    let minimum = if is_max { MIN_THINKING_BUDGET } else { 1. };
+                    if !is_max || limit.is_none_or(|limit| limit > minimum) {
+                        let budget = budget.max(minimum);
+                        let (budget, max) = if let Some(limit) = limit {
+                            if limit < 2. {
+                                (1., limit)
+                            } else {
+                                let reserve = reply.min((limit / 2.).floor()).max(1.);
+                                let budget = budget.min(limit - reserve).max(minimum);
+                                (budget, (budget + reply).min(limit).max(budget + 1.))
+                            }
                         } else {
-                            let reserve = reply.min((limit / 2.).floor()).max(1.);
-                            let budget = budget.min(limit - reserve).max(1.);
-                            (budget, (budget + reply).min(limit).max(budget + 1.))
-                        }
-                    } else {
-                        (budget, budget + reply)
-                    };
-                    body["thinking"] = json!({"type":"enabled","budget_tokens":token_json(budget)});
-                    body["max_tokens"] = token_json(max);
+                            (budget, budget + reply)
+                        };
+                        body["thinking"] =
+                            json!({"type":"enabled","budget_tokens":token_json(budget)});
+                        body["max_tokens"] = token_json(max);
+                    }
                 }
                 _ => {}
             }
@@ -206,4 +218,84 @@ pub(super) fn encode(i: &WireInput<'_>) -> Result<Value, ModelError> {
         }
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_max_budget_exceeds_default_and_respects_the_output_limit() {
+        let mut options = GenerationOptions {
+            supports_reasoning: true,
+            reasoning_param_style: Some("anthropic-enabled-budget".into()),
+            ..GenerationOptions::default()
+        };
+        let request = |options: &GenerationOptions| {
+            super::encode(&WireInput {
+                model: "glm-5.4",
+                system: "",
+                stable_system: None,
+                messages: &[],
+                tools: None,
+                options,
+            })
+            .unwrap()
+        };
+        for (effort, budget) in [
+            ("low", 4096),
+            ("medium", 10240),
+            ("default", 10240),
+            ("high", 32768),
+            ("xhigh", 32768),
+            ("max", 40960),
+        ] {
+            options.effort = effort.into();
+            let body = request(&options);
+            assert_eq!(body["thinking"]["budget_tokens"], budget, "{effort}");
+            assert_eq!(body["max_tokens"], budget + 16384, "{effort}");
+        }
+
+        options.effort = "off".into();
+        assert!(request(&options).get("thinking").is_none());
+        options.effort = "max".into();
+        for (limit, budget) in [(16384, 8192), (1025, 1024)] {
+            options.max_output_tokens = Some(f64::from(limit));
+            let body = request(&options);
+            assert_eq!(body["max_tokens"], limit);
+            assert_eq!(body["thinking"]["budget_tokens"], budget);
+            assert!(body.get("output_config").is_none());
+        }
+        options.max_output_tokens = Some(1024.);
+        let body = request(&options);
+        assert_eq!(body["max_tokens"], 1024);
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn manual_max_budget_uses_numeric_map_and_ignores_a_symbolic_max() {
+        let mut options = GenerationOptions {
+            effort: "max".into(),
+            supports_reasoning: true,
+            reasoning_param_style: Some("anthropic-enabled-budget".into()),
+            ..GenerationOptions::default()
+        };
+        for (mapped, budget) in [
+            (json!(36000), 36000),
+            (json!(" 36000 "), 36000),
+            (json!("max"), 40960),
+        ] {
+            options.reasoning_effort_map = Some(json!({"max": mapped}));
+            let body = super::encode(&WireInput {
+                model: "glm-5.4",
+                system: "",
+                stable_system: None,
+                messages: &[],
+                tools: None,
+                options: &options,
+            })
+            .unwrap();
+            assert_eq!(body["thinking"]["budget_tokens"], budget);
+        }
+    }
 }

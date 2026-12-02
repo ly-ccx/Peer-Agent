@@ -441,25 +441,35 @@ describe('Provider message encoders', () => {
     assert.equal(body.max_tokens, 16384);
   });
 
-  it('maps each thinking tier to a distinct Anthropic budget (enabled format)', () => {
-    const make = (effort) => encodeAnthropicMessagesRequest({
+  it('maps supported Anthropic thinking tiers to increasing manual budgets', () => {
+    const make = (effort, maxOutputTokens, reasoningEffortMap) => encodeAnthropicMessagesRequest({
       model: 'claude-test',
       system: 'system prompt',
       messages: [{ role: 'user', content: 'hello' }],
       tools: [{ name: 'bash' }],
       effort,
       supportsReasoning: true,
+      maxOutputTokens,
+      reasoningEffortMap,
     });
 
     const low = make('low');
     const def = make('default');
     const high = make('high');
     const xhigh = make('xhigh');
+    const max = make('max');
 
     assert.equal(low.thinking.budget_tokens, 4096);
     assert.equal(def.thinking.budget_tokens, 10240);
     assert.equal(high.thinking.budget_tokens, 32768);
     assert.equal(xhigh.thinking.budget_tokens, 32768);
+    assert.equal(max.thinking.budget_tokens, 40960);
+    assert.equal(max.max_tokens, 57344);
+    assert.deepEqual(make('max', 16384).thinking, { type: 'enabled', budget_tokens: 8192 });
+    assert.equal(make('max', 16384).max_tokens, 16384);
+    assert.equal(make('max', 1024).thinking, undefined);
+    assert.equal(make('max', undefined, { max: '36000' }).thinking.budget_tokens, 36000);
+    assert.equal(make('max', undefined, { max: 'max' }).thinking.budget_tokens, 40960);
     // 基础三档严格递增, 确保"简洁/标准/深度"真正区分。
     assert.ok(low.thinking.budget_tokens < def.thinking.budget_tokens);
     assert.ok(def.thinking.budget_tokens < high.thinking.budget_tokens);

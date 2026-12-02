@@ -17,8 +17,8 @@ const OPENAI_REASONING_EFFORT = {
   xhigh: 'xhigh',
   max: 'max',
 };
-const ANTHROPIC_THINKING_BUDGET = { low: 4096, default: 10240, high: 32768, xhigh: 32768 };
-const QWEN_THINKING_BUDGET = { low: 1024, default: 4096, high: 8192, xhigh: 16384 };
+const ANTHROPIC_THINKING_BUDGET = { low: 4096, default: 10240, high: 32768, xhigh: 32768, max: 40960 };
+const QWEN_THINKING_BUDGET = { low: 1024, default: 4096, high: 8192, xhigh: 16384, max: 16384 };
 // Anthropic output_config.effort 原生枚举为 low/medium/high/xhigh/max（与 thinking 是
 // adaptive 还是 enabled 无关，effort 始终属于顶层 output_config）。Peer Agent 的 xhigh
 // 忠实映射到原生 xhigh；max 对 Claude 非通用，但 DeepSeek Anthropic 官方支持 max。
@@ -54,13 +54,16 @@ function positiveTokenLimit(value, fallback) {
 // 开思考时 max_tokens = 思考预算 + 回复预算, 因此两者都必须夹进天花板内,
 // 同时保持 max_tokens > budget_tokens (Anthropic 契约要求)。
 // 分配顺序: 先给回复留一份预算(最多半个输出窗口), 思考预算再退让到剩余空间。
-function clampAnthropicThinkingAllocation({ outputCeiling, budgetTokens, replyTokenLimit }) {
+function clampAnthropicThinkingAllocation({ outputCeiling, budgetTokens, replyTokenLimit, effort }) {
   const limit = positiveTokenLimit(outputCeiling, null);
+  const minimum = effort === 'max' ? 1024 : 1;
+  if (effort === 'max' && limit !== null && limit <= minimum) return null;
+  budgetTokens = Math.max(minimum, budgetTokens);
   if (!limit) return { budgetTokens, maxTokens: budgetTokens + replyTokenLimit };
   // 天花板小于 2 时无法同时满足"夹进上限"和"max_tokens > budget_tokens", 退化到最小合法请求。
   if (limit < 2) return { budgetTokens: 1, maxTokens: limit };
   const replyReserve = Math.max(1, Math.min(replyTokenLimit, Math.floor(limit / 2)));
-  const clampedBudget = Math.max(1, Math.min(budgetTokens, limit - replyReserve));
+  const clampedBudget = Math.max(minimum, Math.min(budgetTokens, limit - replyReserve));
   return {
     budgetTokens: clampedBudget,
     maxTokens: Math.max(clampedBudget + 1, Math.min(clampedBudget + replyTokenLimit, limit)),
@@ -147,7 +150,8 @@ export function encodeOpenAIChatRequest({
     }
   } else if (supportsReasoning && reasoningParamStyle === 'qwen-enable' && effort && effort !== 'off') {
     body.enable_thinking = true;
-    body.thinking_budget = mappedNumericEffort(effort, reasoningEffortMap, QWEN_THINKING_BUDGET) ?? QWEN_THINKING_BUDGET.default;
+    body.thinking_budget = mappedNumericEffort(effort, reasoningEffortMap, QWEN_THINKING_BUDGET)
+      ?? QWEN_THINKING_BUDGET[effort === 'max' ? 'max' : 'default'];
   }
   return body;
 }
@@ -392,19 +396,20 @@ export function encodeAnthropicMessagesRequest({
       body.output_config = { effort: mappedEffortValue(effort, reasoningEffortMap, ANTHROPIC_OUTPUT_EFFORT, 'default') ?? 'medium' };
     } else if (paramStyle === 'anthropic-enabled-budget'
       && !(reasoningEffortMap && typeof reasoningEffortMap === 'object' && !Object.keys(reasoningEffortMap).length)) {
-      const budgetTokens = mappedNumericEffort(effort, reasoningEffortMap, ANTHROPIC_THINKING_BUDGET) ?? ANTHROPIC_THINKING_BUDGET.default;
+      const budgetTokens = mappedNumericEffort(effort, reasoningEffortMap, ANTHROPIC_THINKING_BUDGET)
+        ?? ANTHROPIC_THINKING_BUDGET[effort === 'max' ? 'max' : 'default'];
       // max_tokens 必须严格大于 budget_tokens, 并额外预留回复 token;
       // 但整体不得越过渠道声明的输出上限(maxOutputTokens), 否则上游 400。
       const allocation = clampAnthropicThinkingAllocation({
         outputCeiling: maxOutputTokens,
         budgetTokens,
         replyTokenLimit,
+        effort,
       });
-      body.thinking = {
-        type: 'enabled',
-        budget_tokens: allocation.budgetTokens,
-      };
-      body.max_tokens = allocation.maxTokens;
+      if (allocation) {
+        body.thinking = { type: 'enabled', budget_tokens: allocation.budgetTokens };
+        body.max_tokens = allocation.maxTokens;
+      }
     }
   }
   // 部分网关(如 idealab adaptive 链路)只写缓存、从不返回 cache_read，
