@@ -9,7 +9,7 @@ Bind a repository or working folder to a **Project Bot**. It keeps the project�
 
 Tell the Bot what you want to achieve and where it should stop for your input. It scopes the work, delegates execution and follows up in the background. Keep using the main conversation to steer. Open the **Work Panel** to see the details, and expect a compact delivery card in the main conversation when the work is verified and delivered.
 
-> This guide follows the 0.1 Project Bot development line. This release candidate targets beta channel **`0.1.0-rc.48`**. Stable `0.0.18` uses the classic interface. Check the notes for your installed build. [Published releases](https://github.com/ly-ccx/Peer-Agent/releases)
+> This guide follows the 0.1 Project Bot development line. This release candidate targets beta channel **`0.1.0-rc.49`**. Stable `0.0.18` uses the classic interface. Check the notes for your installed build. [Published releases](https://github.com/ly-ccx/Peer-Agent/releases)
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
@@ -50,7 +50,7 @@ In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux
 
 On Linux x64, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb` from the release. AppImage updates use the feed for that channel, `beta-linux.yml` for preview builds or `latest-linux.yml` for stable builds that provide Linux updates.
 
-Peer Frost v2 has dark and paper-light appearances and illustrated cats that peek in from the lower left. The Work Panel docks at 344 px in a wide Bot view and opens within the Bot’s main area on narrow windows, leaving the sidebar and top bar available. Open Markdown, source with line numbers or a Diff beside the conversation. An eligible file outside the workspace requires confirmation for a single read-only preview.
+Peer Frost v2 has dark and paper-light appearances and illustrated cats that peek in from the lower left. The Work Panel opens as a rounded floating card. The conversation makes room on wide layouts, and the card stays inside the Bot’s main area on narrow layouts, keeping the sidebar and top bar available. Open Markdown, source with line numbers or a Diff beside the conversation. An eligible file outside the workspace requires confirmation for a single read-only preview.
 
 ### Native terminal and CLI
 
