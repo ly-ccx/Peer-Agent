@@ -223,3 +223,38 @@ async fn auth_held_matter_keeps_its_execution_slot_while_main_chat_completes() {
     assert_eq!(snapshot.executed_cursor.as_deref(), Some("main-next"));
     assert_eq!(snapshot.execution_depth, 0);
 }
+
+#[tokio::test]
+async fn delivery_requires_a_durable_recovery_barrier_for_the_current_lease() {
+    let home = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, _) = host
+        .bind_workspace(project.path(), Some("Barrier"))
+        .unwrap();
+    let ws = &entry.workspace_id;
+    host.ensure_lease(ws).unwrap();
+    let cancel = CancellationToken::new();
+    let diagnostic = host.recovery().diagnostic_file(ws).unwrap();
+    std::fs::create_dir(&diagnostic).unwrap();
+    assert!(host.recover_workspace_barrier(ws, &cancel).await.is_err());
+    assert!(
+        matches!(host.prepare_input_delivery(ws), Err(error) if error.code == "RECOVERY_REQUIRED")
+    );
+    std::fs::remove_dir(diagnostic).unwrap();
+    host.recover_workspace_barrier(ws, &cancel).await.unwrap();
+    assert!(host.prepare_input_delivery(ws).is_ok());
+
+    let lease = home
+        .path()
+        .join("project-runtime")
+        .join(ws)
+        .join("host.lease");
+    std::fs::remove_file(lease).unwrap();
+    host.ensure_lease(ws).unwrap();
+    assert!(
+        matches!(host.prepare_input_delivery(ws), Err(error) if error.code == "RECOVERY_REQUIRED")
+    );
+    host.recover_workspace_barrier(ws, &cancel).await.unwrap();
+    assert!(host.prepare_input_delivery(ws).is_ok());
+}

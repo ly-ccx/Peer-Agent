@@ -493,6 +493,8 @@ impl NativeProjectHost {
         if self.coordination.heartbeat(workspace_id, now_ms)? {
             return Ok(LeaseStatus::Acquired { took_over: false });
         }
+        // A recovery receipt belongs to the lease generation that ran it.
+        self.recovery.drop_workspace(workspace_id);
         match self
             .leases
             .acquire(workspace_id, &self.host_identity, now_ms)?
@@ -2495,10 +2497,15 @@ impl NativeProjectHost {
             .as_ref()
             .and_then(|p| p.agent_conversation_id.clone());
 
+        let epoch = self.lease_epoch(workspace_id);
         self.recovery
             .run_phases(
                 workspace_id,
-                |ws| self.holds_lease(ws),
+                |ws| {
+                    epoch
+                        .as_deref()
+                        .is_some_and(|epoch| self.holds_lease_generation(ws, epoch))
+                },
                 |phase, mut counts| {
                     let ws_path = ws_path.clone();
                     let digest_time = digest_time.clone();
