@@ -10,7 +10,7 @@ use crate::{
         ModelContinuation, ModelError, ModelObservation, ModelToolCall, ModelTurn, NativeModel,
         PreparedRequest,
     },
-    providers::{ProviderRegistry, RuntimeMode, RuntimeProjection},
+    providers::{CapabilityProvider, ProviderRegistry, RuntimeMode, RuntimeProjection},
     session_host::{LocalPermissionDecision, PermissionInput},
     system_context::{
         ConversationContext, assemble_conversation_context,
@@ -43,6 +43,7 @@ use std::{
     time::Duration,
 };
 mod background_shell;
+mod direct_reissue;
 mod direct_turn;
 mod effect;
 mod explorer;
@@ -54,7 +55,10 @@ mod permission;
 mod readonly_worker;
 mod recovery;
 mod resource_claims;
-pub use direct_turn::{DirectToolResult, DirectTurnOptions, DirectTurnToolExecutor};
+pub use direct_reissue::DirectTurnRecovery;
+pub use direct_turn::{
+    DirectProjectionGuard, DirectToolResult, DirectTurnOptions, DirectTurnToolExecutor,
+};
 mod runner;
 mod tool;
 mod user_input;
@@ -872,6 +876,11 @@ impl NativeConversationRuntime {
             claims: Default::default(),
             direct_result: None,
             project_lease: None,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
         let result = async {
             host.source_current()?;
@@ -1491,6 +1500,11 @@ impl NativeConversationRuntime {
             claims: Default::default(),
             direct_result: None,
             project_lease,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
         let mut runner_stop = None;
         let result = async {
@@ -1960,6 +1974,11 @@ impl NativeConversationRuntime {
             claims: Default::default(),
             direct_result: None,
             project_lease: None,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
 
         let mut explorer_error = None;
@@ -2276,6 +2295,11 @@ impl NativeConversationRuntime {
             claims: Default::default(),
             direct_result: None,
             project_lease: None,
+            direct_call_id: None,
+            direct_admitted_at: None,
+            direct_writes_closed: false,
+            direct_reissue: None,
+            direct_remote: false,
         };
 
         let admission = goal_store.begin_ordinary_runner_with_resume(
@@ -2472,6 +2496,11 @@ struct Host<'a> {
     claims: resource_claims::Claims,
     direct_result: Option<DirectToolResult>,
     project_lease: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    direct_call_id: Option<String>,
+    direct_admitted_at: Option<std::time::Instant>,
+    direct_writes_closed: bool,
+    direct_reissue: Option<DirectTurnRecovery>,
+    direct_remote: bool,
 }
 struct PreparedAssistant {
     message_id: String,
@@ -2690,7 +2719,7 @@ impl Host<'_> {
         });
         if self.surface == ExecutionSurface::DirectTurn {
             let direct = tagged.get_or_insert_with(|| message.clone());
-            direct["kind"] = json!("agent_activity");
+            direct["kind"] = json!("direct_tool_step");
             direct["turnId"] = json!(self.identity.stream_id);
         }
         self.expected = self

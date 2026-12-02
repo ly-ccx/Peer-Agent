@@ -33,7 +33,12 @@ pub fn automatic_access_decision(level: &str, prompt: &Value, bot: bool) -> Opti
     None
 }
 pub fn evaluate_project_agent_turn(input: &Value) -> Value {
-    if input["mode"] != "project_agent" && input["role"] != "project_agent" {
+    if input["mode"] != "project_agent"
+        && !matches!(
+            input["role"].as_str(),
+            Some("project_agent" | "matter_thread")
+        )
+    {
         return json!({"applies":false,"allowed":true});
     }
     let capability = input["capabilityId"].as_str();

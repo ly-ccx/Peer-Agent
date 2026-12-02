@@ -529,7 +529,7 @@ pub(crate) fn project_bot_attention_with_cards_and_queued(
         if !matches!(state, "open" | "stale") {
             continue;
         }
-        if approval["kind"] == "image_read_grant" {
+        if approval["kind"] == "image_read_grant" || ApprovalStore::is_project_turn(approval) {
             continue;
         }
         let session_id = approval["sessionId"].as_str();

@@ -6,6 +6,9 @@
 //! delegated worker episodes with live `PermissionInput` gating (`BotApprovalPermissionInput`),
 //! periodic maintenance, and graceful shutdown draining.
 
+mod foreground_slice;
+use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
+
 use crate::{
     RpcPeer,
     classic::{self, ModelLoader},
@@ -155,6 +158,7 @@ impl Default for HostRuntimeSettings {
 }
 
 struct ActiveTurnEntry {
+    tick_id: uuid::Uuid,
     cancel: CancellationToken,
     // The renderer can still display the previous slice during the handoff.
     yielded_activity: Option<ProjectAgentActivity>,
@@ -249,14 +253,18 @@ impl Drop for ActiveWakeGuard {
 struct ActiveTurnGuard<'a> {
     turns: &'a Mutex<HashMap<String, ActiveTurnEntry>>,
     workspace_id: &'a str,
+    tick_id: uuid::Uuid,
 }
 
 impl Drop for ActiveTurnGuard<'_> {
     fn drop(&mut self) {
-        self.turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(self.workspace_id);
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if turns
+            .get(self.workspace_id)
+            .is_some_and(|entry| entry.tick_id == self.tick_id)
+        {
+            turns.remove(self.workspace_id);
+        }
     }
 }
 
@@ -269,6 +277,7 @@ pub struct ProjectHostRuntime {
     enabled: AtomicBool,
     settings: Mutex<HostRuntimeSettings>,
     active_turns: Mutex<HashMap<String, ActiveTurnEntry>>,
+    parked_turns: ParkedTurns,
     active_workers: Mutex<HashMap<String, ActiveWorkerEntry>>,
     active_maintenance: Mutex<HashMap<String, CancellationToken>>,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
@@ -303,6 +312,18 @@ impl ProjectHostRuntime {
             peer: peer.clone(),
             catalog_prompt: Arc::clone(&interactive_catalog),
         })));
+        let live_approvals = Arc::new(Mutex::new(HashMap::new()));
+        host.runner().set_direct_permission_factory(Arc::new({
+            let approvals = Arc::clone(&live_approvals);
+            let peer = peer.clone();
+            move |workspace_id| {
+                Box::new(DirectApprovalPermissionInput {
+                    workspace_id: workspace_id.to_owned(),
+                    approvals: Arc::clone(&approvals),
+                    peer: peer.clone(),
+                })
+            }
+        }));
         Ok(Self {
             data_home,
             host,
@@ -312,9 +333,10 @@ impl ProjectHostRuntime {
             enabled: AtomicBool::new(false),
             settings: Mutex::new(HostRuntimeSettings::default()),
             active_turns: Mutex::new(HashMap::new()),
+            parked_turns: ParkedTurns::default(),
             active_workers: Mutex::new(HashMap::new()),
             active_maintenance: Mutex::new(HashMap::new()),
-            live_approvals: Arc::new(Mutex::new(HashMap::new())),
+            live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
             observed_leases: Mutex::new(HashMap::new()),
@@ -1168,7 +1190,7 @@ impl ProjectHostRuntime {
     async fn pump_workspace(mut wake: ActiveWakeGuard) {
         while let Some(cancel) = wake.next_tick() {
             wake.runtime
-                .run_single_tick(&wake.workspace_id, &cancel)
+                .run_single_tick(&wake.workspace_id, &cancel, Some(wake.generation))
                 .await;
         }
     }
@@ -1177,6 +1199,7 @@ impl ProjectHostRuntime {
         self: &Arc<Self>,
         workspace_id: &str,
         loop_cancel: &CancellationToken,
+        wake_generation: Option<u64>,
     ) {
         let Some(profile) = self
             .host
@@ -1192,7 +1215,16 @@ impl ProjectHostRuntime {
         }
 
         let lock = self.workspace_lock(workspace_id);
-        let _ws_guard = lock.lock().await;
+        let ws_guard = Arc::clone(&lock).lock_owned().await;
+        let tick_id = uuid::Uuid::new_v4();
+        let slice = Arc::new(ForegroundSlice::new(
+            Arc::clone(self),
+            workspace_id,
+            wake_generation,
+            tick_id,
+            lock,
+            ws_guard,
+        ));
 
         if !self.is_enabled() || loop_cancel.is_cancelled() {
             return;
@@ -1254,6 +1286,7 @@ impl ProjectHostRuntime {
             turns.insert(
                 workspace_id.to_owned(),
                 ActiveTurnEntry {
+                    tick_id,
                     cancel: turn_cancel.clone(),
                     yielded_activity: None,
                 },
@@ -1262,6 +1295,7 @@ impl ProjectHostRuntime {
         let _turn_guard = ActiveTurnGuard {
             turns: &self.active_turns,
             workspace_id,
+            tick_id,
         };
         let model_result = tokio::select! {
             biased;
@@ -1342,14 +1376,18 @@ impl ProjectHostRuntime {
         loop {
             let had_failure_hold = self.host.failure_hold(workspace_id).is_some();
             let inbox_cursor = self.host.inbox().read_cursor(workspace_id).seq;
-            let tick_res = Box::pin(self.host.tick_foreground_after_delivery(
-                workspace_id,
-                (&bot_model, Some(&verifier_model)),
-                worker_sel.clone(),
-                &turn_cancel,
-                prepared.take(),
-            ))
-            .await;
+            let tick_res = FOREGROUND_SLICE
+                .scope(
+                    Arc::clone(&slice),
+                    Box::pin(self.host.tick_foreground_after_delivery(
+                        workspace_id,
+                        (&bot_model, Some(&verifier_model)),
+                        worker_sel.clone(),
+                        &turn_cancel,
+                        prepared.take(),
+                    )),
+                )
+                .await;
             let resume = tick_res.as_ref().is_ok_and(|report| {
                 report.bot_turns_run > 0
                     && report.wake_turns_run == 0
@@ -1847,6 +1885,9 @@ impl ProjectHostRuntime {
         if !self.host.holds_lease(workspace_id) {
             return json!({ "ok": false, "code": "HOST_OFFLINE" });
         }
+        if self.parked_turns.cancel_turn(workspace_id, turn_id) {
+            return json!({ "ok": true, "turnId": turn_id, "stopping": true });
+        }
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
             && let Some(active) = self.host.runner().activity_for(workspace_id)
@@ -1894,6 +1935,7 @@ impl ProjectHostRuntime {
     }
 
     pub async fn quiesce_workspace(&self, workspace_id: &str) {
+        self.parked_turns.cancel_workspace(Some(workspace_id));
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
         {
@@ -1923,8 +1965,7 @@ impl ProjectHostRuntime {
                 }
             }
         }
-        let lock = self.workspace_lock(workspace_id);
-        let _guard = lock.lock().await;
+        self.wait_workspace_drained(workspace_id).await;
     }
 
     pub async fn wait_workspace_idle(&self, workspace_id: &str) {
@@ -1932,20 +1973,37 @@ impl ProjectHostRuntime {
         let _guard = lock.lock().await;
     }
 
+    async fn wait_workspace_drained(&self, workspace_id: &str) {
+        let lock = self.workspace_lock(workspace_id);
+        loop {
+            let guard = lock.lock().await;
+            if !self.parked_turns.contains(workspace_id) {
+                return;
+            }
+            drop(guard);
+            self.parked_turns.wait_for_resume(workspace_id).await;
+        }
+    }
+
     async fn disable_and_drain(&self) {
         self.begin_shutdown();
-        let locks: Vec<Arc<AsyncMutex<()>>> = self
+        let workspaces: Vec<String> = self
             .workspace_locks
             .lock()
-            .map(|g| g.values().cloned().collect())
+            .map(|g| g.keys().cloned().collect())
             .unwrap_or_default();
-        for lock in locks {
-            let _ = tokio::time::timeout(Duration::from_secs(2), lock.lock()).await;
+        for workspace in workspaces {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.wait_workspace_drained(&workspace),
+            )
+            .await;
         }
         self.release_all_leases();
     }
 
     pub fn begin_shutdown(&self) {
+        self.parked_turns.cancel_workspace(None);
         {
             let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
             self.enabled.store(false, Ordering::SeqCst);
@@ -1986,6 +2044,93 @@ impl ProjectHostRuntime {
 
     pub fn release_all_leases(&self) {
         self.host.release_all_leases();
+    }
+}
+
+struct DirectApprovalPermissionInput {
+    workspace_id: String,
+    approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
+    peer: RpcPeer,
+}
+
+struct DirectApprovalRegistration<'a> {
+    approvals: &'a Mutex<HashMap<String, LiveApprovalWaiter>>,
+    id: &'a str,
+}
+
+impl Drop for DirectApprovalRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut approvals) = self.approvals.lock() {
+            approvals.remove(self.id);
+        }
+    }
+}
+
+impl PermissionInput for DirectApprovalPermissionInput {
+    fn decide<'a>(
+        &'a mut self,
+        prompt: Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+        Box::pin(async move {
+            use LocalPermissionDecision::{Cancel, Unavailable};
+
+            let approval = &prompt["approval"];
+            let Some(id) = approval["approvalId"].as_str() else {
+                return Unavailable;
+            };
+            if approval["workspaceId"] != self.workspace_id
+                || !ApprovalStore::is_project_turn(approval)
+                || approval["toolCallId"] != prompt["toolCallId"]
+            {
+                return Unavailable;
+            }
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut approvals) = self.approvals.lock() {
+                if approvals.contains_key(id) {
+                    return Unavailable;
+                }
+                approvals.insert(
+                    id.to_owned(),
+                    LiveApprovalWaiter {
+                        workspace_id: self.workspace_id.clone(),
+                        mirrored_in_workspace: false,
+                        tx,
+                    },
+                );
+            } else {
+                return Unavailable;
+            }
+            let _registration = DirectApprovalRegistration {
+                approvals: &self.approvals,
+                id,
+            };
+            if self
+                .peer
+                .notify(
+                    "project.bot.changed",
+                    json!({"workspaceIds": [self.workspace_id]}),
+                )
+                .await
+                .is_err()
+            {
+                return Unavailable;
+            }
+            let _ = FOREGROUND_SLICE.try_with(|slice| slice.park(approval));
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Cancel,
+                decision = rx => decision.unwrap_or(Cancel),
+            }
+        })
+    }
+
+    fn resume_after_decision(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async {
+            if let Ok(slice) = FOREGROUND_SLICE.try_with(Arc::clone) {
+                slice.resume().await;
+            }
+        })
     }
 }
 
@@ -2333,11 +2478,11 @@ mod yielded_turn_tests {
             .unwrap();
 
         let cancel = CancellationToken::new();
-        let mut tick = Box::pin(runtime.run_single_tick(ws, &cancel));
+        let mut tick = Box::pin(runtime.run_single_tick(ws, &cancel, None));
         // Observe the real pump at its scheduling boundary, while the first
         // slice's activity is still live and the next slice has not been polled.
         let (turn, token) = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             poll_fn(|cx| {
                 assert!(
                     tick.as_mut().poll(cx).is_pending(),

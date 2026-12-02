@@ -124,6 +124,7 @@ fn evaluate_automation_policy(
         permission,
         ProviderPermission::UserInput
             | ProviderPermission::ConversationGoal
+            | ProviderPermission::ProjectControl
             | ProviderPermission::WorkingPlan
             | ProviderPermission::ShellStop
     ) {
@@ -288,8 +289,10 @@ impl Host<'_> {
             .map(|s| s.value())
             .or_else(|| operation.write_scope.cloned())
             .unwrap_or_else(|| json!(capability));
-        let permitted =
-            !operation.requires_process_approval && automatic(level, permission, risk, inside);
+        let project_control = permission == ProviderPermission::ProjectControl;
+        let permitted = self.direct_reissue.is_none()
+            && !operation.requires_process_approval
+            && (project_control || automatic(level, permission, risk, inside));
         let automation = self
             .automation_policy
             .as_ref()
@@ -299,6 +302,15 @@ impl Host<'_> {
             && (permission != ProviderPermission::Read || inside == Some(false))
         {
             (false, "explorer_scope_denied", None, false)
+        } else if project_control && self.surface != ExecutionSurface::DirectTurn {
+            (false, "out_of_scope", None, false)
+        } else if self.direct_remote
+            && (!matches!(
+                permission,
+                ProviderPermission::Read | ProviderPermission::ProjectControl
+            ) || inside == Some(false))
+        {
+            (false, "desktop_approval_required", None, false)
         } else if permission == ProviderPermission::UserInput {
             if self.interactive_user_input {
                 (
@@ -338,6 +350,8 @@ impl Host<'_> {
                 true,
                 if permission == ProviderPermission::ShellStop {
                     "shell_task_stop_same_scope"
+                } else if project_control {
+                    "host_policy_project_control"
                 } else if permission == ProviderPermission::ConversationGoal {
                     "host_policy_conversation_goal"
                 } else if permission == ProviderPermission::WorkingPlan {
@@ -460,16 +474,34 @@ impl Host<'_> {
             ..
         } = operation;
         self.source_current()?;
+        if self
+            .direct_reissue
+            .as_ref()
+            .is_some_and(|reissue| &reissue.scope != scope)
+        {
+            return Err(HostError("project_reissue_scope_changed"));
+        }
         let store = ApprovalStore::new(&self.home);
         let id = format!("approval-{call}-{}", uuid::Uuid::new_v4());
         let at = now();
-        let deadline = (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+        let now_utc = time::OffsetDateTime::now_utc();
+        let expiry = now_utc + time::Duration::minutes(5);
+        let expiry = self
+            .direct_reissue
+            .as_ref()
+            .map_or(expiry, |reissue| expiry.min(reissue.expires_at));
+        let wait = Duration::try_from(expiry - now_utc)
+            .map_err(|_| HostError("permission_wait_expired"))?;
+        let deadline = expiry
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|_| HostError("invalid_host_time"))?;
         let policy = self
             .access
             .policy_revision(&self.identity.stream_id, revision)?;
         let direct = self.surface == ExecutionSurface::DirectTurn;
+        if self.direct_remote {
+            return Ok((false, "desktop_approval_required", None));
+        }
         let bot = if direct {
             self.access.bot_principal()?
         } else {
@@ -489,7 +521,9 @@ impl Host<'_> {
             deadline_at: Some(&deadline),
         };
         let row = if direct {
-            store.open_project_turn(&request, call)?
+            let operation_digest = peer_protocol::approval_args_digest(args)
+                .map_err(|_| HostError("permission_arguments_invalid"))?;
+            store.open_project_turn(&request, call, &operation_digest, scope)?
         } else {
             store.open(&request, None)?
         };
@@ -499,7 +533,7 @@ impl Host<'_> {
             .ok_or(HostError("permission_unavailable"))?;
         let access = self.access.clone();
         let owned = self.owned.clone();
-        let prompt = json!({
+        let mut prompt = json!({
             "approval": row,
             "toolCallId": call,
             "tool": tool,
@@ -511,9 +545,21 @@ impl Host<'_> {
             "scopes": [scope],
             "executionResourceScopes": resource_scopes,
         });
+        if direct {
+            let run = self
+                .store
+                .read_conversation_execution(&self.identity.conversation_id)?
+                .ok_or(HostError("conversation_execution_changed"))?;
+            let pending = run
+                .pending_tools
+                .iter()
+                .find(|pending| pending.tool_call_id == call)
+                .ok_or(HostError("conversation_execution_changed"))?;
+            prompt["preparedMessageId"] = json!(pending.message_id);
+        }
         let result=self.wait_owned(async {
             let decision=input.decide(prompt,&owned);tokio::pin!(decision);
-            let expiry=tokio::time::sleep(Duration::from_secs(300));tokio::pin!(expiry);
+            let expiry=tokio::time::sleep(wait);tokio::pin!(expiry);
             let mut tick=tokio::time::interval(Duration::from_millis(100));
             loop {tokio::select!{biased;
                 _=owned.cancelled()=>return (LocalPermissionDecision::Cancel,false),
@@ -522,15 +568,25 @@ impl Host<'_> {
                 result=&mut decision=>return (result,false),
             }}
         }).await;
+        input.resume_after_decision().await;
         self.permission = Some(input);
+        if direct && self.project_lease.is_some_and(|lease| !lease()) {
+            return Err(HostError("project_host_lease_changed"));
+        }
         let (mut decision, changed) = match result {
             Ok(decision) => decision,
             Err(error) => (LocalPermissionDecision::Cancel, error.0 != "CANCELLED"),
         };
-        let current = self.source_current();
+        let current = if direct {
+            self.direct_approval_source_current()
+        } else {
+            self.source_current()
+        };
         let cancelled = current == Err(HostError("CANCELLED"));
         if cancelled {
             decision = LocalPermissionDecision::Cancel;
+        } else if direct && time::OffsetDateTime::now_utc() >= expiry {
+            decision = LocalPermissionDecision::Timeout;
         }
         let policy_changed =
             !cancelled && (changed || self.access.snapshot()?.1 != revision || current.is_err());
@@ -600,15 +656,56 @@ impl Host<'_> {
             }
             LocalPermissionDecision::Deny => (false, "denied_in_tui", None),
             LocalPermissionDecision::Unavailable => (false, "tui_approval_unavailable", None),
+            LocalPermissionDecision::Cancel if direct && !cancelled => {
+                (false, "permission_cancelled", None)
+            }
             LocalPermissionDecision::Cancel => {
                 (false, "permission_cancelled", Some(HostError("CANCELLED")))
             }
+            LocalPermissionDecision::Timeout if direct => (false, "permission_wait_expired", None),
             LocalPermissionDecision::Timeout => (
                 false,
                 "permission_wait_expired",
                 Some(HostError("waiting_user")),
             ),
         })
+    }
+
+    /// The workspace pump can durably enqueue a followup while this turn has
+    /// lent its foreground slice. Only append-only user input may join the
+    /// snapshot; any rewrite of the prepared call, scope, or history closes it.
+    fn direct_approval_source_current(&mut self) -> Result<(), HostError> {
+        self.authority()?;
+        let fresh = self
+            .store
+            .read_execution_history(&self.identity.conversation_id)?;
+        if fresh.source_revision == self.expected.source_revision
+            && fresh.history.content_revision == self.expected.history.content_revision
+        {
+            return Ok(());
+        }
+        let additional = fresh
+            .history
+            .messages
+            .strip_prefix(self.expected.history.messages.as_slice())
+            .filter(|rows| {
+                !rows.is_empty()
+                    && rows
+                        .iter()
+                        .all(|row| row["role"] == "user" && row["kind"] == "user_input")
+            })
+            .ok_or(HostError("CONTEXT_SNAPSHOT_CHANGED"))?;
+        if self
+            .expected
+            .history
+            .content_revision
+            .checked_add(additional.len() as u64)
+            != Some(fresh.history.content_revision)
+        {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
+        self.expected = fresh;
+        Ok(())
     }
     /// A read scope that the running Provider discovers. `repository` names
     /// the observed repository when `path` is one of its Git configuration
@@ -653,6 +750,8 @@ impl Host<'_> {
         let grouped = self.access.follows_bot();
         let (granted, reason, terminal) = if self.worker.is_some() && !inside {
             (false, "explorer_scope_denied", None)
+        } else if !inside && self.direct_remote {
+            (false, "desktop_approval_required", None)
         } else if !inside
             && let Some((allowed, auto_reason)) = self.automation_policy.as_ref().and_then(|p| {
                 evaluate_automation_policy(p, &grant.capability, ProviderPermission::Read, None)

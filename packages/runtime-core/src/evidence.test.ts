@@ -22,6 +22,17 @@ const baseRecord: EvidenceRecord = {
   message: 'raw secret',
 };
 
+test('a recovered unstarted dispatch keeps its own evidence reference', () => {
+  const dispatch = 'dispatch-2e52291a-341e-440b-8eaa-7215a6bd12a1';
+  const options = { toolCallId: 'original-call', execution: { result: {
+    status: 'cancelled', evidence: { dispatchOutcome: 'not_dispatched', retiredDispatchId: dispatch },
+  } } };
+  assert.deepEqual(collectToolEvidenceRefs(options), [`tool-attempt://original-call/${dispatch}`]);
+  assert.deepEqual(collectToolEvidenceRefs({ ...options, execution: { result: {
+    ...options.execution.result, status: 'success',
+  } } }), ['tool-result://original-call']);
+});
+
 test('createEvidenceExportDocument packs admitted refs without inventing new ones', () => {
   const document = createEvidenceExportDocument({
     exportedAt: '2026-08-22T00:00:00.000Z',

@@ -1116,6 +1116,8 @@ export interface Evidence {
   readonly artifactRefs: readonly string[];
   /** Host/Provider observation before tools/call; never read from server output. */
   readonly dispatchOutcome?: 'not_dispatched';
+  /** Durable native recovery proof for an unstarted dispatch of a logical call. */
+  readonly retiredDispatchId?: string;
 }
 
 /** Native MCP attempt metadata, including denials and failed initialization. */

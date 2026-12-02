@@ -75,6 +75,7 @@ export function workPanelRelativeTime(value: string, now: number, isZh: boolean)
 export function workPanelCards(messages: readonly BotChatMessage[]): readonly WorkPanelCard[] {
   const cards = new Map<string, WorkPanelCard>();
   for (const message of messages) for (const card of message.cards) {
+    if (card.refs?.toolCallId && card.refs?.turnId && !card.refs.sessionId) continue;
     const approval = card.kind === 'approval' || card.kind === 'plan_approval';
     if (!approval && card.kind !== 'question') continue;
     const id = card.refs?.approvalId ?? card.cardId;

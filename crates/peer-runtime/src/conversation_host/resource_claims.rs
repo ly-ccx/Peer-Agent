@@ -309,6 +309,9 @@ impl Host<'_> {
             self.store
                 .dispatch_conversation_tool(&mut self.run, &grant.call, &now(), None)?;
         self.publication(receipt)?;
+        if self.surface == ExecutionSurface::DirectTurn {
+            self.direct_admitted_at = Some(std::time::Instant::now());
+        }
         self.launch(effect, grant, dispatch).await
     }
 

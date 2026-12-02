@@ -112,7 +112,11 @@ function CardItem({
     : imageState === 'approved' ? 'projectAgent.chat.imageApproved' : imageState === 'expired' ? 'projectAgent.chat.imageUnavailable' : 'projectAgent.chat.imageReadNotice';
   async function refreshFacts() {
     try {
-      const latest = await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
+      const directConversation = sourceCard.refs?.toolCallId ? sourceCard.refs.conversationId : undefined;
+      const latest = directConversation
+        ? await clientApi.projectAgentListApprovals({ workspaceId, conversationId: directConversation, directTurn: true })
+          .then(result => ({ ok: result.ok, cards: result.directCards }))
+        : await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
       if (!latest.ok || !Array.isArray(latest.cards)) throw new Error('unavailable');
       const current = readBotCards(latest.cards).find(item => item.cardId === sourceCard.cardId);
       if (current) setReceipt({ key, source: sourceCard, card: current });
@@ -155,6 +159,7 @@ function CardItem({
         : card.kind === 'approval' && card.refs?.decisionReason === 'permission_policy_changed' ? <><p role="status">{i18n.t('projectAgent.access.changed')}</p><p>{card.content}</p></>
         : imageApproval ? <><p role="status">{i18n.t(imageNotice)}</p><p>{card.content}</p>{!resolved && card.refs?.deadlineAt ? <p className="bot-drawer-note">{i18n.t('projectAgent.chat.imageWaitLimit')}</p> : null}</>
         : <p>{card.kind === 'question' && card.cardId.startsWith('card:question:reply:') ? i18n.t('projectAgent.chat.chooseAnswer') : card.content}</p>}
+      {card.approvalReview ? <pre className="bot-card-approval-review" tabIndex={0}>{card.approvalReview}</pre> : null}
       {resolved && !question || !actions?.length ? null : (
         <div className={planApproval ? 'bot-card-actions bot-plan-approval-actions' : 'bot-card-actions'}>
           {actions.map((action, index) => (
@@ -199,6 +204,7 @@ function actionLabel(action: BotChatCardAction, i18n: I18nRuntime): string {
   if (action.id === 'allow_task') return i18n.t(action.payload?.capabilityId === 'local.image.read' ? 'projectAgent.chat.allowImage' : 'projectAgent.chat.allowTask');
   if (action.id === 'continue') return i18n.t('projectAgent.chat.approveContinue');
   if (action.id === 'approve') return i18n.t('projectAgent.chat.approve');
+  if (action.id === 'cancel') return i18n.t('recovery.cancel');
   if (action.id === 'cancel_read') return i18n.t('projectAgent.chat.cancelImageRead');
   if (action.id === 'reject') return i18n.t('projectAgent.chat.reject');
   if (action.id === 'answer') return i18n.t('projectAgent.chat.answer');

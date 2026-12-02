@@ -87,6 +87,20 @@ pub struct ModelTurn {
 }
 
 impl ModelTurn {
+    /// Reconstruct the single call selected from a stopped tool journal. No
+    /// provider request, text delta, spend or opaque continuation is replayed.
+    pub fn recovered_tool_call(call: ModelToolCall) -> Self {
+        Self {
+            content: String::new(),
+            thinking: String::new(),
+            calls: vec![call],
+            usage: None,
+            request_fingerprint: String::new(),
+            request_spend: None,
+            continuation: None,
+        }
+    }
+
     /// Parse normalized provider usage quantities into canonical `UsageAmounts`.
     pub fn usage_amounts(&self) -> Option<peer_protocol::UsageAmounts> {
         self.usage
@@ -159,6 +173,25 @@ impl NativeModel {
     pub(crate) fn validate_saved_media(&self, history: &Value) -> Result<(), ModelError> {
         media::admit(history, self.wire)
     }
+    /// Size of the actual encoder's tool field, measured independently from
+    /// history and cached system context.
+    pub fn tool_definition_bytes(&self, tools: &[Value]) -> Result<usize, ModelError> {
+        let body = wire::encode_runtime(
+            self.wire,
+            &wire::WireInput {
+                model: &self.model,
+                system: "",
+                stable_system: None,
+                messages: &[serde_json::json!({"role":"user","content":"Capacity probe"})],
+                tools: Some(tools),
+                options: &self.generation,
+            },
+        )?;
+        serde_json::to_vec(&body["tools"])
+            .map(|bytes| bytes.len())
+            .map_err(|_| ModelError::new("model_request_invalid"))
+    }
+
     pub fn model_id(&self) -> &str {
         &self.model
     }

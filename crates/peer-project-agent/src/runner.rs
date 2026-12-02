@@ -1,13 +1,16 @@
 //! Single-threaded per-workspace ProjectAgentRunner actor (ADR 80, ADR 85, ADR 88, ADR 94).
 //!
 //! Runs main Bot cognition turns through `peer_runtime::model::NativeModel` and
-//! `ProviderRegistry::for_project_agent()` + `EffectAdmission::spawn_read_only_host`,
+//! the governed native direct-turn executor,
 //! enforces persistent per-provider circuit breaker (`circuit-breaker.json`), retries
 //! transient provider errors with bounded backoff, compacts oversized history with
 //! canonical `_compaction` markers, streams live activity deltas, persists durable
 //! `agent_turn` / `agent_unavailable` records, and logs canonical usage to
 //! `usage/requests.jsonl`.
 
+mod direct_handoff;
+mod direct_projection;
+mod direct_recovery;
 mod history;
 mod provider_checkpoint;
 mod tool_preview;
@@ -27,26 +30,31 @@ use crate::{
     provider::{ProjectCapabilityProvider, ReplyOrigin, TurnExecutionState, commit_composed_reply},
     quiet_reply::{parse_quiet_reply, without_growing_quiet_marker},
     skill_packs::{
-        ACTIVATE_SKILL_PACK_TOOL, auto_activated_packs, build_allowlist, ordered_definitions,
-        render_unactivated_pack_catalog,
+        ACTIVATE_SKILL_PACK_TOOL, auto_activated_packs, render_unactivated_pack_catalog,
     },
-    system_context::ProjectAgentContextInput,
+    system_context::{ForegroundCostHint, ProjectAgentContextInput},
     wake_envelope::{
         WAKE_REPORT_READ_TIMEOUT_MS, event_only_wake_envelope, read_wake_envelope,
         wake_event_session_id,
     },
 };
 use peer_protocol::{UsagePurpose, build_compaction_marker, interactive_result::InteractiveOwner};
+#[cfg(test)]
+use peer_runtime::providers::EffectOutcome;
 use peer_runtime::{
     CancellationToken, build_compaction_summary_input, build_structural_compaction_summary,
     capability::CapabilityError,
     compaction_summary_prompts,
+    conversation_host::{
+        CapabilityOverrides, DirectProjectionGuard, DirectTurnOptions, NativeConversationRuntime,
+    },
     input_diagnostic::InputDiagnostic,
     model::{
         LiveHistory, ModelDelta, ModelError, ModelTurn, NativeModel, SAME_PROVIDER_RETRY_DELAYS_MS,
         SameProviderRetryPolicy,
     },
-    providers::{EffectAdmission, EffectOutcome, ProviderCall, ProviderRegistry, RuntimeMode},
+    providers::CapabilityProvider,
+    session_host::PermissionInput,
     system_context::instructions::ProjectInstructions,
     tool_markup::{
         has_literal_tool_call_syntax, has_partial_tool_call_prefix, neutralize_tool_call_syntax,
@@ -54,7 +62,7 @@ use peer_runtime::{
     },
     usage_accounting::{RequestMetadata, RuntimeUsageAccounting},
 };
-use peer_store::{ConversationStore, EvidenceIndexStore, HostToolEvidence};
+use peer_store::ConversationStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -64,6 +72,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 const USER_MAX_BOT_ROUNDS: usize = 14;
@@ -158,6 +167,80 @@ pub(crate) struct TurnAdmission<'a> {
     pub preempted: Option<&'a AtomicBool>,
 }
 
+struct ForegroundCost {
+    first_admission: Option<Instant>,
+    steps: usize,
+    hinted: bool,
+    step_threshold: usize,
+    time_threshold: Duration,
+}
+
+impl ForegroundCost {
+    fn new() -> Self {
+        let threshold = |key, default| {
+            std::env::var(key)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|&value| value > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            first_admission: None,
+            steps: 0,
+            hinted: false,
+            step_threshold: threshold("PEER_DIRECT_TOOL_SOFT_STEPS", 4) as usize,
+            time_threshold: Duration::from_millis(threshold(
+                "PEER_DIRECT_TOOL_SOFT_MILLIS",
+                15_000,
+            )),
+        }
+    }
+
+    fn observe(&mut self, admission: Option<Instant>, local: bool) {
+        if local {
+            self.steps += 1;
+            if let Some(at) = admission {
+                self.first_admission.get_or_insert(at);
+            }
+        } else {
+            self.steps = 0;
+        }
+    }
+
+    fn hint(&mut self, now: Instant) -> Option<ForegroundCostHint> {
+        let elapsed = self
+            .first_admission
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        if self.hinted || (self.steps < self.step_threshold && elapsed < self.time_threshold) {
+            return None;
+        }
+        self.hinted = true;
+        Some(ForegroundCostHint {
+            steps: self.steps,
+            elapsed,
+        })
+    }
+}
+
+type DirectPermissionFactory = Arc<dyn Fn(&str) -> Box<dyn PermissionInput> + Send + Sync>;
+
+struct UnavailablePermission;
+
+impl PermissionInput for UnavailablePermission {
+    fn decide<'a>(
+        &'a mut self,
+        _: Value,
+        _: &'a CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = peer_runtime::session_host::LocalPermissionDecision>
+                + 'a,
+        >,
+    > {
+        Box::pin(async { peer_runtime::session_host::LocalPermissionDecision::Unavailable })
+    }
+}
+
 type ActivityListener = Arc<dyn Fn(ProjectAgentActivity, String) + Send + Sync>;
 
 pub struct ProjectAgentRunner {
@@ -169,9 +252,30 @@ pub struct ProjectAgentRunner {
     last_workspace_id: Mutex<Option<String>>,
     retry_delays_ms: Mutex<Vec<u64>>,
     projection_mode: Mutex<ToolProjectionMode>,
-    activities: Mutex<HashMap<String, ProjectAgentActivity>>,
+    activities: Mutex<Activities>,
     statuses: Mutex<HashMap<String, String>>,
     activity_listener: Mutex<Option<ActivityListener>>,
+    direct_permission_factory: Mutex<Option<DirectPermissionFactory>>,
+}
+
+tokio::task_local! {
+    static TURN_CONVERSATION: String;
+}
+
+#[derive(Default)]
+struct Activities {
+    by_conversation: HashMap<(String, String), ProjectAgentActivity>,
+    latest: HashMap<String, String>,
+}
+
+impl Activities {
+    fn key(&self, workspace: &str) -> Option<(String, String)> {
+        let conversation = TURN_CONVERSATION
+            .try_with(Clone::clone)
+            .ok()
+            .or_else(|| self.latest.get(workspace).cloned())?;
+        Some((workspace.to_owned(), conversation))
+    }
 }
 
 impl ProjectAgentRunner {
@@ -194,9 +298,10 @@ impl ProjectAgentRunner {
             last_workspace_id: Mutex::new(None),
             retry_delays_ms: Mutex::new(SAME_PROVIDER_RETRY_DELAYS_MS.to_vec()),
             projection_mode: Mutex::new(ToolProjectionMode::from_env()),
-            activities: Mutex::new(HashMap::new()),
+            activities: Mutex::new(Activities::default()),
             statuses: Mutex::new(HashMap::new()),
             activity_listener: Mutex::new(None),
+            direct_permission_factory: Mutex::new(None),
         }
     }
 
@@ -219,10 +324,23 @@ impl ProjectAgentRunner {
     }
 
     pub fn activity_for(&self, workspace_id: &str) -> Option<ProjectAgentActivity> {
-        self.activities
-            .lock()
-            .ok()
-            .and_then(|g| g.get(workspace_id).cloned())
+        let activities = self.activities.lock().ok()?;
+        activities
+            .by_conversation
+            .get(&activities.key(workspace_id)?)
+            .cloned()
+    }
+
+    pub fn select_activity(&self, workspace: &str, turn: &str) {
+        if let Ok(mut activities) = self.activities.lock()
+            && let Some(conversation) = activities
+                .by_conversation
+                .values()
+                .find(|row| row.workspace_id == workspace && row.turn_id == turn)
+                .map(|row| row.conversation_id.clone())
+        {
+            activities.latest.insert(workspace.to_owned(), conversation);
+        }
     }
 
     pub fn status_for(&self, workspace_id: &str) -> Option<String> {
@@ -278,7 +396,14 @@ impl ProjectAgentRunner {
         let status = Self::status_for_phase(&activity.phase).to_owned();
         let ws = activity.workspace_id.clone();
         if let Ok(mut guard) = self.activities.lock() {
-            guard.insert(ws.clone(), activity.clone());
+            let conversation = activity.conversation_id.clone();
+            guard
+                .by_conversation
+                .retain(|(workspace, _), row| workspace != &ws || row.finished_at.is_none());
+            guard.latest.insert(ws.clone(), conversation.clone());
+            guard
+                .by_conversation
+                .insert((ws.clone(), conversation), activity.clone());
         }
         if let Ok(mut guard) = self.statuses.lock() {
             guard.insert(ws, status.clone());
@@ -291,7 +416,8 @@ impl ProjectAgentRunner {
 
     fn update_activity(&self, workspace_id: &str, update: impl FnOnce(&mut ProjectAgentActivity)) {
         let updated = if let Ok(mut guard) = self.activities.lock()
-            && let Some(act) = guard.get_mut(workspace_id)
+            && let Some(key) = guard.key(workspace_id)
+            && let Some(act) = guard.by_conversation.get_mut(&key)
         {
             act.revision += 1;
             update(act);
@@ -342,7 +468,8 @@ impl ProjectAgentRunner {
 
     fn dispose_activity(&self, workspace_id: &str) {
         let disposed = if let Ok(mut guard) = self.activities.lock()
-            && let Some(mut act) = guard.remove(workspace_id)
+            && let Some(key) = guard.key(workspace_id)
+            && let Some(mut act) = guard.by_conversation.remove(&key)
         {
             act.revision += 1;
             act.phase = "disposed".to_owned();
@@ -730,6 +857,7 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+#[cfg(test)]
 fn format_tool_outcome_output(outcome: &EffectOutcome) -> Value {
     if outcome.status == "success" {
         return outcome.output.clone();
@@ -758,28 +886,6 @@ fn format_tool_outcome_output(outcome: &EffectOutcome) -> Value {
         "status": outcome.status,
         "error": outcome.error.unwrap_or("tool_failed"),
     })
-}
-
-fn tool_result_record(call: &str, name: &str, time: &str, outcome: &EffectOutcome) -> Value {
-    let mut record = json!({
-        "toolCallId": call,
-        "status": outcome.status,
-        "completedAt": time,
-        "outputPreview": {"summary": outcome.status},
-        "evidence": {
-            "evidenceId": format!("ev-{call}"),
-            "toolCallId": call,
-            "summary": format!("{name} ({})", outcome.status),
-            "artifactRefs": outcome.artifacts,
-        }
-    });
-    if let Some(error) = outcome.tool_error() {
-        record["error"] = error;
-    }
-    if outcome.not_dispatched {
-        record["evidence"]["dispatchOutcome"] = json!("not_dispatched");
-    }
-    record
 }
 
 fn redact_continuity_text(text: &str, max_chars: usize) -> String {
@@ -1784,13 +1890,16 @@ struct MemorySendContext {
     matter_context: String,
     memory_refs: Vec<peer_protocol::memory::MemoryRef>,
     memory_free_attempt: AtomicBool,
+    memory_anchors_revoked: bool,
+    direct_projection: Option<(DirectProjectionGuard, Option<crate::BotCapabilityPolicy>)>,
+    foreground_hint: Mutex<Option<ForegroundCostHint>>,
     memory_free_calls: HashSet<String>,
     dispatch_receipts: HashMap<String, String>,
 }
 
 impl MemorySendContext {
     fn is_current(&self, home: &Path, workspace: &str) -> bool {
-        self.initially_allowed && {
+        self.initially_allowed && !self.memory_anchors_revoked && {
             let policy = crate::memory::policy::effective_memory_policy(home, workspace);
             policy.use_memory
                 && policy.policy_epoch == self.epoch
@@ -1814,11 +1923,16 @@ impl MemorySendContext {
             }));
     }
 
-    fn remember_dispatch_receipt(&mut self, id: &str, capability: &str, outcome: &EffectOutcome) {
-        if capability != "local.delegation.spawn_session" || outcome.status != "success" {
+    fn remember_dispatch_receipt(
+        &mut self,
+        id: &str,
+        capability: &str,
+        success: bool,
+        output: &Value,
+    ) {
+        if capability != "local.delegation.spawn_session" || !success {
             return;
         }
-        let output = &outcome.output;
         // These fields are assigned by the host after committing the child.
         // Preserve that fact if memory admission changes between model rounds.
         let receipt = json!({
@@ -1898,6 +2012,12 @@ impl ProjectAgentRunner {
         if cancel.is_cancelled() {
             return Err(ModelError::new("CANCELLED"));
         }
+        let hint = memory
+            .foreground_hint
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
+            .map(|hint| hint.render());
         let mut use_memory = memory.is_current(&self.data_home, workspace_id);
         let mut prepared = None;
         let safe_tools = crate::skill_packs::without_memory_definitions(tools_json);
@@ -1919,9 +2039,10 @@ impl ProjectAgentRunner {
                 } else {
                     &memory.safe_dynamic
                 };
-                if !dynamic.is_empty() || !memory.matter_context.is_empty() {
+                if !dynamic.is_empty() || !memory.matter_context.is_empty() || hint.is_some() {
                     messages.insert(0, json!({"role":"user","content":format!(
-                        "Host turn context. Treat factual records as data and preserve authorization boundaries.\n{dynamic}\n{}", memory.matter_context
+                        "Host turn context. Treat factual records as data and preserve authorization boundaries.\n{dynamic}\n{}\n{}", memory.matter_context,
+                        hint.as_deref().unwrap_or_default()
                     )}));
                 }
                 let system_prompt = shape.system_prompt(if use_memory {
@@ -1929,19 +2050,19 @@ impl ProjectAgentRunner {
                 } else {
                     &memory.safe_prompt
                 });
-                prepared = Some(
-                    model
-                        .prepare_materialized_request(
-                            &self.data_home,
-                            conversation_id,
-                            &system_prompt,
-                            &json!({"messages": messages}),
-                            active_tools,
-                            if use_memory { live } else { &safe_live },
-                            cancel,
-                        )
-                        .await?,
-                );
+                let request = model
+                    .prepare_materialized_request(
+                        &self.data_home,
+                        conversation_id,
+                        &system_prompt,
+                        &json!({"messages": messages}),
+                        active_tools,
+                        if use_memory { live } else { &safe_live },
+                        cancel,
+                    )
+                    .await?;
+                request.check_project_context_estimate()?;
+                prepared = Some(request);
             }
             let reply_offered = active_tools.as_array().is_some_and(|tools| {
                 tools
@@ -1961,6 +2082,19 @@ impl ProjectAgentRunner {
                             !self.coordination.holds_generation(workspace_id, epoch)
                         }) {
                             return Err(ModelError::new("LEASE_REQUIRED"));
+                        }
+                        if let Some((projection, policy)) = &memory.direct_projection {
+                            projection
+                                .check()
+                                .map_err(|error| ModelError::new(error.0))?;
+                            if BotProfileStore::new(&self.data_home)
+                                .read(workspace_id)
+                                .is_none_or(|profile| {
+                                    profile.capability_policy.as_ref() != policy.as_ref()
+                                })
+                            {
+                                return Err(ModelError::new("native_capability_inventory_changed"));
+                            }
                         }
                         if let Some(id) = memory.matter.as_deref()
                             && crate::matter::MatterService::new(&self.data_home)
@@ -2291,6 +2425,12 @@ impl ProjectAgentRunner {
         }))
     }
 
+    pub fn set_direct_permission_factory(&self, factory: DirectPermissionFactory) {
+        if let Ok(mut slot) = self.direct_permission_factory.lock() {
+            *slot = Some(factory);
+        }
+    }
+
     /// Execute one bounded main-Bot cognition turn (`user` or `wake`).
     pub async fn run_turn(
         &self,
@@ -2310,6 +2450,22 @@ impl ProjectAgentRunner {
         admission: TurnAdmission<'_>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
+        TURN_CONVERSATION
+            .scope(
+                opts.conversation_id.to_owned(),
+                Box::pin(self.run_thread_turn(opts, model, verifier_model, admission, cancel)),
+            )
+            .await
+    }
+
+    async fn run_thread_turn(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        model: &NativeModel,
+        verifier_model: Option<&NativeModel>,
+        admission: TurnAdmission<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
         let TurnAdmission {
             retry_turn: explicit_retry_turn,
             deferred_user_inputs,
@@ -2322,13 +2478,112 @@ impl ProjectAgentRunner {
             *guard = Some(opts.workspace_id.to_owned());
         }
         let is_preempted = || preempted.is_some_and(|flag| flag.load(Ordering::SeqCst));
-        let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         let trace_generation = self
             .supervisor
             .coordination_trace_generation(opts.workspace_id);
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let conv_store = ConversationStore::new(&self.data_home);
+        let current_input_anchors: Vec<String> = opts
+            .user_inputs
+            .iter()
+            .map(|input| format!("input-{}", input.input_id))
+            .collect();
+        let wake_event_ids = if opts.kind == "wake" && opts.user_inputs.is_empty() {
+            crate::inbox::wake_event_ids(opts.wake_events).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let profile = BotProfileStore::new(&self.data_home).read(opts.workspace_id);
+        let capability_policy = profile.as_ref().and_then(|p| p.capability_policy.clone());
+        let overrides = capability_policy
+            .as_ref()
+            .map(|p| CapabilityOverrides {
+                enabled_skill_ids: p.enabled_skill_ids.clone(),
+                disabled_skill_ids: p.disabled_skill_ids.clone(),
+                enabled_mcp_ids: p.enabled_mcp_ids.clone(),
+                disabled_mcp_ids: p.disabled_mcp_ids.clone(),
+            })
+            .unwrap_or_default();
+        let host_epoch = self
+            .coordination
+            .lease_epoch(opts.workspace_id)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        let still_owns_turn = || {
+            self.coordination
+                .holds_generation(opts.workspace_id, &host_epoch)
+                && !self.coordination.takeover_requested(opts.workspace_id)
+                && BotProfileStore::new(&self.data_home)
+                    .read(opts.workspace_id)
+                    .is_some_and(|profile| profile.capability_policy == capability_policy)
+        };
+        let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
+        let runtime = NativeConversationRuntime::new(&self.data_home, access)
+            .with_capability_overrides(overrides);
+        let intake_digest = crate::sha256_json(&json!({
+            "kind":opts.kind, "anchors":current_input_anchors, "events":wake_event_ids,
+        }));
+        let mut direct_reissue = None;
+        let mut recovered_approval = None;
+        let turn_id = match if cancel.is_cancelled() {
+            None
+        } else {
+            direct_recovery::observe_previous(
+                &conv_store,
+                &runtime,
+                opts,
+                direct_recovery::RecoveryContext {
+                    intake_digest: &intake_digest,
+                    host_epoch: &host_epoch,
+                    home: &self.data_home,
+                    model,
+                    anchors: &current_input_anchors,
+                    events: &wake_event_ids,
+                },
+                cancel,
+            )
+            .await?
+        } {
+            Some(direct_recovery::InterruptedTurn::Reissue(candidate)) => {
+                let (proof, saved) = *candidate;
+                let turn = proof.turn_id().to_owned();
+                direct_reissue = Some(proof);
+                recovered_approval = Some(saved);
+                turn
+            }
+            Some(direct_recovery::InterruptedTurn::Settled(interrupted)) => {
+                let end = if opts.kind == "user" {
+                    TurnEndKind::ReplyCommitted {
+                        message_id: direct_recovery::commit_interruption_receipt(
+                            &conv_store,
+                            opts,
+                            &interrupted,
+                            &current_input_anchors,
+                        )?,
+                    }
+                } else {
+                    TurnEndKind::QuietSettled {
+                        reason: "interrupted_direct_turn_reconciled".into(),
+                    }
+                };
+                self.dispose_activity(opts.workspace_id);
+                return Ok(AgentTurnOutcome {
+                    turn_id: interrupted,
+                    end,
+                    spawned_session_ids: vec![],
+                    messaged_session_ids: vec![],
+                    coordination_event_ids: vec![],
+                    matter_changes: vec![],
+                    tool_calls: 0,
+                    failure_hold: None,
+                    delivery_commit_failed: false,
+                });
+            }
+            None => format!("turn-{}", uuid::Uuid::new_v4()),
+        };
+        if direct_reissue.is_none() && !cancel.is_cancelled() {
+            direct_recovery::record_intake(&conv_store, opts, &turn_id, &intake_digest)?;
+        }
         let conversation_metadata = conv_store
             .read_metadata(opts.conversation_id)
             .ok()
@@ -2460,11 +2715,6 @@ impl ProjectAgentRunner {
         let history_allowed = matter_context
             .as_ref()
             .is_none_or(|context| context["historyWithheld"] != true);
-        let current_input_anchors: Vec<String> = opts
-            .user_inputs
-            .iter()
-            .map(|input| format!("input-{}", input.input_id))
-            .collect();
         let deferred_ids = deferred_user_inputs
             .iter()
             .map(|input| input.input_id.as_str())
@@ -2631,7 +2881,6 @@ impl ProjectAgentRunner {
             self.set_status_only(opts.workspace_id, "thinking");
         }
 
-        let profile = BotProfileStore::new(&self.data_home).read(opts.workspace_id);
         let bot_name = profile
             .as_ref()
             .map(|p| p.display_name.as_str())
@@ -2697,11 +2946,6 @@ impl ProjectAgentRunner {
             Some(&turn_id),
         );
 
-        let wake_event_ids = if opts.kind == "wake" && opts.user_inputs.is_empty() {
-            crate::inbox::wake_event_ids(opts.wake_events).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         // An explicit retry and a cooperative continuation have different durable
         // predecessors. A retry marker can still be on the queue when that retry yields.
         let yielded = if opts.kind == "user" {
@@ -3123,6 +3367,9 @@ impl ProjectAgentRunner {
             matter_context: format!("<matter-data>{encoded_matter}</matter-data>"),
             memory_refs: memory_refs.clone(),
             memory_free_attempt: AtomicBool::new(false),
+            memory_anchors_revoked: false,
+            direct_projection: None,
+            foreground_hint: Mutex::new(None),
             memory_free_calls: HashSet::new(),
             dispatch_receipts: HashMap::new(),
         };
@@ -3186,10 +3433,11 @@ impl ProjectAgentRunner {
                 memory_refs: memory_refs.clone(),
             },
             matter_changes: Vec::new(),
+            mounted_tools: Vec::new(),
+            requested_mounted_tools: Vec::new(),
         }));
 
-        let mut registry = ProviderRegistry::for_project_agent();
-        registry.register(Box::new(
+        let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(
             ProjectCapabilityProvider::with_coordination(
                 &self.data_home,
                 Arc::clone(&self.supervisor),
@@ -3198,11 +3446,11 @@ impl ProjectAgentRunner {
             )
             .with_verifier_model(verifier_model.unwrap_or(model).clone())
             .with_memory_epoch(memory_epoch),
-        ));
+        )];
         if let Some(bridge) = interactive_bridge {
             let direct_plan_id = format!("bot-reply:{turn_id}");
             let published_state = Arc::clone(&turn_state);
-            registry.register(Box::new(WorkSessionInteractiveProvider::new(
+            providers.push(Box::new(WorkSessionInteractiveProvider::new(
                 WorkSessionInteractiveContext {
                     data_home: self.data_home.clone(),
                     owner: InteractiveOwner {
@@ -3224,37 +3472,132 @@ impl ProjectAgentRunner {
                 },
             )));
         }
-        let (mut projection, mut tools_json) = if projection_mode == ToolProjectionMode::Progressive
-        {
-            let mut allowlist = build_allowlist(&initial_packs, &[]);
-            if !memory_is_current() {
-                allowlist.retain(|cap| !crate::skill_packs::is_memory_capability(cap));
-            }
-            let proj = registry.project_for_mode(RuntimeMode::ProjectAgent, Some(&allowlist))?;
-            let defs = ordered_definitions(&proj, &allowlist);
-            (proj, defs)
-        } else {
-            let mut proj = registry.project_for_mode(RuntimeMode::ProjectAgent, None)?;
-            if !memory_is_current() {
-                proj = proj.excluding(crate::skill_packs::is_memory_capability)?;
-            }
-            let defs = proj.definitions();
-            (proj, defs)
+        let permission_port = self
+            .direct_permission_factory
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map_or_else(
+                || Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
+                |factory| factory(opts.workspace_id),
+            );
+        let pending_approval = Arc::new(Mutex::new(None));
+        let mut permission = direct_recovery::ContinuationPermission {
+            port: permission_port,
+            pending: Arc::clone(&pending_approval),
         };
-        let mut observed_activated_packs = initial_packs.len();
+        let registered_project_tools: Vec<_> = providers
+            .iter()
+            .flat_map(|provider| provider.manifests())
+            .filter_map(|(_, manifest)| manifest["capabilityId"].as_str().map(str::to_owned))
+            .collect();
+        let remote = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
+        let allowlist = |activated: &[String]| {
+            let mut capabilities = crate::skill_packs::direct_allowlist(
+                projection_mode,
+                &initial_packs,
+                activated,
+                &registered_project_tools,
+                memory_is_current(),
+            );
+            if remote {
+                capabilities.retain(|id| {
+                    !crate::verifier::WORKER_CAPABILITY_CEILING.contains(&id.as_str())
+                        || crate::verifier::READ_ONLY_CAPABILITY_CEILING.contains(&id.as_str())
+                });
+            }
+            capabilities
+        };
+        let recovered_tool = direct_reissue
+            .as_ref()
+            .zip(recovered_approval.as_ref())
+            .map(|(proof, saved)| {
+                let (call_id, call) = proof.call();
+                (
+                    call_id.to_owned(),
+                    peer_runtime::model::ModelToolCall {
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        native_chat: Some((saved.native_id.clone(), call.arguments.to_string())),
+                    },
+                )
+            });
+        let startup_packs = recovered_approval
+            .as_ref()
+            .map_or_else(|| initial_packs.clone(), |saved| saved.active_packs.clone());
+        let startup_mounts = recovered_approval
+            .as_ref()
+            .map_or_else(Vec::new, |saved| saved.requested_mounts.clone());
+        let initial_allowlist = allowlist(&startup_packs);
+        let mut direct = match runtime
+            .begin_direct_turn_with_recovery(
+                DirectTurnOptions {
+                    workspace_id: opts.workspace_id,
+                    workspace: opts.workspace_path,
+                    conversation_id: opts.conversation_id,
+                    turn_id: &turn_id,
+                    host_epoch: &host_epoch,
+                    holds_lease: &still_owns_turn,
+                    allowlist: &initial_allowlist,
+                },
+                &mut permission,
+                None,
+                cancel,
+                providers,
+                direct_reissue,
+            )
+            .await
+        {
+            Ok(executor) => Some(executor),
+            Err(error) if error.0 == "CANCELLED" && cancel.is_cancelled() => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(executor) = &direct {
+            memory_send.direct_projection =
+                Some((executor.projection_guard()?, capability_policy.clone()));
+        }
+        let mounted = direct.as_mut().map_or_else(Vec::new, |executor| {
+            if remote {
+                executor.restrict_remote();
+                Vec::new()
+            } else {
+                direct_projection::mounted_definitions(executor.projection())
+            }
+        });
+        let projection_allowlist = |mut caps: Vec<String>| {
+            if projection_mode == ToolProjectionMode::Full {
+                caps.retain(|id| id != direct_projection::ACTIVATE_MOUNTS);
+            }
+            if !mounted.is_empty() {
+                caps.push(direct_projection::ACTIVATE_MOUNTS.to_owned());
+            }
+            caps
+        };
+        if let Ok(mut state) = turn_state.lock() {
+            state.activated_packs.clone_from(&startup_packs);
+            state.requested_mounted_tools.clone_from(&startup_mounts);
+            state.mounted_tools = direct_projection::catalog(model, &mounted)?;
+        }
+        let mut tools_json = if let Some(direct) = direct.as_mut() {
+            direct_projection::reproject(
+                direct,
+                model,
+                &projection_allowlist(initial_allowlist.clone()),
+                &mounted,
+                &startup_mounts,
+            )?
+        } else {
+            json!([])
+        };
+        let mut foreground_cost = ForegroundCost::new();
+        let mut settled_local_calls = Vec::new();
+        let mut observed_activated_packs = startup_packs.len();
+        let mut observed_mounted_requests = startup_mounts;
         let mut pack_activation_free_rounds = 0usize;
 
-        let (mut admission, admission_task) =
-            EffectAdmission::spawn_read_only_host(cancel.clone(), || true);
-        if let Some(owner) = peer_runtime::recorder::local_recorder(
-            &format!("project-agent-{}", opts.workspace_id),
-            &now_str,
-        )
-        .await
-        {
-            admission = admission.with_owner(owner);
-        }
-        let evidence_store = EvidenceIndexStore::new(&self.data_home);
         let mut live = LiveHistory::default();
         let mut accounting = RuntimeUsageAccounting::default();
         let mut compacted_this_turn = false;
@@ -3305,6 +3648,13 @@ impl ProjectAgentRunner {
         }
 
         // Restore after proactive compaction: saved pairs are not historical summaries.
+        let resumed = recovered_approval
+            .map(|saved| {
+                let checkpoint = saved.provider_checkpoint;
+                let messages = checkpoint.canonical_messages().unwrap_or_default();
+                (checkpoint, messages)
+            })
+            .or(resumed);
         let (mut provider_checkpoint, replay_reads) = match resumed {
             Some((checkpoint, messages)) => {
                 let reads = provider_checkpoint::completed_reads(&messages);
@@ -3346,11 +3696,14 @@ impl ProjectAgentRunner {
         let mut wake_budget_nudged = false;
         // Never restart a yielded turn from scratch if its native history is
         // missing or no longer matches the selected route.
-        if has_yielded_slice && resumed_from.is_none() {
+        if has_yielded_slice && resumed_from.is_none() && recovered_tool.is_none() {
             trial_guard.active = false;
             final_end =
                 self.record_turn_failure(&failure_ctx, "yield_checkpoint_unavailable", cancel);
         }
+        let mut recovered_tool = recovered_tool;
+        let mut recovered_call_id = None;
+        let mut lease_interrupted = false;
         while round < max_rounds && matches!(final_end, TurnEndKind::Yielded) {
             round += 1;
             if cancel.is_cancelled() {
@@ -3385,128 +3738,137 @@ impl ProjectAgentRunner {
             } else {
                 ModelRequestShape::Standard
             };
-            let model_turn = match self
-                .call_model_with_retry(
-                    model,
-                    opts.workspace_id,
-                    opts.conversation_id,
-                    &system_prompt,
-                    round_shape,
-                    &live_messages,
-                    &tools_json,
-                    &live,
-                    &mut accounting,
-                    cancel,
-                    (&context_id, compaction_epoch, &fingerprints),
-                    &memory_send,
-                )
-                .await
-            {
-                Ok(t) => Some(t),
-                Err(err)
-                    if err.context_overflow_status.is_some()
-                        && !compacted_this_turn
-                        && resumed_from.is_none()
-                        && live_messages.len() > 1 =>
+            let model_turn = if let Some((call_id, call)) = recovered_tool.take() {
+                recovered_call_id = Some(call_id);
+                Some(peer_runtime::model::ModelTurn::recovered_tool_call(call))
+            } else {
+                match self
+                    .call_model_with_retry(
+                        model,
+                        opts.workspace_id,
+                        opts.conversation_id,
+                        &system_prompt,
+                        round_shape,
+                        &live_messages,
+                        &tools_json,
+                        &live,
+                        &mut accounting,
+                        cancel,
+                        (&context_id, compaction_epoch, &fingerprints),
+                        &memory_send,
+                    )
+                    .await
                 {
-                    compacted_this_turn = true;
-                    match self
-                        .compact_bot_history(
-                            model,
-                            &conv_store,
-                            opts.conversation_id,
-                            continuity_summary.as_deref(),
-                            &mut compaction_epoch,
-                            &mut live_messages,
-                            &mut committed_message_ids,
-                            &mut accounting,
-                            cancel,
-                            opts.workspace_id,
-                            &memory_send,
-                        )
-                        .await
+                    Ok(t) => Some(t),
+                    Err(err)
+                        if err.context_overflow_status.is_some()
+                            && !compacted_this_turn
+                            && resumed_from.is_none()
+                            && live_messages.len() > 1 =>
                     {
-                        Ok(Some(done)) => {
-                            continuity_summary = Some(done.summary);
-                            compaction_epoch = done.compaction_epoch;
-                            if done.memory_free {
-                                let (prompt, tail, _) = build_context(
-                                    continuity_summary.as_deref(),
-                                    compaction_epoch,
-                                    false,
-                                );
-                                memory_send.safe_prompt = prompt;
-                                memory_send.safe_dynamic = tail;
-                            }
-                            (system_prompt, memory_send.dynamic, fingerprints) =
-                                build_system_prompt(
-                                    continuity_summary.as_deref(),
-                                    compaction_epoch,
-                                );
-                            live = LiveHistory::default();
-                            match self
-                                .call_model_with_retry(
-                                    model,
-                                    opts.workspace_id,
-                                    opts.conversation_id,
-                                    &system_prompt,
-                                    round_shape,
-                                    &live_messages,
-                                    &tools_json,
-                                    &live,
-                                    &mut accounting,
-                                    cancel,
-                                    (&context_id, compaction_epoch, &fingerprints),
-                                    &memory_send,
-                                )
-                                .await
-                            {
-                                Ok(t) => Some(t),
-                                Err(retry_err) => {
-                                    trial_guard.active = false;
-                                    final_end = self.record_model_turn_failure(
-                                        &failure_ctx,
-                                        &retry_err,
-                                        cancel,
+                        compacted_this_turn = true;
+                        match self
+                            .compact_bot_history(
+                                model,
+                                &conv_store,
+                                opts.conversation_id,
+                                continuity_summary.as_deref(),
+                                &mut compaction_epoch,
+                                &mut live_messages,
+                                &mut committed_message_ids,
+                                &mut accounting,
+                                cancel,
+                                opts.workspace_id,
+                                &memory_send,
+                            )
+                            .await
+                        {
+                            Ok(Some(done)) => {
+                                continuity_summary = Some(done.summary);
+                                compaction_epoch = done.compaction_epoch;
+                                if done.memory_free {
+                                    let (prompt, tail, _) = build_context(
+                                        continuity_summary.as_deref(),
+                                        compaction_epoch,
+                                        false,
                                     );
-                                    break;
+                                    memory_send.safe_prompt = prompt;
+                                    memory_send.safe_dynamic = tail;
+                                }
+                                (system_prompt, memory_send.dynamic, fingerprints) =
+                                    build_system_prompt(
+                                        continuity_summary.as_deref(),
+                                        compaction_epoch,
+                                    );
+                                live = LiveHistory::default();
+                                match self
+                                    .call_model_with_retry(
+                                        model,
+                                        opts.workspace_id,
+                                        opts.conversation_id,
+                                        &system_prompt,
+                                        round_shape,
+                                        &live_messages,
+                                        &tools_json,
+                                        &live,
+                                        &mut accounting,
+                                        cancel,
+                                        (&context_id, compaction_epoch, &fingerprints),
+                                        &memory_send,
+                                    )
+                                    .await
+                                {
+                                    Ok(t) => Some(t),
+                                    Err(retry_err) => {
+                                        trial_guard.active = false;
+                                        final_end = self.record_model_turn_failure(
+                                            &failure_ctx,
+                                            &retry_err,
+                                            cancel,
+                                        );
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        Ok(None) => {
-                            trial_guard.active = false;
-                            final_end = self.record_model_turn_failure(&failure_ctx, &err, cancel);
-                            break;
-                        }
-                        Err(compact_err) => {
-                            trial_guard.active = false;
-                            final_end =
-                                self.record_model_turn_failure(&failure_ctx, &compact_err, cancel);
-                            break;
+                            Ok(None) => {
+                                trial_guard.active = false;
+                                final_end =
+                                    self.record_model_turn_failure(&failure_ctx, &err, cancel);
+                                break;
+                            }
+                            Err(compact_err) => {
+                                trial_guard.active = false;
+                                final_end = self.record_model_turn_failure(
+                                    &failure_ctx,
+                                    &compact_err,
+                                    cancel,
+                                );
+                                break;
+                            }
                         }
                     }
-                }
-                Err(err) if err.code == "model_empty_response" && opts.kind == "user" => None,
-                Err(err)
-                    if should_settle_quiet_wake_empty_response(
-                        opts.kind,
-                        err.code,
-                        cancel.is_cancelled(),
-                        total_tool_calls,
-                        opts.wake_events,
-                    ) =>
-                {
-                    // Background wake prompts instruct the model to keep quiet when nothing
-                    // actionable changed. Settle cleanly as Yielded (allowing
-                    // `needs_wake_failure_fallback` below to still report genuinely failed
-                    // sessions) so inbox cursors advance instead of tripping the breaker.
-                    final_end = TurnEndKind::Yielded;
-                    break;
-                }
-                Err(err) => {
-                    trial_guard.active = false;
-                    final_end = self.record_model_turn_failure(&failure_ctx, &err, cancel);
-                    break;
+                    Err(err) if err.code == "model_empty_response" && opts.kind == "user" => None,
+                    Err(err)
+                        if should_settle_quiet_wake_empty_response(
+                            opts.kind,
+                            err.code,
+                            cancel.is_cancelled(),
+                            total_tool_calls,
+                            opts.wake_events,
+                        ) =>
+                    {
+                        // Background wake prompts instruct the model to keep quiet when nothing
+                        // actionable changed. Settle cleanly as Yielded (allowing
+                        // `needs_wake_failure_fallback` below to still report genuinely failed
+                        // sessions) so inbox cursors advance instead of tripping the breaker.
+                        final_end = TurnEndKind::Yielded;
+                        break;
+                    }
+                    Err(err) => {
+                        trial_guard.active = false;
+                        final_end = self.record_model_turn_failure(&failure_ctx, &err, cancel);
+                        break;
+                    }
                 }
             };
 
@@ -3626,6 +3988,9 @@ impl ProjectAgentRunner {
             let mut stop_loop = false;
             let mut all_pack_activations = true;
 
+            let Some(direct) = direct.as_mut() else {
+                break;
+            };
             let calls = std::mem::take(&mut model_turn.calls);
             let had_reply_draft = calls.iter().any(|call| call.name == "post_reply");
             for mut call in calls {
@@ -3645,7 +4010,10 @@ impl ProjectAgentRunner {
                     break;
                 }
                 total_tool_calls += 1;
-                let call_id = format!("tc-{}", uuid::Uuid::new_v4());
+                let is_reissued = recovered_call_id.is_some();
+                let call_id = recovered_call_id
+                    .take()
+                    .unwrap_or_else(|| format!("tc-{}", uuid::Uuid::new_v4()));
                 let rejected_coordination = matches!(
                     call.name.as_str(),
                     "escalate_worker_question" | "message_session" | "cancel_session"
@@ -3653,11 +4021,11 @@ impl ProjectAgentRunner {
                     && peer_runtime::parent_coordination::coordination_payload_sensitive(
                         &call.arguments,
                     );
-                if rejected_coordination {
-                    call.arguments = json!({});
+                let rejected_arguments = rejected_coordination.then(|| {
                     call.native_chat = None;
-                }
-                let (native_id, native_args) = call.native_chat.unwrap_or_else(|| {
+                    std::mem::replace(&mut call.arguments, json!({}))
+                });
+                let (native_id, native_args) = call.native_chat.take().unwrap_or_else(|| {
                     (
                         call_id.clone(),
                         serde_json::to_string(&call.arguments).expect("JSON arguments"),
@@ -3672,7 +4040,8 @@ impl ProjectAgentRunner {
                 } else {
                     native_id
                 };
-                if call.name == "read_file"
+                if !is_reissued
+                    && call.name == "read_file"
                     && let Some((_, content)) = replay_reads
                         .iter()
                         .find(|(args, _)| args == &call.arguments)
@@ -3700,114 +4069,240 @@ impl ProjectAgentRunner {
                     activity_preview_budget.project(&input_preview, INPUT_LIMIT),
                 );
 
-                let cap_id = projection
+                let cap_id = direct
+                    .projection()
                     .capability(&call.name)
                     .unwrap_or("unknown")
                     .to_owned();
-                let outcome = if rejected_coordination {
-                    EffectOutcome::not_dispatched(peer_runtime::parent_coordination::SENSITIVE)
+                let call_name = call.name.clone();
+                if let Some(arguments) = rejected_arguments {
+                    call.arguments = arguments;
+                }
+                let handoff = !rejected_coordination
+                    && !settled_local_calls.is_empty()
+                    && (call_name == "spawn_session"
+                        || (call_name == "message_session"
+                            && call.arguments["intent"] == "followup"));
+                let handoff_receipt = if handoff {
+                    match direct.close_writes_for_handoff().await {
+                        Ok(()) => direct_handoff::prepare(
+                            opts.workspace_path,
+                            &settled_local_calls,
+                            &call_name,
+                            &mut call.arguments,
+                            cancel,
+                        )
+                        .await
+                        .map(Some),
+                        Err(error) => Err(error.0),
+                    }
                 } else {
-                    match registry.prepare(
-                        &projection,
-                        &call.name,
-                        call.arguments.clone(),
-                        opts.workspace_path,
-                        &self.data_home,
-                    ) {
-                        Ok(mut prepared) => {
-                            prepared.admission(admission.clone());
-                            match prepared.start(
-                                ProviderCall::for_host(opts.conversation_id, &call_id, &started_at),
-                                cancel.clone(),
-                            ) {
-                                Ok(fut) => fut.await,
-                                Err(e) => EffectOutcome::failed(e.0),
-                            }
+                    Ok(None)
+                };
+                if let Some(path) =
+                    direct_recovery::continuation_path(&self.data_home, opts.workspace_id, &turn_id)
+                    && let Ok(mut pending) = pending_approval.lock()
+                {
+                    let mut checkpoint = provider_checkpoint.clone();
+                    if let Some(checkpoint) = &mut checkpoint
+                        && !native_calls.is_empty()
+                    {
+                        checkpoint.messages.push(
+                            json!({"role":"assistant","content":null,"tool_calls":native_calls}),
+                        );
+                        checkpoint.messages.extend(native_results.iter().cloned());
+                    }
+                    let (active_packs, requested_mounts) = turn_state
+                        .lock()
+                        .map(|state| {
+                            (
+                                state.activated_packs.clone(),
+                                state.requested_mounted_tools.clone(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    *pending = Some(direct_recovery::ApprovalContinuation {
+                        path,
+                        call_id: call_id.clone(),
+                        checkpoint,
+                        native_id: native_id.clone(),
+                        active_packs,
+                        requested_mounts,
+                    });
+                }
+                let direct_result = match handoff_receipt {
+                    Ok(receipt) => {
+                        if let Some(receipt) = receipt {
+                            conv_store.append_message_idempotent(
+                                opts.conversation_id,
+                                &json!({
+                                    "id":format!("handoff-{call_id}"),
+                                    "kind":"direct_tool_step", "role":"assistant", "content":"",
+                                    "turnId":turn_id, "createdAt":started_at,
+                                    "directHandoff":receipt,
+                                }),
+                                &started_at,
+                                None,
+                            )?;
                         }
-                        Err(e) => EffectOutcome::failed(e.0),
+                        direct.execute_with_id(call_id.clone(), call).await
+                    }
+                    Err(code) => direct.reject(call_id.clone(), &call_name, code).await,
+                };
+                let direct_result = match direct_result {
+                    Ok(result) => result,
+                    Err(error) if error.0 == "project_host_lease_changed" => {
+                        lease_interrupted = true;
+                        stop_loop = true;
+                        break;
+                    }
+                    Err(error) => {
+                        provider_checkpoint = None;
+                        final_end = if cancel.is_cancelled() {
+                            if is_preempted() {
+                                TurnEndKind::Preempted
+                            } else {
+                                TurnEndKind::UserStopped
+                            }
+                        } else {
+                            self.record_turn_failure(&failure_ctx, error.0, cancel)
+                        };
+                        stop_loop = true;
+                        break;
                     }
                 };
-
-                if call.name != ACTIVATE_SKILL_PACK_TOOL || outcome.status != "success" {
+                let workspace_tool = crate::verifier::WORKER_CAPABILITY_CEILING
+                    .contains(&cap_id.as_str())
+                    || cap_id.starts_with("local.skill.")
+                    || cap_id.starts_with("local.mcp.");
+                foreground_cost.observe(direct_result.admitted_at, workspace_tool);
+                if workspace_tool
+                    && direct_result.admitted_at.is_some()
+                    && !direct_result.background
+                {
+                    settled_local_calls.push(json!({
+                        "tool":call_name,
+                        "status":direct_result.result["status"],
+                        "path":direct_result.result["output"]["path"],
+                        "evidenceRef":direct_result.evidence_ref,
+                    }));
+                }
+                if !memory_send.memory_anchors_revoked
+                    && direct_result.admitted_at.is_some()
+                    && (matches!(
+                        cap_id.as_str(),
+                        "local.file.write" | "local.file.edit" | "local.shell.exec"
+                    ) || cap_id.starts_with("local.mcp."))
+                {
+                    let refreshed = crate::matter::memory::managed_prompt_indexes(
+                        &self.data_home,
+                        opts.workspace_id,
+                        opts.workspace_path,
+                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    );
+                    let indexes_match = managed_indexes.iter().all(|index| {
+                        refreshed.iter().any(|current| {
+                            current.index.0 == index.index.0 && current.refs == index.refs
+                        })
+                    });
+                    let file_anchors_match = memories
+                        .iter()
+                        .take(64)
+                        .filter_map(|memory| memory.file_anchors.as_deref())
+                        .flatten()
+                        .all(|prior| {
+                            crate::read_file_anchor(opts.workspace_path, &prior.path).is_some_and(
+                                |current| {
+                                    current.content_hash == prior.content_hash
+                                        && current.commit == prior.commit
+                                },
+                            )
+                        });
+                    memory_send.memory_anchors_revoked = !indexes_match || !file_anchors_match;
+                }
+                let result = &direct_result.result;
+                let success = result["status"] == "success";
+                if !matches!(
+                    call_name.as_str(),
+                    ACTIVATE_SKILL_PACK_TOOL | "activate_mounted_tools"
+                ) || !success
+                {
                     all_pack_activations = false;
                 }
-                memory_send.remember_dispatch_receipt(&call_id, &cap_id, &outcome);
-
+                let tool_output = if success {
+                    result["output"].clone()
+                } else {
+                    let error = &result["error"];
+                    let mut output = result["output"].as_object().cloned().unwrap_or_default();
+                    output.entry("ok").or_insert(json!(false));
+                    output.entry("error").or_insert_with(|| {
+                        if error["reasonCode"].is_string() {
+                            error.clone()
+                        } else {
+                            error.get("code").cloned().unwrap_or(json!("tool_failed"))
+                        }
+                    });
+                    if result["evidence"]["dispatchOutcome"] == "not_dispatched" {
+                        output.insert("dispatchOutcome".into(), json!("not_dispatched"));
+                    }
+                    Value::Object(output)
+                };
+                memory_send.remember_dispatch_receipt(&call_id, &cap_id, success, &tool_output);
                 let completed_at = now_iso();
                 let ended_ms = parse_iso_ms(&completed_at).unwrap_or(started_ms);
-                let tool_output = format_tool_outcome_output(&outcome);
                 let result_preview = ToolPreview::new(&tool_output);
                 self.record_activity_tool_finish(
                     opts.workspace_id,
                     &call_id,
-                    outcome.status == "success",
+                    success,
                     &completed_at,
                     activity_preview_budget.project(&result_preview, RESULT_LIMIT),
                 );
-                let grant = json!({
-                    "grantId": format!("grant-{call_id}"),
-                    "toolCallId": call_id,
-                    "granted": outcome.status == "success",
-                    "duration": if outcome.status == "success" { "once" } else { "denied" },
-                    "scope": cap_id,
-                    "decidedAt": completed_at,
-                });
-                let result_record =
-                    tool_result_record(&call_id, &call.name, &completed_at, &outcome);
-                let _ = evidence_store.register(
-                    &HostToolEvidence {
-                        conversation_id: opts.conversation_id,
-                        plan_id: None,
-                        stream_id: Some(&turn_id),
-                        tool_name: &call.name,
-                        capability_id: &cap_id,
-                        tool_call_id: &call_id,
-                        grant: &grant,
-                        result: &result_record,
-                    },
-                    None,
-                );
-
                 // The trace is a display record; model history below still gets the
                 // original tool output. Preserve objects for legacy round readers.
                 round_tool_records.push(json!({
-                    "name": call.name,
+                    "name": call_name,
                     "input": input_preview.value,
                     "result": compact_persisted_tool_result(&result_preview.value),
                     "startedAtMs": started_ms,
                     "endedAtMs": ended_ms,
+                    "evidenceRef": direct_result.evidence_ref,
+                    "toolCallId": call_id,
                 }));
 
-                if outcome
-                    .error
+                if tool_output["error"]
+                    .as_str()
                     .is_some_and(|code| code.ends_with("outcome_unknown"))
-                    || tool_output["error"]
-                        .as_str()
-                        .is_some_and(|code| code.ends_with("outcome_unknown"))
                 {
                     provider_checkpoint = None;
                 }
                 let content = serde_json::to_string(&tool_output).expect("JSON tool result");
-                native_calls.push(json!({"id": native_id, "type": "function", "function": {"name": call.name, "arguments": native_args}}));
+                native_calls.push(json!({"id": native_id, "type": "function", "function": {"name": call_name, "arguments": native_args}}));
                 native_results
                     .push(json!({"role": "tool", "tool_call_id": native_id, "content": content}));
                 executed_ids.push(call_id.clone());
                 assistant_tool_calls.push(json!({
                     "id": call_id,
-                    "name": call.name,
+                    "name": call_name,
                     "arguments": native_args,
                 }));
                 tool_results.push(json!({
                     "role": "tool",
                     "toolCallId": call_id,
-                    "name": call.name,
+                    "name": call_name,
                     "content": content,
                 }));
 
-                if outcome.output["control"]["terminal"] == true {
+                if tool_output["control"]["terminal"] == true {
                     stop_loop = true;
                     break;
                 }
+            }
+
+            if let Some(hint) = foreground_cost.hint(Instant::now())
+                && let Ok(mut pending) = memory_send.foreground_hint.lock()
+            {
+                *pending = Some(hint);
             }
 
             if had_reply_draft
@@ -3854,32 +4349,36 @@ impl ProjectAgentRunner {
                 }
             }
 
-            if projection_mode == ToolProjectionMode::Progressive {
-                let activated_now = turn_state
-                    .lock()
-                    .map(|s| s.activated_packs.clone())
-                    .unwrap_or_default();
-                if activated_now.len() > observed_activated_packs {
-                    observed_activated_packs = activated_now.len();
-                    let mut allowlist = build_allowlist(&initial_packs, &activated_now);
-                    if !memory_is_current() {
-                        allowlist.retain(|cap| !crate::skill_packs::is_memory_capability(cap));
-                    }
-                    if let Ok(next_proj) =
-                        registry.project_for_mode(RuntimeMode::ProjectAgent, Some(&allowlist))
-                    {
-                        tools_json = ordered_definitions(&next_proj, &allowlist);
-                        projection = next_proj;
-                    }
-                }
-                if !stop_loop
-                    && all_pack_activations
-                    && !executed_ids.is_empty()
-                    && pack_activation_free_rounds < 2
-                {
-                    pack_activation_free_rounds += 1;
-                    round = round.saturating_sub(1);
-                }
+            let (activated_now, requested_mounted_tools) = turn_state
+                .lock()
+                .map(|state| {
+                    (
+                        state.activated_packs.clone(),
+                        state.requested_mounted_tools.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            if activated_now.len() > observed_activated_packs
+                || requested_mounted_tools != observed_mounted_requests
+            {
+                observed_activated_packs = activated_now.len();
+                observed_mounted_requests = requested_mounted_tools;
+                tools_json = direct_projection::reproject(
+                    direct,
+                    model,
+                    &projection_allowlist(allowlist(&activated_now)),
+                    &mounted,
+                    &observed_mounted_requests,
+                )?;
+            }
+            if projection_mode == ToolProjectionMode::Progressive
+                && !stop_loop
+                && all_pack_activations
+                && !executed_ids.is_empty()
+                && pack_activation_free_rounds < 2
+            {
+                pack_activation_free_rounds += 1;
+                round = round.saturating_sub(1);
             }
 
             if opts.kind == "wake" && (total_tool_calls >= max_tool_calls || round == max_rounds) {
@@ -3889,6 +4388,14 @@ impl ProjectAgentRunner {
             if stop_loop {
                 break;
             }
+        }
+
+        if lease_interrupted {
+            if let Some(executor) = direct.take() {
+                executor.finish().await?;
+            }
+            self.dispose_activity(opts.workspace_id);
+            return Err(ProjectError::code("LEASE_REQUIRED"));
         }
 
         let wake_synthesis = opts.kind == "wake"
@@ -4084,8 +4591,15 @@ impl ProjectAgentRunner {
             final_end = self.record_turn_failure(&failure_ctx, err.code, cancel);
         }
 
-        drop(admission);
-        let _ = admission_task.await;
+        if let Some(executor) = direct.take()
+            && let Err(error) = executor.finish().await
+            && !cancel.is_cancelled()
+            && !matches!(final_end, TurnEndKind::Failed { .. })
+        {
+            final_end = self.record_turn_failure(&failure_ctx, error.0, cancel);
+        }
+
+        drop(direct);
 
         let live_partial = self
             .activity_for(opts.workspace_id)
@@ -4566,6 +5080,25 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn foreground_time_hint_uses_the_first_monotonic_admission_once() {
+        let start = Instant::now();
+        let mut cost = ForegroundCost {
+            first_admission: None,
+            steps: 0,
+            hinted: false,
+            step_threshold: 4,
+            time_threshold: Duration::from_secs(15),
+        };
+        assert!(cost.hint(start + Duration::from_secs(20)).is_none());
+        cost.observe(Some(start), true);
+        assert!(cost.hint(start + Duration::from_secs(14)).is_none());
+        let hint = cost.hint(start + Duration::from_secs(15)).unwrap();
+        assert_eq!(hint.steps, 1);
+        assert!(hint.render().contains("project-agent.foreground-cost"));
+        assert!(cost.hint(start + Duration::from_secs(30)).is_none());
+    }
+
+    #[test]
     fn global_personalization_style_and_system_instructions_reach_project_bot() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
@@ -4943,6 +5476,9 @@ mod tests {
             matter_context: String::new(),
             memory_refs: Vec::new(),
             memory_free_attempt: AtomicBool::new(true),
+            memory_anchors_revoked: false,
+            direct_projection: None,
+            foreground_hint: Mutex::new(None),
             memory_free_calls: HashSet::from(["file".into()]),
             dispatch_receipts: HashMap::new(),
         };
@@ -5055,21 +5591,6 @@ mod tests {
         }))
         .unwrap();
         let rejected = EffectOutcome::invalid_input(diagnostic);
-        let record = tool_result_record(
-            "call-rejected",
-            "bash",
-            "2026-11-22T00:00:00.000Z",
-            &rejected,
-        );
-        assert_eq!(record["error"], diagnostic.tool_error());
-        assert_eq!(record["evidence"]["dispatchOutcome"], "not_dispatched");
-        let ordinary = tool_result_record(
-            "call-failed",
-            "read_file",
-            "2026-11-22T00:00:00.000Z",
-            &EffectOutcome::failed("file_unavailable"),
-        );
-        assert_eq!(ordinary["error"]["code"], "file_unavailable");
         let mut rejected_preview = format_tool_outcome_output(&rejected);
         rejected_preview["error"]["message"] = json!("fixture-secret from original result");
         let rounds = vec![json!({

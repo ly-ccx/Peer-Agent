@@ -12,7 +12,7 @@ import {
 test('project agent whitelist is the read capabilities plus delegation', () => {
   assert.deepEqual(PROJECT_AGENT_ALLOWED_CAPABILITIES, [
     'local.file.list',
-    'local.file.read', 'local.git.query', 'local.interactive.inspect', 'local.image.read',
+    'local.file.read', 'local.git.query', 'local.tool-result.read', 'local.interactive.inspect', 'local.image.read',
     'local.file.search',
     'local.search.aggregate',
     'local.delegation.create_objective',
@@ -56,6 +56,7 @@ test('project agent whitelist is the read capabilities plus delegation', () => {
 test('only an explicit project_agent mode or role enters the gate', () => {
   assert.equal(isProjectAgentTurn({ mode: 'project_agent' }), true);
   assert.equal(isProjectAgentTurn({ role: 'project_agent' }), true);
+  assert.equal(isProjectAgentTurn({ role: 'matter_thread' }), true);
   assert.equal(isProjectAgentTurn({ mode: 'chat', role: 'goal_runner' }), false);
   assert.equal(isProjectAgentTurn({}), false);
 });

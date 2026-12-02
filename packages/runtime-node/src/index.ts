@@ -658,3 +658,5 @@ export { providerExecutionScopes, providerFileScopes, declaredDispatchScopes } f
 export { localRecorderIdentity } from './project-agent/execution-recorder.mjs';
 export { ordinaryToolGrant, commitOrdinaryToolOutcome } from './ordinary-tool-outcome.mjs';
 export { admitInteractiveToolSet } from './interactive-results/role-policy.mjs';
+
+export { isDirectTurnApproval } from './project-agent/approval-store.mjs';
