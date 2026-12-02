@@ -54,6 +54,7 @@
 peer --version
 peer</code></pre>
 <p data-i18n="docs.install.compat" class="callout">Use the same release instructions when upgrading Desktop and CLI. Older builds can lack support for newer data. Follow the release’s backup and rollback procedure.</p>
+<p data-i18n="docs.install.progress">While Desktop downloads an update, the Bot sidebar shows the downloaded amount in MB. Hover over the progress ring for the package size, downloaded and total amounts, and current speed. The update dialog and Settings show the details directly, including full-download fallback and package verification.</p>
 </article>
 <article class="doc-page" id="desktop">
 <h2 data-i18n="docs.desktop">Your first Project Bot</h2>
@@ -65,7 +66,7 @@ peer</code></pre>
 </ol>
 <p data-i18n="docs.bot.newShortcut">In the Project Bot view, press Cmd+N on macOS or Ctrl+N on Windows and Linux to open the new Project Bot panel.</p>
 <h3 data-i18n="docs.bot.frost">Desktop appearance and document previews</h3>
-<p data-i18n="docs.bot.appearance">Peer Frost v2 has an obsidian dark and a paper-light appearance. The illustrated cats peek in at a 19° angle from the lower left of their avatars. The Work Panel docks at 344 px on the right in a wide Bot view. On narrow windows, it opens inside the Bot’s main area, leaving the sidebar and top bar available.</p>
+<p data-i18n="docs.bot.appearance">Peer Frost v2 has an obsidian dark and a paper-light appearance. The illustrated cats peek in at a 19° angle from the lower left of their avatars. The Work Panel opens as a rounded floating card. The conversation makes room on wide layouts, and the card stays inside the Bot’s main area on narrow layouts, keeping the sidebar and top bar available.</p>
 <p data-i18n="docs.bot.preview">Open Markdown, source with line numbers or a Diff beside the conversation. For eligible file links outside the workspace, confirm a single-file, read-only preview. Peer resolves the real path and blocks links that escape the allowed boundary through symlinks.</p>
 </article>
 <article class="doc-page" id="working">
@@ -84,6 +85,7 @@ peer</code></pre>
 <p data-i18n="docs.working.concurrency.body">A Matter allows one active write Run. Read-only research can proceed alongside it. A read-only review can overlap with an isolated write Run when the review has a fixed commit. Look at each Run’s recorded lineage to see what it actually used.</p>
 <h3 data-i18n="docs.working.stop">Pause, stop or recover</h3>
 <p data-i18n="docs.working.stop.body">Use Stop generating for a current reply and task controls for broader changes. A paused task, failed run and unknown tool outcome each have their own state. Read the recorded reason before continuing. Recovery retains unknown outcomes for inspection and avoids replaying them automatically.</p>
+<p data-i18n="docs.working.pending">Pending messages reappear in Desktop and the native terminal after a restart. If another host controls the Bot or an error blocks pending input, the conversation shows the current state and its reason.</p>
 </article>
 <article class="doc-page" id="memory">
 <h2 data-i18n="docs.memory">Project memory</h2>

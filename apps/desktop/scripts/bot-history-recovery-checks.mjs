@@ -66,7 +66,7 @@ export async function checkHistoryRecovery({ page, until, report, captureDirecto
     await page.setViewportSize({ width, height: 900 });
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: `project-${String(index).padStart(3, '0')}` }) }).click();
-    const control = page.locator('.bot-recovery-control'); await control.waitFor();
+    const control = page.locator('.bot-recovery-control[data-open]'); await control.waitFor();
     const composer = page.locator('.bot-composer textarea');
     await composer.fill('这份草稿必须保留');
     await control.locator('.bot-recovery-toggle').focus(); await page.keyboard.press('Enter');

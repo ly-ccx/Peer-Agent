@@ -2,6 +2,26 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.49 - 2026-12-02
+
+### 改进与修复
+
+- #425。Desktop 工作现场恢复为 14 px 圆角、10 px 边距的 Frost 浮卡。宽屏对话平滑让位，窄屏浮卡留在 Bot 主区，开合过渡可中途反转。
+- #427。更新使用从 12 点起笔的圆角进度环。侧栏常显下载量（MB），悬停、弹窗和设置页展示包体、进度、实时速率、整包回退和校验阶段。
+- #428。超过 8 MiB、65,536 节点或 4,096 行后受阻的 Bot 可在升级后自动恢复。索引、正文和流式标记分别计量，长历史仍可纳入回复上下文。
+- #426。Desktop 后台诊断流断开后，项目 Bot 仍可再次唤醒。执行结束会释放对应的唤醒和轮次状态。
+- #429。输入先耐久保存，再加载模型。Desktop 与 TUI 重启后恢复待处理消息，并展示接管或阻塞原因。阻塞按工作区和线程隔离，任务书线程受阻时主对话仍可推进。
+- 同步官网双语指南与站点更新日志。
+
+### Highlights (English)
+
+- #425. The Desktop Work Panel returns as a floating Frost card with 14 px corners and a 10 px margin. Wide conversations make room smoothly, narrow layouts keep the card inside the Bot’s main area, and opening or closing can reverse mid-animation.
+- #427. Updates use a rounded progress ring that starts at 12 o’clock. The sidebar keeps the downloaded amount visible in MB. Hover details, the update dialog and Settings show package size, progress, live speed, fallback to a full download and verification.
+- #428. Bots blocked by histories over 8 MiB, 65,536 nodes or 4,096 rows can recover automatically after upgrading. The index, message bodies and stream markers have separate limits, and long histories can still inform replies.
+- #426. Project Bots can wake again after Desktop loses its background diagnostics stream. Wake and turn state is released when execution ends.
+- #429. Input is durably saved before the model loads. Desktop and TUI restore pending messages after restarting and show takeover status or a blocked reason. Blocking is scoped to the workspace and thread, so a blocked Matter thread leaves the main conversation free to proceed.
+- Update the bilingual website guide and changelog.
+
 ## 0.1.0-rc.48 - 2026-12-01
 
 ### 新增、改进与修复
