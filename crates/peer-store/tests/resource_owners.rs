@@ -409,6 +409,39 @@ fn real_processes_compete_for_the_same_checkout_and_git_common_dir() {
 }
 
 #[test]
+fn ordinary_admission_waits_for_first_resource_schema_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let project_runtime = home.join("project-runtime");
+    fs::create_dir(&project_runtime).unwrap();
+    let ledger = project_runtime.join("execution-resources.sqlite");
+    fs::File::create_new(&ledger).unwrap();
+    let starting = Barrier::new(3);
+    thread::scope(|threads| {
+        let reading = threads.spawn(|| {
+            starting.wait();
+            ExecutionResourceStore::open_existing(home)
+                .unwrap()
+                .revision()
+        });
+        let opening = threads.spawn(|| {
+            starting.wait();
+            ExecutionResourceStore::open_or_initialize(home)
+                .unwrap()
+                .revision()
+        });
+        starting.wait();
+        // Keep the file visible before its schema commits, as on a cold Bot Host.
+        thread::sleep(Duration::from_millis(50));
+        assert!(!reading.is_finished());
+        assert!(!opening.is_finished());
+        drop(ExecutionResourceStore::initialize(home, None).unwrap());
+        assert_eq!(reading.join().unwrap(), Ok(0));
+        assert_eq!(opening.join().unwrap(), Ok(0));
+    });
+}
+
+#[test]
 fn threads_contend_for_one_atomic_reservation() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

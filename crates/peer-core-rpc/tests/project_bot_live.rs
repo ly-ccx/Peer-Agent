@@ -1471,7 +1471,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     assert_eq!(cancelled["ok"], true, "cancelSession failed: {cancelled}");
     assert_eq!(cancelled["session"]["status"], "cancelled");
 
-    // 2. confirmResult manual_completion wrong token -> fail; valid reviewToken -> ok
+    // 3. confirmResult manual_completion wrong token -> fail; valid reviewToken -> ok
     let bad_confirm = client
         .call(
             "project.bot.confirmResult",
@@ -1498,28 +1498,38 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
         .await;
     assert_eq!(manual_ok["ok"], true, "manual confirm failed: {manual_ok}");
 
-    // Wait for worker s1 to finish so result_acceptance can run
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let sess = client
-            .call(
-                "project.bot.getSession",
-                json!({ "workspaceId": ws_id, "sessionId": s1.session_id }),
-            )
-            .await;
-        if matches!(
-            sess["session"]["status"].as_str(),
-            Some("completed" | "result_ready")
-        ) && sess["session"]["origin"]["phase"].as_str() == Some("completed")
-        {
-            break;
+    // The resumed Worker must dispatch the write and finish before acceptance.
+    // Bound the full wait, including RPC reads, without treating it as a latency test.
+    let mut last_session = Value::Null;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            last_session = client
+                .call(
+                    "project.bot.getSession",
+                    json!({ "workspaceId": ws_id, "sessionId": s1.session_id, "detail": "report" }),
+                )
+                .await;
+            let session = &last_session["session"];
+            assert!(
+                !matches!(session["status"].as_str(), Some("failed" | "cancelled")),
+                "manual review worker stopped before completion: {last_session}"
+            );
+            if matches!(
+                session["status"].as_str(),
+                Some("completed" | "result_ready")
+            ) && session["origin"]["phase"] == "completed"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for s1 to complete: {sess}"
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for s1 to complete: {last_session}"));
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("manual_work.txt")).unwrap(),
+        "manual work done\n"
+    );
 
     let accepted = client
         .call(
@@ -2949,9 +2959,16 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
     );
     let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
     let verifier = tokio::spawn(async move {
-        let (mut stream, _) = socket.accept().await.unwrap();
-        let request = read_http_request(&mut stream).await;
-        assert!(request.contains("Check verification liveness"), "{request}");
+        // A heartbeat can deliver the seeded completed task to the Bot before
+        // the explicit verifier starts. Stall only the request under test.
+        let mut stream = loop {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            if request.contains("Check verification liveness") {
+                break stream;
+            }
+            write_sse_reply(&mut stream, &sse_text_response("NO_REPLY")).await;
+        };
         requested_tx.send(()).unwrap();
         let mut data = [0];
         assert_eq!(
