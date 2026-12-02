@@ -1036,7 +1036,8 @@ try {
     await runL1Smoke();
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
-    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001') });
+    await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
+      selectFullBot: () => selectBotByName(page, 'project-000') });
   } else if (memoryPolicyOnly) {
     await selectBotByName(page, path.basename(fixture.bots[0].path));
     await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore });

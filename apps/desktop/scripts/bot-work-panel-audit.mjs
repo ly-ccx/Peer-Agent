@@ -100,6 +100,30 @@ async function captureUnifiedStates(page, resize, directory, selectEmptyBot, aud
   const close = panel.locator('.matter-icon-button');
   await resize(1440, 940);
   audit.colors = {};
+  await openWorkPanel(page);
+  const pending = panel.locator('[data-group="needsYou"] .bot-work-panel-row').first();
+  await pending.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.activeElement?.classList.contains('matter-decision'));
+  await page.locator('.matter-breadcrumb-button').first().click();
+  await page.waitForFunction(() => document.activeElement?.matches('[data-group="needsYou"] .bot-work-panel-row'));
+  const more = panel.getByRole('button', { name: '再显示 1 项' });
+  await more.click();
+  assert.equal(await panel.locator('[data-group="closed"] .bot-work-panel-row').count(), 4);
+  await panel.getByRole('button', { name: '收起多余项' }).click();
+  await panel.locator('.bot-work-panel-history').click();
+  const archive = page.getByRole('dialog', { name: '历史' });
+  await archive.getByRole('searchbox').fill('更新圆环');
+  assert.equal(await archive.locator('.bot-work-panel-row').count(), 1);
+  await archive.locator('.bot-work-panel-row').click();
+  await page.locator('.bot-task-workspace').waitFor();
+  await page.locator('.bot-crumb-parent').click();
+  await page.locator('.bot-task-workspace').waitFor({ state: 'hidden' });
+  const dispatch = panel.locator('[data-session-id="audit-dispatch"]');
+  await dispatch.click();
+  await page.locator('.bot-task-workspace').waitFor();
+  await page.locator('.bot-crumb-parent').click();
+  await page.locator('.bot-task-workspace').waitFor({ state: 'hidden' });
   for (const appearance of ['light', 'dark']) {
     const dark = appearance === 'dark';
     await openWorkPanel(page);
@@ -129,9 +153,12 @@ async function captureUnifiedStates(page, resize, directory, selectEmptyBot, aud
     await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-history')).backgroundColor === fill, bubble);
     const actionHover = (await color(history)).fill;
     const row = panel.locator('[data-session-id="audit-dispatch"]');
-    await row.hover();
-    await page.waitForFunction(fill => getComputedStyle(document.querySelector('[data-session-id="audit-dispatch"].bot-work-panel-row')).backgroundColor === fill, bubble);
-    const rowHover = (await color(row)).fill;
+    await panel.locator('[data-status="failed"]').hover();
+    await page.waitForFunction(fill => getComputedStyle(document.querySelector('.bot-work-panel-row[data-status="failed"]')).backgroundColor === fill, bubble);
+    const rowHover = (await color(panel.locator('[data-status="failed"]'))).fill;
+    const selected = (await color(row)).fill;
+    assert.equal(selected, dark ? 'rgb(46, 46, 52)' : 'rgb(232, 232, 236)');
+    await panel.locator('.bot-work-panel-heading').click();
     await page.mouse.move(700, 110);
     await page.screenshot({ path: path.join(shots, `${appearance}-open-full.png`), scale: 'css' });
     await close.click();
@@ -151,7 +178,7 @@ async function captureUnifiedStates(page, resize, directory, selectEmptyBot, aud
     await close.focus();
     await page.keyboard.press('Escape');
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-    audit.colors[appearance] = { active, closed, hover, bubble, count, actionHover, rowHover };
+    audit.colors[appearance] = { active, closed, hover, bubble, count, actionHover, rowHover, selected };
   }
   await selectEmptyBot();
   await openWorkPanel(page);
@@ -162,7 +189,7 @@ async function captureUnifiedStates(page, resize, directory, selectEmptyBot, aud
 }
 
 /** Product renderer and native window with real Matter commands through the Rust Bot Host. */
-export async function auditWorkPanel({ page, app, report, directory, workspaceId, selectEmptyBot }) {
+export async function auditWorkPanel({ page, app, report, directory, workspaceId, selectEmptyBot, selectFullBot }) {
   const screenshots = path.join(directory, 'screenshots');
   mkdirSync(screenshots, { recursive: true });
   const toggle = page.locator('.bot-main-head .bot-work-panel-toggle');
@@ -192,6 +219,8 @@ export async function auditWorkPanel({ page, app, report, directory, workspaceId
     await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, [width, height]);
   };
   const audit = report.workPanelAudit = { cases: [], themeFrames: [], motion: {}, reducedMotion: {} };
+  await captureUnifiedStates(page, resize, directory, selectEmptyBot, audit);
+  await selectFullBot();
   for (const [name, width, height, appearance, wide] of [
     ['01-light-wide-floating-card', 1440, 940, 'light', true],
     ['02-dark-wide-floating-card', 1440, 940, 'dark', true],
@@ -269,11 +298,6 @@ export async function auditWorkPanel({ page, app, report, directory, workspaceId
   const bounds = await readWorkPanelGeometry(page);
   assertWorkPanelGeometry(bounds, 'dark');
   audit.resourceSplit = { before, after: bounds.body.width, panelWidth: bounds.panel.width, wide: bounds.wide };
-  await page.locator('.bot-main-head').getByRole('button', { name: '工作区', exact: true }).click();
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send('Emulation.clearDeviceMetricsOverride');
-  await cdp.detach();
-  await captureUnifiedStates(page, resize, directory, selectEmptyBot, audit);
   assert.deepEqual(report.consoleErrors, []);
   assert.deepEqual(report.pageErrors, []);
 }

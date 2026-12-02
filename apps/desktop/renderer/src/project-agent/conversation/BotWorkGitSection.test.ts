@@ -229,7 +229,7 @@ test('automation disclosure reads only when active, filters the workspace, and s
   assert.ok(!html().includes(i18n.t('projectAgent.workPanel.automationEmpty')));
   const errorChild = elements(view(true)).find(node => node.props.message === i18n.t('resources.readFailed'))!;
   (errorChild.props.retry as () => void)();
-  const openButton = elements(view(true)).find(node => node.props.children === i18n.t('projectAgent.workPanel.openAutomations'))!;
+  const openButton = elements(view(true)).find(node => node.type === 'button' && node.props.className === 'bot-work-panel-link')!;
   (openButton.props.onClick as () => void)();
   assert.deepEqual([retries, opened], [1, 1]);
 });

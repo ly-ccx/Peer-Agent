@@ -221,9 +221,14 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     : undefined;
   const waiting = !matters.value && !matters.error;
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [historyTarget, setHistoryTarget] = useState<WorkPanelRow>();
+  const historyTarget = useRef<WorkPanelRow | null>(null);
   const historyButton = useRef<HTMLButtonElement>(null);
-  const archiveMore = more(['delivered', 'cancelled']);
+  const matterArchiveMore = more(['delivered', 'cancelled']);
+  const archiveMore = matterArchiveMore || workIndex.more ? () => {
+    matterArchiveMore?.();
+    void workIndex.more?.load();
+  } : undefined;
+  const archiveLoading = matters.loading || Boolean(workIndex.more?.loading);
   const toggle = <button ref={trigger} type="button" className="bot-profile is-icon bot-work-panel-toggle"
     aria-label={[i18n.t(open ? 'projectAgent.workPanel.close' : 'projectAgent.workPanel.open'), needsYou ? i18n.t('projectAgent.workPanel.needsYou') : null].filter(Boolean).join(', ')}
     title={i18n.t(open ? 'projectAgent.workPanel.close' : 'projectAgent.workPanel.open')}
@@ -255,7 +260,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
         {matters.error ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={() => void matters.reload()} i18n={i18n} /> : null}
         {!workIndex.available && !waiting ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')}
           retry={() => void onRefreshWork()} i18n={i18n} /> : null}
-        <MatterWorkList groups={groups} loading={matters.loading} active={open} selectedId={selectedId} unread={unread} i18n={i18n}
+        <MatterWorkList groups={groups} loading={archiveLoading} active={open} selectedId={selectedId} unread={unread} i18n={i18n}
           more={{ needsYou: more(['needsYou']), doing: more(['active']), closed: archiveMore }} onOpen={openRow} />
         {waiting ? <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p> : null}
         {!waiting && !matters.error && workIndex.available && !Object.values(groups).some(group => group.length)
@@ -296,12 +301,13 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     <div className="bot-work-primary">{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}
-    {historyOpen ? <WorkHistory i18n={i18n} rows={groups.closed} loading={matters.loading || waiting} restoreFocusRef={historyButton}
+    {historyOpen ? <WorkHistory i18n={i18n} rows={groups.closed} loading={archiveLoading || waiting} restoreFocusRef={historyButton}
       unavailable={Boolean(matters.error || (!waiting && !workIndex.available))} onMore={archiveMore}
-      onChoose={setHistoryTarget} onClose={() => {
+      onChoose={row => { historyTarget.current = row; }} onClose={() => {
         setHistoryOpen(false);
-        setHistoryTarget(undefined);
-        if (historyTarget) openRow(historyTarget);
+        const target = historyTarget.current;
+        historyTarget.current = null;
+        if (target) openRow(target);
       }} /> : null}
   </div>;
 }
@@ -334,13 +340,14 @@ function WorkPanelAutomations({ workspacePath, active, i18n, watches, onWatch, o
     {resource.error ? <ReadFailure message={i18n.t('resources.readFailed')} retry={() => void reload()} i18n={i18n} />
       : workspacePath && !resource.loaded ? <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>
       : resource.value?.length ? <ul className="bot-work-panel-tree">{resource.value.map(({ definition }) =>
-        <li key={definition.automationId} className="bot-work-panel-automation-name" title={definition.name}>{definition.name}</li>)}</ul>
+        <li key={definition.automationId}><button type="button" className="bot-work-panel-link" onClick={onOpen} title={definition.name}>
+          <PeerIcon name="clock" size={14} /><span className="bot-work-panel-row-title">{definition.name}</span></button></li>)}</ul>
       : <p className="bot-work-panel-note">{i18n.t(workspacePath ? 'projectAgent.workPanel.automationEmpty' : 'projectAgent.workPanel.automationScope')}</p>}
     {activeWatches.map(watch => <button key={watch.objectiveId} type="button" className="bot-work-panel-link"
       onClick={() => onWatch(watch.objectiveId)}><PeerIcon name="clock" size={14} />{watch.title}</button>)}
-    <p className="bot-work-panel-note"><strong>{i18n.t('projectAgent.workPanel.organizeMemory')}</strong><br />
-      {i18n.t('projectAgent.workPanel.organizeMemoryHint')}</p>
-    <button type="button" className="bot-work-panel-text-button" onClick={onOpen}>{i18n.t('projectAgent.workPanel.openAutomations')}</button>
+    <p className="bot-work-panel-note">{i18n.t('projectAgent.workPanel.watchHint')}</p>
+    {!resource.value?.length ? <button type="button" className="bot-work-panel-link" onClick={onOpen}>
+      <PeerIcon name="clock" size={14} />{i18n.t('projectAgent.workPanel.openAutomations')}</button> : null}
   </MotionDetails>;
 }
 

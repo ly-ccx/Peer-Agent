@@ -178,7 +178,7 @@
 .bot-work-panel details:not([open]) > summary > svg { transform: rotate(-90deg); }
 .bot-work-panel summary::-webkit-details-marker { display: none; }
 .bot-work-panel-rows { display: flex; flex-direction: column; gap: 1px; margin-bottom: 4px; }
-.bot-work-panel-row, .bot-work-panel-link, .bot-work-panel-automation-name {
+.bot-work-panel-row, .bot-work-panel-link {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -234,7 +234,7 @@
 .bot-work-panel-foundation { color: var(--graphite-soft); font-size: var(--ui-font-caption); }
 .bot-work-panel-foundation::before { content: ''; display: block; height: 1px; margin: 6px; background: var(--ui-border-subtle); }
 .bot-work-panel-foundation .bot-work-panel-note { margin: 0; padding: 2px 8px 4px 31px; font-size: 11.5px; }
-.bot-work-panel-automation-name { color: var(--graphite-soft); font-size: 12.5px; }
+.bot-work-panel-link { color: var(--graphite-soft); font-size: 12.5px; }
 .bot-work-panel-git summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
 .bot-work-panel-git { position: relative; border-block-start: 1px solid var(--chrome-hairline); }
 .bot-work-panel-git summary { padding-inline-end: var(--space-9); }
