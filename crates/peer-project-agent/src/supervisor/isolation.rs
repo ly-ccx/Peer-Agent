@@ -45,12 +45,15 @@ impl SessionSupervisor {
             || (binding["requestedIsolation"] == "auto"
                 && plan["delegationOrigin"]["readOnly"] != true
                 && plan["delegationOrigin"]["workerConversationId"].is_null());
+        let check_root = target_required || plan["delegationOrigin"]["readOnly"] != true;
         let unverified = binding["requestedIsolation"].is_string()
             && (!matches!(
                 binding["effectiveIsolation"].as_str(),
                 Some("worktree" | "none")
             ) || binding["effectiveIsolation"] != binding["executionIsolation"]
-                || binding["executionRoot"] != plan["targetWorkspacePath"]);
+                || (check_root
+                    && (binding["executionRoot"] != plan["targetWorkspacePath"]
+                        || !binding["executionRoot"].is_string())));
         let reason = if target_required && !target_current {
             Some("target_not_authorized")
         } else if unverified {

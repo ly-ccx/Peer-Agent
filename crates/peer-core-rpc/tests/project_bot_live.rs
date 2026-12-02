@@ -1192,7 +1192,6 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
     let ws_dir = temp.path().join("ws-sessions");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
-    init_committed_task_repo(&ws_dir);
 
     // Seed workspace, question, sessions & review token before enabling host
     let seed_host =
