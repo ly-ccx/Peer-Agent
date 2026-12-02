@@ -813,6 +813,9 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
     assert_eq!(plan["worktreeWriteRecovery"]["disposition"], "discard");
     assert_eq!(plan["worktreeCleanup"]["status"], "cleaned");
 
+    f.host.supervisor().promote_queued(&f.scope, true).unwrap();
+    let promoted = reopened.read_plan(&writer.plan_id).unwrap();
+    assert_eq!(promoted["delegationOrigin"]["phase"], "running");
     let model = start_mock_server(vec![
         Box::new(|_| {
             sse_tool_call(
