@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import type { BotInputDeliveryRead } from '@peer-agent/protocol';
 import * as jsxRuntime from 'react/jsx-runtime';
 import type { ReactElement } from 'react';
 import ts from 'typescript';
 
 test('conversation siblings keep distinct identities while loading, recovering and changing bots', () => {
   const conversation = {
-    status: 'loading', viewRows: [], rows: [], messages: [],
+    status: 'loading', viewRows: [], rows: [], messages: [], inputDelivery: {} as BotInputDeliveryRead,
     recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: { edit() {} } },
   };
   const components = new Map<string, () => null>();
@@ -57,6 +58,9 @@ test('conversation siblings keep distinct identities while loading, recovering a
       child !== null && typeof child === 'object') as ReactElement[];
     const keys = children.flatMap(child => child.key === null ? [] : [child.key]);
     assert.equal(new Set(keys).size, keys.length, 'React cannot reconcile siblings with duplicate keys');
+    const delivery = children.find(child => child.type === component('BotInputDeliveryControl'));
+    assert.equal(delivery?.props.workspaceId, workspaceId);
+    assert.equal(delivery?.props.blocker, conversation.inputDelivery.deliveryBlocker ?? null);
     return {
       thread: children.find(child => child.type === component('BotMessageList'))?.key,
       composer: children.find(child => child.type === component('BotConversationComposer'))?.key,
@@ -67,6 +71,13 @@ test('conversation siblings keep distinct identities while loading, recovering a
   assert.ok(loading.thread); assert.ok(loading.composer);
   conversation.status = 'ready';
   assert.deepEqual(render('first-bot'), loading, 'loading completion preserves both surfaces');
+  conversation.inputDelivery = { deliveryBlocker: {
+    stage: 'lease', errorCode: 'LEASE_HELD_BY_OTHER', pendingCount: 1, leaseOwnerSurface: 'tui',
+    heldByOtherHost: true, updatedAt: '2026-12-02T00:00:00Z', suggestedActions: ['take_over'],
+  } };
+  assert.deepEqual(render('first-bot'), loading, 'the delivery blocker preserves both surfaces');
+  conversation.inputDelivery = { deliveryBlocker: null };
+  assert.deepEqual(render('first-bot'), loading, 'clearing the delivery blocker preserves both surfaces');
   conversation.status = 'error';
   assert.equal(render('first-bot').composer, loading.composer, 'read failure preserves the draft surface');
   conversation.status = 'ready';
