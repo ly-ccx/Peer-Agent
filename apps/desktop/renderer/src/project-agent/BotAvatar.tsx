@@ -218,8 +218,8 @@ function CatNeck({ accessory, accent }: { accessory: Exclude<BotAvatarNeck, 'non
     case 'sailor':
       return (
         <>
-          <path d="M11 77 L43 85 L87 77 L83 96 L43 101 L7 94 Z" strokeWidth="2.4" />
-          <path d="M18 82 L43 89 L78 82" fill="none" stroke="#FFFFFF" strokeWidth="2" />
+          <path d="M11 77 L41 82 L87 76 L83 96 L41 101 L7 94 Z" strokeWidth="2.4" />
+          <path d="M18 81 L41 85 L77 80" fill="none" stroke="#FFFFFF" strokeWidth="2" />
         </>
       );
     case 'cape':
