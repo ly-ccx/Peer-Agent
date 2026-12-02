@@ -55,10 +55,12 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   assert.equal(await page.locator('.bot-work-panel').getAttribute('aria-hidden'), 'true');
   await openWorkPanel(page);
   const panel = page.locator('.bot-work-panel');
-  const needsYou = panel.locator('[data-lane="needsYou"]');
-  assert.equal(await panel.locator('[data-lane]').count(), 1);
-  assert.equal(await needsYou.getByRole('listitem').count(), 4);
-  assert.equal(await needsYou.locator(':scope > summary').innerText(), '需要你 4');
+  const needsYou = panel.locator('[data-group="needsYou"]');
+  const pendingRows = needsYou.locator('button.bot-work-panel-row[data-status="attention"]');
+  await pendingRows.first().waitFor();
+  assert.equal(await panel.locator('[data-group]').count(), 1);
+  assert.equal(await pendingRows.count(), 4);
+  assert.match(await needsYou.locator('.bot-work-panel-group-heading').textContent(), /^需要你\s*4$/);
   const folds = panel.locator('.bot-work-panel-foundation > details');
   const outputs = folds.filter({ has: page.locator('summary').filter({ hasText: /^产出与变更$/ }) });
   const references = folds.filter({ has: page.locator('summary').filter({ hasText: /^参考材料/ }) });
@@ -67,7 +69,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   await outputs.locator(':scope > summary').click();
   assert.equal(await outputs.evaluate(node => node.open), true);
   assert.equal(await references.evaluate(node => node.open), false);
-  await needsYou.getByRole('button').first().click();
+  await pendingRows.first().click();
   await page.waitForFunction(() => document.activeElement?.classList.contains('obligation-grant-card'));
   assert.equal(await panel.locator('.obligation-grant-card').count(), 0);
   assert.equal(await outputs.evaluate(node => node.open), true);
