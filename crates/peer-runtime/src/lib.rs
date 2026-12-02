@@ -16,6 +16,7 @@ pub mod canonical_history;
 pub mod context_accounting;
 pub mod coordination;
 pub mod credentials;
+pub mod diagnostics;
 mod execution_budget;
 pub mod git_probe;
 pub mod git_read;

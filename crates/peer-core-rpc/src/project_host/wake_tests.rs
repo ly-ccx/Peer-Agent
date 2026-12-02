@@ -1,0 +1,329 @@
+use super::*;
+use crate::{CoreEngine, CoreServerConfig, PROTOCOL_VERSION, RpcError, serve_connection};
+use std::{
+    io::{self, Read, Write},
+    process::{Command, Stdio},
+    sync::atomic::AtomicUsize,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::Notify,
+    task::LocalSet,
+    time::timeout,
+};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+
+fn start_engine(home: &Path, model_loader: Option<ModelLoader>) -> Arc<CoreEngine> {
+    let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
+    config.model_loader = model_loader;
+    let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
+    // The tests drive explicit wakeups and heartbeats.
+    *engine.project_host.loop_cancel.lock().unwrap() = Some(engine.shutdown.child_token());
+    engine.project_host.enabled.store(true, Ordering::SeqCst);
+    engine
+}
+
+fn submit(runtime: &ProjectHostRuntime, workspace: &str, input: &str) {
+    runtime
+        .host
+        .submit_user_input(workspace, input, "test", None)
+        .unwrap();
+}
+
+async fn wait_for_pump_exit(runtime: &ProjectHostRuntime, workspace: &str) {
+    timeout(DEADLINE, async {
+        while runtime.wakes.lock().unwrap().active.contains_key(workspace) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("workspace pump should release its claim");
+}
+
+#[tokio::test]
+async fn panicking_pump_retries_on_heartbeat_and_leaves_other_workspaces_running() {
+    let home = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let loader: ModelLoader = {
+        let (attempts, entered, release) = (attempts.clone(), entered.clone(), release.clone());
+        Arc::new(move |_, _, _, _, _| {
+            let first_attempt = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                if first_attempt {
+                    entered.notify_one();
+                    release.notified().await;
+                    panic!("test pump panic");
+                }
+                Err(RpcError::internal_error("test model unavailable"))
+            })
+        })
+    };
+    let engine = start_engine(home.path(), Some(loader));
+    let runtime = &engine.project_host;
+    let (first, _) = runtime
+        .host
+        .bind_workspace(first.path(), Some("First Bot"))
+        .unwrap();
+    let (second, _) = runtime
+        .host
+        .bind_workspace(second.path(), Some("Second Bot"))
+        .unwrap();
+    let (first, second) = (&first.workspace_id, &second.workspace_id);
+
+    submit(runtime, first, "interrupted");
+    runtime.wake_workspace_for_user_input(first);
+    timeout(DEADLINE, entered.notified()).await.unwrap();
+    submit(runtime, first, "coalesced");
+    runtime.wake_workspace_for_user_input(first);
+    assert!(runtime.wakes.lock().unwrap().pending.contains(first));
+
+    release.notify_one();
+    wait_for_pump_exit(runtime, first).await;
+    assert!(runtime.wakes.lock().unwrap().pending.contains(first));
+    assert!(runtime.host.inputs().has_pending(first));
+
+    // Drive another real pump on the same LocalSet after the first one panicked.
+    submit(runtime, second, "independent");
+    runtime.wake_workspace_for_user_input(second);
+    wait_for_pump_exit(runtime, second).await;
+    assert_eq!(
+        runtime
+            .host
+            .inputs()
+            .read_cursor(second)
+            .unwrap()
+            .as_deref(),
+        Some("independent")
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "no immediate retry");
+
+    runtime.heartbeat_and_check_takeovers().await;
+    wait_for_pump_exit(runtime, first).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        runtime.host.inputs().read_cursor(first).unwrap().as_deref(),
+        Some("coalesced")
+    );
+    assert!(!runtime.wakes.lock().unwrap().pending.contains(first));
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn dropping_unpolled_or_cancelled_pumps_and_rejecting_jobs_releases_the_claim() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = start_engine(home.path(), None);
+    let runtime = &engine.project_host;
+    let workspace = "workspace-wake";
+
+    let wake = runtime.claim_wake(workspace).unwrap();
+    drop(ProjectHostRuntime::pump_workspace(wake));
+    assert!(runtime.wakes.lock().unwrap().active.is_empty());
+
+    LocalSet::new()
+        .run_until(async {
+            let wake = runtime.claim_wake(workspace).unwrap();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let job = tokio::task::spawn_local(async move {
+                let mut wake = wake;
+                assert!(wake.next_tick().is_some());
+                entered_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(wake);
+            });
+            entered_rx.await.unwrap();
+            assert!(runtime.claim_wake(workspace).is_none());
+            job.abort();
+            assert!(job.await.unwrap_err().is_cancelled());
+        })
+        .await;
+    assert!(runtime.wakes.lock().unwrap().active.is_empty());
+    assert!(runtime.wakes.lock().unwrap().pending.contains(workspace));
+
+    engine.shutdown_and_drain().await;
+    // Force submission through the real spawner with its receiver closed.
+    runtime.enabled.store(true, Ordering::SeqCst);
+    runtime.wake_workspace(workspace);
+    assert!(runtime.wakes.lock().unwrap().active.is_empty());
+    assert!(runtime.wakes.lock().unwrap().pending.contains(workspace));
+}
+
+#[tokio::test]
+async fn retired_generation_cannot_consume_or_release_a_reenabled_pumps_wake() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = start_engine(home.path(), None);
+    let runtime = &engine.project_host;
+    let workspace = "workspace-wake";
+    let mut old = runtime.claim_wake(workspace).unwrap();
+    let old_cancel = old.next_tick().unwrap();
+    runtime.disable_and_drain().await;
+    assert!(old_cancel.is_cancelled());
+
+    runtime.configure(json!({ "enabled": true })).await.unwrap();
+    let mut current = runtime.claim_wake(workspace).unwrap();
+    assert!(old.generation < current.generation);
+    drop(old);
+    assert!(
+        current.next_tick().is_some(),
+        "old drop preserved the new claim"
+    );
+    assert!(runtime.claim_wake(workspace).is_none());
+    assert!(
+        current.next_tick().is_some(),
+        "coalesced wake reached the owner"
+    );
+    assert!(current.next_tick().is_none());
+    assert!(runtime.wakes.lock().unwrap().active.is_empty());
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
+    const CHILD: &str = "PEER_TEST_PROJECT_HOST_CLOSED_STDERR";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::closed_stderr_preserves_failure_cards_broadcasts_and_later_input"
+                )
+                .trim_start_matches("peer_core_rpc::"),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take().unwrap());
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+
+    io::stdin().read_exact(&mut [0]).unwrap();
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(io::stdout(), "{info}");
+    }));
+    assert_eq!(
+        io::stderr()
+            .lock()
+            .write_all(b"probe\n")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let loader: ModelLoader = Arc::new(|_, _, _, _, _| {
+        Box::pin(async { Err(RpcError::internal_error("test model unavailable")) })
+    });
+    let engine = start_engine(home.path(), Some(loader));
+    let runtime = &engine.project_host;
+    let (entry, profile) = runtime
+        .host
+        .bind_workspace(project.path(), Some("Failure Bot"))
+        .unwrap();
+    let workspace = &entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    let (client, server) = tokio::io::duplex(16 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let connection = tokio::spawn(serve_connection(engine.clone(), server_read, server_write));
+    let mut client = BufReader::new(client);
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "core.initialize",
+        "params": {"protocolVersion": PROTOCOL_VERSION, "client": {"name": "test", "version": "1.0.0"}}
+    });
+    client
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = client.lines();
+    let response: Value = serde_json::from_str(
+        &timeout(DEADLINE, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+
+    for (input, error) in [
+        ("model-unavailable", "MODEL_UNAVAILABLE"),
+        ("tick-failed", "TICK_FAILED"),
+        ("later-input", "MODEL_UNAVAILABLE"),
+    ] {
+        submit(runtime, workspace, input);
+        if error == "TICK_FAILED" {
+            runtime.publish_tick_result(
+                workspace,
+                Some(&conversation),
+                (false, 0),
+                &engine.shutdown,
+                Err(ProjectError::code(error)),
+            );
+        } else {
+            runtime.wake_workspace_for_user_input(workspace);
+            wait_for_pump_exit(runtime, workspace).await;
+        }
+        timeout(DEADLINE, async {
+            let mut methods = HashSet::new();
+            while methods.len() < 2 {
+                let event: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                match event["method"].as_str() {
+                    Some("project.bot.changed")
+                        if event["params"]["workspaceIds"] == json!([workspace]) =>
+                    {
+                        methods.insert("workspace");
+                    }
+                    Some("project.bot.conversationChanged")
+                        if event["params"]["conversationId"] == conversation =>
+                    {
+                        methods.insert("conversation");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("failure should broadcast workspace and conversation changes");
+        assert_eq!(
+            runtime
+                .host
+                .inputs()
+                .read_cursor(workspace)
+                .unwrap()
+                .as_deref(),
+            Some(input)
+        );
+        let history = peer_store::ConversationStore::new(home.path())
+            .read_committed(&conversation, None, 1024 * 1024)
+            .unwrap()
+            .history;
+        assert!(history.messages.iter().any(|msg| {
+            msg["card"] == "agent_unavailable"
+                && msg["meta"]["errorCode"] == error
+                && msg["replyTo"]
+                    .as_array()
+                    .is_some_and(|anchors| anchors.contains(&json!(format!("input-{input}"))))
+        }));
+    }
+    drop(lines);
+    connection.await.unwrap().unwrap();
+    engine.shutdown_and_drain().await;
+}

@@ -228,3 +228,13 @@ jobs:
           Write-Host "peer-credential-helper.exe ping -> $pingJson"
           $ping = $pingJson | ConvertFrom-Json
           if (-not $ping.ok -or $ping.data.status -ne "ready" -or $ping.data.platform -ne "windows") { throw "unexpected credential helper ping response: $pingJson" }
+
+      - uses: ./.github/actions/ci-node
+
+      - name: Verify Desktop daemon stderr lifecycle on Windows
+        env:
+          PEER_CORE_BINARY_PATH: ${{ github.workspace }}/target/release/peer-native.exe
+        run: |
+          pnpm --filter '@peer-agent/runtime-node...' build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern="daemon stderr|connects to real peer core --stdio" apps/desktop/electron/main/peer-core-client.test.mjs

@@ -6,6 +6,7 @@ use peer_core_rpc::{
 };
 use peer_project_agent::memory::migration::{MemoryRootStatus, memory_root_status};
 use peer_protocol::CliExit;
+use peer_runtime::diagnostics::stderr_line;
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -15,25 +16,23 @@ use std::{
 
 const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) fn report_memory_guard(data_home: &Path) -> io::Result<()> {
+pub(crate) fn report_memory_guard(data_home: &Path) {
     let status = memory_root_status(data_home);
     if !matches!(
         status,
         MemoryRootStatus::Legacy | MemoryRootStatus::Published
     ) {
-        writeln!(
-            io::stderr().lock(),
+        stderr_line(format_args!(
             "{}",
             json!({ "code": status.code(), "readOnly": true })
-        )?;
+        ));
     }
-    Ok(())
 }
 
 pub fn run() -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
-    report_memory_guard(&data_home)?;
+    report_memory_guard(&data_home);
     let config = CoreServerConfig::new(crate::VERSION.trim(), data_home);
     let outcome = crate::cancellation::run(|cancel| async move {
         let server_cancel = cancel.clone();
@@ -50,7 +49,7 @@ pub fn run() -> io::Result<CliExit> {
 pub fn run_daemon(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
-    report_memory_guard(&data_home)?;
+    report_memory_guard(&data_home);
     let config = CoreServerConfig::new(crate::VERSION.trim(), data_home);
     let on_ready: Option<DaemonReadyCallback> = if quiet {
         None
@@ -86,7 +85,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<C
         (Ok(()), _) => Ok(CliExit::Ok),
         (Err(error), true) if error.kind() == io::ErrorKind::Interrupted => Ok(CliExit::Cancelled),
         (Err(error), _) => {
-            writeln!(io::stderr(), "peer core --daemon: {error}")?;
+            stderr_line(format_args!("peer core --daemon: {error}"));
             Ok(CliExit::Runtime)
         }
     }

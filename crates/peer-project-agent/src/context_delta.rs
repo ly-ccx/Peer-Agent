@@ -106,7 +106,9 @@ pub(crate) async fn read_context<T: Send + 'static>(
     {
         Ok(Ok(value)) => Some(value),
         _ => {
-            eprintln!("project-agent context read degraded: {source}");
+            peer_runtime::diagnostics::stderr_line(format_args!(
+                "project-agent context read degraded: {source}"
+            ));
             None
         }
     }

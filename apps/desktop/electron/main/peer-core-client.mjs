@@ -13,6 +13,7 @@ const FORCE_KILL_GRACE_MS = 1_000;
 const DEFAULT_MAX_RESTARTS = 3;
 const DEFAULT_DAEMON_READY_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_CONNECT_TIMEOUT_MS = 1_500;
+const MAX_DAEMON_STARTUP_STDERR_BYTES = 2 * 1024;
 const MAX_STDERR_LINE_BYTES = 16 * 1024;
 
 export function isPeerCoreClassicEnabled(env = process.env, dataHome = null) {
@@ -724,21 +725,26 @@ export function createPeerCoreClient(options = {}) {
         return;
       }
 
-      let stderrTail = '';
+      let stderrTail = Buffer.alloc(0);
+      const startupDetail = () => {
+        const detail = stderrTail.toString('utf8').trim();
+        return detail ? `: ${detail}` : '';
+      };
       let stdoutBuf = '';
       let pollTimer = null;
       const cleanup = () => {
         clearTimeout(timeoutTimer);
         if (pollTimer) clearInterval(pollTimer);
         try {
-          spawned.stdout?.removeAllListeners?.();
-          spawned.stderr?.removeAllListeners?.();
           spawned.stdout?.destroy?.();
-          spawned.stderr?.destroy?.();
         } catch {
           // Ignore stream cleanup failures.
         }
         try {
+          // Keep draining while Electron lives, even after readiness fails. A detached
+          // Core can outlive Electron, so Core's diagnostic writes also tolerate EPIPE.
+          stderrTail = Buffer.alloc(0);
+          spawned.stderr?.unref?.();
           spawned.unref?.();
         } catch {
           // Ignore unref failures on custom test spawners.
@@ -770,7 +776,7 @@ export function createPeerCoreClient(options = {}) {
 
       const timeoutTimer = setTimeout(() => {
         if (tryCheckDescriptor()) return;
-        finishReject(new Error(`Peer Core daemon failed to become ready within ${daemonReadyTimeoutMs}ms${stderrTail ? `: ${stderrTail.trim()}` : ''}`));
+        finishReject(new Error(`Peer Core daemon failed to become ready within ${daemonReadyTimeoutMs}ms${startupDetail()}`));
       }, daemonReadyTimeoutMs);
       timeoutTimer.unref?.();
 
@@ -780,6 +786,7 @@ export function createPeerCoreClient(options = {}) {
       pollTimer.unref?.();
 
       spawned.stdout?.on('data', (chunk) => {
+        if (settled) return;
         stdoutBuf += chunk.toString('utf8');
         const nl = stdoutBuf.indexOf('\n');
         if (nl !== -1) {
@@ -798,14 +805,20 @@ export function createPeerCoreClient(options = {}) {
       });
 
       spawned.stderr?.on('data', (chunk) => {
-        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
+        if (settled) return;
+        stderrTail = Buffer.concat([stderrTail, chunk.subarray(-MAX_DAEMON_STARTUP_STDERR_BYTES)])
+          .subarray(-MAX_DAEMON_STARTUP_STDERR_BYTES);
       });
+      // An error on the detached child's diagnostic stream is independent of readiness.
+      spawned.stderr?.on('error', () => {});
 
       spawned.once('error', (error) => {
         finishReject(error);
       });
 
-      spawned.once('exit', (code, signal) => {
+      // ChildProcess 'close' follows stderr EOF, so the startup error includes its final bytes.
+      spawned.once('close', (code, signal) => {
+        if (settled) return;
         // Another concurrent process may have won startup and written core-daemon.json.
         const candidate = readPeerCoreDaemonDescriptor(effectiveDataHome);
         if (candidate) {
@@ -813,7 +826,7 @@ export function createPeerCoreClient(options = {}) {
           return;
         }
         finishReject(new Error(
-          `Peer Core daemon exited early (${code ?? signal ?? 'unknown'})${stderrTail ? `: ${stderrTail.trim()}` : ''}`,
+          `Peer Core daemon exited early (${code ?? signal ?? 'unknown'})${startupDetail()}`,
         ));
       });
     });

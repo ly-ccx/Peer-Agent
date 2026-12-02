@@ -20,6 +20,7 @@ use peer_project_agent::{
 use peer_protocol::{HostSurface, approval_args_digest};
 use peer_runtime::{
     CancellationToken,
+    diagnostics::stderr_line,
     model::NativeModel,
     model_catalog::{has_role_model_config, resolve_desktop_model, resolve_role_model},
     model_config::load_model,
@@ -181,6 +182,82 @@ impl Drop for VerificationNotification {
     }
 }
 
+#[derive(Default)]
+struct WorkspaceWakes {
+    pending: HashSet<String>,
+    active: HashMap<String, u64>,
+    generation: u64,
+}
+
+struct ActiveWakeGuard {
+    runtime: Arc<ProjectHostRuntime>,
+    workspace_id: String,
+    generation: u64,
+    disarmed: bool,
+}
+
+impl ActiveWakeGuard {
+    fn next_tick(&mut self) -> Option<CancellationToken> {
+        let mut wakes = self.runtime.wakes.lock().unwrap_or_else(|e| e.into_inner());
+        if wakes.active.get(&self.workspace_id) != Some(&self.generation) {
+            self.disarmed = true;
+            return None;
+        }
+        if self.runtime.is_enabled() && wakes.pending.remove(&self.workspace_id) {
+            // Capture this host lifecycle's stop token before disable can retire the claim.
+            return Some(
+                self.runtime
+                    .loop_cancel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| self.runtime.peer.shutdown_child_token()),
+            );
+        }
+        // Observe the empty mailbox and release it under the same lock as enqueue.
+        wakes.active.remove(&self.workspace_id);
+        self.disarmed = true;
+        None
+    }
+}
+
+impl Drop for ActiveWakeGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        {
+            let mut wakes = self.runtime.wakes.lock().unwrap_or_else(|e| e.into_inner());
+            if wakes.active.get(&self.workspace_id) == Some(&self.generation) {
+                wakes.active.remove(&self.workspace_id);
+                // Retain the interrupted wake as well as any coalesced wake. Retry on the
+                // next heartbeat or user request, so a repeatable panic cannot spin here.
+                wakes.pending.insert(self.workspace_id.clone());
+            }
+        }
+        if std::thread::panicking() {
+            stderr_line(format_args!(
+                "project-host tick failed for {}: WORKSPACE_PUMP_PANICKED",
+                self.workspace_id
+            ));
+        }
+    }
+}
+
+struct ActiveTurnGuard<'a> {
+    turns: &'a Mutex<HashMap<String, ActiveTurnEntry>>,
+    workspace_id: &'a str,
+}
+
+impl Drop for ActiveTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.workspace_id);
+    }
+}
+
 pub struct ProjectHostRuntime {
     data_home: PathBuf,
     host: Arc<NativeProjectHost>,
@@ -196,8 +273,7 @@ pub struct ProjectHostRuntime {
     recovery_status: Mutex<HashMap<String, Value>>,
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    pending_wakes: Mutex<HashSet<String>>,
-    active_wakes: Mutex<HashSet<String>>,
+    wakes: Mutex<WorkspaceWakes>,
     heartbeat_paused_inputs: Mutex<HashMap<String, Option<String>>>,
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
@@ -238,8 +314,7 @@ impl ProjectHostRuntime {
             recovery_status: Mutex::new(HashMap::new()),
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
-            pending_wakes: Mutex::new(HashSet::new()),
-            active_wakes: Mutex::new(HashSet::new()),
+            wakes: Mutex::new(WorkspaceWakes::default()),
             heartbeat_paused_inputs: Mutex::new(HashMap::new()),
             yielded_until: Mutex::new(HashMap::new()),
             loop_cancel: Mutex::new(None),
@@ -454,8 +529,18 @@ impl ProjectHostRuntime {
             return Ok(self.status(None));
         }
 
-        if !self.enabled.swap(true, Ordering::SeqCst) {
-            self.start_loops();
+        let start_token = {
+            let _wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+            if self.enabled.swap(true, Ordering::SeqCst) {
+                None
+            } else {
+                let token = self.peer.shutdown_child_token();
+                *self.loop_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+                Some(token)
+            }
+        };
+        if let Some(token) = start_token {
+            self.start_loops(token);
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let rt = Arc::clone(self);
@@ -538,15 +623,7 @@ impl ProjectHostRuntime {
         })
     }
 
-    fn start_loops(self: &Arc<Self>) {
-        let cancel = self.peer.shutdown_child_token();
-        if let Ok(mut guard) = self.loop_cancel.lock() {
-            if let Some(prev) = guard.take() {
-                prev.cancel();
-            }
-            *guard = Some(cancel.clone());
-        }
-
+    fn start_loops(self: &Arc<Self>, cancel: CancellationToken) {
         // Activity forwarder channel -> `project.bot.activity`
         let (act_tx, mut act_rx) = mpsc::unbounded_channel::<(ProjectAgentActivity, String)>();
         self.host.runner().set_activity_listener(Some(Arc::new(
@@ -641,7 +718,7 @@ impl ProjectHostRuntime {
                 .unwrap_or_else(|| self.peer.shutdown_child_token());
             if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 changed_ws.push(ws_id.clone());
-                if self.host.has_pending_work(&ws_id) {
+                if self.has_pending_wake(&ws_id) {
                     self.wake_workspace(&ws_id);
                 }
             }
@@ -717,7 +794,7 @@ impl ProjectHostRuntime {
                 }
                 match self.host.ensure_lease(&ws_id) {
                     Ok(LeaseStatus::Acquired { .. }) => {
-                        if self.host.has_pending_work(&ws_id) {
+                        if self.has_pending_wake(&ws_id) {
                             self.wake_workspace_from_heartbeat(&ws_id);
                         }
                     }
@@ -731,7 +808,7 @@ impl ProjectHostRuntime {
                 }
             } else if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 self.emit_changed(vec![ws_id.clone()]);
-                if self.host.has_pending_work(&ws_id) {
+                if self.has_pending_wake(&ws_id) {
                     self.wake_workspace_from_heartbeat(&ws_id);
                 }
             }
@@ -848,15 +925,29 @@ impl ProjectHostRuntime {
     }
 
     fn wake_workspace_from_heartbeat(self: &Arc<Self>, workspace_id: &str) {
-        if self
-            .active_wakes
+        let active = self
+            .wakes
             .lock()
-            .is_ok_and(|active| active.contains(workspace_id))
-            || self.is_paused_after_failure(workspace_id)
-        {
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .contains_key(workspace_id);
+        if active || self.is_paused_after_failure(workspace_id) {
             return;
         }
         self.wake_workspace(workspace_id);
+    }
+
+    fn has_pending_wake(&self, workspace_id: &str) -> bool {
+        if self
+            .wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .contains(workspace_id)
+        {
+            return true;
+        }
+        self.host.has_pending_work(workspace_id)
     }
 
     pub fn resume_workspace(self: &Arc<Self>, workspace_id: &str) {
@@ -873,46 +964,51 @@ impl ProjectHostRuntime {
         if self.host.inputs().has_pending(workspace_id) {
             self.host.preempt_active_wake(workspace_id);
         }
-        {
-            let mut pending = self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner());
-            pending.insert(workspace_id.to_owned());
-            let mut active = self.active_wakes.lock().unwrap_or_else(|e| e.into_inner());
-            if !active.insert(workspace_id.to_owned()) {
-                return;
-            }
+        let Some(wake) = self.claim_wake(workspace_id) else {
+            return;
+        };
+        // Ownership travels with the job even if the spawner rejects or drops it.
+        let _ = self.spawner.spawn(move |_guard| {
+            tokio::task::spawn_local(Self::pump_workspace(wake));
+        });
+    }
+
+    fn claim_wake(self: &Arc<Self>, workspace_id: &str) -> Option<ActiveWakeGuard> {
+        let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_enabled() {
+            return None;
         }
-        let rt = Arc::clone(self);
-        let ws = workspace_id.to_owned();
-        if self
-            .spawner
-            .spawn(move |_guard| {
-                tokio::task::spawn_local(async move {
-                    rt.pump_workspace(&ws).await;
-                });
-            })
-            .is_err()
-            && let Ok(mut active) = self.active_wakes.lock()
-        {
-            active.remove(workspace_id);
+        wakes.pending.insert(workspace_id.to_owned());
+        if wakes.active.contains_key(workspace_id) {
+            return None;
+        }
+        let generation = wakes
+            .generation
+            .checked_add(1)
+            .expect("wake generation exhausted");
+        wakes.generation = generation;
+        wakes.active.insert(workspace_id.to_owned(), generation);
+        Some(ActiveWakeGuard {
+            runtime: Arc::clone(self),
+            workspace_id: workspace_id.to_owned(),
+            generation,
+            disarmed: false,
+        })
+    }
+
+    async fn pump_workspace(mut wake: ActiveWakeGuard) {
+        while let Some(cancel) = wake.next_tick() {
+            wake.runtime
+                .run_single_tick(&wake.workspace_id, &cancel)
+                .await;
         }
     }
 
-    async fn pump_workspace(self: &Arc<Self>, workspace_id: &str) {
-        loop {
-            {
-                let mut pending = self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner());
-                if !pending.remove(workspace_id) || !self.is_enabled() {
-                    // Relinquish ownership atomically with observing the empty mailbox.
-                    let mut active = self.active_wakes.lock().unwrap_or_else(|e| e.into_inner());
-                    active.remove(workspace_id);
-                    return;
-                }
-            }
-            self.run_single_tick(workspace_id).await;
-        }
-    }
-
-    async fn run_single_tick(self: &Arc<Self>, workspace_id: &str) {
+    async fn run_single_tick(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        loop_cancel: &CancellationToken,
+    ) {
         let Some(profile) = self
             .host
             .profiles()
@@ -922,12 +1018,6 @@ impl ProjectHostRuntime {
             return;
         };
         let conv_id = profile.agent_conversation_id;
-        let loop_cancel = self
-            .loop_cancel
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_else(|| self.peer.shutdown_child_token());
         if loop_cancel.is_cancelled() || !self.is_enabled() {
             return;
         }
@@ -950,10 +1040,7 @@ impl ProjectHostRuntime {
             }
             return;
         }
-        if !self
-            .ensure_workspace_ready(workspace_id, &loop_cancel)
-            .await
-        {
+        if !self.ensure_workspace_ready(workspace_id, loop_cancel).await {
             self.emit_changed(vec![workspace_id.to_owned()]);
             return;
         }
@@ -969,7 +1056,7 @@ impl ProjectHostRuntime {
         }
 
         let bot_model = match self
-            .load_model_for_role(workspace_id, "project_agent", &loop_cancel)
+            .load_model_for_role(workspace_id, "project_agent", loop_cancel)
             .await
         {
             Ok((model, _)) => model,
@@ -993,7 +1080,6 @@ impl ProjectHostRuntime {
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 }
                 if !loop_cancel.is_cancelled() && self.host.inputs().has_pending(workspace_id) {
-                    eprintln!("project-host tick failed for {workspace_id}: MODEL_UNAVAILABLE");
                     if self
                         .host
                         .record_host_input_failure(workspace_id, "MODEL_UNAVAILABLE")
@@ -1006,12 +1092,15 @@ impl ProjectHostRuntime {
                         self.emit_conversation_changed(workspace_id, conv_id.as_deref());
                         self.emit_changed(vec![workspace_id.to_owned()]);
                     }
+                    stderr_line(format_args!(
+                        "project-host tick failed for {workspace_id}: MODEL_UNAVAILABLE"
+                    ));
                 }
                 return;
             }
         };
 
-        let worker_sel = self.worker_selection_json(workspace_id, &loop_cancel).await;
+        let worker_sel = self.worker_selection_json(workspace_id, loop_cancel).await;
         let turn_cancel = loop_cancel.child_token();
         if let Ok(mut turns) = self.active_turns.lock() {
             turns.insert(
@@ -1022,6 +1111,10 @@ impl ProjectHostRuntime {
                 },
             );
         }
+        let _turn_guard = ActiveTurnGuard {
+            turns: &self.active_turns,
+            workspace_id,
+        };
 
         let profile = self.host.profiles().read(workspace_id);
         let verifier_model = if has_role_model_config(
@@ -1082,9 +1175,6 @@ impl ProjectHostRuntime {
             if loop_cancel.is_cancelled() {
                 break;
             }
-        }
-        if let Ok(mut turns) = self.active_turns.lock() {
-            turns.remove(workspace_id);
         }
     }
 
@@ -1148,7 +1238,6 @@ impl ProjectHostRuntime {
                 }
             }
             Err(err) => {
-                eprintln!("project-host tick failed for {workspace_id}: {}", err.code);
                 if !turn_cancel.is_cancelled()
                     && !matches!(
                         err.code,
@@ -1167,6 +1256,10 @@ impl ProjectHostRuntime {
                     self.emit_conversation_changed(workspace_id, conv_id);
                 }
                 self.emit_changed(vec![workspace_id.to_owned()]);
+                stderr_line(format_args!(
+                    "project-host tick failed for {workspace_id}: {}",
+                    err.code
+                ));
             }
         }
     }
@@ -1214,7 +1307,7 @@ impl ProjectHostRuntime {
                 })
                 .await;
                 if let Err(error) = joined {
-                    eprintln!("project worker task {sid} exited: {error}");
+                    stderr_line(format_args!("project worker task {sid} exited: {error}"));
                 }
                 if let Ok(mut active) = rt.active_workers.lock() {
                     active.remove(&sid);
@@ -1610,15 +1703,22 @@ impl ProjectHostRuntime {
     }
 
     pub fn begin_shutdown(&self) {
-        self.enabled.store(false, Ordering::SeqCst);
+        {
+            let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+            self.enabled.store(false, Ordering::SeqCst);
+            if let Some(token) = self
+                .loop_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                token.cancel();
+            }
+            wakes.active.clear();
+        }
         self.host.runner().set_activity_listener(None);
         self.host.set_inputs_consumed_listener(None);
         self.host.set_matter_changed_listener(None);
-        if let Ok(mut guard) = self.loop_cancel.lock()
-            && let Some(token) = guard.take()
-        {
-            token.cancel();
-        }
         if let Ok(turns) = self.active_turns.lock() {
             for entry in turns.values() {
                 entry.cancel.cancel();
@@ -1824,6 +1924,9 @@ impl PermissionInput for BotApprovalPermissionInput {
 }
 
 #[cfg(test)]
+mod wake_tests;
+
+#[cfg(test)]
 mod yielded_turn_tests {
     use super::*;
     use crate::{
@@ -1986,7 +2089,8 @@ mod yielded_turn_tests {
             .submit_user_input(ws, "stop-handoff", "Inspect this project", None)
             .unwrap();
 
-        let mut tick = Box::pin(runtime.run_single_tick(ws));
+        let cancel = CancellationToken::new();
+        let mut tick = Box::pin(runtime.run_single_tick(ws, &cancel));
         // Observe the real pump at its scheduling boundary, while the first
         // slice's activity is still live and the next slice has not been polled.
         let (turn, token) = tokio::time::timeout(
