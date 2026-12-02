@@ -4,6 +4,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { readMemoryWriterGuard } from '@peer-agent/runtime-node/data-store';
+import {
+  daemonConnectOptions,
+  daemonHandoffError,
+  daemonVersionIsOlder,
+  isLegacyUnixDaemon,
+  sameDaemon,
+  signalLegacyDaemon,
+  waitForDaemonExit,
+} from './peer-core-daemon-handoff.mjs';
 
 export const PEER_CORE_PROTOCOL_VERSION = 1;
 export const PEER_CORE_MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -13,6 +22,9 @@ const FORCE_KILL_GRACE_MS = 1_000;
 const DEFAULT_MAX_RESTARTS = 3;
 const DEFAULT_DAEMON_READY_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_CONNECT_TIMEOUT_MS = 1_500;
+const DAEMON_HANDOFF_TIMEOUT_MS = 3_000;
+const CORE_SHUTTING_DOWN = -32003;
+const RPC_METHOD_NOT_FOUND = -32601;
 const MAX_DAEMON_STARTUP_STDERR_BYTES = 2 * 1024;
 const MAX_STDERR_LINE_BYTES = 16 * 1024;
 
@@ -94,6 +106,7 @@ export function readPeerCoreDaemonDescriptor(dataHome) {
       || !raw.authToken.trim()
       || !Number.isInteger(raw.pid)
       || raw.pid <= 0
+      || raw.pid > 0x7fffffff
     ) {
       return null;
     }
@@ -154,6 +167,7 @@ export function createPeerCoreClient(options = {}) {
     transport = 'stdio',
     fallbackToStdio = false,
     shutdownDaemonOnDispose = false,
+    expectedServerVersion = null,
     clientInfo = { name: 'peer-desktop', version: '0.0.0' },
     externalCapabilities = [],
     onNotification = null,
@@ -335,7 +349,9 @@ export function createPeerCoreClient(options = {}) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error(`Peer Core RPC timeout for ${method} (${timeoutMs}ms)`));
+        reject(Object.assign(new Error(`Peer Core RPC timeout for ${method} (${timeoutMs}ms)`), {
+          code: 'peer_core_rpc_timeout',
+        }));
         if (
           !skipHealthProbe
           && targetChannel?.kind === 'daemon'
@@ -442,6 +458,17 @@ export function createPeerCoreClient(options = {}) {
     }
 
     if (typeof msg.method !== 'string') return;
+    if (targetChannel.kind === 'daemon' && !targetChannel.initialized) {
+      // The server can send notifications or reverse calls in the same read
+      // as the initialize reply, before the continuation validates it.
+      targetChannel.startupFrameBytes += Buffer.byteLength(rawLine, 'utf8');
+      if (targetChannel.startupFrameBytes > PEER_CORE_MAX_FRAME_BYTES) {
+        targetChannel.socket.destroy(new Error('Peer Core daemon sent too much data before initialization'));
+      } else {
+        targetChannel.startupFrames.push(rawLine);
+      }
+      return;
+    }
     if (Object.hasOwn(msg, 'id')) {
       void dispatchHostRequest(targetChannel, generation, msg);
       return;
@@ -454,8 +481,8 @@ export function createPeerCoreClient(options = {}) {
   }
 
   function finalizeChannel(targetChannel, generation, { code = null, signal = null, error = null } = {}) {
-    resolveExitWaiters();
     if (generation !== childGeneration) return;
+    resolveExitWaiters();
 
     const unexpected = state !== 'disposing' && state !== 'disposed';
     const detail = error
@@ -466,7 +493,7 @@ export function createPeerCoreClient(options = {}) {
       channel = null;
       activePid = null;
     }
-    if (unexpected) {
+    if (unexpected && (targetChannel.kind === 'stdio' || targetChannel.initialized)) {
       state = 'exited';
       try {
         onUnexpectedExit?.({ code, signal, error, restartCount, transport: targetChannel.kind });
@@ -474,6 +501,15 @@ export function createPeerCoreClient(options = {}) {
         logger?.warn?.('[peer-core] onUnexpectedExit handler threw:', cbErr?.message || cbErr);
       }
     }
+  }
+
+  function checkServerVersion(actual, descriptorVersion = actual) {
+    if (expectedServerVersion === null
+      || (actual === expectedServerVersion && descriptorVersion === expectedServerVersion)) return;
+    throw daemonHandoffError(
+      'peer_core_version_mismatch',
+      `Peer Core version mismatch (expected ${expectedServerVersion}, descriptor ${descriptorVersion ?? 'unknown'}, server ${actual ?? 'unknown'})`,
+    );
   }
 
   function attachChildStreams(targetChannel, generation) {
@@ -591,6 +627,7 @@ export function createPeerCoreClient(options = {}) {
         throw new Error('peer_core_disposed_during_startup');
       }
       checkInitializedWriter(initResult);
+      checkServerVersion(initResult?.server?.version);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? spawned.pid ?? null;
       projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;
@@ -616,9 +653,9 @@ export function createPeerCoreClient(options = {}) {
     }
   }
 
-  function connectSocket(endpoint, timeoutMs) {
+  function connectSocket(descriptor, timeoutMs) {
     return new Promise((resolve, reject) => {
-      const socket = net.createConnection(endpoint);
+      const socket = net.createConnection(daemonConnectOptions(descriptor));
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
@@ -650,8 +687,59 @@ export function createPeerCoreClient(options = {}) {
     });
   }
 
-  async function connectToDaemonDescriptor(descriptor, generation, { owned = false } = {}) {
-    const socket = await connectSocket(descriptor.endpoint, daemonConnectTimeoutMs);
+  function daemonDidNotExit(descriptor, cause) {
+    return daemonHandoffError(
+      'peer_core_daemon_did_not_exit',
+      `Peer Core daemon ${descriptor.serverVersion ?? '(unknown version)'} (PID ${descriptor.pid}) did not exit during handoff`,
+      cause,
+    );
+  }
+
+  async function retireDaemon(descriptor, dataRoot, readCurrent, { authenticatedChannel = null, cause } = {}) {
+    if (await waitForDaemonExit(descriptor.pid, Date.now())) return;
+    const current = readCurrent();
+    if (authenticatedChannel && sameDaemon(current, descriptor)
+      && current.serverVersion === descriptor.serverVersion && current.endpoint === descriptor.endpoint) {
+      const deadline = Date.now() + DAEMON_HANDOFF_TIMEOUT_MS;
+      try {
+        const result = await sendRequestOnChannel(authenticatedChannel, 'core.shutdown', { shutdownDaemon: true }, {
+          timeoutMs: DAEMON_HANDOFF_TIMEOUT_MS,
+        });
+        if (result?.daemonShutdown !== true) {
+          throw daemonHandoffError('peer_core_daemon_shutdown_refused', 'Peer Core daemon declined its shutdown request');
+        }
+        if (await waitForDaemonExit(descriptor.pid, deadline)) {
+          logger?.info?.(`[peer-core] stopped older daemon ${descriptor.serverVersion} (PID ${descriptor.pid}) via core.shutdown`);
+          return;
+        }
+      } catch (error) {
+        if (error.daemonHandoff) throw error;
+        const lostConnection = !Number.isInteger(error.code) && !isSocketAlive(authenticatedChannel.socket);
+        if (error.code !== RPC_METHOD_NOT_FOUND && error.code !== 'peer_core_rpc_timeout' && !lostConnection) {
+          throw daemonHandoffError('peer_core_daemon_shutdown_refused', 'Peer Core daemon rejected its shutdown request', error);
+        }
+        cause = error;
+      } finally {
+        authenticatedChannel.socket.destroy();
+      }
+    }
+    const deadline = Date.now() + DAEMON_HANDOFF_TIMEOUT_MS;
+    const signalled = await signalLegacyDaemon(descriptor, readCurrent, {
+      authenticated: Boolean(authenticatedChannel),
+      dataHome: dataRoot,
+      deadline,
+    });
+    if (await waitForDaemonExit(descriptor.pid, deadline)) {
+      logger?.info?.(`[peer-core] stopped older daemon ${descriptor.serverVersion} (PID ${descriptor.pid})`, {
+        via: signalled ? 'SIGTERM' : 'concurrent shutdown',
+      });
+      return;
+    }
+    throw daemonDidNotExit(descriptor, cause);
+  }
+
+  async function connectToDaemonDescriptor(descriptor, generation, { owned = false, handoff = null } = {}) {
+    const socket = await connectSocket(descriptor, daemonConnectTimeoutMs);
     const daemonChannel = {
       kind: 'daemon',
       generation,
@@ -659,6 +747,8 @@ export function createPeerCoreClient(options = {}) {
       socket,
       endpoint: descriptor.endpoint,
       descriptor,
+      startupFrames: [],
+      startupFrameBytes: 0,
     };
     channel = daemonChannel;
     activeTransport = 'daemon';
@@ -668,42 +758,60 @@ export function createPeerCoreClient(options = {}) {
     attachSocketStreams(daemonChannel, generation);
 
     try {
+      const versionMatches = expectedServerVersion === null || descriptor.serverVersion === expectedServerVersion;
+      const initializeTimeoutMs = versionMatches ? daemonReadyTimeoutMs : daemonConnectTimeoutMs;
       const initResult = await sendRequestOnChannel(daemonChannel, 'core.initialize', {
         protocolVersion: PEER_CORE_PROTOCOL_VERSION,
         client: clientInfo,
-        externalCapabilities,
+        externalCapabilities: versionMatches ? externalCapabilities : [],
         authToken: descriptor.authToken,
+      }, {
+        timeoutMs: expectedServerVersion === null ? requestTimeoutMs : initializeTimeoutMs,
       });
       if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
         throw new Error('peer_core_disposed_during_startup');
       }
+      if (!isSocketAlive(socket)) throw new Error('Peer Core daemon closed before initialization');
+      const actualVersion = initResult?.server?.version;
+      if (expectedServerVersion !== null && initResult?.pid !== descriptor.pid) {
+        throw daemonHandoffError('peer_core_daemon_identity_mismatch', 'Peer Core daemon handshake PID does not match its descriptor');
+      }
+      if (handoff && expectedServerVersion !== null
+        && actualVersion === descriptor.serverVersion
+        && daemonVersionIsOlder(actualVersion, expectedServerVersion)) {
+        await retireDaemon(descriptor, handoff.dataRoot, handoff.readCurrent, { authenticatedChannel: daemonChannel });
+        return null;
+      }
+      checkServerVersion(actualVersion, descriptor.serverVersion ?? null);
       checkInitializedWriter(initResult);
-      serverVersion = initResult?.server?.version ?? null;
+      serverVersion = actualVersion ?? null;
       activePid = initResult?.pid ?? descriptor.pid ?? null;
       projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;
       registeredExternalCapabilities = Array.isArray(initResult?.capabilities?.registeredExternalCapabilities)
         ? [...initResult.capabilities.registeredExternalCapabilities]
         : [];
+      daemonChannel.initialized = true;
       state = 'ready';
+      for (const line of daemonChannel.startupFrames) {
+        handleInboundMessage(daemonChannel, generation, line);
+      }
+      daemonChannel.startupFrames.length = 0;
       return initResult;
     } catch (error) {
       if (channel === daemonChannel) {
         channel = null;
         activePid = null;
       }
-      try {
-        socket.destroy();
-      } catch {
-        // Ignore socket cleanup failures.
-      }
+      if (socket.destroyed && !error.code) error.code = 'peer_core_daemon_startup_disconnected';
       throw error;
+    } finally {
+      if (!daemonChannel.initialized) socket.destroy();
     }
   }
 
   function isNewDescriptor(candidate, previousDescriptor) {
     if (!candidate) return false;
-    if (!previousDescriptor) return true;
-    return candidate.authToken !== previousDescriptor.authToken || candidate.pid !== previousDescriptor.pid;
+    return !sameDaemon(candidate, previousDescriptor);
   }
 
   function spawnDaemonAndWait(resolvedBinary, effectiveDataHome, previousDescriptor) {
@@ -821,8 +929,12 @@ export function createPeerCoreClient(options = {}) {
         if (settled) return;
         // Another concurrent process may have won startup and written core-daemon.json.
         const candidate = readPeerCoreDaemonDescriptor(effectiveDataHome);
-        if (candidate) {
+        if (isNewDescriptor(candidate, previousDescriptor)) {
           finishResolve(candidate);
+          return;
+        }
+        if (startupDetail().includes('peer core daemon is already running')) {
+          // The daemon lifetime lock can be held before the winner publishes readiness.
           return;
         }
         finishReject(new Error(
@@ -837,20 +949,49 @@ export function createPeerCoreClient(options = {}) {
     const effectiveDataHome = resolveEffectivePeerDataHome(dataHome, env);
     const resolvedBinary = resolveBinary();
     validateMemoryWriter(resolvedBinary);
-    const existingDescriptor = readPeerCoreDaemonDescriptor(effectiveDataHome);
+    const readCurrent = () => readPeerCoreDaemonDescriptor(effectiveDataHome);
+    const existingDescriptor = readCurrent();
 
     if (existingDescriptor) {
       try {
-        return await connectToDaemonDescriptor(existingDescriptor, generation, { owned: false });
+        const initialized = await connectToDaemonDescriptor(existingDescriptor, generation, {
+          handoff: { dataRoot: effectiveDataHome, readCurrent },
+        });
+        if (initialized) return initialized;
       } catch (err) {
-        if (err?.code === 'memory_writer_floor_unsupported'
+        if (err?.daemonHandoff || err?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
           throw err;
         }
-        logger?.info?.('[peer-core] stale daemon descriptor detected, spawning fresh daemon:', err?.message || err);
+        if (expectedServerVersion !== null) {
+          const older = daemonVersionIsOlder(existingDescriptor.serverVersion, expectedServerVersion);
+          if (err.code === CORE_SHUTTING_DOWN || err.code === 'peer_core_daemon_startup_disconnected') {
+            if (!await waitForDaemonExit(existingDescriptor.pid, Date.now() + DAEMON_HANDOFF_TIMEOUT_MS)) {
+              throw daemonDidNotExit(existingDescriptor, err);
+            }
+          } else if (older && err.code === 'peer_core_rpc_timeout') {
+            await retireDaemon(existingDescriptor, effectiveDataHome, readCurrent, { cause: err });
+          } else if (['ENOENT', 'ECONNREFUSED'].includes(err.code)) {
+            // Older Unix daemons may close their listener before releasing leases.
+            if (await isLegacyUnixDaemon(existingDescriptor)
+              && !await waitForDaemonExit(existingDescriptor.pid, Date.now() + DAEMON_HANDOFF_TIMEOUT_MS)) {
+              throw daemonDidNotExit(existingDescriptor, err);
+            }
+          } else {
+            throw daemonHandoffError('peer_core_daemon_unavailable', 'Could not verify the running Peer Core daemon', err);
+          }
+        }
+        logger?.info?.('[peer-core] daemon connection closed before readiness:', err?.message || err);
       }
     }
 
+    if (state === 'disposing' || state === 'disposed') throw new Error('peer_core_disposed_during_startup');
+    // Another Desktop may have completed the same handoff. Only attach to
+    // a successor here, so one startup can never retire a second daemon.
+    const successor = readCurrent();
+    if (isNewDescriptor(successor, existingDescriptor)) {
+      return await connectToDaemonDescriptor(successor, ++childGeneration);
+    }
     const { descriptor, spawnedPid } = await spawnDaemonAndWait(
       resolvedBinary,
       effectiveDataHome,
@@ -859,7 +1000,7 @@ export function createPeerCoreClient(options = {}) {
     if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
       throw new Error('peer_core_disposed_during_startup');
     }
-    return await connectToDaemonDescriptor(descriptor, generation, {
+    return await connectToDaemonDescriptor(descriptor, ++childGeneration, {
       owned: descriptor.pid === spawnedPid,
     });
   }
@@ -869,7 +1010,7 @@ export function createPeerCoreClient(options = {}) {
       try {
         return await spawnDaemonAndInitialize();
       } catch (daemonErr) {
-        if (daemonErr?.code === 'memory_writer_floor_unsupported'
+        if (daemonErr?.daemonHandoff || daemonErr?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
           if (state !== 'disposing' && state !== 'disposed') {
             state = 'exited';
@@ -996,7 +1137,7 @@ export function createPeerCoreClient(options = {}) {
     });
   }
 
-  async function dispose() {
+  async function dispose({ shutdownDaemon = shutdownDaemonOnDispose, timeoutMs = shutdownTimeoutMs } = {}) {
     if (state === 'disposed') return false;
     if (disposePromise) return disposePromise;
 
@@ -1013,7 +1154,8 @@ export function createPeerCoreClient(options = {}) {
       if (targetChannel && isChannelAlive(targetChannel)) {
         if (targetChannel.kind === 'daemon') {
           let shutdownResult = null;
-          const shutdownParams = shutdownDaemonOnDispose
+          const deadline = Date.now() + timeoutMs;
+          const shutdownParams = shutdownDaemon
             ? { shutdownDaemon: true }
             : { shutdownIfLast: ownedDaemon };
           try {
@@ -1021,7 +1163,7 @@ export function createPeerCoreClient(options = {}) {
               targetChannel,
               'core.shutdown',
               shutdownParams,
-              { timeoutMs: shutdownTimeoutMs },
+              { timeoutMs },
             );
           } catch {
             // Ignore shutdown RPC failure during socket teardown.
@@ -1031,18 +1173,9 @@ export function createPeerCoreClient(options = {}) {
           } catch {
             // Ignore socket end failures.
           }
-          if (shutdownResult?.daemonShutdown) {
-            await waitForExit(shutdownTimeoutMs, () => targetChannel.socket.destroyed);
-            const effectiveDataHome = resolveEffectivePeerDataHome(dataHome, env);
-            const expectedToken = targetChannel.descriptor?.authToken;
-            const deadline = Date.now() + shutdownTimeoutMs;
-            while (Date.now() < deadline) {
-              const current = readPeerCoreDaemonDescriptor(effectiveDataHome);
-              if (!current || (expectedToken && current.authToken !== expectedToken)) {
-                break;
-              }
-              await new Promise((r) => setTimeout(r, 20));
-            }
+          if (shutdownResult?.daemonShutdown || shutdownDaemon) {
+            const exited = await waitForDaemonExit(targetChannel.descriptor.pid, deadline);
+            if (!exited) logger?.warn?.('[peer-core] daemon shutdown did not finish before the deadline');
           }
           try {
             if (!targetChannel.socket.destroyed) {

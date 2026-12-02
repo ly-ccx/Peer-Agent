@@ -231,10 +231,18 @@ jobs:
 
       - uses: ./.github/actions/ci-node
 
-      - name: Verify Desktop daemon stderr lifecycle on Windows
+      - name: Verify Desktop daemon lifecycle and upgrade on Windows
+        timeout-minutes: 5
         env:
           PEER_CORE_BINARY_PATH: ${{ github.workspace }}/target/release/peer-native.exe
         run: |
           pnpm --filter '@peer-agent/runtime-node...' build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-name-pattern="daemon stderr|connects to real peer core --stdio" apps/desktop/electron/main/peer-core-client.test.mjs
+          $daemonQa = Join-Path $env:RUNNER_TEMP ("daemon-upgrade-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $daemonQa | Out-Null
+          $env:TMPDIR = $daemonQa
+          $env:TMP = $daemonQa
+          $env:TEMP = $daemonQa
+          $env:PEER_AGENT_HOME = Join-Path $daemonQa "home"
+          $env:PEER_AGENT_DATA_DIR = $env:PEER_AGENT_HOME
+          node --test --test-reporter=tap --test-name-pattern="daemon stderr|daemon upgrade|connects to real peer core --stdio" apps/desktop/electron/main/peer-core-client.test.mjs

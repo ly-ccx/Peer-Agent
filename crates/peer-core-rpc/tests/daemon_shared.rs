@@ -176,6 +176,15 @@ async fn daemon_shared_project_host_capability_scoping_and_shutdown_if_last() {
             .any(|v| v.as_str() == Some(workspace_id.as_str())),
         "expected daemon to own workspace lease: {cfg}"
     );
+    let lease_path = home
+        .path()
+        .join("project-runtime")
+        .join(&workspace_id)
+        .join("host.lease");
+    assert!(
+        lease_path.is_file(),
+        "daemon owns a persisted lease before shutdown"
+    );
 
     let mut cli = DaemonClient::connect_data_home(home.path(), "peer-cli", "0.1.0-test", vec![])
         .await
@@ -294,11 +303,6 @@ async fn daemon_shared_project_host_capability_scoping_and_shutdown_if_last() {
         .expect("join ok")
         .expect("daemon exit ok");
 
-    let lease_path = home
-        .path()
-        .join("project-runtime")
-        .join(&workspace_id)
-        .join("host.lease");
     if lease_path.is_file() {
         let raw_lease = fs::read_to_string(&lease_path).unwrap_or_default();
         let parsed: Value = serde_json::from_str(&raw_lease).unwrap_or(Value::Null);
@@ -308,6 +312,50 @@ async fn daemon_shared_project_host_capability_scoping_and_shutdown_if_last() {
         );
     }
     assert!(!daemon_descriptor_path(home.path()).exists());
+}
+
+#[tokio::test]
+async fn daemon_lifetime_lock_and_cleanup_protect_successor_identity() {
+    for change_pid in [true, false] {
+        let home = tempdir().expect("tempdir");
+        let (descriptor, shutdown, handle) = start_test_daemon(home.path()).await;
+        let second = serve_daemon(
+            CoreServerConfig::new("0.1.0-next", home.path().to_path_buf()),
+            DaemonOptions::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("a second daemon cannot publish a descriptor while the first owns the lock");
+        assert_eq!(second.kind(), io::ErrorKind::AddrInUse);
+
+        let mut successor = descriptor.clone();
+        if change_pid {
+            successor.pid += 1;
+        } else {
+            successor.auth_token = "successor-token".into();
+        }
+        let desc_path = daemon_descriptor_path(home.path());
+        fs::write(&desc_path, serde_json::to_vec(&successor).unwrap()).unwrap();
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("daemon shutdown timed out")
+            .unwrap()
+            .unwrap();
+
+        let observed: DaemonDescriptor =
+            serde_json::from_slice(&fs::read(&desc_path).unwrap()).unwrap();
+        assert_eq!(observed, successor);
+        #[cfg(unix)]
+        {
+            assert!(
+                Path::new(&successor.endpoint).exists(),
+                "the old generation must not unlink the successor endpoint"
+            );
+            fs::remove_file(&successor.endpoint).unwrap();
+        }
+    }
 }
 
 #[tokio::test]

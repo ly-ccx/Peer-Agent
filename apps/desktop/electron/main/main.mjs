@@ -453,6 +453,7 @@ const automationStore = createAutomationStore({
 });
 let automationRuntimeOwner = null;
 let peerCoreClient = null;
+let installingAppUpdate = false;
 function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
   const policy = settingsStore.getRuntimePolicy();
   const enabled = policy?.projectAgent?.shell !== 'classic';
@@ -2158,18 +2159,12 @@ function registerDesktopIpcHost() {
       getStatus: () => getUpdaterStatus(),
       check: () => checkForUpdates(),
       download: () => downloadUpdate(),
-      install: () => {
-        const updaterStatus = getUpdaterStatus();
-        if (
-          (process.platform === 'win32' || process.platform === 'darwin')
-          && updaterStatus?.enabled === true
-          && updaterStatus?.phase === 'downloaded'
-          && desktopLifecycleBinding
-        ) {
-          return desktopLifecycleBinding.shutdown({ resume: () => quitAndInstall() });
-        }
-        return quitAndInstall();
-      },
+      install: () => quitAndInstall({
+        shutdown: (install) => {
+          installingAppUpdate = true;
+          return desktopLifecycleBinding?.shutdown({ resume: install }) ?? install();
+        },
+      }),
       openReleasePage: () => openReleasePage(),
       setChannel: (preference) => {
         // settings 是通道偏好的权限真相，先写回再切换运行时配置。
@@ -4109,6 +4104,7 @@ async function startPeerCoreBridge() {
     dataHome,
     transport: isPeerCoreDaemonEnabled() ? 'daemon' : 'stdio',
     fallbackToStdio: true,
+    expectedServerVersion: isPackaged ? app.getVersion() : null,
     clientInfo: { name: 'peer-desktop', version: app.getVersion() },
     externalCapabilities,
     onNotification: classicCoreBridge.handleNotification,
@@ -4136,7 +4132,7 @@ async function startPeerCoreBridge() {
       dispose: async () => {
         peerCoreDisposing = true;
         if (peerCoreClient === client) peerCoreClient = null;
-        await client.dispose();
+        await client.dispose(installingAppUpdate ? { shutdownDaemon: true, timeoutMs: 2_500 } : undefined);
       },
     };
   } catch (error) {

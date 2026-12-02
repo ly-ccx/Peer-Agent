@@ -126,6 +126,25 @@ describe('production updater rejects downgrade before presentation, download and
     });
   });
 
+  it('starts installation once the Desktop shutdown hook resumes it', async () => {
+    await withUpdater({ preference: 'beta', candidates: ['0.1.0-rc.4'] }, async ({ module, counts }) => {
+      let resume;
+      const drained = new Promise(resolve => { resume = resolve; });
+      const shutdown = async (install) => {
+        await drained;
+        install();
+      };
+      module.quitAndInstall({ shutdown: () => assert.fail('shutdown before the update downloads') });
+      await module.downloadUpdate();
+      const installing = module.quitAndInstall({ shutdown });
+      module.quitAndInstall({ shutdown: () => assert.fail('duplicate shutdown') });
+      assert.equal(counts().installs, 0);
+      resume();
+      await installing;
+      assert.equal(counts().installs, 1);
+    });
+  });
+
   it('progress after the package is ready does not reopen the download', async () => {
     await withUpdater({ preference: 'beta', candidates: ['0.1.0-rc.4'] }, async ({ module, updater, events }) => {
       await module.downloadUpdate();

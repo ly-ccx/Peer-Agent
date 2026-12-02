@@ -791,7 +791,6 @@ impl CoreEngine {
         self.hub.fail_all_pending("Core server shutting down");
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.drain_background()).await;
         self.local_stop.cancel();
-        self.project_host.release_all_leases();
         let handle = self
             .local_thread
             .lock()
@@ -803,6 +802,7 @@ impl CoreEngine {
             })
             .await;
         }
+        self.project_host.release_all_leases();
     }
 }
 
@@ -1325,7 +1325,7 @@ where
     let context = engine.context_for_client(client_id);
     let shutdown = engine.shutdown.clone();
     let mut tasks = JoinSet::new();
-    let mut stop_daemon_after_flush = false;
+    let mut stop_daemon = false;
     let mut disconnecting = false;
 
     let loop_result: io::Result<()> = loop {
@@ -1477,7 +1477,7 @@ where
                     && let Ok((_, will_stop)) = context.begin_shutdown(&params)
                 {
                     disconnecting = true;
-                    stop_daemon_after_flush = will_stop;
+                    stop_daemon = will_stop;
                     break Ok(());
                 }
             }
@@ -1492,7 +1492,7 @@ where
                 "core.shutdown" => match context.begin_shutdown(&params) {
                     Ok((val, will_stop)) => {
                         disconnecting = true;
-                        stop_daemon_after_flush = will_stop;
+                        stop_daemon = will_stop;
                         let response = format_reply(id, Ok(val));
                         let send_res = client_writer.send_value(&response).await;
                         break send_res;
@@ -1527,6 +1527,11 @@ where
     };
 
     drop(line_reader);
+    // The shutdown reply is queued. Begin draining without waiting for
+    // requests on this connection to time out; the writer still flushes it.
+    if stop_daemon {
+        engine.shutdown.cancel();
+    }
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}
@@ -1541,9 +1546,6 @@ where
     drop(context);
     drop(client_writer);
     let flush_result = writer_handle.finish().await;
-    if stop_daemon_after_flush {
-        engine.shutdown.cancel();
-    }
 
     match (loop_result, flush_result) {
         (Err(err), _) => Err(err),
