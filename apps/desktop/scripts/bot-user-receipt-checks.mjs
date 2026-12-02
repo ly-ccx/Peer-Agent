@@ -63,9 +63,10 @@ export async function checkBotUserReceipt({ page, until, report, captureDirector
     result => result.messages?.some(message => message.id === 'receipt-reply'));
   const user = page.locator('#bot-msg-receipt-input');
   const reply = page.locator('#bot-msg-receipt-reply');
-  // Reading position intentionally survives Bot navigation. Explicitly choose
-  // latest before expecting newly appended virtual rows to enter the DOM.
-  await page.locator('.bot-thread-latest').click();
+  // A warm Bot visit can already be at the tail. If it restores an older
+  // reading position, choose latest to mount the newly appended virtual rows.
+  await until(async () => await latest.isVisible() || await reply.isVisible(), Boolean);
+  if (await latest.isVisible()) await latest.click();
   const cases = [];
   for (const [width, appearance] of [[1280, 'dark'], [760, 'light']]) {
     await page.setViewportSize({ width, height: 860 });
