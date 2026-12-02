@@ -168,7 +168,7 @@ const legacyDaemonFixture = String.raw`
   });
 `;
 
-async function startLegacyFixture(t, home, {
+async function startLegacyFixture(t, { dir: home, cleanup }, {
   descriptorVersion = olderVersion,
   serverVersion = descriptorVersion,
   shutdownRpc = false,
@@ -178,6 +178,17 @@ async function startLegacyFixture(t, home, {
   startupFrames = false,
   forceNativeName = false,
 } = {}) {
+  let child;
+  let exited;
+  t.after(async () => {
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited;
+    } finally {
+      // Windows holds the fixture's working directory open until it exits.
+      cleanup();
+    }
+  });
   writeFileSync(path.join(home, 'core'), legacyDaemonFixture);
   const binary = forceNativeName ? path.join(home, 'peer-native') : process.execPath;
   if (forceNativeName) {
@@ -188,7 +199,7 @@ async function startLegacyFixture(t, home, {
       chmodSync(binary, 0o700);
     }
   }
-  const child = spawn(binary, ['core', '--daemon'], {
+  child = spawn(binary, ['core', '--daemon'], {
     cwd: home,
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     windowsHide: true,
@@ -207,11 +218,7 @@ async function startLegacyFixture(t, home, {
       }),
     },
   });
-  const exited = once(child, 'exit');
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    await exited;
-  });
+  exited = once(child, 'exit');
   const ready = await Promise.race([once(child, 'message').then(([msg]) => msg), exited.then(() => 'exited')]);
   assert.equal(ready, 'ready');
   return { child, exited };
@@ -233,8 +240,7 @@ test('daemon upgrade replaces an older process once and shares the successor acr
   // Windows rc.48 uses the shutdown RPC. Unix also exercises the compatibility
   // path against a process that reports MethodNotFound.
   const windows = process.platform === 'win32';
-  t.after(home.cleanup);
-  const older = await startLegacyFixture(t, home.dir, { shutdownRpc: windows, forceNativeName: !windows });
+  const older = await startLegacyFixture(t, home, { shutdownRpc: windows, forceNativeName: !windows });
   const clientA = upgradeClient(home.dir);
   const clientB = upgradeClient(home.dir);
   try {
@@ -253,8 +259,7 @@ test('daemon upgrade replaces an older process once and shares the successor acr
 
 test('daemon upgrade recovers an older Unix daemon with an unresponsive handshake', { skip: process.platform === 'win32', timeout: 20_000 }, async (t) => {
   const home = makeTempDataHome();
-  t.after(home.cleanup);
-  const old = await startLegacyFixture(t, home.dir, { forceNativeName: true, hangInitialize: true });
+  const old = await startLegacyFixture(t, home, { forceNativeName: true, hangInitialize: true });
   const client = upgradeClient(home.dir, { daemonConnectTimeoutMs: 300 });
   try {
     assert.equal((await client.start()).server.version, releaseVersion);
@@ -269,8 +274,7 @@ test('daemon upgrade preserves a newer daemon and rejects handshake version drif
   for (const descriptorVersion of [newerVersion, releaseVersion, olderVersion]) {
     const home = makeTempDataHome();
     await t.test('descriptor advertises ' + descriptorVersion, async (item) => {
-      item.after(home.cleanup);
-      const daemon = await startLegacyFixture(item, home.dir, {
+      const daemon = await startLegacyFixture(item, home, {
         descriptorVersion, serverVersion: newerVersion, startupFrames: true,
       });
       const delivered = [];
@@ -292,8 +296,7 @@ test('daemon upgrade preserves a newer daemon and rejects handshake version drif
 
 test('daemon upgrade replays frames received in the same read as the verified initialize reply', { timeout: 10_000 }, async (t) => {
   const home = makeTempDataHome();
-  t.after(home.cleanup);
-  await startLegacyFixture(t, home.dir, {
+  await startLegacyFixture(t, home, {
     descriptorVersion: releaseVersion, startupFrames: true, shutdownRpc: true,
   });
   const delivered = [];
@@ -343,8 +346,7 @@ test('daemon upgrade never signals a stale descriptor PID belonging to another p
 
 test('daemon upgrade respects an explicit shutdown refusal', { timeout: 10_000 }, async (t) => {
   const home = makeTempDataHome();
-  t.after(home.cleanup);
-  const older = await startLegacyFixture(t, home.dir, {
+  const older = await startLegacyFixture(t, home, {
     refuseShutdown: true,
     forceNativeName: process.platform !== 'win32',
   });
@@ -378,8 +380,7 @@ test('daemon upgrade can reuse an exact match and forces an authenticated stop b
 
 test('daemon upgrade bounds the installer wait when the active daemon ignores shutdown', { timeout: 8_000 }, async (t) => {
   const home = makeTempDataHome();
-  t.after(home.cleanup);
-  const daemon = await startLegacyFixture(t, home.dir, {
+  const daemon = await startLegacyFixture(t, home, {
     descriptorVersion: releaseVersion,
     hangShutdown: true,
   });
