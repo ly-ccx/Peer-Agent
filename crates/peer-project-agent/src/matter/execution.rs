@@ -434,7 +434,8 @@ impl MatterService {
             } else {
                 criteria = criteria_from_brief(&doc)?;
             }
-            let active = tx.runs(id, 0, 100, true)?;
+            let active: Vec<_> = tx.runs(id, 0, 100, true)?
+                .into_iter().filter(|run| run["state"] != "blocked").collect();
             if in_place_write && active.iter().any(|run| run["executionMode"] == "read_only_review") {
                 return Err(MatterError::Rejected("EXECUTION_CONFLICT"));
             }
@@ -866,7 +867,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(4)).unwrap();
-        let (entry, _) = host
+        let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("Matter Worktrees"))
             .unwrap();
         let scope = &entry.workspace_id;
@@ -918,13 +919,17 @@ mod tests {
             )
             .unwrap();
         let id = matter_id(&opened.receipt).unwrap();
-        let detail = || service.get(scope, id, &DetailPage::default()).unwrap();
+        let detail = |matter_id: &str| {
+            service
+                .get(scope, matter_id, &DetailPage::default())
+                .unwrap()
+        };
         let mut state = crate::provider::TurnExecutionState {
             current_input_anchors: vec!["input".into()],
             workspace_path: workspace.path().to_owned(),
             ..Default::default()
         };
-        let mut dispatch = |operation: &str, run: Value| {
+        let mut dispatch = |matter_id: &str, operation: &str, run: Value| {
             service.dispatch_run(
                 host.supervisor(),
                 &mut state,
@@ -934,12 +939,56 @@ mod tests {
                     actor: Actor::MainBot("input"),
                     memory_refs: &[],
                 },
-                id,
-                current_versions(&detail()["matter"]),
+                matter_id,
+                current_versions(&detail(matter_id)["matter"]),
                 parse(run).unwrap(),
             )
         };
+        let pending_cancel = service
+            .create_user(
+                scope,
+                "cancel-matter",
+                Brief {
+                    title: "Cancel the blocked work".into(),
+                    goal: "Settle without a Worker".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Close the blocked run".into()),
+                },
+            )
+            .unwrap();
+        let cancel_id = matter_id(&pending_cancel.receipt).unwrap();
+        let pending = dispatch(
+            cancel_id,
+            "cancel-blocked",
+            json!({"executionMode":"write","instruction":"Update a repo"}),
+        )
+        .unwrap();
+        let cancelled_session = pending.receipt["run"]["sessionId"].as_str().unwrap();
+        assert_eq!(pending.receipt["run"]["state"], "blocked");
+        service
+            .cancel(
+                scope,
+                "cancel",
+                cancel_id,
+                current_versions(&detail(cancel_id)["matter"]),
+                "Withdraw blocked work",
+            )
+            .unwrap();
+        assert_eq!(detail(cancel_id)["matter"]["cancelSettling"], true);
+        let parent = profile.agent_conversation_id.as_deref().unwrap();
+        for _ in 0..2 {
+            service.pump(host.supervisor(), scope, parent).unwrap();
+        }
+        assert_eq!(detail(cancel_id)["matter"]["status"], "cancelled");
+        assert_eq!(detail(cancel_id)["runs"][0]["hostStatus"], "cancelled");
+        let cancelled = host
+            .supervisor()
+            .find_plan_by_session(scope, cancelled_session)
+            .unwrap();
+        assert!(cancelled["delegationOrigin"]["workerConversationId"].is_null());
+
         let blocked = dispatch(
+            id,
             "blocked",
             json!({"executionMode":"write","instruction":"Update Peer-Agent"}),
         )
@@ -969,6 +1018,7 @@ mod tests {
         );
 
         let write = dispatch(
+            id,
             "correct",
             json!({"executionMode":"write","instruction":"Update Peer-Agent",
             "sessionId":run["sessionId"],"expectedEpoch":0,"targetRepo":"Peer-Agent"}),
@@ -983,7 +1033,9 @@ mod tests {
         assert_eq!(write["run"]["git"]["baseSha"], heads[0]);
         let review_request = json!({"executionMode":"read_only_review","instruction":"Review the frozen baseline",
             "reviewCommit":heads[0]});
-        let review = dispatch("review", review_request.clone()).unwrap().receipt;
+        let review = dispatch(id, "review", review_request.clone())
+            .unwrap()
+            .receipt;
         assert_eq!(review["run"]["deliveryBinding"]["repoKey"], "Peer-Agent");
         assert_eq!(review["run"]["deliveryBinding"]["baseSha"], heads[0]);
         assert_ne!(
@@ -992,13 +1044,14 @@ mod tests {
         );
         assert!(matches!(
             dispatch(
+                id,
                 "other-write",
                 json!({"executionMode":"write","instruction":"Write again","targetRepo":"Peer-Knowledge"})
             ),
             Err(MatterError::Rejected("EXECUTION_CONFLICT"))
         ));
         assert!(matches!(
-            dispatch("other-review", review_request),
+            dispatch(id, "other-review", review_request),
             Err(MatterError::Rejected("EXECUTION_CONFLICT"))
         ));
         let start = host.supervisor().promote_queued(scope, true).unwrap().start;

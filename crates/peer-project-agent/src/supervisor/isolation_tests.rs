@@ -220,10 +220,14 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
     let f = Fixture::new();
     let selected = f.workspace.path().join("Peer-Agent");
     let sha = init(&selected);
+    git(&selected, &["branch", "release"]);
+    let head = commit(&selected, "new main tip");
+    assert_ne!(sha, head);
     init(&f.workspace.path().join("Peer-Knowledge"));
     let mut blocked = None;
     for isolation in ["auto", "worktree", "none"] {
-        let (summary, plan) = f.spawn(isolation, None, None);
+        let baseline = (isolation == "worktree").then_some("release");
+        let (summary, plan) = f.spawn(isolation, None, baseline);
         f.blocked(&summary, &plan, "discovery", "needs-target");
         let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
         assert_eq!(
@@ -267,6 +271,7 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
     let plan = supervisor.read_plan(&corrected.plan_id).unwrap();
     let binding = &plan["deliveryBinding"];
     assert_eq!(binding["repoRoot"], json!(selected.canonicalize().unwrap()));
+    assert_eq!(binding["baseRef"], "release");
     assert_eq!(binding["baseSha"], sha);
     assert_eq!(git(tree(binding), &["rev-parse", "HEAD"]), sha);
     assert_eq!(

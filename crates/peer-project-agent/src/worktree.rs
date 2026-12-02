@@ -495,6 +495,21 @@ impl GoalWorktreeAdapter {
         let isolate = frozen_review || isolation != "none";
         let requires_git = isolation == "worktree" || !matches!(base, Baseline::Named(None));
         let mut binding = json!({ "requestedIsolation": isolation });
+        if let Baseline::Named(Some(reference)) = base {
+            binding["pendingBaseRef"] = json!(if safe_base_ref(reference) {
+                reference
+            } else {
+                "[redacted]"
+            });
+        }
+        if let Baseline::Frozen(commit) = base {
+            binding["pendingReviewCommit"] = json!(if valid_oid(commit) {
+                commit
+            } else {
+                "[redacted]"
+            });
+            binding["readOnlyReview"] = json!(true);
+        }
         let reject = |mut binding: Value, stage, reason, candidates: &[RepoCandidate]| {
             block_binding(&mut binding, stage, reason);
             let diagnostic = &mut binding["isolationDiagnostic"];
@@ -535,16 +550,6 @@ impl GoalWorktreeAdapter {
         binding["repoKey"] = json!(repo.repo_key);
         binding["repoRoot"] = json!(repo.root);
         binding["repoCommonDir"] = json!(repo.common_dir);
-        if let Baseline::Named(Some(reference)) = base {
-            binding["pendingBaseRef"] = json!(if safe_base_ref(reference) {
-                reference
-            } else {
-                "[redacted]"
-            });
-        }
-        if frozen_review {
-            binding["readOnlyReview"] = json!(true);
-        }
         let target_branch = match current_branch(&repo.root) {
             Ok(branch) => branch,
             Err(reason) => return reject(binding, "base_ref", reason, &[]),
@@ -573,6 +578,7 @@ impl GoalWorktreeAdapter {
         .map(|status| !status.is_empty());
         if let Some(fields) = binding.as_object_mut() {
             fields.remove("pendingBaseRef");
+            fields.remove("pendingReviewCommit");
         }
         if !isolate {
             binding["executionIsolation"] = json!("none");

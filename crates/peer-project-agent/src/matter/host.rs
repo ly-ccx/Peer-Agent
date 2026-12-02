@@ -82,7 +82,8 @@ impl MatterService {
             }
             let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
             let admitted = read.runs(id, 0, 100, true)?.into_iter().all(|other| {
-                if other["sessionId"] == session && other["followUpEpoch"] == epoch
+                if other["state"] == "blocked"
+                    || other["sessionId"] == session && other["followUpEpoch"] == epoch
                     || other["executionMode"] == "read_only_research" && other["state"] != "unknown"
                 {
                     return true;
@@ -298,7 +299,7 @@ impl MatterService {
             };
             if matches!(
                 run["state"].as_str(),
-                Some("queued" | "running" | "waiting")
+                Some("queued" | "running" | "waiting" | "blocked")
             ) && supervisor
                 .control_session(scope, session, "cancel", "Matter cancelled", true)
                 .is_err()

@@ -220,9 +220,17 @@ impl SessionSupervisor {
         let requested = prior["requestedIsolation"]
             .as_str()
             .ok_or_else(|| ProjectError::code("isolation_binding_missing"))?;
+        let review_commit = matter
+            .as_ref()
+            .and_then(|binding| binding.review_commit.as_deref());
         if prior["taskBranch"].is_string() {
             if target_repo.is_some_and(|key| prior["repoKey"] != key)
                 || base_ref.is_some_and(|reference| prior["baseRef"] != reference)
+                || review_commit.is_some_and(|commit| {
+                    prior["baseSha"]
+                        .as_str()
+                        .is_none_or(|prior| !prior.eq_ignore_ascii_case(commit))
+                })
             {
                 worktree::block_binding(
                     &mut plan["deliveryBinding"],
@@ -242,9 +250,8 @@ impl SessionSupervisor {
             let base_ref = base_ref
                 .or_else(|| prior["pendingBaseRef"].as_str())
                 .or_else(|| prior["baseRef"].as_str());
-            let base = matter
-                .as_ref()
-                .and_then(|binding| binding.review_commit.as_deref())
+            let base = review_commit
+                .or_else(|| prior["pendingReviewCommit"].as_str())
                 .map_or(Baseline::Named(base_ref), Baseline::Frozen);
             let admission = if plan["delegationOrigin"]["readOnly"] == true {
                 "none"
