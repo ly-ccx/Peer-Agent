@@ -45,6 +45,8 @@ fn render(
         git: "Peer-Agent · dev/0.1.0@d1448431 → fix/settings (worktree)".into(),
         output: "### Worker 输出\n已复现重启时旧字段丢失。迁移保留显式配置，默认值由读取层补齐。\n\n```rust\nlet settings = Settings::restore(path)?;\n```\n\n↳ crates/peer-store/src/settings.rs".into(),
         plan: Some("2/3  验证重启与旧字段迁移".into()),
+        isolation_zh: vec!["请求隔离 auto · 实际隔离 worktree".into()],
+        isolation_en: vec!["Requested isolation auto · Effective isolation worktree".into()],
     };
     let mut detail = MatterDetail {
         number: 27,
@@ -414,6 +416,7 @@ fn frost_multiwidth_theme_and_page_snapshots() {
                 }
                 if matches!(page, Page::Run) {
                     assert!(adjacent(&frame, 0).contains("›🐱R3实现"), "{text}");
+                    assert!(text.contains("请求隔离auto·实际隔离worktree"), "{text}");
                 }
                 if matches!(page, Page::Settled) {
                     assert!(!text.contains("NeedsYou·快捷决策"), "{text}");
