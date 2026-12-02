@@ -1551,10 +1551,3 @@
 .bot-resource-feedback-card blockquote { margin: var(--space-1) 0 0; padding: 0; border: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: calc(var(--ui-control-height) * 2); overflow: auto; font-size: var(--ui-font-caption); }
 
 .resource-feedback-source { color: inherit; text-align: start; background: transparent; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 0.15em; }
-
-.bot-card-approval-review {
-  max-block-size: 18rem;
-  overflow: auto;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}

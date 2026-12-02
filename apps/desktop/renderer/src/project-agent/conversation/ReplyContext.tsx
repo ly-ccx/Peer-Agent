@@ -52,11 +52,12 @@ export function ReplyContext({ i18n, onOpenDetails, onQuote, activity, statusLab
 }
 
 /** Read-only metadata, rendered exclusively inside the reply detail drawer. */
-export function ReplyDetailsContext({ workspaceId, message, i18n, onOpenEvidence, children }: {
+export function ReplyDetailsContext({ workspaceId, message, evidenceRefs = [], i18n, onOpenEvidence, children }: {
   readonly workspaceId: string; readonly message?: BotChatMessage; readonly i18n: I18nRuntime;
   readonly onOpenEvidence?: (id: string) => void; readonly children?: ReactNode;
+  readonly evidenceRefs?: readonly string[];
 }) {
-  const refs = [...new Set(message?.meta.evidenceRefs ?? [])];
+  const refs = [...new Set([...(message?.meta.evidenceRefs ?? []), ...evidenceRefs])];
   const surfacing = message?.meta.surfacing;
   const verdicts = message?.marks.filter(mark => mark.outcome && mark.outcome in VERDICTS) ?? [];
   const hasMemoryRefs = Boolean(message?.meta.memoryUsed?.length || message?.meta.memoryLearned?.length);

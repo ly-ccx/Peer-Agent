@@ -316,6 +316,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     onPointerDown: (event: React.PointerEvent<HTMLElement>) => { if (event.target === event.currentTarget) userGesture('unknown'); },
     onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
       if (event.defaultPrevented || isImeKey(event.nativeEvent) || (event.target as HTMLElement).closest('input,textarea,select,[contenteditable=true]')) return;
+      if (event.key === ' ' && (event.target as HTMLElement).closest('button')) return;
       if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || event.key === ' ' && event.shiftKey) userGesture('up');
       else if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) userGesture('down');
     },

@@ -32,7 +32,7 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
                 "diagnosticTiming": { "startedAt": row["meta"]["diagnosticTiming"]["startedAt"] }
             }
         });
-        hydrate_public_turn(home, workspace, &mut turn);
+        hydrate_public_turn(home, workspace, &mut turn, &row["rounds"]);
         turn
     });
     let summary = kind != "agent_activity";
@@ -161,27 +161,50 @@ fn fragment_body(row: &mut Value) {
     }
 }
 
-fn hydrate_public_turn(home: &Path, workspace_id: &str, turn: &mut Value) {
+pub(crate) fn hydrate_public_turn(
+    home: &Path,
+    workspace_id: &str,
+    turn: &mut Value,
+    inline_rounds: &Value,
+) {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PublicTrace {
+        turn_id: String,
         public_updates: Option<Vec<Value>>,
-    }
-    if !turn["publicUpdates"].is_null() {
-        return;
+        rounds: Option<Vec<Value>>,
     }
     let trace_id = turn["traceRef"]
         .as_str()
         .or_else(|| turn["turnId"].as_str())
         .or_else(|| turn["id"].as_str());
-    let Some(path) = trace_id.and_then(|id| crate::runner::turn_trace_path(home, workspace_id, id))
-    else {
-        return;
-    };
-    if let Ok(file) = fs::File::open(path)
-        && let Ok(trace) = serde_json::from_reader::<_, PublicTrace>(BufReader::new(file))
-        && let Some(updates) = trace.public_updates
+    let mut trace = trace_id
+        .and_then(|id| crate::runner::turn_trace_path(home, workspace_id, id))
+        .and_then(|path| fs::File::open(path).ok())
+        .and_then(|file| serde_json::from_reader::<_, PublicTrace>(BufReader::new(file)).ok())
+        .filter(|trace| Some(trace.turn_id.as_str()) == trace_id);
+    if turn["publicUpdates"].is_null()
+        && let Some(updates) = trace.as_mut().and_then(|trace| trace.public_updates.take())
     {
         turn["publicUpdates"] = Value::Array(updates);
+    }
+    let rounds = inline_rounds
+        .as_array()
+        .or_else(|| trace.as_ref()?.rounds.as_ref());
+    if let Some(rounds) = rounds {
+        let steps = crate::direct_steps::project(rounds);
+        if !steps.is_empty() {
+            turn["directSteps"] = json!(steps);
+        }
+    }
+}
+
+/// Attach a turn's presentation facts to its explicitly linked reply.
+pub(crate) fn attach_direct_steps(reply: &mut Value, turn: &Value) {
+    if message_kind(reply) == "agent_reply"
+        && reply["turnId"].as_str().is_some_and(|id| turn["id"] == id)
+        && turn["directSteps"].is_array()
+    {
+        reply["directSteps"] = turn["directSteps"].clone();
     }
 }

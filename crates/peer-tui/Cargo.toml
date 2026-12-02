@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+peer-protocol = { path = "../peer-protocol" }
 ratatui.workspace = true
 crossterm.workspace = true
 unicode-segmentation = "1.12.0"

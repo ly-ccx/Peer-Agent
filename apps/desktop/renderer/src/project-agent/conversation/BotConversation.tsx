@@ -233,6 +233,9 @@ export function BotConversation({
           highlightedId={highlightedId}
           highlightRequestId={highlightRequestId}
           focusTaskRequest={taskRequest?.draft ? null : taskRequest}
+          trailing={viewing && !taskWorkspace && !matterPane && profile.agentConversationId ? <div className="bot-direct-approval-lane">
+            <DirectToolApprovalCards workspaceId={workspaceId} conversationId={profile.agentConversationId} i18n={i18n} />
+          </div> : null}
           i18n={i18n}
           onJump={(messageId) => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }}
           onQuote={(messageId, excerpt) => {
@@ -262,8 +265,6 @@ export function BotConversation({
           }}
         />
       )}
-      {viewing && !taskWorkspace && !matterPane && profile.agentConversationId ? <DirectToolApprovalCards
-        workspaceId={workspaceId} conversationId={profile.agentConversationId} i18n={i18n} /> : null}
       {conversation.stopError ? <p className="bot-thread-error" role="alert">{i18n.t('projectAgent.chat.stopFailed')}</p> : null}
       <ObligationGrantList grants={obligations.grants} error={obligations.error} writer={obligations.writer} submittingId={obligations.submittingId}
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />

@@ -745,6 +745,36 @@ pub(crate) fn render_detail(
             Span::styled(terminal_text(&activity.body), fg(p.text_soft)),
         ]));
     }
+    for message in &detail.thread {
+        lines.push(Line::styled(
+            if message.role == "user" {
+                if zh { "你" } else { "You" }
+            } else {
+                if zh { "主 Bot" } else { "Bot" }
+            },
+            fg(p.muted),
+        ));
+        body_lines(
+            &mut lines,
+            &message.content,
+            area.width.saturating_sub(2),
+            2,
+            p,
+        );
+        if let Some(process) = view.process.filter(|_| !message.direct_steps.is_empty()) {
+            if process.focused(&message.id) {
+                selected = Some(lines.len());
+            }
+            lines.extend(crate::bot_direct_process::direct_process_lines(
+                message,
+                process,
+                2,
+                usize::from(area.width),
+                p,
+                view.locale,
+            ));
+        }
+    }
     let max = lines.len().saturating_sub(usize::from(area.height));
     let mut start = usize::from(frost.scroll).min(max);
     if let Some(row) = selected {

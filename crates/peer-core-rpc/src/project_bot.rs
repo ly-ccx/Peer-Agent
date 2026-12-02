@@ -918,6 +918,9 @@ pub fn handle_bot_list_approvals(
         .into_iter()
         .map(|(_, record)| record)
         .filter(|record| {
+            if ApprovalStore::is_project_turn(record) {
+                return false;
+            }
             if let Some(st) = state_filter
                 && record["state"].as_str() != Some(st)
             {

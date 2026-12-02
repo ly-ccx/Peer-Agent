@@ -12,6 +12,7 @@ impl BotShellState<'_> {
     }
 
     pub(super) fn switch_bot(&mut self, index: usize) {
+        self.process.clear_focus();
         let Some(row) = self.bots.get(index).cloned() else {
             return;
         };
@@ -131,6 +132,33 @@ impl BotShellState<'_> {
             return (false, None);
         }
         let on_matter_surface = self.screen == BotScreen::Conversation;
+        if on_matter_surface
+            && !self.matter_panel.is_run()
+            && !self.matter_panel.work_focus()
+            && !self.matter_panel.is_picking()
+        {
+            if key.code == KeyCode::F(5)
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+            {
+                let messages = self.matter_panel.thread().unwrap_or(&self.messages);
+                return (
+                    self.process
+                        .toggle(messages, key.modifiers == KeyModifiers::SHIFT),
+                    None,
+                );
+            }
+            if matches!(
+                key.code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) {
+                self.process.clear_focus();
+            }
+        }
         if on_matter_surface
             && self.matter_panel.is_run()
             && !self.matter_panel.work_focus()

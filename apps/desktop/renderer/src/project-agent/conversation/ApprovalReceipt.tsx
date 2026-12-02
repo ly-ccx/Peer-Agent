@@ -1,5 +1,6 @@
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
+import { directActionForCapability, directActionTitle } from '../state/botDirectSteps';
 import type { BotChatCard } from '../state/botConversationState';
 
 const stateKeys: Readonly<Record<string, TranslationKey>> = {
@@ -16,7 +17,9 @@ export function ApprovalReceipt({ card, i18n, notice, planTitle }: {
   readonly planTitle?: string;
 }) {
   const state = stateKeys[card.resolution?.state ?? ''] ?? 'projectAgent.chat.approvalReceipt.closed';
-  const description = planTitle ?? card.content;
+  const direct = Boolean(card.refs?.toolCallId && card.refs.turnId && !card.refs.sessionId);
+  const capability = card.refs?.capabilityId ?? '';
+  const description = direct ? directActionTitle(directActionForCapability(capability), i18n) : planTitle ?? card.content;
   const heading = <>
     <PeerIcon name="history" size={14} />
     <span className="bot-approval-receipt-copy">
@@ -30,7 +33,7 @@ export function ApprovalReceipt({ card, i18n, notice, planTitle }: {
       <summary>{heading}<PeerIcon name="chevronRight" size={13} /></summary>
       <div className="bot-approval-receipt-content">
         {notice ? <p>{i18n.t(notice)}</p> : null}
-        {description ? <pre>{description}</pre> : null}
+        {direct ? (capability ? <pre>{capability}</pre> : null) : description ? <pre>{description}</pre> : null}
       </div>
     </details> : <div className="bot-approval-receipt-summary">{heading}</div>}
   </section>;

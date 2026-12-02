@@ -379,6 +379,10 @@ impl MatterPanel {
         matches!(self.page, Page::Chat)
     }
 
+    pub(super) fn thread(&self) -> Option<&[peer_tui::BotMessageView]> {
+        matches!(self.page, Page::Detail).then_some(&self.detail.thread)
+    }
+
     pub(super) fn is_run(&self) -> bool {
         matches!(self.page, Page::Run(_))
     }
@@ -692,7 +696,15 @@ impl MatterPanel {
         } else {
             runs.first().map_or_else(String::new, |run| run.git.clone())
         };
+        let history = MatterService::new(host.data_home())
+            .thread_history(workspace, &self.matter_id, None, 40)
+            .unwrap_or_default();
+        let thread = entries(&history["messages"])
+            .filter(|row| matches!(row["kind"].as_str(), Some("agent_reply" | "user_input")))
+            .map(super::bot_message)
+            .collect();
         self.detail = MatterDetail {
+            thread,
             number: matter["number"].as_u64().unwrap_or_default(),
             title: text(&matter["title"]).to_owned(),
             status: text(&matter["status"]).to_owned(),

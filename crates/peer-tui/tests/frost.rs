@@ -49,6 +49,7 @@ fn render(
         isolation_en: vec!["Requested isolation auto · Effective isolation worktree".into()],
     };
     let mut detail = MatterDetail {
+        thread: Vec::new(),
         number: 27,
         title: "修复设置重启后丢失".into(),
         status: "waiting".into(),
@@ -158,6 +159,7 @@ fn render(
         marks: vec![],
         card_number: None,
         card_summary: None,
+        direct_steps: Vec::new(),
     };
     let mut reply = message(
         "r",
@@ -293,6 +295,7 @@ fn render(
                     is_running: false,
                     lease_banner: lease,
                     messages: &messages,
+                    process: None,
                     live_activity: None,
                     tasks: &[],
                     memory_policy: &[],

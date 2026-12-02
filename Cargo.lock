@@ -2171,6 +2171,7 @@ name = "peer-tui"
 version = "0.1.0-rc.49"
 dependencies = [
  "crossterm",
+ "peer-protocol",
  "ratatui",
  "unicode-segmentation",
  "unicode-width",

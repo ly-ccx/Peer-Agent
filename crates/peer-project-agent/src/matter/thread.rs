@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ProjectError, read_full_conversation_messages};
 use peer_store::{ConversationStore, NewProjectConversation, StoreError};
+use std::collections::HashMap;
 
 impl MatterService {
     pub(crate) fn ensure_thread(
@@ -73,8 +74,12 @@ impl MatterService {
             }
             let rows = read_full_conversation_messages(&conversations, id)
                 .map_err(|_| MatterStoreError::Unavailable)?;
+            let turns: HashMap<_, _> = rows.iter()
+                .filter(|row| row["kind"] == "agent_turn")
+                .filter_map(|row| Some((row["id"].as_str()?, row)))
+                .collect();
             let rows: Vec<_> = rows
-                .into_iter()
+                .iter()
                 .filter(|row| {
                     matches!(
                         row["kind"].as_str(),
@@ -90,8 +95,19 @@ impl MatterService {
                 None => rows.len(),
             };
             let start = end.saturating_sub(limit.clamp(1, 100));
+            let messages: Vec<_> = rows[start..end].iter().map(|&row| {
+                let mut reply = row.clone();
+                if row["kind"] == "agent_reply"
+                    && let Some(turn) = row["turnId"].as_str().and_then(|id| turns.get(id))
+                {
+                    let mut facts = json!({"id": turn["id"], "turnId": turn["turnId"], "traceRef": turn["traceRef"]});
+                    crate::bot_interactions::hydrate_public_turn(&self.home, scope, &mut facts, &turn["rounds"]);
+                    crate::bot_interactions::attach_direct_steps(&mut reply, &facts);
+                }
+                reply
+            }).collect();
             Ok(json!({
-                "ok":true,"messages": &rows[start..end],
+                "ok":true,"messages": messages,
                 "nextCursor": if start > 0 { rows[start]["id"].clone() } else { Value::Null },
             }))
         })

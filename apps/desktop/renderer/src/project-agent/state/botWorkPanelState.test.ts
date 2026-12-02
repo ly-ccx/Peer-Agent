@@ -160,3 +160,38 @@ test('a Bot-owned follow-up waits in progress until an actual decision arrives',
   assert.equal(groups.doing.length, 0);
   assert.equal(groups.needsYou[0].status, 'attention');
 });
+
+test('direct approval and settled tool steps stay in their reply through work projection changes', () => {
+  const directCard = { cardId: 'approval:direct', kind: 'approval', content: 'Write file',
+    refs: { approvalId: 'direct', toolCallId: 'write', turnId: 'main-turn' },
+    actions: [{ id: 'allow', channel: 'project-agent:decide-approval', payload: { approvalId: 'direct' } }] };
+  const workerCard = { ...directCard, cardId: 'approval:worker', content: 'Approve worker plan',
+    refs: { approvalId: 'worker', toolCallId: 'plan', turnId: 'worker-turn', sessionId: 'child' } };
+  const reply = (cards: readonly unknown[]) => normalizeBotMessage({ id: 'main-reply', kind: 'agent_reply',
+    turnId: 'main-turn', cards, directSteps: [
+      { toolCallId: 'read', tool: 'read_file', action: 'read_file', status: 'succeeded', target: 'notes.md' },
+      { toolCallId: 'write', tool: 'write_file', action: 'write_file', status: 'succeeded', target: 'notes.md' },
+    ] })!;
+  const work = [session('independent'), { ...session('child'), matterId: 'brief' }];
+  const active = list({ active: [matter('brief', 'in_progress')] });
+  const states = [
+    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:independent'] },
+    { matterList: null, index: indexBotWork(work, true), expected: ['session:child', 'session:independent'] },
+    { matterList: null, index: indexBotWork(work, false), expected: ['session:child'] },
+    { matterList: active, index: indexBotWork(work, true), expected: ['matter:brief', 'session:independent'] },
+  ];
+  for (const { matterList, index, expected } of states) {
+    for (const direct of [directCard, { ...directCard, resolvedState: 'resolved' },
+      { ...directCard, refs: { ...directCard.refs, approvalId: 'recovered' } }]) {
+      const message = reply([direct, workerCard]);
+      assert.equal(message.directSteps?.length, 2);
+      const cards = workPanelCards([message]);
+      assert.deepEqual(cards.map(card => card.id), ['worker']);
+      const grouped = workPanelGroups(matterList, index, cards);
+      assert.deepEqual(Object.values(grouped).flat().map(row => row.id).sort(), expected);
+    }
+  }
+  assert.deepEqual(workPanelGroups(null, indexBotWork([], true), workPanelCards([reply([directCard])])),
+    { needsYou: [], doing: [], closed: [] });
+  assert.equal(normalizeBotMessage({ id: 'text', kind: 'agent_reply', turnId: 'pure', content: 'Hello.' })?.directSteps, undefined);
+});

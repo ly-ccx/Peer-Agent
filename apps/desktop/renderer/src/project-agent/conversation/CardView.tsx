@@ -13,6 +13,7 @@ import { CompletionReview } from './CompletionReview';
 import { BotInputContext } from './BotInputContext';
 import { useQuestionDismissal } from './useQuestionDismissal';
 import { useCardPresence } from './useCardPresence';
+import { DirectApprovalReview } from './DirectApprovalReview';
 import { ApprovalReceipt } from './ApprovalReceipt';
 import type { BotWorkIndex } from '../state/botWorkState';
 
@@ -96,6 +97,7 @@ function CardItem({
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;
   const planApproval = card.kind === 'plan_approval';
+  const directApproval = card.kind === 'approval' && Boolean(card.refs?.toolCallId && card.approvalReview);
   const sessionId = card.refs?.sessionId;
   const session = planApproval && sessionId ? workIndex?.byId.get(sessionId) : undefined;
   const summary = planApproval ? card.content.trim() : '';
@@ -145,12 +147,13 @@ function CardItem({
   return (
     <section ref={dismissal.ref} aria-busy={busy} inert={question && resolved ? true : undefined} aria-hidden={question && resolved ? true : undefined}
       aria-label={planApproval ? [planLabel, planTitle].filter(Boolean).join(' · ') : undefined}
-      className={`bot-card${card.kind === 'agent_stopped' ? ' bot-stopped-reply' : ''}${card.kind === 'agent_unavailable' ? ' bot-unavailable-reply' : ''}${question ? ' bot-question' : ''}${planApproval ? ' bot-plan-approval' : ''}${resolved ? ' is-resolved' : ''}`} data-card-id={card.cardId}>
+      className={`bot-card${card.kind === 'agent_stopped' ? ' bot-stopped-reply' : ''}${card.kind === 'agent_unavailable' ? ' bot-unavailable-reply' : ''}${question ? ' bot-question' : ''}${planApproval ? ' bot-plan-approval' : ''}${resolved ? ' is-resolved' : ''}${directApproval ? ' bot-direct-approval' : ''}`} data-card-id={card.cardId} data-turn-id={directApproval ? card.refs?.turnId : undefined}>
       {planApproval ? (
         openWork ? <button type="button" className="bot-plan-approval-heading bot-plan-approval-link" onClick={openWork}
           title={i18n.t('projectAgent.chat.work.open')}>{planHeading}</button>
           : <div className="bot-plan-approval-heading">{planHeading}</div>
-      ) : card.completionReview ? <CompletionReview title={card.content} review={card.completionReview} i18n={i18n} /> : card.kind === 'agent_stopped' ? <>
+      ) : directApproval ? <DirectApprovalReview capability={card.refs?.capabilityId ?? ''} raw={card.approvalReview!} i18n={i18n} />
+        : card.completionReview ? <CompletionReview title={card.content} review={card.completionReview} i18n={i18n} /> : card.kind === 'agent_stopped' ? <>
         {card.content ? <div className="bot-reply-body"><MarkdownMessage content={card.content} /></div> : null}
         <p className="bot-live-status"><PeerIcon name="stop" size={13} />{i18n.t('projectAgent.chat.stopped')}</p>
       </> : failure ? <><p className="bot-reply-body" role={failure.recovering ? 'status' : undefined}>{i18n.t(failure.messageKey)}</p>
@@ -159,13 +162,13 @@ function CardItem({
         : card.kind === 'approval' && card.refs?.decisionReason === 'permission_policy_changed' ? <><p role="status">{i18n.t('projectAgent.access.changed')}</p><p>{card.content}</p></>
         : imageApproval ? <><p role="status">{i18n.t(imageNotice)}</p><p>{card.content}</p>{!resolved && card.refs?.deadlineAt ? <p className="bot-drawer-note">{i18n.t('projectAgent.chat.imageWaitLimit')}</p> : null}</>
         : <p>{card.kind === 'question' && card.cardId.startsWith('card:question:reply:') ? i18n.t('projectAgent.chat.chooseAnswer') : card.content}</p>}
-      {card.approvalReview ? <pre className="bot-card-approval-review" tabIndex={0}>{card.approvalReview}</pre> : null}
       {resolved && !question || !actions?.length ? null : (
         <div className={planApproval ? 'bot-card-actions bot-plan-approval-actions' : 'bot-card-actions'}>
           {actions.map((action, index) => (
             <button
               key={`${action.id}-${index}`}
               type="button"
+              data-action={directApproval ? action.id : undefined}
               data-primary={planApproval && action.id === 'approve' ? 'true' : undefined}
               disabled={!actionsReady || busy || waitingForFacts || resolved}
               onClick={() => {
@@ -186,7 +189,7 @@ function CardItem({
                 }).catch(() => setError(i18n.t('projectAgent.chat.actionFailed'))).finally(() => { sending.current = false; setBusy(false); });
               }}
             >
-              {planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : actionLabel(action, i18n)}
+              {planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : directApproval && action.id === 'allow' ? i18n.t('projectAgent.direct.allowOnce') : actionLabel(action, i18n)}
             </button>
           ))}
         </div>
