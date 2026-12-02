@@ -2,8 +2,8 @@ import { clientApi } from '../../clientApi';
 import { createBotDetailsReader } from './botModelState';
 import { botSwitchViewCache } from './botSwitchViewCache';
 
-// Opening a Bot starts a fresh read. A late-mounting consumer or the catalog
-// notification from markRead can reuse that just-settled projection.
+// A visit starts a fresh read. Consumers of that read can share its promise
+// or recently settled projection until a host change invalidates it.
 const load = createBotDetailsReader(async (workspaceId, valid) => {
   const slot = botSwitchViewCache.get(workspaceId);
   const request = slot?.begin('detail');

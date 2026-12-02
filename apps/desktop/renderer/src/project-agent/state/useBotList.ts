@@ -126,6 +126,7 @@ export function useBotList(active = true) {
   const refreshIds = useCallback(async (workspaceIds: readonly string[]) => {
     if (workspaceIds.length === 0) {
       await reload();
+      if (openedRef.current) await readBotDetails(openedRef.current);
       return;
     }
     const updates = [];
@@ -149,8 +150,16 @@ export function useBotList(active = true) {
     }, { delayMs: 80, active: activeRef.current });
     refreshRef.current = refresh;
     const onChange = (event: { workspaceIds?: readonly string[] }) => {
-      if (!event?.workspaceIds?.length) all = true;
-      else event.workspaceIds.forEach(id => pending.add(id));
+      const ids = event?.workspaceIds ?? [];
+      if (ids.length) {
+        for (const workspaceId of ids) {
+          readBotDetails.invalidate(workspaceId);
+          pending.add(workspaceId);
+        }
+      } else {
+        for (const slot of botSwitchViewCache.retained()) readBotDetails.invalidate(slot.workspaceId);
+        all = true;
+      }
       void refresh.request();
     };
     const offChanged = clientApi.onProjectAgentChanged(event => {
