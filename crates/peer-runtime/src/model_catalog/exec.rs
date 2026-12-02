@@ -703,6 +703,153 @@ mod tests {
     }
 
     #[test]
+    fn worker_resolution_prefers_synced_efforts_and_loads_the_frozen_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm-providers.json");
+        let mut providers = json!({
+            "version": 2,
+            "channels": [{
+                "id": "glm-cn",
+                "channelId": "glm-coding-plan-cn",
+                "providerType": "anthropic",
+                "apiKeyConfigured": true,
+                "reasoningEffortValues": ["max"]
+            }],
+            "models": [{
+                "id": "glm-5-4",
+                "groupId": "glm-cn",
+                "model": "glm-5.4",
+                "reasoningEffortLevels": ["off", "low", "default", "high", "xhigh"],
+                "reasoningDefaultEffort": "default"
+            }]
+        });
+        let policy = |effort: Option<&str>| {
+            json!({
+                "overrides": {
+                    "session_worker": {
+                        "mode": "fixed",
+                        "modelProviderId": "glm-5-4",
+                        "reasoningEffort": effort
+                    }
+                }
+            })
+        };
+        let select = |effort| {
+            resolve_role_model(
+                dir.path(),
+                "session_worker",
+                Some(&policy(effort)),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let save = |providers: &Value| {
+            std::fs::write(&path, serde_json::to_vec(providers).unwrap()).unwrap();
+        };
+        save(&providers);
+        let old_worker = select(Some("max"));
+        assert_eq!(
+            old_worker.selection["reasoningEffort"].as_str(),
+            Some("default")
+        );
+        let old_plan = serde_json::to_string(&json!({
+            "delegationOrigin": {"modelSelection": {"worker": old_worker.selection}}
+        }))
+        .unwrap();
+
+        for values in [json!([]), json!([null, 42, "unsupported"])] {
+            providers["models"][0]["reasoningEffortValues"] = values;
+            save(&providers);
+            let worker = select(Some("max"));
+            assert_eq!(
+                worker.entry.supported_reasoning_efforts,
+                ["off", "low", "default", "high", "xhigh"]
+            );
+            assert_eq!(
+                worker.selection["reasoningEffort"].as_str(),
+                Some("default")
+            );
+        }
+
+        providers["models"][0]["reasoningEffortValues"] = json!(["low", "high", "max"]);
+        save(&providers);
+        let new_worker = select(Some("max"));
+        assert_eq!(new_worker.selection["modelProviderId"], "glm-5-4");
+        assert_eq!(
+            new_worker.selection["reasoningEffort"].as_str(),
+            Some("max")
+        );
+        assert_eq!(
+            new_worker.entry.supported_reasoning_efforts,
+            ["low", "high", "max"]
+        );
+
+        let old_plan: Value = serde_json::from_str(&old_plan).unwrap();
+        for (worker, effort, budget) in [
+            (&new_worker.selection, "max", 40960),
+            (
+                &old_plan["delegationOrigin"]["modelSelection"]["worker"],
+                "default",
+                10240,
+            ),
+        ] {
+            use crate::model::wire::{Wire, WireInput, encode_runtime};
+            let resolved = model_config::resolve_model(&providers, worker).unwrap();
+            assert_eq!(resolved.wire, Wire::Anthropic);
+            assert_eq!(resolved.generation.effort, effort);
+            let body = encode_runtime(
+                resolved.wire,
+                &WireInput {
+                    model: &resolved.model,
+                    system: "",
+                    stable_system: None,
+                    messages: &[],
+                    tools: None,
+                    options: &resolved.generation,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "enabled", "budget_tokens": budget})
+            );
+            assert!(body.get("output_config").is_none());
+        }
+
+        providers["models"][0]["reasoningEffortValues"] =
+            json!([" MAX ", "low", "max", "high", false, "unsupported"]);
+        save(&providers);
+        let worker = select(Some("max"));
+        assert_eq!(
+            worker.entry.supported_reasoning_efforts,
+            ["low", "high", "max"]
+        );
+        for effort in [None, Some("default"), Some("xhigh"), Some("unsupported")] {
+            assert_eq!(
+                select(effort).selection["reasoningEffort"].as_str(),
+                Some("high")
+            );
+        }
+
+        for alias in [" NONE ", "minimal"] {
+            providers["models"][0]["reasoningEffortValues"] = json!([alias, "low", "high", "max"]);
+            save(&providers);
+            let worker = select(Some("off"));
+            assert_eq!(
+                worker.entry.supported_reasoning_efforts,
+                ["off", "low", "high", "max"]
+            );
+            assert_eq!(worker.selection["reasoningEffort"].as_str(), Some("off"));
+            let desktop =
+                resolve_desktop_model(dir.path(), Some("glm-5-4"), Some("off"), false).unwrap();
+            assert_eq!(desktop.selection["reasoningEffort"].as_str(), Some("off"));
+        }
+    }
+
+    #[test]
     fn resolve_role_model_respects_settings_routing_and_project_policy_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let providers = json!({

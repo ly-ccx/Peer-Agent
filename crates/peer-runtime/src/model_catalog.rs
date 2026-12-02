@@ -69,14 +69,17 @@ fn rows(value: &Value) -> Result<Vec<Value>, ModelError> {
             && let Some(channel) = channels.get(id)
         {
             let mut row = channel.clone();
-            row.as_object_mut()
-                .ok_or(ModelError::new("model_config_invalid"))?
-                .extend(
-                    model
-                        .as_object()
-                        .ok_or(ModelError::new("model_config_invalid"))?
-                        .clone(),
-                );
+            let fields = row
+                .as_object_mut()
+                .ok_or(ModelError::new("model_config_invalid"))?;
+            // Old writers sometimes leaked model-level declarations onto channels.
+            fields.remove("reasoningEffortValues");
+            fields.extend(
+                model
+                    .as_object()
+                    .ok_or(ModelError::new("model_config_invalid"))?
+                    .clone(),
+            );
             if row["id"].is_null() {
                 row["id"] = json!(id);
             }
@@ -86,6 +89,25 @@ fn rows(value: &Value) -> Result<Vec<Value>, ModelError> {
     }
     Ok(rows)
 }
+
+fn declared_effort_levels(value: &Value) -> Option<Vec<String>> {
+    let declared = value.as_array()?;
+    let levels: Vec<_> = ["off", "low", "medium", "default", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| {
+            declared.iter().filter_map(Value::as_str).any(|value| {
+                let value = trim(value);
+                value.eq_ignore_ascii_case(level)
+                    || (*level == "off"
+                        && (value.eq_ignore_ascii_case("none")
+                            || value.eq_ignore_ascii_case("minimal")))
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    (!levels.is_empty()).then_some(levels)
+}
+
 pub(crate) fn project(value: &Value) -> Result<Vec<ModelCatalogEntry>, ModelError> {
     let mut out = vec![];
     for row in rows(value)? {
@@ -107,19 +129,9 @@ pub(crate) fn project(value: &Value) -> Result<Vec<ModelCatalogEntry>, ModelErro
         if row["enabled"] == false || !ready {
             continue;
         }
-        let all = ["off", "low", "medium", "default", "high", "xhigh", "max"];
-        let mut levels: Vec<String> = all
-            .into_iter()
-            .filter(|s| {
-                row["reasoningEffortLevels"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|v| v == s))
-            })
-            .map(str::to_owned)
-            .collect();
-        if levels.is_empty() {
-            levels = ["off", "low", "default", "high"].map(str::to_owned).into();
-        }
+        let levels = declared_effort_levels(&row["reasoningEffortValues"])
+            .or_else(|| declared_effort_levels(&row["reasoningEffortLevels"]))
+            .unwrap_or_else(|| ["off", "low", "default", "high"].map(str::to_owned).into());
         let preferred =
             text(&row, "reasoningDefaultEffort").filter(|s| levels.iter().any(|v| v == s));
         let effort = preferred

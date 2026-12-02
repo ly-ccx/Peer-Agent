@@ -1750,6 +1750,23 @@ test('getApiKeyRequestConfig leaves catalog config untouched for channels withou
   assert.equal(config.modelCatalog, undefined);
 }));
 
+test('synced reasoning levels expose off aliases and fall back for invalid declarations', async () => withStore(async ({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const created = store.addProvider({
+    provider: 'anthropic',
+    channelId: 'glm-coding-plan-cn',
+    name: 'GLM Coding Plan',
+    model: 'glm-5.4',
+    apiKey: 'key-test',
+    reasoningEffortValues: [' High ', 'none', 'minimal', 'low', 'max', 'max', 'unsupported'],
+  });
+  assert.deepEqual(created.reasoningEffortLevels, ['off', 'low', 'high', 'max']);
+  assert.deepEqual(created.reasoningEffortValues, [' High ', 'none', 'minimal', 'low', 'max', 'max', 'unsupported']);
+
+  const updated = store.updateProvider(created.id, { reasoningEffortValues: ['unsupported'] });
+  assert.deepEqual(updated.reasoningEffortLevels, ['off', 'low', 'default', 'high', 'xhigh']);
+}));
+
 test('reasoningEffortValues stays model-scoped across readAll/writeAll round trips', async () => withStore(async ({ configFile }) => {
   const store = createLlmConfigStore({ configFile });
   const created = store.addProvider({

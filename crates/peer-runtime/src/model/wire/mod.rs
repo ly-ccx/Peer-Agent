@@ -223,16 +223,21 @@ fn chat(input: &WireInput<'_>) -> Result<Value, ModelError> {
                 }
             }
             "qwen-enable" => {
+                const HIGH_THINKING_BUDGET: f64 = 16384.;
                 body["enable_thinking"] = true.into();
                 body["thinking_budget"] = token_json(numeric_effort(
                     o,
                     match o.effort.as_str() {
                         "low" => 1024.,
                         "high" => 8192.,
-                        "xhigh" => 16384.,
+                        "xhigh" | "max" => HIGH_THINKING_BUDGET,
                         _ => 4096.,
                     },
-                    4096.,
+                    if o.effort == "max" {
+                        HIGH_THINKING_BUDGET
+                    } else {
+                        4096.
+                    },
                 ));
             }
             _ => {}
@@ -244,6 +249,93 @@ fn chat(input: &WireInput<'_>) -> Result<Value, ModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_encoders_keep_max_at_each_wires_highest_thinking_level() {
+        let mut options = GenerationOptions {
+            effort: "max".into(),
+            supports_reasoning: true,
+            ..GenerationOptions::default()
+        };
+        for (wire, model, style, path, expected) in [
+            (
+                Wire::Chat,
+                "gpt-5.6",
+                "openai-effort",
+                "/reasoning_effort",
+                json!("max"),
+            ),
+            (
+                Wire::Responses,
+                "gpt-5.6",
+                "openai-effort",
+                "/reasoning/effort",
+                json!("max"),
+            ),
+            (
+                Wire::Anthropic,
+                "claude-opus",
+                "anthropic-adaptive-effort",
+                "/output_config/effort",
+                json!("max"),
+            ),
+            (
+                Wire::Anthropic,
+                "claude-opus",
+                "anthropic-output-effort",
+                "/output_config/effort",
+                json!("max"),
+            ),
+            (
+                Wire::Anthropic,
+                "deepseek",
+                "anthropic-enabled-output-effort",
+                "/output_config/effort",
+                json!("max"),
+            ),
+            (
+                Wire::Chat,
+                "qwen",
+                "qwen-enable",
+                "/thinking_budget",
+                json!(16384),
+            ),
+            (
+                Wire::Gemini,
+                "gemini-3-pro",
+                "gemini-thinking",
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                json!("high"),
+            ),
+            (
+                Wire::Gemini,
+                "gemini-4-pro",
+                "gemini-thinking",
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                json!("xhigh"),
+            ),
+        ] {
+            options.reasoning_param_style = Some(style.into());
+            let body = encode_runtime(
+                wire,
+                &WireInput {
+                    model,
+                    system: "",
+                    stable_system: None,
+                    messages: &[],
+                    tools: None,
+                    options: &options,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                body.pointer(path),
+                Some(&expected),
+                "{wire:?} {model} {style}"
+            );
+        }
+    }
+
     #[test]
     fn request_encoders_match_actual_ts_for_history_reasoning_cache_and_oauth() {
         let data: Value = serde_json::from_str(include_str!(
