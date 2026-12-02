@@ -50,13 +50,15 @@ pub(crate) fn read_stable_snapshot<T>(
 ) -> Result<T, StoreError> {
     // A writer to another conversation can replace the shared index mid-read.
     // Repeat the whole read and its identity checks before returning any facts.
-    for _ in 0..2 {
+    for millis in [1, 2, 4, 8] {
         match read() {
-            Err(StoreError::VersionChanged) => {}
+            Err(StoreError::VersionChanged) => {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }
             result => return result,
         }
     }
-    read()
+    read().map_err(|error| error.log_storage_error("conversation", "read"))
 }
 
 fn rows(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Vec<Value>, StoreError> {

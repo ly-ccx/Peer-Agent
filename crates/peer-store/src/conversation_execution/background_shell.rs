@@ -3,7 +3,7 @@
 use super::*;
 use peer_protocol::{NativeProcessState, background_shell_process};
 
-fn startup_result<'a>(
+pub(super) fn startup_result<'a>(
     run: &ConversationExecution,
     history: &'a HistorySnapshot,
     pending: &ConversationPendingTool,
@@ -60,34 +60,18 @@ fn startup_result<'a>(
 pub(super) fn shall_allow_next_tool(
     run: &ConversationExecution,
     history: &HistorySnapshot,
-    evidence: &crate::EvidenceIndexStore,
-    cancel: Option<&AtomicBool>,
-) -> Result<bool, StoreError> {
-    if run.pending_tools.is_empty() {
-        return Ok(true);
-    }
-    let Some(results) = run
-        .pending_tools
-        .iter()
-        .map(|pending| startup_result(run, history, pending))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(false);
-    };
-    let references = run
-        .pending_tools
-        .iter()
-        .map(|pending| format!("tool-result://{}", pending.tool_call_id))
-        .collect::<Vec<_>>();
-    let rows = evidence.find(&references, cancel)?;
-    Ok(results.iter().all(|result| {
-        rows.iter().any(|row| {
-            row["conversationId"] == run.identity.conversation_id
-                && row["streamId"] == run.identity.stream_id
-                && row["toolCallId"] == result["toolCallId"]
-                && row["capabilityId"] == result["capabilityId"]
-                && row["createdAt"] == result["completedAt"]
-                && row["artifactRefs"] == result["evidence"]["artifactRefs"]
+    rows: &[Value],
+) -> bool {
+    run.pending_tools.iter().all(|pending| {
+        startup_result(run, history, pending).is_some_and(|result| {
+            rows.iter().any(|row| {
+                row["conversationId"] == run.identity.conversation_id
+                    && row["streamId"] == run.identity.stream_id
+                    && row["toolCallId"] == result["toolCallId"]
+                    && row["capabilityId"] == result["capabilityId"]
+                    && row["createdAt"] == result["completedAt"]
+                    && row["artifactRefs"] == result["evidence"]["artifactRefs"]
+            })
         })
-    }))
+    })
 }

@@ -152,7 +152,7 @@ fn lock_matches(lock: &Path, id: &DirectoryIdentity, nonce: Option<&str>) -> boo
         && path_has_identity(lock, id)
 }
 
-fn windows_lock_conflict(error: &io::Error) -> bool {
+pub(crate) fn windows_lock_conflict(error: &io::Error) -> bool {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
@@ -490,13 +490,13 @@ impl DirectoryLock {
                     thread::sleep(LOCK_RETRY_DELAY.min(timeout.saturating_sub(began.elapsed())));
                 }
                 Err(error)
-                    if recoverable.is_some()
-                        && windows_lock_conflict(&error)
-                        && mkdir_retries < WINDOWS_MKDIR_RETRIES =>
+                    if windows_lock_conflict(&error)
+                        && mkdir_retries < WINDOWS_MKDIR_RETRIES
+                        && (recoverable.is_some() || began.elapsed() < timeout) =>
                 {
-                    // A retired name can still be delete-pending after successful
-                    // recovery. Bound this even when the caller allows a long wait:
-                    // mkdir reports the same error for a real permission failure.
+                    // The previous holder's Windows identity handle can keep
+                    // a retired lock name delete-pending briefly. Bound retries
+                    // since a real permission failure can report the same error.
                     mkdir_retries += 1;
                     thread::sleep(LOCK_RETRY_DELAY);
                 }

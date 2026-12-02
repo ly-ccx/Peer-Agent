@@ -331,3 +331,32 @@ fn refs_for_plan_and_conversations_matches_list_queries_and_refreshes_on_append(
     assert!(refreshed.contains("tool-result://call-3"));
     assert!(refreshed.contains("evidence://three"));
 }
+
+#[test]
+fn a_host_criterion_can_be_checked_again_under_the_same_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let index = EvidenceIndexStore::new(root.path());
+    let (grant, mut result) = facts();
+    result["evidence"]["artifactRefs"] = json!([]);
+    result["evidence"]["refs"] = json!([]);
+    result["outputPreview"] = json!({"criterionId": "call", "passed": true});
+    let save = |result: &Value| {
+        index.register(
+            &HostToolEvidence {
+                stream_id: Some("host-verifier"),
+                tool_name: "host_verify_criterion",
+                capability_id: "local.verify.criterion",
+                ..report(&grant, result)
+            },
+            None,
+        )
+    };
+    let first = save(&result).unwrap();
+    result["completedAt"] = json!("2026-11-14T04:01:00.000Z");
+    let second = save(&result).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(
+        index.find(&["tool-result://call".into()], None).unwrap(),
+        first
+    );
+}

@@ -160,6 +160,15 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    pub(crate) fn log_storage_error(self, store: &str, phase: &str) -> Self {
+        if matches!(self, Self::VersionChanged | Self::ReadFailed) {
+            // The host transport preserves the stable code. Keep the local
+            // diagnostic free of paths, identifiers, and record contents.
+            eprintln!("{} store={store} phase={phase}", self.code());
+        }
+        self
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::ExecutionInvalid => "conversation_execution_invalid",

@@ -14,7 +14,7 @@ pub(crate) struct FileIdentity {
     pub changed_ns: i128,
 }
 
-fn from_metadata(meta: &Metadata) -> FileIdentity {
+pub(crate) fn from_metadata(meta: &Metadata) -> FileIdentity {
     let (dev, ino) = crate::platform::metadata_dev_ino(meta);
     let (modified_ns, changed_ns) = crate::platform::metadata_times_ns(meta);
     FileIdentity {
