@@ -1,4 +1,4 @@
-import { assertWorkPanelGeometry, workPanelSessionEntry, openTaskInspector, readWorkPanelGeometry, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
+import { assertWorkPanelGeometry, closeCompactWorkPanel, workPanelSessionEntry, openTaskInspector, readWorkPanelGeometry, taskEntry, waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -124,6 +124,9 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await endedComposer.fill('');
   await page.getByRole('button', { name: '取消引用', exact: true }).click();
   await open('history');
+  // Establish that the panel has the authorized session before failing its refresh.
+  await workPanelSessionEntry(page, task);
+  await closeCompactWorkPanel(page);
   change('failed', true);
   await until(() => detail.getAttribute('data-status'), value => value === 'unavailable');
   assert.match(await detail.locator('.bot-tb-status-text').innerText(), /状态暂不可用/);
