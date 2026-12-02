@@ -131,6 +131,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   await until(() => detail.getAttribute('data-status'), value => value === 'unavailable');
   assert.match(await detail.locator('.bot-tb-status-text').innerText(), /状态暂不可用/);
   change('waiting_user'); await until(() => detail.getAttribute('data-status'), value => value === 'waiting_user');
+  await openTaskInspector(page);
   await until(() => taskInstructions.textContent(), text => text.includes(instructions));
   await scope.focus(); await page.keyboard.press('Enter');
   assert.equal(await scope.getAttribute('aria-selected'), 'true');
