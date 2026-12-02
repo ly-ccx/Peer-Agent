@@ -329,7 +329,7 @@ async fn quoted_user_message_includes_only_anchored_work_and_verified_successors
         .unwrap();
     let wrong = unrelated.session_id;
     let right = successor.session_id;
-    let mut allowed = vec![original.session_id, right.clone()];
+    let mut allowed = [original.session_id, right.clone()];
     allowed.sort();
     let expected_quote = anchor.clone();
     fixture
