@@ -92,6 +92,7 @@ export function createProjectAgentApplicationService({
   syncReboundWorkspace = null,
   rememberWorkspace = null,
   createManaged = null,
+  readManagedRoot = () => null,
   moveToTrash = null,
   removeWorkspace = null,
   chooseAvatar = null,
@@ -295,35 +296,23 @@ export function createProjectAgentApplicationService({
       return { ok: true, workspaceId: bound.id, profile: bot.profile, familiarize };
     }
     if (payload?.kind === 'managed') {
+      if (rustBotHostActive()) {
+        const res = await classicCoreBridge.projectBotCreate({
+          kind: 'managed',
+          name: payload.name,
+          managedRoot: readManagedRoot(),
+          startFamiliarize: true,
+        });
+        if (!res?.ok) return res;
+        rememberWorkspace?.({ workspaceId: res.workspaceId, path: res.path, name: res.profile?.displayName });
+        queueChanged(res.workspaceId);
+        return res;
+      }
       if (typeof createManaged !== 'function') return { ok: false, code: 'MANAGED_UNAVAILABLE' };
       const created = createManaged(payload.name);
       if (!created?.ok) return created;
       const workspaceId = created.workspace?.workspaceId;
-      if (typeof rememberWorkspace === 'function') {
-        rememberWorkspace({
-          workspaceId,
-          path: created.path,
-          name: created.name,
-        });
-      }
-      if (rustBotHostActive()) {
-        const res = await classicCoreBridge.projectBotCreate({
-          workspaceId,
-          workspacePath: created.path,
-          name: created.name,
-          managed: true,
-          startFamiliarize: true,
-        });
-        if (!res?.ok) return res;
-        queueChanged(res.workspaceId || workspaceId);
-        return {
-          ok: true,
-          workspaceId: res.workspaceId || workspaceId,
-          path: created.path,
-          profile: res.profile,
-          familiarize: res.familiarize ?? null,
-        };
-      }
+      rememberWorkspace?.({ workspaceId, path: created.path, name: created.name });
       const bot = lifecycle.ensureBot(workspaceId, { managed: true });
       if (!bot?.ok) return bot;
       const familiarize = await lifecycle.startFamiliarize?.(workspaceId) ?? null;
@@ -429,6 +418,9 @@ export function createProjectAgentApplicationService({
     if (!open()) return disabled();
     const workspaceId = typeof payload?.workspaceId === 'string' ? payload.workspaceId.trim() : '';
     if (!workspaceId) return { ok: false, code: 'INVALID_WORKSPACE' };
+    if (profileStore?.read?.(workspaceId)?.kind === 'global') {
+      return { ok: false, code: 'BUILTIN_GLOBAL_BOT_PROTECTED' };
+    }
     let targetPath = typeof payload?.workspacePath === 'string' ? payload.workspacePath.trim() : '';
     if (!targetPath) {
       if (typeof chooseFolder !== 'function') return { ok: false, code: 'FOLDER_PICKER_UNAVAILABLE' };
@@ -473,6 +465,8 @@ export function createProjectAgentApplicationService({
     const moved = relinkWorkspace(workspaceId, targetPath);
     if (!moved?.ok || !moved.entry?.path) {
       const reason = moved?.reason;
+      if (reason === 'protected-path') return { ok: false, code: 'PROTECTED_PATH' };
+      if (reason === 'global-bot-protected') return { ok: false, code: 'BUILTIN_GLOBAL_BOT_PROTECTED' };
       const code = reason === 'taken'
         ? 'PATH_TAKEN'
         : reason === 'not-found'
@@ -1605,7 +1599,15 @@ export function createProjectAgentApplicationService({
     return recoveryControl?.execute(payload) ?? { ok: false, code: 'RECOVERY_UNAVAILABLE' };
   }
 
+  function globalBotRpc(method, payload) {
+    if (!classicCoreBridge?.isAvailable?.()) return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
+    return classicCoreBridge[method](payload);
+  }
+
   return {
+    ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),
+    globalPreferencesGet: () => globalBotRpc('projectBotGlobalPreferencesGet'),
+    globalPreferencesUpdate: payload => globalBotRpc('projectBotGlobalPreferencesUpdate', payload),
     diagnostics: (...args) => typeof diagnostics === 'function' ? diagnostics(...args) : { ok: false, code: 'DIAGNOSTICS_UNAVAILABLE' },
     takeoverHost,
     controlRecovery,

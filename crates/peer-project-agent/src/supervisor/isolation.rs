@@ -55,7 +55,7 @@ impl SessionSupervisor {
                     .as_str()
                     .unwrap_or_default();
                 self.workspace_binding_current(scope, workspace)
-                    && worktree::verify_target(workspace, binding)
+                    && worktree::verify_target(&self.data_home, workspace, binding)
             });
         let target_required = binding["repoKey"].is_string()
             || (binding["requestedIsolation"] == "auto"
@@ -194,7 +194,7 @@ impl SessionSupervisor {
         let reuse_only = plan["delegationOrigin"]["workerConversationId"].is_string();
         let authorized = self.workspace_binding_current(workspace, &path);
         let binding = &mut plan["deliveryBinding"];
-        if authorized && worktree::verify_target(&path, binding) {
+        if authorized && worktree::verify_target(&self.data_home, &path, binding) {
             self.worktrees.prepare_bound(&id, binding, reuse_only);
             if binding["isolationDiagnostic"]["reasonCode"] == "execution_resource_waiting" {
                 return Ok(());
@@ -320,7 +320,7 @@ impl SessionSupervisor {
         if plan["deliveryBinding"]["taskBranch"].is_string() {
             let reuse_only = plan["delegationOrigin"]["workerConversationId"].is_string();
             let binding = &mut plan["deliveryBinding"];
-            if worktree::verify_target(workspace, binding) {
+            if worktree::verify_target(&self.data_home, workspace, binding) {
                 self.worktrees.prepare_bound(&plan_id, binding, reuse_only);
             } else {
                 worktree::block_binding(binding, "verify", "target_not_authorized");

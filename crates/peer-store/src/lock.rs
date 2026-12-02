@@ -404,9 +404,9 @@ impl DirectoryLock {
         Self::acquire_inner(file, timeout, cancelled, None)
     }
 
-    /// Only the model configuration store uses this mode. Its single-file
-    /// publication uses atomic replacement and CAS after checking ownership.
-    pub(crate) fn acquire_recoverable(
+    /// Recover a lock only when its local owner is proven dead. Callers must
+    /// check ownership before each atomic publication and recover partial writes.
+    pub fn acquire_recoverable(
         file: &Path,
         timeout: Duration,
         cancelled: Option<&AtomicBool>,

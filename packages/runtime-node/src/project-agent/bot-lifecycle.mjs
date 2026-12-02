@@ -144,6 +144,7 @@ export function createBotLifecycle({
     if (!loaded.ok) return loaded;
     const profile = loaded.profile;
     if (pending.has(workspaceId)) return pending.get(workspaceId);
+    if (profile.kind === 'global') return { ok: true, kind: 'skipped', reused: true, profile };
     if (profile.familiarize?.plan && (profile.familiarize.kind === 'blank' || profile.familiarize.dispatched === true)) {
       return { ok: true, profile, plan: profile.familiarize.plan, reused: true };
     }
@@ -236,7 +237,7 @@ export function createBotLifecycle({
     const loaded = activeProfile(workspaceId);
     if (!loaded.ok) return loaded;
     const profile = loaded.profile;
-    if (profile.familiarize?.kind !== 'blank') return fail('NOT_BLANK');
+    if (profile.kind === 'global' || profile.familiarize?.kind !== 'blank') return fail('NOT_BLANK');
     if (profile.readmeOffer?.offered === true) {
       return {
         ok: true,
@@ -287,7 +288,7 @@ export function createBotLifecycle({
     const loaded = activeProfile(workspaceId);
     if (!loaded.ok) return loaded;
     const profile = loaded.profile;
-    if (profile.readmeOffer?.offered !== true) return fail('OFFER_MISSING');
+    if (profile.kind === 'global' || profile.readmeOffer?.offered !== true) return fail('OFFER_MISSING');
     if (profile.readmeOffer.accepted === true) return { ok: true, profile, reused: true };
     if (pending.has(workspaceId)) return pending.get(workspaceId);
     if (typeof spawn !== 'function') return fail('SPAWN_UNAVAILABLE');
@@ -308,6 +309,7 @@ export function createBotLifecycle({
     if (!isBotWorkspaceId(workspaceId)) return fail('INVALID_WORKSPACE');
     let profile = profiles.read(workspaceId);
     if (!profile) return fail('NOT_FOUND');
+    if (profile.kind === 'global') return fail('BUILTIN_GLOBAL_BOT_PROTECTED');
     if (profile.status === 'archived' && !profile.deletionCleanup) return { ok: true, profile, reused: true };
     if (profile.managed === true && options.confirmManaged !== true) return fail('CONFIRM_REQUIRED');
     const folder = profile.deletionCleanup?.folder || workspacePath(workspaceId);

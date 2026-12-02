@@ -57,6 +57,7 @@ pub struct TurnExecutionState {
     pub worker_model_selection: Value,
     pub reply_committed_id: Option<String>,
     pub post_reply_rejected: bool,
+    pub(crate) cross_project_observation: bool,
     pub work_id: String,
     pub waiting_session_ids: Vec<String>,
     pub spawned_session_ids: Vec<String>,
@@ -1634,6 +1635,10 @@ pub(crate) fn commit_composed_reply(
     let at = crate::now_iso();
     let mut msg = composed.message;
     msg["createdAt"] = json!(at);
+    if state.cross_project_observation {
+        msg["meta"]["crossProjectObservation"] = json!(true);
+        msg["memorySourceAdmission"] = json!("blocked");
+    }
     if fallback {
         msg["meta"]["fallback"] = json!(true);
     }
@@ -1719,7 +1724,8 @@ fn execute_search_conversation(
     let mut row_by_id: std::collections::HashMap<String, (&str, Value)> =
         std::collections::HashMap::new();
     for m in messages.iter().rev() {
-        if m["meta"]["compaction"].is_object()
+        if m["meta"]["crossProjectObservation"] == true
+            || m["meta"]["compaction"].is_object()
             || matches!(m["kind"].as_str(), Some("compaction" | "agent_turn"))
         {
             continue;

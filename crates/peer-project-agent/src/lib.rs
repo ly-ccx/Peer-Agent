@@ -22,6 +22,8 @@ pub mod digest;
 mod direct_steps;
 pub mod directory;
 pub mod drafts;
+mod global_bot;
+mod global_preferences;
 pub mod host;
 pub mod inbox;
 pub mod inherited_background;
@@ -29,6 +31,7 @@ pub mod input_delivery;
 pub mod input_queue;
 pub mod interactive_provider;
 pub mod interactive_results;
+mod managed_bot;
 pub mod matter;
 pub mod memory;
 pub mod objectives;
@@ -103,6 +106,11 @@ pub use drafts::{
     DraftWriteRequest, HydratedDraftBody, HydratedDraftEnvelope, HydratedDraftSnapshot,
     InputDraftStore,
 };
+pub use global_bot::{BUILTIN_GLOBAL_BOT_PROTECTED, GlobalBotBootstrap};
+pub use global_preferences::{
+    GlobalBotPreferences, GlobalBotPreferencesPatch, global_bot_preferences,
+    update_global_bot_preferences,
+};
 pub use host::{
     FAMILIARIZE_READ_CAPABILITIES, FamiliarizeKind, ForegroundTickReport, HostTickReport,
     InputsConsumedListener, LeaseStatus, MaintenanceReport, NativeProjectHost,
@@ -131,7 +139,7 @@ pub use memory::{
     MaintenanceOutcome, MemoryCandidateRecord, MemoryConflictDecision, MemoryCurator,
     MemoryEpisode, MemoryFileAnchor, MemoryFilter, MemoryHit, MemoryIndex, MemoryItem,
     MemoryMaintenance, MemorySnapshot, MemoryStore, USER_INPUTS_PER_RUN, WriteCuratedMemoryRequest,
-    WriteMemoryRequest, capture_file_anchors, create_snapshot, curator_prompt,
+    WriteMemoryRequest, bot_memory_scope, capture_file_anchors, create_snapshot, curator_prompt,
     decide_memory_admission, fingerprint_material, is_effective_memory, is_task_end_event,
     memory_conflict_decision, memory_secret_reason, parse_curator_output, read_file_anchor,
     read_snapshots, validate_curator_candidate,
@@ -153,7 +161,7 @@ pub use obligation::{
 pub use profile::{
     AvatarPartsPatch, BOT_AVATAR_COLORS, BOT_AVATAR_HEADS, BOT_AVATAR_NECKS, BOT_AVATAR_SHAPES,
     BOT_COMMUNICATION_STYLES, BOT_PROFILE_COMMUNICATION_STYLES, BotAvatar, BotCapabilityPolicy,
-    BotProfile, BotProfileStore, CreateBotProfile, clean_display_name, generate_avatar,
+    BotKind, BotProfile, BotProfileStore, CreateBotProfile, clean_display_name, generate_avatar,
 };
 pub use provider::{ProjectCapabilityProvider, TurnExecutionState};
 pub use quiet_reply::{
@@ -362,6 +370,14 @@ pub(crate) fn fnv1a_utf16(text: &str) -> u32 {
 
 /// Atomic file write in target directory with fsync before rename.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
+    atomic_write_guarded(path, bytes, || Ok(()))
+}
+
+pub(crate) fn atomic_write_guarded(
+    path: &Path,
+    bytes: &[u8],
+    before_publish: impl FnOnce() -> Result<(), ProjectError>,
+) -> Result<(), ProjectError> {
     let dir = path
         .parent()
         .ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
@@ -374,6 +390,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), ProjectError
     temp.as_file()
         .sync_all()
         .map_err(|e| ProjectError::new("IO_ERROR", format!("sync {}: {e}", path.display())))?;
+    before_publish()?;
     temp.persist(path)
         .map_err(|e| ProjectError::new("IO_ERROR", format!("rename {}: {e}", path.display())))?;
     if let Ok(d) = fs::File::open(dir) {

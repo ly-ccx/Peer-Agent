@@ -291,6 +291,24 @@ pub struct MemoryFilter<'a> {
     pub status: Option<&'a str>,
 }
 
+pub(crate) fn is_global_bot(home: &Path, workspace: &str) -> bool {
+    crate::BotProfileStore::new(home)
+        .read(workspace)
+        .is_some_and(|profile| profile.is_global())
+}
+
+pub fn bot_memory_scope(
+    home: &Path,
+    workspace: &str,
+) -> Result<peer_protocol::memory::MemoryScopeKey, ProjectError> {
+    use peer_protocol::memory::MemoryScopeKey;
+    if is_global_bot(home, workspace) {
+        Ok(MemoryScopeKey::global())
+    } else {
+        MemoryScopeKey::project(workspace).map_err(|_| ProjectError::code("INVALID_WORKSPACE"))
+    }
+}
+
 pub struct MemoryStore {
     data_home: PathBuf,
 }
@@ -309,6 +327,9 @@ impl MemoryStore {
     pub fn project_file(&self, workspace_id: &str) -> Result<PathBuf, ProjectError> {
         if !is_valid_workspace_id(workspace_id) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
+        }
+        if is_global_bot(&self.data_home, workspace_id) {
+            return Err(ProjectError::code("GLOBAL_MEMORY_SCOPE_REQUIRED"));
         }
         Ok(self
             .data_home
@@ -399,9 +420,12 @@ impl MemoryStore {
             return Err(ProjectError::code("sensitive"));
         }
         let at = now_iso();
+        let global = req
+            .workspace_id
+            .is_some_and(|id| is_global_bot(&self.data_home, id));
         let candidate = MemoryItem {
             id: format!("mem-{}", uuid::Uuid::new_v4()),
-            scope: req.scope.to_owned(),
+            scope: if global { "user" } else { req.scope }.to_owned(),
             kind: req.kind.to_owned(),
             text: req.text.to_owned(),
             trust: req.trust.to_owned(),
@@ -412,7 +436,7 @@ impl MemoryStore {
             created_at: at.clone(),
             updated_at: at,
             last_used_at: None,
-            workspace_id: req.workspace_id.map(str::to_owned),
+            workspace_id: req.workspace_id.filter(|_| !global).map(str::to_owned),
             anchor_message_id: req.anchor_message_id.map(str::to_owned),
             forget_reason: None,
             expires_at: req.expires_at.map(str::to_owned),
@@ -526,9 +550,12 @@ impl MemoryStore {
             return Err(ProjectError::code("sensitive"));
         }
         let at = now_iso();
+        let global = req
+            .workspace_id
+            .is_some_and(|id| is_global_bot(&self.data_home, id));
         let candidate = MemoryItem {
             id: format!("mem-{}", uuid::Uuid::new_v4()),
-            scope: req.scope.to_owned(),
+            scope: if global { "user" } else { req.scope }.to_owned(),
             kind: req.kind.to_owned(),
             text: req.text.to_owned(),
             trust: req.trust.to_owned(),
@@ -539,7 +566,7 @@ impl MemoryStore {
             created_at: at.clone(),
             updated_at: at.clone(),
             last_used_at: None,
-            workspace_id: req.workspace_id.map(str::to_owned),
+            workspace_id: req.workspace_id.filter(|_| !global).map(str::to_owned),
             anchor_message_id: req.anchor_message_id.map(str::to_owned),
             forget_reason: None,
             expires_at: req.expires_at.map(str::to_owned),
@@ -584,23 +611,7 @@ impl MemoryStore {
         maintenance_reason: &str,
     ) -> Result<MemoryItem, ProjectError> {
         let _writer = migration::legacy_write_guard(&self.data_home)?;
-        let project_path = self.project_file(workspace_id)?;
-        let user_path = self.user_file();
-        let (file, mut current) = if let Some(item) = self
-            .fold_file(&project_path)
-            .into_iter()
-            .find(|item| item.id == id)
-        {
-            (project_path, item)
-        } else if let Some(item) = self
-            .fold_file(&user_path)
-            .into_iter()
-            .find(|item| item.id == id)
-        {
-            (user_path, item)
-        } else {
-            return Err(ProjectError::code("NOT_FOUND"));
-        };
+        let (file, mut current) = self.find_visible(workspace_id, id)?;
 
         if let Some(st) = status {
             if !valid_status(st) {
@@ -640,6 +651,9 @@ impl MemoryStore {
         let _writer = migration::legacy_write_guard(&self.data_home)?;
         let file = match scope {
             "user" => self.user_file(),
+            "project" if workspace_id.is_some_and(|id| is_global_bot(&self.data_home, id)) => {
+                self.user_file()
+            }
             "project" => self.project_file(workspace_id.unwrap_or(""))?,
             _ => return Err(ProjectError::code("INVALID_SCOPE")),
         };
@@ -667,8 +681,12 @@ impl MemoryStore {
 
     pub fn list(&self, filter: &MemoryFilter<'_>) -> Vec<MemoryItem> {
         let mut items = Vec::new();
-        let include_user = filter.scope.is_none() || filter.scope == Some("user");
-        let include_project = filter.scope.is_none() || filter.scope == Some("project");
+        let global = filter
+            .workspace_id
+            .is_some_and(|id| is_global_bot(&self.data_home, id));
+        let include_user = global || filter.scope.is_none() || filter.scope == Some("user");
+        let include_project =
+            !global && (filter.scope.is_none() || filter.scope == Some("project"));
         if include_user {
             items.extend(self.fold_file(&self.user_file()));
         }

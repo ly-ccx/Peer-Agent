@@ -931,7 +931,9 @@ impl BotDirectory {
     }
 
     fn profile_snapshot(&self, workspace_id: &str) -> Result<ProfileSnapshot, ProjectError> {
-        if !is_valid_workspace_id(workspace_id) {
+        if !is_valid_workspace_id(workspace_id)
+            || crate::global_bot::bootstrap_incomplete(&self.data_home, workspace_id)
+        {
             return Err(ProjectError::code("NOT_FOUND"));
         }
         let path = self.profiles.profile_file(workspace_id);
@@ -1258,14 +1260,15 @@ impl BotDirectory {
     ) -> Result<InteractionPage, ProjectError> {
         use peer_store::InteractionChange;
         let profile = &snapshot.profile;
-        let familiarize_offer =
-            (before.is_none() && profile.familiarize.is_none()).then(default_familiarize_offer);
+        let familiarize_offer = (before.is_none()
+            && (!profile.is_global() && profile.familiarize.is_none()))
+        .then(default_familiarize_offer);
         let cap = limit.clamp(1, 200);
         let query = json!([
             cap,
             before,
             opts.presentation_only,
-            profile.familiarize.is_none(),
+            (!profile.is_global() && profile.familiarize.is_none()),
             opts.accept_fragments,
         ])
         .to_string();
@@ -1995,7 +1998,7 @@ impl BotDirectory {
         if let Some(map) = out.as_object_mut() {
             if opts.process_for.is_some() {
                 map.insert("processMessageId".into(), json!(process_message_id));
-            } else if before.is_none() && profile.familiarize.is_none() {
+            } else if before.is_none() && (!profile.is_global() && profile.familiarize.is_none()) {
                 map.insert(
                     "familiarizeOffer".into(),
                     json!(default_familiarize_offer()),
@@ -2025,7 +2028,9 @@ impl BotDirectory {
             let Some(profile) = self.profiles.read(&workspace_id) else {
                 continue;
             };
-            if !profile.is_active() {
+            if !profile.is_active()
+                || crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace_id)
+            {
                 continue;
             }
             let messages = self.summary_messages(&profile, &reader);

@@ -262,14 +262,13 @@ pub fn handle_memory_governance_status(
     params: Value,
 ) -> Result<Value, RpcError> {
     use peer_project_agent::memory::migration::open_memory_governance;
-    use peer_protocol::memory::MemoryScopeKey;
 
     let workspace = params["workspaceId"].as_str().unwrap_or("");
     let policy = ctx.project_host.host().memory_policy(workspace);
     if policy.policy_epoch == 0 || policy.root_status.status != "legacy_memory_writer_fenced" {
         return Ok(json!({ "ok": true, "policy": policy }));
     }
-    let Ok(scope) = MemoryScopeKey::project(workspace) else {
+    let Ok(scope) = peer_project_agent::bot_memory_scope(&ctx.config.data_home, workspace) else {
         return Ok(json!({ "ok": false, "code": "invalid_memory_scope", "policy": policy }));
     };
     let epoch = open_memory_governance(&ctx.config.data_home).and_then(|store| {

@@ -58,6 +58,7 @@ pub const RESPONSIBILITY_QUESTION: &str = "这个机器人主要负责什么";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamiliarizeKind {
+    Skipped,
     Blank,
     Research { session_id: Option<String> },
 }
@@ -462,10 +463,13 @@ impl NativeProjectHost {
         let path_str = workspace_path
             .to_str()
             .ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
-        let entry = self.registry.register(path_str, None)?;
-        if let Some(existing) = self.profiles.read(&entry.workspace_id)
-            && existing.is_active()
-        {
+        self.registry.check_project_path(workspace_path)?;
+        let lock = self.registry.lock()?;
+        let entry = self.registry.register_locked(&lock, path_str, None, None)?;
+        if let Some(existing) = self.profiles.read_strict(&entry.workspace_id)? {
+            if !existing.is_active() {
+                return Err(ProjectError::code("ARCHIVED"));
+            }
             return Ok((entry, existing));
         }
         let default_name = workspace_path
@@ -2181,6 +2185,13 @@ impl NativeProjectHost {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
 
+        if profile.is_global() {
+            return Ok(StartFamiliarizeResult {
+                kind: FamiliarizeKind::Skipped,
+                reused: true,
+            });
+        }
+
         if let Some(existing) = profile.familiarize.as_ref()
             && existing["plan"].is_object()
             && (existing["kind"] == "blank" || existing["dispatched"] == true)
@@ -3244,10 +3255,22 @@ impl NativeProjectHost {
         managed: bool,
         display_name: Option<&str>,
     ) -> Result<(BotProfile, bool), ProjectError> {
+        let _lock = self.registry.lock()?;
         let entry = self
             .registry
             .get(workspace_id)?
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.registry.check_project_path(Path::new(&entry.path))?;
+        self.ensure_registered_bot(&entry, managed, display_name)
+    }
+
+    pub(crate) fn ensure_registered_bot(
+        &self,
+        entry: &ProjectRegistryEntry,
+        managed: bool,
+        display_name: Option<&str>,
+    ) -> Result<(BotProfile, bool), ProjectError> {
+        let workspace_id = &entry.workspace_id;
         if let Some(existing) = self.profiles.read(workspace_id) {
             if !existing.is_active() {
                 return Err(ProjectError::code("ARCHIVED"));
@@ -3302,6 +3325,9 @@ impl NativeProjectHost {
             .read(workspace_id)
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        if profile.is_global() {
+            return Ok(json!({ "ok": false, "code": "OFFER_MISSING" }));
+        }
         let Some(offer) = profile.readme_offer.as_ref() else {
             return Ok(json!({ "ok": false, "code": "OFFER_MISSING" }));
         };
@@ -3421,6 +3447,11 @@ impl NativeProjectHost {
         let Some(mut profile) = self.profiles.read(workspace_id) else {
             return Ok(json!({ "ok": false, "code": "NOT_FOUND" }));
         };
+        if profile.is_global()
+            || crate::global_bot::bootstrap_incomplete(&self.data_home, workspace_id)
+        {
+            return Ok(json!({ "ok": false, "code": crate::BUILTIN_GLOBAL_BOT_PROTECTED }));
+        }
         if profile.status == "archived" && profile.deletion_cleanup.is_none() {
             return Ok(json!({ "ok": true, "profile": profile, "reused": true }));
         }
@@ -3478,6 +3509,11 @@ impl NativeProjectHost {
         let Some(mut profile) = self.profiles.read(workspace_id) else {
             return Ok(json!({ "ok": false, "code": "NOT_FOUND" }));
         };
+        if profile.is_global()
+            || crate::global_bot::bootstrap_incomplete(&self.data_home, workspace_id)
+        {
+            return Ok(json!({ "ok": false, "code": crate::BUILTIN_GLOBAL_BOT_PROTECTED }));
+        }
         let folder = profile
             .deletion_cleanup
             .as_ref()
@@ -4366,7 +4402,7 @@ mod tests {
         assert!(!first.reused);
         let session_id = match first.kind {
             FamiliarizeKind::Research { session_id } => session_id.expect("session_id"),
-            FamiliarizeKind::Blank => panic!("expected research plan for non-empty repo"),
+            _ => panic!("expected research plan for non-empty repo"),
         };
 
         let sessions = host.supervisor().list_sessions(&entry.workspace_id);

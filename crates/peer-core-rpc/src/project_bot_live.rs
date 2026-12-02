@@ -233,6 +233,55 @@ pub fn handle_host_status(ctx: &ServerContext, params: Value) -> Result<Value, R
     Ok(ctx.project_host.status(ws))
 }
 
+pub fn handle_ensure_global(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    if !params.is_null() && !params.as_object().is_some_and(|params| params.is_empty()) {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
+    match ctx.project_host.host().ensure_global_bot() {
+        Ok(result) => {
+            ctx.project_host
+                .emit_changed(vec![result.workspace_id.clone()]);
+            Ok(
+                json!({ "ok": true, "workspaceId": result.workspace_id, "profile": result.profile, "created": result.created }),
+            )
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+pub fn handle_global_preferences(ctx: &ServerContext) -> Result<Value, RpcError> {
+    let home = ctx.project_host.host().data_home();
+    match peer_project_agent::global_bot_preferences(home) {
+        Ok(pref) => Ok(
+            json!({ "ok": true, "visible": pref.visible, "pinned": pref.pinned, "revision": pref.revision }),
+        ),
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
+pub async fn handle_update_global_preferences(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let Ok(patch) = serde_json::from_value::<peer_project_agent::GlobalBotPreferencesPatch>(params)
+    else {
+        return Ok(ok_fail("INVALID_INPUT"));
+    };
+    let home = ctx.project_host.host().data_home();
+    match peer_project_agent::update_global_bot_preferences(home, patch) {
+        Ok(pref) => {
+            let _ = ctx
+                .peer
+                .notify("project.bot.globalPreferences.changed", json!(pref))
+                .await;
+            Ok(
+                json!({ "ok": true, "visible": pref.visible, "pinned": pref.pinned, "revision": pref.revision }),
+            )
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. project.bot.create
 // ---------------------------------------------------------------------------
@@ -247,7 +296,25 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let workspace_id = if let Some(ws) = params
+    let managed_creation = if params["kind"] == "managed" {
+        let Some(display_name) = display_name else {
+            return Ok(ok_fail("INVALID_NAME"));
+        };
+        let root = params["managedRoot"].as_str().map(Path::new);
+        match host.create_managed_bot(root, display_name) {
+            Ok(res) if res["ok"] == true => Some(res),
+            Ok(res) => return Ok(res),
+            Err(error) => return Ok(ok_fail(error.code)),
+        }
+    } else {
+        None
+    };
+    let workspace_id = if let Some(result) = &managed_creation {
+        result["workspaceId"]
+            .as_str()
+            .expect("created workspace")
+            .to_owned()
+    } else if let Some(ws) = params
         .get("workspaceId")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -285,9 +352,13 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         return Ok(ok_fail("INVALID_INPUT"));
     };
 
-    let (profile, _created) = match host.ensure_bot(&workspace_id, managed, display_name) {
-        Ok(res) => res,
-        Err(err) => return Ok(ok_fail(err.code)),
+    let profile = if let Some(result) = &managed_creation {
+        result["profile"].clone()
+    } else {
+        match host.ensure_bot(&workspace_id, managed, display_name) {
+            Ok((profile, _)) => json!(profile),
+            Err(err) => return Ok(ok_fail(err.code)),
+        }
     };
 
     if ctx.project_host.is_enabled() {
@@ -310,6 +381,9 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
                     promote_and_spawn_workers(ctx, &workspace_id);
                 }
                 match &fam.kind {
+                    FamiliarizeKind::Skipped => {
+                        Some(json!({ "ok": true, "kind": "skipped", "reused": true }))
+                    }
                     FamiliarizeKind::Blank => Some(json!({
                         "ok": true,
                         "kind": "blank",
@@ -334,12 +408,16 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         ctx.project_host.wake_workspace(&workspace_id);
     }
 
-    Ok(json!({
+    let mut result = json!({
         "ok": true,
         "workspaceId": workspace_id,
         "profile": profile,
         "familiarize": familiarize,
-    }))
+    });
+    if let Some(creation) = managed_creation {
+        result["path"] = creation["path"].clone();
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +435,9 @@ pub async fn handle_delete(ctx: &ServerContext, params: Value) -> Result<Value, 
         .unwrap_or("prepare");
     let host = ctx.project_host.host();
 
+    if host.is_protected_global_bot(workspace_id) {
+        return Ok(ok_fail(peer_project_agent::BUILTIN_GLOBAL_BOT_PROTECTED));
+    }
     if phase == "finalize" {
         let folder_removed = params
             .get("folderRemoved")
@@ -420,6 +501,9 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
     }
 
     let host = ctx.project_host.host();
+    if host.is_protected_global_bot(workspace_id) {
+        return Ok(ok_fail(peer_project_agent::BUILTIN_GLOBAL_BOT_PROTECTED));
+    }
     let Some(mut profile) = host.profiles().read(workspace_id) else {
         return Ok(ok_fail("NOT_FOUND"));
     };
@@ -439,6 +523,9 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
     }
     if norm.is_empty() {
         return Ok(ok_fail("INVALID_PATH"));
+    }
+    if let Err(error) = host.registry().check_project_path(Path::new(norm)) {
+        return Ok(ok_fail(error.code));
     }
     if !Path::new(norm).is_dir() {
         return Ok(ok_fail("FOLDER_NOT_FOUND"));
@@ -1152,6 +1239,14 @@ pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Resul
     };
 
     let direct = ApprovalStore::is_project_turn(&current);
+    if direct
+        && current["capabilityId"] == "local.project.concierge.create"
+        && (params["decision"] == "reject"
+            || (decision == "approved" && params["duration"] != "once")
+            || (!params["duration"].is_null() && params["duration"] != "once"))
+    {
+        return Ok(ok_fail("INVALID_INPUT"));
+    }
     if direct && duration == "task" {
         return Ok(ok_fail("INVALID_INPUT"));
     }
@@ -1526,6 +1621,9 @@ pub fn handle_start_familiarize(ctx: &ServerContext, params: Value) -> Result<Va
             ctx.project_host
                 .emit_conversation_changed(workspace_id, None);
             Ok(match res.kind {
+                FamiliarizeKind::Skipped => {
+                    json!({ "ok": true, "kind": "skipped", "reused": true })
+                }
                 FamiliarizeKind::Blank => json!({
                     "ok": true,
                     "kind": "blank",

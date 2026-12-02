@@ -127,6 +127,61 @@ impl MemoryDirectory {
         Ok(result)
     }
 
+    pub(crate) fn create_exclusive_child(self: &Arc<Self>, name: &str) -> Result<Arc<Self>> {
+        if !matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        ) || Path::new(name).file_name() != Some(name.as_ref())
+        {
+            return Err(Code::PathEscape);
+        }
+        self.check_current()?;
+        #[cfg(unix)]
+        rustix::fs::mkdirat(&self.file, name, rustix::fs::Mode::from_raw_mode(0o700))
+            .map_err(|error| safe_io(error.into()))?;
+        #[cfg(windows)]
+        fs::create_dir(self.path.join(name)).map_err(safe_io)?;
+        let child = self.child(name, false)?;
+        self.check_current()?;
+        self.sync().map_err(safe_io)?;
+        Ok(child)
+    }
+
+    pub(crate) fn publish_child_directory(
+        self: &Arc<Self>,
+        staged: &str,
+        destination: &str,
+    ) -> Result<()> {
+        fn single_component(name: &str) -> bool {
+            Path::new(name).file_name() == Some(name.as_ref())
+                && matches!(
+                    Path::new(name).components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        }
+        if !single_component(staged) || !single_component(destination) {
+            return Err(Code::PathEscape);
+        }
+        self.check_current()?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+            renameat_with(
+                &self.file,
+                staged,
+                &self.file,
+                destination,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| safe_io(error.into()))?;
+        }
+        #[cfg(windows)]
+        super::move_lock_noreplace(&self.path.join(staged), &self.path.join(destination))
+            .map_err(safe_io)?;
+        self.check_current()?;
+        self.sync().map_err(safe_io)
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

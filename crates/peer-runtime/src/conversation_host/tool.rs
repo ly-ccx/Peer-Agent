@@ -276,7 +276,10 @@ impl Host<'_> {
         if self.direct_writes_closed
             && matches!(
                 permission,
-                ProviderPermission::FileWrite | ProviderPermission::Shell | ProviderPermission::Mcp
+                ProviderPermission::FileWrite
+                    | ProviderPermission::ProjectWrite
+                    | ProviderPermission::Shell
+                    | ProviderPermission::Mcp
             )
         {
             return self
@@ -316,6 +319,7 @@ impl Host<'_> {
             tool: &call.name,
             write_scope: write_scope.as_ref(),
             requires_process_approval: effect.requires_process_approval(),
+            requires_once_approval: effect.requires_once_approval(),
             resource_scopes: &scopes,
         };
         let mut hook =
@@ -502,6 +506,26 @@ impl Host<'_> {
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;
         }
+        let current_observation =
+            (kind == crate::providers::ToolOutputKind::TurnObservation).then(|| {
+                let output = std::mem::take(&mut result["output"]);
+                let source_version = format!("{:x}", Sha256::digest(output.to_string().as_bytes()));
+                result["evidence"]["observation"] = json!({
+                    "sourceVersion": source_version,
+                    "workspaceId": output["bot"]["workspaceId"],
+                    "count": output["items"].as_array().map(Vec::len),
+                    "hasNextPage": output["nextCursor"].is_string(),
+                    "truncated": output["truncated"],
+                });
+                result["output"] = json!({
+                    "ok": output["ok"],
+                    "kind": "cross_project_observation",
+                    "count": output["items"].as_array().map(Vec::len),
+                    "truncated": output["truncated"],
+                    "code": output["code"],
+                });
+                output
+            });
         let mut hook_interrupted = None;
         let mut hook_unproven = None;
         if self.worker.is_none()
@@ -615,7 +639,17 @@ impl Host<'_> {
             return Err(error);
         }
         self.settle_tool_claim_after_effect(&call_id)?;
-        self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), false);
+        let live_result = current_observation.map(|output| {
+            let mut live = result.clone();
+            live["output"] = output;
+            live
+        });
+        self.remember_direct_result(
+            &call_id,
+            live_result.as_ref().unwrap_or(&result),
+            evidence_ref.as_deref(),
+            false,
+        );
         if let (Some(worker), Some(observation)) = (&mut self.worker, observation) {
             worker.observe(observation);
         }

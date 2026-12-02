@@ -231,6 +231,9 @@ export function registerDesktopProjectAgent({
       const watcher = watch(directory, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
         if (directory === dataHome) modelDirectory.invalidate();
+        if (directory === dataHome && filename === 'settings.json') {
+          void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
+        }
         const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
         if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
       });
@@ -696,6 +699,10 @@ export function registerDesktopProjectAgent({
         }],
         activeWorkspace: folder,
       });
+    },
+    readManagedRoot: () => {
+      const root = getSettings()?.projectAgent?.managedRoot;
+      return typeof root === 'string' && root.trim() ? path.resolve(root.trim()) : null;
     },
     createManaged: (name) => createManagedFolder({
       name,

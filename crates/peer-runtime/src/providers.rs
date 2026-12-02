@@ -135,6 +135,9 @@ pub trait PreparedEffect {
     fn write_scope_facts(&self) -> Option<Value> {
         None
     }
+    fn requires_once_approval(&self) -> bool {
+        false
+    }
     fn requires_process_approval(&self) -> bool {
         false
     }

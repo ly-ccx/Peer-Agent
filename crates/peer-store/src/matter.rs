@@ -467,6 +467,13 @@ impl MatterRead<'_> {
         )?)
     }
 
+    pub fn recent_project_runs(&self, limit: u32) -> MatterStoreResult<Vec<Value>> {
+        let mut stmt = self.db.prepare(
+            "SELECT document FROM matter_runs WHERE scope=?1 ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        documents(stmt.query_map(params![self.scope, limit.min(101)], |row| row.get(0))?)
+    }
+
     pub fn run(&self, id: &str, session: &str, epoch: u64) -> MatterStoreResult<Value> {
         let doc: String = self.db.query_row(
             "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3 AND follow_up_epoch=?4",

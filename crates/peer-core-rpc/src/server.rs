@@ -1161,6 +1161,13 @@ impl ServerContext {
             "project.bot.hostConfigure" => {
                 project_bot_live::handle_host_configure(self, params).await
             }
+            "project.bot.ensureGlobal" => project_bot_live::handle_ensure_global(self, params),
+            "project.bot.globalPreferences.get" => {
+                project_bot_live::handle_global_preferences(self)
+            }
+            "project.bot.globalPreferences.update" => {
+                project_bot_live::handle_update_global_preferences(self, params).await
+            }
             "project.bot.create" => project_bot_live::handle_create(self, params).await,
             "project.bot.delete" => project_bot_live::handle_delete(self, params).await,
             "project.bot.rebindFolder" => {
