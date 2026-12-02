@@ -8,7 +8,7 @@ use peer_tui::{
         MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow, WorkTarget,
         WorkView, frost_palette,
     },
-    render_bot_shell,
+    merge_received_inputs, render_bot_shell,
 };
 use ratatui::{
     Terminal,
@@ -20,6 +20,8 @@ use ratatui::{
 #[derive(Clone, Copy, Debug)]
 enum Page {
     Chat,
+    PendingReceipt,
+    DeliveredReceipt,
     Detail,
     Settled,
     Run,
@@ -172,7 +174,7 @@ fn render(
     reply.marks = vec!["failed".into(), "passed".into()];
     reply.card_number = Some(2);
     reply.card_summary = Some("确认旧字段迁移".into());
-    let messages = vec![
+    let mut messages = vec![
         message(
             "u",
             "user",
@@ -182,6 +184,21 @@ fn render(
         reply,
         message("delivery", "assistant", ""),
     ];
+    if matches!(page, Page::PendingReceipt | Page::DeliveredReceipt) {
+        messages.clear();
+        let waiting =
+            BotMessageView::received_input("receipt", "?".into(), "2026-12-02T08:00:00Z".into());
+        if matches!(page, Page::DeliveredReceipt) {
+            messages.push(BotMessageView {
+                revision: 1,
+                kind: "user_input".into(),
+                ..waiting.clone()
+            });
+        }
+        merge_received_inputs(&mut messages, &[waiting]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "input-receipt");
+    }
     let deliveries = vec![(
         "delivery".into(),
         MatterDelivery {
@@ -209,8 +226,12 @@ fn render(
         })
         .collect::<Vec<_>>();
     let frost = FrostView {
+        host_notice: matches!(page, Page::PendingReceipt)
+            .then_some("投递暂受阻（MODEL_UNAVAILABLE） · /retry"),
         page: match page {
-            Page::Chat | Page::Bots => FrostPage::Chat,
+            Page::Chat | Page::PendingReceipt | Page::DeliveredReceipt | Page::Bots => {
+                FrostPage::Chat
+            }
             Page::Detail | Page::Settled => FrostPage::Matter(&detail),
             Page::Run => FrostPage::Run(&detail, &run),
         },
@@ -226,7 +247,10 @@ fn render(
             indices: &[0, 1, 2],
             selected: 0,
         }),
-        input_focused: matches!(page, Page::Chat) && !focused,
+        input_focused: matches!(
+            page,
+            Page::Chat | Page::PendingReceipt | Page::DeliveredReceipt
+        ) && !focused,
         detail_target: DetailTarget::Run(0),
         scroll: 0,
     };
@@ -315,6 +339,31 @@ fn adjacent(buffer: &Buffer, y: u16) -> String {
 }
 
 #[test]
+fn frost_restores_pending_receipt_and_replaces_it_with_canonical_content() {
+    for theme in [ThemeScheme::Light, ThemeScheme::Dark] {
+        let pending = render(108, 30, theme, Page::PendingReceipt, false, false, None);
+        let delivered = render(108, 30, theme, Page::DeliveredReceipt, false, false, None);
+        let text = |buffer: &Buffer| {
+            (0..buffer.area.height)
+                .map(|line| adjacent(buffer, line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let shown = text(&pending);
+        assert!(shown.contains("等待处理"), "{shown}");
+        assert!(shown.contains("MODEL_UNAVAILABLE"), "{shown}");
+        let settled = text(&delivered);
+        assert_eq!(
+            settled.lines().filter(|line| line.starts_with('?')).count(),
+            1,
+            "{settled}"
+        );
+        assert!(!settled.contains("等待处理"));
+        assert!(!settled.contains("MODEL_UNAVAILABLE"));
+    }
+}
+
+#[test]
 fn frost_multiwidth_theme_and_page_snapshots() {
     for (width, height) in [(150, 36), (120, 34), (92, 34), (80, 24)] {
         for scheme in [ThemeScheme::Dark, ThemeScheme::Light] {
@@ -350,7 +399,7 @@ fn frost_multiwidth_theme_and_page_snapshots() {
                 assert!(adjacent(&frame, height - 1).ends_with("?快捷键"), "{text}");
                 let expected = match page {
                     Page::Chat if width < 104 => "工作现场",
-                    Page::Chat => "↳引用「",
+                    Page::Chat | Page::PendingReceipt | Page::DeliveredReceipt => "↳引用「",
                     Page::Detail => "NeedsYou·快捷决策",
                     Page::Settled => "你·已决定",
                     Page::Run => "协同记录",

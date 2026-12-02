@@ -145,6 +145,31 @@ export interface PendingBotInput {
   readonly answerTo?: string;
 }
 
+/** Merge a single thread's durable queue receipts with its local sends. */
+export function mergePendingInputs(
+  host: readonly import('@peer-agent/protocol').BotPendingInput[],
+  local: readonly PendingBotInput[],
+  matterId?: string,
+): PendingBotInput[] {
+  const localById = new Map(local.map(item => [item.inputId, item]));
+  const merged = new Map<string, PendingBotInput>();
+  for (const item of host) {
+    const target = item.threadTarget;
+    if (matterId === undefined ? target.kind !== 'main_chat' : target.kind !== 'matter' || target.matterId !== matterId) continue;
+    const optimistic = localById.get(item.inputId);
+    merged.set(item.inputId, {
+      quoteRefs: [],
+      ...optimistic,
+      inputId: item.inputId,
+      text: optimistic?.text || item.text,
+      createdAt: item.createdAt,
+      state: 'received',
+    });
+  }
+  for (const item of local) if (!merged.has(item.inputId)) merged.set(item.inputId, item);
+  return [...merged.values()];
+}
+
 /** A successful durable submit receipt acknowledges only this input, never a reply. */
 export function acknowledgeInput(pending: readonly PendingBotInput[], inputId: string): PendingBotInput[] {
   return pending.map(item => item.inputId === inputId ? { ...item, state: 'received' } : item);

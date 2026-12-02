@@ -526,6 +526,7 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
             "workspace": ".",
             "lease": lease,
             "input": input,
+            "inputDeliveryBlocker": ctx.project_host.input_delivery_blocker(&ws),
             "inbox": inbox_val,
             "approvals": approvals,
             "objectives": objectives_val,

@@ -269,6 +269,16 @@ export type TranslationKey =
   | 'projectAgent.chat.restoreReading'
   | 'projectAgent.chat.received'
   | 'projectAgent.chat.receivedWaiting'
+  | 'projectAgent.delivery.takeover'
+  | 'projectAgent.delivery.terminal'
+  | 'projectAgent.delivery.otherHost'
+  | 'projectAgent.delivery.model'
+  | 'projectAgent.delivery.blocked'
+  | 'projectAgent.delivery.openModelSettings'
+  | 'projectAgent.delivery.exportDiagnostics'
+  | 'projectAgent.delivery.actionFailed'
+  | 'projectAgent.delivery.queueUnavailable'
+  | 'projectAgent.delivery.truncated'
   | 'projectAgent.chat.loadOlder'
   | 'projectAgent.chat.loadingOlder'
   | 'projectAgent.chat.olderFailed'
@@ -2134,6 +2144,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.restoreReading': '继续恢复阅读位置',
     'projectAgent.chat.received': '已收到',
     'projectAgent.chat.receivedWaiting': '已收到 · 等待处理',
+    'projectAgent.delivery.takeover': '在桌面接管',
+    'projectAgent.delivery.terminal': '当前由终端持有执行权，新消息正等待处理。',
+    'projectAgent.delivery.otherHost': '另一宿主持有执行权，新消息正等待处理。',
+    'projectAgent.delivery.model': '当前模型不可用，新消息已安全保存等待恢复。',
+    'projectAgent.delivery.blocked': '消息投递暂受阻（{code}）。已签收的消息仍保留。',
+    'projectAgent.delivery.openModelSettings': '打开模型设置',
+    'projectAgent.delivery.exportDiagnostics': '导出诊断',
+    'projectAgent.delivery.actionFailed': '操作未完成，请重试。',
+    'projectAgent.delivery.queueUnavailable': '等待中的消息暂时无法刷新。',
+    'projectAgent.delivery.truncated': '显示最近 {count} 条等待消息，共 {total} 条。',
     'projectAgent.chat.loadOlder': '查看更早消息',
     'projectAgent.chat.loadingOlder': '正在加载更早消息',
     'projectAgent.chat.olderFailed': '加载失败，重试',
@@ -3737,6 +3757,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.restoreReading': 'Continue restoring reading position',
     'projectAgent.chat.received': 'Received',
     'projectAgent.chat.receivedWaiting': 'Received · waiting',
+    'projectAgent.delivery.takeover': 'Take over on Desktop',
+    'projectAgent.delivery.terminal': 'The terminal holds execution. New messages are waiting.',
+    'projectAgent.delivery.otherHost': 'Another host holds execution. New messages are waiting.',
+    'projectAgent.delivery.model': 'The model is unavailable. Your messages are saved and waiting.',
+    'projectAgent.delivery.blocked': 'Message delivery is blocked ({code}). Received messages are retained.',
+    'projectAgent.delivery.openModelSettings': 'Open model settings',
+    'projectAgent.delivery.exportDiagnostics': 'Export diagnostics',
+    'projectAgent.delivery.actionFailed': 'The operation could not complete. Try again.',
+    'projectAgent.delivery.queueUnavailable': 'Waiting messages could not be refreshed.',
+    'projectAgent.delivery.truncated': 'Showing the latest {count} of {total} waiting messages.',
     'projectAgent.chat.loadOlder': 'Earlier messages',
     'projectAgent.chat.loadingOlder': 'Loading earlier messages',
     'projectAgent.chat.olderFailed': 'Load failed, retry',

@@ -507,3 +507,18 @@ test('sent and optimistic resource references remain visible without changing th
   const malformed = normalizeBotMessage({ id: 'input-a', role: 'user', content: 'question', resourceFeedback: [{ ...resourceFeedback[0], permissionGrant: 'forged' }] });
   assert.equal(malformed?.resourceFeedbackInvalid, true); assert.equal(malformed?.content, 'question');
 });
+
+test('a durable waiting input is restored after reload and keeps its canonical row identity', async () => {
+  const { mergePendingInputs, applyOptimistic } = await import('./botConversationState.ts');
+  const createdAt = '2026-12-02T08:00:00.000Z';
+  const queued = { inputId: 'received', text: '?', createdAt, threadTarget: { kind: 'main_chat' }, surface: 'desktop' } as const;
+  const main = mergePendingInputs([queued, { ...queued, inputId: 'other', threadTarget: { kind: 'matter', matterId: 'm' } }], []);
+  assert.deepEqual(main.map(row => [row.inputId, row.state]), [['received', 'received']]);
+  const [pending] = applyOptimistic([], main);
+  assert.equal(pending?.id, 'input-received');
+  assert.equal(pending?.content, '?');
+  const local = { inputId: 'received', text: '?', createdAt, quoteRefs: [], state: 'sending' } as const;
+  assert.equal(mergePendingInputs([queued], [local]).length, 1);
+  const committed = normalizeBotMessage({ id: 'input-received', inputId: 'received', role: 'user', kind: 'user_input', content: '?', createdAt })!;
+  assert.deepEqual(applyOptimistic([committed], main), [committed]);
+});

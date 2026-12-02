@@ -4,7 +4,7 @@ import { clientApi } from '../../clientApi';
 import { useInputRecoverySession, useInputRecoveryState } from './useInputRecovery';
 import { conversationInputKeys } from './inputRecoveryProjection';
 import { projectBotRecoveryStatus, projectInputWasReceived, type ProjectAgentSubmitInputResult } from '@peer-agent/protocol';
-import type { ProjectAgentActivity } from '@peer-agent/protocol';
+import type { BotInputDeliveryRead, ProjectAgentActivity } from '@peer-agent/protocol';
 import { attachBotProcesses, isActivityRunning, mergeBotActivity, visibleBotActivity, activityFromConversationSnapshot } from './botActivityState';
 import { recoveryConversationRows } from './recoveryConversationRows.ts';
 import { awaitingInputAnswered, continuousReplyRows, type AwaitingBotInput } from './botReplyContinuity';
@@ -14,6 +14,7 @@ import { ConversationCatchUpRequired, createConversationPager } from './conversa
 import { mergeConversationCards, statusAfterRefreshFailure } from './conversationSections.ts';
 import {
   applyOptimistic,
+  mergePendingInputs,
   projectConversationRows,
   type BotChatMessage,
   type ConversationDisplayRow,
@@ -70,7 +71,8 @@ export function useBotConversation(workspaceId: string) {
   const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(null);
   const session = useInputRecoverySession(workspaceId);
   const recovery = { session, state: useInputRecoveryState(session, conversationInputKeys) };
-  const pending = useMemo<readonly PendingBotInput[]>(() => [
+  const [inputDelivery, setInputDelivery] = useState<BotInputDeliveryRead>({});
+  const localPending = useMemo<readonly PendingBotInput[]>(() => [
     ...recovery.state.pending.map(item => {
       const rejectionCode = recovery.state.rejected[item.inputId];
       const state = recovery.state.sending.includes(item.inputId)
@@ -85,6 +87,8 @@ export function useBotConversation(workspaceId: string) {
     }),
     ...recovery.state.received.map(item => ({ ...item, state: 'received' as const })),
   ], [recovery.state.pending, recovery.state.received, recovery.state.sending, recovery.state.rejected, recovery.state.mutating]);
+  const pending = useMemo(() => mergePendingInputs(inputDelivery.pendingInputs ?? [], localPending),
+    [inputDelivery.pendingInputs, localPending]);
   const [restoredNotice, setRestoredNotice] = useState<TranslationKey | null>(null);
   const [status, setStatus] = useState<BotConversationStatus>('loading');
   const [cards, setCards] = useState<readonly Record<string, unknown>[]>([]);
@@ -124,6 +128,7 @@ export function useBotConversation(workspaceId: string) {
     generationRef.current = ticket;
     projectionRef.current = null;
     setMessages([]);
+    setInputDelivery({});
     setFamiliarizeOffer(null);
     setAwaitingInputs([]);
     setHasOlder(false);
@@ -137,13 +142,29 @@ export function useBotConversation(workspaceId: string) {
       read: async params => {
         const revision = activityEventRef.current;
         const result = await clientApi.projectAgentReadConversation({ workspaceId, ...params, presentationOnly: true, view: 'interactions' });
-        if (generationRef.current === ticket) { setRuntimeRecovery(result.recovery ?? null); setRecoveryAttention(result.recoveryAttention === true); }
+        if (generationRef.current === ticket && !params.before) {
+          setRuntimeRecovery(result.recovery ?? null);
+          setRecoveryAttention(result.recoveryAttention === true);
+          // Blockers are independent of transcript availability. Queue errors retain the last receipt list.
+          setInputDelivery(previous => ({
+            ...previous,
+            ...('deliveryBlocker' in result ? { deliveryBlocker: result.deliveryBlocker } : {}),
+            pendingInputsErrorCode: result.pendingInputsErrorCode ?? (!result.ok ? previous.pendingInputsErrorCode : undefined),
+          }));
+        }
         // Carry the read fence to publication; never clear live state before its messages.
         return { ...result, activityRevision: revision };
       },
       publish: snapshot => {
         if (generationRef.current !== ticket) return;
         setMessages(snapshot.messages);
+        if (snapshot.pendingInputs) setInputDelivery(previous => ({
+          ...previous,
+          pendingInputs: snapshot.pendingInputs,
+          pendingInputsTotal: snapshot.pendingInputsTotal,
+          pendingInputsTruncated: snapshot.pendingInputsTruncated,
+          pendingInputsErrorCode: undefined,
+        }));
         setActivity(current => activityFromConversationSnapshot(current, snapshot.activity, workspaceId,
           snapshot.activityRevision, activityEventRef.current));
         dropEchoed(snapshot.messages);
@@ -270,9 +291,9 @@ export function useBotConversation(workspaceId: string) {
 
   useEffect(() => { if (!isActivityRunning(activity)) setStopping(false); }, [activity]);
 
-  const offered = useMemo(() => familiarizeOffer && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
+  const offered = useMemo(() => familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
     ? [...decorated, familiarizeMessage(familiarizeOffer, decorated[decorated.length - 1]?.createdAt || '')]
-    : decorated, [familiarizeOffer, decorated]);
+    : decorated, [familiarizeOffer, decorated, pending.length]);
   const shown = useMemo(() => hideAcknowledgedQuestions(applyOptimistic(offered, pending)), [offered, pending]);
   const historyRows = useMemo(() => {
     const projected = projectConversationRows(shown, projectionRef.current);
@@ -304,7 +325,7 @@ export function useBotConversation(workspaceId: string) {
     status,
     recovery,
     reload: () => refreshRef.current?.(),
-    runtimeRecovery, recoveryAttention, cardsError, refreshError, catchUpRequired,
+    runtimeRecovery, recoveryAttention, cardsError, refreshError, catchUpRequired, inputDelivery,
     messages: shown,
     rows,
     viewRows: recoveryConversationRows(viewRows, runtimeRecovery),

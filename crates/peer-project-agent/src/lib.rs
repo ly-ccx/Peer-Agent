@@ -23,6 +23,7 @@ pub mod drafts;
 pub mod host;
 pub mod inbox;
 pub mod inherited_background;
+pub mod input_delivery;
 pub mod input_queue;
 pub mod interactive_provider;
 pub mod interactive_results;
@@ -107,8 +108,8 @@ pub use host::{
 pub use inbox::{InboxBatch, InboxCursor, InboxDiagnosticSnapshot, ProjectInbox};
 pub use inherited_background::{CapturedBackground, capture_inherited_background};
 pub use input_queue::{
-    ConsumeOutcome, InputDiagnosticSnapshot, InputQueue, ProjectInput, QueuedInputMeta,
-    SubmitInputRequest, input_message_id,
+    ConsumeOutcome, InputDiagnosticSnapshot, InputQueue, PendingProbe, ProjectInput,
+    QueuedInputMeta, SubmitInputRequest, input_message_id,
 };
 pub use interactive_provider::{
     INTERACTIVE_READ_RULES, WorkSessionInteractiveContext, WorkSessionInteractiveProvider,

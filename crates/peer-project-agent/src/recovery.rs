@@ -188,9 +188,6 @@ impl ProjectRecoveryBarrier {
             }
         }
 
-        if let Ok(mut g) = self.state.lock() {
-            g.ready.insert(workspace_id.to_owned());
-        }
         let diag = RecoveryDiagnostic {
             status: "ready".to_owned(),
             phase: "digest".to_owned(),
@@ -201,6 +198,17 @@ impl ProjectRecoveryBarrier {
             flushed_digest: counts.flushed_digest,
         };
         self.persist_diagnostic(workspace_id, diag.clone())?;
+        if !holds_lease(workspace_id) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+        if state.epochs.get(workspace_id).copied().unwrap_or(0) != epoch {
+            return Err(ProjectError::code("CANCELLED"));
+        }
+        state.ready.insert(workspace_id.to_owned());
         Ok(diag)
     }
 }

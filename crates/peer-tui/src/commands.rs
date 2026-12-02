@@ -29,6 +29,7 @@ pub enum CardOperation {
 pub enum ProjectCommand {
     Text(String),
     RetryInput(String),
+    RetryDelivery,
     SaveDraft,
     View(BotSubView),
     Task(usize),
@@ -128,6 +129,7 @@ pub fn parse_project_command(input: &str) -> ProjectCommand {
             "cards" => ProjectCommand::View(BotSubView::Cards),
             "diagnostics" => ProjectCommand::View(BotSubView::Diagnostics),
             "takeover" => ProjectCommand::Takeover,
+            "retry" => ProjectCommand::RetryDelivery,
             "classic" => ProjectCommand::Classic,
             "model" => ProjectCommand::Model,
             "theme" => ProjectCommand::Theme(None),

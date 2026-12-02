@@ -14,6 +14,30 @@ use std::{
     time::Duration,
 };
 
+fn encode_message<'a>(
+    message: &'a Value,
+    at: &str,
+    classic: bool,
+) -> Result<(&'a str, Vec<u8>), StoreError> {
+    if !timestamp(at)
+        || !message.is_object()
+        || (!classic
+            && !["user", "assistant", "tool"].contains(&message["role"].as_str().unwrap_or("")))
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    let candidate_id = message_id(message).map_err(|_| StoreError::InvalidInput)?;
+    if message["role"] == "user"
+        && message["content"]
+            .as_str()
+            .is_none_or(|s| peer_protocol::javascript_trim(s).is_empty())
+        && message["attachments"].as_array().is_none_or(Vec::is_empty)
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok((candidate_id, log::encode_record(message)?))
+}
+
 /// Host creation intent for a project-agent or delegated work-session conversation.
 pub struct NewProjectConversation<'a> {
     pub id: Option<&'a str>,
@@ -242,6 +266,12 @@ impl ConversationStore {
         log::replace_records(&file, &index, cancel)?;
         Ok(meta)
     }
+    /// Validate a project message before accepting it into a durable input queue.
+    /// Uses the same per-record checks as append, independently of the conversation.
+    pub fn validate_project_message(message: &Value, at: &str) -> Result<(), StoreError> {
+        encode_message(message, at, false).map(|_| ())
+    }
+
     /// Append a message to a conversation using the canonical index→body lock,
     /// returning `already_committed = true` if an identical message id already exists.
     pub fn append_message_idempotent(
@@ -418,24 +448,10 @@ impl ConversationStore {
         after_body: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(MessageCommit, Value), StoreError> {
         log::check_cancel(cancel)?;
-        if !valid_id(id, false)
-            || !timestamp(at)
-            || !message.is_object()
-            || (!classic
-                && !["user", "assistant", "tool"].contains(&message["role"].as_str().unwrap_or("")))
-        {
+        if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let candidate_id = message_id(message).map_err(|_| StoreError::InvalidInput)?;
-        if message["role"] == "user"
-            && message["content"]
-                .as_str()
-                .is_none_or(|s| peer_protocol::javascript_trim(s).is_empty())
-            && message["attachments"].as_array().is_none_or(Vec::is_empty)
-        {
-            return Err(StoreError::InvalidInput);
-        }
-        let encoded = log::encode_record(message)?;
+        let (candidate_id, encoded) = encode_message(message, at, classic)?;
         // Compare the persisted JSON representation (including JS number encoding).
         let candidate =
             serde_json::from_slice::<Value>(&encoded).map_err(|_| StoreError::InvalidInput)?;

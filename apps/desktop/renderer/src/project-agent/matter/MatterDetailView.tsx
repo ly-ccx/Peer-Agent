@@ -5,6 +5,7 @@ import { clientApi } from '../../clientApi';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { ExecutorIcon } from '../ExecutorIcon';
 import { PeerIcon } from '../../ui/icons';
+import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
 import { TaskCancelButton } from '../state/TaskCancellation';
 import { canCancelTask, type BotWorkIndex } from '../state/botWorkState';
 import type { DrawerSession } from '../state/drawerState';
@@ -212,10 +213,14 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
             </ol>
             {detail.nextActivitySeq !== null ? <button className="matter-text-button" type="button" onClick={() => void read.loadActivities()}>
               {isZh ? '加载更多活动' : 'Load more activity'}</button> : null}
+            <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId} blocker={read.deliveryBlocker ?? null}
+              i18n={i18n} reload={() => void read.reload()} />
+            {read.pendingInputsErrorCode ? <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p> : null}
             {read.threadError ? <p>{isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({read.threadError})</p> : null}
             {read.messages.length ? <ol className="matter-timeline">
               {read.messages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
-                <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p></div>
+                <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
+                  {message.pending ? <small>{i18n.t('projectAgent.chat.receivedWaiting')}</small> : null}</div>
                 <MatterTime value={message.createdAt} isZh={isZh} /></li>)}
             </ol> : null}
           </section>

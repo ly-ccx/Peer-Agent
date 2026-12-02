@@ -3,6 +3,7 @@
  * needsYou changes the badge and the filter, not the order.
  */
 
+import type { BotInputDeliveryBlocker } from './bot-conversation-read.ts';
 import type { ProjectModelPolicy } from './model-routing.ts';
 import type { PendingApprovalState, WorkSessionStatus } from './delegation.ts';
 import type { FollowUpProjection } from './task-overview.ts';
@@ -23,6 +24,7 @@ export interface ProjectDiagnostics {
   readonly bots: readonly {
     readonly identity: DiagnosticText | null; readonly workspace: '.'; readonly errors: readonly string[];
     readonly lease: { readonly holder: DiagnosticText | null; readonly surface: string; readonly pid: number | null; readonly acquiredAt: string | null; readonly heartbeatAt: string | null } | null;
+    readonly inputDeliveryBlocker?: BotInputDeliveryBlocker | null;
     readonly input: { readonly depth: number | null; readonly executionDepth: number | null; readonly cursor: DiagnosticText | null; readonly executedCursor: DiagnosticText | null } | null;
     readonly inbox: { readonly cursor: number | null; readonly events: readonly { readonly identity: DiagnosticText | null; readonly seq: number | null; readonly at: string | null; readonly kind: string }[] } | null;
     readonly approvals: readonly { readonly identity: DiagnosticText | null; readonly state: 'open' | 'stale'; readonly capability: DiagnosticText | null; readonly summary: DiagnosticText | null; readonly at: string | null }[];

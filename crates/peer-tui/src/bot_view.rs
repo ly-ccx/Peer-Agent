@@ -65,6 +65,33 @@ pub struct BotMessageView {
     pub card_summary: Option<String>,
 }
 
+impl BotMessageView {
+    pub fn received_input(input_id: &str, content: String, created_at: String) -> Self {
+        Self {
+            id: format!("input-{input_id}"),
+            revision: 0,
+            role: "user".into(),
+            kind: "pending_input".into(),
+            content,
+            created_at: Some(created_at),
+            reply_to_echo: None,
+            marks: Vec::new(),
+            card_number: None,
+            card_summary: None,
+        }
+    }
+}
+
+pub fn merge_received_inputs(messages: &mut Vec<BotMessageView>, received: &[BotMessageView]) {
+    let mut ids: std::collections::HashSet<_> = messages.iter().map(|row| row.id.clone()).collect();
+    messages.extend(
+        received
+            .iter()
+            .filter(|row| ids.insert(row.id.clone()))
+            .cloned(),
+    );
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotTaskRow {
     pub number: usize,
@@ -1449,6 +1476,7 @@ fn render_conversation_body(
                 continue;
             }
             if msg.content.trim().is_empty()
+                && msg.kind != "pending_input"
                 && msg.card_number.is_none()
                 && msg
                     .card_summary
@@ -1683,6 +1711,21 @@ fn render_conversation_body(
             let mut spans = Vec::new();
             push_rail_prefix(&mut spans, true);
             all_lines.push((Line::from(spans), Vec::new()));
+        }
+
+        if msg.kind == "pending_input" {
+            let receipt = if zh {
+                "已收到 · 等待处理"
+            } else {
+                "Received · Waiting"
+            };
+            all_lines.push((
+                Line::styled(
+                    format!("{}{receipt}", " ".repeat(body_indent)),
+                    Style::new().fg(palette.muted).bg(palette.background),
+                ),
+                Vec::new(),
+            ));
         }
 
         for mark in &msg.marks {
@@ -2163,7 +2206,8 @@ pub fn render_bot_shell_with_links(
     let is_list = matches!(view.screen, BotScreen::BotList);
     let frost = view.frost.filter(|_| !is_list);
     let has_header_divider = frost.is_none() && !is_list && area.height >= 10;
-    let has_lease_banner = !is_list && view.lease_banner.is_some();
+    let host_notice = frost.and_then(|value| value.host_notice);
+    let has_lease_banner = !is_list && (view.lease_banner.is_some() || host_notice.is_some());
     let show_composer = !is_list;
 
     let mut top_constraints = vec![Constraint::Length(1)];
@@ -2214,11 +2258,11 @@ pub fn render_bot_shell_with_links(
         render_bot_topbar(frame, header_area, header_divider_area, &view);
     }
 
-    if let Some(banner) = view.lease_banner
+    if let Some(banner) = host_notice.or(view.lease_banner)
         && has_lease_banner
     {
         if frost.is_some() {
-            frost::lease_notice(frame, top_areas[tslot], &view);
+            frost::lease_notice(frame, top_areas[tslot], &view, host_notice);
         } else {
             frame.render_widget(
                 Paragraph::new(Line::styled(

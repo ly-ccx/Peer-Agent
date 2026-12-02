@@ -24,8 +24,11 @@ use super::{
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use peer_project_agent::{
     BotProfile, DraftBody, DraftWriteRequest, FamiliarizeKind, ForegroundTickReport, LeaseStatus,
-    NativeProjectHost, QuestionState, TurnEndKind, load_local_image_attachment, now_iso,
-    parse_iso_ms, project_reply_questions, project_reply_questions_with_queued,
+    NativeProjectHost, PendingProbe, QuestionState, TurnEndKind,
+    input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
+    load_local_image_attachment,
+    matter::ConversationThreadTarget,
+    now_iso, parse_iso_ms, project_reply_questions, project_reply_questions_with_queued,
     task_result_references,
 };
 use peer_protocol::interactive_result::{InteractiveAvailability, InteractiveOwner};
@@ -41,7 +44,7 @@ use peer_tui::{
     ReadingAnchor, RenderedBlock, ThemeMode, TuiLocale, WORDMARK_ANIMATION_TICK_MS,
     WORKING_ANIMATION_INTERVAL_MS, WrapCacheKey, action_for_event, filter_slash_items,
     frost::{frost_ansi, frost_palette, human_output, terminal_supports_truecolor},
-    parse_project_command, render_bot_shell_with_links, terminal_text,
+    merge_received_inputs, parse_project_command, render_bot_shell_with_links, terminal_text,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -58,7 +61,7 @@ use tokio::{
 struct ActiveTick {
     workspace_id: String,
     cancel: CancellationToken,
-    task: JoinHandle<Result<ForegroundTickReport, String>>,
+    task: JoinHandle<Result<Option<ForegroundTickReport>, InputDeliveryBlocker>>,
 }
 
 struct ActiveWorker {
@@ -164,6 +167,9 @@ struct BotShellState<'a> {
     has_persisted_draft: bool,
     draft_warning: Option<String>,
     notice: Option<String>,
+    delivery_notices: HashMap<String, InputDeliveryBlocker>,
+    pending_scope: Option<String>,
+    pending_messages: Vec<BotMessageView>,
     selected_provider: Option<String>,
     selected_model: Option<String>,
     selected_display_name: Option<String>,
@@ -181,6 +187,7 @@ struct BotShellState<'a> {
     worker_display_rx: watch::Receiver<Display>,
     queued_ticks: VecDeque<String>,
     takeover_pending_since: Option<Instant>,
+    yielded_until: HashMap<String, Instant>,
     last_activity_revision: u64,
     last_refresh: Instant,
     last_maintenance: Instant,
@@ -287,6 +294,9 @@ impl<'a> BotShellState<'a> {
             has_persisted_draft: false,
             draft_warning: None,
             notice: None,
+            delivery_notices: HashMap::new(),
+            pending_scope: None,
+            pending_messages: Vec::new(),
             selected_provider,
             selected_model,
             selected_display_name,
@@ -304,6 +314,7 @@ impl<'a> BotShellState<'a> {
             worker_display_rx,
             queued_ticks: VecDeque::new(),
             takeover_pending_since: None,
+            yielded_until: HashMap::new(),
             last_activity_revision: 0,
             last_refresh: Instant::now(),
             last_maintenance: Instant::now(),
@@ -407,18 +418,55 @@ impl<'a> BotShellState<'a> {
             return;
         };
 
-        // Check lease status passively (only inspect; never steal lease unless user runs /takeover or sends input).
-        self.lease_banner = match self.host.leases_status_readonly(&ws_id) {
-            Some(owner) if !self.host.holds_lease(&ws_id) => Some(
-                if owner.starts_with("desktop-") {
-                    "desktop"
-                } else {
-                    "remote"
+        self.lease_banner = self
+            .host
+            .active_lease(&ws_id)
+            .ok()
+            .flatten()
+            .filter(|owner| owner.host_id != self.host.host_id())
+            .map(|owner| {
+                match owner.surface {
+                    peer_protocol::HostSurface::Desktop => "desktop",
+                    peer_protocol::HostSurface::Tui => "tui",
                 }
-                .to_owned(),
-            ),
-            _ => None,
-        };
+                .to_owned()
+            });
+        if self.pending_scope.as_deref() != Some(&ws_id) {
+            self.pending_scope = Some(ws_id.clone());
+            self.pending_messages.clear();
+            self.messages.clear();
+        }
+        let queue = self
+            .host
+            .directory()
+            .pending_input_projection(&ws_id, &ConversationThreadTarget::MainChat);
+        if let Some(pending) = queue["pendingInputs"].as_array() {
+            self.pending_messages = pending
+                .iter()
+                .filter_map(|row| {
+                    Some(BotMessageView::received_input(
+                        row["inputId"].as_str()?,
+                        row["text"].as_str()?.to_owned(),
+                        row["createdAt"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            if self
+                .delivery_notices
+                .get(&ws_id)
+                .is_some_and(|value| value.stage == InputDeliveryStage::Queue)
+            {
+                self.delivery_notices.remove(&ws_id);
+            }
+        } else if let Some(code) = queue["pendingInputsErrorCode"].as_str() {
+            let stage = if code.starts_with("BACKGROUND_HISTORY_") {
+                InputDeliveryStage::Commit
+            } else {
+                InputDeliveryStage::Queue
+            };
+            self.delivery_notices
+                .insert(ws_id.clone(), InputDeliveryBlocker::new(stage, code, None));
+        }
 
         // Load recoverable draft on initial open; failure sets warning without blocking typing (ADR 122 §3).
         if load_draft {
@@ -516,6 +564,8 @@ impl<'a> BotShellState<'a> {
                 })
                 .collect();
         }
+
+        merge_received_inputs(&mut self.messages, &self.pending_messages);
 
         // Tasks
         let sessions = self.host.supervisor().list_sessions(&ws_id);
@@ -1240,7 +1290,11 @@ impl<'a> BotShellState<'a> {
     }
 
     fn enqueue_tick(&mut self, workspace: &str) {
-        if !self.queued_ticks.iter().any(|queued| queued == workspace) {
+        let now = Instant::now();
+        self.yielded_until.retain(|_, until| *until > now);
+        if !self.yielded_until.contains_key(workspace)
+            && !self.queued_ticks.iter().any(|queued| queued == workspace)
+        {
             self.queued_ticks.push_back(workspace.to_owned());
         }
     }
@@ -1261,69 +1315,129 @@ impl<'a> BotShellState<'a> {
     }
 
     fn start_workspace_tick(&mut self, ws_id: String) {
-        let selected = self.active_workspace_id.as_deref() == Some(&ws_id);
-        let resolved = match self.resolve_role_selection_for(Some(&ws_id), "project_agent") {
-            Ok(s) => s,
-            Err(err) => {
-                if selected {
-                    self.notice = Some(format!(
-                        "已持久提交输入，但当前未配置模型（{}）；可按 `/model` 配置或由其他宿主处理。",
-                        err.detail
-                    ));
-                }
-                return;
-            }
-        };
-        if selected && !self.user_pinned_model {
-            self.selected_provider = Some(resolved.entry.provider_id.clone());
-            self.selected_model = Some(resolved.entry.model_id.clone());
-            self.selected_display_name = Some(resolved.entry.display_name.clone());
-            self.selected_effort = resolved.selection["reasoningEffort"]
-                .as_str()
-                .map(str::to_owned);
-        }
-        let worker_selection = self
-            .resolve_role_selection_for(Some(&ws_id), "session_worker")
-            .map(|r| r.selection)
-            .unwrap_or_else(|_| resolved.selection.clone());
-        let profile = self.host.profiles().read(&ws_id);
-        let verifier_selection = has_role_model_config(
-            &self.home,
-            "verifier",
-            profile.as_ref().and_then(|p| p.model_policy.as_ref()),
-        )
+        let requested = (self.user_pinned_model
+            && self.active_workspace_id.as_deref() == Some(&ws_id))
         .then(|| {
-            self.resolve_role_selection_for(Some(&ws_id), "verifier")
-                .ok()
-        })
-        .flatten()
-        .map(|r| r.selection);
+            (
+                self.selected_provider.clone(),
+                self.selected_model.clone(),
+                self.selected_effort.clone(),
+            )
+        });
         let home = self.home.clone();
         let host = Arc::clone(&self.host);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
-        let selection = resolved.selection;
         let workspace_id = ws_id.clone();
         let task = tokio::task::spawn_local(async move {
-            let model = peer_runtime::model_config::load_model(&home, &selection, &task_cancel)
-                .await
-                .map_err(|e| e.code.to_owned())?;
-            let verifier = if let Some(selection) = verifier_selection {
-                peer_runtime::model_config::load_model(&home, &selection, &task_cancel)
-                    .await
-                    .ok()
-            } else {
-                None
+            use InputDeliveryStage::*;
+            let blocked = |stage, code: &str| {
+                InputDeliveryBlocker::new(stage, code, host.inputs().pending_probe(&ws_id).count())
             };
-            host.tick_foreground_with_verifier(
+            match host
+                .ensure_lease(&ws_id)
+                .map_err(|error| blocked(Lease, error.code))?
+            {
+                LeaseStatus::HeldByOther(_) => return Ok(None),
+                LeaseStatus::Acquired { .. } => {}
+            }
+            if let PendingProbe::Blocked { code } = host.inputs().pending_probe(&ws_id) {
+                return Err(blocked(Queue, code));
+            }
+            if !host.recovery().is_ready(&ws_id, host.holds_lease(&ws_id)) {
+                host.recover_workspace_barrier(&ws_id, &task_cancel)
+                    .await
+                    .map_err(|error| blocked(Recovery, error.code))?;
+            }
+            let prepared = host.prepare_input_delivery(&ws_id).map_err(|error| {
+                blocked(
+                    match error.code {
+                        "INPUT_COMMIT_FAILED"
+                        | "BACKGROUND_HISTORY_CORRUPT"
+                        | "BACKGROUND_HISTORY_LIMIT"
+                        | "BACKGROUND_VERSION_CHANGED" => Commit,
+                        _ => Consume,
+                    },
+                    error.code,
+                )
+            })?;
+            let (provider, model, effort) = requested.unwrap_or_default();
+            let prepare = async {
+                let resolved = host
+                    .resolve_bot_model_selection(
+                        &ws_id,
+                        "project_agent",
+                        provider.as_deref(),
+                        model.as_deref(),
+                        effort.as_deref(),
+                        false,
+                    )
+                    .map_err(|_| blocked(Model, "MODEL_UNAVAILABLE"))?;
+                let model = peer_runtime::model_config::load_model(
+                    &home,
+                    &resolved.selection,
+                    &task_cancel,
+                )
+                .await
+                .map_err(|_| blocked(Model, "MODEL_UNAVAILABLE"))?;
+                let worker = host
+                    .resolve_bot_model_selection(&ws_id, "session_worker", None, None, None, false)
+                    .map_or(resolved.selection, |resolved| resolved.selection);
+                let profile = host.profiles().read(&ws_id);
+                let verifier = if has_role_model_config(
+                    &home,
+                    "verifier",
+                    profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                ) {
+                    match host
+                        .resolve_bot_model_selection(&ws_id, "verifier", None, None, None, false)
+                    {
+                        Ok(resolved) => peer_runtime::model_config::load_model(
+                            &home,
+                            &resolved.selection,
+                            &task_cancel,
+                        )
+                        .await
+                        .ok(),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                Ok((model, worker, verifier))
+            };
+            let (model, worker, verifier) = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => return Ok(None),
+                result = tokio::time::timeout(Duration::from_secs(20), prepare) => {
+                    match result {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            task_cancel.cancel();
+                            return Err(blocked(Model, "MODEL_PREPARATION_TIMEOUT"));
+                        }
+                    }
+                },
+            };
+            host.tick_foreground_after_delivery(
                 &ws_id,
-                &model,
-                verifier.as_ref(),
-                worker_selection,
+                (&model, verifier.as_ref()),
+                worker,
                 &task_cancel,
+                Some(prepared),
             )
             .await
-            .map_err(|e| e.to_string())
+            .map(Some)
+            .map_err(|error| {
+                blocked(
+                    if error.code == "INPUT_COMMIT_FAILED" {
+                        Commit
+                    } else {
+                        Execution
+                    },
+                    error.code,
+                )
+            })
         });
         self.active_tick = Some(ActiveTick {
             workspace_id,
@@ -1470,6 +1584,10 @@ impl<'a> BotShellState<'a> {
             }
         }
         let _ = self.host.release_lease(workspace);
+        self.yielded_until.insert(
+            workspace.to_owned(),
+            Instant::now() + Duration::from_millis(peer_store::HOST_LEASE_STALE_MS as u64),
+        );
         if self.active_workers.is_empty() {
             self.approval = None;
         }
@@ -1479,9 +1597,37 @@ impl<'a> BotShellState<'a> {
         let workspace = done.workspace_id;
         let selected = self.active_workspace_id.as_deref() == Some(&workspace);
         let issue = match done.task.await {
-            Ok(Ok(report)) if report.held_lease => {
+            Ok(Ok(Some(report))) if report.held_lease => {
+                self.delivery_notices.remove(&workspace);
+                if report.delivery_commit_failed {
+                    self.delivery_notices.insert(
+                        workspace.clone(),
+                        InputDeliveryBlocker::new(
+                            InputDeliveryStage::Commit,
+                            "INPUT_COMMIT_FAILED",
+                            self.host.inputs().pending_probe(&workspace).count(),
+                        ),
+                    );
+                }
                 for session in &report.promoted_session_ids {
                     self.spawn_background_worker(workspace.clone(), session.clone());
+                }
+                if !report.delivery_commit_failed
+                    && report.last_turn.as_ref().is_some_and(|turn| {
+                        matches!(
+                            turn.end,
+                            TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
+                        ) && !turn.has_thread_failure_hold()
+                    })
+                {
+                    self.delivery_notices.insert(
+                        workspace.clone(),
+                        InputDeliveryBlocker::new(
+                            InputDeliveryStage::Execution,
+                            "INPUT_EXECUTION_FAILED",
+                            self.host.inputs().pending_probe(&workspace).count(),
+                        ),
+                    );
                 }
                 let issue = match report.last_turn.as_ref().map(|turn| &turn.end) {
                     Some(TurnEndKind::Failed { code }) => Some(format!(
@@ -1508,7 +1654,10 @@ impl<'a> BotShellState<'a> {
             Ok(Ok(_)) => {
                 Some("已提交消息，但另一宿主持有执行权；可输入 /takeover 接管。".to_owned())
             }
-            Ok(Err(error)) => Some(format!("推进暂停（{}）。", terminal_text(&error))),
+            Ok(Err(blocker)) => {
+                self.delivery_notices.insert(workspace.clone(), blocker);
+                None
+            }
             Err(_) => Some("后台推进任务中断。".to_owned()),
         };
         if issue.is_some() {
@@ -1586,6 +1735,19 @@ impl<'a> BotShellState<'a> {
             }
             ProjectCommand::SaveDraft => {
                 self.save_draft();
+                None
+            }
+            ProjectCommand::RetryDelivery => {
+                let workspace = self.active_workspace_id.clone()?;
+                if self
+                    .host
+                    .retry_input_delivery(&workspace, &ConversationThreadTarget::MainChat)
+                    .is_ok()
+                {
+                    self.composer.accepted();
+                    self.delivery_notices.remove(&workspace);
+                    self.trigger_background_tick();
+                }
                 None
             }
             ProjectCommand::RetryInput(id) => {
@@ -1815,6 +1977,7 @@ impl<'a> BotShellState<'a> {
                 self.composer.accepted();
                 self.clear_persisted_draft();
                 if let Some(ws_id) = self.active_workspace_id.clone() {
+                    self.yielded_until.remove(&ws_id);
                     match self.host.ensure_lease(&ws_id) {
                         Ok(LeaseStatus::Acquired { .. }) => {
                             self.lease_banner = None;
@@ -2195,7 +2358,38 @@ impl<'a> BotShellState<'a> {
             .as_ref()
             .map(|display| display.live.as_str())
             .filter(|text| !text.is_empty());
+        let host_notice = self.active_workspace_id.as_deref().and_then(|ws| {
+            let zh = locale.is_zh();
+            if let Some(surface) = self.lease_banner.as_deref() {
+                return self.host.inputs().has_pending(ws).then(|| {
+                    match (surface, zh) {
+                        ("desktop", true) => "桌面端持有执行权 · 消息等待处理 · /takeover",
+                        ("desktop", false) => {
+                            "Desktop holds execution · Messages waiting · /takeover"
+                        }
+                        (_, true) => "他端持有执行权 · 消息等待处理 · /takeover",
+                        _ => "Another host holds execution · Messages waiting · /takeover",
+                    }
+                    .to_owned()
+                });
+            }
+            let blocker = self.delivery_notices.get(ws).cloned().or_else(|| {
+                self.host
+                    .input_failure_hold(ws, &ConversationThreadTarget::MainChat)
+            })?;
+            Some(match (blocker.stage, zh) {
+                (InputDeliveryStage::Model, true) => {
+                    "模型不可用 · 消息已保存 · /model 或 /retry".to_owned()
+                }
+                (InputDeliveryStage::Model, false) => {
+                    "Model unavailable · Messages saved · /model or /retry".to_owned()
+                }
+                (_, true) => format!("投递暂受阻（{}） · /retry", blocker.error_code),
+                (_, false) => format!("Delivery blocked ({}) · /retry", blocker.error_code),
+            })
+        });
         let mut frost = self.matter_panel.view(live, can_stop_run);
+        frost.host_notice = host_notice.as_deref();
         let mut composer = &self.composer;
         if self.screen == BotScreen::Conversation {
             composer = self.matter_panel.composer().unwrap_or(composer);
@@ -2536,6 +2730,22 @@ impl<'a> BotShellState<'a> {
                 if self.screen == BotScreen::Conversation {
                     self.coordination.refresh(&self.home);
                     self.refresh_snapshot(false);
+                    if self.active_tick.is_none()
+                        && self.active_workspace_id.as_deref().is_some_and(|ws| {
+                            !self.delivery_notices.get(ws).is_some_and(|notice| {
+                                matches!(
+                                    notice.stage,
+                                    InputDeliveryStage::Model | InputDeliveryStage::Execution
+                                )
+                            }) || matches!(
+                                self.host.inputs().pending_probe(ws),
+                                PendingProbe::Pending { unread: 1.., .. }
+                            )
+                        })
+                    {
+                        self.trigger_if_pending();
+                    }
+                    self.start_next_tick();
                     dirty = true;
                 } else {
                     self.coordination.refresh(&self.home);
@@ -2643,6 +2853,14 @@ impl<'a> BotShellState<'a> {
                                     self.user_pinned_model = true;
                                     self.model_picker.close();
                                     self.notice = Some(format!("本终端会话模型已设为 {label}。"));
+                                    if let Some(ws) = self.active_workspace_id.as_deref() {
+                                        self.host.clear_workspace_failure_holds(ws);
+                                        if self.host.holds_lease(ws) {
+                                            self.host.runner().reset_circuit_breaker_for(ws);
+                                        }
+                                        self.delivery_notices.remove(ws);
+                                    }
+                                    self.trigger_if_pending();
                                 }
                             }
                             dirty = true;
@@ -3125,6 +3343,7 @@ mod tests {
             workspace_id: workspace.clone(),
             held_lease: true,
             inputs_consumed: 0,
+            delivery_commit_failed: false,
             bot_turns_run: 0,
             promoted_session_ids: Vec::new(),
             wake_turns_run: 1,
@@ -3135,7 +3354,7 @@ mod tests {
             .finish_tick(ActiveTick {
                 workspace_id: workspace.clone(),
                 cancel: CancellationToken::new(),
-                task: tokio::spawn(async move { Ok(report) }),
+                task: tokio::spawn(async move { Ok(Some(report)) }),
             })
             .await;
         // Both a foreground slice and a worker completion can observe pending work.
@@ -3147,6 +3366,45 @@ mod tests {
             Some(b.workspace_id.as_str())
         );
         shell.host.close();
+    }
+
+    #[tokio::test]
+    async fn yielding_tui_does_not_reacquire_before_the_requesting_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("data");
+        let workspace = directory.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut prefs = theme_store::load_preferences(&home);
+        let mut shell =
+            BotShellState::open(home.clone(), workspace.clone(), true, &mut prefs).unwrap();
+        let (entry, _) = shell
+            .host
+            .bind_workspace(&workspace, Some("Handoff"))
+            .unwrap();
+        let ws = entry.workspace_id;
+        shell.active_workspace_id = Some(ws.clone());
+        shell.host.ensure_lease(&ws).unwrap();
+        shell
+            .host
+            .submit_user_input(&ws, "waiting", "?", None)
+            .unwrap();
+        let desktop = peer_project_agent::NativeProjectHost::new_for_surface(
+            &home,
+            peer_protocol::HostSurface::Desktop,
+            "test",
+            None,
+        )
+        .unwrap();
+        assert!(desktop.request_takeover(&ws).unwrap());
+        shell.yield_workspace(&ws).await;
+        shell.enqueue_tick(&ws);
+        shell.start_next_tick();
+        assert!(shell.active_tick.is_none());
+        assert!(!shell.host.holds_lease(&ws));
+        assert!(matches!(
+            desktop.ensure_lease(&ws),
+            Ok(peer_project_agent::LeaseStatus::Acquired { .. })
+        ));
     }
 
     #[test]
