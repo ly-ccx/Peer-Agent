@@ -5,19 +5,19 @@ import { createConversationRefresh } from './conversationRefresh.ts';
 type Details = Awaited<ReturnType<ClientApi['projectAgentGet']>>;
 type Saved = Awaited<ReturnType<ClientApi['projectAgentUpdateProfile']>>;
 
-/** Share only a pending read. Settled facts are never cached across notifications. */
-export function createBotDetailsReader<T>(read: (workspaceId: string) => Promise<T>) {
+/** Share an in-flight read. A commit receipt supersedes the old pending facts. */
+export function createBotDetailsReader<T>(read: (workspaceId: string, valid: () => boolean) => Promise<T>) {
   const pending = new Map<string, Promise<T>>();
   const invalidated = new WeakSet<Promise<T>>();
-  const load = (workspaceId: string, superseded = 0): Promise<T> => {
+  const load = (workspaceId: string, fresh = false, superseded = 0): Promise<T> => {
     const existing = pending.get(workspaceId);
-    if (existing) return existing;
+    if (existing && !(fresh && invalidated.has(existing))) return existing;
     const current = (): Promise<T> => {
       if (pending.get(workspaceId) === request) pending.delete(workspaceId);
       if (superseded >= 3) return Promise.reject(Error('BOT_DETAILS_READ_SUPERSEDED'));
-      return load(workspaceId, superseded + 1);
+      return load(workspaceId, true, superseded + 1);
     };
-    const request: Promise<T> = Promise.resolve().then(() => read(workspaceId)).then(
+    const request: Promise<T> = Promise.resolve().then(() => read(workspaceId, () => !invalidated.has(request))).then(
       result => invalidated.has(request) ? current() : result,
       error => { if (invalidated.has(request)) return current(); throw error; },
     ).finally(() => {
@@ -28,7 +28,7 @@ export function createBotDetailsReader<T>(read: (workspaceId: string) => Promise
   };
   // A real save receipt supersedes reads issued before it, including consumers
   // already awaiting the shared promise. Do not resurrect their stale profile.
-  return Object.assign((workspaceId: string) => load(workspaceId), { invalidate(workspaceId: string) {
+  return Object.assign((workspaceId: string, fresh = false) => load(workspaceId, fresh), { invalidate(workspaceId: string) {
     const request = pending.get(workspaceId);
     if (request) invalidated.add(request);
   } });

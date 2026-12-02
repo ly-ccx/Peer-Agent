@@ -18,6 +18,8 @@ import { NewBotSheet } from './NewBotSheet';
 import { useBotWorkSessions } from './state/useBotWorkSessions';
 import { TaskCancellationProvider } from './state/TaskCancellation';
 import { useBotModels } from './state/useBotModels';
+import { BotSwitchScope, useSelectedBotSwitchView } from './state/useBotSwitchView';
+import { botSwitchViewCache } from './state/botSwitchViewCache';
 import { useBotCapabilities } from './state/useBotCapabilities';
 import { BotCapabilitiesButton } from './BotCapabilitiesPopover';
 import { BotConversation } from './conversation/BotConversation';
@@ -164,7 +166,6 @@ export function BotListShell({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const inspectorOpen = inspectorTab !== null;
   const closeInspector = useCallback(() => setInspectorTab(null), []);
-  const [openedWorkspacePath, setOpenedWorkspacePath] = useState('');
   const [replyFlash, setReplyFlash] = useState<string | null>(null);
   const [replyPresence, setReplyPresence] = useState<{ workspaceId: string; mood: BotAvatarMood | null } | null>(null);
   const updateReplyPresence = useCallback((workspaceId: string, mood: BotAvatarMood | null) => {
@@ -184,7 +185,12 @@ export function BotListShell({
   useEffect(() => { drawerEntered.current = drawerMemory.open; }, [drawerMemory.open]);
   const pageOverride = activePage === 'automations' || activePage === 'tools';
   const opened = list.catalog.find((item) => item.workspaceId === list.openedId) ?? null;
-  useBotResourceOwner(opened?.workspaceId ?? null, onResourceOwnerChange, opened?.profile.agentConversationId);
+  const { slot: switchView, generation: switchGeneration } = useSelectedBotSwitchView(opened?.workspaceId ?? null, opened?.profile.agentConversationId);
+  const switchKey = switchView?.readingIdentity();
+  const warmThread = useMemo(() => Boolean(switchView?.read('timeline')?.value), [switchView, switchGeneration]);
+  const work = useBotWorkSessions(switchView, switchGeneration, activePage === 'chat');
+  const modelControls = useBotModels(opened?.workspaceId ?? null, opened?.profile ?? null, list.updateProfile, switchView, switchGeneration);
+  const publishResourceOwner = useBotResourceOwner(opened?.workspaceId ?? null, onResourceOwnerChange, opened?.profile.agentConversationId, modelControls.path);
   const currentDrawerMemory = drawerLoadedFor === opened?.workspaceId ? drawerMemory : closeDrawer(drawerMemory);
   const detailsVisible = inspect && resources ? resources.detailsVisible : currentDrawerMemory.open;
 
@@ -203,10 +209,15 @@ export function BotListShell({
   const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
 
   const openBotView = useCallback((workspaceId: string) => {
+    if (workspaceId !== opened?.workspaceId) {
+      const conversationId = list.catalog.find(item => item.workspaceId === workspaceId)?.profile.agentConversationId;
+      const view = botSwitchViewCache.lookup({ workspaceId, conversationId });
+      publishResourceOwner?.(workspaceId, conversationId, view?.read('detail')?.value?.path);
+    }
     closeInspector();
     list.openBot(workspaceId);
     setNav((current) => navigateTo(current, { kind: 'bot', workspaceId }));
-  }, [list, closeInspector]);
+  }, [list, closeInspector, opened?.workspaceId, publishResourceOwner]);
 
   const openMatterView = (workspaceId: string, matter: MatterTarget) => {
     revealPrimary?.();
@@ -269,9 +280,7 @@ export function BotListShell({
       && replyPresence?.workspaceId === item.workspaceId && replyPresence.mood ? replyPresence.mood : mood] as const;
   })), [list.catalog, replyFlash, opened?.workspaceId, replyPresence]);
   const openedAvatarMood = opened ? avatarMoods.get(opened.workspaceId) ?? botAvatarMood(opened.state) : 'idle';
-  const work = useBotWorkSessions(opened?.workspaceId ?? null, activePage === 'chat');
-  const modelControls = useBotModels(opened?.workspaceId ?? null, opened?.profile ?? null, list.updateProfile);
-  const capabilities = useBotCapabilities(opened?.workspaceId ?? null, openedWorkspacePath, opened?.profile ?? null, list.updateProfile);
+  const capabilities = useBotCapabilities(modelControls.path ? opened?.workspaceId ?? null : null, modelControls.path ?? '', opened?.profile ?? null, list.updateProfile);
   const openedIdRef = useRef(list.openedId);
   const firstVisibleIdRef = useRef(list.visible[0]?.workspaceId ?? '');
   openedIdRef.current = list.openedId;
@@ -342,19 +351,7 @@ export function BotListShell({
     setReplyFlash(null);
     setDrawerLoadedFor(null);
     closeInspector();
-    setOpenedWorkspacePath('');
   }, [opened?.workspaceId, closeInspector]);
-
-  useEffect(() => {
-    if (!opened?.workspaceId) return;
-    let cancelled = false;
-    void clientApi.projectAgentGet({ workspaceId: opened.workspaceId }).then((got) => {
-      if (!cancelled && got?.ok && typeof got.path === 'string') {
-        setOpenedWorkspacePath(got.path);
-      }
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [opened?.workspaceId]);
 
   const previousPageRef = useRef(activePage);
   useEffect(() => {
@@ -618,7 +615,7 @@ export function BotListShell({
   ) : null;
 
   return (
-    <TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
+    <BotSwitchScope.Provider value={switchView}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
       className={`bot-shell${nav.sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
       data-bot-shell="open"
@@ -829,7 +826,7 @@ export function BotListShell({
             )}
           </div>
         ) : opened ? (
-          <div className="bot-main-thread motion-enter-fade" key={opened.workspaceId}>
+          <div className={warmThread ? 'bot-main-thread' : 'bot-main-thread motion-enter-fade'} key={switchKey}>
             <header className={`bot-main-head${matterTarget ? ' is-matter' : activeTaskSessionId ? ' is-task' : ''}`}>
               {sidebarExpandButton}
               {matterTarget ? <MatterBreadcrumb key={matterTarget.matterId} workspaceId={opened.workspaceId}
@@ -953,6 +950,7 @@ export function BotListShell({
                   key={opened.workspaceId}
                   workspaceId={opened.workspaceId}
                   profile={opened.profile}
+                  viewing={lookingAtBot}
                   modelControls={modelControls}
                   avatar={opened.profile.avatar}
                   label={opened.profile.displayName}
@@ -995,7 +993,7 @@ export function BotListShell({
                       matterRun={currentRun}
                       matterId={matterTarget?.matterId}
                       workspaceId={opened.workspaceId}
-                      workspacePath={openedWorkspacePath}
+                      workspacePath={modelControls.path ?? ''}
                       profile={opened.profile}
                       sessionId={activeTaskSessionId}
                       session={activeTaskSession}
@@ -1153,6 +1151,7 @@ export function BotListShell({
           onOpenAutomations={onOpenAutomations}
           onOpenCapabilities={onOpenCapabilities}
           onDeleted={() => {
+            botSwitchViewCache.evict(opened.workspaceId);
             setDrawerMemory((current) => closeDrawer(current));
             setNav((current) => pruneDeletedWorkspace(current, opened.workspaceId));
           }}
@@ -1221,6 +1220,6 @@ export function BotListShell({
         }}
       />
     </div>
-    </TaskCancellationProvider>
+    </TaskCancellationProvider></BotSwitchScope.Provider>
   );
 }

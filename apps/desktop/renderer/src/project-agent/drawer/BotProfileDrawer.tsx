@@ -12,6 +12,8 @@ import type { ResourceConversation } from '../../workbench/resourceConversationS
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { watchVisualMotion } from '../../app/state/visualMotion';
+import { botSwitchViewCache } from '../state/botSwitchViewCache';
+import { readBotDetails } from '../state/botDetails';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from './EvidenceView';
 import { PeerIcon } from '../../ui/icons';
@@ -246,7 +248,7 @@ export function BotProfileDrawer({
   }, [workspaceId]);
 
   const loadDetails = useCallback(async (isCancelled: () => boolean = () => false) => {
-    const got = await clientApi.projectAgentGet({ workspaceId });
+    const got = await readBotDetails(workspaceId);
     if (isCancelled()) return;
     if (got?.ok && typeof got.path === 'string') {
       setPath(got.path);
@@ -261,6 +263,7 @@ export function BotProfileDrawer({
   }, [workspaceId]);
 
   useEffect(() => {
+    if (!memory.open) return;
     let cancelled = false;
     void loadDetails(() => cancelled);
     return () => {
@@ -292,6 +295,10 @@ export function BotProfileDrawer({
             : 'projectAgent.drawer.rebindError.failed';
         setRebindFeedback({ kind: 'error', message: i18n.t(key) });
         return;
+      }
+      if (!result.unchanged) {
+        readBotDetails.invalidate(workspaceId);
+        botSwitchViewCache.get(workspaceId)?.bindPath(result.path);
       }
       if (typeof result.path === 'string') setPath(result.path);
       setPathExists(result.pathExists ?? true);

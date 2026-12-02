@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotInputDeliveryRead, MatterActivity, MatterDetail, MatterGroup, MatterList, MatterListPage, MatterRun, MatterSummary } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { createConversationRefresh } from '../state/conversationRefresh';
+import { isBotDisplayInvalidation } from '../state/botSwitchViewCache';
+import { useBotSwitchSlot } from '../state/useBotSwitchView';
 
 export const matterGroups = ['needsYou', 'active', 'delivered', 'cancelled'] as const;
 
@@ -24,9 +26,12 @@ export function normalizeMatterList(list: MatterList): MatterList {
 type ListSnapshot = { value: MatterList | null; error: string | null };
 
 export function useMatterList(workspaceId: string, beforeCommit: () => void) {
+  const slot = useBotSwitchSlot(workspaceId);
   const before = useRef(beforeCommit);
   before.current = beforeCommit;
-  const [snapshot, setSnapshot] = useState<ListSnapshot>({ value: null, error: null });
+  const [snapshot, setSnapshot] = useState<ListSnapshot>(() => ({
+    value: slot?.read('matter')?.value ?? null, error: null,
+  }));
   const [loading, setLoading] = useState(false);
   const pages = useRef<Partial<Record<MatterGroup, number>>>({});
   const refresh = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
@@ -34,10 +39,12 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
     let live = true;
     const reader = createConversationRefresh(async () => {
       setLoading(true);
+      const ticket = slot?.begin('matter');
       try {
         const read = (page?: MatterListPage) => clientApi.projectMatter({ method: 'list', workspaceId, page });
         const first = await read();
         if (!first.ok) throw Error(first.code);
+        ticket?.commit(normalizeMatterList(first));
         const list: MatterList = { ...first };
         const counts = { ...pages.current };
         await Promise.all(matterGroups.map(async group => {
@@ -53,9 +60,10 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
         before.current();
         setSnapshot({ value: normalizeMatterList(list), error: null });
       } catch (error) {
-        if (!live) return;
         const code = error instanceof Error ? error.message : 'MATTER_UNAVAILABLE';
-        setSnapshot(previous => ({ value: ['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA'].includes(code) ? null : previous.value, error: code }));
+        ticket?.fail(code);
+        if (!live) return;
+        setSnapshot(previous => ({ value: isBotDisplayInvalidation(code) ? null : previous.value, error: code }));
       } finally {
         if (live) setLoading(false);
       }
@@ -67,9 +75,9 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
     const offBot = clientApi.onProjectAgentChanged?.(event => {
       if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
     });
-    void reader.request();
+    void reader.start();
     return () => { live = false; reader.stop(); offMatter?.(); offBot?.(); };
-  }, [workspaceId]);
+  }, [workspaceId, slot]);
   const reload = useCallback(() => refresh.current?.request(), []);
   const loadMore = (group: MatterGroup) => {
     pages.current[group] = (pages.current[group] ?? 0) + 1;

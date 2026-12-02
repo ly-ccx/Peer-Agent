@@ -58,3 +58,19 @@ test('unmounted conversations drop pending refreshes', async () => {
   refresh.stop(); release(); await first; await refresh.request();
   assert.equal(reads, 1);
 });
+
+test('the first read starts synchronously and subsequent events still coalesce for 80 ms', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reads = 0;
+  const refresh = createConversationRefresh(async () => { reads++; }, { delayMs: 80 });
+  const first = refresh.start();
+  assert.equal(reads, 1);
+  await first;
+  const batch = refresh.request();
+  for (let i = 0; i < 20; i++) assert.equal(refresh.request(), batch);
+  t.mock.timers.tick(79);
+  assert.equal(reads, 1);
+  t.mock.timers.tick(1);
+  await batch;
+  assert.equal(reads, 2);
+});

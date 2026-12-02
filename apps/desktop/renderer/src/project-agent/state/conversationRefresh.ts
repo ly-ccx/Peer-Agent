@@ -10,7 +10,7 @@ export function createConversationRefresh(read: () => Promise<void>, { delayMs =
     releaseDelay = resolve;
     timer = setTimeout(() => { timer = null; releaseDelay = null; resolve(); }, delayMs);
   }) : Promise.resolve();
-  const request = (): Promise<void> => {
+  const enqueue = (immediate: boolean): Promise<void> => {
     if (stopped) return Promise.resolve();
     pending = true;
     if (!active) return Promise.resolve();
@@ -18,7 +18,8 @@ export function createConversationRefresh(read: () => Promise<void>, { delayMs =
     running = (async () => {
       try {
         while (pending && !stopped && active) {
-          if (delayMs > 0) await delay();
+          if (!immediate && delayMs > 0) await delay();
+          immediate = false;
           if (stopped || !active) break;
           pending = false;
           await read();
@@ -29,7 +30,8 @@ export function createConversationRefresh(read: () => Promise<void>, { delayMs =
     })();
     return running;
   };
-  return { request, setActive: (next: boolean) => {
+  const request = () => enqueue(false);
+  return { request, start: () => enqueue(true), setActive: (next: boolean) => {
     if (stopped || active === next) return Promise.resolve();
     active = next;
     return active ? request() : Promise.resolve();

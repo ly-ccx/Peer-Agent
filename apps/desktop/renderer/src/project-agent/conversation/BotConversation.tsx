@@ -28,6 +28,7 @@ import { taskConversationContext, type TaskConversationContext, type TaskConvers
 
 export function BotConversation({
   workspaceId,
+  viewing = true,
   workIndex,
   profile,
   modelControls,
@@ -63,6 +64,7 @@ export function BotConversation({
   onRefreshWork,
 }: {
   readonly workspaceId: string;
+  readonly viewing?: boolean;
   readonly workIndex: BotWorkIndex;
   readonly profile: BotProfile;
   readonly modelControls: BotModelsControlState;
@@ -97,7 +99,7 @@ export function BotConversation({
   readonly citeRequest?: CiteTaskRequest | null;
   readonly onRefreshWork: () => Promise<void>;
 }) {
-  const conversation = useBotConversation(workspaceId);
+  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane);
   // Only real running Activity can drive the active avatar; receipts stay on user bubbles.
   const activeReply = [...conversation.viewRows].reverse().find((row): row is BotReplyRow => row.type === 'reply' && replyRowRunning(row));
   const showToolMood = useLiveToolReveal(activeReply?.activity);
@@ -215,6 +217,12 @@ export function BotConversation({
       ) : (
         <BotMessageList key={`thread:${workspaceId}`} ready={conversation.status === 'ready'} locateMessage={conversation.locateMessage}
           workspaceId={workspaceId}
+          readingIdentity={conversation.readingIdentity}
+          rememberReading={conversation.rememberReading}
+          canRememberReading={conversation.canRememberReading}
+          detached={conversation.detached}
+          onFollowLatest={conversation.resumeLatest}
+          actionsReady={conversation.actionsReady}
           workIndex={workIndex}
           avatar={avatar}
           label={label}

@@ -37,12 +37,12 @@ runInNewContext(ts.transpileModule(readFileSync(new URL('./CardView.tsx', import
 } });
 function render(card: BotChatCard, workspaceId = 'w', result: unknown = {
   approval: { workspaceId: 'w', approvalId: 'a', state: 'approved' },
-}): Element {
+}, actionsReady = true): Element {
   const factual = approvalCardReceipt('w', source, result);
   states = [false, '', factual ? { key: `w:${cardDecisionKey(source)}`, source, card: factual } : null, null, null];
   hook = 0;
   assert.ok(output.CardView);
-  const list = output.CardView({ workspaceId, cards: [card], i18n });
+  const list = output.CardView({ workspaceId, cards: [card], i18n, actionsReady });
   const children = list.props.children as Element[];
   const item = children[0]; assert.ok(typeof item.type === 'function');
   return item.type(item.props) as Element;
@@ -70,4 +70,16 @@ test('new terminal source facts win over the local receipt', () => {
   const tree = render({ ...source, resolvedState: 'resolved', resolution: { state: 'denied' }, actions: [] });
   assert.equal(tree.type, 'receipt');
   assert.equal((tree.props.card as BotChatCard).resolution?.state, 'denied');
+});
+
+
+test('cached pending actions retain their presentation and are disabled until a live read', () => {
+  const tree = render(source, 'w', { ok: true }, false);
+  assert.equal(buttons(tree), 4);
+  const controls = (node: unknown): Element[] => Array.isArray(node)
+    ? node.flatMap(controls)
+    : node && typeof node === 'object' && 'props' in node
+      ? (node as Element).type === 'button' ? [node as Element] : controls((node as Element).props.children)
+      : [];
+  assert.equal(controls(tree).every(button => button.props.disabled), true);
 });

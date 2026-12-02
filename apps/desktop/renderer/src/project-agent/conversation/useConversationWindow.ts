@@ -15,46 +15,57 @@ const isVisibleScroller = (node: HTMLDivElement | null): node is HTMLDivElement 
 
 /** Geometry/reading only. Navigation memory is bounded and never persists conversation facts. */
 export function useConversationWindow(rows: readonly BotConversationViewRow[], highlightedId: string | null, highlightRequestId: number, followRequestId = 0,
-  options: { identity: string; ready: boolean; hasOlder: boolean; locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean> }) {
+  options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean;
+    rememberReading?: (anchorId?: string) => void; canRememberReading?: () => boolean; onFollowLatest?: () => void; locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean> }) {
   const initial = useRef(conversationReadingMemory.read(options.identity));
   const scrollerRef = useRef<HTMLDivElement>(null), originRef = useRef<HTMLDivElement>(null), tailRef = useRef<HTMLDivElement>(null);
   const heights = useRef(new Map(initial.current?.heights)), tailHeight = useRef(0);
   const pinned = useRef(!highlightedId && (initial.current?.following ?? true));
   const reading = useRef<ReadingAnchor | null>(highlightedId ? null : initial.current?.anchor ?? null);
   const resizePoint = useRef<{ row: HTMLElement; element: HTMLElement; delta: number } | null>(null);
-  const measuredWidth = useRef(0);
+  const measuredWidth = useRef(initial.current?.viewportWidth ?? 0);
   const hidden = useRef(false);
   const lastTop = useRef(initial.current?.top ?? 0);
   const pendingRestore = useRef<ReadingAnchor | null>(!pinned.current ? reading.current : null);
   const located = useRef<string | null>(null), restoration = useRef(0), navigationEpoch = useRef(0);
   const gesture = useRef<{ active: boolean; direction: Direction }>({ active: false, direction: 'unknown' });
   const gestureTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), touchY = useRef<number | null>(null);
-  const [revision, setRevision] = useState(0), [top, setTop] = useState(initial.current?.top ?? 0), [height, setHeight] = useState(0);
-  const [following, setFollowing] = useState(pinned.current), [restoreStatus, setRestoreStatus] = useState<'none' | 'loading' | 'more' | 'missing'>('none');
-  const [referenceStatus, setReferenceStatus] = useState<'none' | 'loading' | 'missing'>('none');
+  const [revision, setRevision] = useState(0);
   const referenceRequest = useRef(0);
   const latest = useRef(options); latest.current = options;
   const previousKeys = useRef<readonly string[]>([]), nextKeys = rows.map(conversationRowKey);
   if (nextKeys.length !== previousKeys.current.length || nextKeys.some((key, index) => key !== previousKeys.current[index])) previousKeys.current = nextKeys;
   const keys = previousKeys.current;
   const offsets = useMemo(() => conversationOffsets(keys, heights.current), [keys, revision]);
+  const [top, setTop] = useState(() => reading.current
+    ? restoreConversationOffset(keys, offsets, reading.current, initial.current?.origin) ?? initial.current?.top ?? 0
+    : initial.current?.top ?? 0);
+  const [height, setHeight] = useState(initial.current?.viewportHeight ?? 0);
+  const [following, setFollowing] = useState(pinned.current), [restoreStatus, setRestoreStatus] = useState<'none' | 'loading' | 'more' | 'missing'>('none');
+  const [referenceStatus, setReferenceStatus] = useState<'none' | 'loading' | 'missing'>('none');
   const origin = () => {
     const node = scrollerRef.current, marker = originRef.current;
-    return node && marker ? marker.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop : 0;
+    return node && marker ? marker.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop : initial.current?.origin ?? 0;
   };
-  const view = conversationViewport(offsets, Math.max(0, top - origin()), height);
+  const viewportTop = top - origin();
+  // A saved viewport already has measured visible rows. A small overscan
+  // preserves those pixels while limiting the mounted work on a return visit.
+  const view = conversationViewport(offsets, Math.max(0, viewportTop), height,
+    initial.current?.viewportHeight ? { overscan: 2, minRows: 8, virtualizeAfter: 16 } : undefined);
   const updateTop = (value: number) => {
     lastTop.current = value;
     setTop(current => Math.abs(current - value) < 0.5 ? current : value);
   };
   const persist = () => {
-    if (!latest.current.ready || !keys.length || pendingRestore.current) return;
+    if (!latest.current.ready || !keys.length || pendingRestore.current || latest.current.canRememberReading?.() === false) return;
     const node = scrollerRef.current;
     const center = reading.current ? keys.indexOf(reading.current.key) : keys.length - 1;
     const measured = [...new Set([...keys.slice(Math.max(0, center - 60), center + 80), ...keys.slice(-20)])]
       .flatMap(key => heights.current.has(key) ? [[key, heights.current.get(key)!] as const] : []);
     conversationReadingMemory.save(options.identity, { following: pinned.current, anchor: reading.current,
-      top: isVisibleScroller(node) ? node.scrollTop : lastTop.current, heights: measured });
+      top: isVisibleScroller(node) ? node.scrollTop : lastTop.current, viewportHeight: height,
+      viewportWidth: measuredWidth.current, origin: origin(), heights: measured });
+    latest.current.rememberReading?.(pinned.current ? undefined : reading.current?.messageId);
   };
   const saveOnLeave = useRef(persist); saveOnLeave.current = persist;
   useLayoutEffect(() => () => saveOnLeave.current(), [options.identity]);
@@ -82,6 +93,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     located.current = highlightedId ? `${highlightRequestId}:${highlightedId}` : null;
     cancelRestore(); gesture.current.active = false; clearTimeout(gestureTimer.current);
     pinned.current = true; reading.current = null; setFollowing(true);
+    latest.current.onFollowLatest?.();
     const node = scrollerRef.current;
     if (isVisibleScroller(node)) { node.scrollTop = node.scrollHeight; updateTop(node.scrollTop); }
     else if (node) hidden.current = true;
@@ -301,7 +313,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         return;
       }
       if (pendingRestore.current) { updateTop(node.scrollTop); return; }
-      const decision = resolveThreadFollowAfterScroll({ currentlyFollowing: pinned.current, atBottom: node.scrollHeight - node.scrollTop - node.clientHeight < 80,
+      const decision = resolveThreadFollowAfterScroll({ currentlyFollowing: pinned.current, atBottom: !latest.current.detached && node.scrollHeight - node.scrollTop - node.clientHeight < 80,
         userInitiated: gesture.current.active, direction: gesture.current.direction });
       pinned.current = decision.nextFollowing; setFollowing(decision.nextFollowing);
       if (decision.shouldReaffirmBottom) requestFollow();

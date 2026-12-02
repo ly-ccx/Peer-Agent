@@ -25,13 +25,13 @@ export function conversationRowAt(offsets: readonly number[], top: number): numb
   return low;
 }
 
-export function conversationViewport(offsets: readonly number[], top: number, height: number) {
+export function conversationViewport(offsets: readonly number[], top: number, height: number, { overscan = 6, minRows = 24, virtualizeAfter = 40 } = {}) {
   const count = offsets.length - 1;
-  if (count <= 40) return { start: 0, end: count, before: 0, after: 0 };
+  if (count <= virtualizeAfter) return { start: 0, end: count, before: 0, after: 0 };
   const first = conversationRowAt(offsets, Math.max(0, top));
   const last = conversationRowAt(offsets, Math.max(0, top) + height);
-  const start = Math.max(0, first - 6);
-  const end = Math.min(count, Math.max(start + 24, last + 7));
+  const start = Math.max(0, first - overscan);
+  const end = Math.min(count, Math.max(start + minRows, last + overscan + 1));
   return { start, end, before: offsets[start]!, after: offsets[count]! - offsets[end]! };
 }
 

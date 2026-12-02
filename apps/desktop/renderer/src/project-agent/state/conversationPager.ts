@@ -5,6 +5,8 @@ type DecisionSnapshot = import('@peer-agent/protocol').BotDecisionSnapshot;
 type DeliveryRead = import('@peer-agent/protocol').BotInputDeliveryRead;
 interface Page extends Partial<DecisionSnapshot>, DeliveryRead {
   readonly ok: boolean;
+  readonly code?: string;
+  readonly sourceVersion?: string;
   readonly messages?: readonly Record<string, unknown>[];
   readonly nextCursor?: string | null;
   readonly familiarizeOffer?: unknown;
@@ -13,22 +15,66 @@ interface Page extends Partial<DecisionSnapshot>, DeliveryRead {
   readonly activityRevision?: number;
 }
 
+export interface ConversationReadingSnapshot {
+  readonly messages: readonly BotChatMessage[];
+  readonly nextCursor: string | null;
+  readonly sourceVersion?: string;
+  readonly familiarizeOffer?: unknown;
+}
+export interface ConversationWindow {
+  readonly latest: ConversationReadingSnapshot;
+  readonly anchor?: ConversationReadingSnapshot;
+  readonly joinLatest?: boolean;
+}
+
+function displayMessage(message: BotChatMessage): BotChatMessage {
+  if (!message.rounds.length && !message.images && !message.attachments?.some(item => item.dataUrl)) return message;
+  const { images: _images, ...display } = message;
+  return { ...display, rounds: [], attachments: display.attachments?.map(({ dataUrl: _inline, ...reference }) => reference) };
+}
+
+const snapshot = (page: Page, messages: readonly BotChatMessage[]): ConversationReadingSnapshot => ({
+  messages, nextCursor: page.nextCursor ?? null, sourceVersion: page.sourceVersion, familiarizeOffer: page.familiarizeOffer,
+});
+export function conversationDisplaySnapshot(page: Page): ConversationReadingSnapshot {
+  return snapshot(page, (page.messages ?? []).flatMap(row => {
+    const message = normalizeBotMessage(row);
+    return message ? [displayMessage(message)] : [];
+  }));
+}
+
 export const CONVERSATION_REFRESH_PAGE_BUDGET = 4;
 export class ConversationCatchUpRequired extends Error {
   constructor() { super('CONVERSATION_CATCH_UP_REQUIRED'); }
 }
 
 /** Recent reads and older reads share one cursor owner; stopping drops late results. */
-export function createConversationPager({ read, publish }: {
+export function createConversationPager({ read, publish, seed, onHistoryReplaced }: {
+  readonly seed?: ConversationWindow;
+  readonly onHistoryReplaced?: () => void;
   readonly read: (params: { latest: true; limit: number; before?: string }) => Promise<Page>;
-  readonly publish: (snapshot: DeliveryRead & { messages: readonly BotChatMessage[]; hasOlder: boolean; familiarizeOffer?: unknown; activity?: import('@peer-agent/protocol').ProjectAgentActivity | null; activityRevision?: number }) => void;
+  readonly publish: (snapshot: DeliveryRead & { messages: readonly BotChatMessage[]; hasOlder: boolean; detached: boolean; familiarizeOffer?: unknown; activity?: import('@peer-agent/protocol').ProjectAgentActivity | null; activityRevision?: number }) => void;
 }) {
-  let messages: BotChatMessage[] = [];
-  let cursor: string | null = null;
-  let initialized = false;
+  let latest = seed?.latest;
+  let activity: Page['activity'];
+  let detached = Boolean(seed?.anchor && !seed.joinLatest);
+  let messages: readonly BotChatMessage[] = seed?.anchor && seed.joinLatest
+    ? [...seed.anchor.messages, ...seed.latest.messages] : (seed?.anchor ?? latest)?.messages ?? [];
+  let cursor = (seed?.anchor ?? latest)?.nextCursor ?? null;
+  let initialized = Boolean(seed);
+  const boundaries = new Map<string, { before?: string; next: string | null; first: boolean; sourceVersion?: string }>();
+  const rememberBoundary = (items: readonly BotChatMessage[], next: string | null, before?: string, sourceVersion?: string) => {
+    items.forEach((message, index) => {
+      if (message.kind !== 'agent_turn') boundaries.set(message.id, { before, next, first: index === 0, sourceVersion });
+    });
+  };
+  if (seed) {
+    rememberBoundary(seed.latest.messages, seed.latest.nextCursor, undefined, seed.latest.sourceVersion);
+    if (seed.anchor) rememberBoundary(seed.anchor.messages, seed.anchor.nextCursor, undefined, seed.anchor.sourceVersion);
+  }
   let stopped = false;
   let tail = Promise.resolve();
-  let bridge: { first: Page; fetched: BotChatMessage[]; next: string; visited: Set<string>; known: Set<string> } | null = null;
+  let bridge: { first: Page; fetched: BotChatMessage[]; next: string; visited: Set<string>; known: Set<string>; latest: ConversationReadingSnapshot } | null = null;
   const serial = <T>(job: () => Promise<T>) => {
     const next = tail.then(async () => { if (!stopped) return await job(); });
     tail = next.then(() => {}, () => {});
@@ -40,11 +86,12 @@ export function createConversationPager({ read, publish }: {
     const work = !before ? bridge : null;
     // The Host attaches process records to their public messages. They can
     // recur on different pages, so only public rows prove cursor overlap.
-    const known = work?.known ?? new Set(messages.filter(message => message.createdAt && message.kind !== 'agent_turn').map(message => message.id));
-    const previousById = new Map(messages.map(message => [message.id, message]));
+    const known = work?.known ?? new Set((detached ? latest?.messages ?? [] : messages).filter(message => message.createdAt && message.kind !== 'agent_turn').map(message => message.id));
+    const previousById = new Map([...latest?.messages ?? [], ...messages].map(message => [message.id, message]));
     let fetched: BotChatMessage[] = work?.fetched ?? [];
     let next = work?.next ?? before;
     let first: Page | null = work?.first ?? null;
+    let fetchedLatest = work?.latest;
     const visited = work?.visited ?? new Set<string>();
     let reads = 0;
     try {
@@ -52,18 +99,21 @@ export function createConversationPager({ read, publish }: {
         const result = await read({ latest: true, limit: CONVERSATION_PAGE_SIZE, ...(next ? { before: next } : {}) });
         reads++;
         if (stopped) return;
-        if (!result?.ok) throw new Error('Conversation read failed');
+        if (!result?.ok) throw new Error(result?.code ?? 'Conversation read failed');
         first ??= result;
         const incoming = (result.messages ?? []).flatMap(raw => {
           const message = normalizeBotMessage(raw), previous = message && previousById.get(message.id);
           return message ? [previous && conversationValuesEqual(previous, message) ? previous : message] : [];
         });
+        if (!next) fetchedLatest = snapshot(result, incoming);
+        rememberBoundary(incoming, result.nextCursor ?? null, next, result.sourceVersion);
         fetched = [...incoming, ...fetched];
+        if (detached && !before) break;
         if (before || !initialized || !known.size || incoming.some(message => known.has(message.id)) || !result.nextCursor) break;
         if (visited.has(result.nextCursor)) throw new Error('Conversation cursor did not advance');
         visited.add(result.nextCursor); next = result.nextCursor;
         if (reads >= CONVERSATION_REFRESH_PAGE_BUDGET) {
-          bridge = { first, fetched, next, visited, known };
+          bridge = { first, fetched, next, visited, known, latest: fetchedLatest! };
           throw new ConversationCatchUpRequired();
         }
       }
@@ -71,14 +121,25 @@ export function createConversationPager({ read, publish }: {
       if (!(error instanceof ConversationCatchUpRequired)) bridge = null;
       throw error;
     }
-    if (!before) bridge = null;
+    if (!before) {
+      bridge = null;
+      // A successful empty tail after a nonempty one is a history reset.
+      if (latest?.messages.length && !fetchedLatest?.messages.length) {
+        messages = []; cursor = null; detached = false; initialized = false;
+        boundaries.clear();
+        onHistoryReplaced?.();
+      }
+      latest = fetchedLatest;
+      if (!resumed) activity = first?.activity;
+    }
+    const refreshDetached = detached && !before;
     // Direction comes from the cursor, not timestamps (which can be identical).
     const freshIds = new Set(fetched.map(message => message.id));
     // Unpersisted host cards are a snapshot, not paginated chat history.
-    const retained = before ? messages : messages.filter(message => !(message.kind === 'system_card'
+    const retained = before || refreshDetached ? messages : messages.filter(message => !(message.kind === 'system_card'
       && !message.createdAt && message.cards.some(card => card.cardId === message.id)));
     const byId = new Map([...retained, ...fetched].map(message => [message.id, message]));
-    const order = before ? [...fetched, ...retained] : [...retained.filter(message => !freshIds.has(message.id)), ...fetched];
+    const order = refreshDetached ? messages : before ? [...fetched, ...retained] : [...retained.filter(message => !freshIds.has(message.id)), ...fetched];
     let nextMessages = [...new Set(order.map(message => message.id))].map(id => byId.get(id)!);
     if (!resumed && first && 'activeReplyQuestionId' in first) {
       const active = first.activeReplyQuestionId;
@@ -90,9 +151,9 @@ export function createConversationPager({ read, publish }: {
       });
     }
     if (nextMessages.length !== messages.length || nextMessages.some((message, index) => message !== messages[index])) messages = nextMessages;
-    if (before || !initialized || !known.size) cursor = first!.nextCursor ?? null;
+    if (!refreshDetached && (before || !initialized || !known.size)) cursor = first!.nextCursor ?? null;
     initialized = true;
-    publish({ messages, hasOlder: cursor !== null,
+    publish({ messages, hasOlder: cursor !== null, detached,
       ...(!before && first ? {
         pendingInputs: first.pendingInputs,
         pendingInputsTotal: first.pendingInputsTotal,
@@ -100,11 +161,56 @@ export function createConversationPager({ read, publish }: {
       } : {}),
       ...(!before && !resumed ? { familiarizeOffer: first!.familiarizeOffer, activity: first!.activity, activityRevision: first!.activityRevision } : {}) });
   };
+  let remembered: { latest: ConversationReadingSnapshot; rows: readonly BotChatMessage[]; anchorId?: string; window: ConversationWindow } | undefined;
   return {
+    latestActivity: () => activity ?? null,
+    latestMessageId: () => latest?.messages.reduce<string | undefined>((id, message) =>
+      message.kind === 'user_input' || message.kind === 'agent_reply' ? message.id : id, undefined),
+    windowFor(anchorId?: string) {
+      if (!latest) return undefined;
+      if (remembered?.latest === latest && remembered.rows === messages && remembered.anchorId === anchorId) return remembered.window;
+      const newest = remembered?.latest === latest ? remembered.window.latest : { ...latest, messages: latest.messages.map(displayMessage) };
+      const remember = (window: ConversationWindow) => {
+        remembered = { latest: latest!, rows: messages, anchorId, window };
+        return window;
+      };
+      if (!anchorId || latest.messages.some(message => message.id === anchorId)) return remember({ latest: newest });
+      const index = messages.findIndex(message => message.id === anchorId);
+      if (index < 0) return remember({ latest: newest });
+      // Keep enough of both sides of the reading point to restore the viewport.
+      // If the slice starts inside a Host page, its request cursor can replay
+      // that page and the pager's stable IDs remove the intentional overlap.
+      const start = Math.max(0, Math.min(index - Math.floor(CONVERSATION_PAGE_SIZE / 2), messages.length - CONVERSATION_PAGE_SIZE));
+      const segment = messages.slice(start, start + CONVERSATION_PAGE_SIZE);
+      const newestPublic = latest.messages.find(message => message.kind !== 'agent_turn');
+      const overlap = segment.findIndex(message => message.id === newestPublic?.id);
+      const joinLatest = overlap > 0;
+      const latestIds = new Set(latest.messages.map(message => message.id));
+      const rows = joinLatest ? segment.slice(0, overlap).filter(message => !latestIds.has(message.id)) : segment;
+      const boundary = rows.map(message => boundaries.get(message.id)).find(Boolean);
+      const nextCursor = boundary ? boundary.first ? boundary.next : boundary.before ?? boundary.next : cursor;
+      return remember({ latest: newest, anchor: { messages: rows.map(displayMessage), nextCursor, sourceVersion: boundary?.sourceVersion }, joinLatest });
+    },
+    resumeLatest() {
+      if (!detached || !latest || stopped) return;
+      detached = false;
+      messages = latest.messages;
+      cursor = latest.nextCursor;
+      publish({ messages, hasOlder: cursor !== null, detached, familiarizeOffer: latest.familiarizeOffer });
+    },
     refresh: () => serial(() => page()),
     older: () => serial(async () => { if (cursor) await page(cursor); }),
     locate: (id: string, maxPages = CONVERSATION_REFRESH_PAGE_BUDGET, isActive: () => boolean = () => true) => serial(async () => {
       let pages = 0;
+      if (detached && latest?.messages.some(message => message.id === id)) {
+        if (!stopped && isActive()) {
+          detached = false;
+          messages = latest.messages;
+          cursor = latest.nextCursor;
+          publish({ messages, hasOlder: cursor !== null, detached });
+        }
+        return !stopped && isActive();
+      }
       while (!stopped && isActive() && cursor && pages++ < maxPages && !messages.some(message => message.id === id)) {
         const before = cursor;
         await page(before);
