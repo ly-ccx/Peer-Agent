@@ -70,6 +70,7 @@ const state = {
   channel: 'stable',
   /** 流程阶段 */
   phase: 'idle',
+  installRequested: false,
   availableVersion: undefined,
   packageSizeBytes: undefined,
   progressTracker: undefined,
@@ -401,18 +402,19 @@ export async function openReleasePage() {
 }
 
 /** 退出并安装已下载的更新（下载完成后调用）。 */
-export function quitAndInstall() {
+export function quitAndInstall({ shutdown = (install) => install() } = {}) {
   if (!state.enabled) {
     log('quitAndInstall skipped (disabled).');
     return;
   }
-  if (state.phase !== 'downloaded') return;
+  if (state.phase !== 'downloaded' || state.installRequested) return;
   if (!isEligibleUpdate(state.availableVersion)) {
     clearUnavailableUpdate(state.availableVersion);
     return;
   }
-  // isSilent=false, isForceRunAfter=true
-  autoUpdater.quitAndInstall(false, true);
+  state.installRequested = true;
+  // The lifecycle resumes installation after Desktop and the shared Core drain.
+  return shutdown(() => autoUpdater.quitAndInstall(false, true));
 }
 
 /**

@@ -1,0 +1,137 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+import { compareVersions } from './update-version.mjs';
+
+const exec = promisify(execFile);
+const PROCESS_PROBE_TIMEOUT_MS = 500;
+
+export function sameDaemon(left, right) {
+  return Boolean(left && right && left.pid === right.pid && left.authToken === right.authToken);
+}
+
+export function daemonHandoffError(code, message, cause) {
+  return Object.assign(new Error(message, { cause }), { code, daemonHandoff: true });
+}
+
+export function daemonVersionIsOlder(actual, expected) {
+  try {
+    return compareVersions(actual, expected) < 0;
+  } catch {
+    return false;
+  }
+}
+
+export function daemonConnectOptions({ transport, endpoint }) {
+  if (transport === 'tcp') {
+    const address = new URL(endpoint.startsWith('tcp://') ? endpoint : `tcp://${endpoint}`);
+    if (!['127.0.0.1', '[::1]'].includes(address.hostname)
+      || !address.port || address.username || address.password || address.pathname
+      || address.search || address.hash) {
+      throw new Error('Peer Core daemon TCP endpoint must be a loopback address with a port');
+    }
+    return { host: address.hostname.replace(/^\[|\]$/g, ''), port: Number(address.port) };
+  }
+  if (endpoint.startsWith('/') || endpoint.startsWith('\\\\.\\pipe\\')) return { path: endpoint };
+  throw new Error('Invalid local Peer Core daemon endpoint');
+}
+
+function isDaemonProcessGone(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
+
+export async function waitForDaemonExit(pid, deadline) {
+  while (!isDaemonProcessGone(pid)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await delay(Math.min(30, remaining));
+  }
+  return true;
+}
+
+async function unixDaemonIdentity({ pid, startedAt }) {
+  const recordedStart = Date.parse(startedAt);
+  if (!Number.isFinite(recordedStart)) return null;
+  try {
+    const options = {
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+      timeout: PROCESS_PROBE_TIMEOUT_MS,
+    };
+    const { stdout: identity } = await exec('/bin/ps', [
+      '-ww', '-p', String(pid), '-o', 'lstart=', '-o', 'comm=',
+    ], options);
+    const match = identity.trim().match(/^(.{24})\s+(.+)$/u);
+    if (!match || !/(^|\/)peer-native$/u.test(match[2])) return null;
+    const processStart = Date.parse(`${match[1]} UTC`);
+    // The descriptor is published after process creation. ps reports whole seconds.
+    if (!(processStart <= recordedStart && recordedStart - processStart < 30_000)) return null;
+    const { stdout: command } = await exec('/bin/ps', [
+      '-ww', '-p', String(pid), '-o', 'args=',
+    ], options);
+    if (!/(^|\/)peer-native core --daemon$/u.test(command.trim())) return null;
+    return identity;
+  } catch {
+    return null;
+  }
+}
+
+async function ownsUnixEndpoint({ pid, endpoint }) {
+  try {
+    const lsof = process.platform === 'darwin' ? '/usr/sbin/lsof' : '/usr/bin/lsof';
+    const { stdout } = await exec(lsof, ['-nP', '-a', '-p', String(pid), '-U', '-Fn'], {
+      timeout: PROCESS_PROBE_TIMEOUT_MS,
+    });
+    const name = `n${endpoint}`;
+    return stdout.split('\n').some(line => line === name || line.startsWith(`${name} type=`));
+  } catch {
+    return false;
+  }
+}
+
+export async function isLegacyUnixDaemon(descriptor) {
+  return process.platform !== 'win32' && Boolean(await unixDaemonIdentity(descriptor));
+}
+
+export async function signalLegacyDaemon(descriptor, readCurrent, { authenticated, dataHome, deadline }) {
+  // Windows detached processes have no catchable SIGTERM equivalent. Their
+  // supported daemon versions use the authenticated shutdown RPC.
+  if (process.platform === 'win32' || !sameDaemon(readCurrent(), descriptor)) return false;
+  const identity = await unixDaemonIdentity(descriptor);
+  if (!identity || (!authenticated && !await ownsUnixEndpoint(descriptor))) return false;
+  const currentIdentity = await unixDaemonIdentity(descriptor);
+  const current = readCurrent();
+  if (currentIdentity !== identity || !sameDaemon(current, descriptor)
+    || current.serverVersion !== descriptor.serverVersion || current.endpoint !== descriptor.endpoint) {
+    return false;
+  }
+  // Concurrent upgraders may both authenticate before the first signal is sent.
+  // Keep the claim for this generation until it exits or the wait expires.
+  const instance = createHash('sha256').update(descriptor.authToken).digest('hex').slice(0, 24);
+  const claim = path.join(dataHome, `.core-daemon-sigterm-${descriptor.pid}-${instance}`);
+  try {
+    writeFileSync(claim, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    if (!sameDaemon(readCurrent(), descriptor) || isDaemonProcessGone(descriptor.pid)) return false;
+    process.kill(descriptor.pid, 'SIGTERM');
+    await waitForDaemonExit(descriptor.pid, deadline);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    throw error;
+  } finally {
+    unlinkSync(claim);
+  }
+}

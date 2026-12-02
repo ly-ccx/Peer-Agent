@@ -2036,12 +2036,14 @@ dependencies = [
 name = "peer-core-rpc"
 version = "0.1.0-rc.49"
 dependencies = [
+ "fs2",
  "peer-project-agent",
  "peer-protocol",
  "peer-runtime",
  "peer-store",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "uuid",

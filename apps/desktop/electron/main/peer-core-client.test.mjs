@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -96,6 +96,273 @@ function fixtureDaemonArgs(mode, endpoint) {
 function fixtureDaemonEndpoint(home) {
   return process.platform === 'win32' ? `\\\\.\\pipe\\peer-stderr-${randomUUID()}` : path.join(home, 'c.sock');
 }
+
+const releaseVersion = readFileSync(path.join(REPO_ROOT, 'VERSION'), 'utf8').trim();
+const olderVersion = '0.1.0-rc.48';
+const newerVersion = '999.0.0';
+const legacyDaemonFixture = String.raw`
+  const { writeFileSync } = require('node:fs');
+  const net = require('node:net');
+  const { createInterface } = require('node:readline');
+  const options = JSON.parse(process.env.PEER_TEST_DAEMON);
+  const authToken = 'isolated-upgrade-test';
+  const sockets = new Set();
+  const server = net.createServer(socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    createInterface({ input: socket }).on('line', line => {
+      const { method, id, params } = JSON.parse(line);
+      const reply = (data, callback) => socket.write(JSON.stringify({ jsonrpc: '2.0', id, ...data }) + '\n', callback);
+      if (method === 'core.initialize') {
+        if (options.hangInitialize) return;
+        if (params.authToken !== authToken) {
+          reply({ error: { code: -32005, message: 'unauthorized' } });
+          return;
+        }
+        reply({ result: { protocolVersion: 1, pid: process.pid, server: { version: options.serverVersion } } });
+      } else if (method === 'core.shutdown') {
+        if (options.hangShutdown) return;
+        if (!options.shutdownRpc) {
+          reply({ error: { code: -32601, message: 'Method not found' } });
+          return;
+        }
+        reply({ result: { daemonShutdown: true } }, () => stop('core.shutdown'));
+      }
+    });
+  });
+  function stop(via) {
+    if (!process.connected) return;
+    writeFileSync('stopped', via);
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    // Leave the descriptor behind to exercise native stale-artifact recovery.
+    process.disconnect();
+  }
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  server.listen(options.endpoint, () => {
+    writeFileSync('core-daemon.json', JSON.stringify({
+      version: 1,
+      pid: process.pid,
+      endpoint: options.endpoint,
+      transport: process.platform === 'win32' ? 'named_pipe' : 'unix',
+      authToken,
+      serverVersion: options.descriptorVersion,
+      startedAt: new Date().toISOString(),
+    }));
+    process.send('ready');
+  });
+`;
+
+async function startLegacyFixture(t, home, {
+  descriptorVersion = olderVersion,
+  serverVersion = descriptorVersion,
+  shutdownRpc = false,
+  hangInitialize = false,
+  hangShutdown = false,
+  forceNativeName = false,
+} = {}) {
+  writeFileSync(path.join(home, 'core'), legacyDaemonFixture);
+  const binary = forceNativeName ? path.join(home, 'peer-native') : process.execPath;
+  if (forceNativeName) {
+    copyFileSync(process.execPath, binary);
+    chmodSync(binary, 0o700);
+  }
+  const child = spawn(binary, ['core', '--daemon'], {
+    cwd: home,
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PEER_AGENT_HOME: home,
+      PEER_TEST_DAEMON: JSON.stringify({
+        endpoint: fixtureDaemonEndpoint(home),
+        descriptorVersion,
+        serverVersion,
+        shutdownRpc,
+        hangInitialize,
+        hangShutdown,
+      }),
+    },
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  const ready = await Promise.race([once(child, 'message').then(([msg]) => msg), exited.then(() => 'exited')]);
+  assert.equal(ready, 'ready');
+  return { child, exited };
+}
+
+function upgradeClient(home, options = {}) {
+  return createPeerCoreClient({
+    binaryPath: resolveTestBinary(),
+    transport: 'daemon',
+    dataHome: home,
+    expectedServerVersion: releaseVersion,
+    logger: {},
+    ...options,
+  });
+}
+
+test('daemon upgrade replaces an older process once and shares the successor across concurrent startups', { timeout: 15_000 }, async (t) => {
+  const home = makeTempDataHome();
+  // Windows rc.48 uses the shutdown RPC. Unix also exercises the compatibility
+  // path against a process that reports MethodNotFound.
+  const windows = process.platform === 'win32';
+  t.after(home.cleanup);
+  const older = await startLegacyFixture(t, home.dir, { shutdownRpc: windows, forceNativeName: !windows });
+  const clientA = upgradeClient(home.dir);
+  const clientB = upgradeClient(home.dir);
+  try {
+    const [first, second] = await Promise.all([clientA.start(), clientB.start()]);
+    assert.equal(first.server.version, releaseVersion);
+    assert.equal(second.pid, first.pid);
+    assert.notEqual(first.pid, older.child.pid);
+    assert.deepEqual(await older.exited, [0, null], 'the older process drained and exited normally');
+    assert.equal(readFileSync(path.join(home.dir, 'stopped'), 'utf8'), windows ? 'core.shutdown' : 'SIGTERM');
+    assert.equal(readPeerCoreDaemonDescriptor(home.dir).pid, first.pid);
+  } finally {
+    await clientA.dispose();
+    await clientB.dispose({ shutdownDaemon: true });
+  }
+});
+
+test('daemon upgrade recovers an older Unix daemon with an unresponsive handshake', { skip: process.platform === 'win32', timeout: 12_000 }, async (t) => {
+  const home = makeTempDataHome();
+  t.after(home.cleanup);
+  const old = await startLegacyFixture(t, home.dir, { forceNativeName: true, hangInitialize: true });
+  const client = upgradeClient(home.dir, { daemonConnectTimeoutMs: 300 });
+  try {
+    assert.equal((await client.start()).server.version, releaseVersion);
+    assert.deepEqual(await old.exited, [0, null]);
+    assert.equal(readFileSync(path.join(home.dir, 'stopped'), 'utf8'), 'SIGTERM');
+  } finally {
+    await client.dispose({ shutdownDaemon: true });
+  }
+});
+
+test('daemon upgrade preserves a newer daemon and rejects handshake version drift', { timeout: 10_000 }, async (t) => {
+  for (const descriptorVersion of [newerVersion, releaseVersion, olderVersion]) {
+    const home = makeTempDataHome();
+    await t.test('descriptor advertises ' + descriptorVersion, async (item) => {
+      item.after(home.cleanup);
+      const daemon = await startLegacyFixture(item, home.dir, { descriptorVersion, serverVersion: newerVersion });
+      const client = upgradeClient(home.dir, {
+        fallbackToStdio: true,
+        spawnImpl: () => assert.fail('must leave the existing daemon running'),
+      });
+      await assert.rejects(client.start(), { code: 'peer_core_version_mismatch' });
+      assert.equal(daemon.child.exitCode, null);
+      assert.equal(daemon.child.signalCode, null);
+      assert.equal(existsSync(path.join(home.dir, 'stopped')), false);
+      await client.dispose();
+    });
+  }
+});
+
+test('daemon upgrade never signals a stale descriptor PID belonging to another process', { timeout: 10_000 }, async (t) => {
+  const home = makeTempDataHome();
+  t.after(home.cleanup);
+  const unrelated = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], { windowsHide: true });
+  const exited = once(unrelated, 'exit');
+  t.after(async () => {
+    if (unrelated.exitCode === null && unrelated.signalCode === null) unrelated.kill();
+    await exited;
+  });
+  writeFileSync(path.join(home.dir, 'core-daemon.json'), JSON.stringify({
+    version: 1,
+    transport: process.platform === 'win32' ? 'named_pipe' : 'unix',
+    pid: unrelated.pid,
+    authToken: 'expired-token',
+    endpoint: fixtureDaemonEndpoint(home.dir),
+    serverVersion: olderVersion,
+    startedAt: new Date().toISOString(),
+  }));
+  const client = upgradeClient(home.dir);
+  try {
+    assert.equal((await client.start()).server.version, releaseVersion);
+    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+  } finally {
+    await client.dispose({ shutdownDaemon: true });
+  }
+});
+
+test('daemon upgrade can reuse an exact match and forces an authenticated stop before installing', { timeout: 10_000 }, async () => {
+  const home = makeTempDataHome();
+  const owner = upgradeClient(home.dir);
+  const installer = upgradeClient(home.dir, {
+    spawnImpl: () => assert.fail('must reuse the same version'),
+  });
+  try {
+    const first = await owner.start();
+    const second = await installer.start();
+    assert.equal(first.pid, second.pid);
+    assert.equal(installer.status().ownedDaemon, false);
+    await installer.dispose({ shutdownDaemon: true, timeoutMs: 2500 });
+    assert.throws(() => process.kill(second.pid, 0), { code: 'ESRCH' });
+    assert.equal(readPeerCoreDaemonDescriptor(home.dir), null);
+  } finally {
+    await installer.dispose();
+    await owner.dispose({ shutdownDaemon: true });
+    home.cleanup();
+  }
+});
+
+test('daemon upgrade bounds the installer wait when the active daemon ignores shutdown', { timeout: 8_000 }, async (t) => {
+  const home = makeTempDataHome();
+  t.after(home.cleanup);
+  const daemon = await startLegacyFixture(t, home.dir, {
+    descriptorVersion: releaseVersion,
+    hangShutdown: true,
+  });
+  const client = upgradeClient(home.dir);
+  await client.start();
+  const start = performance.now();
+  await client.dispose({ shutdownDaemon: true, timeoutMs: 50 });
+  assert.ok(performance.now() - start < 1_000);
+  assert.equal(client.status().state, 'disposed');
+  assert.doesNotThrow(() => process.kill(daemon.child.pid, 0));
+});
+
+test('daemon upgrade hands a workspace lease from native rc.48 to the current binary', {
+  skip: !process.env.PEER_CORE_RC48_BINARY_PATH,
+  timeout: 20_000,
+}, async (t) => {
+  const home = makeTempDataHome();
+  const oldCore = upgradeClient(home.dir, {
+    binaryPath: process.env.PEER_CORE_RC48_BINARY_PATH,
+    expectedServerVersion: olderVersion,
+  });
+  const newCore = upgradeClient(home.dir);
+  try {
+    const workspace = path.join(home.dir, 'workspace');
+    mkdirSync(workspace);
+    const previous = await oldCore.start();
+    const project = await oldCore.request('project.bot.create', {
+      workspacePath: workspace,
+      startFamiliarize: false,
+    });
+    const workspaceId = project.profile.workspaceId;
+    const leasePath = path.join(home.dir, 'project-runtime', workspaceId, 'host.lease');
+    const oldHost = await oldCore.request('project.bot.hostConfigure', { enabled: true });
+    assert.ok(oldHost.ownedWorkspaces.includes(workspaceId));
+    assert.equal(JSON.parse(readFileSync(leasePath, 'utf8')).pid, previous.pid);
+
+    const successor = await newCore.start();
+    assert.equal(successor.server.version, releaseVersion);
+    assert.notEqual(successor.pid, previous.pid);
+    assert.throws(() => process.kill(previous.pid, 0), { code: 'ESRCH' });
+    const newHost = await newCore.request('project.bot.hostConfigure', { enabled: true });
+    assert.ok(newHost.ownedWorkspaces.includes(workspaceId));
+    assert.equal(JSON.parse(readFileSync(leasePath, 'utf8')).pid, successor.pid);
+    t.diagnostic(`Workspace handed off from ${previous.server.version} PID ${previous.pid} to ${successor.server.version} PID ${successor.pid}`);
+  } finally {
+    await oldCore.dispose({ shutdownDaemon: true });
+    await newCore.dispose({ shutdownDaemon: true });
+    home.cleanup();
+  }
+});
 
 test('daemon stderr drains a multi-megabyte burst after readiness', { timeout: 10_000 }, async () => {
   const home = makeTempDataHome();
