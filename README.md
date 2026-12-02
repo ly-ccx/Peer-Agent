@@ -5,11 +5,11 @@
 <p align="center"><strong>An AI colleague for each project.</strong></p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://ly-ccx.github.io/Peer-Agent/">Website</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html">User guide</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">Downloads</a></p>
 
-Bind a repository or working folder to a **Project Bot**. It keeps the project’s rules, structure, decisions and history close at hand. Pick from eight illustrated cat identities to recognize your Bots as you move between projects.
+Bind a repository or working folder to a **Project Bot**. It keeps the project’s rules, structure, decisions and history close at hand. Give each Bot a distinctive 19° peek-in cat avatar so you can recognize it as you switch projects.
 
-Tell the Bot what you want to achieve and where it should stop for your input. It scopes the work, delegates execution and follows up in the background. Keep using the main conversation to steer. Open the **Work Panel** to see the details, and expect a compact delivery card in the main conversation when the work is verified and delivered.
+Tell the Bot what you want to achieve and where it should stop for your input. In the main conversation or a Matter thread, the Bot can read and write files, run commands, search the web and use connected Skills and MCP tools within your permissions. It can act directly or delegate to a background worker. Direct approvals and tool steps stay in the conversation. Open the **Work Panel** to follow Matters and delegated tasks. When a Matter is verified and delivered, its card takes you back to the work.
 
-> This guide follows the 0.1 Project Bot development line. This release candidate targets beta channel **`0.1.0-rc.49`**. Stable `0.0.18` uses the classic interface. Check the notes for your installed build. [Published releases](https://github.com/ly-ccx/Peer-Agent/releases)
+> This guide follows the 0.1 Project Bot development line. This branch targets beta channel **`0.1.0-rc.50`** for its release candidate. Stable `0.0.18` uses the classic interface. Check available builds and their notes on the [published releases page](https://github.com/ly-ccx/Peer-Agent/releases).
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
@@ -23,11 +23,11 @@ A **Matter** is a numbered brief for one outcome. Open it from the Work Panel to
 | Execution and evidence | The Runs that worked on the Matter, the evidence behind the result, and the reason for any wait. |
 | Discussion and decisions | The Matter’s own thread for comments, follow-ups and decisions. |
 
-The Work Panel brings Matters and delegated tasks into one list. **Needs You** appears when work awaits a decision. **In Progress** includes running, queued and waiting work. **Closed** includes delivered, successful, failed and cancelled work. Open an item for its current details, or use **History** on Desktop to search the Bot’s archive.
+The Work Panel on Desktop and in the native terminal lists Matters and delegated tasks together in compact, single-line rows. **Needs You** appears when work awaits a decision. **In Progress** includes running, queued and waiting work. **Closed** includes delivered, successful, failed and cancelled work. Open an item for its current details, or use **History** on Desktop to search the Bot’s archive.
 
 Workers bring routine questions to the main Bot. If it can decide within the agreed scope, work proceeds. A product trade-off, destructive action or missing preference can bring up a **Needs You** decision. Choose an option on Desktop or press the option number shown in the terminal. Peer records the choice and routes it back to the work. Open a Run’s collapsed **Coordination Log** to see what was discussed. Tool permissions still use their own approval controls.
 
-A Matter supports one active write Run. Read-only research can proceed alongside it, and a read-only review can overlap when it has a fixed commit and the write Run is isolated. Review evidence and Git lineage before integrating the changes.
+Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and Git lineage before integrating the changes.
 
 ## See what your Bot remembers
 
@@ -50,7 +50,7 @@ In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux
 
 On Linux x64, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb` from the release. AppImage updates use the feed for that channel, `beta-linux.yml` for preview builds or `latest-linux.yml` for stable builds that provide Linux updates.
 
-Peer Frost v2 has dark and paper-light appearances and illustrated cats that peek in from the lower left. The Work Panel opens as a rounded floating card. The conversation makes room on wide layouts, and the card stays inside the Bot’s main area on narrow layouts, keeping the sidebar and top bar available. Open Markdown, source with line numbers or a Diff beside the conversation. An eligible file outside the workspace requires confirmation for a single read-only preview.
+Peer Frost v2 has dark and paper-light appearances. In the Bot’s appearance settings, customize the tilted cat’s coat, headwear and neckwear, or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles. The Work Panel opens as a rounded floating card. The conversation makes room on wide layouts, and the card stays inside the Bot’s main area on narrow layouts, keeping the sidebar and top bar available. Open Markdown, source with line numbers or a Diff beside the conversation. An eligible file outside the workspace requires confirmation for a single read-only preview.
 
 ### Native terminal and CLI
 
@@ -65,6 +65,7 @@ Run `peer` from your project to open its Bot or bind the folder. **Peer Frost v2
 | Key | Action |
 | --- | --- |
 | `F4` / `F6` | Toggle / focus the same Work Panel. |
+| `F5` / `Shift+F5` | Toggle the focused or latest tool steps / open older steps in the conversation or Matter thread. |
 | `Enter` | Open the selected Matter or Run. Run breadcrumbs show the way back. |
 | `1` / `2` | Choose a numbered decision option while viewing the Matter outside the composer. Follow the numbers shown. |
 | `Tab` | In Matter details, switch focus to or from its comment composer. |
