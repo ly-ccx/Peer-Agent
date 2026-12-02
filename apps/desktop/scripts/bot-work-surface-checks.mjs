@@ -140,16 +140,19 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
     : await page.locator('.bot-message-author span').last().innerText();
   assert.ok(followUpHint.includes(botName), 'handoff names the main bot responsible for follow-up');
   await closeReplyDetails(page);
-  await workPanelSessionEntry(page, initial.sessions[0]);
-  const panelWork = compactRows;
-  await until(() => panelWork.getAttribute('aria-label'), text => /等待跟进|等待中/.test(text ?? ''));
+  const panelWork = await workPanelSessionEntry(page, initial.sessions[0]);
+  await until(() => panelWork.getAttribute('data-status'), status => status === 'waiting');
+  assert.equal(await panelWork.evaluate(row => row.closest('[data-group]').dataset.group), 'doing');
   assert.equal(await page.locator('.bot-work-panel [data-group="needsYou"]').count(), 0);
   change([{ ...initial.sessions[0], status: 'waiting_user', statusLabel: '等待你的选择',
     followUp: { owner: 'user', reason: 'human_request', inCurrentList: true } }]);
-  await until(() => panelWork.getAttribute('aria-label'), text => text.includes('等待你的选择'));
+  await until(() => panelWork.getAttribute('data-status'), status => status === 'attention');
+  assert.equal(await panelWork.locator('.bot-work-panel-pending').innerText(), '待确认');
+  assert.match(await panelWork.getAttribute('aria-label'), /等待你的选择/);
   assert.equal(await page.locator('.bot-work-panel [data-group="needsYou"] button[data-session-id]').count(), 1);
   change([{ ...initial.sessions[0], status: 'waiting_user', followUp: { owner: 'bot', reason: 'technical_block', inCurrentList: true }, report: { summary: '需要确认是否只使用可读取的历史记录。' } }]);
-  await until(() => panelWork.getAttribute('aria-label'), text => /等待跟进|等待中/.test(text ?? ''));
+  await until(() => panelWork.getAttribute('data-status'), status => status === 'waiting');
+  assert.equal(await page.locator('.bot-work-panel [data-group="needsYou"]').count(), 0);
   report.workPanelOwnership = { hostOwner: true, botFollowUp: true, userRequestLabel: true, movesToNeedsYou: true };
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'work-waiting.png') });
   await openReplyDetails(page, reply);
