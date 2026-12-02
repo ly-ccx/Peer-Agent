@@ -2650,15 +2650,21 @@ impl SessionSupervisor {
         }
         let _transition = self.transition_lock()?;
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let all_plans: Vec<_> = self
-            .list_workspace_plans(workspace_id)
-            .into_iter()
-            .filter(|plan| {
-                plan["delegationOrigin"]["phase"] != "queued"
-                    || (!plan["deliveryBinding"]["isolationDiagnostic"].is_object()
-                        && matter.execution_admitted(workspace_id, plan))
-            })
-            .collect();
+        let mut all_plans = self.list_workspace_plans(workspace_id);
+        for plan in &mut all_plans {
+            if plan["delegationOrigin"]["phase"] == "queued"
+                && plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+                    == "execution_resource_waiting"
+            {
+                self.retry_resource_waiting_preparation(plan)?;
+            }
+        }
+        all_plans.retain(|plan| {
+            plan["delegationOrigin"]["phase"] != "queued"
+                || plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+                    == "execution_resource_waiting"
+                || matter.execution_admitted(workspace_id, plan)
+        });
         let outcome = self.scheduler.select(workspace_id, &all_plans)?;
         let at = now_iso();
         for sid in &outcome.start {
@@ -2836,7 +2842,7 @@ impl SessionSupervisor {
         mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
         max_turns: usize,
         cancel: &CancellationToken,
-        owns_lease: impl Fn() -> bool,
+        owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
         let holds_lease = owns_lease();
         if !holds_lease {
@@ -3280,7 +3286,7 @@ impl SessionSupervisor {
                     });
             }
             let conv_res = Box::pin(
-                runtime.execute_delegated_with_extensions(
+                runtime.execute_leased_worker(
                     &ConversationOptions {
                         workspace: &target_ws,
                         conversation_id: continuation
@@ -3308,6 +3314,7 @@ impl SessionSupervisor {
                     cancel,
                     extra_providers,
                     context_extensions,
+                    &owns_lease,
                 ),
             )
             .await;
@@ -3329,6 +3336,30 @@ impl SessionSupervisor {
                     return Err(err.into());
                 }
             };
+            if conv_out.error == Some("execution_resource_waiting") {
+                let _transition = self.transition_lock()?;
+                let mut current = self.read_plan(&plan_id)?;
+                if owns_lease()
+                    && current["delegationOrigin"]["phase"] == "running"
+                    && current["delegationOrigin"]["followUpEpoch"]
+                        == plan["delegationOrigin"]["followUpEpoch"]
+                {
+                    current["delegationOrigin"]["phase"] = json!("queued");
+                    current["status"] = json!("accepted");
+                    current["updatedAt"] = json!(now_iso());
+                    self.write_plan(&current)?;
+                }
+                return Ok(EpisodeOutcome {
+                    status: "queued",
+                    content: String::new(),
+                    tool_calls: 0,
+                    stop: json!({"status":"queued","reason":"execution_resource_waiting"}),
+                    failure_detail: None,
+                    usage: conv_out.usage,
+                    lifetime_usage: conv_out.lifetime_usage,
+                    context_accounting: json!({}),
+                });
+            }
             if conv_out.error == Some("agent_loop_exhausted")
                 && !conv_out.exhausted_after_input_rejection
                 && !cancel.is_cancelled()

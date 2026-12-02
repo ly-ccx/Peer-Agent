@@ -148,7 +148,7 @@ impl WriteScope {
         self.contains(&resolved).then_some(resolved)
     }
 
-    pub(super) fn contains(&self, path: &Path) -> bool {
+    pub(crate) fn contains(&self, path: &Path) -> bool {
         !has_git_component(path)
             && (path.starts_with(&self.root) || path.starts_with(&self.temporary))
     }

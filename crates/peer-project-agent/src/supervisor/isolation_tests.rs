@@ -177,6 +177,65 @@ pub(super) fn tree(binding: &Value) -> &Path {
 }
 
 #[test]
+fn adr144_preparation_waits_on_the_common_dir_without_losing_queue_order() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let base = init(repo);
+    let common = peer_store::git_common_dir(repo).unwrap().unwrap();
+    let mut ledger =
+        peer_store::ExecutionResourceStore::open_or_initialize(f._home.path()).unwrap();
+    let peer_store::ResourceAcquire::Acquired(hold) = ledger
+        .acquire_owned(
+            peer_protocol::ExecutionResourceOwner::DirectTurn {
+                workspace_id: "other-workspace".into(),
+                conversation_id: "bot".into(),
+                turn_id: "turn".into(),
+                tool_call_id: "call".into(),
+                host_epoch: "epoch".into(),
+            },
+            &[peer_protocol::ExecutionResourceScope::GitCommonDir {
+                path: common.to_str().unwrap().into(),
+            }],
+            None,
+            &now_iso(),
+        )
+        .unwrap()
+    else {
+        panic!("free common-dir");
+    };
+    let (session, plan) = f.spawn("auto", None, None);
+    assert_eq!(plan["delegationOrigin"]["phase"], "queued");
+    assert_eq!(
+        plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+        "execution_resource_waiting"
+    );
+    assert!(plan["deliveryBinding"]["executionRoot"].is_null());
+    let supervisor = f.host.supervisor();
+    let queued = supervisor.scheduler.load_queue(&f.scope);
+    assert_eq!(queued.len(), 1);
+    assert!(
+        supervisor
+            .promote_queued(&f.scope, true)
+            .unwrap()
+            .start
+            .is_empty()
+    );
+    assert_eq!(supervisor.scheduler.load_queue(&f.scope), queued);
+
+    ledger.finish_owned(&hold, &now_iso()).unwrap();
+    assert_eq!(
+        supervisor.promote_queued(&f.scope, true).unwrap().start,
+        [session.session_id]
+    );
+    let plan = supervisor.read_plan(&session.plan_id).unwrap();
+    assert_eq!(
+        git(tree(&plan["deliveryBinding"]), &["rev-parse", "HEAD"]),
+        base
+    );
+    assert_eq!(supervisor.scheduler.load_queue(&f.scope), queued);
+}
+
+#[test]
 fn adr144_auto_clean_and_dirty_workspace_keep_main_head_index_and_files() {
     let f = Fixture::new();
     let repo = f.workspace.path();

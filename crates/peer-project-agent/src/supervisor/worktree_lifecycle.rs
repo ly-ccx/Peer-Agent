@@ -198,17 +198,13 @@ impl SessionSupervisor {
             }
             None
         };
-        let resource = peer_store::directory_resource(root, false)
+        let scopes = [peer_protocol::ExecutionResourceScope::Directory {
+            path: root.to_str().ok_or_else(blocked)?.to_owned(),
+        }];
+        let blocker = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
+            .and_then(|store| store.inspect_owned_resources(&scopes))
             .map_err(|error| ProjectError::code(error.code()))?;
-        let claims = peer_store::ExecutionResourceStore::initialize(&self.data_home, None)
-            .and_then(|store| store.snapshot())
-            .map_err(|error| ProjectError::code(error.code()))?;
-        if claims.iter().any(|claim| {
-            claim["state"] != "released"
-                && claim["resourceRef"].as_str().is_some_and(|reference| {
-                    peer_store::resource_conflicts(reference, &resource.resource_ref)
-                })
-        }) {
+        if blocker.is_some() {
             return Err(blocked());
         }
         let continuation = !discard && self.load_worker_checkpoint(plan)?.is_some();
@@ -216,6 +212,7 @@ impl SessionSupervisor {
             "resolvedAt":now_iso(),
             "disposition":if discard { "discard" } else { "resume" },
             "priorWorkerConversationId":origin["workerConversationId"],
+            "priorExecutionGeneration":origin["executionGeneration"],
             "continuedFromCheckpoint":continuation,
         });
         plan["runner"]["blockedReason"] = Value::Null;
@@ -225,6 +222,10 @@ impl SessionSupervisor {
             plan["runner"]["status"] = json!("cancelled");
         } else {
             plan["runner"]["status"] = json!("paused");
+            plan["runner"]["interruption"] = Value::Null;
+            plan["runner"]["waitingOnUser"] = Value::Null;
+            plan["delegationOrigin"]["executionGeneration"] =
+                json!(uuid::Uuid::new_v4().to_string());
             plan["delegationOrigin"]["continueWorkerConversation"] = json!(continuation);
         }
         Ok(())
@@ -315,6 +316,7 @@ impl SessionSupervisor {
         let binding = &plan["deliveryBinding"];
         let before = binding["expectedTargetTip"]
             .as_str()
+            .or_else(|| binding["targetTip"].as_str())
             .or_else(|| {
                 (binding["baseRef"] == "HEAD" || binding["requestedIsolation"].is_null())
                     .then_some(handle.baseline_commit.as_str())

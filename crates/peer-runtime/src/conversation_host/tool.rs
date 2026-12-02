@@ -48,6 +48,7 @@ impl UnpreparedRejection<'_> {
 impl Host<'_> {
     pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
         self.check_delegated_action_gate()?;
+        self.admit_worker_checkout()?;
         self.source_current()?;
         if let Some(worker) = &mut self.worker {
             worker.admit_tool()?;
@@ -216,7 +217,7 @@ impl Host<'_> {
             .ok_or(HostError("tool_not_projected"))?
             .to_owned();
         let args = effect.args().clone();
-        let scopes = effect.scopes()?;
+        let scopes = self.governed_effect_scopes(effect.as_ref())?;
         let evidence = effect.evidence();
         let kind = effect.output_kind();
         let permission = effect.permission();
@@ -248,6 +249,7 @@ impl Host<'_> {
             tool: &call.name,
             write_scope: write_scope.as_ref(),
             requires_process_approval: effect.requires_process_approval(),
+            resource_scopes: &scopes,
         };
         let mut hook =
             if is_user_input || self.worker.is_some() || goal_intake.denial(&self.home).is_some() {
@@ -308,15 +310,8 @@ impl Host<'_> {
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_grant");
         let (outcome, interrupted, background) = if grant.facts["granted"] == true {
-            if let Err(error) = self.check_delegated_action_gate() {
-                (EffectOutcome::not_dispatched(error.0), Some(error), false)
-            } else {
-                let receipt =
-                    self.store
-                        .dispatch_conversation_tool(&mut self.run, &call_id, &now(), None)?;
-                self.publication(receipt)?;
-                self.launch(effect, &mut grant, &dispatch).await?
-            }
+            self.dispatch_tool(effect, &mut grant, &dispatch, &scopes)
+                .await?
         } else if let Some(error) = grant.read_path_error {
             (EffectOutcome::not_dispatched(error.0), None, false)
         } else {
@@ -407,7 +402,7 @@ impl Host<'_> {
             result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["status"] = json!(outcome.status);
         }
-        if is_user_input {
+        if is_user_input || grant.admission.is_some() {
             result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         }
         if outcome.not_dispatched {
@@ -535,6 +530,7 @@ impl Host<'_> {
         };
         if background {
             self.acknowledge_background_start(&call_id)?;
+            self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), true);
             self.publish(settled).await?;
             if let Some(error) = hook_interrupted.or(grant.terminal) {
                 return Err(error);
@@ -551,6 +547,8 @@ impl Host<'_> {
             self.owned.cancel();
             return Err(error);
         }
+        self.settle_tool_claim_after_effect(&call_id)?;
+        self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), false);
         if let (Some(worker), Some(observation)) = (&mut self.worker, observation) {
             worker.observe(observation);
         }
@@ -751,6 +749,7 @@ impl Host<'_> {
                 "permissionGrants": [],
             }))?;
         }
+        let admission = self.tool_admission()?;
         let receipt = self.store.prepare_conversation_tool(
             &mut self.run,
             &ConversationPendingTool {
@@ -761,6 +760,7 @@ impl Host<'_> {
                 args_digest,
                 phase: ConversationDispatchPhase::Prepared,
                 declared_scopes,
+                admission,
                 native_process: None,
             },
             &now(),
@@ -854,6 +854,7 @@ impl Host<'_> {
             self.owned.cancel();
             return Err(error);
         }
+        self.remember_direct_result(&call_id, &result, evidence_ref.as_deref(), false);
         self.publish(ConversationEvent::ToolSettled {
             call_id: &call_id,
             result: &result,

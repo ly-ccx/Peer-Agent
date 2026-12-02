@@ -261,6 +261,9 @@ impl ProviderRegistry {
     pub(crate) fn confine_writes(&mut self, scope: write_scope::WriteScope) {
         self.write_scope = Some(scope);
     }
+    pub(crate) fn write_scope(&self) -> Option<&write_scope::WriteScope> {
+        self.write_scope.as_ref()
+    }
     pub(crate) fn project_read_only(&self) -> Result<RuntimeProjection, HostError> {
         let mut p = self.project_for_mode(RuntimeMode::Goal, None)?;
         p.tools

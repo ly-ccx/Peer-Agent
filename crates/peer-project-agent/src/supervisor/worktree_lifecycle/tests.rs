@@ -465,6 +465,14 @@ async fn adr144_bound_worker_records_cross_root_rejections_and_isolates_child_te
         tools.push(("bash", json!({"command":"touch outside","cwd":"escape"})));
     }
     let denied = tools.len();
+    let temp_file = supervisor
+        .data_home
+        .canonicalize()
+        .unwrap()
+        .join("goal-plans")
+        .join("worktree-tmp")
+        .join(crate::sha256_hex(summary.plan_id.as_bytes()))
+        .join("scratch");
     for (name, args) in [
         ("bash", json!({"command":"printenv TMPDIR"})),
         ("bash", json!({"command":"printenv TMPDIR"})),
@@ -475,6 +483,10 @@ async fn adr144_bound_worker_records_cross_root_rejections_and_isolates_child_te
         (
             "commit_task_changes",
             json!({"paths":["isolated.txt"],"message":"Task-only commit"}),
+        ),
+        (
+            "write_file",
+            json!({"path":temp_file,"content":"task temporary file"}),
         ),
     ] {
         tools.push((name, args));
@@ -519,7 +531,7 @@ async fn adr144_bound_worker_records_cross_root_rejections_and_isolates_child_te
         .filter(|segment| segment["type"] == "tool-call")
         .map(|segment| &segment["result"])
         .collect();
-    assert_eq!(results.len(), denied + 4);
+    assert_eq!(results.len(), denied + 5);
     for result in &results[..denied] {
         assert_eq!(result["status"], "denied");
         assert!(
@@ -539,6 +551,9 @@ async fn adr144_bound_worker_records_cross_root_rejections_and_isolates_child_te
         results[denied + 3]["output"]["commitSha"],
         git(worktree, &["rev-parse", "HEAD"])
     );
+    assert_eq!(results[denied + 4]["status"], "success");
+    assert_eq!(temp_file.parent(), Some(temporary.as_path()));
+    assert_eq!(fs::read(temp_file).unwrap(), b"task temporary file");
     assert_eq!(git(worktree, &["show", "HEAD:isolated.txt"]), "worker-only");
     let approvals: Vec<_> = permission
         .0
@@ -749,6 +764,27 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
 
     git(root, &["add", "saved-later"]);
     let saved = commit(root, "Save interrupted work");
+    let mut resources = ExecutionResourceStore::open_or_initialize(&supervisor.data_home).unwrap();
+    let scope = peer_store::checkout_write_scope(root).unwrap();
+    let peer_store::ResourceAcquire::Acquired(claim) = resources
+        .acquire_owned(
+            peer_protocol::ExecutionResourceOwner::DirectTurn {
+                workspace_id: "other-workspace".into(),
+                conversation_id: "other-bot".into(),
+                turn_id: "active-turn".into(),
+                tool_call_id: "active-call".into(),
+                host_epoch: "active-host".into(),
+            },
+            &[scope],
+            None,
+            &now_iso(),
+        )
+        .unwrap()
+    else {
+        panic!("expected an uncontested worktree");
+    };
+    assert_eq!(resume().unwrap_err().code, WORKTREE_WRITE_RECONCILIATION);
+    resources.finish_owned(&claim, &now_iso()).unwrap();
     assert_eq!(resume().unwrap()["status"], "queued");
     assert_eq!(resume().unwrap()["status"], "queued");
     let mut recovered = reopened.read_plan(&writer.plan_id).unwrap();
@@ -758,6 +794,10 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
         false
     );
     assert!(recovered["runner"]["blockedReason"].is_null());
+    assert_ne!(
+        recovered["delegationOrigin"]["executionGeneration"],
+        recovered["worktreeWriteRecovery"]["priorExecutionGeneration"]
+    );
     assert!(reopened.check_execution_isolation(&mut recovered).is_ok());
     assert_eq!(git(root, &["rev-parse", "HEAD"]), saved);
 
@@ -772,6 +812,36 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
     assert_eq!(plan["status"], "cancelled");
     assert_eq!(plan["worktreeWriteRecovery"]["disposition"], "discard");
     assert_eq!(plan["worktreeCleanup"]["status"], "cleaned");
+
+    let model = start_mock_server(vec![
+        Box::new(|_| {
+            sse_tool_call(
+                "write-after-recovery",
+                "write_file",
+                &json!({"path":"resumed","content":"resumed after recovery"}),
+            )
+        }),
+        Box::new(|_| sse_text("Resumed and wrote to the recovered task worktree.")),
+    ]);
+    let episode = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &writer.session_id,
+            &mock_model(&model.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            8,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(episode.status, "completed", "{:?}", episode.stop);
+    assert_eq!(
+        fs::read(root.join("resumed")).unwrap(),
+        b"resumed after recovery"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), saved);
 }
 
 #[tokio::test]

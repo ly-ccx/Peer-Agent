@@ -121,7 +121,11 @@ impl SessionSupervisor {
         if diagnostic.is_object() {
             let reason = diagnostic["reasonCode"].clone();
             plan["status"] = json!("paused");
-            plan["delegationOrigin"]["phase"] = json!("blocked");
+            plan["delegationOrigin"]["phase"] = if reason == "execution_resource_waiting" {
+                json!("queued")
+            } else {
+                json!("blocked")
+            };
             plan["runner"]["status"] = json!("blocked");
             plan["runner"]["blockedReason"] = reason;
             if let Some(task) = plan["tasks"]
@@ -170,6 +174,36 @@ impl SessionSupervisor {
             self.open_plan_approval(plan)?;
         }
         Ok(())
+    }
+
+    pub(super) fn retry_resource_waiting_preparation(
+        &self,
+        plan: &mut Value,
+    ) -> Result<(), ProjectError> {
+        let path = plan["originWorkspacePath"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let workspace = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let id = plan["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+            .to_owned();
+        let reuse_only = plan["delegationOrigin"]["workerConversationId"].is_string();
+        let authorized = self.workspace_binding_current(workspace, &path);
+        let binding = &mut plan["deliveryBinding"];
+        if authorized && worktree::verify_target(&path, binding) {
+            self.worktrees.prepare_bound(&id, binding, reuse_only);
+            if binding["isolationDiagnostic"]["reasonCode"] == "execution_resource_waiting" {
+                return Ok(());
+            }
+        } else {
+            worktree::block_binding(binding, "verify", "target_not_authorized");
+        }
+        self.publish_isolation_result(plan)?;
+        self.finish_parent_dispatch(plan)
     }
 
     fn retry_isolation_locked(

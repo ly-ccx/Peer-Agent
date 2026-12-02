@@ -5,7 +5,12 @@
 //! - Binds target branch to live workspace HEAD at spawn time (ADR 79).
 //! - Never force-merges dirty workspaces or pushes to remotes automatically.
 
-use crate::ProjectError;
+use crate::{ProjectError, now_iso};
+use peer_protocol::{ExecutionResourceOwner, ExecutionResourceScope, WorktreeResourceAction};
+use peer_store::{
+    ExecutionResourceStore, OwnedResourceClaim, ResourceAcquire, WorktreeOperationIntent,
+    WorktreeReconciliation,
+};
 mod commit_provider;
 mod lifecycle;
 pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
@@ -18,6 +23,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+
+mod recovery;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +113,12 @@ fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
 }
 
 fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
+    let overrides = local_checkout_overrides(cwd, args)?;
+    let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
+    run_git(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>())
+}
+
+fn local_checkout_overrides(cwd: &Path, args: &[&str]) -> Result<Vec<String>, ProjectError> {
     // Git can launch configured clean/smudge/process commands even for checkout
     // and status. Preparation may only affect Git metadata and the new checkout.
     let config = git_output(
@@ -138,8 +151,7 @@ fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError>
         }
         overrides.push(format!("{key}="));
     }
-    let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
-    run_git(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>())
+    Ok(overrides)
 }
 
 fn git_path_arg(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
@@ -157,8 +169,15 @@ fn git_path_arg(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
-    let output =
-        git_output(cwd, args).map_err(|e| ProjectError::new("GIT_ERROR", e.to_string()))?;
+    let output = git_output(cwd, args).map_err(git_io_error)?;
+    git_result(output)
+}
+
+fn git_io_error(error: io::Error) -> ProjectError {
+    ProjectError::new("GIT_ERROR", error.to_string())
+}
+
+fn git_result(output: Output) -> Result<String, ProjectError> {
     if !output.status.success() {
         return Err(ProjectError::new(
             "GIT_ERROR",
@@ -476,6 +495,7 @@ pub(crate) enum Baseline<'a> {
 
 #[derive(Clone)]
 pub struct GoalWorktreeAdapter {
+    data_home: PathBuf,
     worktrees_root: PathBuf,
     management_locks: PathBuf,
     branch_prefix: String,
@@ -488,6 +508,7 @@ impl GoalWorktreeAdapter {
             .filter(|s| !s.is_empty())
             .unwrap_or("PeerAgent");
         Self {
+            data_home: data_home.as_ref().to_owned(),
             worktrees_root: data_home.as_ref().join("goal-plans").join("worktrees"),
             management_locks: data_home.as_ref().join("goal-plans").join("worktree-locks"),
             branch_prefix: prefix.trim_end_matches('/').to_owned(),
@@ -614,7 +635,9 @@ impl GoalWorktreeAdapter {
         };
         binding["mainTreeDirty"] = json!(dirty);
         if binding["targetBranch"].is_string() {
-            binding["expectedTargetTip"] = json!(resolve_commit(&repo.root, "HEAD"));
+            let tip = json!(resolve_commit(&repo.root, "HEAD"));
+            binding["targetTip"] = tip.clone();
+            binding["expectedTargetTip"] = tip;
         }
         if isolate {
             let slug = safe_segment(slug, "task").replace('.', "-");
@@ -666,20 +689,52 @@ impl GoalWorktreeAdapter {
             .common_lock(common)
             .map_err(|error| ("prepare", error.code))?;
         let path = self.worktree_dir(plan_id);
-        let parent = path.parent().ok_or(invalid)?;
-        let io_error = ("prepare", "worktree_io_error");
-        fs::create_dir_all(&self.worktrees_root).map_err(|_| io_error)?;
-        let managed = self.worktrees_root.canonicalize().map_err(|_| io_error)?;
+        self.with_management_claim(
+            WorktreeResourceAction::Prepare,
+            plan_id,
+            &path,
+            repo,
+            Some(branch),
+            &[],
+            |claim| {
+                if git_path(repo, "--show-toplevel").as_deref() != Some(repo)
+                    || git_path(repo, "--git-common-dir").as_deref() != Some(common)
+                {
+                    return Err(ProjectError::code(invalid.1));
+                }
+                self.materialize_claimed(&path, (repo, common, branch, base), reuse_only, claim)
+            },
+        )
+        .map_err(|error| match error.code {
+            "execution_resource_waiting" => ("resource_wait", error.code),
+            "worktree_identity_mismatch" => invalid,
+            _ => ("prepare", error.code),
+        })
+    }
+
+    fn materialize_claimed(
+        &self,
+        path: &Path,
+        binding: (&Path, &Path, &str, &str),
+        reuse_only: bool,
+        claim: &mut ManagementClaim,
+    ) -> Result<PathBuf, ProjectError> {
+        let (repo, common, branch, base) = binding;
+        let invalid = ProjectError::code("worktree_identity_mismatch");
+        let io_error = || ProjectError::code("worktree_io_error");
+        let parent = path.parent().ok_or_else(|| invalid.clone())?;
+        fs::create_dir_all(&self.worktrees_root).map_err(|_| io_error())?;
+        let managed = self.worktrees_root.canonicalize().map_err(|_| io_error())?;
         match fs::create_dir(parent) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(io_error),
+            Err(_) => return Err(io_error()),
         }
-        let canonical_parent = parent.canonicalize().map_err(|_| io_error)?;
-        if canonical_parent != managed.join(parent.file_name().ok_or(invalid)?) {
+        let canonical_parent = parent.canonicalize().map_err(|_| io_error())?;
+        if canonical_parent != managed.join(parent.file_name().ok_or_else(|| invalid.clone())?) {
             return Err(invalid);
         }
-        let path = canonical_parent.join(path.file_name().ok_or(invalid)?);
+        let path = canonical_parent.join(path.file_name().ok_or_else(|| invalid.clone())?);
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 if !metadata.is_dir()
@@ -691,22 +746,32 @@ impl GoalWorktreeAdapter {
                 return Ok(path);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(io_error),
+            Err(_) => return Err(io_error()),
         }
         if reuse_only {
             return Err(invalid);
         }
-        let reference = format!("refs/heads/{branch}");
-        let check = git_output(repo, &["show-ref", "--verify", "--quiet", &reference])
-            .map_err(|_| io_error)?;
-        match check.status.code() {
-            Some(0) => return Err(("prepare", "task_branch_conflict")),
-            Some(1) => {}
-            _ => return Err(("prepare", "git_preparation_failed")),
+        if recovery::branch_tip(repo, branch)
+            .map_err(|_| ProjectError::code("git_preparation_failed"))?
+            .is_some()
+        {
+            return Err(ProjectError::code("task_branch_conflict"));
         }
-        let path_arg = git_path_arg(&path).ok_or(io_error)?;
-        local_checkout_git(repo, &["worktree", "add", "-b", branch, &path_arg, base])
-            .map_err(|_| ("prepare", "git_preparation_failed"))?;
+        let path_arg = git_path_arg(&path).ok_or_else(io_error)?;
+        let checkout = ["worktree", "add", "-b", branch, &path_arg, base];
+        let overrides = local_checkout_overrides(repo, &checkout)?;
+        let args = overrides
+            .iter()
+            .flat_map(|key| ["-c", key.as_str()])
+            .chain(checkout)
+            .collect::<Vec<_>>();
+        claim.dispatch(WorktreeOperationIntent::Prepare {
+            base: base.into(),
+            target_branch: String::new(),
+        })?;
+        claim
+            .run_git(repo, &args)
+            .map_err(|_| ProjectError::code("git_preparation_failed"))?;
         if !verify_worktree(&path, repo, common, branch, base)
             || resolve_commit(&path, "HEAD").as_deref() != Some(base)
         {
@@ -751,11 +816,20 @@ impl GoalWorktreeAdapter {
         if binding["taskBranch"].is_string() {
             self.prepare_bound(plan_id, &mut binding, false);
         }
-        let field = |key| {
-            binding[key]
-                .as_str()
-                .ok_or_else(|| ProjectError::code("GIT_ERROR"))
-        };
+        let field =
+            |key| {
+                binding[key].as_str().ok_or_else(|| {
+                    match binding["isolationDiagnostic"]["reasonCode"].as_str() {
+                        Some("execution_resource_waiting") => {
+                            ProjectError::code("execution_resource_waiting")
+                        }
+                        Some("execution_outcome_unknown") => {
+                            ProjectError::code("execution_outcome_unknown")
+                        }
+                        _ => ProjectError::code("GIT_ERROR"),
+                    }
+                })
+            };
         Ok(WorktreeHandle {
             workspace_path: workspace.to_owned(),
             worktree_path: PathBuf::from(field("worktreePath")?),
@@ -799,6 +873,345 @@ impl GoalWorktreeAdapter {
         }
         files
     }
+
+    /// Safely merge the worktree task branch into the target workspace branch only when
+    /// target workspace is clean and on `target_branch`. Never auto-pushes or force-merges.
+    #[cfg(test)]
+    fn handoff_merge(&self, handle: &WorktreeHandle) -> Result<HandoffOutcome, ProjectError> {
+        self.handoff_bound(handle, &handle.baseline_commit)
+    }
+
+    #[cfg(test)]
+    fn handoff_bound(
+        &self,
+        handle: &WorktreeHandle,
+        expected_tip: &str,
+    ) -> Result<HandoffOutcome, ProjectError> {
+        self.with_management_claim(
+            WorktreeResourceAction::Handoff,
+            &handle.branch,
+            &handle.repository_root,
+            &handle.repository_root,
+            Some(&handle.target_branch),
+            &[&handle.worktree_path],
+            |claim| Self::merge_claimed(handle, expected_tip, claim),
+        )
+    }
+
+    #[cfg(test)]
+    fn merge_claimed(
+        handle: &WorktreeHandle,
+        expected_tip: &str,
+        claim: &mut ManagementClaim,
+    ) -> Result<HandoffOutcome, ProjectError> {
+        if handle.target_branch.is_empty() {
+            return Ok(HandoffOutcome::Stopped {
+                reason: "target_branch_unbound",
+                detail: "a named target branch is required".to_owned(),
+            });
+        }
+        if let Some(WorktreeOperationIntent::Handoff { before, incoming }) = &claim.completed
+            && let Some(commit_sha) = recovery::handoff_commit(
+                &handle.repository_root,
+                &handle.target_branch,
+                before,
+                incoming,
+            )?
+        {
+            return Ok(HandoffOutcome::Merged { commit_sha });
+        }
+        if !verify_handle(handle) {
+            return Err(ProjectError::code("WORKTREE_BINDING_CHANGED"));
+        }
+        let wt_dirty = local_checkout_git(&handle.worktree_path, &["status", "--porcelain"])?;
+        if !wt_dirty.is_empty() {
+            return Ok(HandoffOutcome::Stopped {
+                reason: "worktree_dirty",
+                detail: "task worktree has uncommitted changes".to_owned(),
+            });
+        }
+        let task_head = run_git(&handle.worktree_path, &["rev-parse", "HEAD"])?;
+        if task_head == handle.baseline_commit {
+            return Ok(HandoffOutcome::NothingToMerge);
+        }
+        let target_dirty = local_checkout_git(&handle.repository_root, &["status", "--porcelain"])?;
+        if !target_dirty.is_empty() || recovery::merge_pending(&handle.repository_root)? {
+            return Ok(HandoffOutcome::Stopped {
+                reason: "target_workspace_dirty",
+                detail: "target workspace has uncommitted changes".to_owned(),
+            });
+        }
+        let current_branch = run_git(
+            &handle.repository_root,
+            &["symbolic-ref", "--short", "HEAD"],
+        )
+        .unwrap_or_default();
+        if current_branch != handle.target_branch {
+            return Ok(HandoffOutcome::Stopped {
+                reason: "target_branch_changed",
+                detail: format!(
+                    "expected branch {}, currently on {}",
+                    handle.target_branch, current_branch
+                ),
+            });
+        }
+        let before = run_git(&handle.repository_root, &["rev-parse", "HEAD"])?;
+        if before == task_head {
+            return Ok(HandoffOutcome::Merged { commit_sha: before });
+        }
+        if before != expected_tip {
+            return Ok(HandoffOutcome::Stopped {
+                reason: "target_tip_changed",
+                detail: "target tip no longer matches the bound target".into(),
+            });
+        }
+        run_git(
+            &handle.worktree_path,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &handle.baseline_commit,
+                &task_head,
+            ],
+        )?;
+        claim.dispatch(WorktreeOperationIntent::Handoff {
+            before: before.clone(),
+            incoming: task_head.clone(),
+        })?;
+        match claim.checkout_git(&handle.repository_root, &["merge", "--no-edit", &task_head]) {
+            Ok(_) => {
+                let sha = run_git(&handle.repository_root, &["rev-parse", "HEAD"])?;
+                run_git(
+                    &handle.repository_root,
+                    &["merge-base", "--is-ancestor", &task_head, &sha],
+                )?;
+                Ok(HandoffOutcome::Merged { commit_sha: sha })
+            }
+            Err(err) => {
+                if !claim.stopped {
+                    return Err(err);
+                }
+                if recovery::merge_pending(&handle.repository_root)? {
+                    if run_git(
+                        &handle.repository_root,
+                        &["rev-parse", "--verify", "MERGE_HEAD"],
+                    )? != task_head
+                    {
+                        return Err(ProjectError::new("execution_outcome_unknown", err.detail));
+                    }
+                    claim.checkout_git(&handle.repository_root, &["merge", "--abort"])?;
+                }
+                if run_git(&handle.repository_root, &["rev-parse", "HEAD"])? != before
+                    || !local_checkout_git(&handle.repository_root, &["status", "--porcelain"])?
+                        .is_empty()
+                    || recovery::merge_pending(&handle.repository_root)?
+                {
+                    return Err(ProjectError::new("execution_outcome_unknown", err.detail));
+                }
+                Ok(HandoffOutcome::Stopped {
+                    reason: "merge_conflict",
+                    detail: err.detail,
+                })
+            }
+        }
+    }
+
+    /// Remove worktree only if clean; dirty worktrees are preserved for recovery.
+    #[cfg(test)]
+    fn cleanup_if_clean(&self, handle: &WorktreeHandle) -> Result<bool, ProjectError> {
+        self.with_management_claim(
+            WorktreeResourceAction::Cleanup,
+            &handle.branch,
+            &handle.worktree_path,
+            &handle.repository_root,
+            Some(&handle.branch),
+            &[],
+            |claim| {
+                if !handle
+                    .worktree_path
+                    .try_exists()
+                    .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?
+                {
+                    return if recovery::registered_worktree(
+                        &handle.worktree_path,
+                        &handle.repository_root,
+                    )? {
+                        Err(ProjectError::code("WORKTREE_BINDING_CHANGED"))
+                    } else {
+                        Ok(true)
+                    };
+                }
+                if !verify_handle(handle) {
+                    return Err(ProjectError::code("WORKTREE_BINDING_CHANGED"));
+                }
+                if !local_checkout_git(&handle.worktree_path, &["status", "--porcelain"])?
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
+                let before = run_git(&handle.worktree_path, &["rev-parse", "HEAD"])?;
+                claim.dispatch(WorktreeOperationIntent::Cleanup { before })?;
+                let path = git_path_arg(&handle.worktree_path)
+                    .ok_or_else(|| ProjectError::code("GIT_INVALID_OUTPUT"))?;
+                claim.checkout_git(&handle.repository_root, &["worktree", "remove", &path])?;
+                if recovery::path_present(&handle.worktree_path)?
+                    || recovery::registered_worktree(
+                        &handle.worktree_path,
+                        &handle.repository_root,
+                    )?
+                {
+                    return Err(ProjectError::code("execution_outcome_unknown"));
+                }
+                Ok(true)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_management_claim<T>(
+        &self,
+        action: WorktreeResourceAction,
+        operation: &str,
+        checkout: &Path,
+        repository: &Path,
+        branch: Option<&str>,
+        additional: &[&Path],
+        run: impl FnOnce(&mut ManagementClaim) -> Result<T, ProjectError>,
+    ) -> Result<T, ProjectError> {
+        let common = peer_store::git_common_dir(repository)
+            .map_err(resource_error)?
+            .ok_or_else(|| ProjectError::code("WORKTREE_COMMON_DIR_UNAVAILABLE"))?;
+        let reported = run_git(repository, &["rev-parse", "--git-common-dir"])?;
+        if repository.join(reported).canonicalize().ok().as_ref() != Some(&common) {
+            return Err(ProjectError::code("WORKTREE_COMMON_DIR_CHANGED"));
+        }
+        let common = scope_path(&common)?;
+        let canonical_checkout = recovery::checkout_path(checkout)?;
+        let mut scopes = vec![
+            ExecutionResourceScope::Directory {
+                path: canonical_checkout.clone(),
+            },
+            ExecutionResourceScope::GitCommonDir {
+                path: common.clone(),
+            },
+        ];
+        for path in additional {
+            scopes.push(ExecutionResourceScope::Directory {
+                path: scope_path(path)?,
+            });
+        }
+        let owner = ExecutionResourceOwner::WorktreeManagement {
+            action,
+            operation_id: operation.into(),
+            checkout: canonical_checkout,
+            repo_common_dir: common,
+            branch: branch
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_owned),
+            host_epoch: uuid::Uuid::new_v4().to_string(),
+        };
+        let mut store =
+            ExecutionResourceStore::open_or_initialize(&self.data_home).map_err(resource_error)?;
+        let _completed = recovery::reconcile(&mut store, &owner, checkout, repository, branch)?;
+        let token = match store
+            .acquire_owned(owner, &scopes, None, &now_iso())
+            .map_err(resource_error)?
+        {
+            ResourceAcquire::Acquired(claim) => claim,
+            ResourceAcquire::Blocked(blocker) => {
+                return Err(ProjectError::new(
+                    "execution_resource_waiting",
+                    blocker.code,
+                ));
+            }
+        };
+        let mut claim = ManagementClaim {
+            store,
+            token,
+            dispatched: false,
+            stopped: true,
+            #[cfg(test)]
+            completed: _completed,
+        };
+        match run(&mut claim) {
+            Err(error) if claim.dispatched => {
+                if claim.stopped {
+                    claim
+                        .store
+                        .retain_stopped_worktree(&claim.token, &now_iso())
+                } else {
+                    claim.store.retain_owned_unknown(&claim.token, &now_iso())
+                }
+                .map_err(resource_error)?;
+                Err(ProjectError::new("execution_outcome_unknown", error.detail))
+            }
+            result => {
+                claim
+                    .store
+                    .finish_owned(&claim.token, &now_iso())
+                    .map_err(resource_error)?;
+                result
+            }
+        }
+    }
+}
+
+fn scope_path(path: &Path) -> Result<String, ProjectError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ProjectError::code("WORKTREE_PATH_INVALID"))
+}
+
+fn resource_error(error: peer_store::ResourceError) -> ProjectError {
+    ProjectError::code(error.code())
+}
+
+struct ManagementClaim {
+    store: ExecutionResourceStore,
+    token: OwnedResourceClaim,
+    dispatched: bool,
+    stopped: bool,
+    #[cfg(test)]
+    completed: Option<WorktreeOperationIntent>,
+}
+impl ManagementClaim {
+    fn dispatch(&mut self, intent: WorktreeOperationIntent) -> Result<(), ProjectError> {
+        self.store
+            .dispatch_worktree(&self.token, intent, &now_iso())
+            .map_err(resource_error)?;
+        self.dispatched = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn checkout_git(&mut self, cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
+        let overrides = local_checkout_overrides(cwd, args)?;
+        let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
+        self.run_git(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>())
+    }
+
+    fn run_git(&mut self, cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
+        self.store
+            .admit_owned(&self.token)
+            .map_err(resource_error)?;
+        self.stopped = false;
+        let output = git_output(cwd, args).map_err(git_io_error)?;
+        self.stopped = true;
+        git_result(output)
+    }
+}
+
+#[cfg(test)]
+fn verify_handle(handle: &WorktreeHandle) -> bool {
+    git_path(&handle.repository_root, "--git-common-dir").is_some_and(|common| {
+        verify_worktree(
+            &handle.worktree_path,
+            &handle.repository_root,
+            &common,
+            &handle.branch,
+            &handle.baseline_commit,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -838,5 +1251,256 @@ mod tests {
         assert!(repo.join("new.txt").exists());
         let cleanup = adapter.plan_cleanup(&handle, false).unwrap().unwrap();
         assert!(adapter.cleanup(&handle, &cleanup).unwrap());
+    }
+    #[test]
+    fn management_entries_compete_with_checkout_and_common_dir_claims() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let home = dir.path().join("home");
+        fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]).unwrap();
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.email=peer@example.test",
+                "-c",
+                "user.name=Peer",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        let adapter = GoalWorktreeAdapter::new(&home, None);
+        let mut ledger = ExecutionResourceStore::open_or_initialize(&home).unwrap();
+        let hold = |store: &mut ExecutionResourceStore, scope| {
+            let ResourceAcquire::Acquired(claim) = store
+                .acquire_owned(
+                    ExecutionResourceOwner::DirectTurn {
+                        workspace_id: "other-workspace".into(),
+                        conversation_id: "bot".into(),
+                        turn_id: "turn".into(),
+                        tool_call_id: "call".into(),
+                        host_epoch: "epoch".into(),
+                    },
+                    &[scope],
+                    None,
+                    &now_iso(),
+                )
+                .unwrap()
+            else {
+                panic!("a free resource");
+            };
+            claim
+        };
+        let claim = hold(
+            &mut ledger,
+            ExecutionResourceScope::GitCommonDir {
+                path: scope_path(&peer_store::git_common_dir(&repo).unwrap().unwrap()).unwrap(),
+            },
+        );
+        let denied = adapter.prepare("plan-guarded", &repo, None).unwrap_err();
+        assert_eq!(denied.code, "execution_resource_waiting");
+        assert!(!adapter.worktree_dir("plan-guarded").exists());
+        ledger.finish_owned(&claim, &now_iso()).unwrap();
+        let tree = adapter.prepare("plan-guarded", &repo, None).unwrap();
+
+        let claim = hold(
+            &mut ledger,
+            peer_store::checkout_write_scope(&repo).unwrap(),
+        );
+        assert_eq!(
+            adapter.handoff_merge(&tree).unwrap_err().code,
+            "execution_resource_waiting"
+        );
+        ledger.finish_owned(&claim, &now_iso()).unwrap();
+        let claim = hold(
+            &mut ledger,
+            peer_store::checkout_write_scope(&tree.worktree_path).unwrap(),
+        );
+        assert_eq!(
+            adapter.cleanup_if_clean(&tree).unwrap_err().code,
+            "execution_resource_waiting"
+        );
+        assert!(tree.worktree_path.exists());
+        ledger.finish_owned(&claim, &now_iso()).unwrap();
+        assert!(adapter.cleanup_if_clean(&tree).unwrap());
+    }
+
+    #[test]
+    fn management_retry_reconciles_stopped_git_from_physical_state() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let home = dir.path().join("home");
+        fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]).unwrap();
+        run_git(&repo, &["config", "user.email", "peer@example.test"]).unwrap();
+        run_git(&repo, &["config", "user.name", "Peer"]).unwrap();
+        run_git(&repo, &["commit", "--allow-empty", "-m", "base"]).unwrap();
+        let adapter = GoalWorktreeAdapter::new(&home, None);
+        let base = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let retries = adapter.worktree_dir("retry");
+        let retry_binding = adapter.bind(
+            "retry",
+            &repo,
+            "retry",
+            "worktree",
+            None,
+            Baseline::Frozen(&base),
+        );
+        let retry_branch = retry_binding["taskBranch"].as_str().unwrap();
+        let err = adapter
+            .with_management_claim(
+                WorktreeResourceAction::Prepare,
+                "retry",
+                &retries,
+                &repo,
+                Some(retry_branch),
+                &[],
+                |claim| {
+                    claim.dispatch(WorktreeOperationIntent::Prepare {
+                        base: base.clone(),
+                        target_branch: String::new(),
+                    })?;
+                    claim.run_git(
+                        &repo,
+                        &[
+                            "worktree",
+                            "add",
+                            "-b",
+                            retry_branch,
+                            &git_path_arg(&retries).unwrap(),
+                            "test-no-such-commit",
+                        ],
+                    )
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "execution_outcome_unknown");
+        assert!(!retries.exists());
+        let retry = adapter
+            .prepare_frozen_review("retry", &repo, &base)
+            .unwrap();
+        assert!(adapter.cleanup_if_clean(&retry).unwrap());
+
+        let checkout = adapter.worktree_dir("review");
+        let binding = adapter.bind(
+            "review",
+            &repo,
+            "review",
+            "worktree",
+            None,
+            Baseline::Frozen(&base),
+        );
+        let branch = binding["taskBranch"].as_str().unwrap();
+        let err = adapter
+            .with_management_claim(
+                WorktreeResourceAction::Prepare,
+                "review",
+                &checkout,
+                &repo,
+                Some(branch),
+                &[],
+                |claim| -> Result<(), ProjectError> {
+                    claim.dispatch(WorktreeOperationIntent::Prepare {
+                        base: base.clone(),
+                        target_branch: String::new(),
+                    })?;
+                    fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+                    claim.run_git(
+                        &repo,
+                        &[
+                            "worktree",
+                            "add",
+                            "-b",
+                            branch,
+                            &git_path_arg(&checkout).unwrap(),
+                            &base,
+                        ],
+                    )?;
+                    Err(ProjectError::code("test_interrupted_after_git"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "execution_outcome_unknown");
+        assert_eq!(
+            adapter
+                .prepare("different-operation", &repo, None)
+                .unwrap_err()
+                .code,
+            "execution_resource_waiting"
+        );
+        let handle = adapter
+            .prepare_frozen_review("review", &repo, &base)
+            .unwrap();
+        assert_eq!(handle.baseline_commit, base);
+
+        let err = adapter
+            .with_management_claim(
+                WorktreeResourceAction::Cleanup,
+                &handle.branch,
+                &checkout,
+                &repo,
+                Some(branch),
+                &[],
+                |claim| -> Result<(), ProjectError> {
+                    claim.dispatch(WorktreeOperationIntent::Cleanup {
+                        before: base.clone(),
+                    })?;
+                    claim.run_git(
+                        &repo,
+                        &["worktree", "remove", &git_path_arg(&checkout).unwrap()],
+                    )?;
+                    Err(ProjectError::code("test_interrupted_after_git"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "execution_outcome_unknown");
+        assert!(adapter.cleanup_if_clean(&handle).unwrap());
+
+        let handle = adapter.prepare("handoff", &repo, None).unwrap();
+        run_git(
+            &handle.worktree_path,
+            &["commit", "--allow-empty", "-m", "task"],
+        )
+        .unwrap();
+        let incoming = run_git(&handle.worktree_path, &["rev-parse", "HEAD"]).unwrap();
+        let err = adapter
+            .with_management_claim(
+                WorktreeResourceAction::Handoff,
+                &handle.branch,
+                &repo,
+                &repo,
+                Some("main"),
+                &[&handle.worktree_path],
+                |claim| -> Result<(), ProjectError> {
+                    claim.dispatch(WorktreeOperationIntent::Handoff {
+                        before: base.clone(),
+                        incoming: incoming.clone(),
+                    })?;
+                    claim.run_git(&repo, &["merge", "--no-ff", "--no-edit", &incoming])?;
+                    Err(ProjectError::code("test_interrupted_after_git"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "execution_outcome_unknown");
+
+        // A stopped merge alone cannot justify reopening the target.
+        let untracked = repo.join("needs-repair.txt");
+        fs::write(&untracked, "ambiguous state").unwrap();
+        assert_eq!(
+            adapter.handoff_merge(&handle).unwrap_err().code,
+            "execution_outcome_unknown"
+        );
+        fs::remove_file(untracked).unwrap();
+        let tip = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(tip, incoming);
+        assert_eq!(
+            adapter.handoff_merge(&handle).unwrap(),
+            HandoffOutcome::Merged { commit_sha: tip }
+        );
+        assert!(adapter.cleanup_if_clean(&handle).unwrap());
     }
 }

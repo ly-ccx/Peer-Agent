@@ -2,53 +2,44 @@
 //! access. Mirrors execution-scopes.mjs, including Git's shared common directory.
 use super::ResourceError;
 use peer_protocol::{ExecutionResourceScope, normalize_execution_resource_scope};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceIdentity {
     pub resource_ref: String,
     pub identity: String,
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, ResourceError> {
-    if !path.is_absolute() || path.as_os_str().len() > 8192 {
-        return Err(ResourceError::Scope);
-    }
-    let mut result = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::Prefix(prefix) => result.push(prefix.as_os_str()),
-            Component::RootDir => result.push(part.as_os_str()),
-            Component::Normal(p) => result.push(p),
-            Component::ParentDir => {
-                result.pop();
-            }
-            Component::CurDir => {}
-        }
-    }
-    Ok(result)
-}
 fn resolved(
     path: &Path,
     allow_missing: bool,
 ) -> Result<(PathBuf, fs::Metadata, bool), ResourceError> {
-    let mut existing = absolute(path)?;
-    let mut suffix = Vec::new();
-    if allow_missing {
-        while !existing.exists() {
-            suffix.push(existing.file_name().ok_or(ResourceError::Scope)?.to_owned());
-            if !existing.pop() {
-                return Err(ResourceError::Scope);
-            }
-        }
+    if !path.is_absolute() || path.as_os_str().len() > 8192 {
+        return Err(ResourceError::Scope);
     }
-    let mut canonical = fs::canonicalize(existing).map_err(|_| ResourceError::Scope)?;
+    let mut existing = path;
+    let mut suffix = Vec::new();
+    let mut canonical = loop {
+        match fs::canonicalize(existing) {
+            Ok(path) => break path,
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is an identity change, not a missing path.
+                match fs::symlink_metadata(existing) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(ResourceError::Scope),
+                }
+                suffix.push(existing.file_name().ok_or(ResourceError::Scope)?);
+                existing = existing.parent().ok_or(ResourceError::Scope)?;
+            }
+            Err(_) => return Err(ResourceError::Scope),
+        }
+    };
     let meta = fs::metadata(&canonical).map_err(|_| ResourceError::Scope)?;
     let missing = !suffix.is_empty();
     for item in suffix.into_iter().rev() {
@@ -98,6 +89,24 @@ pub fn file_resource(
     })
 }
 pub fn resource_conflicts(first: &str, second: &str) -> bool {
+    if first == second {
+        return true;
+    }
+    // A checkout contains its .git directory in a primary worktree. A claim
+    // on that checkout does not implicitly claim Git's shared metadata. Legacy
+    // shell scopes and actual file targets inside the common dir do overlap it.
+    if let Some(common) = first.strip_prefix("git-common-dir:") {
+        if let Some(other) = second.strip_prefix("git-common-dir:") {
+            return path_inside(other, common) || path_inside(common, other);
+        }
+        return second
+            .strip_prefix("directory:")
+            .or_else(|| second.strip_prefix("file:"))
+            .is_some_and(|target| path_inside(target, common));
+    }
+    if second.starts_with("git-common-dir:") {
+        return resource_conflicts(second, first);
+    }
     let parse = |s: &str| {
         s.strip_prefix("directory:")
             .map(|p| (true, p.to_owned()))
@@ -106,32 +115,45 @@ pub fn resource_conflicts(first: &str, second: &str) -> bool {
     let (Some((ad, a)), Some((bd, b))) = (parse(first), parse(second)) else {
         return first == second;
     };
-    let inside = |child: &str, parent: &str| {
-        if child == parent {
-            return true;
-        }
-        if parent.ends_with('/') || parent.ends_with('\\') {
-            child.starts_with(parent)
-        } else if let Some(rest) = child.strip_prefix(parent) {
-            rest.starts_with('/') || rest.starts_with('\\')
-        } else {
-            false
-        }
-    };
     if ad && bd {
-        inside(&a, &b) || inside(&b, &a)
+        path_inside(&a, &b) || path_inside(&b, &a)
     } else if !ad && !bd {
         a == b
     } else if ad {
-        inside(&b, &a)
+        path_inside(&b, &a)
     } else {
-        inside(&a, &b)
+        path_inside(&a, &b)
     }
+}
+
+fn path_inside(child: &str, parent: &str) -> bool {
+    child == parent
+        || child.strip_prefix(parent).is_some_and(|rest| {
+            parent.ends_with(std::path::MAIN_SEPARATOR)
+                || rest.starts_with(std::path::MAIN_SEPARATOR)
+        })
 }
 pub fn provider_file_scopes(
     path: impl AsRef<Path>,
 ) -> Result<Vec<ExecutionResourceScope>, ResourceError> {
-    let (path, _, _) = resolved(path.as_ref(), true)?;
+    let path = path.as_ref();
+    if !path.is_absolute() || path.as_os_str().len() > 8192 {
+        return Err(ResourceError::Scope);
+    }
+    // File Provider input uses path.resolve semantics. Normalize its lexical
+    // segments first, then resolve the ancestor of the actual write target.
+    // Store admission of checkout and Git scopes uses their physical paths.
+    let mut target = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                target.pop();
+            }
+            Component::CurDir => (),
+            component => target.push(component.as_os_str()),
+        }
+    }
+    let (path, _, _) = resolved(&target, true)?;
     Ok(vec![ExecutionResourceScope::File {
         path: path.to_str().ok_or(ResourceError::Scope)?.into(),
     }])
@@ -148,17 +170,58 @@ fn small_text(path: &Path) -> Result<String, ResourceError> {
 pub fn provider_execution_scopes(
     path: impl AsRef<Path>,
 ) -> Result<Vec<ExecutionResourceScope>, ResourceError> {
-    let mut current =
-        fs::canonicalize(absolute(path.as_ref())?).map_err(|_| ResourceError::Scope)?;
+    let current = resolved(path.as_ref(), false)?.0;
     if !current.is_dir() {
         return Err(ResourceError::Scope);
     }
     let mut scopes = vec![ExecutionResourceScope::Directory {
         path: current.to_str().ok_or(ResourceError::Scope)?.into(),
     }];
+    if let Some(common) = git_common_dir(&current)? {
+        scopes.push(ExecutionResourceScope::Directory {
+            path: common.to_str().ok_or(ResourceError::Scope)?.into(),
+        });
+    }
+    Ok(scopes)
+}
+
+pub fn checkout_write_scope(
+    path: impl AsRef<Path>,
+) -> Result<ExecutionResourceScope, ResourceError> {
+    let (root, metadata, _) = resolved(path.as_ref(), false)?;
+    if !metadata.is_dir() {
+        return Err(ResourceError::Scope);
+    }
+    let mut checkout = root.as_path();
+    while !checkout
+        .join(".git")
+        .try_exists()
+        .map_err(|_| ResourceError::Scope)?
+    {
+        let Some(parent) = checkout.parent() else {
+            checkout = &root;
+            break;
+        };
+        checkout = parent;
+    }
+    Ok(ExecutionResourceScope::Directory {
+        path: checkout.to_str().ok_or(ResourceError::Scope)?.into(),
+    })
+}
+
+pub fn git_common_dir(path: impl AsRef<Path>) -> Result<Option<PathBuf>, ResourceError> {
+    let (mut current, metadata, _) = resolved(path.as_ref(), false)?;
+    if !metadata.is_dir() {
+        return Err(ResourceError::Scope);
+    }
     loop {
         let marker = current.join(".git");
-        if marker.exists() {
+        let exists = match fs::symlink_metadata(&marker) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(ResourceError::Scope),
+        };
+        if exists {
             let git = if marker.is_dir() {
                 marker
             } else {
@@ -176,22 +239,25 @@ pub fn provider_execution_scopes(
                 }
             };
             let common = git.join("commondir");
-            let target = if common.exists() {
-                git.join(small_text(&common)?)
-            } else {
-                git
+            let target = match fs::symlink_metadata(&common) {
+                Ok(_) => {
+                    let value = small_text(&common)?;
+                    if value.is_empty() || value.contains('\n') {
+                        return Err(ResourceError::Scope);
+                    }
+                    git.join(value)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => git,
+                Err(_) => return Err(ResourceError::Scope),
             };
             let canonical = fs::canonicalize(target).map_err(|_| ResourceError::Scope)?;
             if !canonical.is_dir() {
                 return Err(ResourceError::Scope);
             }
-            scopes.push(ExecutionResourceScope::Directory {
-                path: canonical.to_str().ok_or(ResourceError::Scope)?.into(),
-            });
-            return Ok(scopes);
+            return Ok(Some(canonical));
         }
         if !current.pop() {
-            return Ok(scopes);
+            return Ok(None);
         }
     }
 }
@@ -203,6 +269,7 @@ pub(super) fn parse_scopes(value: &Value) -> Result<Vec<ExecutionResourceScope>,
     raw.iter()
         .map(|v| match normalize_execution_resource_scope(v) {
             Some(s @ ExecutionResourceScope::Directory { .. })
+            | Some(s @ ExecutionResourceScope::GitCommonDir { .. })
             | Some(s @ ExecutionResourceScope::File { .. }) => Ok(s),
             _ => Err(ResourceError::Scope),
         })
@@ -210,9 +277,9 @@ pub(super) fn parse_scopes(value: &Value) -> Result<Vec<ExecutionResourceScope>,
 }
 pub(super) fn scope_path(scope: &ExecutionResourceScope) -> Result<&str, ResourceError> {
     match scope {
-        ExecutionResourceScope::Directory { path } | ExecutionResourceScope::File { path } => {
-            Ok(path)
-        }
+        ExecutionResourceScope::Directory { path }
+        | ExecutionResourceScope::File { path }
+        | ExecutionResourceScope::GitCommonDir { path } => Ok(path),
         _ => Err(ResourceError::Scope),
     }
 }
@@ -225,4 +292,17 @@ pub(super) fn scope_for_ref(reference: &str) -> Option<Value> {
                 .strip_prefix("file:")
                 .map(|path| json!({"kind":"file","path":path}))
         })
+        .or_else(|| {
+            reference
+                .strip_prefix("git-common-dir:")
+                .map(|path| json!({"kind":"git_common_dir","path":path}))
+        })
+}
+
+pub(super) fn git_common_resource(path: &str) -> Result<ResourceIdentity, ResourceError> {
+    let mut resource = directory_resource(path, false)?;
+    resource
+        .resource_ref
+        .replace_range(.."directory:".len(), "git-common-dir:");
+    Ok(resource)
 }

@@ -241,9 +241,15 @@ impl PreparedEffect for TaskCommit {
         true
     }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
-        Ok(peer_store::provider_execution_scopes(
-            self.provider.path("executionRoot")?,
-        )?)
+        Ok(vec![
+            peer_store::checkout_write_scope(self.provider.path("executionRoot")?)?,
+            ExecutionResourceScope::GitCommonDir {
+                path: self.provider.binding["repoCommonDir"]
+                    .as_str()
+                    .ok_or(HostError("worktree_identity_mismatch"))?
+                    .to_owned(),
+            },
+        ])
     }
     fn start(
         mut self: Box<Self>,

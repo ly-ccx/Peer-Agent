@@ -111,12 +111,40 @@ impl ApprovalStore {
         request: &HostApproval<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, StoreError> {
+        self.open_bound(request, None, cancel)
+    }
+
+    pub fn open_project_turn(
+        &self,
+        request: &HostApproval<'_>,
+        tool_call_id: &str,
+    ) -> Result<Value, StoreError> {
+        if request.workspace_id.is_none()
+            || request.plan_id.is_some()
+            || request.session_id.is_some()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        self.open_bound(request, Some(tool_call_id), None)
+    }
+
+    fn open_bound(
+        &self,
+        request: &HostApproval<'_>,
+        tool_call_id: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, StoreError> {
         let mut row = json!({"approvalId":request.approval_id,"workspaceId":request.workspace_id,"conversationId":request.conversation_id,"streamId":request.stream_id,"planId":request.plan_id,"capabilityId":request.capability_id,"summary":request.capability_id,"riskLevel":null,"argsDigest":request.args_digest,"createdAt":request.created_at,"state":"open","policyRevision":request.policy_revision});
         if let Some(v) = request.session_id {
             row["sessionId"] = json!(v)
         }
         if let Some(v) = request.deadline_at {
             row["deadlineAt"] = json!(v)
+        }
+        if let Some(call) = tool_call_id {
+            row["sessionId"] = Value::Null;
+            row["turnId"] = json!(request.stream_id);
+            row["toolCallId"] = json!(call);
         }
         validate(&row, request.workspace_id)?;
         self.mutate(row, None, cancel)
@@ -494,6 +522,17 @@ fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
         {
             return Err(bad);
         }
+    }
+    if (row.get("turnId").is_some() || row.get("toolCallId").is_some())
+        && (!nonempty(&row["turnId"], 200)
+            || !nonempty(&row["toolCallId"], 200)
+            || row["turnId"] != row["streamId"]
+            || !row["sessionId"].is_null()
+            || !row["planId"].is_null()
+            || workspace.is_none()
+            || !nonempty(&row["conversationId"], 200))
+    {
+        return Err(bad);
     }
     if row["summary"]
         .as_str()

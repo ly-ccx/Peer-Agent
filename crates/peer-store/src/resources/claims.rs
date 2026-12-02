@@ -189,7 +189,7 @@ pub(super) fn owned(
         json!({"claimId":format!("claim-{hash}"),"resourceRef":resource.resource_ref,"identity":resource.identity,"execution":execution,"workspaceId":p.workspace_id,"hostEpoch":host_epoch,"title":p.title,"state":"reserved","revision":1,"evidenceCalls":[],"updatedAt":at}),
     )
 }
-fn blocker(claim: &Value) -> Value {
+pub(super) fn blocker(claim: &Value) -> Value {
     if matches!(claim["state"].as_str(), Some("draining" | "reconciling")) {
         let evidence = claim["evidenceCalls"].as_array().unwrap();
         let unknown = !evidence.is_empty();
@@ -234,7 +234,11 @@ pub(super) fn inspect(
             .any(|s| matches!(s, ExecutionResourceScope::File { .. }));
     let primary = primary(p, true).ok().flatten();
     let current = claims(c, None)?;
-    for resource in resource_set(p, &scopes)? {
+    let resources = resource_set(p, &scopes)?;
+    if let Some(blocker) = super::owners::find_owned_conflict(c, &resources, &[])? {
+        return Ok(json!({"allowed":false,"blocker":blocker}));
+    }
+    for resource in resources {
         for claim in &current {
             let reference = text(&claim["resourceRef"])?;
             if !scopes::resource_conflicts(reference, &resource.resource_ref) {

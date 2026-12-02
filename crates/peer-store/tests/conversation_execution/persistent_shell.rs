@@ -29,6 +29,7 @@ fn shell_intent(
         args_digest: approval_args_digest(&args).unwrap(),
         phase: Dispatch::Prepared,
         declared_scopes: vec![],
+        admission: None,
         native_process: None,
     };
     let grant = json!({"grantId":format!("{name}-grant"),"toolCallId":name,"scope":"local.shell.exec",

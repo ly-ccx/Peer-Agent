@@ -108,6 +108,13 @@ fn is_terminal(plan: &Value) -> bool {
     )
 }
 
+fn eligible_queue_entry(plan: &Value, workspace_id: &str) -> bool {
+    plan["delegationOrigin"]["workspaceId"] == workspace_id
+        && plan["delegationOrigin"]["phase"] == "queued"
+        && plan["runner"]["status"] != "waiting_user"
+        && !is_terminal(plan)
+}
+
 fn is_failed(plan: &Value) -> bool {
     matches!(plan["status"].as_str(), Some("failed" | "cancelled"))
 }
@@ -214,20 +221,23 @@ impl ExecutionScheduler {
     ) -> Result<Vec<QueueEntry>, ProjectError> {
         let mut pending: Vec<&Value> = plans
             .iter()
-            .filter(|p| {
-                p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
-                    && p["delegationOrigin"]["phase"] == "queued"
-                    && p["runner"]["status"] != "waiting_user"
-                    && !is_terminal(p)
-            })
+            .filter(|plan| eligible_queue_entry(plan, workspace_id))
             .collect();
         pending.sort_by(|a, b| {
             let ca = a["createdAt"].as_str().unwrap_or("");
             let cb = b["createdAt"].as_str().unwrap_or("");
             ca.cmp(cb)
         });
-        let active_ids: HashSet<&str> = pending
+        // A promoted worker can lose the final atomic reservation race.
+        // Keep its original order until it either settles or returns to queued.
+        let active_ids: HashSet<&str> = plans
             .iter()
+            .filter(|plan| {
+                eligible_queue_entry(plan, workspace_id)
+                    || (plan["delegationOrigin"]["workspaceId"] == workspace_id
+                        && plan["delegationOrigin"]["phase"] == "running"
+                        && !is_terminal(plan))
+            })
             .filter_map(|p| p["delegationOrigin"]["sessionId"].as_str())
             .collect();
         let old = self.load_queue(workspace_id);
@@ -257,6 +267,14 @@ impl ExecutionScheduler {
 
     /// Evaluates whether `plan` can start given dependencies, isolation blocks, and slots.
     pub fn inspect(&self, plan: &Value, all_plans: &[Value]) -> ScheduleDecision {
+        if let Some(reason) = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"].as_str()
+        {
+            return ScheduleDecision {
+                allowed: false,
+                reason: Some(reason.to_owned()),
+                queued_behind: Vec::new(),
+            };
+        }
         let origin = &plan["delegationOrigin"];
         let ws = origin["workspaceId"].as_str().unwrap_or("");
         let same_project: Vec<&Value> = all_plans
@@ -341,14 +359,6 @@ impl ExecutionScheduler {
             }
         }
 
-        if let Some(block) = origin["isolationBlock"].as_str().filter(|s| !s.is_empty()) {
-            return ScheduleDecision {
-                allowed: false,
-                reason: Some(block.to_owned()),
-                queued_behind: Vec::new(),
-            };
-        }
-
         let kind = slot_of(plan);
         let occupants: Vec<QueuedBehind> = same_project
             .iter()
@@ -369,11 +379,57 @@ impl ExecutionScheduler {
             };
         }
 
+        if kind != SlotKind::Read
+            && let Some(reason) = self.checkout_blocker(plan)
+        {
+            return ScheduleDecision {
+                allowed: false,
+                reason: Some(reason),
+                queued_behind: Vec::new(),
+            };
+        }
+
         ScheduleDecision {
             allowed: true,
             reason: None,
             queued_behind: Vec::new(),
         }
+    }
+
+    fn checkout_blocker(&self, plan: &Value) -> Option<String> {
+        let path = if plan["deliveryBinding"]["executionIsolation"] == "worktree" {
+            plan["deliveryBinding"]["worktreePath"].as_str()
+        } else {
+            plan["targetWorkspacePath"].as_str()
+        }?;
+        let path = Path::new(path);
+        // Legacy coordinated executions keep their retry/same-owner semantics.
+        let result = (|| -> Result<Option<String>, peer_store::ResourceError> {
+            if !self
+                .runtime_root
+                .join("execution-resources.sqlite")
+                .try_exists()
+                .map_err(|_| peer_store::ResourceError::Unavailable)?
+            {
+                return Ok(None);
+            }
+            let home = self
+                .runtime_root
+                .parent()
+                .ok_or(peer_store::ResourceError::Unavailable)?;
+            let store = peer_store::ExecutionResourceStore::open_existing(home)?;
+            if plan["delegationOrigin"]["coordinationBinding"].is_object()
+                && let Some(legacy) = crate::host_resource_plan_from_plan(plan)
+            {
+                let decision = store.inspect(&legacy, None)?;
+                return Ok(decision["blocker"]["code"].as_str().map(str::to_owned));
+            }
+            let scope = peer_store::checkout_write_scope(path)?;
+            Ok(store
+                .inspect_owned_resources(&[scope])?
+                .map(|blocker| blocker.code))
+        })();
+        result.unwrap_or_else(|error| Some(error.code().to_owned()))
     }
 
     /// Selects which queued sessions in `workspace_id` can be promoted to `running`.
@@ -389,7 +445,7 @@ impl ExecutionScheduler {
         let mut candidates: Vec<&Value> = plans
             .iter()
             .filter(|p| {
-                p["delegationOrigin"]["workspaceId"].as_str() == Some(workspace_id)
+                eligible_queue_entry(p, workspace_id)
                     && p["delegationOrigin"]["sessionId"]
                         .as_str()
                         .is_some_and(|s| meta.contains_key(s))

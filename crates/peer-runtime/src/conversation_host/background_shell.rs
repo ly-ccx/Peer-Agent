@@ -93,6 +93,7 @@ impl Host<'_> {
                 && (current.is_err()
                     || self
                         .validate_grant_binding(&running.grant, &running.args)
+                        .and_then(|_| self.admit_tool_resources(&running.grant.call))
                         .is_err())
             {
                 running.cancel.cancel();
@@ -149,6 +150,9 @@ impl Host<'_> {
                 self.store
                     .end_conversation_handle(&mut self.run, &handle, &now())?
             };
+            if may_settle {
+                self.settle_tool_claim(&call)?;
+            }
             self.live
                 .acknowledge_ended_handle(&self.identity, &handle)
                 .map_err(|_| HostError("native_execution_stop_unproven"))?;
