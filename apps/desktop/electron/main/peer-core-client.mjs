@@ -457,7 +457,18 @@ export function createPeerCoreClient(options = {}) {
       return;
     }
 
-    if (typeof msg.method !== 'string' || (targetChannel.kind === 'daemon' && !targetChannel.initialized)) return;
+    if (typeof msg.method !== 'string') return;
+    if (targetChannel.kind === 'daemon' && !targetChannel.initialized) {
+      // The server can send notifications or reverse calls in the same read
+      // as the initialize reply, before the continuation validates it.
+      targetChannel.startupFrameBytes += Buffer.byteLength(rawLine, 'utf8');
+      if (targetChannel.startupFrameBytes > PEER_CORE_MAX_FRAME_BYTES) {
+        targetChannel.socket.destroy(new Error('Peer Core daemon sent too much data before initialization'));
+      } else {
+        targetChannel.startupFrames.push(rawLine);
+      }
+      return;
+    }
     if (Object.hasOwn(msg, 'id')) {
       void dispatchHostRequest(targetChannel, generation, msg);
       return;
@@ -736,6 +747,8 @@ export function createPeerCoreClient(options = {}) {
       socket,
       endpoint: descriptor.endpoint,
       descriptor,
+      startupFrames: [],
+      startupFrameBytes: 0,
     };
     channel = daemonChannel;
     activeTransport = 'daemon';
@@ -757,6 +770,7 @@ export function createPeerCoreClient(options = {}) {
       if (state === 'disposing' || state === 'disposed' || generation !== childGeneration) {
         throw new Error('peer_core_disposed_during_startup');
       }
+      if (!isSocketAlive(socket)) throw new Error('Peer Core daemon closed before initialization');
       const actualVersion = initResult?.server?.version;
       if (expectedServerVersion !== null && initResult?.pid !== descriptor.pid) {
         throw daemonHandoffError('peer_core_daemon_identity_mismatch', 'Peer Core daemon handshake PID does not match its descriptor');
@@ -777,6 +791,10 @@ export function createPeerCoreClient(options = {}) {
         : [];
       daemonChannel.initialized = true;
       state = 'ready';
+      for (const line of daemonChannel.startupFrames) {
+        handleInboundMessage(daemonChannel, generation, line);
+      }
+      daemonChannel.startupFrames.length = 0;
       return initResult;
     } catch (error) {
       if (channel === daemonChannel) {

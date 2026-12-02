@@ -120,7 +120,17 @@ const legacyDaemonFixture = String.raw`
           reply({ error: { code: -32005, message: 'unauthorized' } });
           return;
         }
-        reply({ result: { protocolVersion: 1, pid: process.pid, server: { version: options.serverVersion } } });
+        const result = { protocolVersion: 1, pid: process.pid, server: { version: options.serverVersion } };
+        if (options.startupFrames) {
+          const frames = [
+            { id, result },
+            { method: 'core.test.notification', params: { ready: true } },
+            { id: 'fixture-host-ping', method: 'host.ping', params: {} },
+          ];
+          socket.write(frames.map(frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n').join(''));
+        } else {
+          reply({ result });
+        }
       } else if (method === 'core.shutdown') {
         if (options.hangShutdown) return;
         if (options.refuseShutdown) {
@@ -165,6 +175,7 @@ async function startLegacyFixture(t, home, {
   hangInitialize = false,
   hangShutdown = false,
   refuseShutdown = false,
+  startupFrames = false,
   forceNativeName = false,
 } = {}) {
   writeFileSync(path.join(home, 'core'), legacyDaemonFixture);
@@ -192,6 +203,7 @@ async function startLegacyFixture(t, home, {
         hangInitialize,
         hangShutdown,
         refuseShutdown,
+        startupFrames,
       }),
     },
   });
@@ -258,17 +270,47 @@ test('daemon upgrade preserves a newer daemon and rejects handshake version drif
     const home = makeTempDataHome();
     await t.test('descriptor advertises ' + descriptorVersion, async (item) => {
       item.after(home.cleanup);
-      const daemon = await startLegacyFixture(item, home.dir, { descriptorVersion, serverVersion: newerVersion });
+      const daemon = await startLegacyFixture(item, home.dir, {
+        descriptorVersion, serverVersion: newerVersion, startupFrames: true,
+      });
+      const delivered = [];
       const client = upgradeClient(home.dir, {
         fallbackToStdio: true,
         spawnImpl: () => assert.fail('must leave the existing daemon running'),
+        onNotification: () => delivered.push('notification'),
+        hostHandlers: { 'host.ping': () => delivered.push('host.ping') },
       });
       await assert.rejects(client.start(), { code: 'peer_core_version_mismatch' });
+      assert.deepEqual(delivered, []);
       assert.equal(daemon.child.exitCode, null);
       assert.equal(daemon.child.signalCode, null);
       assert.equal(existsSync(path.join(home.dir, 'stopped')), false);
       await client.dispose();
     });
+  }
+});
+
+test('daemon upgrade replays frames received in the same read as the verified initialize reply', { timeout: 10_000 }, async (t) => {
+  const home = makeTempDataHome();
+  t.after(home.cleanup);
+  await startLegacyFixture(t, home.dir, {
+    descriptorVersion: releaseVersion, startupFrames: true, shutdownRpc: true,
+  });
+  const delivered = [];
+  const client = upgradeClient(home.dir, {
+    onNotification: (method, params) => delivered.push([method, params]),
+    hostHandlers: {
+      'host.ping': (params) => delivered.push(['host.ping', params]),
+    },
+  });
+  try {
+    assert.equal((await client.start()).server.version, releaseVersion);
+    assert.deepEqual(delivered, [
+      ['core.test.notification', { ready: true }],
+      ['host.ping', {}],
+    ]);
+  } finally {
+    await client.dispose({ shutdownDaemon: true });
   }
 });
 
