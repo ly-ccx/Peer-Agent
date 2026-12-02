@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Shape only. The host must compare this with the current canonical plan,
@@ -69,11 +69,53 @@ pub fn normalize_session_execution_identity(raw: &Value) -> Option<SessionExecut
     })
 }
 
+/// Identity of a resource holder whose lifetime is independent of a legacy Plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ExecutionResourceOwner {
+    NativeWorker {
+        workspace_id: String,
+        execution: crate::ConversationExecutionIdentity,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        host_epoch: String,
+    },
+    DirectTurn {
+        workspace_id: String,
+        conversation_id: String,
+        turn_id: String,
+        tool_call_id: String,
+        host_epoch: String,
+    },
+    WorktreeManagement {
+        operation_id: String,
+        action: WorktreeResourceAction,
+        checkout: String,
+        repo_common_dir: String,
+        branch: Option<String>,
+        host_epoch: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeResourceAction {
+    Prepare,
+    Handoff,
+    Cleanup,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecutionResourceScope {
     Directory { path: String },
     File { path: String },
+    GitCommonDir { path: String },
     GitRef { r#ref: String },
     RemoteObject { r#ref: String },
 }
@@ -84,7 +126,7 @@ pub fn normalize_execution_resource_scope(raw: &Value) -> Option<ExecutionResour
         return None;
     }
     match value.get("kind")?.as_str()? {
-        kind @ ("directory" | "file") => {
+        kind @ ("directory" | "file" | "git_common_dir") => {
             let path = value.get("path")?.as_str()?;
             if path.is_empty()
                 || path.encode_utf16().count() > 2048
@@ -92,14 +134,11 @@ pub fn normalize_execution_resource_scope(raw: &Value) -> Option<ExecutionResour
             {
                 return None;
             }
-            Some(if kind == "directory" {
-                ExecutionResourceScope::Directory {
-                    path: path.to_owned(),
-                }
-            } else {
-                ExecutionResourceScope::File {
-                    path: path.to_owned(),
-                }
+            let path = path.to_owned();
+            Some(match kind {
+                "directory" => ExecutionResourceScope::Directory { path },
+                "file" => ExecutionResourceScope::File { path },
+                _ => ExecutionResourceScope::GitCommonDir { path },
             })
         }
         kind @ ("git_ref" | "remote_object") => {

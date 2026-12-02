@@ -74,7 +74,9 @@ impl NativeConversationRuntime {
             self.settle_confirmed(&store, &mut guard, cancel, deadline)
                 .await?;
             guard.commit_usage(&store, &now())?;
-            return recovered_explorer(&self.home, &store, &guard);
+            let recovered = recovered_explorer(&self.home, &store, &guard)?;
+            resource_claims::reconcile_stopped_claims(&self.home, conversation)?;
+            return Ok(recovered);
         }
         if self.live.ownership(&initial.identity).ok() == Some(Ownership::Live) {
             return Err(HostError("native_execution_owner_live"));
@@ -199,7 +201,11 @@ impl NativeConversationRuntime {
         {
             guard.finish_stop(&store, &now())?;
         }
-        recovered_explorer(&self.home, &store, &guard)
+        let recovered = recovered_explorer(&self.home, &store, &guard)?;
+        if recovered.stop.is_some() {
+            resource_claims::reconcile_stopped_claims(&self.home, conversation)?;
+        }
+        Ok(recovered)
     }
     async fn cancel_prepared(
         &self,

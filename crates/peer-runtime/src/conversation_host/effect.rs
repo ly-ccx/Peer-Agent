@@ -27,6 +27,7 @@ impl Host<'_> {
         dispatch: &str,
     ) -> Result<(EffectOutcome, Option<HostError>, bool), HostError> {
         self.validate_grant(grant, effect.args())?;
+        self.admit_tool_resources(&grant.call)?;
         let args = effect.args().clone();
         let handle = effect.handle().map(str::to_owned);
         let command = effect.owned_command();
@@ -137,6 +138,7 @@ impl Host<'_> {
         let mut stopped = None;
         let mut closed = false;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         let mut outcome = loop {
             tokio::select! {biased;
@@ -147,7 +149,7 @@ impl Host<'_> {
                 },
                 request=requests.recv(),if !closed=>{
                     tokio::task::yield_now().await;
-                    let valid=self.validate_grant(grant,&args);
+                    let valid=self.validate_grant(grant,&args).and_then(|_| self.admit_tool_resources(&grant.call));
                     if let Err(e)=valid {if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}
                     match request {
                         None=>closed=true,

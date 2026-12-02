@@ -65,7 +65,8 @@ pub use evidence_refs::{
     javascript_trim,
 };
 pub use execution_identity::{
-    ExecutionResourceScope, SessionExecutionIdentity, normalize_execution_resource_scope,
+    ExecutionResourceOwner, ExecutionResourceScope, SessionExecutionIdentity,
+    WorktreeResourceAction, normalize_execution_resource_scope,
     normalize_session_execution_identity,
 };
 
@@ -180,7 +181,7 @@ mod conversation_execution;
 pub use conversation_execution::{
     ConversationDispatchPhase, ConversationExecution, ConversationExecutionIdentity,
     ConversationExecutionPhase, ConversationPendingTool, ConversationStopObservation,
-    normalize_conversation_execution,
+    ConversationToolAdmission, normalize_conversation_execution,
 };
 
 pub mod memory;

@@ -71,6 +71,18 @@ pub enum ConversationDispatchPhase {
     Dispatching,
     OutcomeUnknown,
 }
+/// The host's policy and projection at the time the intent was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationToolAdmission {
+    pub workspace_id: String,
+    pub bot_conversation_id: String,
+    pub host_epoch: String,
+    pub policy_revision: String,
+    pub projection_id: String,
+    pub credential_revision: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationPendingTool {
@@ -81,6 +93,8 @@ pub struct ConversationPendingTool {
     pub args_digest: String,
     pub phase: ConversationDispatchPhase,
     pub declared_scopes: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<ConversationToolAdmission>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_process: Option<NativeOwnedProcess>,
 }
@@ -156,12 +170,11 @@ impl ConversationExecution {
         {
             return false;
         }
-        if self
-            .attribution
-            .get("role")
-            .is_some_and(|v| !v.is_null() && v != "chat")
-        {
-            return false;
+        match self.attribution["role"].as_str() {
+            None | Some("chat") => (),
+            Some("project_agent" | "matter_thread")
+                if self.engine == "peer-native" && self.attribution["workspaceId"].is_string() => {}
+            _ => return false,
         }
         if let Some(usage) = &self.usage {
             let a = &usage.amounts;
@@ -214,6 +227,23 @@ impl ConversationExecution {
             ]
             .iter()
             .any(|s| !text(s, 200))
+                || p.admission.as_ref().is_some_and(|a| {
+                    a.host_epoch != self.owner.host_id
+                        || [
+                            &a.workspace_id,
+                            &a.bot_conversation_id,
+                            &a.host_epoch,
+                            &a.policy_revision,
+                            &a.projection_id,
+                            &a.credential_revision,
+                        ]
+                        .into_iter()
+                        .any(|field| !text(field, 8192))
+                        || matches!(
+                            self.attribution["role"].as_str(),
+                            Some("project_agent" | "matter_thread")
+                        ) && self.attribution["workspaceId"] != a.workspace_id
+                })
                 || p.args_digest.len() != 64
                 || !p
                     .args_digest

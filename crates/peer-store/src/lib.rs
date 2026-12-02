@@ -35,8 +35,10 @@ pub use interactive_result::{
 };
 pub use resources::{
     ExecutionResourceStore, HostClaimClosure, HostDispatchScopes, HostFileMaterialization,
-    HostResourcePlan, ResourceError, ResourceIdentity, ResourceReservation, directory_resource,
-    file_metadata_identity, file_resource, provider_execution_scopes, provider_file_scopes,
+    HostResourcePlan, OwnedResourceClaim, ResourceAcquire, ResourceBlocker, ResourceError,
+    ResourceIdentity, ResourceReservation, StoppedWorktreeClaim, WorktreeOperationIntent,
+    WorktreeReconciliation, checkout_write_scope, directory_resource, file_metadata_identity,
+    file_resource, git_common_dir, provider_execution_scopes, provider_file_scopes,
     resource_conflicts,
 };
 pub use shell_artifacts::ShellArtifacts;
