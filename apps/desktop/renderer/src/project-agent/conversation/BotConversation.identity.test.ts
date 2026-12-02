@@ -7,9 +7,15 @@ import * as jsxRuntime from 'react/jsx-runtime';
 import type { ReactElement } from 'react';
 import ts from 'typescript';
 
+type ConversationChild = ReactElement<{
+  workspaceId?: string;
+  blocker?: BotInputDeliveryRead['deliveryBlocker'];
+}>;
+
 test('conversation siblings keep distinct identities while loading, recovering and changing bots', () => {
+  const initialDelivery: BotInputDeliveryRead = {};
   const conversation = {
-    status: 'loading', viewRows: [], rows: [], messages: [], inputDelivery: {} as BotInputDeliveryRead,
+    status: 'loading', viewRows: [], rows: [], messages: [], inputDelivery: initialDelivery,
     recovery: { state: { ready: true, pending: [], received: [], sending: [] }, session: { edit() {} } },
   };
   const components = new Map<string, () => null>();
@@ -55,7 +61,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     assert.equal(convo.props.className, 'bot-convo');
     assert.equal(convo.props.hidden, Boolean(taskWorkspace));
     const children = convo.props.children.filter((child: unknown) =>
-      child !== null && typeof child === 'object') as ReactElement[];
+      child !== null && typeof child === 'object') as ConversationChild[];
     const keys = children.flatMap(child => child.key === null ? [] : [child.key]);
     assert.equal(new Set(keys).size, keys.length, 'React cannot reconcile siblings with duplicate keys');
     const delivery = children.find(child => child.type === component('BotInputDeliveryControl'));
