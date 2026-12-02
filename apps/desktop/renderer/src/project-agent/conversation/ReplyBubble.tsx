@@ -17,7 +17,7 @@ import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
 export function ReplyBubble({
-  workspaceId,
+  actionsReady, workspaceId,
   message,
   referenceIds,
   anchors,
@@ -31,6 +31,7 @@ export function ReplyBubble({
   onOpenWork,
   narration = [],
 }: {
+  readonly actionsReady?: boolean;
   readonly workspaceId: string;
   readonly message: BotChatMessage;
   readonly referenceIds: readonly string[];
@@ -71,7 +72,7 @@ export function ReplyBubble({
       </div>
       <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={message.meta?.evidenceRefs ?? []} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
       <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
-      <CardView workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
+      <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
       <BotSelectionQuote root={bodyRef} label={i18n.t('projectAgent.chat.quote')} onQuote={onQuote} />
       <ReplyContext i18n={i18n} onOpenDetails={onOpenDetails}
         onQuote={cleanContent.trim() ? () => onQuote(cleanContent) : undefined} />

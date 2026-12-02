@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { filterBotList, type BotListItem, type BotProfile } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { readBotDetails } from './botDetails';
+import { botSwitchViewCache, isBotDisplayInvalidation } from './botSwitchViewCache';
+import { beginBotSwitchAccessRead } from './botSwitchAccess';
 import { createConversationRefresh } from './conversationRefresh';
 import { reconcileFacts } from './reconcileFacts';
 import { PROJECT_AGENT_SHELL_EVENT, projectAgentShellOf } from '../onboarding/botShell';
@@ -82,10 +84,20 @@ export function useBotList(active = true) {
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
   const catalogRef = useRef<readonly BotListItem[]>([]);
+  const openedRef = useRef(openedId);
+  openedRef.current = openedId;
 
   const replaceCatalog = useCallback((next: readonly BotListItem[], beforeRead?: readonly BotListItem[]) => {
     const projected = beforeRead ? retainProfileReceipts(beforeRead, catalogRef.current, next) : next;
     const sorted = reconcileFacts(catalogRef.current, sortReadyCatalog(projected), row => row.workspaceId);
+    for (const slot of botSwitchViewCache.retained()) {
+      const current = sorted.find(row => row.workspaceId === slot.workspaceId);
+      const previous = catalogRef.current.find(row => row.workspaceId === slot.workspaceId);
+      if (!current || current.profile.agentConversationId !== slot.conversationId || (previous?.preview && !current.preview)) {
+        botSwitchViewCache.evict(slot.workspaceId);
+        readBotDetails.invalidate(slot.workspaceId);
+      }
+    }
     setOpenedId((current) => retainSelectedId(current, sorted));
     setHighlightedId((current) => retainSelectedId(current, sorted));
     // 思考强度保存后目录会再读一遍。事实没变就不要换列表引用，否则右侧档案会整棵重绘。
@@ -98,6 +110,7 @@ export function useBotList(active = true) {
     const beforeRead = catalogRef.current;
     const result = await clientApi.projectAgentList();
     if (!result?.ok) {
+      if (isBotDisplayInvalidation(result?.code)) botSwitchViewCache.reset();
       setStatus(result?.code === 'PROJECT_AGENT_DISABLED' ? 'disabled' : 'error');
       return;
     }
@@ -113,6 +126,7 @@ export function useBotList(active = true) {
   const refreshIds = useCallback(async (workspaceIds: readonly string[]) => {
     if (workspaceIds.length === 0) {
       await reload();
+      if (openedRef.current) await readBotDetails(openedRef.current);
       return;
     }
     const updates = [];
@@ -136,11 +150,40 @@ export function useBotList(active = true) {
     }, { delayMs: 80, active: activeRef.current });
     refreshRef.current = refresh;
     const onChange = (event: { workspaceIds?: readonly string[] }) => {
-      if (!event?.workspaceIds?.length) all = true;
-      else event.workspaceIds.forEach(id => pending.add(id));
+      const ids = event?.workspaceIds ?? [];
+      if (ids.length) {
+        for (const workspaceId of ids) {
+          readBotDetails.invalidate(workspaceId);
+          pending.add(workspaceId);
+        }
+      } else {
+        for (const slot of botSwitchViewCache.retained()) readBotDetails.invalidate(slot.workspaceId);
+        all = true;
+      }
       void refresh.request();
     };
-    const offChanged = clientApi.onProjectAgentChanged(onChange);
+    const offChanged = clientApi.onProjectAgentChanged(event => {
+      const ids = event?.workspaceIds ?? [];
+      for (const slot of botSwitchViewCache.retained()) {
+        if (ids.length && !ids.includes(slot.workspaceId)) continue;
+        // The Main watcher also raises memoryPolicyChanged on routine settings
+        // writes. Revalidate the scope and evict on a confirmed denial or erasure.
+        if (slot.workspaceId !== openedRef.current && slot.read('access')?.value && slot.read('access')?.phase !== 'refreshing') {
+          // Inactive views have no access control mounted. A scope notification
+          // still needs a fresh policy before a revoked slot can be reused.
+          const access = beginBotSwitchAccessRead(slot);
+          void clientApi.projectAgentReadAccessPolicy({ workspaceId: slot.workspaceId }).then(access.commit, access.fail);
+        }
+      }
+      onChange(event);
+    });
+    const offDeletion = clientApi.onConversationsChanged?.(event => {
+      if (event.changeType !== 'deleted') return;
+      const item = catalogRef.current.find(row => row.profile.agentConversationId === event.conversationId);
+      if (!item) return;
+      botSwitchViewCache.evict(item.workspaceId);
+      readBotDetails.invalidate(item.workspaceId);
+    });
     // 新消息只发 conversation-changed。预览和未读靠同一条局部刷新跟上。
     const offConversation = clientApi.onProjectAgentConversationChanged(onChange);
     void refresh.request();
@@ -149,6 +192,7 @@ export function useBotList(active = true) {
       refresh.stop();
       offChanged?.();
       offConversation?.();
+      offDeletion?.();
     };
   }, [refreshIds]);
 
@@ -190,7 +234,6 @@ export function useBotList(active = true) {
     setOpenedId(workspaceId);
     setHighlightedId(workspaceId);
     setMenuOpen(false);
-    void clientApi.projectAgentMarkRead({ workspaceId }).catch(() => {});
   }, []);
 
   const finishCreate = useCallback(async (result: { ok?: boolean; code?: string; workspaceId?: string }): Promise<BotCreateResult> => {

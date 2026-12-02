@@ -2,17 +2,22 @@
 //! Registration records a Host tool result; it does not prove goal acceptance.
 use crate::{DirectoryLock, StoreError, durable_jsonl as log, files};
 use peer_protocol::{
-    JsonDecodeError, JsonLimits, collect_tool_result_evidence_refs, decode_json_bounded,
+    JsonDecodeError, collect_tool_result_evidence_refs, decode_json_bounded,
     javascript_json_string, javascript_trim,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock, atomic::AtomicBool},
-    time::Duration,
 };
+
+mod snapshot;
+pub(crate) use snapshot::EvidenceSnapshot;
 
 #[derive(Clone)]
 struct CachedEvidenceRefs {
@@ -153,89 +158,56 @@ fn json_escaped_inner(s: &str) -> Result<String, StoreError> {
         .unwrap_or(encoded.as_str())
         .to_owned())
 }
-fn scan_records(
-    path: &Path,
+fn scan_range(
+    file: &File,
+    range: Range<u64>,
     cancel: Option<&AtomicBool>,
     needles: &[String],
-    mut on_record: impl FnMut(Value) -> Result<(), StoreError>,
+    mut digest: Option<&mut Sha256>,
+    mut on_record: impl FnMut(Value, u64, &[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    log::check_cancel(cancel)?;
-    let Some((mut file, before)) = files::open(path, u64::MAX)? else {
-        return Ok(());
-    };
-    if before.size == 0 {
-        return Ok(());
-    }
-    file.seek(SeekFrom::End(-1))
-        .map_err(|_| StoreError::ReadFailed)?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last)
-        .map_err(|_| StoreError::ReadFailed)?;
-    if last[0] != b'\n' {
-        return Err(StoreError::HistoryCorrupt);
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| StoreError::ReadFailed)?;
-
-    let strict_all = before.size <= log::MAX_BYTES as u64;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let length = range.end - range.start;
+    // Take must wrap the file, so buffering cannot cross the snapshot boundary.
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(length));
     let mut line = Vec::with_capacity(1024);
-    let mut offset: u64 = 0;
-    let mut row_idx: usize = 0;
-    loop {
+    let mut remaining = length;
+    while remaining != 0 {
+        log::check_cancel(cancel)?;
         line.clear();
-        loop {
-            let buf = reader.fill_buf().map_err(|_| StoreError::ReadFailed)?;
-            if buf.is_empty() {
-                break;
-            }
-            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let take = pos + 1;
-                if line.len().saturating_add(take) > MAX_RECORD_BYTES {
-                    return Err(StoreError::HistoryLimit);
-                }
-                line.extend_from_slice(&buf[..take]);
-                reader.consume(take);
-                break;
-            }
-            if line.len().saturating_add(buf.len()) > MAX_RECORD_BYTES {
-                return Err(StoreError::HistoryLimit);
-            }
-            line.extend_from_slice(buf);
-            let len = buf.len();
-            reader.consume(len);
+        let count = reader
+            .by_ref()
+            .take(MAX_RECORD_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| StoreError::ReadFailed)?;
+        remaining -= count as u64;
+        if count == 0 {
+            return Err(StoreError::VersionChanged);
         }
-        if line.is_empty() {
-            break;
+        if count > MAX_RECORD_BYTES {
+            return Err(StoreError::HistoryLimit);
         }
-        offset = offset.saturating_add(line.len() as u64);
-        row_idx += 1;
-        if row_idx.is_multiple_of(256) {
-            log::check_cancel(cancel)?;
+        if line.last() != Some(&b'\n') {
+            return Err(StoreError::HistoryCorrupt);
+        }
+        if let Some(digest) = &mut digest {
+            digest.update(&line);
         }
         let trimmed = trim_ascii_whitespace(&line);
         if trimmed.is_empty() {
             continue;
         }
         let text = std::str::from_utf8(trimmed).map_err(|_| StoreError::HistoryCorrupt)?;
-        let is_last_line = offset >= before.size;
-        if !(strict_all
-            || is_last_line
-            || needles.is_empty()
-            || needles.iter().any(|n| text.contains(n.as_str())))
+        // Only the writer's lookup uses prefiltering to keep its lock short.
+        // A JSON escape can spell a key differently from the writer's encoding.
+        if length > MAX_RECORD_BYTES as u64
+            && remaining != 0
+            && !needles.is_empty()
+            && !trimmed.contains(&b'\\')
+            && !needles.iter().any(|needle| text.contains(needle))
         {
             continue;
         }
-        let decoded = decode_json_bounded(
-            trimmed,
-            JsonLimits {
-                bytes: MAX_RECORD_BYTES,
-                nodes: 65_536,
-                depth: 64,
-                string_bytes: MAX_RECORD_BYTES,
-            },
-        )
-        .map_err(|e| match e {
+        let decoded = decode_json_bounded(trimmed, log::RECORD_LIMITS).map_err(|e| match e {
             JsonDecodeError::LimitExceeded => StoreError::HistoryLimit,
             _ => StoreError::HistoryCorrupt,
         })?;
@@ -243,14 +215,72 @@ fn scan_records(
             return Err(StoreError::HistoryCorrupt);
         }
         validate_record(&decoded.value)?;
-        on_record(decoded.value)?;
+        on_record(decoded.value, range.end - remaining - count as u64, &line)?;
+        #[cfg(test)]
+        scan_test_hook();
     }
-    log::check_cancel(cancel)?;
-    if offset != before.size || files::identity(path)?.as_ref() != Some(&before) {
-        return Err(StoreError::VersionChanged);
-    }
-    Ok(())
+    log::check_cancel(cancel)
 }
+
+fn scan_records(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_record: impl FnMut(Value, u64, &[u8]) -> Result<(), StoreError>,
+) -> Result<Option<EvidenceSnapshot>, StoreError> {
+    log::check_cancel(cancel)?;
+    let Some(mut snapshot) = EvidenceSnapshot::committed(path, cancel)? else {
+        return Ok(None);
+    };
+    let initial_size = snapshot.size();
+    let mut digest = Sha256::new();
+    let prefix = scan_range(
+        snapshot.file(),
+        0..initial_size,
+        cancel,
+        &[],
+        Some(&mut digest),
+        &mut on_record,
+    );
+    snapshot.current(path)?;
+    prefix?;
+
+    // Take one further high-water mark. Fold only that suffix, then linearize
+    // at this committed boundary even if independent writers keep appending.
+    snapshot.extend(path, cancel)?;
+    let suffix = scan_range(
+        snapshot.file(),
+        initial_size..snapshot.size(),
+        cancel,
+        &[],
+        Some(&mut digest),
+        on_record,
+    );
+    let current = snapshot.current(path)?;
+    suffix?;
+    // Size/timestamps alone cannot distinguish append from overwrite+append.
+    // Verify bytes without decoding records again, outside all conversation locks.
+    if cfg!(windows) || current.size() > initial_size {
+        snapshot.verify_bytes(digest, cancel)?;
+        snapshot.current(path)?;
+    }
+    Ok(Some(snapshot))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+#[cfg(test)]
+pub(crate) fn on_next_evidence_row(hook: impl FnOnce() + 'static) {
+    SCAN_TEST_HOOK.with(|slot| slot.replace(Some(Box::new(hook))));
+}
+#[cfg(test)]
+fn scan_test_hook() {
+    if let Some(hook) = SCAN_TEST_HOOK.with(|slot| slot.take()) {
+        hook();
+    }
+}
+
 impl EvidenceIndexStore {
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         Self {
@@ -294,7 +324,7 @@ impl EvidenceIndexStore {
 
         let mut by_plan: HashMap<String, HashSet<String>> = HashMap::new();
         let mut by_conv: HashMap<String, HashSet<String>> = HashMap::new();
-        scan_records(&self.file, cancel, &[], |row| {
+        let snapshot = scan_records(&self.file, cancel, |row, _, _| {
             if row["capabilityId"] == peer_protocol::WORKING_PLAN_CAPABILITY {
                 return Ok(());
             }
@@ -316,13 +346,16 @@ impl EvidenceIndexStore {
             Ok(())
         })?;
 
+        let Some(snapshot) = snapshot else {
+            return Ok(HashSet::new());
+        };
         let cached = CachedEvidenceRefs {
-            identity: current_id.clone(),
+            identity: snapshot.version().clone(),
             by_plan,
             by_conv,
         };
         let result = collect_matching_refs(&cached, plan_id, conversation_ids);
-        if files::identity(&self.file)?.as_ref() == Some(&current_id)
+        if files::identity(&self.file)?.as_ref() == Some(snapshot.version())
             && let Ok(mut guard) = evidence_refs_cache().lock()
         {
             if guard.len() >= 8
@@ -344,9 +377,8 @@ impl EvidenceIndexStore {
         if !text(plan_id, 200) {
             return Err(StoreError::EvidenceInvalid);
         }
-        let needles = [json_escaped_inner(plan_id)?];
         let mut out = Vec::new();
-        scan_records(&self.file, cancel, &needles, |row| {
+        scan_records(&self.file, cancel, |row, _, _| {
             if row["planId"].as_str() == Some(plan_id) {
                 out.push(row);
             }
@@ -363,9 +395,8 @@ impl EvidenceIndexStore {
         if !text(conversation_id, 200) {
             return Err(StoreError::EvidenceInvalid);
         }
-        let needles = [json_escaped_inner(conversation_id)?];
         let mut out = Vec::new();
-        scan_records(&self.file, cancel, &needles, |row| {
+        scan_records(&self.file, cancel, |row, _, _| {
             if row["conversationId"].as_str() == Some(conversation_id) {
                 out.push(row);
             }
@@ -379,34 +410,64 @@ impl EvidenceIndexStore {
         refs: &[String],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Value>, StoreError> {
+        self.find_snapshot(refs, cancel).map(|(rows, _)| rows)
+    }
+
+    pub(crate) fn find_snapshot(
+        &self,
+        refs: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<Value>, Option<EvidenceSnapshot>), StoreError> {
         if refs.len() > 1024 || refs.iter().any(|r| !text(r, 8192)) {
             return Err(StoreError::EvidenceInvalid);
         }
         if refs.is_empty() {
             log::check_cancel(cancel)?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let wanted: HashSet<_> = refs.iter().map(String::as_str).collect();
-        let needles = wanted
-            .iter()
-            .map(|r| json_escaped_inner(r))
-            .collect::<Result<Vec<_>, _>>()?;
         let mut found = HashMap::new();
-        scan_records(&self.file, cancel, &needles, |row| {
+        let mut proofs = Vec::new();
+        let mut snapshot = scan_records(&self.file, cancel, |row, offset, bytes| {
             let id = row["evidenceRef"].as_str().unwrap();
             if wanted.contains(id) {
                 // Generic facts use the existing merge order. Complex interactive receipts
                 // must be reconciled by their canonical adapter before native mutation.
                 let merged = match found.remove(id) {
                     Some(old) => merge(old, &row)?,
-                    None => row,
+                    None => {
+                        proofs.push(snapshot::EvidenceRecordLocation {
+                            offset,
+                            size: bytes.len() as u64,
+                            digest: Sha256::digest(bytes),
+                        });
+                        row
+                    }
                 };
                 found.insert(merged["evidenceRef"].as_str().unwrap().to_owned(), merged);
             }
             Ok(())
-        })?;
-        Ok(refs.iter().filter_map(|r| found.get(r).cloned()).collect())
+        })
+        .map_err(|error| error.log_storage_error("evidence", "find"))?;
+        if let Some(snapshot) = &mut snapshot {
+            snapshot.proofs = proofs;
+        }
+        Ok((
+            refs.iter().filter_map(|r| found.get(r).cloned()).collect(),
+            snapshot,
+        ))
     }
+
+    pub(crate) fn check_snapshot(
+        &self,
+        snapshot: &EvidenceSnapshot,
+        phase: &str,
+    ) -> Result<(), StoreError> {
+        snapshot
+            .verify_proofs(&self.file)
+            .map_err(|error| error.log_storage_error("evidence", phase))
+    }
+
     pub fn register(
         &self,
         report: &HostToolEvidence<'_>,
@@ -437,24 +498,42 @@ impl EvidenceIndexStore {
             .collect::<Result<_, _>>()?;
         let parent = log::directory(self.file.parent().unwrap())?;
         let file = parent.join("evidence-index.jsonl");
-        let _lock = DirectoryLock::acquire(&file, Duration::from_millis(100), cancel)?;
+        let _lock = DirectoryLock::acquire(&file, snapshot::LOCK_WAIT, cancel)?;
         let mut existing = HashMap::<String, Value>::new();
         let wanted: HashSet<_> = refs.iter().map(String::as_str).collect();
         let needles = wanted
             .iter()
             .map(|r| json_escaped_inner(r))
             .collect::<Result<Vec<_>, _>>()?;
-        scan_records(&file, cancel, &needles, |old| {
-            let key = old["evidenceRef"].as_str().unwrap().to_owned();
-            if wanted.contains(key.as_str()) {
-                let row = match existing.remove(&key) {
-                    Some(previous) => merge(previous, &old)?,
-                    None => old,
-                };
-                existing.insert(key, row);
+        if let Some(snapshot) = EvidenceSnapshot::open(&file)? {
+            let scan = scan_range(
+                snapshot.file(),
+                0..snapshot.size(),
+                cancel,
+                &needles,
+                None,
+                |old, _, _| {
+                    let key = old["evidenceRef"].as_str().unwrap().to_owned();
+                    if wanted.contains(key.as_str()) {
+                        let row = match existing.remove(&key) {
+                            Some(previous) => merge(previous, &old)?,
+                            None => old,
+                        };
+                        existing.insert(key, row);
+                    }
+                    Ok(())
+                },
+            );
+            if snapshot
+                .current(&file)
+                .map_err(|error| error.log_storage_error("evidence", "register"))?
+                .version()
+                != snapshot.version()
+            {
+                return Err(StoreError::VersionChanged.log_storage_error("evidence", "register"));
             }
-            Ok(())
-        })?;
+            scan?;
+        }
         let mut saved = Vec::new();
         let mut changes = Vec::new();
         for evidence_ref in refs {
@@ -481,7 +560,8 @@ impl EvidenceIndexStore {
         }
         if !changes.is_empty() {
             let encoded = log::encode(&changes)?;
-            log::append_to_limit(&file, &encoded, u64::MAX, cancel)?;
+            log::append_to_limit(&file, &encoded, u64::MAX, cancel)
+                .map_err(|error| error.log_storage_error("evidence", "append"))?;
         }
         Ok(saved)
     }
@@ -492,9 +572,40 @@ fn interactive(row: &Value) -> bool {
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "interactive"))
 }
+fn is_repeated_host_criterion(row: &Value) -> bool {
+    // Deterministic verification re-observes a criterion under a synthetic
+    // origin, using a fixed key and a new checked-at time on each observation.
+    row["streamId"] == "host-verifier"
+        && row["toolName"] == "host_verify_criterion"
+        && row["capabilityId"] == "local.verify.criterion"
+}
+
 fn merge(mut current: Value, incoming: &Value) -> Result<Value, StoreError> {
     if interactive(&current) || interactive(incoming) {
         return Err(StoreError::EvidenceUnsupported);
+    }
+    if current["evidenceRef"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("tool-result://"))
+        && ([
+            "conversationId",
+            "streamId",
+            "toolCallId",
+            "capabilityId",
+            "toolName",
+        ]
+        .iter()
+        .any(|key| current[*key] != incoming[*key])
+            || !is_repeated_host_criterion(&current)
+                && current["createdAt"] != incoming["createdAt"]
+            || ["planId", "bodyPreview"].iter().any(|key| {
+                current
+                    .get(key)
+                    .zip(incoming.get(key))
+                    .is_some_and(|(a, b)| a != b)
+            }))
+    {
+        return Err(StoreError::EvidenceInvalid);
     }
     // Same generic record merge as goal-plan-files.mjs; unknown source fields stay.
     if current.get("bodyPreview").is_none()

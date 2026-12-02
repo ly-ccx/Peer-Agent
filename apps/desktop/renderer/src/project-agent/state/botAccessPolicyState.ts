@@ -21,6 +21,7 @@ export function createBotAccessPolicyState({ request, read, write, publish }: {
     if (!alive) return;
     if (state.busy) { refreshAfterSave = true; return; }
     const ticket = ++serial;
+    if (!state.loading) emit({ loading: true });
     try {
       const result = await read(request);
       if (!alive || ticket !== serial) return;
@@ -31,7 +32,7 @@ export function createBotAccessPolicyState({ request, read, write, publish }: {
   }
   async function save(accessLevel: LocalAccessLevel) {
     const view = state.view;
-    if (!alive || state.busy || !view?.policy || view.inherited) return;
+    if (!alive || state.busy || state.loading || !view?.policy || view.inherited) return;
     ++serial;
     emit({ busy: true, error: false });
     try {

@@ -2,7 +2,7 @@
 
 use peer_core_rpc::{
     CoreServerConfig, DaemonClient, DaemonOptions, DaemonReadyCallback, cleanup_stale_descriptor,
-    daemon_descriptor_path, read_daemon_descriptor, serve_daemon, serve_stdio,
+    read_daemon_descriptor, serve_daemon, serve_stdio,
 };
 use peer_project_agent::memory::migration::{MemoryRootStatus, memory_root_status};
 use peer_protocol::CliExit;
@@ -194,9 +194,17 @@ pub fn run_stop() -> io::Result<CliExit> {
         return Ok(CliExit::Ok);
     }
 
-    let desc_path = daemon_descriptor_path(&data_home);
     let wait_start = std::time::Instant::now();
-    while desc_path.exists() && wait_start.elapsed() < DAEMON_CONTROL_TIMEOUT {
+    while read_daemon_descriptor(&data_home)?
+        .is_some_and(|current| current.pid == desc.pid && current.auth_token == desc.auth_token)
+    {
+        if wait_start.elapsed() >= DAEMON_CONTROL_TIMEOUT {
+            stderr_line(format_args!(
+                "peer core daemon: shutdown still draining (pid {})",
+                desc.pid
+            ));
+            return Ok(CliExit::Runtime);
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
 

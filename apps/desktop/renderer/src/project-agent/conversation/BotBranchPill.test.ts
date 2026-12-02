@@ -69,12 +69,14 @@ function mount(mode: 'single' | 'multi' | 'none') {
     } },
     '../../ui/icons': { PeerIcon: () => null },
     '../state/botGitRefresh': {},
+    '../state/useBotSwitchView': { useBotSwitchSlot: () => null },
     './BotWorkGitSection': { gitBranchLabel: (repo: BotGitRepository) => repo.branch, gitChangeLabel: () => '' },
     '../styles/bot-branch-pill.css': {},
   };
   const exports = {} as { BotBranchPill: (props: { workspaceId: string; i18n: ReturnType<typeof createI18n> }) => ReactNode };
   runInNewContext(compiled, { exports, document: { body: {} }, require(id: keyof typeof modules) { return modules[id]; } });
   state[0] = { ok: true, mode, repos: response };
+  state[1] = true;
   const render = () => {
     cursor = 0;
     currentState = state;

@@ -10,8 +10,11 @@ import { recoveryConversationRows } from './recoveryConversationRows.ts';
 import { awaitingInputAnswered, continuousReplyRows, type AwaitingBotInput } from './botReplyContinuity';
 import { questionForInput, hideAcknowledgedQuestions } from './botQuestionState';
 import { createConversationRefresh } from './conversationRefresh.ts';
-import { ConversationCatchUpRequired, createConversationPager } from './conversationPager.ts';
+import { ConversationCatchUpRequired, conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
 import { mergeConversationCards, statusAfterRefreshFailure } from './conversationSections.ts';
+import { boundedConversationWindow, botSwitchViewCache, isBotDisplayInvalidation } from './botSwitchViewCache';
+import { conversationReadingMemory } from './conversationReadingMemory';
+import { useBotSwitchSlot } from './useBotSwitchView';
 import {
   applyOptimistic,
   mergePendingInputs,
@@ -66,12 +69,25 @@ function familiarizeMessage(offer: FamiliarizeOffer, createdAt: string): BotChat
   };
 }
 
-export function useBotConversation(workspaceId: string) {
-  const [messages, setMessages] = useState<readonly BotChatMessage[]>([]);
-  const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(null);
+export function useBotConversation(workspaceId: string, viewing = true) {
+  const slot = useBotSwitchSlot(workspaceId);
+  const generation = slot?.generation();
+  const viewingRef = useRef(viewing);
+  viewingRef.current = viewing;
+  const [warm] = useState(() => ({
+    timeline: slot?.read('timeline')?.value,
+    cards: slot?.read('cards')?.value,
+    activity: slot?.read('activity')?.value,
+    delivery: slot?.read('delivery')?.value,
+  }));
+  const initial = warm.timeline?.anchor ?? warm.timeline?.latest;
+  const initialMessages = () => warm.timeline?.anchor && warm.timeline.joinLatest
+    ? [...warm.timeline.anchor.messages, ...warm.timeline.latest.messages] : initial?.messages ?? [];
+  const [messages, setMessages] = useState<readonly BotChatMessage[]>(initialMessages);
+  const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(() => readFamiliarizeOffer(warm.timeline?.latest.familiarizeOffer));
   const session = useInputRecoverySession(workspaceId);
   const recovery = { session, state: useInputRecoveryState(session, conversationInputKeys) };
-  const [inputDelivery, setInputDelivery] = useState<BotInputDeliveryRead>({});
+  const [inputDelivery, setInputDelivery] = useState<BotInputDeliveryRead>(() => warm.delivery ?? {});
   const localPending = useMemo<readonly PendingBotInput[]>(() => [
     ...recovery.state.pending.map(item => {
       const rejectionCode = recovery.state.rejected[item.inputId];
@@ -90,17 +106,20 @@ export function useBotConversation(workspaceId: string) {
   const pending = useMemo(() => mergePendingInputs(inputDelivery.pendingInputs ?? [], localPending),
     [inputDelivery.pendingInputs, localPending]);
   const [restoredNotice, setRestoredNotice] = useState<TranslationKey | null>(null);
-  const [status, setStatus] = useState<BotConversationStatus>('loading');
-  const [cards, setCards] = useState<readonly Record<string, unknown>[]>([]);
+  const [status, setStatus] = useState<BotConversationStatus>(initial ? 'ready' : 'loading');
+  const [cards, setCards] = useState<readonly Record<string, unknown>[]>(() => warm.cards ?? []);
   const [cardsError, setCardsError] = useState(false);
   const [recoveryAttention, setRecoveryAttention] = useState(false);
   const [runtimeRecovery, setRuntimeRecovery] = useState<import('@peer-agent/protocol').BotRecoveryStatus | null>(null);
   const [refreshError, setRefreshError] = useState(false);
   const [catchUpRequired, setCatchUpRequired] = useState(false);
   const [awaitingInputs, setAwaitingInputs] = useState<readonly AwaitingBotInput[]>([]);
-  const [hasOlder, setHasOlder] = useState(false);
+  const [hasOlder, setHasOlder] = useState(Boolean(initial?.nextCursor));
+  const [detached, setDetached] = useState(Boolean(warm.timeline?.anchor && !warm.timeline.joinLatest));
+  const [verified, setVerified] = useState(false);
+  const [cardsVerified, setCardsVerified] = useState(false);
   const [olderError, setOlderError] = useState(false);
-  const [activity, setActivity] = useState<ProjectAgentActivity | null>(null);
+  const [activity, setActivity] = useState<ProjectAgentActivity | null>(() => warm.activity ?? null);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState(false);
   const followRequestId = 0;
@@ -110,6 +129,8 @@ export function useBotConversation(workspaceId: string) {
   const replyIdentitiesRef = useRef(new Map<string, string>());
   const projectionRef = useRef<Parameters<typeof projectConversationRows>[1]>(null);
   const refreshRef = useRef<(() => void) | null>(null);
+  const saveWindowRef = useRef<(anchorId?: string) => void>(() => {});
+  const readingIdentity = slot?.readingIdentity() ?? workspaceId;
 
   const dropEchoed = useCallback((next: readonly BotChatMessage[]) => {
     const userInputs = next.filter(message => message.kind === 'user_input');
@@ -121,28 +142,37 @@ export function useBotConversation(workspaceId: string) {
     );
   }, [recovery.session]);
 
-  useEffect(() => { if (recovery.state.ready) dropEchoed(messages); }, [dropEchoed, messages, recovery.state.ready]);
+  useEffect(() => { if (verified && recovery.state.ready) dropEchoed(messages); }, [dropEchoed, messages, recovery.state.ready, verified]);
 
   useEffect(() => {
     const ticket = generationRef.current + 1;
     generationRef.current = ticket;
-    projectionRef.current = null;
-    setMessages([]);
-    setInputDelivery({});
-    setFamiliarizeOffer(null);
-    setAwaitingInputs([]);
-    setHasOlder(false);
-    setOlderError(false);
-    setStatus('loading');
-    setRuntimeRecovery(null); setRecoveryAttention(false);
-    setCards([]); setCardsError(false); setRefreshError(false); setCatchUpRequired(false);
-    setActivity(null); setStopping(false); setStopError(false); setRestoredNotice(null);
-    replyIdentitiesRef.current = new Map();
+    const beginTimeline = () => slot?.begin('timeline');
+    let timeline: ReturnType<typeof beginTimeline>;
+    const active = () => generationRef.current === ticket && slot?.generation() === generation;
+    let offeredWindow: ReturnType<ReturnType<typeof createConversationPager>['windowFor']>;
+    let previousTip: string | undefined;
+    let initializedRead = false;
     const pager = createConversationPager({
+      seed: warm.timeline,
+      onHistoryReplaced: () => { if (slot?.generation() === generation) botSwitchViewCache.evict(workspaceId); },
       read: async params => {
         const revision = activityEventRef.current;
+        const delivery = !params.before ? slot?.begin('delivery') : undefined;
         const result = await clientApi.projectAgentReadConversation({ workspaceId, ...params, presentationOnly: true, view: 'interactions' });
-        if (generationRef.current === ticket && !params.before) {
+        if (!result.ok) delivery?.fail(result.code);
+        else if (delivery) delivery.commit({
+          deliveryBlocker: result.deliveryBlocker, pendingInputs: result.pendingInputs,
+          pendingInputsTotal: result.pendingInputsTotal, pendingInputsTruncated: result.pendingInputsTruncated,
+          pendingInputsErrorCode: result.pendingInputsErrorCode,
+        });
+        const sourceVersion = 'sourceVersion' in result && typeof result.sourceVersion === 'string' ? result.sourceVersion : undefined;
+        // A cold view can be left while its first IPC is still in flight.
+        // Prime only its own unfilled slot; a newer visit wins the ticket.
+        if (result.ok && !params.before && !active() && timeline?.current() && !slot?.read('timeline')?.value) {
+          timeline.commit({ latest: conversationDisplaySnapshot({ ...result, sourceVersion }) });
+        }
+        if (active() && !params.before) {
           setRuntimeRecovery(result.recovery ?? null);
           setRecoveryAttention(result.recoveryAttention === true);
           // Blockers are independent of transcript availability. Queue errors retain the last receipt list.
@@ -153,11 +183,14 @@ export function useBotConversation(workspaceId: string) {
           }));
         }
         // Carry the read fence to publication; never clear live state before its messages.
-        return { ...result, activityRevision: revision };
+        return { ...result, activityRevision: revision, sourceVersion };
       },
       publish: snapshot => {
-        if (generationRef.current !== ticket) return;
+        if (!active()) return;
         setMessages(snapshot.messages);
+        setDetached(snapshot.detached);
+        const reading = conversationReadingMemory.read(readingIdentity);
+        saveWindowRef.current(reading?.following ? undefined : reading?.anchor?.messageId);
         if (snapshot.pendingInputs) setInputDelivery(previous => ({
           ...previous,
           pendingInputs: snapshot.pendingInputs,
@@ -175,57 +208,87 @@ export function useBotConversation(workspaceId: string) {
       },
     });
     pagerRef.current = pager;
+    saveWindowRef.current = anchorId => {
+      if (slot?.generation() !== generation || !timeline?.current()) return;
+      const window = pager.windowFor(anchorId);
+      if (!window || offeredWindow === window) return;
+      offeredWindow = window;
+      timeline.commit(boundedConversationWindow(window) ?? window);
+    };
     const cardRefresh = createConversationRefresh(async () => {
+      const cardTicket = slot?.begin('cards');
       try {
         const result = await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
-        if (generationRef.current !== ticket) return;
+        if (result.ok) cardTicket?.commit(result.cards ?? []);
+        else cardTicket?.fail(result.code);
+        if (!active()) return;
         setRecoveryAttention(result.recoveryAttention === true);
         setRuntimeRecovery(result.recovery ?? (!result.ok && result.code?.startsWith('coordination_') ? projectBotRecoveryStatus(result.code) : null));
-        if (!result.ok) { setCardsError(true); return; }
-        setCards(result.cards ?? []); setCardsError(false);
-      } catch { if (generationRef.current === ticket) setCardsError(true); }
+        if (!result.ok) { setCardsVerified(false); setCardsError(true); return; }
+        setCards(result.cards ?? []); setCardsVerified(true); setCardsError(false);
+      } catch {
+        cardTicket?.fail();
+        if (active()) { setCardsVerified(false); setCardsError(true); }
+      }
     }, { delayMs: 80 });
     let pausedCatchUp = false;
     const refresh = createConversationRefresh(async () => {
       if (pausedCatchUp) return;
-      let updated = false;
-      try { await pager.refresh(); updated = true; }
-      catch (error) { if (generationRef.current === ticket) {
+      timeline = beginTimeline();
+      const activityTicket = slot?.begin('activity');
+      offeredWindow = undefined;
+      try {
+        await pager.refresh();
+        if (!active()) return;
+        setVerified(true);
+        setCatchUpRequired(false);
+        const tip = pager.latestMessageId();
+        if (viewingRef.current && initializedRead && tip && tip !== previousTip) {
+          void clientApi.projectAgentMarkRead({ workspaceId }).catch(() => {});
+        }
+        previousTip = tip;
+        initializedRead = true;
+        activityTicket?.commit(pager.latestActivity());
+      } catch (error) {
+        const code = error instanceof Error ? error.message : undefined;
+        timeline?.fail(code);
+        activityTicket?.fail();
+        if (!active()) return;
         pausedCatchUp = error instanceof ConversationCatchUpRequired;
-        setCatchUpRequired(pausedCatchUp); setRefreshError(!pausedCatchUp); setStatus(statusAfterRefreshFailure);
-      } }
-      if (generationRef.current === ticket) {
-        void cardRefresh.request();
-        if (updated) { setCatchUpRequired(false); void clientApi.projectAgentMarkRead({ workspaceId }).catch(() => {}); }
+        setCatchUpRequired(pausedCatchUp); setRefreshError(!pausedCatchUp);
+        setStatus(isBotDisplayInvalidation(code) ? 'error' : statusAfterRefreshFailure);
       }
+      if (active()) void cardRefresh.request();
     }, { delayMs: 80 });
     const onChange = (event: { workspaceIds?: readonly string[] }) => {
       const ids = event?.workspaceIds ?? [];
       if (ids.length > 0 && !ids.includes(workspaceId)) return;
       if (pausedCatchUp) void cardRefresh.request(); else void refresh.request();
     };
-    refreshRef.current = () => { pausedCatchUp = false; void refresh.request(); };
+    refreshRef.current = () => { pausedCatchUp = false; void refresh.start(); };
     const offMessages = clientApi.onProjectAgentConversationChanged(onChange);
     const offFacts = clientApi.onProjectAgentChanged(onChange);
     const offActivity = clientApi.onProjectAgentActivity(event => {
-      if (generationRef.current !== ticket || event.workspaceId !== workspaceId) return;
+      if (!active() || event.workspaceId !== workspaceId || (slot?.conversationId && event.conversationId !== slot.conversationId)) return;
       activityEventRef.current += 1;
+      slot?.begin('activity').commit(event);
       setActivity(current => mergeBotActivity(current, event, workspaceId));
       if (['awaiting_permission', 'done', 'error', 'stopped', 'disposed'].includes(event.phase)) onChange({ workspaceIds: [workspaceId] });
     });
-    void refresh.request();
+    void refresh.start();
     return () => {
       refresh.stop();
       cardRefresh.stop();
       pager.stop();
       if (pagerRef.current === pager) pagerRef.current = null;
       refreshRef.current = null;
+      saveWindowRef.current = () => {};
       generationRef.current += 1;
       offMessages?.();
       offFacts?.();
       offActivity?.();
     };
-  }, [dropEchoed, workspaceId]);
+  }, [dropEchoed, workspaceId, slot, generation, readingIdentity, warm.timeline]);
 
   const loadOlder = useCallback(async () => {
     const pager = pagerRef.current;
@@ -244,7 +307,7 @@ export function useBotConversation(workspaceId: string) {
       ? current.filter(input => !awaitingInputAnswered(messages, input.inputId)) : current);
   }, [messages]);
 
-  const decorated = useMemo(() => mergeConversationCards(messages, cardsError ? [] : cards), [messages, cards, cardsError]);
+  const decorated = useMemo(() => mergeConversationCards(messages, cards), [messages, cards]);
   const received = useCallback((result: ProjectAgentSubmitInputResult, ticket: number) => {
     const input = result.input;
     if (generationRef.current === ticket && input && projectInputWasReceived(result, workspaceId, input.inputId)) {
@@ -309,7 +372,7 @@ export function useBotConversation(workspaceId: string) {
   const viewRows = useMemo(() => continuousReplyRows(rows, shown, awaitingInputs, pending, replyIdentitiesRef.current,
     stopping ? activity?.turnId : undefined), [rows, shown, awaitingInputs, pending, stopping, activity?.turnId]);
   const stop = async () => {
-    if (!isActivityRunning(activity) || !activity || stopping) return;
+    if (!verified || !isActivityRunning(activity) || !activity || stopping) return;
     const ticket = generationRef.current;
     setStopping(true); setStopError(false);
     let accepted = false;
@@ -323,6 +386,12 @@ export function useBotConversation(workspaceId: string) {
 
   return {
     status,
+    actionsReady: cardsVerified && verified,
+    deliveryVerified: verified,
+    readingIdentity,
+    rememberReading: (anchorId?: string) => saveWindowRef.current(anchorId),
+    canRememberReading: () => slot?.generation() === generation,
+    detached, resumeLatest: () => pagerRef.current?.resumeLatest(),
     recovery,
     reload: () => refreshRef.current?.(),
     runtimeRecovery, recoveryAttention, cardsError, refreshError, catchUpRequired, inputDelivery,

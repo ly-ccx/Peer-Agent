@@ -16,7 +16,8 @@ import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, workIndex, taskRows, onOpenWork }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, workIndex, taskRows, onOpenWork }: {
+  readonly actionsReady?: boolean;
   readonly workspaceId: string; readonly reply: BotReplyRow; readonly referenceIds: readonly string[];
   readonly anchors: ReadonlyMap<string, ReplyAnchor>; readonly highlighted: boolean; readonly i18n: I18nRuntime;
   readonly onJump: (id: string) => void; readonly onQuote: (id: string, excerpt: string) => void;
@@ -68,7 +69,7 @@ export function ContinuousReply({ workspaceId, reply, referenceIds, anchors, hig
     </div>
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
     <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
-    <CardView workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
+    <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
     {isAgentReply && cleanMessageContent.trim() ? <BotSelectionQuote root={body} label={i18n.t('projectAgent.chat.quote')} onQuote={excerpt => onQuote(message.id, excerpt)} /> : null}
     <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails}
       onQuote={isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined} />

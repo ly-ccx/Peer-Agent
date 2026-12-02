@@ -9,12 +9,13 @@ use crate::{
     client::DaemonClient,
     server::{CoreEngine, CoreServerConfig, DaemonRuntimeMeta, serve_connection},
 };
+use fs2::FileExt;
 use peer_project_agent::{now_iso, sha256_json};
 use peer_runtime::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,6 +25,7 @@ use tokio::task::JoinSet;
 
 const DESCRIPTOR_VERSION: u32 = 1;
 const DESCRIPTOR_FILENAME: &str = "core-daemon.json";
+const DAEMON_LOCK_FILENAME: &str = ".core-daemon.lock";
 const MAX_UNIX_SOCKET_BYTES: usize = 96;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -170,54 +172,109 @@ fn write_daemon_descriptor_atomic(
 }
 
 pub fn cleanup_stale_descriptor(data_home: &Path, existing: &DaemonDescriptor) {
-    #[cfg(unix)]
-    if existing.transport == "unix" {
-        let sock = Path::new(&existing.endpoint);
-        if sock.exists() && std::os::unix::net::UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        if sock.exists() {
-            let _ = fs::remove_file(sock);
-        }
+    if let Ok(_lock) = lock_daemon_lifetime(data_home) {
+        let _ = remove_stale_artifacts(data_home, existing);
     }
-    if read_daemon_descriptor(data_home)
+}
+
+fn lock_daemon_lifetime(data_home: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data_home.join(DAEMON_LOCK_FILENAME))?;
+    FileExt::try_lock_exclusive(&lock).map_err(|err| {
+        if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "peer core daemon is already running",
+            )
+        } else {
+            err
+        }
+    })?;
+    Ok(lock)
+}
+
+fn matches_descriptor(data_home: &Path, expected: &DaemonDescriptor) -> bool {
+    read_daemon_descriptor(data_home)
         .ok()
         .flatten()
-        .is_some_and(|cur| cur.auth_token == existing.auth_token && cur.pid == existing.pid)
-    {
-        let _ = fs::remove_file(daemon_descriptor_path(data_home));
+        .is_some_and(|cur| cur.pid == expected.pid && cur.auth_token == expected.auth_token)
+}
+
+#[cfg(unix)]
+fn remove_inactive_socket(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "daemon endpoint is not a socket",
+        ));
     }
+    let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    probe.set_nonblocking(true)?;
+    match probe.connect(&socket2::SockAddr::unix(path)?) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "peer core daemon is already running",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_stale_artifacts(data_home: &Path, existing: &DaemonDescriptor) -> io::Result<()> {
+    if !matches_descriptor(data_home, existing) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if existing.transport == "unix" {
+        remove_inactive_socket(Path::new(&existing.endpoint))?;
+    }
+    #[cfg(windows)]
+    if existing.transport == "named_pipe" {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&existing.endpoint)
+        {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "peer core daemon is already running",
+                ));
+            }
+        }
+    }
+    if matches_descriptor(data_home, existing) {
+        fs::remove_file(daemon_descriptor_path(data_home))?;
+    }
+    Ok(())
 }
 
 struct DaemonArtifactsGuard {
     data_home: PathBuf,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    transport: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    endpoint: String,
-    auth_token: String,
-    pid: u32,
+    descriptor: DaemonDescriptor,
 }
 
 impl Drop for DaemonArtifactsGuard {
     fn drop(&mut self) {
-        let matches_ours = match read_daemon_descriptor(&self.data_home) {
-            Ok(Some(cur)) => cur.auth_token == self.auth_token && cur.pid == self.pid,
-            Ok(None) => false,
-            Err(_) => false,
-        };
-        if matches_ours {
-            let _ = fs::remove_file(daemon_descriptor_path(&self.data_home));
+        if !matches_descriptor(&self.data_home, &self.descriptor) {
+            return;
         }
+        let _ = fs::remove_file(daemon_descriptor_path(&self.data_home));
         #[cfg(unix)]
-        if self.transport == "unix" {
-            let sock = Path::new(&self.endpoint);
-            if sock.exists()
-                && (matches_ours || std::os::unix::net::UnixStream::connect(sock).is_err())
-            {
-                let _ = fs::remove_file(sock);
-            }
-        }
+        let _ = fs::remove_file(&self.descriptor.endpoint);
     }
 }
 
@@ -228,6 +285,9 @@ pub async fn serve_daemon(
     on_ready: Option<DaemonReadyCallback>,
 ) -> io::Result<()> {
     fs::create_dir_all(&config.data_home)?;
+    // Hold the same cross-process lock while binding, publishing and draining.
+    // Never unlink the lock file: waiters must lock the same file identity.
+    let _lifetime_lock = lock_daemon_lifetime(&config.data_home)?;
 
     if let Ok(Some(existing)) = read_daemon_descriptor(&config.data_home) {
         if DaemonClient::probe_descriptor(&existing).await {
@@ -239,7 +299,7 @@ pub async fn serve_daemon(
                 ),
             ));
         }
-        cleanup_stale_descriptor(&config.data_home, &existing);
+        remove_stale_artifacts(&config.data_home, &existing)?;
     } else if fs::metadata(daemon_descriptor_path(&config.data_home)).is_ok() {
         let _ = fs::remove_file(daemon_descriptor_path(&config.data_home));
     }
@@ -256,15 +316,7 @@ pub async fn serve_daemon(
     let listener = {
         use std::os::unix::fs::PermissionsExt;
         let sock_path = Path::new(&endpoint);
-        if sock_path.exists() {
-            if std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("peer core socket already active at {}", sock_path.display()),
-                ));
-            }
-            let _ = fs::remove_file(sock_path);
-        }
+        remove_inactive_socket(sock_path)?;
         let listener = tokio::net::UnixListener::bind(sock_path)?;
         fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
         listener
@@ -292,10 +344,7 @@ pub async fn serve_daemon(
 
     let _artifacts_guard = DaemonArtifactsGuard {
         data_home: config.data_home.clone(),
-        transport: transport.clone(),
-        endpoint: endpoint.clone(),
-        auth_token: auth_token.clone(),
-        pid: descriptor.pid,
+        descriptor: descriptor.clone(),
     };
 
     let engine = CoreEngine::new(
@@ -332,9 +381,6 @@ pub async fn serve_daemon(
             }
         }
     };
-
-    #[cfg(unix)]
-    drop(listener);
 
     #[cfg(windows)]
     let accept_result: io::Result<()> = loop {

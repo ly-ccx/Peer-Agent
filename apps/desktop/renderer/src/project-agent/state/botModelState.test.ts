@@ -132,3 +132,19 @@ test('a fresh retry baseline overrides an older renderer no-op comparison', asyn
   f.write.resolve({ ok: true, profile: profile(policy) });
   assert.equal(await saving, true); f.state.stop();
 });
+
+test('three pending detail consumers share one request and an explicit revisit revalidates', async () => {
+  let calls = 0;
+  const response = { path: '/fixture', profile: { agentConversationId: 'a' }, modelOptions: ['fixture-model'] };
+  const read = createBotDetailsReader(async () => { calls++; return response; });
+  const shell = read('a', true);
+  const resources = read('a');
+  const controls = read('a');
+  assert.equal(shell, resources);
+  assert.equal(resources, controls);
+  assert.equal(await shell, response);
+  assert.equal(calls, 1);
+  await read('b', true);
+  await read('a', true);
+  assert.equal(calls, 3);
+});

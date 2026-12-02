@@ -325,10 +325,14 @@ impl ConversationStore {
         cancel: Option<&AtomicBool>,
     ) -> Result<ConversationMetadataPublication, StoreError> {
         let current = records.snapshot(Vec::new());
-        let (index, encoded) = records.prepare_index(metadata, cancel)?;
+        let publish_error = |error: StoreError| error.log_storage_error("conversation", "publish");
+        let (index, encoded) = records
+            .prepare_index(metadata, cancel)
+            .map_err(publish_error)?;
         log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
             records.check()
-        })?;
+        })
+        .map_err(publish_error)?;
         let finish = (|| {
             #[cfg(feature = "test-fixtures")]
             if records
@@ -359,7 +363,10 @@ impl ConversationStore {
                 after: fresh.source_revision,
             })
         })();
-        finish.map_err(|_| StoreError::CommitUncertain)
+        finish.map_err(|error: StoreError| {
+            publish_error(error);
+            StoreError::CommitUncertain
+        })
     }
     fn mutate_execution(
         &self,
@@ -486,17 +493,50 @@ impl ConversationStore {
         let evidence = crate::EvidenceIndexStore::new(
             token.directory.parent().ok_or(StoreError::InvalidInput)?,
         );
-        self.mutate_execution(token, at, cancel, |run, history| {
-            if run.phase != Phase::Active
-                || call.phase != DispatchPhase::Prepared
-                || call.native_process.is_some()
-                || !background_shell::shall_allow_next_tool(run, history, &evidence, cancel)?
-            {
-                return Err(StoreError::ExecutionBusy);
-            }
-            run.pending_tools.push(call.clone());
-            Ok(())
-        })
+        let mut prepare =
+            |references: &mut Vec<String>,
+             proof: Option<(&[Value], &crate::evidence::EvidenceSnapshot)>| {
+                self.mutate_execution(token, at, cancel, |run, history| {
+                    if run.phase != Phase::Active
+                        || call.phase != DispatchPhase::Prepared
+                        || call.native_process.is_some()
+                    {
+                        return Err(StoreError::ExecutionBusy);
+                    }
+                    if !run.pending_tools.is_empty() {
+                        if let Some((rows, snapshot)) = proof {
+                            if !background_shell::shall_allow_next_tool(run, history, rows) {
+                                return Err(StoreError::ExecutionBusy);
+                            }
+                            evidence.check_snapshot(snapshot, "prepare")?;
+                        } else {
+                            if run.pending_tools.iter().any(|pending| {
+                                background_shell::startup_result(run, history, pending).is_none()
+                            }) {
+                                return Err(StoreError::ExecutionBusy);
+                            }
+                            // Release the conversation locks before observing Evidence.
+                            // On the second pass the same token still fences the run.
+                            references.extend(
+                                run.pending_tools.iter().map(|pending| {
+                                    format!("tool-result://{}", pending.tool_call_id)
+                                }),
+                            );
+                            return Err(StoreError::ExecutionBusy);
+                        }
+                    }
+                    run.pending_tools.push(call.clone());
+                    Ok(())
+                })
+            };
+        let mut references = Vec::new();
+        let initial = prepare(&mut references, None);
+        if references.is_empty() {
+            return initial;
+        }
+        let (rows, snapshot) = evidence.find_snapshot(&references, cancel)?;
+        let snapshot = snapshot.ok_or(StoreError::ExecutionBusy)?;
+        prepare(&mut references, Some((&rows, &snapshot)))
     }
     pub fn dispatch_conversation_tool(
         &self,
@@ -665,11 +705,11 @@ impl ConversationStore {
         message_id: &str,
         at: &str,
     ) -> Result<ConversationMetadataPublication, StoreError> {
-        let home = token
-            .directory
-            .parent()
-            .ok_or(StoreError::InvalidInput)?
-            .to_owned();
+        let evidence = crate::EvidenceIndexStore::new(
+            token.directory.parent().ok_or(StoreError::InvalidInput)?,
+        );
+        let (rows, snapshot) =
+            evidence.find_snapshot(&[format!("tool-result://{call_id}")], None)?;
         self.mutate_execution(token, at, None, |run, history| {
             let i = run
                 .pending_tools
@@ -705,9 +745,12 @@ impl ConversationStore {
                 || result["error"]["code"] == "execution_outcome_unknown"
                 || result["status"] == "success" && grant["granted"] != true
                 || result["status"] == "success" && pending.phase == DispatchPhase::Prepared
-                || grant["capabilityId"]
-                    .as_str()
-                    .is_some_and(|c| c != pending.capability_id)
+                || result["evidence"]
+                    .get("permissionGrantId")
+                    .is_some_and(|id| !id.is_string() || id != &grant["grantId"])
+                || grant
+                    .get("capabilityId")
+                    .is_some_and(|c| c != &pending.capability_id)
                 || run.handles.iter().any(|h| {
                     if let Some(session) = peer_protocol::NativeShellSession::from_handle(h) {
                         return !shell_session::shell_result_matches(&session, call_id, result);
@@ -762,16 +805,19 @@ impl ConversationStore {
             {
                 return Err(StoreError::ExecutionInvalid);
             }
-            let rows = crate::EvidenceIndexStore::new(&home)
-                .find(&[format!("tool-result://{call_id}")], None)?;
             if !rows.iter().any(|r| {
                 r["conversationId"] == run.identity.conversation_id
                     && r["streamId"] == run.identity.stream_id
                     && r["toolCallId"] == call_id
                     && r["capabilityId"] == pending.capability_id
+                    && r["createdAt"] == result["completedAt"]
             }) {
                 return Err(StoreError::EvidenceInvalid);
             }
+            evidence.check_snapshot(
+                snapshot.as_ref().ok_or(StoreError::EvidenceInvalid)?,
+                "settle",
+            )?;
             shell_session::clear_settled_command(run, call_id);
             run.handles.retain(|handle| {
                 handle["toolCallId"] != call_id
@@ -788,6 +834,7 @@ impl ConversationStore {
             }
             Ok(())
         })
+        .map_err(|error| error.log_storage_error("conversation", "settle"))
     }
     pub fn stop_conversation_admission(
         &self,
@@ -918,3 +965,6 @@ fn update_background_shell_mirror(run: &mut ConversationExecution, process: &Nat
         *handle = background_shell_handle(process);
     }
 }
+
+#[cfg(test)]
+mod evidence_concurrency;

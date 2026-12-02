@@ -110,6 +110,7 @@ function loadPanel(overrides: Record<string, unknown> = {}) {
   const react = { useId: () => 'board', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
     useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] };
   const panel = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
+    '../state/useBotSwitchView': { useBotSwitchSlot: () => null },
     react, 'react-dom': { createPortal: (node: unknown) => node }, '../../clientApi': {}, '../../ui/resources/useResourceState': {}, './InlineInteractiveReplies': {},
     '../matter/MatterWorkList': {}, '../matter/matterState': { useMatterList: () => ({ value: null }) },
     '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},

@@ -4,7 +4,7 @@
 //! from factual runtime state (`L7_CONTINUITY`: active memories, session roster, objectives,
 //! wake events). Memories and worker reports are NEVER promoted to system instructions.
 
-use crate::{MemoryItem, ObjectiveItem, WorkSessionSummary};
+use crate::{MemoryItem, ObjectiveItem, WorkSessionSummary, quote_scope::QuoteScope};
 use peer_runtime::system_context::instructions::ProjectInstructions;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,7 +95,7 @@ pub(crate) fn assemble_project_agent_context_with_delta(
     input: &ProjectAgentContextInput<'_>,
     prior: &crate::context_delta::SectionFingerprints,
 ) -> (String, crate::context_delta::SectionFingerprints) {
-    let (system, dynamic, fingerprints) = assemble(input, prior, None);
+    let (system, dynamic, fingerprints) = assemble(input, prior, None, &QuoteScope::None);
     debug_assert!(dynamic.is_empty());
     (system, fingerprints)
 }
@@ -104,14 +104,16 @@ pub(crate) fn assemble_thread_context(
     input: &ProjectAgentContextInput<'_>,
     prior: &crate::context_delta::SectionFingerprints,
     indexes: &[(peer_protocol::memory::MemoryRef, String)],
+    quote_scope: &QuoteScope,
 ) -> (String, String, crate::context_delta::SectionFingerprints) {
-    assemble(input, prior, Some(indexes))
+    assemble(input, prior, Some(indexes), quote_scope)
 }
 
 fn assemble(
     input: &ProjectAgentContextInput<'_>,
     prior: &crate::context_delta::SectionFingerprints,
     indexes: Option<&[(peer_protocol::memory::MemoryRef, String)]>,
+    quote_scope: &QuoteScope,
 ) -> (String, String, crate::context_delta::SectionFingerprints) {
     let mut sections = Vec::new();
     sections.push(section(
@@ -343,16 +345,22 @@ fn assemble(
 
     let roster_json = serde_json::to_string(&input.sessions.iter().take(32).collect::<Vec<_>>())
         .unwrap_or_else(|_| "[]".into());
+    let mut roster = format!(
+        "INTERNAL HOST LEDGER — for your own reasoning and structured tool arguments only; NEVER quote these JSON field names, UUIDs, or status enums directly to the user.\n\
+             Current delegated work sessions (factual host projection):\n{roster_json}\n\
+             Current input anchors: {}",
+        serde_json::to_string(input.current_input_anchors).unwrap_or_else(|_| "[]".into())
+    );
+    if let Some(scope) = quote_scope.diagnostic() {
+        roster.push_str(&format!(
+            "\nQuoted input scope for existing task control: {scope}"
+        ));
+    }
     sections.push(section(
         "project-agent.roster",
         "L7_CONTINUITY",
         20,
-        format!(
-            "INTERNAL HOST LEDGER — for your own reasoning and structured tool arguments only; NEVER quote these JSON field names, UUIDs, or status enums directly to the user.\n\
-             Current delegated work sessions (factual host projection):\n{roster_json}\n\
-             Current input anchors: {}",
-            serde_json::to_string(input.current_input_anchors).unwrap_or_else(|_| "[]".into())
-        ),
+        roster,
         "factual",
     ));
 
