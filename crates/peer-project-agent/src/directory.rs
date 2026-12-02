@@ -1161,6 +1161,7 @@ impl BotDirectory {
             limit,
             before_message_id,
             &ReadConversationOptions::default(),
+            true,
         )
     }
 
@@ -1170,6 +1171,7 @@ impl BotDirectory {
         limit: usize,
         before: Option<&str>,
         opts: &ReadConversationOptions,
+        verify_on_miss: bool,
     ) -> Result<InteractionPage, ProjectError> {
         use peer_store::InteractionChange;
         let workspace_id = &profile.workspace_id;
@@ -1220,6 +1222,7 @@ impl BotDirectory {
             source_version: opts.source_version.as_deref(),
             delta_cursor: opts.delta_cursor.as_deref(),
             accept_fragments: opts.accept_fragments,
+            verify_on_miss,
         })?;
         let selected = window.messages;
         let turns = window.turns;
@@ -1665,7 +1668,8 @@ impl BotDirectory {
                     false,
                 )
             });
-            let mut result = match self.read_interaction_window(&profile, size, before, opts) {
+            let mut result = match self.read_interaction_window(&profile, size, before, opts, false)
+            {
                 Ok(page) => {
                     use peer_store::InteractionChange;
                     let mut out = match page.change {

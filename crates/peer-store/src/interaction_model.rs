@@ -52,6 +52,7 @@ pub struct InteractionQuery<'a> {
     pub source_version: Option<&'a str>,
     pub delta_cursor: Option<&'a str>,
     pub accept_fragments: bool,
+    pub verify_on_miss: bool,
 }
 
 pub struct InteractionWindow {
@@ -241,6 +242,7 @@ impl InteractionReader<'_> {
             source_version: offered_version,
             delta_cursor: continuation,
             accept_fragments,
+            verify_on_miss,
         } = query;
         let source_version = query_version(&self.version, query);
         let refreshing = offered_version.is_some();
@@ -324,7 +326,12 @@ impl InteractionReader<'_> {
                 }
             }
             Err(StoreError::ReadModelRebuilding) => {
-                let tail = self.tail()?;
+                let tail = match self.tail() {
+                    Err(StoreError::ReadModelRebuilding) if verify_on_miss => {
+                        return self.compatibility_window(limit, before, source_version);
+                    }
+                    result => result?,
+                };
                 let mut before_found = before.is_none();
                 let mut visible = Vec::new();
                 let mut turns = HashMap::new();
@@ -343,6 +350,9 @@ impl InteractionReader<'_> {
                     }
                 }
                 if !tail.complete && (!before_found || visible.is_empty()) {
+                    if verify_on_miss {
+                        return self.compatibility_window(limit, before, source_version);
+                    }
                     return Err(StoreError::ReadModelRebuilding);
                 }
                 // With a complete source, mirror the legacy behavior for an
@@ -386,6 +396,72 @@ impl InteractionReader<'_> {
         }
         self.check()?;
         Ok(window)
+    }
+
+    /// The existing Rust window API requires an exact result for a stable
+    /// source after operations such as compaction. A verified streaming read
+    /// serves it until the background model publishes. Interactive RPCs use
+    /// the bounded tail or a structured rebuilding state instead.
+    fn compatibility_window(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+        source_version: String,
+    ) -> Result<InteractionWindow, StoreError> {
+        let mut selected = VecDeque::new();
+        let mut offset = 0;
+        let mut found_before = false;
+        let mut has_more = false;
+        let count = self.records.scan(None, |line, row, committed| {
+            let start = offset;
+            offset += line.len() as u64;
+            if let Some(row) =
+                row.filter(|row| committed && !found_before && row["kind"] != "agent_turn")
+                && let Some(message) = (self.project)(&self.root, self.workspace, row).visible
+            {
+                if before.is_some_and(|id| message["id"] == id) {
+                    found_before = true;
+                } else {
+                    if selected.len() == limit {
+                        selected.pop_front();
+                        has_more = true;
+                    }
+                    selected.push_back(WindowRow {
+                        seq: 0,
+                        offset: start,
+                        payload: encode(&message)?,
+                    });
+                }
+            }
+            Ok(())
+        })?;
+        verify_count(&self.records, count)?;
+        let (messages, _, clipped) =
+            self.bounded_page(selected.into_iter().rev().collect(), limit, true, false)?;
+        let ids: HashSet<_> = messages
+            .iter()
+            .filter_map(|message| message["turnId"].as_str())
+            .collect();
+        let mut turns = HashMap::new();
+        if !ids.is_empty() {
+            self.records.scan(None, |_, row, committed| {
+                if let Some(row) = row.filter(|row| {
+                    committed && row["id"].as_str().is_some_and(|id| ids.contains(id))
+                }) && let Some(turn) = (self.project)(&self.root, self.workspace, row).turn
+                {
+                    turns.insert(message_id(&turn)?.to_owned(), turn);
+                }
+                Ok(())
+            })?;
+        }
+        self.check()?;
+        Ok(InteractionWindow {
+            messages,
+            turns,
+            has_more: has_more || clipped,
+            source_version,
+            change: InteractionChange::Window,
+        })
     }
 
     pub fn content_fragment(
@@ -1227,6 +1303,7 @@ mod tests {
             source_version,
             delta_cursor,
             accept_fragments: false,
+            verify_on_miss: false,
         })
     }
 
@@ -1451,6 +1528,27 @@ mod tests {
                 .interaction_reader("workspace", "bot", project),
             Err(StoreError::HistoryCorrupt)
         ));
+    }
+
+    #[test]
+    fn exact_compatibility_reads_an_anchor_outside_the_bounded_tail() {
+        let fixture = Fixture::new();
+        let mut file = fs::File::create(fixture.dir.join("bot.jsonl")).unwrap();
+        for row in [
+            json!({"id":"first","content":"older"}),
+            json!({"id":"anchor","content":"cutoff"}),
+            json!({"id":"private","kind":"agent_turn","rounds":"p".repeat(TAIL_BYTES as usize)}),
+            json!({"id":"recent","content":"newer"}),
+        ] {
+            writeln!(&mut file, "{row}").unwrap();
+        }
+        drop(file);
+        fixture.metadata(4, 4);
+        let reader = fixture.reader();
+        let page = reader
+            .compatibility_window(1, Some("anchor"), "before".into())
+            .unwrap();
+        assert_eq!(page.messages[0]["id"], "first");
     }
 
     #[test]
