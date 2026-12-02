@@ -339,6 +339,7 @@ fn a_streamless_criterion_can_be_checked_again_under_the_same_reference() {
     let (grant, mut result) = facts();
     result["evidence"]["artifactRefs"] = json!([]);
     result["evidence"]["refs"] = json!([]);
+    result["outputPreview"] = json!({"criterionId": "call", "passed": true});
     let save = |result: &Value| {
         index.register(
             &HostToolEvidence {
