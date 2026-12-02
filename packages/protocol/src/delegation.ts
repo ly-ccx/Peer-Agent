@@ -91,7 +91,7 @@ export interface WorkSessionIsolationDiagnostic {
 
 /** Persisted delivery facts displayed by the work session. Legacy records may have only a commit. */
 const bindingTextFields = ['baseCommit', 'taskBranch', 'worktreePath', 'targetWorkspacePath',
-  'repoKey', 'repoCommonDir', 'repoRoot', 'baseRef', 'baseSha', 'executionRoot'] as const;
+  'repoKey', 'repoCommonDir', 'repoRoot', 'baseRef', 'baseSha', 'executionRoot', 'expectedTargetTip'] as const;
 
 export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding, 'executionIsolation'>>
   & Partial<Record<typeof bindingTextFields[number], string>> & {
@@ -100,7 +100,16 @@ export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding, 'exec
     readonly effectiveIsolation?: 'none' | 'worktree';
     readonly mainTreeDirty?: boolean | null;
     readonly isolationDiagnostic?: WorkSessionIsolationDiagnostic;
+    readonly worktreeCleanup?: { readonly status: 'cleaned' | 'reconciling'; readonly reason?: string };
+    readonly deliveryHandoff?: { readonly status: 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
   };
+
+function projectWorktreeReceipt<T extends string>(value: unknown, allowed: readonly T[]) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const { status, reason } = value as Record<string, unknown>;
+  const match = allowed.find(candidate => candidate === status);
+  if (match) return { status: match, ...(typeof reason === 'string' && reason ? { reason } : {}) };
+}
 
 export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDeliveryBinding | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -125,6 +134,8 @@ export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDe
       };
     }
   }
+  const worktreeCleanup = projectWorktreeReceipt(raw.worktreeCleanup, ['cleaned', 'reconciling'] as const);
+  const deliveryHandoff = projectWorktreeReceipt(raw.deliveryHandoff, ['delivered', 'nothing_to_merge', 'stopped', 'reconciling'] as const);
   const projected: WorkSessionDeliveryBinding = {
     ...facts,
     ...((typeof targetBranch === 'string' && targetBranch.trim()) || (targetBranch === null && typeof requestedIsolation === 'string') ? { targetBranch } : {}),
@@ -133,6 +144,8 @@ export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDe
     ...(requestedIsolation === 'auto' || requestedIsolation === 'worktree' || requestedIsolation === 'none' ? { requestedIsolation } : {}),
     ...(typeof mainTreeDirty === 'boolean' || mainTreeDirty === null ? { mainTreeDirty } : {}),
     ...(isolationDiagnostic ? { isolationDiagnostic } : {}),
+    ...(worktreeCleanup ? { worktreeCleanup } : {}),
+    ...(deliveryHandoff ? { deliveryHandoff } : {}),
   };
   return Object.keys(projected).length ? projected : undefined;
 }

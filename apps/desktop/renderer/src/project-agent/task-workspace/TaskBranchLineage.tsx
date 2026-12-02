@@ -83,6 +83,21 @@ export function TaskBranchLineageDetails({ binding, i18n }: {
       <dt>{i18n.t('projectAgent.lineage.worktreePath')}</dt>
       <dd><code title={binding.worktreePath}>{binding.worktreePath}</code></dd>
     </div> : null}
+    {binding.deliveryHandoff ? <div>
+      <dt>{i18n.t('projectAgent.lineage.handoff')}</dt>
+      <dd>{i18n.t({
+        delivered: 'projectAgent.lineage.delivered',
+        nothing_to_merge: 'projectAgent.lineage.nothingToMerge',
+        stopped: 'projectAgent.lineage.handoffStopped',
+        reconciling: 'projectAgent.lineage.reconciling',
+      }[binding.deliveryHandoff.status])}
+        {binding.deliveryHandoff.reason ? <> · <code>{binding.deliveryHandoff.reason}</code></> : null}
+      </dd>
+    </div> : null}
+    {binding.worktreeCleanup ? <div>
+      <dt>{i18n.t('projectAgent.lineage.cleanup')}</dt>
+      <dd>{i18n.t(binding.worktreeCleanup.status === 'cleaned' ? 'projectAgent.lineage.cleaned' : 'projectAgent.lineage.reconciling')}</dd>
+    </div> : null}
     {(binding.effectiveIsolation === 'worktree' || diagnostic?.dirtyNotice) && binding.mainTreeDirty ? <div>
       <dt>{i18n.t('projectAgent.lineage.repo')}</dt><dd>{i18n.t('projectAgent.lineage.dirty')}</dd>
     </div> : null}

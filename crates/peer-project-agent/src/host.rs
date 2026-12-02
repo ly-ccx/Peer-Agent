@@ -2418,7 +2418,7 @@ impl NativeProjectHost {
                 }),
                 HandoffOutcome::Stopped { reason, detail } => json!({
                     "action": "merge",
-                    "status": "stopped",
+                    "status": if reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
                     "reason": reason,
                     "detail": detail,
                 }),
@@ -3443,7 +3443,12 @@ impl NativeProjectHost {
         }
         let accepted_at = plan["resultAcceptance"]["acceptedAt"].as_str();
         let worktree_path = plan["deliveryBinding"]["worktreePath"].as_str();
-        if accepted_at.is_none() || worktree_path.is_none() || plan["status"] != "completed" {
+        if accepted_at.is_none()
+            || worktree_path.is_none()
+            || plan["status"] != "completed"
+            || plan["worktreeCleanup"]["status"] == "cleaned"
+            || !plan["worktreeOperation"].is_null()
+        {
             return Ok(json!({ "handled": false }));
         }
         let handoff = plan

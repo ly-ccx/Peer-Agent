@@ -61,7 +61,11 @@ fn reusable_workspace(plan: &Value) -> bool {
             .or_else(|| plan["originWorkspacePath"].as_str())
             .is_some_and(|path| Path::new(path).is_dir());
     }
-    plan["deliveryHandoff"]["status"] != "merged"
+    !matches!(
+        plan["deliveryHandoff"]["status"].as_str(),
+        Some("merged" | "delivered" | "reconciling")
+    ) && plan["worktreeCleanup"]["status"] != "cleaned"
+        && plan["worktreeOperation"].is_null()
         && worktree::verify_binding(&plan["deliveryBinding"])
 }
 

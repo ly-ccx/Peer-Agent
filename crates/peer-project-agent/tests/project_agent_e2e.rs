@@ -2674,7 +2674,14 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                 &json!({"path": "feat_a.txt", "content": "alpha\n"}),
             )
         }),
-        Box::new(|_| sse_text("Wrote feat_a.txt")),
+        Box::new(|_| {
+            sse_tool_call(
+                "wt1-commit",
+                "commit_task_changes",
+                &json!({"paths":["feat_a.txt"],"message":"feat a"}),
+            )
+        }),
+        Box::new(|_| sse_text("Committed feat_a.txt")),
         // Worker 2
         Box::new(|_| {
             sse_tool_call(
@@ -2683,7 +2690,14 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                 &json!({"path": "feat_b.txt", "content": "beta\n"}),
             )
         }),
-        Box::new(|_| sse_text("Wrote feat_b.txt")),
+        Box::new(|_| {
+            sse_tool_call(
+                "wt2-commit",
+                "commit_task_changes",
+                &json!({"paths":["feat_b.txt"],"message":"feat b"}),
+            )
+        }),
+        Box::new(|_| sse_text("Committed feat_b.txt")),
     ]);
 
     let model = mock_model(&server.endpoint);
@@ -2756,22 +2770,6 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
     let bots_snap = bot_list_json(&host);
     assert!(bots_snap.as_array().is_some_and(|a| !a.is_empty()));
 
-    let wt1 = sum1
-        .worktree_path
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap();
-    git_cmd(&wt1, &["add", "feat_a.txt"]);
-    git_cmd(&wt1, &["commit", "-m", "feat a"]);
-
-    let wt2 = sum2
-        .worktree_path
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap();
-    git_cmd(&wt2, &["add", "feat_b.txt"]);
-    git_cmd(&wt2, &["commit", "-m", "feat b"]);
-
     let d1 = host
         .confirm_session_result(&entry.workspace_id, &s1.session_id, Some("passed"))
         .unwrap();
@@ -2805,15 +2803,13 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
             .as_deref(),
         Some("delivered")
     );
-    assert_eq!(
-        updated
-            .iter()
-            .find(|s| s.session_id == s2.session_id)
-            .unwrap()
-            .handoff_status
-            .as_deref(),
-        Some("discarded")
-    );
+    let detail = host
+        .supervisor()
+        .read_verification_detail(&entry.workspace_id, &s2.session_id)
+        .unwrap();
+    assert_eq!(detail["worktreeCleanup"]["status"], "cleaned");
+    assert_eq!(detail["worktreeCleanup"]["discarded"], true);
+    assert!(detail["deliveryReview"]["diffEvidenceRef"].is_string());
     host.close();
 }
 

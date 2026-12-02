@@ -6,6 +6,10 @@
 //! - Never force-merges dirty workspaces or pushes to remotes automatically.
 
 use crate::ProjectError;
+mod commit_provider;
+mod lifecycle;
+pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
+pub(crate) use lifecycle::{CleanupIntent, DeliverySnapshot, MergeIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -86,6 +90,10 @@ fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
             "submodule.recurse=false",
             "-c",
             "maintenance.auto=false",
+            "-c",
+            "rerere.enabled=false",
+            "-c",
+            "commit.gpgsign=false",
         ])
         .args(args)
         .current_dir(cwd)
@@ -107,7 +115,7 @@ fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError>
             "--null",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
+            r"^(filter\..*\.(clean|smudge|process)|merge\..*\.driver)$",
         ],
     )
     .map_err(|_| ProjectError::code("GIT_FILTER_CONFIG_UNAVAILABLE"))?;
@@ -119,6 +127,12 @@ fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError>
     };
     let mut overrides = Vec::new();
     for key in keys.split_terminator('\0') {
+        if key.starts_with("merge.") {
+            if args.first() == Some(&"merge") {
+                return Err(ProjectError::code("GIT_MERGE_DRIVER_UNSUPPORTED"));
+            }
+            continue;
+        }
         if overrides.len() >= 256 || key.contains('=') || key.chars().any(char::is_control) {
             return Err(ProjectError::code("GIT_FILTER_CONFIG_UNAVAILABLE"));
         }
@@ -460,8 +474,10 @@ pub(crate) enum Baseline<'a> {
     Frozen(&'a str),
 }
 
+#[derive(Clone)]
 pub struct GoalWorktreeAdapter {
     worktrees_root: PathBuf,
+    management_locks: PathBuf,
     branch_prefix: String,
 }
 
@@ -473,6 +489,7 @@ impl GoalWorktreeAdapter {
             .unwrap_or("PeerAgent");
         Self {
             worktrees_root: data_home.as_ref().join("goal-plans").join("worktrees"),
+            management_locks: data_home.as_ref().join("goal-plans").join("worktree-locks"),
             branch_prefix: prefix.trim_end_matches('/').to_owned(),
         }
     }
@@ -596,6 +613,9 @@ impl GoalWorktreeAdapter {
             json!(target_branch)
         };
         binding["mainTreeDirty"] = json!(dirty);
+        if binding["targetBranch"].is_string() {
+            binding["expectedTargetTip"] = json!(resolve_commit(&repo.root, "HEAD"));
+        }
         if isolate {
             let slug = safe_segment(slug, "task").replace('.', "-");
             let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
@@ -642,6 +662,9 @@ impl GoalWorktreeAdapter {
         {
             return Err(invalid);
         }
+        let _management = self
+            .common_lock(common)
+            .map_err(|error| ("prepare", error.code))?;
         let path = self.worktree_dir(plan_id);
         let parent = path.parent().ok_or(invalid)?;
         let io_error = ("prepare", "worktree_io_error");
@@ -776,80 +799,6 @@ impl GoalWorktreeAdapter {
         }
         files
     }
-
-    /// Safely merge the worktree task branch into the target workspace branch only when
-    /// target workspace is clean and on `target_branch`. Never auto-pushes or force-merges.
-    pub fn handoff_merge(&self, handle: &WorktreeHandle) -> Result<HandoffOutcome, ProjectError> {
-        let wt_dirty = run_git(&handle.worktree_path, &["status", "--porcelain"])?;
-        if !wt_dirty.is_empty() {
-            return Ok(HandoffOutcome::Stopped {
-                reason: "worktree_dirty",
-                detail: "task worktree has uncommitted changes".to_owned(),
-            });
-        }
-        let task_head = run_git(&handle.worktree_path, &["rev-parse", "HEAD"])?;
-        if task_head == handle.baseline_commit {
-            return Ok(HandoffOutcome::NothingToMerge);
-        }
-        let target_dirty = run_git(&handle.repository_root, &["status", "--porcelain"])?;
-        if !target_dirty.is_empty() {
-            return Ok(HandoffOutcome::Stopped {
-                reason: "target_workspace_dirty",
-                detail: "target workspace has uncommitted changes".to_owned(),
-            });
-        }
-        if handle.target_branch.is_empty() {
-            return Ok(HandoffOutcome::Stopped {
-                reason: "target_branch_unbound",
-                detail: "a named target branch is required".to_owned(),
-            });
-        }
-        let current_branch = run_git(
-            &handle.repository_root,
-            &["symbolic-ref", "--short", "HEAD"],
-        )
-        .unwrap_or_default();
-        if current_branch != handle.target_branch {
-            return Ok(HandoffOutcome::Stopped {
-                reason: "target_branch_changed",
-                detail: format!(
-                    "expected branch {}, currently on {}",
-                    handle.target_branch, current_branch
-                ),
-            });
-        }
-        match run_git(
-            &handle.repository_root,
-            &["merge", "--no-edit", &handle.branch],
-        ) {
-            Ok(_) => {
-                let sha = run_git(&handle.repository_root, &["rev-parse", "HEAD"])?;
-                Ok(HandoffOutcome::Merged { commit_sha: sha })
-            }
-            Err(err) => {
-                let _ = run_git(&handle.repository_root, &["merge", "--abort"]);
-                Ok(HandoffOutcome::Stopped {
-                    reason: "merge_conflict",
-                    detail: err.detail,
-                })
-            }
-        }
-    }
-
-    /// Remove worktree only if clean; dirty worktrees are preserved for recovery.
-    pub fn cleanup_if_clean(&self, handle: &WorktreeHandle) -> Result<bool, ProjectError> {
-        if !handle.worktree_path.exists() {
-            return Ok(true);
-        }
-        let status = run_git(&handle.worktree_path, &["status", "--porcelain"]).unwrap_or_default();
-        if !status.is_empty() {
-            return Ok(false);
-        }
-        let wt_str = git_path_arg(&handle.worktree_path)
-            .ok_or_else(|| ProjectError::code("GIT_INVALID_OUTPUT"))?;
-        run_git(&handle.repository_root, &["worktree", "remove", &wt_str])?;
-        Ok(true)
-    }
 }
 
 #[cfg(test)]
@@ -879,9 +828,15 @@ mod tests {
         run_git(&handle.worktree_path, &["add", "new.txt"]).unwrap();
         run_git(&handle.worktree_path, &["commit", "-m", "add new"]).unwrap();
 
-        let merged = adapter.handoff_merge(&handle).unwrap();
+        let task = adapter.delivery_snapshot(&handle).unwrap().unwrap();
+        let merge = adapter
+            .plan_merge(&handle, &handle.baseline_commit, &task.task_head)
+            .unwrap()
+            .unwrap();
+        let merged = adapter.merge(&handle, &merge);
         assert!(matches!(merged, HandoffOutcome::Merged { .. }));
         assert!(repo.join("new.txt").exists());
-        assert!(adapter.cleanup_if_clean(&handle).unwrap());
+        let cleanup = adapter.plan_cleanup(&handle, false).unwrap().unwrap();
+        assert!(adapter.cleanup(&handle, &cleanup).unwrap());
     }
 }

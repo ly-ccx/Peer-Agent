@@ -181,6 +181,19 @@ fn decide_goal_plan(
         };
     }
 
+    if ["deliveryHandoff", "worktreeCleanup"]
+        .iter()
+        .any(|key| plan[*key]["status"] == "reconciling")
+    {
+        return ProjectionDecision {
+            action_right: "paused",
+            needs_you_reason: None,
+            next_action: "inspect",
+            status_label: "工作树待对账",
+            action_label: "诊断 →",
+        };
+    }
+
     if status == "completed" {
         if let Some(hs) = handoff_status
             && hs != "delivered"
@@ -1713,6 +1726,7 @@ pub(crate) fn session_delivery_binding(plan: &Value) -> Option<Value> {
         "baseRef",
         "baseSha",
         "executionRoot",
+        "expectedTargetTip",
     ] {
         if opt_str(&binding[key]).is_some() {
             facts.insert(key.to_owned(), binding[key].clone());
@@ -1724,6 +1738,14 @@ pub(crate) fn session_delivery_binding(plan: &Value) -> Option<Value> {
             && (value.is_null() || value.is_boolean())
         {
             facts.insert(key.to_owned(), value.clone());
+        }
+    }
+    for key in ["worktreeCleanup", "deliveryHandoff"] {
+        if plan[key].is_object() {
+            let receipt = &plan[key];
+            facts.insert(key.to_owned(), json!({
+                "status":receipt["status"], "reason":receipt["reason"], "updatedAt":receipt["updatedAt"],
+            }));
         }
     }
     if binding["isolationDiagnostic"].is_object() {

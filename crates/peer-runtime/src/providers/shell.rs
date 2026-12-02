@@ -26,6 +26,7 @@ fn shell_timeout(args: &Value) -> Result<Duration, InputDiagnostic> {
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod foreground;
+mod scoped;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session;
 pub(super) struct ShellProvider {
@@ -52,6 +53,7 @@ struct ShellEffect {
     handle: String,
     home: PathBuf,
     risk: HostShellRisk,
+    scoped: Option<scoped::ScopedCommand>,
     port: Option<EffectAdmission>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     foreground: Option<(foreground::ForegroundShell, foreground::ShellScope)>,
@@ -93,6 +95,17 @@ impl CapabilityProvider for ShellProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
+        self.prepare_in_scope(capability, args, workspace, home, None)
+    }
+
+    fn prepare_in_scope(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+        scope: Option<&write_scope::WriteScope>,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         if self.background && capability == "local.shell.stop" {
             return ShellStop::prepare(args, workspace).map_err(Into::into);
         }
@@ -116,9 +129,16 @@ impl CapabilityProvider for ShellProvider {
                 .ok_or(COMMAND_NOT_STRING)?,
         )?
         .to_owned();
+        let explicit_cwd = args.get("cwd").filter(|value| !value.is_null());
+        let cwd_input = explicit_cwd
+            .map(|value| value.as_str().ok_or(CWD_NOT_STRING))
+            .transpose()?;
+        let scoped = scope
+            .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
+            .transpose()?;
         let risk = shell_risk::classify(&command).map_err(HostError)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let foreground = if background {
+        let foreground = if background || scoped.is_some() {
             None
         } else {
             self.foreground
@@ -126,9 +146,10 @@ impl CapabilityProvider for ShellProvider {
                 .filter(|shell| !shell.is_retired())
                 .cloned()
         };
-        let explicit_cwd = args.get("cwd").filter(|value| !value.is_null());
-        let cwd = if let Some(c) = explicit_cwd {
-            resolve(workspace, c.as_str().ok_or(CWD_NOT_STRING)?)?
+        let cwd = if let Some(command) = &scoped {
+            command.cwd().to_owned()
+        } else if let Some(c) = cwd_input {
+            resolve(workspace, c)?
         } else {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let remembered = self
@@ -168,6 +189,7 @@ impl CapabilityProvider for ShellProvider {
             handle: format!("shell_{}", uuid::Uuid::new_v4()),
             home: home.into(),
             risk,
+            scoped,
             port: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             foreground,
@@ -175,6 +197,14 @@ impl CapabilityProvider for ShellProvider {
     }
 }
 impl PreparedEffect for ShellEffect {
+    fn write_scope_facts(&self) -> Option<Value> {
+        self.scoped.as_ref().map(scoped::ScopedCommand::facts)
+    }
+    fn requires_process_approval(&self) -> bool {
+        self.scoped
+            .as_ref()
+            .is_some_and(scoped::ScopedCommand::requires_approval)
+    }
     fn admission(&mut self, port: EffectAdmission) {
         self.port = Some(port);
     }
@@ -263,6 +293,19 @@ pub(crate) fn windows_shell_command(script: &str) -> tokio::process::Command {
     command
 }
 
+fn platform_shell(script: &str) -> tokio::process::Command {
+    #[cfg(unix)]
+    {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        command
+    }
+    #[cfg(windows)]
+    {
+        windows_shell_command(script)
+    }
+}
+
 impl ShellEffect {
     async fn spawn(
         &self,
@@ -270,14 +313,13 @@ impl ShellEffect {
         artifacts: &ShellArtifacts,
     ) -> Result<tokio::process::Child, HostError> {
         port.check().await?;
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = tokio::process::Command::new("/bin/sh");
-            command.arg("-c").arg(&self.command).process_group(0);
-            command
+        let mut command = if let Some(scoped) = &self.scoped {
+            scoped.command()?
+        } else {
+            platform_shell(&self.command)
         };
-        #[cfg(windows)]
-        let mut command = windows_shell_command(&self.command);
+        #[cfg(unix)]
+        command.process_group(0);
         command
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
@@ -288,6 +330,9 @@ impl ShellEffect {
         artifacts
             .check_current()
             .map_err(|_| HostError("shell_artifact_unavailable"))?;
+        if let Some(scoped) = &self.scoped {
+            scoped.check_current()?;
+        }
         command.spawn().map_err(|_| HostError("shell_spawn_failed"))
     }
     async fn run(

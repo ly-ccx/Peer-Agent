@@ -21,6 +21,8 @@ pub(crate) mod plan;
 mod projection;
 pub use projection::RuntimeMode;
 mod shell;
+pub(crate) mod write_scope;
+pub use write_scope::WriteScope;
 mod skill;
 pub(crate) use skill::PREFIX as SKILL_PREFIX;
 pub use skill::{skill_id, wire_skill_name};
@@ -130,6 +132,12 @@ pub trait PreparedEffect {
     }
     fn projection(&mut self, _id: &str) {}
     fn args(&self) -> &Value;
+    fn write_scope_facts(&self) -> Option<Value> {
+        None
+    }
+    fn requires_process_approval(&self) -> bool {
+        false
+    }
     fn permission(&self) -> ProviderPermission;
     /// A trusted read Provider asks the Host to authorize this concrete target,
     /// and each additional discovered target, before issuing its operation.
@@ -178,6 +186,17 @@ pub trait CapabilityProvider {
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError>;
 
+    fn prepare_in_scope(
+        &mut self,
+        capability: &str,
+        args: Value,
+        workspace: &Path,
+        home: &Path,
+        _scope: Option<&write_scope::WriteScope>,
+    ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
+        self.prepare_with_diagnostic(capability, args, workspace, home)
+    }
+
     fn prepare_with_diagnostic(
         &mut self,
         capability: &str,
@@ -201,6 +220,7 @@ pub struct RuntimeProjection {
 }
 pub struct ProviderRegistry {
     providers: Vec<Box<dyn CapabilityProvider>>,
+    write_scope: Option<write_scope::WriteScope>,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum ShellHostMode {
@@ -221,6 +241,7 @@ impl ProviderRegistry {
 
     fn builtins(result_reader_in_all_chat_modes: bool, shell_mode: ShellHostMode) -> Self {
         Self {
+            write_scope: None,
             providers: vec![
                 Box::<file::FileProvider>::default(),
                 Box::new(file::BatchSearchProvider),
@@ -232,6 +253,9 @@ impl ProviderRegistry {
                 )),
             ],
         }
+    }
+    pub(crate) fn confine_writes(&mut self, scope: write_scope::WriteScope) {
+        self.write_scope = Some(scope);
     }
     pub(crate) fn project_read_only(&self) -> Result<RuntimeProjection, HostError> {
         let mut p = self.project_for_mode(RuntimeMode::Goal, None)?;
@@ -297,10 +321,21 @@ impl ProviderRegistry {
                 if tools.iter().any(|t: &ProjectedTool| t.alias == alias) {
                     return Err(HostError("projection_alias_conflict"));
                 }
-                let capability = manifest["capabilityId"]
+                let capability: String = manifest["capabilityId"]
                     .as_str()
                     .ok_or(HostError("manifest_invalid"))?
                     .into();
+                let mut manifest = manifest;
+                if self.write_scope.is_some() {
+                    if capability.starts_with("local.mcp.") {
+                        continue;
+                    }
+                    if capability == "local.shell.exec" {
+                        manifest["description"] = json!(
+                            "Run one command from this task's execution root or a task-local cwd. Shell syntax and unallocated dev/build overrides are blocked. Each child process needs explicit approval and runs without an OS filesystem sandbox. Task-local temporary and build paths are supplied through the environment."
+                        );
+                    }
+                }
                 tools.push(ProjectedTool {
                     alias,
                     capability,
@@ -353,8 +388,13 @@ impl ProviderRegistry {
             .providers
             .get_mut(tool.provider)
             .ok_or(HostError("tool_not_projected"))?;
-        let mut effect =
-            provider.prepare_with_diagnostic(&tool.capability, args, workspace, home)?;
+        let mut effect = provider.prepare_in_scope(
+            &tool.capability,
+            args,
+            workspace,
+            home,
+            self.write_scope.as_ref(),
+        )?;
         effect.projection(&projection.id);
         Ok(effect)
     }

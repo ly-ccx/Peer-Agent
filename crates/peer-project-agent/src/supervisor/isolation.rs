@@ -20,6 +20,12 @@ impl SessionSupervisor {
     }
 
     pub(super) fn check_execution_isolation(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        if !plan["worktreeOperation"].is_null()
+            || plan["worktreeCleanup"]["status"] == "cleaned"
+            || plan["runner"]["blockedReason"] == "worktree_write_reconciliation_required"
+        {
+            return Err(ProjectError::code("worktree_reconciliation_required"));
+        }
         let binding = &plan["deliveryBinding"];
         if binding["isolationDiagnostic"].is_object() {
             return Err(ProjectError::code("ISOLATION_BLOCKED"));

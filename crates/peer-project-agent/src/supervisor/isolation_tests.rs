@@ -3,16 +3,16 @@ use crate::{NativeProjectHost, test_model::*};
 use std::process::Command;
 use tempfile::{TempDir, tempdir};
 
-struct Fixture {
+pub(super) struct Fixture {
     _home: TempDir,
-    workspace: TempDir,
-    host: NativeProjectHost,
-    scope: String,
+    pub(super) workspace: TempDir,
+    pub(super) host: NativeProjectHost,
+    pub(super) scope: String,
     parent: String,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let host = NativeProjectHost::new(home.path(), "test", Some(4)).unwrap();
@@ -29,7 +29,7 @@ impl Fixture {
         }
     }
 
-    fn request(
+    pub(super) fn request(
         &self,
         isolation: &str,
         target: Option<&str>,
@@ -67,7 +67,7 @@ impl Fixture {
         }
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         &self,
         isolation: &str,
         target: Option<&str>,
@@ -128,7 +128,7 @@ impl Fixture {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(repo)
         .args(args)
@@ -142,15 +142,17 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn init(repo: &Path) -> String {
+pub(crate) fn init(repo: &Path) -> String {
     fs::create_dir_all(repo).unwrap();
     git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Isolation Test"]);
+    git(repo, &["config", "user.email", "isolation@example.test"]);
     fs::write(repo.join("file"), "initial").unwrap();
     git(repo, &["add", "file"]);
     commit(repo, "initial")
 }
 
-fn commit(repo: &Path, title: &str) -> String {
+pub(crate) fn commit(repo: &Path, title: &str) -> String {
     git(
         repo,
         &[
@@ -169,7 +171,7 @@ fn commit(repo: &Path, title: &str) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-fn tree(binding: &Value) -> &Path {
+pub(super) fn tree(binding: &Value) -> &Path {
     assert_eq!(binding["effectiveIsolation"], "worktree");
     Path::new(binding["executionRoot"].as_str().unwrap())
 }
