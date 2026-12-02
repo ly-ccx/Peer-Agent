@@ -5,6 +5,7 @@ import { Overlay } from './Overlay';
 import { selectReleaseNotesByLocale } from './releaseNotesLocale';
 import { ReleaseNotesView } from './ReleaseNotesView';
 import { shouldDismissUpdateProgress } from './updateProgressDismiss';
+import { describeUpdateTransfer, formatByteSize } from '../state/formatUpdateTransfer';
 
 /**
  * UpdateModal —— 更新摘要弹窗（表达层）。
@@ -51,6 +52,7 @@ export function UpdateModal({
   i18n,
   open,
   status,
+  displayPercent,
   onUpdate,
   onOpenReleasePage,
   onRecheck,
@@ -62,6 +64,7 @@ export function UpdateModal({
   /** 由 VersionBadge 控制是否展示；false 时不挂载 Overlay。 */
   readonly open: boolean;
   readonly status: UpdaterStatus;
+  readonly displayPercent: number;
   /** 触发后台下载（download）。调用后弹窗会带动画收起。 */
   readonly onUpdate: () => void;
   /** 错误兜底：打开 GitHub Release 页面（status.releaseUrl 存在时）。 */
@@ -76,7 +79,6 @@ export function UpdateModal({
   const displayed = closingStatus ?? status;
   const { phase } = displayed;
   const newVersion = displayed.availableVersion ?? '';
-  const percent = Math.max(0, Math.min(100, Math.round(status.percent ?? 0)));
   const trackingProgress = useRef(false);
   if (!open) trackingProgress.current = false;
   else if (status.phase === 'downloading' || (pendingDownload && !closingStatus)) trackingProgress.current = true;
@@ -87,12 +89,15 @@ export function UpdateModal({
     phase: status.phase,
   });
   const showProgress = phase === 'downloading' || (pendingDownload && !closingStatus) || dismissProgress;
-  const localizedReleaseNotes = selectReleaseNotesByLocale(
-    status.releaseNotes,
-    i18n.locale,
-  );
-
   if (!open) return null;
+
+  const localizedReleaseNotes = selectReleaseNotesByLocale(displayed.releaseNotes, i18n.locale);
+  const display = dismissProgress || (closingStatus && closingStatus.percent === 100) ? 100 : displayPercent;
+  const percent = Math.round(display);
+  const { title, pair, speed, eta, verifying, connection, hasPercent } = describeUpdateTransfer(displayed, i18n);
+  const transfer = pair ?? connection;
+  const progressDetail = verifying ? i18n.t('updater.transfer.verifyingDetail') : [speed, eta].filter(Boolean).join(' · ');
+  const packageSize = formatByteSize(displayed.packageSizeBytes);
 
   return (
     <Overlay
@@ -111,24 +116,35 @@ export function UpdateModal({
             }}
           />
           {showProgress ? (
-            <div className="updater-modal-body">
-              <h2 className="updater-modal-title">{i18n.t('updater.modal.title')}</h2>
-              <p className="updater-modal-downloading">
-                {i18n.t('updater.modal.downloading')} {percent}%
-              </p>
+            <div className="updater-modal-body updater-modal-transfer">
+              <div className="updater-modal-transfer-heading">
+                <h2 className="updater-modal-title">{title}</h2>
+                {hasPercent ? <span className="update-progress-percent">{percent}%</span> : null}
+              </div>
               <div
                 className="updater-modal-progress"
                 role="progressbar"
+                aria-label={title}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-valuenow={percent}
+                aria-valuenow={hasPercent ? percent : undefined}
               >
                 <span
                   className="updater-modal-progress-fill"
-                  style={{ '--pa-update-pct': percent } as CSSProperties}
+                  style={{ '--pa-update-pct': hasPercent ? display : 0 } as CSSProperties}
                 />
               </div>
-              <div className="updater-modal-actions">
+              {transfer || progressDetail ? (
+                <div className="updater-modal-telemetry">
+                  <span>{transfer}</span>
+                  {progressDetail ? <span>{progressDetail}</span> : null}
+                </div>
+              ) : null}
+              {displayed.isFallbackFull ? (
+                <p className="updater-modal-fallback">{i18n.t('updater.transfer.fallbackFull')}</p>
+              ) : null}
+              <div className="updater-modal-transfer-footer">
+                <p>{i18n.t('updater.transfer.backgroundHint')}</p>
                 <button type="button" className="updater-btn ghost" onClick={requestClose}>
                   {i18n.t('updater.modal.close')}
                 </button>
@@ -174,6 +190,7 @@ export function UpdateModal({
               <h2 className="updater-modal-version-title">v{newVersion}</h2>
               <p className="updater-modal-from">
                 {i18n.t('updater.modal.fromVersion', { version: status.currentVersion })}
+                {packageSize ? ` · ${i18n.t('updater.transfer.packageSize', { size: packageSize })}` : null}
               </p>
             </div>
 

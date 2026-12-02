@@ -1,8 +1,11 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { UpdateChannelPreference } from '@peer-agent/protocol';
-import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useUpdater } from '../state/useUpdater';
+import { useSmoothedUpdateProgress } from '../state/useSmoothedUpdateProgress';
+import { describeUpdateTransfer } from '../state/formatUpdateTransfer';
+import { UpdateProgressRing } from './UpdateProgressRing';
+import { UpdateProgressTooltip } from './UpdateProgressTooltip';
 import { UpdateModal } from './UpdateModal';
 import { Dropdown } from './Dropdown';
 import { versionBadgeLabel } from './versionBadgeLabel';
@@ -24,17 +27,25 @@ export function VersionBadge({ i18n, showChannel = false, variant = 'classic' }:
   readonly showChannel?: boolean;
   readonly variant?: 'classic' | 'bot-subtitle' | 'bot-upgrade';
 }) {
-  if (variant === 'bot-subtitle') return <BotVersionSubtitle />;
+  if (variant === 'bot-subtitle') return <BotVersionSubtitle i18n={i18n} />;
   if (variant === 'bot-upgrade') return <BotUpgradeControl i18n={i18n} />;
   return <ClassicVersionBadge i18n={i18n} showChannel={showChannel} />;
 }
 
-function BotVersionSubtitle() {
+function BotVersionSubtitle({ i18n }: { readonly i18n: I18nRuntime }) {
   const { status } = useUpdater();
   if (!status) return null;
   const label = versionBadgeLabel(status.currentVersion);
+  if (status.phase === 'downloading') {
+    const { subtitle } = describeUpdateTransfer(status, i18n);
+    return (
+      <span key="transfer" className="sidebar-version-badge bot-version-subtitle is-downloading motion-enter-fade">
+        {subtitle}
+      </span>
+    );
+  }
   return (
-    <span className="sidebar-version-badge bot-version-subtitle" title={`v${status.currentVersion}`}>
+    <span key="version" className="sidebar-version-badge bot-version-subtitle motion-enter-fade" title={`v${status.currentVersion}`}>
       <span className="sidebar-version-text">{label.version}</span>
       {label.stage ? <span className="sidebar-version-stage">{label.stage}</span> : null}
       {import.meta.env.DEV ? (
@@ -50,6 +61,9 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
   const { status, hasUpdate, check, download, install, openReleasePage } = useUpdater();
   const [modalOpen, setModalOpen] = useState(false);
   const [pendingDownload, setPendingDownload] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const tooltipId = useId();
   const buttonRef = useRef<HTMLButtonElement>(null);
   const progressTarget = useCallback(() => buttonRef.current, []);
   const phase = status?.phase;
@@ -61,18 +75,25 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
     }
   }, [phase, pendingDownload]);
 
-  if (!status) return null;
-
   const isDownloading = phase === 'downloading';
   const isReady = phase === 'downloaded';
   const isAvailable = hasUpdate && !isDownloading && !isReady && !pendingDownload;
   const isError = phase === 'error';
-  const showProgress = (isDownloading || pendingDownload) && phase !== 'downloaded' && phase !== 'error';
-  const percent = Math.max(0, Math.min(100, Math.round(status.percent ?? 0)));
-  const progressPercent = isDownloading ? percent : 0;
+  const showProgress = (isDownloading || pendingDownload) && !isReady && !isError;
+  const stage = isDownloading ? status?.downloadStage : 'connecting';
+  const displayPercent = useSmoothedUpdateProgress(
+    isDownloading ? status?.percent : 0, stage, status?.totalBytes, showProgress, status?.isFallbackFull,
+  );
+  if (!status) return null;
+
+  const { hasPercent, subtitle } = describeUpdateTransfer(status, i18n);
+  const progressPercent = Math.round(displayPercent);
+  const showTooltip = showProgress && !modalOpen && (hovered || focused);
   const readyVersion = status.availableVersion ?? '';
   const title = showProgress
-    ? i18n.t('updater.badge.downloading', { percent: progressPercent })
+    ? stage === 'verifying'
+      ? i18n.t('updater.transfer.verifying')
+      : hasPercent ? i18n.t('updater.badge.downloading', { percent: progressPercent }) : subtitle
     : isReady
       ? i18n.t('updater.badge.ready', { version: readyVersion })
       : isError
@@ -89,13 +110,19 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
           ref={buttonRef}
           type="button"
           className={`bot-upgrade${showProgress ? ' is-progress' : ''}${isReady && !showProgress ? ' is-install' : ''}${isError && !showProgress ? ' is-error' : ''}`}
-          style={showProgress ? ({ '--progress': `${progressPercent}%` } as CSSProperties) : undefined}
-          title={title}
-          aria-label={isReady && !showProgress ? i18n.t('updater.badge.install') : showProgress ? title : isAvailable ? i18n.t('updater.badge.ariaHasUpdate') : title}
-          role={showProgress ? 'progressbar' : undefined}
-          aria-valuemin={showProgress ? 0 : undefined}
-          aria-valuemax={showProgress ? 100 : undefined}
-          aria-valuenow={showProgress ? progressPercent : undefined}
+          title={showProgress ? undefined : title}
+          aria-label={isReady ? i18n.t('updater.badge.install') : isAvailable ? i18n.t('updater.badge.ariaHasUpdate') : title}
+          aria-describedby={showTooltip ? tooltipId : undefined}
+          onPointerEnter={() => setHovered(true)}
+          onPointerLeave={() => setHovered(false)}
+          onFocus={(event) => setFocused(event.currentTarget.matches(':focus-visible'))}
+          onBlur={() => setFocused(false)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && showTooltip) {
+              setHovered(false);
+              setFocused(false);
+            }
+          }}
           onClick={() => {
             if (isReady && !showProgress) {
               void install();
@@ -106,7 +133,7 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
           }}
         >
           {showProgress ? (
-            <span className="bot-upgrade-value" data-digits={String(progressPercent).length}>{progressPercent}</span>
+            <UpdateProgressRing size="md" percent={hasPercent ? displayPercent : undefined} stage={stage} />
           ) : isReady ? (
             i18n.t('updater.badge.install')
           ) : (
@@ -114,10 +141,14 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
           )}
         </button>
       ) : null}
+      {showTooltip ? (
+        <UpdateProgressTooltip anchor={buttonRef} i18n={i18n} status={status} percent={hasPercent ? progressPercent : undefined} id={tooltipId} />
+      ) : null}
       <UpdateModal
         i18n={i18n}
         open={modalOpen}
         status={status}
+        displayPercent={displayPercent}
         pendingDownload={pendingDownload}
         onClose={() => setModalOpen(false)}
         progressTarget={progressTarget}
@@ -132,10 +163,9 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
   );
 }
 
-function ClassicVersionBadge({ i18n, showChannel = false, variant = 'classic' }: {
+function ClassicVersionBadge({ i18n, showChannel = false }: {
   readonly i18n: I18nRuntime;
   readonly showChannel?: boolean;
-  readonly variant?: 'classic' | 'bot-footer';
 }) {
   const { status, hasUpdate, check, download, install, openReleasePage, setChannel } = useUpdater();
   const [modalOpen, setModalOpen] = useState(false);
@@ -155,20 +185,26 @@ function ClassicVersionBadge({ i18n, showChannel = false, variant = 'classic' }:
     }
   }, [phase, pendingDownload]);
 
-  if (!status) return null;
-
-  const compact = variant === 'bot-footer';
-  const label = compact ? versionBadgeLabel(status.currentVersion) : { version: `v${status.currentVersion}` };
-
   const isDownloading = phase === 'downloading';
   const isReady = phase === 'downloaded';
   const isAvailable = hasUpdate && !isDownloading && !isReady && !pendingDownload;
+  const showProgress = (isDownloading || pendingDownload) && !isReady && phase !== 'error';
+  const stage = isDownloading ? status?.downloadStage : 'connecting';
+  const displayPercent = useSmoothedUpdateProgress(
+    isDownloading ? status?.percent : 0, stage, status?.totalBytes, showProgress, status?.isFallbackFull,
+  );
+  if (!status) return null;
+
   const readyVersion = status.availableVersion ?? '';
-  // The destination appears immediately; later progress remains host-owned.
-  const showProgress = isDownloading || pendingDownload;
-  const percent = Math.max(0, Math.min(100, Math.round(status.percent ?? 0)));
-  // The pending destination does not claim downloaded bytes before a host event.
-  const progressPercent = isDownloading ? percent : 0;
+  const progressPercent = Math.round(displayPercent);
+  const { pair, speed, connection, hasPercent } = describeUpdateTransfer(status, i18n);
+  const progressHint = stage === 'verifying'
+    ? i18n.t('updater.transfer.verifying')
+    : [
+      hasPercent ? i18n.t('updater.badge.downloading', { percent: progressPercent }) : null,
+      pair ?? connection,
+      speed,
+    ].filter(Boolean).join(' · ');
 
   const handleClick = () => {
     // 下载中：打开下载进度弹窗，绝不触发检测（进度由弹窗内进度条 + 徽标环形进度表达）。
@@ -183,7 +219,7 @@ function ClassicVersionBadge({ i18n, showChannel = false, variant = 'classic' }:
   };
 
   const title = showProgress
-    ? i18n.t('updater.badge.downloading', { percent: progressPercent })
+    ? progressHint
     : isReady
       ? i18n.t('updater.badge.ready', { version: readyVersion })
       : hasUpdate
@@ -201,11 +237,10 @@ function ClassicVersionBadge({ i18n, showChannel = false, variant = 'classic' }:
           type="button"
           className="sidebar-version-text-btn"
           title={title}
-          aria-label={`${hasUpdate ? i18n.t('updater.badge.ariaHasUpdate') : title}${compact ? ` · v${status.currentVersion}` : ''}`}
+          aria-label={isAvailable ? i18n.t('updater.badge.ariaHasUpdate') : title}
           onClick={handleClick}
         >
-          <span className="sidebar-version-text">{label.version}</span>
-          {label.stage ? <span className="sidebar-version-stage">{label.stage}</span> : null}
+          <span className="sidebar-version-text">v{status.currentVersion}</span>
           {import.meta.env.DEV ? (
             <span className="sidebar-version-dev-tag" aria-label="开发版本">
               开发
@@ -236,17 +271,15 @@ function ClassicVersionBadge({ i18n, showChannel = false, variant = 'classic' }:
         {showProgress ? (
           <span
             className="sidebar-version-progress"
-            style={{ '--progress': `${progressPercent}%`, '--progress-ratio': progressPercent / 100 } as CSSProperties}
             title={title}
             aria-label={title}
             role="progressbar"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={progressPercent}
+            aria-valuenow={hasPercent ? progressPercent : undefined}
           >
-            {compact ? <span className="sidebar-version-progress-track" aria-hidden="true"><span className="sidebar-version-progress-fill" /></span>
-              : <span className="sidebar-version-progress-ring" aria-hidden="true" />}
-            <span className="sidebar-version-progress-text">{progressPercent}%</span>
+            <UpdateProgressRing size="xs" percent={hasPercent ? displayPercent : undefined} stage={stage} />
+            {hasPercent ? <span className="sidebar-version-progress-text">{progressPercent}%</span> : null}
           </span>
         ) : null}
 
@@ -283,6 +316,7 @@ function ClassicVersionBadge({ i18n, showChannel = false, variant = 'classic' }:
         i18n={i18n}
         open={modalOpen}
         status={status}
+        displayPercent={displayPercent}
         pendingDownload={pendingDownload}
         onClose={() => setModalOpen(false)}
         progressTarget={progressTarget}

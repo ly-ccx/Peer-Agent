@@ -31,6 +31,7 @@ import { app, shell } from 'electron';
 import electronUpdater from 'electron-updater';
 import { buildReleaseUrl } from './release-page-url.mjs';
 import { createDownloadStallWatchdog } from './update-download-stall.mjs';
+import { createUpdateProgressTracker, resolveUpdatePackageSize } from './update-progress-tracker.mjs';
 import {
   createUpdateCheckSchedule,
   registerActivationUpdateChecks,
@@ -70,7 +71,9 @@ const state = {
   /** 流程阶段 */
   phase: 'idle',
   availableVersion: undefined,
-  percent: undefined,
+  packageSizeBytes: undefined,
+  progressTracker: undefined,
+  completedTransfer: undefined,
   error: undefined,
   releaseNotes: undefined,
   /** 兜底用 GitHub Release 页面 URL（已知可用版本且下载/安装出错时有值） */
@@ -195,6 +198,8 @@ export function stopAutoUpdater() {
   }
   state.disposeActivationChecks?.();
   state.disposeActivationChecks = undefined;
+  state.progressTracker?.stop();
+  stopStallWatchdog();
 }
 
 function normalizePreference(pref) {
@@ -210,7 +215,8 @@ export function getUpdaterStatus() {
     enabled: state.enabled,
     phase: state.phase,
     availableVersion: state.availableVersion,
-    percent: state.percent,
+    packageSizeBytes: state.packageSizeBytes,
+    ...(state.progressTracker?.progress ?? state.completedTransfer),
     error: state.error,
     releaseNotes: state.releaseNotes,
     releaseUrl: state.releaseUrl,
@@ -243,7 +249,7 @@ export function setChannelPreference(preference) {
  * 探查自身失败（如无网络、无 stable 清单）按「未毕业」处理，不升级错误态——
  * 毕业是增强路径，失败时应无缝回退原有 beta 检查。
  *
- * @returns {Promise<{ graduated: boolean, version?: string, releaseNotes?: string }>}
+ * @returns {Promise<{ graduated: boolean, version?: string, releaseNotes?: string, packageSizeBytes?: number }>}
  */
 async function probeStableGraduation() {
   try {
@@ -259,6 +265,7 @@ async function probeStableGraduation() {
         graduated: true,
         version: candidate,
         releaseNotes: normalizeReleaseNotes(result?.updateInfo?.releaseNotes),
+        packageSizeBytes: resolveUpdatePackageSize(result?.updateInfo),
       };
     }
     return { graduated: false };
@@ -286,12 +293,14 @@ export async function checkForUpdates() {
   checkSchedule.markChecked();
   try {
     await state.providerReady;
+    if (isLockedPhase(state.phase)) return getUpdaterStatus();
     setPhase('checking');
 
     // ADR-61 毕业探查：仅 auto 偏好 + 当前版本含预发布后缀时触发。
     // 显式 beta/stable 偏好不走毕业（尊重用户显式选择）。
     if (state.preference === 'auto' && PRERELEASE_PATTERN.test(state.currentVersion)) {
       const probe = await probeStableGraduation();
+      if (isLockedPhase(state.phase)) return getUpdaterStatus();
       if (probe.graduated) {
         // 毕业：切到 stable 通道并表达 update-available。偏好保持 auto——
         // 安装 stable 后版本号不再含预发布后缀，resolveUpdateChannel 的
@@ -301,10 +310,12 @@ export async function checkForUpdates() {
         state.availableVersion = probe.version;
         autoUpdater.autoInstallOnAppQuit = true;
         state.releaseNotes = probe.releaseNotes;
+        state.packageSizeBytes = probe.packageSizeBytes;
         setPhase('available');
         emit('update-available', {
           version: probe.version,
           releaseNotes: probe.releaseNotes,
+          packageSizeBytes: probe.packageSizeBytes,
         });
         log(`graduated beta -> stable. available=${probe.version}`);
         return getUpdaterStatus();
@@ -315,9 +326,11 @@ export async function checkForUpdates() {
 
     await autoUpdater.checkForUpdates();
   } catch (err) {
-    state.error = err?.message ?? String(err);
-    setPhase('error');
-    log(`checkForUpdates failed: ${state.error}`);
+    if (state.phase !== 'error' && !isLockedPhase(state.phase)) {
+      state.error = err?.message ?? String(err);
+      setPhase('error');
+      emit('error', { message: state.error });
+    }
   }
   return getUpdaterStatus();
 }
@@ -340,20 +353,26 @@ export async function downloadUpdate() {
   }
   // mac（zip + latest-mac.yml）、Windows NSIS（latest.yml）与 Linux AppImage
   // （latest-linux.yml）共用 electron-updater 默认链路。.deb 安装不走应用内自动更新。
+  setPhase('downloading');
+  const tracker = createUpdateProgressTracker(state.packageSizeBytes, (progress) => {
+    emit('download-progress', progress);
+  });
+  state.progressTracker = tracker;
+  state.error = undefined;
+  state.releaseUrl = undefined;
+  startDownloadStallWatchdog();
+  tracker.start();
   try {
-    setPhase('downloading');
-    state.percent = 0;
-    state.error = undefined;
-    state.releaseUrl = undefined;
-    startDownloadStallWatchdog();
     await autoUpdater.downloadUpdate();
   } catch (err) {
-    state.error = err?.message ?? String(err);
-    state.releaseUrl = currentReleaseUrl();
-    setPhase('error');
-    log(`downloadUpdate failed: ${state.error}`);
+    if (state.progressTracker === tracker) {
+      state.error = err?.message ?? String(err);
+      state.releaseUrl = currentReleaseUrl();
+      setPhase('error');
+      emit('error', { message: state.error, releaseUrl: state.releaseUrl });
+    }
   } finally {
-    stopStallWatchdog();
+    if (state.progressTracker === tracker) stopStallWatchdog();
   }
   return getUpdaterStatus();
 }
@@ -422,6 +441,15 @@ function stopStallWatchdog() {
 
 function setPhase(phase) {
   state.phase = phase;
+  if (phase !== 'downloading') {
+    state.progressTracker?.stop();
+    state.progressTracker = undefined;
+    stopStallWatchdog();
+  }
+  if (phase !== 'downloaded') state.completedTransfer = undefined;
+  if (phase === 'checking' || phase === 'not-available' || phase === 'error') {
+    state.packageSizeBytes = undefined;
+  }
 }
 
 function isEligibleUpdate(version) {
@@ -432,7 +460,6 @@ function clearUnavailableUpdate(version) {
   autoUpdater.autoInstallOnAppQuit = false;
   state.availableVersion = undefined;
   state.releaseNotes = undefined;
-  state.percent = undefined;
   state.error = undefined;
   state.releaseUrl = undefined;
   setPhase('not-available');
@@ -486,10 +513,12 @@ function wireEvents() {
     state.availableVersion = info?.version;
     autoUpdater.autoInstallOnAppQuit = true;
     state.releaseNotes = normalizeReleaseNotes(info?.releaseNotes);
+    state.packageSizeBytes = resolveUpdatePackageSize(info);
     setPhase('available');
     emit('update-available', {
       version: info?.version,
       releaseNotes: state.releaseNotes,
+      packageSizeBytes: state.packageSizeBytes,
     });
   });
 
@@ -503,10 +532,8 @@ function wireEvents() {
     if (state.probing) return;
     // 终态之后的迟到进度不能把 downloaded/error 打回 downloading。
     if (!shouldApplyDownloadProgress(state.phase)) return;
-    state.percent = Math.round(p?.percent ?? 0);
     state.stallWatchdog?.notifyProgress();
-    setPhase('downloading');
-    emit('download-progress', { percent: state.percent });
+    state.progressTracker?.observe(p);
   });
 
   // mac Squirrel 的签名校验 / 替换失败只经由此事件上报，需一并带上手动下载兜底。
@@ -525,11 +552,22 @@ function wireEvents() {
       return;
     }
     state.availableVersion = info?.version;
-    state.percent = 100;
+    const transfer = state.progressTracker?.progress;
+    state.packageSizeBytes = resolveUpdatePackageSize(info) ?? state.packageSizeBytes;
+    const totalBytes = transfer?.downloadStage === 'connecting' ? undefined : transfer?.totalBytes;
+    state.completedTransfer = {
+      percent: 100,
+      downloadStage: 'verifying',
+      transferredBytes: totalBytes ?? transfer?.transferredBytes,
+      totalBytes,
+      isFallbackFull: transfer?.isFallbackFull,
+    };
     setPhase('downloaded');
     emit('update-downloaded', {
       version: info?.version,
       releaseNotes: state.releaseNotes,
+      packageSizeBytes: state.packageSizeBytes,
+      ...state.completedTransfer,
     });
   });
 }

@@ -24,12 +24,14 @@ async function withUpdater({ current = '0.1.0-rc.3', preference = 'auto', candid
     const version = candidates.shift() ?? current;
     updater.emit('checking-for-update');
     // Deliberately inject the SDK's previous faulty available event, including older versions.
-    updater.emit('update-available', { version });
-    return { updateInfo: { version } };
+    const updateInfo = { version, files: [{ url: 'peer.zip', size: 1000 }] };
+    updater.emit('update-available', updateInfo);
+    return { updateInfo };
   };
   updater.downloadUpdate = async () => {
     downloads += 1;
-    updater.emit('download-progress', { percent: 42 });
+    updater.emit('download-progress', { transferred: 420, total: 1000, percent: 42, bytesPerSecond: 3000 });
+    updater.emit('download-progress', { transferred: 1000, total: 1000, percent: 100 });
     updater.emit('update-downloaded', { version: '0.1.0-rc.4' });
   };
   updater.quitAndInstall = () => { installs += 1; };
@@ -103,6 +105,27 @@ describe('production updater rejects downgrade before presentation, download and
     });
   });
 
+  it('publishes estimates and the connecting, downloading and verifying snapshots before readiness', async () => {
+    await withUpdater({ preference: 'beta', candidates: ['0.1.0-rc.4'] }, async ({ module, events }) => {
+      assert.equal(module.getUpdaterStatus().packageSizeBytes, 1000);
+      assert.equal(events.find(event => event.type === 'update-available').packageSizeBytes, 1000);
+      const completed = await module.downloadUpdate();
+      const samples = events.filter(event => event.type === 'download-progress');
+      assert.deepEqual(samples.map(event => [
+        event.downloadStage, event.transferredBytes, event.totalBytes, event.bytesPerSecond, event.percent,
+      ]), [
+        ['connecting', 0, 1000, undefined, 0],
+        ['downloading', 420, 1000, 3000, 42],
+        ['verifying', 1000, 1000, undefined, 100],
+      ]);
+      assert.equal(samples.every(event => event.packageSizeBytes === 1000), true);
+      assert.equal(completed.phase, 'downloaded');
+      assert.equal(completed.downloadStage, 'verifying');
+      assert.equal(completed.totalBytes, 1000);
+      assert.equal(completed.packageSizeBytes, 1000);
+    });
+  });
+
   it('progress after the package is ready does not reopen the download', async () => {
     await withUpdater({ preference: 'beta', candidates: ['0.1.0-rc.4'] }, async ({ module, updater, events }) => {
       await module.downloadUpdate();
@@ -118,6 +141,7 @@ describe('production updater rejects downgrade before presentation, download and
   it('auto preview graduates only to a newer stable, while explicit beta never probes stable', async () => {
     await withUpdater({ candidates: ['0.1.0'] }, async ({ module, updater, checks }) => {
       assert.equal(module.getUpdaterStatus().channel, 'stable');
+      assert.equal(module.getUpdaterStatus().packageSizeBytes, 1000);
       assert.equal(module.getUpdaterStatus().availableVersion, '0.1.0');
       assert.deepEqual(checks.map(check => check.channel), ['latest']);
       assert.equal(updater.allowDowngrade, false);
@@ -271,7 +295,7 @@ describe('auto-updater phase-locking integration contract', () => {
     const downloadBlock = source.slice(downloadIdx, source.indexOf('function currentReleaseUrl()'));
     assert.match(downloadBlock, /startDownloadStallWatchdog\(\);/);
     assert.match(downloadBlock, /autoUpdater\.downloadUpdate\(\)/);
-    assert.match(downloadBlock, /\} finally \{\s*\n\s*stopStallWatchdog\(\);/);
+    assert.match(downloadBlock, /\} finally \{\s*\n\s*if \(state\.progressTracker === tracker\) stopStallWatchdog\(\);/);
     assert.doesNotMatch(downloadBlock, /process\.platform/);
     assert.doesNotMatch(source, /downloadUpdateMacManual|ready-to-open|installerPath|openInstaller/);
 

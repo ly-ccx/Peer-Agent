@@ -64,7 +64,7 @@ async function updater(version, preference = 'auto', stableVersion = '0.1.0') {
   const source = path.join(repository, 'apps/desktop/electron/main/auto-updater.mjs');
   const raw = readFileSync(source, 'utf8');
   const helpers = new Map();
-  for (const name of ['release-page-url','update-download-stall','update-check-schedule','update-version','updater-phase','update-github-provider']) {
+  for (const name of ['release-page-url','update-download-stall','update-check-schedule','update-version','updater-phase','update-github-provider','update-progress-tracker']) {
     helpers.set(`./${name}.mjs`, await import(pathToFileURL(path.join(path.dirname(source), name + '.mjs')).href));
   }
   const app = new EventEmitter(); Object.assign(app, { isPackaged: true, getVersion: () => version });

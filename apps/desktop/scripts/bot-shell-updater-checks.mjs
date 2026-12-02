@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { auditUpdaterProgress, connectUpdateFixture, updateFixture } from './updater-progress-visual-audit.mjs';
 import { checkUpdaterMinimize } from './updater-minimize-checks.mjs';
 
-export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory }) {
+export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory, visualAudit = false }) {
   const checks = report.updater = [];
   const badge = page.locator('.bot-brand .bot-version-subtitle');
   const header = page.locator('.bot-column-top');
@@ -134,12 +135,16 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
           valueCenter: valueBox ? valueBox.left + valueBox.width / 2 : null,
           upgradeCenter: upgrade ? upgrade.left + upgrade.width / 2 : null,
           viewport: innerHeight,
+          subtitleScrollWidth: document.querySelector('.bot-version-subtitle').scrollWidth,
+          subtitleClientWidth: document.querySelector('.bot-version-subtitle').clientWidth,
+          transferring: Boolean(document.querySelector('.bot-version-subtitle.is-downloading')),
           scrollWidth: top.scrollWidth,
           clientWidth: top.clientWidth,
         };
       };
       const normal = measure();
       const version = document.querySelector('.bot-version-subtitle .sidebar-version-text');
+      if (!version) return [normal];
       const original = version.textContent;
       try {
         // Also measure a long candidate label independently of the current package.
@@ -168,6 +173,9 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
       if (layout.valueCenter != null) {
         assert.ok(Math.abs(layout.valueCenter - layout.upgradeCenter) <= 2, 'progress number stays centered in the ring');
       }
+      if (layout.transferring) {
+        assert.ok(layout.subtitleScrollWidth <= layout.subtitleClientWidth, 'transfer subtitle fits without clipping');
+      }
     }
   };
   for (const locale of ['zh-CN', 'en-US']) {
@@ -179,13 +187,29 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
         await page.locator('.bot-column-resizer').focus();
         if (width === 292) await page.locator('.bot-column-resizer').dblclick();
         else await page.locator('.bot-column-resizer').press(width === 240 ? 'Home' : 'End');
+        await page.waitForFunction(expected => (
+          Math.round(document.querySelector('.bot-column')?.getBoundingClientRect().width) === expected
+        ), width);
         await emitUpdaterEvent({ type: 'update-available', version: '0.1.0-rc.99' });
         await header.locator('.bot-upgrade svg').waitFor(); await fit();
         if (captureDirectory && locale === 'zh-CN' && theme === 'dark' && width === 240) {
           await header.screenshot({ path: path.join(captureDirectory, 'bot-header-available-dark-narrow.png') });
         }
-        await emitUpdaterEvent({ type: 'download-progress', percent: 42 });
-        await until(() => header.locator('.bot-upgrade-value').textContent(), text => text === '42'); await fit();
+        await emitUpdaterEvent(connectUpdateFixture);
+        await until(() => badge.textContent(), text => text?.includes('126.4 MB'));
+        await fit();
+        await emitUpdaterEvent(updateFixture);
+        await until(() => header.locator('.bot-upgrade-value').textContent(), text => text === '38'); await fit();
+        await upgrade.hover();
+        const tooltip = page.getByRole('tooltip');
+        await tooltip.waitFor();
+        const insideViewport = await tooltip.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+        });
+        assert.ok(insideViewport, 'Frost tooltip stays inside the viewport at all supported sidebar widths');
+        await page.mouse.move(1, 1);
+        await tooltip.waitFor({ state: 'detached' });
         if (captureDirectory && locale === 'zh-CN' && theme === 'dark' && width === 240) {
           await header.screenshot({ path: path.join(captureDirectory, 'bot-header-progress-dark-narrow.png') });
         }
@@ -197,7 +221,7 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
       }
     }
   }
-  checks.push('available icon, centered 42 progress and install control fit 240–360px columns in both locales and themes, including a temporarily measured long candidate label');
+  checks.push('available icon, centered 38 progress, telemetry subtitle, tooltip and install control fit 240–360px columns in both locales and themes, including a temporarily measured long candidate label');
   await page.evaluate(() => window.peerAgent.setLocale('zh-CN'));
   await page.reload(); await badge.waitFor();
   await page.locator('.bot-column-resizer').dblclick();
@@ -208,6 +232,7 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
     await footer.screenshot({ path: path.join(captureDirectory, 'bot-footer-idle-dark.png') });
   }
   checks.push('reload restores production update state and persisted channel without duplicate badges');
+  if (visualAudit) await auditUpdaterProgress({ page, emitUpdaterEvent, until, report, directory: captureDirectory });
   await checkUpdaterMinimize({ page, app, emitUpdaterEvent, report, captureDirectory,
     injectFrameGap: process.argv.includes('--updater-frame-gap') });
 }

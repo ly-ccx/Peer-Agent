@@ -371,7 +371,13 @@
   --ui-focus-offset: 3px;
   --ui-focus-color: var(--azure-seal);
 
+  --ui-font-dense-label: 10px;
+  --ui-font-caption-small: 0.65625rem;
   --ui-font-caption: 0.6875rem;
+  --ui-font-caption-emphasis: 0.71875rem;
+  /* Ring numerals stay fixed to the 28px indicator geometry. */
+  --ui-font-ring-value: 9.5px;
+  --ui-font-ring-value-compact: 7.5px;
   --ui-font-meta: 0.75rem;
   --ui-font-control: 0.8125rem;
   --ui-font-body: 0.875rem;

@@ -67,6 +67,10 @@ const outputIndex = args.indexOf('--output');
 const outputFile = outputIndex < 0 ? null : args[outputIndex + 1];
 assert.ok(outputIndex < 0 || outputFile, '--output requires a report file path');
 const artifactDirectory = outputFile ? path.dirname(outputFile) : null;
+const updaterOnly = args.includes('--updater-only');
+const updaterVisualAudit = args.includes('--updater-visual-audit');
+assert.ok(!updaterVisualAudit || (updaterOnly && artifactDirectory),
+  '--updater-visual-audit requires --updater-only --output <report.json>');
 const workPanelAudit = args.includes('--work-panel-audit');
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
@@ -94,7 +98,7 @@ const focusedAttention = args.includes('--attention-only');
 const focusedCancellation = args.includes('--task-cancel-only');
 const focusedReplyQuote = args.includes('--reply-quote-only');
 const focusedWorkSurfaces = args.includes('--work-surfaces-only');
-const fixture = seedBotShellHome({ home, ...(l1Smoke ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
+const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale: { bots: 5, messages: 16, inboxEvents: 0, memories: 0 } }
   : l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
@@ -151,7 +155,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const interactionFixtures = !l1Smoke && !longHistoryRender && !workPanelAudit;
+const interactionFixtures = !l1Smoke && !updaterOnly && !longHistoryRender && !workPanelAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -465,6 +469,11 @@ const workTimer=setInterval(()=>{
 // Keep synthetic updater delivery outside inspector Promise lifetime. Only this
 // isolated entry consumes the disposable command file; product IPC is unchanged.
 let updaterSequence=0;
+let updaterSnapshot;
+const registerUpdaterSnapshotHandler=ipcMain.handle.bind(ipcMain);
+ipcMain.handle=(channel,handler)=>registerUpdaterSnapshotHandler(channel,channel==='updater:get-status'
+  ? async(...args)=>({...await handler(...args),...updaterSnapshot})
+  : handler);
 const updaterTimer=setInterval(()=>{
   const command=JSON.parse(readFileSync(${JSON.stringify(updaterCommand)},'utf8'));
   if(command.seq<=updaterSequence)return;
@@ -482,6 +491,8 @@ const updaterTimer=setInterval(()=>{
         return {currentVersion:'0.1.0-rc.9',channel:'beta',preference:'auto',enabled:true,
           phase:call===4?'downloaded':'downloading',availableVersion:'0.1.0-rc.99',percent:call===4?100:42};
       });
+    } else if(command.operation==='save-status-fixture') {
+      updaterSnapshot=command.snapshot;
     } else if(command.operation==='download-count') {
       // Read the actual main-process counter without an inspector Promise.
     } else if(!command.operation && command.event) {
@@ -505,7 +516,7 @@ app.whenReady().then(()=>{
   return import(${JSON.stringify(pathToFileURL(main).href)});
 }).catch(error=>{console.error(error);app.exit(1)});
 `);
-const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1',
+const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DATA_DIR: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1',
   PEER_CORE_ENGINE: 'rust', PEER_CORE_CLASSIC: '1', PEER_CORE_DAEMON: '0',
   PEER_CORE_BINARY_PATH: nativeCore,
   PEER_CREDENTIAL_HELPER_PATH: fixtureVault,
@@ -619,9 +630,9 @@ const checkTypography = async () => {
   finally { send(initial.conversationMessages); }
 };
 let updaterSequence = 0;
-const emitUpdaterEvent = async (event, { afterDownloadCall, operation } = {}) => {
+const emitUpdaterEvent = async (event, { afterDownloadCall, operation, snapshot } = {}) => {
   const seq = ++updaterSequence;
-  writeFileSync(updaterCommand + '.next', JSON.stringify({ seq, event, ...(operation ? { operation } : {}), ...(afterDownloadCall ? { afterDownloadCall } : {}) }));
+  writeFileSync(updaterCommand + '.next', JSON.stringify({ seq, event, snapshot, ...(operation ? { operation } : {}), ...(afterDownloadCall ? { afterDownloadCall } : {}) }));
   renameSync(updaterCommand + '.next', updaterCommand);
   const receipt = await until(() => JSON.parse(readFileSync(updaterReceipt, 'utf8')), value => value.seq === seq, 5000);
   assert.equal(receipt.ok, true, receipt.error || 'isolated main must acknowledge synthetic event delivery');
@@ -1075,8 +1086,9 @@ try {
     await page.locator('.bot-app-menu-button').click();
     await page.getByRole('menuitem', { name: '设置', exact: true }).click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
-  } else if (args.includes('--updater-only')) {
-    await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory: root });
+  } else if (updaterOnly) {
+    await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home,
+      captureDirectory: artifactDirectory ?? root, visualAudit: updaterVisualAudit });
   } else if (args.includes('--reply-receipt-only')) {
     await checkBotUserReceipt({ page, until, report, captureDirectory: root, home, bot: fixture.bots[0], commandFile: workCommand });
   } else if (focusedAttention) {
