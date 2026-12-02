@@ -16,6 +16,7 @@ pub mod context_delta;
 pub mod coordination_bridge;
 mod coordination_log;
 pub use coordination_log::coordination_log;
+mod bot_interactions;
 pub mod coordination_recovery;
 pub mod digest;
 pub mod directory;

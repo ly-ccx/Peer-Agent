@@ -4,9 +4,9 @@ use crate::{
     classic_goal::{self, ClassicGoalRegistry},
     classic_llm, classic_mcp, classic_skills,
     classic_streams::ClassicStreamRegistry,
-    classic_usage, project, project_bot, project_bot_live, project_bot_ops, project_bot_read,
+    classic_usage, project, project_bot_live,
     project_host::ProjectHostRuntime,
-    project_matter,
+    project_io::{self, ProjectIo},
     protocol::{
         CapabilitiesListResult, CoreCapabilitiesSummary, DEFAULT_REVERSE_TIMEOUT,
         DaemonStatusResult, ExternalCapabilityManifest, InitializeParams, InitializeResult,
@@ -36,7 +36,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Notify, Semaphore, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinSet,
 };
 
@@ -652,7 +652,7 @@ pub struct CoreEngine {
     pub streams: ClassicStreamRegistry,
     pub goals: ClassicGoalRegistry,
     pub project_host: Arc<ProjectHostRuntime>,
-    bot_projection_slot: Arc<Semaphore>,
+    project_io: Arc<ProjectIo>,
     local_tx: mpsc::UnboundedSender<LocalJob>,
     local_stop: CancellationToken,
     active_background: Arc<AtomicUsize>,
@@ -737,7 +737,7 @@ impl CoreEngine {
             streams: ClassicStreamRegistry::new(),
             goals: ClassicGoalRegistry::new(),
             project_host,
-            bot_projection_slot: Arc::new(Semaphore::new(1)),
+            project_io: Arc::new(ProjectIo::default()),
             local_tx,
             local_stop,
             active_background,
@@ -976,27 +976,6 @@ impl ServerContext {
         .map_err(|err| RpcError::internal_error(err.to_string()))
     }
 
-    async fn run_bot_projection(
-        self: &Arc<Self>,
-        params: Value,
-        project: fn(&Self, Value) -> Result<Value, RpcError>,
-    ) -> Result<Value, RpcError> {
-        // History and host-status projections can scan many files. Keep them
-        // serial (including cursor updates) so they don't block input RPCs and
-        // transport delivery on the stdio runtime's only async thread.
-        let permit = Arc::clone(&self.engine.bot_projection_slot)
-            .acquire_owned()
-            .await
-            .map_err(|_| RpcError::shutting_down())?;
-        let context = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            project(&context, params)
-        })
-        .await
-        .map_err(|err| RpcError::internal_error(err.to_string()))?
-    }
-
     async fn handle_request(
         self: &Arc<Self>,
         method: &str,
@@ -1039,6 +1018,13 @@ impl ServerContext {
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if let Some((lane, handle)) = project_io::operation(method, &params) {
+            return self
+                .engine
+                .project_io
+                .run(Arc::clone(self), method.into(), lane, params, handle)
+                .await;
+        }
         match method {
             "core.ping" => {
                 let parsed: PingParams = if params.is_null() {
@@ -1164,104 +1150,22 @@ impl ServerContext {
             "classic.llm.catalog" => classic_llm::handle_catalog(self),
             "classic.llm.complete" => classic_llm::handle_complete(self, params).await,
             "classic.llm.quota" => classic_llm::handle_quota(self, params).await,
-            "project.memory.policy" => project::handle_memory_policy(self, params),
-            "project.memory.governanceStatus" => {
-                project::handle_memory_governance_status(self, params)
-            }
-            "project.memory.list" => project::handle_memory_list(self, params),
             "project.memory.pin" => project::handle_memory_pin(self, params),
             "project.memory.forget" => project::handle_memory_forget(self, params),
             "project.memory.restore" => project::handle_memory_restore(self, params),
             "project.memory.edit" => project::handle_memory_edit(self, params),
             "project.memory.setSwitches" => project::handle_memory_set_switches(self, params),
-            "project.objectives.list" => project::handle_objectives_list(self, params),
-            "project.objectives.update" => {
-                project::handle_objectives_command(self, params, "update")
-            }
-            "project.objectives.pause" => project::handle_objectives_command(self, params, "pause"),
-            "project.objectives.resume" => {
-                project::handle_objectives_command(self, params, "resume")
-            }
-            "project.objectives.delete" => {
-                project::handle_objectives_command(self, params, "close")
-            }
-            "project.profile.readUnknownOutcomePolicy" => {
-                project::handle_profile_read_unknown_outcome_policy(self, params)
-            }
-            "project.profile.setUnknownOutcomePolicy" => {
-                project::handle_profile_set_unknown_outcome_policy(self, params)
-            }
-            "project.profile.readAvatar" => project_bot::handle_profile_read_avatar(self, params),
-            "project.profile.update" => project_bot::handle_profile_update(self, params),
-            "project.access.read" => project_bot::handle_access_read(self, params),
-            "project.access.update" => project_bot::handle_access_update(self, params),
-            "project.matter.list"
-            | "project.matter.get"
-            | "project.matter.create"
-            | "project.matter.update"
-            | "project.matter.comment"
-            | "project.matter.answer_decision"
-            | "project.matter.reopen"
-            | "project.matter.cancel"
-            | "project.matter.claim_session"
-            | "project.matter.export_markdown" => {
-                project_matter::handle(self, &method["project.matter.".len()..], params)
-            }
-            "project.bot.list" => project_bot_read::handle_bot_list(self, params),
-            "project.bot.listAttention" => {
-                project_bot_read::handle_bot_list_attention(self, params)
-            }
-            "project.bot.get" => {
-                self.run_bot_projection(params, project_bot_read::handle_bot_get)
-                    .await
-            }
-            "project.bot.listObligationGrants" => {
-                project_bot_read::handle_bot_list_obligation_grants(self, params)
-            }
-            "project.bot.readConversation" => {
-                self.run_bot_projection(params, project_bot_read::handle_bot_read_conversation)
-                    .await
-            }
-            "project.bot.listSessions" => project_bot_read::handle_bot_list_sessions(self, params),
-            "project.session.coordination_log" => {
-                self.run_bot_projection(params, project_bot_read::handle_coordination_log)
-                    .await
-            }
             "project.session.submit_coordination_decision" => {
                 project_bot_live::handle_submit_coordination_decision(self, params)
             }
-            "project.bot.getSession" => project_bot_read::handle_bot_get_session(self, params),
-            "project.bot.markRead" => {
-                self.run_bot_projection(params, project_bot::handle_bot_mark_read)
-                    .await
-            }
-            "project.bot.listApprovals" => project_bot::handle_bot_list_approvals(self, params),
-            "project.bot.listHistory" => project_bot::handle_bot_list_history(self, params),
-            "project.bot.search" => project_bot::handle_bot_search(self, params),
-            "project.bot.diagnostics" => project_bot_ops::handle_bot_diagnostics(self, params),
-            "project.bot.continueHistory" => {
-                project_bot_ops::handle_bot_continue_history(self, params)
-            }
-            "project.bot.readInputDraft" => {
-                project_bot_ops::handle_bot_read_input_draft(self, params)
-            }
-            "project.bot.writeInputDraft" => {
-                project_bot_ops::handle_bot_write_input_draft(self, params)
-            }
-            "project.bot.readEvidence" => project_bot_ops::handle_bot_read_evidence(self, params),
             "project.bot.hostConfigure" => {
                 project_bot_live::handle_host_configure(self, params).await
-            }
-            "project.bot.hostStatus" => {
-                self.run_bot_projection(params, project_bot_live::handle_host_status)
-                    .await
             }
             "project.bot.create" => project_bot_live::handle_create(self, params).await,
             "project.bot.delete" => project_bot_live::handle_delete(self, params).await,
             "project.bot.rebindFolder" => {
                 project_bot_live::handle_rebind_folder(self, params).await
             }
-            "project.bot.submitInput" => project_bot_live::handle_submit_input(self, params).await,
             "project.bot.stopResponse" => project_bot_live::handle_stop_response(self, params),
             "project.bot.cancelSession" => project_bot_live::handle_cancel_session(self, params),
             "project.bot.resumeSession" => {

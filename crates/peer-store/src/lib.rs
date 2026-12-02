@@ -54,6 +54,7 @@ mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;
 mod conversation_records;
+pub use conversation_records::ConversationIndexSnapshot;
 mod conversation_terminal;
 mod conversation_write;
 pub use context_accounting::context_model_key;
@@ -77,6 +78,10 @@ pub use goal::{
     RunnerPhase, RunnerStop, VerifierLease, VerifierReceipt, VerifierSettlement,
 };
 mod history;
+mod interaction_model;
+pub use interaction_model::{
+    InteractionChange, InteractionQuery, InteractionReader, InteractionRecord, InteractionWindow,
+};
 mod hook_config;
 pub use hook_config::{HookConfig, HookDefinition, HookPhase};
 mod presentation;
@@ -142,6 +147,7 @@ pub enum StoreError {
     VersionChanged,
     HistoryLimit,
     HistoryCorrupt,
+    ReadModelRebuilding,
     HistoryMissing,
     StreamStateInvalid,
     StreamTargetMissing,
@@ -198,6 +204,7 @@ impl StoreError {
             Self::VersionChanged => "BACKGROUND_VERSION_CHANGED",
             Self::HistoryLimit => "BACKGROUND_HISTORY_LIMIT",
             Self::HistoryCorrupt => "BACKGROUND_HISTORY_CORRUPT",
+            Self::ReadModelRebuilding => "INTERACTION_MODEL_REBUILDING",
             Self::HistoryMissing => "BACKGROUND_HISTORY_MISSING",
             Self::StreamStateInvalid => "BACKGROUND_STREAM_STATE_INVALID",
             Self::StreamTargetMissing => "BACKGROUND_STREAM_TARGET_MISSING",

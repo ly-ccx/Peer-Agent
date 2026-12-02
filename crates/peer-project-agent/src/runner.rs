@@ -826,7 +826,11 @@ fn is_safe_turn_trace_id(turn_id: &str) -> bool {
         && !trimmed.contains("..")
 }
 
-fn turn_trace_path(data_home: &Path, workspace_id: &str, turn_id: &str) -> Option<PathBuf> {
+pub(crate) fn turn_trace_path(
+    data_home: &Path,
+    workspace_id: &str,
+    turn_id: &str,
+) -> Option<PathBuf> {
     if !is_valid_workspace_id(workspace_id) || !is_safe_turn_trace_id(turn_id) {
         return None;
     }

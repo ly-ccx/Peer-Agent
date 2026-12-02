@@ -18,7 +18,8 @@ use crate::{
     obligation::read_coordination_snapshot_readonly,
     parse_iso_ms,
     session_projection::{
-        build_session_report, list_sessions_projected, project_completion_review_for_plan,
+        build_session_report, load_workspace_session_coordination, project_card_sessions,
+        project_completion_review_for_plan,
     },
     supervisor::SessionSupervisor,
     utf16_slice,
@@ -789,14 +790,21 @@ pub fn project_workspace_cards(
     let approval_refs: Vec<&Value> = approvals.iter().collect();
 
     let supervisor = SessionSupervisor::new(data_home, None);
-    let plans = supervisor.list_delegated_plans(Some(workspace_id));
+    let summaries = supervisor.projected_delegated_summaries();
+    let plans = supervisor.list_delegated_plans(&summaries, Some(workspace_id));
     let mut plan_by_session: HashMap<String, &Value> = HashMap::new();
     for (summary, plan) in &plans {
         if !summary.session_id.is_empty() {
             plan_by_session.insert(summary.session_id.clone(), plan);
         }
     }
-    let sessions = list_sessions_projected(data_home, Some(workspace_id), None, None, None, None);
+    let buckets = load_workspace_session_coordination(data_home, workspace_id);
+    let sessions = if crate::coordination_log::coordination_erasure_pending(data_home, workspace_id)
+    {
+        Vec::new()
+    } else {
+        project_card_sessions(&supervisor, &summaries, &plans, buckets.as_ref())
+    };
 
     let base_question_states = project_reply_questions(parent_messages, now_ms);
     let has_open_reply_question = base_question_states

@@ -50,6 +50,33 @@ pub(crate) fn metadata_dev_ino(meta: &Metadata) -> (u64, u64) {
     }
 }
 
+/// The Windows metadata compatibility token has no NTFS file index. The
+/// interactive cache also observes the actual volume and file identity.
+#[cfg(windows)]
+pub(crate) fn physical_file_key(path: &Path) -> Result<(u64, u64), StoreError> {
+    use winsafe::{HFILE, co};
+    let name = path.to_str().ok_or(StoreError::InvalidInput)?;
+    let (file, _) = HFILE::CreateFile(
+        name,
+        co::GENERIC::default(),
+        Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE),
+        None,
+        co::DISPOSITION::OPEN_EXISTING,
+        co::FILE_ATTRIBUTE::NORMAL,
+        Some(co::FILE_FLAG::BACKUP_SEMANTICS | co::FILE_FLAG::OPEN_REPARSE_POINT),
+        None,
+        None,
+    )
+    .map_err(|_| StoreError::ReadFailed)?;
+    let info = file
+        .GetFileInformationByHandle()
+        .map_err(|_| StoreError::ReadFailed)?;
+    if info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT) {
+        return Err(StoreError::ReadFailed);
+    }
+    Ok((u64::from(info.dwVolumeSerialNumber), info.nFileIndex()))
+}
+
 pub(crate) fn metadata_times_ns(meta: &Metadata) -> (i128, i128) {
     #[cfg(unix)]
     {

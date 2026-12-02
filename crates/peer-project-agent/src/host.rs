@@ -4073,7 +4073,7 @@ mod tests {
         assert_eq!(
             projection["pendingInputs"],
             json!([]),
-            "durable originals must win while the cursor lags"
+            "durable originals must win while the cursor lags {projection:?}"
         );
         assert_eq!(consume().consumed.len(), PENDING.len());
         assert_eq!(fs::read(&history_file).unwrap(), saved_body);
