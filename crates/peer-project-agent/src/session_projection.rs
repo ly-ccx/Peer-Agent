@@ -1766,15 +1766,24 @@ pub(crate) fn session_delivery_binding(plan: &Value) -> Option<Value> {
     (!facts.is_empty()).then_some(Value::Object(facts))
 }
 
+struct SessionMaterialization<'a> {
+    messages: &'a [Value],
+    index: Option<&'a peer_store::ConversationIndexSnapshot>,
+}
+
 fn project_session_value(
     supervisor: &SessionSupervisor,
     plan: &Value,
     summary: &WorkSessionSummary,
     buckets: Option<&HashMap<String, HashMap<String, Value>>>,
     all_summaries: &[WorkSessionSummary],
-    child_messages: &[Value],
+    material: SessionMaterialization<'_>,
     parent_anchors: &mut HashMap<String, HashMap<String, String>>,
 ) -> Value {
+    let SessionMaterialization {
+        messages: child_messages,
+        index,
+    } = material;
     let coordination_request = crate::coordination_log::current_request(plan, buckets);
     let projected = crate::coordination_log::project_parent_wait(plan, coordination_request);
     let plan = projected.as_ref();
@@ -1809,19 +1818,12 @@ fn project_session_value(
     let obs_rev = session_observation_revision(plan, &source_rev);
 
     let spawn_conv_id = opt_str(&plan["conversationId"]).unwrap_or(&summary.conversation_id);
-    let conv_created_at = if spawn_conv_id.is_empty() {
-        String::new()
-    } else {
-        supervisor.conversation_created_at(spawn_conv_id)
-    };
-    let spawned_at = if !conv_created_at.is_empty() {
-        conv_created_at
-    } else {
-        opt_str(&plan["createdAt"])
-            .or_else(|| opt_str(&plan["updatedAt"]))
-            .unwrap_or("")
-            .to_owned()
-    };
+    let spawned_at = index
+        .and_then(|index| index.metadata(spawn_conv_id))
+        .and_then(|meta| opt_str(&meta["createdAt"]))
+        .or_else(|| opt_str(&plan["createdAt"]))
+        .or_else(|| opt_str(&plan["updatedAt"]))
+        .unwrap_or("");
 
     let mut session = Map::new();
     session.insert("sessionId".into(), json!(session_id));
@@ -2043,9 +2045,7 @@ pub struct PagedSessions {
     pub next_cursor: Option<String>,
 }
 
-fn matches_history_category(projected: &Value, category: &str) -> bool {
-    let status = projected["status"].as_str().unwrap_or("");
-    let reason = projected["followUp"]["reason"].as_str().unwrap_or("");
+fn matches_history_category(status: &str, reason: &str, category: &str) -> bool {
     match category {
         "settled" => status == "accepted" || reason == "settled",
         "canceled" => {
@@ -2062,6 +2062,41 @@ fn matches_history_category(projected: &Value, category: &str) -> bool {
     }
 }
 
+/// Project just the lifecycle fields needed by cards from the already
+/// selected plans. The card-specific overlay owns any child-body reads.
+pub(crate) fn project_card_sessions(
+    supervisor: &SessionSupervisor,
+    all: &[WorkSessionSummary],
+    plans: &[(WorkSessionSummary, std::sync::Arc<Value>)],
+    buckets: Option<&crate::obligation::CoordinationBuckets>,
+) -> Vec<Value> {
+    let mut anchors = HashMap::new();
+    plans
+        .iter()
+        .take(50)
+        .map(|(summary, plan)| {
+            let (lifecycle, gate) = compute_bot_list_session_lifecycle(
+                supervisor,
+                plan,
+                summary,
+                buckets,
+                &mut anchors,
+            );
+            let queue = (plan["delegationOrigin"]["phase"] == "queued")
+                .then(|| {
+                    SessionSupervisor::dependency_queue_reason(plan, &summary.workspace_id, all)
+                })
+                .flatten();
+            json!({
+                "sessionId": summary.session_id, "title": summary.title,
+                "status": lifecycle.status, "conversationId": summary.conversation_id,
+                "resultConfirmationRequired": lifecycle.status == "result_ready" && gate,
+                "queueReason": queue,
+            })
+        })
+        .collect()
+}
+
 /// Project delegated sessions with optional ADR 134 scope/category/search/cursor pagination.
 pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> PagedSessions {
     let max_cap = if query.scope.is_some() || query.cursor.is_some() {
@@ -2074,8 +2109,9 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
         .filter(|&n| n > 0)
         .map_or(50, |n| n.min(max_cap));
     let supervisor = SessionSupervisor::new(data_home, None);
-    let all_summaries = supervisor.all_delegated_summaries();
-    let pairs = supervisor.list_delegated_plans(query.workspace_id);
+    let all_summaries = supervisor.projected_delegated_summaries();
+    let pairs = supervisor.list_delegated_plans(&all_summaries, query.workspace_id);
+    let index = supervisor.conversation_index();
     let mut coord_cache: HashMap<String, Option<crate::obligation::CoordinationBuckets>> =
         HashMap::new();
     let mut parent_anchors: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -2109,71 +2145,89 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
                 continue;
             }
         }
-        let buckets = coord_cache
-            .entry(summary.workspace_id.clone())
-            .or_insert_with(|| {
-                load_workspace_coordination(
-                    data_home,
-                    &summary.workspace_id,
-                    &SESSION_COORDINATION_BUCKETS,
-                )
-            })
-            .as_ref();
-        let child_msgs = supervisor.child_conversation_messages(&summary.conversation_id);
-        let projected = project_session_value(
-            &supervisor,
-            &plan,
-            &summary,
-            buckets,
-            &all_summaries,
-            &child_msgs,
-            &mut parent_anchors,
-        );
-        if let Some(st) = query.status
-            && projected["status"].as_str() != Some(st)
-        {
-            continue;
-        }
-        let reason = projected["followUp"]["reason"].as_str().unwrap_or("");
-        let in_current = projected["followUp"]["inCurrentList"].as_bool() == Some(true);
-        if let Some(sc) = scope {
-            if reason == "obligation_indexed" {
-                continue;
-            }
-            if sc == "active" && !in_current {
-                continue;
-            }
-            if sc == "history" && in_current {
-                continue;
-            }
-        }
-        if let Some(cat) = category
-            && !matches_history_category(&projected, cat)
-        {
-            continue;
-        }
         if let Some(ref q) = search_q {
-            let title = projected["title"].as_str().unwrap_or("").to_lowercase();
-            let summary_txt = projected["summary"].as_str().unwrap_or("").to_lowercase();
-            let sid = projected["sessionId"].as_str().unwrap_or("").to_lowercase();
-            if !title.contains(q) && !summary_txt.contains(q) && !sid.contains(q) {
+            let title = summary.title.to_lowercase();
+            let sid = summary.session_id.to_lowercase();
+            let preview = index
+                .as_deref()
+                .and_then(|index| index.metadata(&summary.conversation_id))
+                .and_then(|meta| meta["preview"]["excerpt"].as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !title.contains(q) && !preview.contains(q) && !sid.contains(q) {
                 continue;
             }
         }
-        matched.push(projected);
+        let constrained = query.status.is_some() || scope.is_some() || category.is_some();
+        if constrained {
+            let buckets = coord_cache
+                .entry(summary.workspace_id.clone())
+                .or_insert_with(|| {
+                    load_workspace_session_coordination(data_home, &summary.workspace_id)
+                })
+                .as_ref();
+            let (lifecycle, _) = compute_bot_list_session_lifecycle(
+                &supervisor,
+                &plan,
+                &summary,
+                buckets,
+                &mut parent_anchors,
+            );
+            let reason = lifecycle.follow_up.reason.as_str();
+            let in_current = lifecycle.follow_up.in_current_list;
+            if query
+                .status
+                .is_some_and(|status| lifecycle.status != status)
+                || scope.is_some_and(|scope| {
+                    reason == "obligation_indexed"
+                        || scope == "active" && !in_current
+                        || scope == "history" && in_current
+                })
+                || category.is_some_and(|category| {
+                    !matches_history_category(&lifecycle.status, reason, category)
+                })
+            {
+                continue;
+            }
+        }
+        matched.push((summary, plan));
     }
 
     let total_count = matched.len();
     let start_idx = match cursor {
         Some(c) => matched
             .iter()
-            .position(|row| row["sessionId"].as_str() == Some(c))
+            .position(|(summary, _)| summary.session_id == c)
             .map(|pos| pos + 1)
             .unwrap_or(total_count),
         None => 0,
     };
     let slice_end = (start_idx + cap).min(total_count);
-    let sessions = matched[start_idx..slice_end].to_vec();
+    let sessions = matched[start_idx..slice_end]
+        .iter()
+        .map(|(summary, plan)| {
+            let buckets = coord_cache
+                .entry(summary.workspace_id.clone())
+                .or_insert_with(|| {
+                    load_workspace_session_coordination(data_home, &summary.workspace_id)
+                })
+                .as_ref();
+            let child =
+                supervisor.indexed_child_messages(index.as_deref(), &summary.conversation_id);
+            project_session_value(
+                &supervisor,
+                plan,
+                summary,
+                buckets,
+                &all_summaries,
+                SessionMaterialization {
+                    messages: &child,
+                    index: index.as_deref(),
+                },
+                &mut parent_anchors,
+            )
+        })
+        .collect::<Vec<_>>();
     let next_cursor = if slice_end < total_count {
         sessions
             .last()
@@ -2228,8 +2282,10 @@ pub fn get_session_projected(
     }
     let supervisor = SessionSupervisor::new(data_home, None);
     let all_summaries = supervisor.all_delegated_summaries();
-    let pairs = supervisor.list_delegated_plans(None);
-    let (summary, _) = pairs.into_iter().find(|(s, _)| s.session_id == trimmed)?;
+    let summary = all_summaries
+        .iter()
+        .filter(|s| s.session_id == trimmed)
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))?;
     if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id) {
         return None;
     }
@@ -2247,10 +2303,13 @@ pub fn get_session_projected(
     let mut session = project_session_value(
         &supervisor,
         &plan,
-        &summary,
+        summary,
         buckets.as_ref(),
         &all_summaries,
-        &child_msgs,
+        SessionMaterialization {
+            messages: &child_msgs,
+            index: supervisor.conversation_index().as_deref(),
+        },
         &mut parent_anchors,
     );
     if crate::coordination_log::coordination_erasure_pending(data_home, &summary.workspace_id)

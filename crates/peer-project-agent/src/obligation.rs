@@ -15,7 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -2125,8 +2125,32 @@ pub fn list_persisted_obligation_grants_enriched(
             });
         }
     };
-    let supervisor = SessionSupervisor::new(data_home, None);
-    let plans = supervisor.list_workspace_plans(workspace_id);
+    let candidates: HashSet<&str> = raw
+        .iter()
+        .filter(|grant| {
+            let parent = grant["principal"]["parentConversationId"]
+                .as_str()
+                .unwrap_or("");
+            parent_conversation_id.is_none_or(|id| parent.is_empty() || parent == id)
+        })
+        .filter_map(|grant| grant["items"].as_array())
+        .flatten()
+        .filter_map(|item| item["sessionId"].as_str())
+        .collect();
+    let plans = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let supervisor = SessionSupervisor::new(data_home, None);
+        supervisor
+            .projected_delegated_summaries()
+            .iter()
+            .filter(|summary| {
+                summary.workspace_id == workspace_id
+                    && candidates.contains(summary.session_id.as_str())
+            })
+            .filter_map(|summary| supervisor.read_plan(&summary.plan_id).ok())
+            .collect()
+    };
     let plan_by_session: HashMap<&str, &Value> = plans
         .iter()
         .filter_map(|p| {

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BOT_TIMELINE_BYTES, boundedConversationWindow, createBotSwitchViewCache } from './botSwitchViewCache.ts';
+import { BOT_TIMELINE_BYTES, botSwitchViewCache, boundedConversationWindow, createBotSwitchViewCache } from './botSwitchViewCache.ts';
+import { beginBotSwitchAccessRead } from './botSwitchAccess.ts';
 import { conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
 import { conversationReadingMemory } from './conversationReadingMemory.ts';
+import type { BotAccessPolicy } from '@peer-agent/protocol';
 
 const visit = (cache: ReturnType<typeof createBotSwitchViewCache>, workspaceId: string, conversationId = workspaceId + '-conversation') => {
   const identity = { workspaceId, conversationId };
@@ -125,6 +127,35 @@ test('archive, deletion, rebind, scope errors and root reset clear old identity 
   cache.reset();
   assert.equal(request.commit({ latest: page('stale root') }), false);
   assert.equal(cache.stats().length, 0);
+});
+
+test('a confirmed downgrade purges the prior view and only the selected Bot can cache fresh reads', t => {
+  const workspaceId = 'access-downgrade';
+  t.after(() => botSwitchViewCache.evict(workspaceId));
+  const slot = visit(botSwitchViewCache, workspaceId);
+  const policy = (revision: number, accessLevel: BotAccessPolicy['accessLevel']) => ({
+    ok: true as const, inherited: false, policy: { workspaceId, conversationId: slot.conversationId!, revision, accessLevel,
+      source: 'local_ui' as const, updatedAt: '2026-12-02T00:00:00Z' },
+  });
+  beginBotSwitchAccessRead(slot).commit(policy(1, 'full_local'));
+  slot.begin('timeline').commit({ latest: page('old') });
+  const oldRead = slot.begin('sessions');
+  const readingIdentity = slot.readingIdentity();
+  conversationReadingMemory.save(readingIdentity, { following: false, top: 85, anchor: null, heights: [] });
+
+  beginBotSwitchAccessRead(slot, () => true).commit(policy(2, 'ask_before_local'));
+  assert.equal(botSwitchViewCache.get(workspaceId), slot);
+  assert.equal(slot.read('access')?.value?.policy?.revision, 2);
+  assert.equal(slot.read('timeline'), undefined);
+  assert.equal(conversationReadingMemory.read(readingIdentity), undefined);
+  assert.equal(oldRead.commit([]), false);
+  assert.notEqual(slot.readingIdentity(), readingIdentity);
+  assert.equal(slot.begin('timeline').commit({ latest: page('fresh') }), true);
+
+  beginBotSwitchAccessRead(slot, () => false).commit(policy(3, 'restricted_local'));
+  assert.equal(botSwitchViewCache.get(workspaceId), undefined);
+  assert.equal(slot.read('timeline'), undefined);
+  assert.equal(slot.begin('timeline').commit({ latest: page('denied') }), false);
 });
 
 test('an anchor more than two pages back opens without the latest tail and survives failed and successful revalidation', async () => {

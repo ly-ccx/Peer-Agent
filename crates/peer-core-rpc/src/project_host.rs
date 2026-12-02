@@ -394,7 +394,16 @@ impl ProjectHostRuntime {
             .ok()?
             .get(workspace_id)
             .cloned();
-        let lease = self.host.active_lease(workspace_id).ok().flatten();
+        let lease = match self.host.active_lease(workspace_id) {
+            Ok(lease) => lease,
+            Err(error) => {
+                return Some(InputDeliveryBlocker::new(
+                    InputDeliveryStage::Lease,
+                    error.code,
+                    None,
+                ));
+            }
+        };
         if let Some(owner) = lease.filter(|owner| owner.host_id != self.host.host_id()) {
             let probe = self.host.inputs().pending_probe(workspace_id);
             if probe != PendingProbe::Empty {
@@ -701,10 +710,13 @@ impl ProjectHostRuntime {
     }
 
     pub fn status(&self, workspace_id: Option<&str>) -> Value {
-        let profiles = self.active_profiles();
         let target_ids: Vec<String> = match workspace_id {
             Some(ws) if is_valid_workspace_id(ws) => vec![ws.to_owned()],
-            _ => profiles.into_iter().map(|p| p.workspace_id).collect(),
+            _ => self
+                .active_profiles()
+                .into_iter()
+                .map(|p| p.workspace_id)
+                .collect(),
         };
         let owned = self.host.owned_workspaces();
         let recovery_map = self
