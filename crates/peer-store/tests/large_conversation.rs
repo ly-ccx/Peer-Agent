@@ -287,4 +287,66 @@ fn one_count_repair_preserves_body_and_proves_the_original_candidate() {
         assert_eq!(fs::read(&index).unwrap(), index_before);
         assert_eq!(fs::read(&body).unwrap(), original_body);
     }
+    fs::remove_file(&stream).unwrap();
+    let appended = store.append_message_idempotent(id, &new, AT, None).unwrap();
+    assert!(!appended.already_committed);
+    assert_eq!(appended.snapshot.history.content_revision, 4203);
+    let body_after = fs::read(&body).unwrap();
+    assert!(body_after.starts_with(&original_body));
+    let written: Value = serde_json::from_slice(&body_after[original_body.len()..]).unwrap();
+    assert_eq!(written, new);
+}
+
+#[test]
+fn execution_window_preserves_compaction_origins_and_keeps_tool_pairs_together() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("conversations");
+    fs::create_dir(&directory).unwrap();
+    let id = "paired";
+    let mut body = fs::File::create(directory.join(format!("{id}.jsonl"))).unwrap();
+    let oversized_for_tail = "x".repeat(5 * MIB);
+    let rows = [
+        json!({"id":"retained","role":"user","content":"retained input"}),
+        json!({"id":"compact-pairs","role":"user","content":"continuity","_compaction":{
+            "summary":"continuity","historySelection":{"version":1,"compactionEpoch":1,"retainedMessageIds":["retained"]}
+        }}),
+        json!({"id":"old-assistant","role":"assistant","content":oversized_for_tail}),
+        json!({"id":"old-result","role":"tool","toolCallId":"old","content":"already archived"}),
+        json!({"id":"recent-user","role":"user","content":"recent task"}),
+        json!({"id":"recent-assistant","role":"assistant","content":oversized_for_tail}),
+        json!({"id":"recent-result","role":"tool","toolCallId":"recent","content":"result"}),
+    ];
+    for row in &rows {
+        writeln!(body, "{row}").unwrap();
+    }
+    fs::write(
+        directory.join("index.jsonl"),
+        format!("{{\"id\":\"{id}\",\"contentRevision\":7,\"messageCount\":7}}\n"),
+    )
+    .unwrap();
+    let store = ConversationStore::new(root.path());
+    let snapshot = store.read_execution_history(id).unwrap();
+    assert_eq!(
+        snapshot
+            .history
+            .messages
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "retained",
+            "compact-pairs",
+            "recent-user",
+            "recent-assistant",
+            "recent-result"
+        ],
+    );
+    assert_eq!(
+        store
+            .read_committed_message(id, "old-result")
+            .unwrap()
+            .history
+            .messages,
+        [rows[3].clone()],
+    );
 }

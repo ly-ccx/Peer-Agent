@@ -175,11 +175,11 @@ impl<'a> ConversationRecords<'a> {
                 count += 1;
             }
             visit(bytes, row, committed)
-        })?;
-        if observed != self.body_version {
+        });
+        self.check()?;
+        if observed? != self.body_version {
             return Err(StoreError::VersionChanged);
         }
-        self.check()?;
         if excluded.is_some() && committed {
             return Err(StoreError::StreamTargetMissing);
         }
@@ -331,6 +331,10 @@ impl RecentRows {
         // Keep a single individually valid record even if it fills the window.
         self.bytes += bytes;
         self.rows.push_back((bytes, row));
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn into_rows_with_budget(mut self, budget: usize) -> Vec<Value> {

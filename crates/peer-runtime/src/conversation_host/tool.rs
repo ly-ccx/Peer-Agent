@@ -583,7 +583,7 @@ impl Host<'_> {
     ) -> Result<(), HostError> {
         let fresh = self
             .store
-            .read_execution_history(&self.identity.conversation_id)?;
+            .read_committed_message(&self.identity.conversation_id, message_id)?;
         // Accept only a late factual update to this exact owned intent. This
         // cannot rebase cognition or authorize another effect after foreign input.
         if fresh.source_revision != self.expected.source_revision {

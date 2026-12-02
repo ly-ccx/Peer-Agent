@@ -215,13 +215,25 @@ impl Host<'_> {
         Ok(())
     }
 
-    pub(super) fn project_active_history(&self) -> Result<Value, HostError> {
+    pub(super) fn current_execution_window(&self) -> Result<HistorySnapshot, HostError> {
+        let history = self
+            .store
+            .read_execution_history(&self.identity.conversation_id)?;
+        if history.source_revision != self.expected.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
+        Ok(history)
+    }
+
+    pub(super) fn project_active_history(
+        &self,
+        history: &HistorySnapshot,
+    ) -> Result<Value, HostError> {
         let Some(worker) = &self.worker else {
-            return crate::canonical_history::project_history(&self.expected.history.messages)
+            return crate::canonical_history::project_history(&history.history.messages)
                 .map_err(HostError);
         };
-        let rows = self
-            .expected
+        let rows = history
             .history
             .messages
             .iter()
@@ -237,60 +249,85 @@ impl Host<'_> {
         crate::canonical_history::project_history(&rows).map_err(HostError)
     }
 
-    pub(super) fn worker_was_denied(&self, worker: &Worker) -> bool {
-        self.expected
-            .history
-            .messages
-            .iter()
-            .filter(|row| worker.includes(row))
-            .flat_map(|message| message["segments"].as_array().into_iter().flatten())
-            .any(|segment| {
-                matches!(
-                    segment["result"]["status"].as_str(),
-                    Some("denied" | "cancelled")
-                )
-            })
-    }
-
-    pub(super) fn worker_evidence(&self, worker: &Worker) -> Result<BTreeSet<String>, HostError> {
-        let mut observed = BTreeSet::new();
-        let index = EvidenceIndexStore::new(&self.home);
-        for message in self
-            .expected
-            .history
-            .messages
-            .iter()
-            .filter(|row| worker.includes(row))
-        {
-            for segment in message["segments"].as_array().into_iter().flatten() {
-                let result = &segment["result"];
-                let Some(call) = segment["toolCallId"].as_str() else {
-                    continue;
-                };
-                if result["toolCallId"] != call
-                    || result["status"] != "success"
-                    || result["evidence"]["dispatchOutcome"] == "not_dispatched"
-                    || !message["permissionGrants"]
+    pub(super) fn worker_was_denied(&self, worker: &Worker) -> Result<bool, HostError> {
+        let (denied, source) = self.store.fold_committed(
+            &self.identity.conversation_id,
+            || false,
+            |denied, row, _| {
+                if worker.includes(&row)
+                    && row["segments"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .any(|grant| grant["toolCallId"] == call && grant["granted"] == true)
+                        .any(|segment| {
+                            matches!(
+                                segment["result"]["status"].as_str(),
+                                Some("denied" | "cancelled")
+                            )
+                        })
                 {
-                    continue;
+                    *denied = true;
                 }
-                let refs = collect_tool_result_evidence_refs(Some(call), result)
-                    .map_err(|_| HostError("readonly_evidence_invalid"))?;
-                for row in index.find(&refs, None)? {
-                    if row["conversationId"] == self.identity.conversation_id
-                        && row["streamId"] == self.identity.stream_id
-                        && row["planId"] == worker.lease.plan_id()
-                        && row["toolCallId"] == call
-                        && row["capabilityId"] == result["capabilityId"]
-                    {
-                        observed.extend(row["evidenceRef"].as_str().map(str::to_owned));
+                Ok(())
+            },
+        )?;
+        if source.source_revision != self.expected.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
+        Ok(denied)
+    }
+
+    pub(super) fn worker_evidence(&self, worker: &Worker) -> Result<BTreeSet<String>, HostError> {
+        let index = EvidenceIndexStore::new(&self.home);
+        let (observed, source) = self
+            .store
+            .fold_committed(
+                &self.identity.conversation_id,
+                BTreeSet::new,
+                |observed, message, _| {
+                    if !worker.includes(&message) {
+                        return Ok(());
                     }
-                }
-            }
+                    for segment in message["segments"].as_array().into_iter().flatten() {
+                        let result = &segment["result"];
+                        let Some(call) = segment["toolCallId"].as_str() else {
+                            continue;
+                        };
+                        if result["toolCallId"] != call
+                            || result["status"] != "success"
+                            || result["evidence"]["dispatchOutcome"] == "not_dispatched"
+                            || !message["permissionGrants"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|grant| {
+                                    grant["toolCallId"] == call && grant["granted"] == true
+                                })
+                        {
+                            continue;
+                        }
+                        let refs = collect_tool_result_evidence_refs(Some(call), result)
+                            .map_err(|_| peer_store::StoreError::EvidenceInvalid)?;
+                        for row in index.find(&refs, None)? {
+                            if row["conversationId"] == self.identity.conversation_id
+                                && row["streamId"] == self.identity.stream_id
+                                && row["planId"] == worker.lease.plan_id()
+                                && row["toolCallId"] == call
+                                && row["capabilityId"] == result["capabilityId"]
+                            {
+                                observed.extend(row["evidenceRef"].as_str().map(str::to_owned));
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| match error {
+                peer_store::StoreError::EvidenceInvalid => HostError("readonly_evidence_invalid"),
+                other => other.into(),
+            })?;
+        if source.source_revision != self.expected.source_revision {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         Ok(observed)
     }

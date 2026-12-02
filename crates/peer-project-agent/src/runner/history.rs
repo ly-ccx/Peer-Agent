@@ -123,7 +123,18 @@ impl TurnHistory {
                     .as_str()
                     .or_else(|| id.strip_prefix("input-"))
                     .map(str::to_owned),
-                text: row["content"].as_str().unwrap_or("").to_owned(),
+                text: if anchors.iter().any(|anchor| anchor == id) {
+                    row["content"].as_str().unwrap_or("").to_owned()
+                } else {
+                    // Historical anchors use identity for admission and a short
+                    // excerpt for diagnostics. Full text belongs to the context window.
+                    row["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect()
+                },
             });
         }
         if kind == "agent_reply" {

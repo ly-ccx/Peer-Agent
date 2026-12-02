@@ -2455,12 +2455,10 @@ impl ProjectAgentRunner {
         let mut valid_user_ids = selected.user_ids;
         let answered_user_ids = selected.answered_ids;
         let mut prior_report_fact_keys = selected.report_keys;
-        let mut anchor_seen = valid_user_ids.clone();
         let mut user_anchor_candidates = selected.users;
         for inp in opts.user_inputs {
             let anchor_id = format!("input-{}", inp.input_id);
-            valid_user_ids.insert(anchor_id.clone());
-            if anchor_seen.insert(anchor_id.clone()) {
+            if valid_user_ids.insert(anchor_id.clone()) {
                 user_anchor_candidates.push(UserAnchorCandidate {
                     message_id: anchor_id,
                     input_id: Some(inp.input_id.clone()),

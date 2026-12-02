@@ -183,7 +183,7 @@ impl ConversationStore {
                         .ok_or(StoreError::ContextInvalid)
                 })
                 .transpose()?;
-            let ((mut retained, tail, _, reserved), observed) = self.fold_committed(
+            let ((mut retained, tail, total, reserved), observed) = self.fold_committed(
                 id,
                 || {
                     (
@@ -233,9 +233,15 @@ impl ConversationStore {
                 return Err(StoreError::ContextInvalid);
             }
             let remaining = WINDOW_BYTES.saturating_sub(reserved);
+            let mut tail = tail.into_rows_with_budget(remaining);
+            if tail.len() < total.saturating_sub(position + 1) {
+                remove_orphaned_tool_results(&mut tail);
+            }
             retained.push(marker);
-            retained.extend(tail.into_rows_with_budget(remaining));
+            retained.extend(tail);
             messages = retained;
+        } else if messages.len() != ordinal {
+            remove_orphaned_tool_results(&mut messages);
         }
         snapshot.history.messages = messages;
         Ok(snapshot)
@@ -278,14 +284,14 @@ impl ConversationStore {
             || crate::conversation_records::RecentRows::new(limit, budget),
             |recent, row, bytes| {
                 if row["kind"] == kind {
-                    if bytes.saturating_sub(1) > budget {
-                        return Err(StoreError::HistoryLimit);
-                    }
-                    recent.push(row, bytes);
+                    recent.push(row, bytes - 1);
                 }
                 Ok(())
             },
         )?;
+        if recent.bytes() > budget {
+            return Err(StoreError::HistoryLimit);
+        }
         Ok(recent.into_rows())
     }
 
@@ -417,4 +423,14 @@ fn compaction_marker(row: &Value) -> Option<&Value> {
     row.get("_compaction")
         .filter(|value| value.is_object())
         .or_else(|| row.get("compaction").filter(|value| value.is_object()))
+}
+
+// The legacy projector folds standalone tool rows into the preceding assistant.
+// A cropped window cannot attach such a result to an unrelated retained origin.
+fn remove_orphaned_tool_results(rows: &mut Vec<Value>) {
+    let mut has_assistant = false;
+    rows.retain(|row| {
+        has_assistant |= row["role"] == "assistant";
+        has_assistant || row["role"] != "tool"
+    });
 }

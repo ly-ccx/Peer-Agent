@@ -69,6 +69,9 @@ impl ConversationModelSelection<'_> {
 
 #[derive(Debug)]
 pub struct MessageCommit {
+    /// Durable source and revision with a bounded recent window for legacy
+    /// callers. Model projection uses `read_execution_history` to resolve
+    /// compaction origins that may predate this receipt window.
     pub snapshot: HistorySnapshot,
     pub already_committed: bool,
 }
