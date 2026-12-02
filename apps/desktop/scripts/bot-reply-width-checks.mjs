@@ -19,10 +19,12 @@ export function botReplyWidthHistory() {
     { id: 'fit-user', kind: 'user_input', role: 'user', content: user },
     { id: 'fit-short', kind: 'agent_reply', content: short },
     { id: 'fit-tiny', kind: 'agent_reply', content: tiny },
-    { id: 'fit-long', kind: 'agent_turn', content: '', publicUpdates: [
+    { id: 'fit-long', kind: 'agent_turn', turnKind: 'user', content: '', publicUpdates: [
       { id: 'long', text: `### 回复整理\n\n${long}\n\n- 检查阅读栏与输入框的边线。\n- 保留长文本自然换行。\n\n> 下方是宽代码和表格示例。` },
       { id: 'short', text: '好的。' },
     ] },
+    { id: 'fit-paused', kind: 'system_card', turnId: 'fit-long', content: '',
+      cards: [{ cardId: 'fit-paused', kind: 'agent_stopped', content: '' }] },
     { id: 'fit-code-table', kind: 'agent_reply', content: `示例如下。\n\n\`\`\`js\n${code}\n\`\`\`\n\n---\n\n${markdownTable}` },
     { id: 'fit-card', kind: 'system_card', content: '', cards: [{ cardId: 'fit-card', kind: 'confirm_result', content: '待确认交付 · 对话布局检查' }] },
   ].map((message, index) => ({ role: 'assistant', ...message, createdAt: new Date(now + index).toISOString() }));
@@ -74,7 +76,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
         };
         const tinyBody = body('tiny');
         const context = get('#bot-msg-fit-tiny .bot-reply-context');
-        const continuous = get('#bot-msg-fit-long').closest('article').querySelectorAll('.bot-reply-body');
+        const continuous = get('#bot-msg-fit-paused').querySelectorAll('.bot-continuous-paragraphs > .bot-reply-body');
         const thread = get('.bot-thread');
         const style = getComputedStyle(tinyBody);
         return {
