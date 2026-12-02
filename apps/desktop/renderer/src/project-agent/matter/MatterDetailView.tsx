@@ -1,3 +1,4 @@
+import { DirectProcess } from '../conversation/DirectProcess';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -231,6 +232,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
             {read.messages.length ? <ol className="matter-timeline">
               {read.messages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
                 <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
+                  {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])}
+                    steps={message.directSteps} i18n={i18n} /> : null}
                   {message.pending ? <small>{i18n.t('projectAgent.chat.receivedWaiting')}</small> : null}</div>
                 <MatterTime value={message.createdAt} isZh={isZh} /></li>)}
             </ol> : null}

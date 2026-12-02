@@ -745,7 +745,7 @@ fn should_settle_quiet_wake_empty_response(
     })
 }
 
-fn activity_tool_summary(name: &str, args: &Value) -> Option<String> {
+pub(crate) fn activity_tool_summary(name: &str, args: &Value) -> Option<String> {
     if name == "post_reply" {
         return None;
     }
@@ -888,7 +888,7 @@ fn format_tool_outcome_output(outcome: &EffectOutcome) -> Value {
     })
 }
 
-fn redact_continuity_text(text: &str, max_chars: usize) -> String {
+pub(crate) fn redact_continuity_text(text: &str, max_chars: usize) -> String {
     let stripped = strip_literal_tool_call_blocks(text);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -900,7 +900,7 @@ fn redact_continuity_text(text: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-fn tool_continuity_summary(result: &Value, ok: bool) -> String {
+pub(crate) fn tool_continuity_summary(result: &Value, ok: bool) -> String {
     let error = result.get("resultError").unwrap_or(&result["error"]);
     if let Some(code) = error["code"].as_str() {
         let safe_code = redact_continuity_text(code, 100);
@@ -4268,6 +4268,8 @@ impl ProjectAgentRunner {
                     "endedAtMs": ended_ms,
                     "evidenceRef": direct_result.evidence_ref,
                     "toolCallId": call_id,
+                    "capabilityId": cap_id,
+                    "effectStatus": result["status"],
                 }));
 
                 if tool_output["error"]

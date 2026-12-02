@@ -1232,6 +1232,7 @@ impl BotDirectory {
             let mut presentation = message.clone();
             let turn = message["turnId"].as_str().and_then(|id| turns.get(id));
             if let Some(turn) = turn {
+                crate::bot_interactions::attach_direct_steps(&mut presentation, turn);
                 if let Some(kind) = turn["turnKind"].as_str() {
                     presentation["turnKind"] = json!(kind);
                 }

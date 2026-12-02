@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod bot_direct_step;
+pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};
 mod conversation_shell;
 mod local_read;
 mod native_process;

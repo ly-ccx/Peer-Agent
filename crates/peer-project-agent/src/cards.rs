@@ -382,7 +382,10 @@ pub fn project_direct_tool_approval_card(approval: &Value, review: &str) -> Opti
         vec![DraftCard::basic(
             card_id_of("approval", id),
             "approval",
-            approval_content(approval),
+            approval["capabilityId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             closed,
             if closed {
                 state.to_owned()

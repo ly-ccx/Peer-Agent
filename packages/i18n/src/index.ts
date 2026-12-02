@@ -508,6 +508,39 @@ export type TranslationKey =
   | 'projectAgent.chat.approvePlan'
   | 'projectAgent.chat.planApprovalPending'
   | 'projectAgent.chat.allowOnce'
+  | 'projectAgent.direct.readFile'
+  | 'projectAgent.direct.writeFile'
+  | 'projectAgent.direct.editFile'
+  | 'projectAgent.direct.listFiles'
+  | 'projectAgent.direct.searchFiles'
+  | 'projectAgent.direct.readResult'
+  | 'projectAgent.direct.queryGit'
+  | 'projectAgent.direct.runCommand'
+  | 'projectAgent.direct.stopCommand'
+  | 'projectAgent.direct.webFetch'
+  | 'projectAgent.direct.webSearch'
+  | 'projectAgent.direct.readSkill'
+  | 'projectAgent.direct.runTool'
+  | 'projectAgent.direct.awaitingApproval'
+  | 'projectAgent.direct.allowOnce'
+  | 'projectAgent.direct.path'
+  | 'projectAgent.direct.writePreview'
+  | 'projectAgent.direct.editBefore'
+  | 'projectAgent.direct.editAfter'
+  | 'projectAgent.direct.command'
+  | 'projectAgent.direct.directory'
+  | 'projectAgent.direct.defaultDirectory'
+  | 'projectAgent.direct.target'
+  | 'projectAgent.direct.tool'
+  | 'projectAgent.direct.showRaw'
+  | 'projectAgent.direct.hideRaw'
+  | 'projectAgent.direct.oneStep'
+  | 'projectAgent.direct.steps'
+  | 'projectAgent.direct.actionCount'
+  | 'projectAgent.direct.duration'
+  | 'projectAgent.direct.succeeded'
+  | 'projectAgent.direct.failed'
+  | 'projectAgent.direct.skipped'
   | 'projectAgent.chat.allowTask'
   | 'projectAgent.chat.allowImage'
   | 'projectAgent.chat.activity.permission'
@@ -2405,6 +2438,39 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.approvePlan': '批准计划',
     'projectAgent.chat.planApprovalPending': '待批准计划',
     'projectAgent.chat.allowOnce': '仅这一次',
+    'projectAgent.direct.readFile': '读取文件',
+    'projectAgent.direct.writeFile': '写入文件',
+    'projectAgent.direct.editFile': '编辑文件',
+    'projectAgent.direct.listFiles': '列出文件',
+    'projectAgent.direct.searchFiles': '搜索文件',
+    'projectAgent.direct.readResult': '读取工具结果',
+    'projectAgent.direct.queryGit': '查询 Git',
+    'projectAgent.direct.runCommand': '执行命令',
+    'projectAgent.direct.stopCommand': '停止命令',
+    'projectAgent.direct.webFetch': '网络读取',
+    'projectAgent.direct.webSearch': '网络搜索',
+    'projectAgent.direct.readSkill': '读取技能',
+    'projectAgent.direct.runTool': '调用工具',
+    'projectAgent.direct.awaitingApproval': '等待批准',
+    'projectAgent.direct.allowOnce': '允许一次',
+    'projectAgent.direct.path': '目标路径：{value}',
+    'projectAgent.direct.writePreview': '写入预览：{value}',
+    'projectAgent.direct.editBefore': '原片段：{value}',
+    'projectAgent.direct.editAfter': '修改为：{value}',
+    'projectAgent.direct.command': '命令：{value}',
+    'projectAgent.direct.directory': '工作目录：{value}',
+    'projectAgent.direct.defaultDirectory': '当前会话目录',
+    'projectAgent.direct.target': '目标：{value}',
+    'projectAgent.direct.tool': '工具：{value}',
+    'projectAgent.direct.showRaw': '查看完整参数',
+    'projectAgent.direct.hideRaw': '收起完整参数',
+    'projectAgent.direct.oneStep': '已记录 {count} 步',
+    'projectAgent.direct.steps': '已记录 {count} 步',
+    'projectAgent.direct.actionCount': '{action} {count} 项',
+    'projectAgent.direct.duration': '{seconds} 秒',
+    'projectAgent.direct.succeeded': '已完成',
+    'projectAgent.direct.failed': '失败',
+    'projectAgent.direct.skipped': '未执行',
     'projectAgent.chat.allowTask': '本任务重复此操作',
     'projectAgent.chat.allowImage': '本轮允许此图片',
     'projectAgent.chat.activity.permission': '等待你的授权',
@@ -4040,6 +4106,39 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.approvePlan': 'Approve plan',
     'projectAgent.chat.planApprovalPending': 'Plan approval required',
     'projectAgent.chat.allowOnce': 'Allow once',
+    'projectAgent.direct.readFile': 'Read file',
+    'projectAgent.direct.writeFile': 'Write file',
+    'projectAgent.direct.editFile': 'Edit file',
+    'projectAgent.direct.listFiles': 'List files',
+    'projectAgent.direct.searchFiles': 'Search files',
+    'projectAgent.direct.readResult': 'Read tool result',
+    'projectAgent.direct.queryGit': 'Query Git',
+    'projectAgent.direct.runCommand': 'Run command',
+    'projectAgent.direct.stopCommand': 'Stop command',
+    'projectAgent.direct.webFetch': 'Web fetch',
+    'projectAgent.direct.webSearch': 'Web search',
+    'projectAgent.direct.readSkill': 'Read skill',
+    'projectAgent.direct.runTool': 'Run tool',
+    'projectAgent.direct.awaitingApproval': 'Awaiting approval',
+    'projectAgent.direct.allowOnce': 'Allow once',
+    'projectAgent.direct.path': 'Path: {value}',
+    'projectAgent.direct.writePreview': 'Write preview: {value}',
+    'projectAgent.direct.editBefore': 'Before: {value}',
+    'projectAgent.direct.editAfter': 'After: {value}',
+    'projectAgent.direct.command': 'Command: {value}',
+    'projectAgent.direct.directory': 'Working directory: {value}',
+    'projectAgent.direct.defaultDirectory': 'Current session directory',
+    'projectAgent.direct.target': 'Target: {value}',
+    'projectAgent.direct.tool': 'Tool: {value}',
+    'projectAgent.direct.showRaw': 'View raw details',
+    'projectAgent.direct.hideRaw': 'Hide raw details',
+    'projectAgent.direct.oneStep': '{count} step',
+    'projectAgent.direct.steps': '{count} steps',
+    'projectAgent.direct.actionCount': '{action} ×{count}',
+    'projectAgent.direct.duration': '{seconds}s',
+    'projectAgent.direct.succeeded': 'Succeeded',
+    'projectAgent.direct.failed': 'Failed',
+    'projectAgent.direct.skipped': 'Skipped',
     'projectAgent.chat.allowTask': 'Repeat this operation for this task',
     'projectAgent.chat.allowImage': 'Allow this image for this session',
     'projectAgent.chat.activity.permission': 'Waiting for permission',

@@ -197,7 +197,7 @@ export function BotMessageList({
           <div className="bot-message-author"><BotAvatar avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
         ) : null}
-        {row.type === 'reply' ? <ContinuousReply actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
+        {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
           i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
           onReload={onReload} onOpenDetails={onOpenDetails} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
@@ -252,6 +252,7 @@ export function BotMessageList({
           />
         ) : (
           <ReplyBubble
+            beforeProcessToggle={scroll.holdPosition}
             actionsReady={actionsReady}
             key={row.message.id}
             workspaceId={workspaceId}

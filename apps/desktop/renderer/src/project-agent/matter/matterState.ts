@@ -3,6 +3,7 @@ import type { BotInputDeliveryRead, MatterActivity, MatterDetail, MatterGroup, M
 import { clientApi } from '../../clientApi';
 import { createConversationRefresh } from '../state/conversationRefresh';
 import { isBotDisplayInvalidation } from '../state/botSwitchViewCache';
+import { readDirectSteps } from '../state/botDirectSteps.ts';
 import { useBotSwitchSlot } from '../state/useBotSwitchView';
 
 export const matterGroups = ['needsYou', 'active', 'delivered', 'cancelled'] as const;
@@ -95,13 +96,14 @@ export function mergeActivities(current: readonly MatterActivity[], next: readon
 export const matterRunKey = (run: MatterRun) => `${run.sessionId}:${run.followUpEpoch}`;
 export const matterDisplayTitle = (matter: Pick<MatterSummary, 'number' | 'title'>) => `#${matter.number} ${matter.title}`;
 
-type ThreadMessage = { id: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true };
+type ThreadMessage = { id: string; inputId?: string; kind: string; content: string; createdAt: string; pending?: true; directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[] };
 type DetailSnapshot = BotInputDeliveryRead & { value: MatterDetail | null; messages: readonly ThreadMessage[]; threadError: string | null; error: string | null };
 
 function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage[] {
   return rows.flatMap(row => typeof row.id === 'string' && typeof row.content === 'string' && typeof row.createdAt === 'string'
     && (row.kind === 'agent_reply' || row.kind === 'user_input')
-    ? [{ id: row.id, inputId: typeof row.inputId === 'string' ? row.inputId : undefined, kind: row.kind, content: row.content, createdAt: row.createdAt }] : []);
+    ? [{ id: row.id, inputId: typeof row.inputId === 'string' ? row.inputId : undefined, kind: row.kind, content: row.content, createdAt: row.createdAt,
+      ...(row.kind === 'agent_reply' && typeof row.turnId === 'string' ? { directSteps: readDirectSteps(row.directSteps) } : {}) }] : []);
 }
 
 export function useMatterDetail(workspaceId: string | null, matterId: string | null) {

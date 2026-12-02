@@ -13,6 +13,7 @@ import type { ReplyAnchor } from '../state/replyReferenceState';
 import { BotNarration } from './BotNarration';
 import type { BotNarrationSegment } from '../state/botNarrationState';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
+import { DirectProcess } from './DirectProcess';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
@@ -30,8 +31,10 @@ export function ReplyBubble({
   taskRows,
   onOpenWork,
   narration = [],
+  beforeProcessToggle,
 }: {
   readonly actionsReady?: boolean;
+  readonly beforeProcessToggle?: () => void;
   readonly workspaceId: string;
   readonly message: BotChatMessage;
   readonly referenceIds: readonly string[];
@@ -70,6 +73,8 @@ export function ReplyBubble({
           <ReplyResourceContext references={message.resourceReferences} messageId={message.id}><MarkdownMessage content={displayContent} /></ReplyResourceContext>
         </div>
       </div>
+      {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, message.turnId, message.id])}
+        steps={message.directSteps} i18n={i18n} beforeToggle={beforeProcessToggle} /> : null}
       <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={message.meta?.evidenceRefs ?? []} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
       <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
       <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />

@@ -21,6 +21,8 @@ export function ReplyDetails({ row, loading = false, workspaceId, botName, workI
 }) {
   if (loading) return <p className="bot-reply-details-note" role="status">{i18n.t('projectAgent.background.loading')}</p>;
   if (!row || row.type === 'separator') return <p className="bot-reply-details-note">{i18n.t('projectAgent.chat.context.unavailable')}</p>;
+  const evidenceRefs = row.type === 'message' ? row.processRounds?.flatMap(round =>
+    round.toolCalls.flatMap(call => call.evidenceRef ? [call.evidenceRef] : [])) : undefined;
   const message = row.type === 'message' ? row.message : undefined;
   const work = replyWork(message ?? { sources: [], marks: [], meta: {}, replyTo: row.activity?.replyTo ?? [] }, workIndex);
   const outcome = message?.cards.some(card => card.kind === 'agent_stopped') ? 'stopped'
@@ -30,7 +32,7 @@ export function ReplyDetails({ row, loading = false, workspaceId, botName, workI
       <span className="bot-reply-details-author">{botName}</span>
       {message?.createdAt ? <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleTimeString(i18n.locale, { hour: '2-digit', minute: '2-digit' })}</time> : null}
     </header>
-    <ReplyDetailsContext workspaceId={workspaceId} message={message} i18n={i18n} onOpenEvidence={onOpenEvidence}>
+    <ReplyDetailsContext workspaceId={workspaceId} message={message} evidenceRefs={evidenceRefs} i18n={i18n} onOpenEvidence={onOpenEvidence}>
       {relatedTurns.length && onOpenRelatedReply ? <details className="bot-reply-related-turns">
         <summary><span>{i18n.t('projectAgent.chat.reply.related', { count: relatedTurns.length })}</span><PeerIcon name="chevronDown" size={12} /></summary>
         {relatedTurns.map((id, index) => <button type="button" key={id} onClick={() => onOpenRelatedReply(id)}>

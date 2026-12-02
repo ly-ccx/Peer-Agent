@@ -277,3 +277,20 @@ test('stored approval and result acceptance claims cannot resolve open host fact
   const expired = projectCards('ws',{approvals:[{approvalId:'permission',state:'expired',decisionReason:'permission_timeout'}]},records)[0];
   assert.equal(expired.resolution.state,'expired'); assert.deepEqual(expired.actions,[]);
 });
+
+test('the compatibility work projection excludes original and reissued direct approvals', () => {
+  const direct = { approvalId: 'direct', planId: null, sessionId: null,
+    conversationId: 'main', turnId: 'turn', toolCallId: 'call', state: 'open',
+    capabilityId: 'local.file.write', summary: 'Direct write' };
+  const worker = { ...direct, approvalId: 'worker', planId: 'plan', sessionId: 'child',
+    capabilityId: 'goal.plan', kind: 'plan_approval', summary: 'Worker plan' };
+  for (const state of ['open', 'stale', 'approved', 'denied']) {
+    const cards = projectCards('ws-1', { approvals: [
+      { ...direct, state },
+      { ...direct, approvalId: 'reissued', conversationId: 'matter-1' },
+      worker,
+    ] });
+    assert.deepEqual(cards.map(card => card.refs.approvalId), ['worker']);
+    assert.equal(cards[0].refs.sessionId, 'child');
+  }
+});

@@ -98,6 +98,7 @@ impl WorkView {
 
 #[derive(Clone, Debug, Default)]
 pub struct MatterDetail {
+    pub thread: Vec<crate::BotMessageView>,
     pub number: u64,
     pub title: String,
     pub status: String,

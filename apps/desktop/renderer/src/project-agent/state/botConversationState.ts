@@ -1,3 +1,4 @@
+import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
  * 输入队列落盘的用户消息可能没有 kind，按 user_input 显示。
@@ -80,6 +81,7 @@ export interface BotToolCall {
   readonly name: string;
   readonly input: Readonly<Record<string, unknown>> | null;
   readonly result: Readonly<Record<string, unknown>> | null;
+  readonly evidenceRef?: string;
   readonly startedAtMs?: number;
   readonly endedAtMs?: number;
 }
@@ -106,6 +108,7 @@ export interface BotChatMessage {
   readonly createdAt: string;
   readonly inputId?: string;
   readonly turnId?: string;
+  readonly directSteps?: readonly import('@peer-agent/protocol').BotDirectStep[];
   readonly turnKind?: 'user' | 'wake';
   readonly publicUpdates?: readonly import('@peer-agent/protocol').ProjectAgentPublicUpdate[];
   /** ADR87 D4 display contract version persisted on the agent_turn record; absent means legacy. */
@@ -211,6 +214,8 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
     ...(agentActivity ? { agentActivity } : {}),
     createdAt: readString(raw.createdAt) || readString(raw.at),
     ...(readString(raw.turnId) ? { turnId: readString(raw.turnId) } : {}),
+    ...(kind === 'agent_reply' && typeof raw.turnId === 'string' && Array.isArray(raw.directSteps)
+      ? { directSteps: readDirectSteps(raw.directSteps) } : {}),
     ...(raw.turnKind === 'user' || raw.turnKind === 'wake' ? { turnKind: raw.turnKind } : {}),
     ...(Array.isArray(raw.publicUpdates) ? { publicUpdates: readPublicUpdates(raw.publicUpdates) } : {}),
     ...(typeof raw.displayContract === 'number' ? { displayContract: raw.displayContract } : {}),
@@ -879,6 +884,8 @@ function readRounds(value: unknown): BotToolRound[] {
           ? raw.result as Record<string, unknown>
           : null;
         toolCalls.push({ name, input, result,
+          ...(typeof raw.evidenceRef === 'string' && raw.evidenceRef.startsWith('tool-result://')
+            && raw.evidenceRef.length <= 512 ? { evidenceRef: raw.evidenceRef } : {}),
           ...(typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) && raw.startedAtMs >= 0 && raw.startedAtMs <= 8.64e15 ? { startedAtMs: raw.startedAtMs } : {}),
           ...(typeof raw.endedAtMs === 'number' && Number.isFinite(raw.endedAtMs) && raw.endedAtMs >= 0 && raw.endedAtMs <= 8.64e15 ? { endedAtMs: raw.endedAtMs } : {}),
         });

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod bot_direct_process;
+pub use bot_direct_process::BotProcessDisclosure;
 pub mod bot_view;
 pub mod bot_work_panel;
 pub mod bounded_cache;

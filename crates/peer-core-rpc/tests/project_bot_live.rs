@@ -4266,6 +4266,13 @@ async fn check_adr145_desktop_direct_approval(
             .iter()
             .any(|row| row["refs"]["approvalId"] == approval_id)
     );
+    let approvals = client
+        .call(
+            "project.bot.listApprovals",
+            json!({"workspaceId":workspace}),
+        )
+        .await;
+    assert_eq!(approvals["approvals"], json!([]), "{approvals}");
     let work = client
         .call("project.bot.listSessions", json!({"workspaceId":workspace}))
         .await;
@@ -4291,6 +4298,49 @@ async fn check_adr145_desktop_direct_approval(
     } else {
         assert!(!checkout.join("direct.txt").exists());
     }
+    let reply = expect_direct_reply_step(
+        &mut client,
+        json!({"workspaceId":workspace,"view":"interactions","presentationOnly":true}),
+        "direct.txt",
+    )
+    .await;
+    assert_eq!(reply["turnId"], card["refs"]["turnId"]);
+    assert_eq!(
+        reply["directSteps"][0]["toolCallId"],
+        card["refs"]["toolCallId"]
+    );
+    assert_eq!(
+        reply["directSteps"][0]["status"],
+        if decision == "approve" {
+            "succeeded"
+        } else {
+            "skipped"
+        }
+    );
+    assert!(!reply.to_string().contains("approved on Desktop"));
+    let full = client
+        .call(
+            "project.bot.readConversation",
+            json!({
+                "workspaceId":workspace,"processFor":reply["id"],
+            }),
+        )
+        .await;
+    let call = &full["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "agent_turn")
+        .unwrap()["rounds"][0]["toolCalls"][0];
+    assert_eq!(call["toolCallId"], card["refs"]["toolCallId"]);
+    if decision == "approve" {
+        assert!(
+            call["evidenceRef"]
+                .as_str()
+                .is_some_and(|reference| reference.starts_with("tool-result://"))
+        );
+    }
+
     drop(client);
     handle.abort();
 }
@@ -4323,6 +4373,35 @@ async fn direct_approval_card(
     })
     .await
     .expect("open direct approval")
+}
+
+async fn expect_direct_reply_step(
+    client: &mut LiveTestClient,
+    scope: Value,
+    target: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let result = client
+                .call("project.bot.readConversation", scope.clone())
+                .await;
+            if let Some(reply) = result["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| {
+                    row["kind"] == "agent_reply" && row["directSteps"][0]["target"] == target
+                })
+            {
+                assert_eq!(reply["directSteps"].as_array().unwrap().len(), 1);
+                assert!(reply["rounds"].is_null(), "{reply}");
+                return reply.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing direct step for {target:?} in {scope}"))
 }
 
 async fn expect_thread_reply(client: &mut LiveTestClient, scope: Value, reply: &str) {
@@ -4466,6 +4545,15 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
         fs::read_to_string(checkout.path().join("alpha.txt")).unwrap(),
         "alpha"
     );
+    for (matter, target) in [(first, "alpha.txt"), (second, "beta.txt")] {
+        let reply = expect_direct_reply_step(
+            &mut client,
+            json!({"workspaceId":ws,"matterId":matter.0}),
+            target,
+        )
+        .await;
+        assert_eq!(reply["directSteps"][0]["status"], "succeeded");
+    }
     assert_eq!(observed.lock().await.len(), 4);
     let approvals = ApprovalStore::new(home.path())
         .list(Some(ws), None)
@@ -4578,6 +4666,21 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
         fs::read_to_string(checkout.path().join("handoff.txt")).unwrap(),
         "one effect"
     );
+    let reply = expect_direct_reply_step(
+        &mut second,
+        json!({"workspaceId":ws,"view":"interactions","presentationOnly":true}),
+        "handoff.txt",
+    )
+    .await;
+    assert_eq!(reply["turnId"], old_card["refs"]["turnId"]);
+    assert_eq!(
+        reply["directSteps"][0]["toolCallId"],
+        old_card["refs"]["toolCallId"]
+    );
+    let approvals = second
+        .call("project.bot.listApprovals", json!({"workspaceId":ws}))
+        .await;
+    assert_eq!(approvals["approvals"], json!([]), "{approvals}");
     let requests = observed.lock().await;
     assert_eq!(requests.len(), 2);
     assert!(

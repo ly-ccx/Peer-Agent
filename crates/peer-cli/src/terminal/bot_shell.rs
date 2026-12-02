@@ -42,11 +42,12 @@ use peer_runtime::{
     session_host::LocalPermissionDecision,
 };
 use peer_tui::{
-    Action, BOT_SLASH_ITEMS, BotCardRow, BotMessageView, BotRowView, BotScreen, BotShellView,
-    BotSubView, BotTaskRow, ByteBudgetLru, CardNumbers, CardOperation, ClassicOverlay, Composer,
-    Effect, MARKDOWN_WRAP_CACHE_BYTES, ModelPickerEvent, ModelPickerState, ProjectCommand,
-    ReadingAnchor, RenderedBlock, ThemeMode, TuiLocale, WORDMARK_ANIMATION_TICK_MS,
-    WORKING_ANIMATION_INTERVAL_MS, WrapCacheKey, action_for_event, filter_slash_items,
+    Action, BOT_SLASH_ITEMS, BotCardRow, BotMessageView, BotProcessDisclosure, BotRowView,
+    BotScreen, BotShellView, BotSubView, BotTaskRow, ByteBudgetLru, CardNumbers, CardOperation,
+    ClassicOverlay, Composer, Effect, MARKDOWN_WRAP_CACHE_BYTES, ModelPickerEvent,
+    ModelPickerState, ProjectCommand, ReadingAnchor, RenderedBlock, ThemeMode, TuiLocale,
+    WORDMARK_ANIMATION_TICK_MS, WORKING_ANIMATION_INTERVAL_MS, WrapCacheKey, action_for_event,
+    filter_slash_items,
     frost::{frost_ansi, frost_palette, human_output, terminal_supports_truecolor},
     merge_received_inputs, parse_project_command, render_bot_shell_with_links, terminal_text,
 };
@@ -152,6 +153,7 @@ struct BotShellState<'a> {
     active_bot_name: Option<String>,
     lease_banner: Option<String>,
     messages: Vec<BotMessageView>,
+    process: BotProcessDisclosure,
     tasks: Vec<BotTaskRow>,
     memory_policy: Vec<String>,
     memories: Vec<String>,
@@ -292,6 +294,7 @@ impl<'a> BotShellState<'a> {
             active_bot_name: active_name,
             lease_banner: None,
             messages: Vec::new(),
+            process: BotProcessDisclosure::default(),
             tasks: Vec::new(),
             memory_policy: Vec::new(),
             memories: Vec::new(),
@@ -596,11 +599,6 @@ impl<'a> BotShellState<'a> {
             self.messages = raw_messages
                 .iter()
                 .map(|m| {
-                    let id = m["id"].as_str().unwrap_or("").to_owned();
-                    let role = m["role"].as_str().unwrap_or("assistant").to_owned();
-                    let kind = m["kind"].as_str().unwrap_or("agent_reply").to_owned();
-                    let content = m["content"].as_str().unwrap_or("").to_owned();
-                    let created_at = m["createdAt"].as_str().map(str::to_owned);
                     let reply_to_echo = m["replyTo"]
                         .as_array()
                         .or_else(|| m["meta"]["replyTo"].as_array())
@@ -631,16 +629,11 @@ impl<'a> BotShellState<'a> {
                         .and_then(|c| c["content"].as_str())
                         .map(str::to_owned);
                     BotMessageView {
-                        id,
-                        revision: 1,
-                        role,
-                        kind,
-                        content,
-                        created_at,
                         reply_to_echo,
                         marks,
                         card_number,
                         card_summary,
+                        ..bot_message(m)
                     }
                 })
                 .collect();
@@ -2530,6 +2523,7 @@ impl<'a> BotShellState<'a> {
                     is_running,
                     lease_banner: self.lease_banner.as_deref(),
                     messages: &self.messages,
+                    process: Some(&self.process),
                     live_activity: live_activity.as_deref(),
                     tasks: &self.tasks,
                     memory_policy: &self.memory_policy,
@@ -3507,6 +3501,28 @@ pub(super) async fn run_bot_shell(
     LocalSet::new()
         .run_until(state.run(terminal, shutdown))
         .await
+}
+
+fn bot_message(row: &serde_json::Value) -> BotMessageView {
+    let kind = row["kind"].as_str().unwrap_or("agent_reply");
+    BotMessageView {
+        id: row["id"].as_str().unwrap_or_default().to_owned(),
+        revision: 1,
+        role: row["role"].as_str().unwrap_or("assistant").to_owned(),
+        kind: kind.to_owned(),
+        content: row["content"].as_str().unwrap_or_default().to_owned(),
+        created_at: row["createdAt"].as_str().map(str::to_owned),
+        reply_to_echo: None,
+        marks: Vec::new(),
+        card_number: None,
+        card_summary: None,
+        direct_steps: row["directSteps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|step| serde_json::from_value(step.clone()).ok())
+            .collect(),
+    }
 }
 
 #[cfg(test)]
