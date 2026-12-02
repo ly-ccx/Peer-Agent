@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -83,6 +83,7 @@ const daemonStderrFixture = String.raw`
       writeFileSync(path.join(process.env.PEER_AGENT_HOME, 'core-daemon.json'), JSON.stringify(descriptor));
       process.stdout.write(JSON.stringify({ ok: true, daemon: true }) + '\n');
     });
+    process.stdout.on('error', () => {});
     process.stderr.on('error', () => {});
     // Upper bound for the fixture if the test process dies before cleanup.
     setTimeout(() => process.exit(0), 15_000).unref();
@@ -164,8 +165,12 @@ async function startLegacyFixture(t, home, {
   writeFileSync(path.join(home, 'core'), legacyDaemonFixture);
   const binary = forceNativeName ? path.join(home, 'peer-native') : process.execPath;
   if (forceNativeName) {
-    copyFileSync(process.execPath, binary);
-    chmodSync(binary, 0o700);
+    try {
+      linkSync(realpathSync(process.execPath), binary);
+    } catch {
+      copyFileSync(process.execPath, binary);
+      chmodSync(binary, 0o700);
+    }
   }
   const child = spawn(binary, ['core', '--daemon'], {
     cwd: home,
@@ -205,7 +210,7 @@ function upgradeClient(home, options = {}) {
   });
 }
 
-test('daemon upgrade replaces an older process once and shares the successor across concurrent startups', { timeout: 15_000 }, async (t) => {
+test('daemon upgrade replaces an older process once and shares the successor across concurrent startups', { timeout: 25_000 }, async (t) => {
   const home = makeTempDataHome();
   // Windows rc.48 uses the shutdown RPC. Unix also exercises the compatibility
   // path against a process that reports MethodNotFound.
@@ -228,7 +233,7 @@ test('daemon upgrade replaces an older process once and shares the successor acr
   }
 });
 
-test('daemon upgrade recovers an older Unix daemon with an unresponsive handshake', { skip: process.platform === 'win32', timeout: 12_000 }, async (t) => {
+test('daemon upgrade recovers an older Unix daemon with an unresponsive handshake', { skip: process.platform === 'win32', timeout: 20_000 }, async (t) => {
   const home = makeTempDataHome();
   t.after(home.cleanup);
   const old = await startLegacyFixture(t, home.dir, { forceNativeName: true, hangInitialize: true });

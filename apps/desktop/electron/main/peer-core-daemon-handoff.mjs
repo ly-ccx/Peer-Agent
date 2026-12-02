@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { unlinkSync, writeFileSync } from 'node:fs';
+import { readFile, readdir, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -66,18 +67,15 @@ async function unixDaemonIdentity({ pid, startedAt }) {
       env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
       timeout: PROCESS_PROBE_TIMEOUT_MS,
     };
+    const nameField = process.platform === 'darwin' ? 'ucomm=' : 'comm=';
     const { stdout: identity } = await exec('/bin/ps', [
-      '-ww', '-p', String(pid), '-o', 'lstart=', '-o', 'comm=',
+      '-ww', '-p', String(pid), '-o', 'lstart=', '-o', nameField, '-o', 'args=',
     ], options);
-    const match = identity.trim().match(/^(.{24})\s+(.+)$/u);
-    if (!match || !/(^|\/)peer-native$/u.test(match[2])) return null;
+    const match = identity.trim().match(/^(.{24})\s+peer-native\s+(?:.*\/)?peer-native core --daemon$/u);
+    if (!match) return null;
     const processStart = Date.parse(`${match[1]} UTC`);
     // The descriptor is published after process creation. ps reports whole seconds.
     if (!(processStart <= recordedStart && recordedStart - processStart < 30_000)) return null;
-    const { stdout: command } = await exec('/bin/ps', [
-      '-ww', '-p', String(pid), '-o', 'args=',
-    ], options);
-    if (!/(^|\/)peer-native core --daemon$/u.test(command.trim())) return null;
     return identity;
   } catch {
     return null;
@@ -86,8 +84,22 @@ async function unixDaemonIdentity({ pid, startedAt }) {
 
 async function ownsUnixEndpoint({ pid, endpoint }) {
   try {
-    const lsof = process.platform === 'darwin' ? '/usr/sbin/lsof' : '/usr/bin/lsof';
-    const { stdout } = await exec(lsof, ['-nP', '-a', '-p', String(pid), '-U', '-Fn'], {
+    if (process.platform === 'linux') {
+      const socketTable = await readFile('/proc/net/unix', 'utf8');
+      const listenerInodes = new Set();
+      for (const entry of socketTable.split('\n')) {
+        const match = entry.match(/^\S+\s+\S+\s+\S+\s+00010000\s+0001\s+01\s+(\d+)\s+(.*)$/u);
+        if (match?.[2] === endpoint) listenerInodes.add('socket:[' + match[1] + ']');
+      }
+      const procFd = '/proc/' + pid + '/fd';
+      const handles = await readdir(procFd);
+      for (const handle of handles) {
+        const link = await readlink(path.join(procFd, handle)).catch(() => null);
+        if (listenerInodes.has(link)) return true;
+      }
+      return false;
+    }
+    const { stdout } = await exec('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-U', '-Fn'], {
       timeout: PROCESS_PROBE_TIMEOUT_MS,
     });
     const name = `n${endpoint}`;
