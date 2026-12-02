@@ -1,6 +1,5 @@
 use super::*;
 use crate::{SessionSupervisor, WorkSessionReport};
-use std::path::PathBuf;
 
 pub(super) struct DeliveryFact {
     report: WorkSessionReport,
@@ -257,22 +256,12 @@ impl MatterService {
 /// stay null. In particular the workspace HEAD is never a substitute for a base.
 fn git_lineage(plan: &Value) -> Value {
     let binding = &plan["deliveryBinding"];
-    let pair = binding["worktreePath"]
-        .as_str()
-        .zip(binding["targetWorkspacePath"].as_str())
-        .and_then(|(worktree, target)| {
-            Some((
-                PathBuf::from(worktree).canonicalize().ok()?,
-                PathBuf::from(target).canonicalize().ok()?,
-            ))
-        });
-    if binding["executionIsolation"] == "worktree"
-        && let Some((worktree, target)) = pair
-        && worktree != target
-        && crate::worktree::verify_bound_worktree(&worktree, &target, binding["branch"].as_str())
-    {
+    if binding["executionIsolation"] == "worktree" && crate::worktree::verify_binding(binding) {
         return json!({
-            "repo":crate::worktree::repository_root(&target),
+            "repo": binding["repoRoot"].as_str().map(str::to_owned).or_else(|| {
+                binding["targetWorkspacePath"].as_str()
+                    .and_then(|target| crate::worktree::repository_root(Path::new(target)))
+            }),
             "baseBranch":binding["targetBranch"], "baseSha":binding["baselineCommit"],
             "taskBranch":binding["branch"],"isolation":"worktree",
         });
@@ -350,6 +339,12 @@ pub(super) struct Dispatch {
     session_id: Option<String>,
     expected_epoch: Option<u64>,
     review_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_ref: Option<String>,
 }
 
 fn ensure_concurrency(runs: &[Value], request: &Dispatch) -> Result<()> {
@@ -391,6 +386,13 @@ impl MatterService {
         }
         if request.session_id.is_some() != request.expected_epoch.is_some()
             || request.required_capabilities.len() > 24
+            || request
+                .isolation
+                .as_deref()
+                .is_some_and(|isolation| !matches!(isolation, "auto" | "none" | "worktree"))
+            || (request.base_ref.is_some() && request.execution_mode != ExecutionMode::Write)
+            || (request.target_repo.is_some()
+                && request.execution_mode == ExecutionMode::ReadOnlyResearch)
             || (request.review_commit.is_some()
                 && request.execution_mode != ExecutionMode::ReadOnlyReview)
         {
@@ -407,23 +409,41 @@ impl MatterService {
         self.ensure_thread(op.scope, id, parent)
             .map_err(|_| MatterError::Rejected("MATTER_THREAD_UNAVAILABLE"))?;
         let mut criteria = Vec::new();
+        let mut retry_blocked = false;
+        let mut review_repo = None;
         let reserve = self.mutate(op, &json!(["dispatch",id,versions.revision,request]), |tx| {
             let mut doc = checked(tx, id, versions)?;
             require_active(&doc)?;
             if doc["needsYou"] == true || tx.has_dispatch_intent(id)? {
                 return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
             }
+            let mut in_place_write = request.execution_mode == ExecutionMode::Write
+                && request.isolation.as_deref() == Some("none");
             if let Some(session) = &request.session_id {
                 let run = tx.run(id, session, request.expected_epoch.ok_or_else(invalid)?)?;
-                if run["state"] != "settled" || run["executionMode"] != request.execution_mode.as_str()
+                retry_blocked = run["state"] == "blocked";
+                in_place_write |= retry_blocked && request.execution_mode == ExecutionMode::Write
+                    && run["deliveryBinding"]["requestedIsolation"] == "none";
+                if (!retry_blocked && run["state"] != "settled")
+                    || run["executionMode"] != request.execution_mode.as_str()
                     || run["briefRevision"] != doc["briefRevision"]
+                    || (!retry_blocked && (request.target_repo.is_some() || request.base_ref.is_some() || request.isolation.is_some()))
                 {
                     return Err(MatterError::Rejected("EXECUTION_CONFLICT"));
                 }
             } else {
                 criteria = criteria_from_brief(&doc)?;
             }
-            ensure_concurrency(&tx.runs(id, 0, 100, true)?, &request)?;
+            let active: Vec<_> = tx.runs(id, 0, 100, true)?
+                .into_iter().filter(|run| run["state"] != "blocked").collect();
+            if in_place_write && active.iter().any(|run| run["executionMode"] == "read_only_review") {
+                return Err(MatterError::Rejected("EXECUTION_CONFLICT"));
+            }
+            ensure_concurrency(&active, &request)?;
+            if request.execution_mode == ExecutionMode::ReadOnlyReview {
+                review_repo = active.iter().find(|run| run["executionMode"] == "write")
+                    .and_then(|run| run["deliveryBinding"]["repoKey"].as_str()).map(str::to_owned);
+            }
             let activity = op.record(tx, &doc, "run_dispatched", "", json!({
                 "state":"requested", "targetRevision":doc["briefRevision"],
             }))?;
@@ -467,22 +487,34 @@ impl MatterService {
             execution_mode: request.execution_mode.as_str(),
             review_commit: request.review_commit.clone(),
         };
+        let target_repo = request.target_repo.as_deref().or(review_repo.as_deref());
         let effect = if let Some(session) = &request.session_id {
-            supervisor
-                .message_matter_session(
-                    crate::MessageSessionRequest {
-                        workspace_id: op.scope,
-                        session_id: session,
-                        text: &request.instruction,
-                        intent: "followup",
-                        expected_epoch: request.expected_epoch,
-                        anchor_message_ids: state.current_input_anchors.clone(),
-                        worker_model_selection: Some(state.worker_model_selection.clone()),
-                        holds_lease: true,
-                    },
+            if retry_blocked {
+                supervisor.retry_matter_isolation(
+                    op.scope,
+                    session,
+                    request.expected_epoch.ok_or_else(invalid)?,
+                    &state.workspace_path,
+                    (target_repo, request.base_ref.as_deref()),
                     binding,
                 )
-                .map(|sent| sent.summary)
+            } else {
+                supervisor
+                    .message_matter_session(
+                        crate::MessageSessionRequest {
+                            workspace_id: op.scope,
+                            session_id: session,
+                            text: &request.instruction,
+                            intent: "followup",
+                            expected_epoch: request.expected_epoch,
+                            anchor_message_ids: state.current_input_anchors.clone(),
+                            worker_model_selection: Some(state.worker_model_selection.clone()),
+                            holds_lease: true,
+                        },
+                        binding,
+                    )
+                    .map(|sent| sent.summary)
+            }
         } else {
             let read_only = request.execution_mode != ExecutionMode::Write;
             let capabilities = if request.execution_mode == ExecutionMode::ReadOnlyResearch {
@@ -518,7 +550,12 @@ impl MatterService {
                     depends_on: vec![],
                     supersedes: None,
                     objective_id: None,
-                    isolation: if read_only { "none" } else { "auto" }.to_owned(),
+                    isolation: request
+                        .isolation
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_owned()),
+                    target_repo: target_repo.map(str::to_owned),
+                    base_ref: request.base_ref.clone(),
                     worker_model_selection: state.worker_model_selection.clone(),
                 },
                 binding,
@@ -666,6 +703,7 @@ pub(super) fn run_fact(
     let state = match (summary.status.as_str(), phase) {
         ("awaiting_outcome" | "interrupted", _) => "unknown",
         ("stopping", _) => "stopping",
+        ("blocked", _) => "blocked",
         (
             "result_ready"
             | "accepted"
@@ -680,14 +718,21 @@ pub(super) fn run_fact(
         _ => "running",
     };
     let epoch = summary.follow_up_epoch.unwrap_or_default();
-    json!({
+    let mut run = json!({
         "sessionId":summary.session_id,"followUpEpoch":epoch,
         "role":"worker","executionMode":mode,"state":state,"hostStatus":summary.status,
         "approvalId":summary.approval_id,
         "startedAt":run_started_at(plan, epoch),"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
-    })
+    });
+    if let Some(binding) = crate::session_projection::session_delivery_binding(plan) {
+        run["deliveryBinding"] = binding;
+    }
+    if state == "blocked" {
+        run["nextAction"] = json!("retry-isolation");
+    }
+    run
 }
 
 #[cfg(test)]
@@ -745,6 +790,9 @@ mod tests {
             session_id: None,
             expected_epoch: None,
             review_commit: None,
+            isolation: None,
+            target_repo: None,
+            base_ref: None,
         };
         let reject = || {
             service.dispatch_run(
@@ -815,6 +863,204 @@ mod tests {
     }
 
     #[test]
+    fn adr144_matter_dispatch_blocks_retries_and_enforces_one_write_plus_one_review() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(4)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Matter Worktrees"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
+        let mut heads = Vec::new();
+        for name in ["Peer-Agent", "Peer-Knowledge"] {
+            let repo = workspace.path().join(name);
+            std::fs::create_dir(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-b", "main"]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                name,
+            ]);
+            heads.push(git(&["rev-parse", "HEAD"]));
+        }
+
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "matter",
+                Brief {
+                    title: "Test worktrees".into(),
+                    goal: "Verify the dispatch boundaries".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Run correct checks".into()),
+                },
+            )
+            .unwrap();
+        let id = matter_id(&opened.receipt).unwrap();
+        let detail = |matter_id: &str| {
+            service
+                .get(scope, matter_id, &DetailPage::default())
+                .unwrap()
+        };
+        let mut state = crate::provider::TurnExecutionState {
+            current_input_anchors: vec!["input".into()],
+            workspace_path: workspace.path().to_owned(),
+            ..Default::default()
+        };
+        let mut dispatch = |matter_id: &str, operation: &str, run: Value| {
+            service.dispatch_run(
+                host.supervisor(),
+                &mut state,
+                &Operation {
+                    scope,
+                    id: operation,
+                    actor: Actor::MainBot("input"),
+                    memory_refs: &[],
+                },
+                matter_id,
+                current_versions(&detail(matter_id)["matter"]),
+                parse(run).unwrap(),
+            )
+        };
+        let pending_cancel = service
+            .create_user(
+                scope,
+                "cancel-matter",
+                Brief {
+                    title: "Cancel the blocked work".into(),
+                    goal: "Settle without a Worker".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Close the blocked run".into()),
+                },
+            )
+            .unwrap();
+        let cancel_id = matter_id(&pending_cancel.receipt).unwrap();
+        let pending = dispatch(
+            cancel_id,
+            "cancel-blocked",
+            json!({"executionMode":"write","instruction":"Update a repo"}),
+        )
+        .unwrap();
+        let cancelled_session = pending.receipt["run"]["sessionId"].as_str().unwrap();
+        assert_eq!(pending.receipt["run"]["state"], "blocked");
+        service
+            .cancel(
+                scope,
+                "cancel",
+                cancel_id,
+                current_versions(&detail(cancel_id)["matter"]),
+                "Withdraw blocked work",
+            )
+            .unwrap();
+        assert_eq!(detail(cancel_id)["matter"]["cancelSettling"], true);
+        let parent = profile.agent_conversation_id.as_deref().unwrap();
+        for _ in 0..2 {
+            service.pump(host.supervisor(), scope, parent).unwrap();
+        }
+        assert_eq!(detail(cancel_id)["matter"]["status"], "cancelled");
+        assert_eq!(detail(cancel_id)["runs"][0]["hostStatus"], "cancelled");
+        let cancelled = host
+            .supervisor()
+            .find_plan_by_session(scope, cancelled_session)
+            .unwrap();
+        assert!(cancelled["delegationOrigin"]["workerConversationId"].is_null());
+
+        let blocked = dispatch(
+            id,
+            "blocked",
+            json!({"executionMode":"write","instruction":"Update Peer-Agent"}),
+        )
+        .unwrap()
+        .receipt;
+        let run = &blocked["run"];
+        assert_eq!(run["state"], "blocked");
+        assert_eq!(run["hostStatus"], "blocked");
+        assert_eq!(
+            run["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+            "needs-target"
+        );
+        assert_eq!(
+            run["deliveryBinding"]["isolationDiagnostic"]["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(run["deliveryBinding"].get("effectiveIsolation").is_none());
+        assert!(
+            host.supervisor()
+                .promote_queued(scope, true)
+                .unwrap()
+                .start
+                .is_empty()
+        );
+
+        let write = dispatch(
+            id,
+            "correct",
+            json!({"executionMode":"write","instruction":"Update Peer-Agent",
+            "sessionId":run["sessionId"],"expectedEpoch":0,"targetRepo":"Peer-Agent"}),
+        )
+        .unwrap()
+        .receipt;
+        assert_eq!(write["run"]["sessionId"], run["sessionId"]);
+        assert_eq!(
+            write["run"]["deliveryBinding"]["effectiveIsolation"],
+            "worktree"
+        );
+        assert_eq!(write["run"]["git"]["baseSha"], heads[0]);
+        let review_request = json!({"executionMode":"read_only_review","instruction":"Review the frozen baseline",
+            "reviewCommit":heads[0]});
+        let review = dispatch(id, "review", review_request.clone())
+            .unwrap()
+            .receipt;
+        assert_eq!(review["run"]["deliveryBinding"]["repoKey"], "Peer-Agent");
+        assert_eq!(review["run"]["deliveryBinding"]["baseSha"], heads[0]);
+        assert_ne!(
+            write["run"]["deliveryBinding"]["executionRoot"],
+            review["run"]["deliveryBinding"]["executionRoot"]
+        );
+        assert!(matches!(
+            dispatch(
+                id,
+                "other-write",
+                json!({"executionMode":"write","instruction":"Write again","targetRepo":"Peer-Knowledge"})
+            ),
+            Err(MatterError::Rejected("EXECUTION_CONFLICT"))
+        ));
+        assert!(matches!(
+            dispatch(id, "other-review", review_request),
+            Err(MatterError::Rejected("EXECUTION_CONFLICT"))
+        ));
+        let start = host.supervisor().promote_queued(scope, true).unwrap().start;
+        assert_eq!(start.len(), 2);
+        assert!(start.contains(&write["run"]["sessionId"].as_str().unwrap().to_owned()));
+        assert!(start.contains(&review["run"]["sessionId"].as_str().unwrap().to_owned()));
+    }
+
+    #[test]
     fn real_worktree_allows_one_write_and_one_frozen_review() {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("repo");
@@ -865,6 +1111,9 @@ mod tests {
             session_id: None,
             expected_epoch: None,
             review_commit: commit,
+            isolation: None,
+            target_repo: None,
+            base_ref: None,
         };
         let shared = json!({"executionMode":"write","state":"running","git":claimed});
         let review = request(

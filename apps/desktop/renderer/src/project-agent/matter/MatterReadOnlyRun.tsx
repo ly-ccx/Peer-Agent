@@ -3,6 +3,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { CoordinationLog } from '../coordination/CoordinationLog';
 import { formatDrawerSessionStatus, type DrawerSession } from '../state/drawerState';
 import { MatterEvidence } from './MatterDetailView';
+import { TaskBranchLineageDetails } from '../task-workspace/TaskBranchLineage';
 import { MatterLineage } from './MatterPrimitives';
 
 export function MatterReadOnlyRun({ workspaceId, sessionId, run, session, i18n, isZh, onEvidence }: {
@@ -16,7 +17,9 @@ export function MatterReadOnlyRun({ workspaceId, sessionId, run, session, i18n, 
           <div className="matter-caption"><span>{isZh ? '只读历史' : 'Read-only history'}</span>
             <code>{run ? `epoch ${run.followUpEpoch}` : sessionId}</code></div>
           {run ? <>
-            <MatterLineage git={run.git} isZh={isZh} />
+            {run.deliveryBinding ? <dl className="bot-inspector-meta">
+              <TaskBranchLineageDetails binding={run.deliveryBinding} i18n={i18n} />
+            </dl> : <MatterLineage git={run.git} isZh={isZh} />}
             <p>{run.hostStatus || run.state}</p>
           </> : session ? <>
             <strong>{session.title}</strong>

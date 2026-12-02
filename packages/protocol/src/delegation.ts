@@ -15,6 +15,7 @@ import {
 
 export type WorkSessionStatus =
   | 'paused'
+  | 'blocked'
   | 'queued'
   | 'starting'
   | 'running'
@@ -29,7 +30,7 @@ export type WorkSessionStatus =
   | 'cancelled'
   | 'superseded';
 
-export const WORK_SESSION_STATUSES = ['paused', 'queued', 'starting', 'running', 'waiting_user', 'waiting_agent', 'stopping', 'awaiting_outcome', 'verifying',
+export const WORK_SESSION_STATUSES = ['paused', 'blocked', 'queued', 'starting', 'running', 'waiting_user', 'waiting_agent', 'stopping', 'awaiting_outcome', 'verifying',
   'result_ready', 'accepted', 'failed', 'cancelled', 'superseded'] as const satisfies readonly WorkSessionStatus[];
 
 export type InputSurface = 'desktop' | 'quick_chat' | 'tui' | 'remote';
@@ -80,21 +81,60 @@ export interface SessionQueueFacts {
   readonly queueReason?: 'dependencies' | 'dependency_missing' | 'dependency_failed' | 'read_slot' | 'write_slot' | 'disk_space' | 'isolation_failed' | 'resource_protection' | 'resource_recovery' | null;
 }
 
+export interface WorkSessionIsolationDiagnostic {
+  readonly stage: string;
+  readonly reasonCode: string;
+  readonly repoInput?: string;
+  readonly dirtyNotice?: boolean;
+  readonly candidates?: readonly { readonly repoKey: string }[];
+}
+
 /** Persisted delivery facts displayed by the work session. Legacy records may have only a commit. */
-export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding,
-  'targetBranch' | 'baseCommit' | 'taskBranch' | 'executionIsolation' | 'worktreePath' | 'targetWorkspacePath'>>;
+const bindingTextFields = ['baseCommit', 'taskBranch', 'worktreePath', 'targetWorkspacePath',
+  'repoKey', 'repoCommonDir', 'repoRoot', 'baseRef', 'baseSha', 'executionRoot'] as const;
+
+export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding, 'executionIsolation'>>
+  & Partial<Record<typeof bindingTextFields[number], string>> & {
+    readonly targetBranch?: string | null;
+    readonly requestedIsolation?: 'auto' | 'none' | 'worktree';
+    readonly effectiveIsolation?: 'none' | 'worktree';
+    readonly mainTreeDirty?: boolean | null;
+    readonly isolationDiagnostic?: WorkSessionIsolationDiagnostic;
+  };
 
 export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDeliveryBinding | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
-  const facts: Record<string, string> = {};
-  for (const key of ['targetBranch', 'baseCommit', 'taskBranch', 'worktreePath', 'targetWorkspacePath']) {
+  const facts: Partial<Record<typeof bindingTextFields[number], string>> = {};
+  for (const key of bindingTextFields) {
     const field = raw[key];
     if (typeof field === 'string' && field.trim()) facts[key] = field;
   }
-  const isolation = raw.executionIsolation;
-  if (isolation === 'worktree' || isolation === 'none') facts.executionIsolation = isolation;
-  return Object.keys(facts).length ? facts : undefined;
+  const { executionIsolation, effectiveIsolation, requestedIsolation, targetBranch, mainTreeDirty } = raw;
+  const diagnostic = raw.isolationDiagnostic;
+  let isolationDiagnostic: WorkSessionIsolationDiagnostic | undefined;
+  if (diagnostic && typeof diagnostic === 'object' && !Array.isArray(diagnostic)) {
+    const { stage, reasonCode, repoInput, dirtyNotice, candidates } = diagnostic as Record<string, unknown>;
+    if (typeof stage === 'string' && typeof reasonCode === 'string') {
+      isolationDiagnostic = {
+        stage, reasonCode,
+        ...(typeof repoInput === 'string' ? { repoInput } : {}),
+        ...(typeof dirtyNotice === 'boolean' ? { dirtyNotice } : {}),
+        ...(Array.isArray(candidates) ? { candidates: candidates.flatMap(item =>
+          item && typeof item.repoKey === 'string' ? [{ repoKey: item.repoKey }] : []) } : {}),
+      };
+    }
+  }
+  const projected: WorkSessionDeliveryBinding = {
+    ...facts,
+    ...((typeof targetBranch === 'string' && targetBranch.trim()) || (targetBranch === null && typeof requestedIsolation === 'string') ? { targetBranch } : {}),
+    ...(executionIsolation === 'worktree' || executionIsolation === 'none' ? { executionIsolation } : {}),
+    ...(effectiveIsolation === 'worktree' || effectiveIsolation === 'none' ? { effectiveIsolation } : {}),
+    ...(requestedIsolation === 'auto' || requestedIsolation === 'worktree' || requestedIsolation === 'none' ? { requestedIsolation } : {}),
+    ...(typeof mainTreeDirty === 'boolean' || mainTreeDirty === null ? { mainTreeDirty } : {}),
+    ...(isolationDiagnostic ? { isolationDiagnostic } : {}),
+  };
+  return Object.keys(projected).length ? projected : undefined;
 }
 
 export interface WorkSessionConversationMeta extends SessionQueueFacts {

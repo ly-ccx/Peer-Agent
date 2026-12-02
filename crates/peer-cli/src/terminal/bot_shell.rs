@@ -1795,8 +1795,21 @@ impl<'a> BotShellState<'a> {
                                 .collect();
                             format!("\n\n固定结果 (/result N):\n{}", lines.join("\n"))
                         };
+                        let isolation = rep
+                            .delivery_binding
+                            .as_ref()
+                            .map(|binding| {
+                                crate::bots::matter::delivery_binding_lines(
+                                    binding,
+                                    self.prefs.locale.is_zh(),
+                                )
+                                .join("\n")
+                            })
+                            .filter(|details| !details.is_empty())
+                            .map(|details| format!("\n\n{details}"))
+                            .unwrap_or_default();
                         let body = format!(
-                            "状态: {}\n核验结论: {}（独立核验: {}）\n签收: {}\n证据引用 ({}): {}\n\n变更文件 ({}): {}\n\n摘要:\n{}{results_section}",
+                            "状态: {}\n核验结论: {}（独立核验: {}）\n签收: {}\n证据引用 ({}): {}\n\n变更文件 ({}): {}\n\n摘要:\n{}{results_section}{isolation}",
                             rep.summary.status,
                             rep.verdict_outcome,
                             rep.independent_verifier,

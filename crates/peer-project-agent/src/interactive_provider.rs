@@ -1361,6 +1361,8 @@ mod tests {
             supersedes: None,
             objective_id: None,
             isolation: "none".to_owned(),
+            target_repo: None,
+            base_ref: None,
             worker_model_selection: json!({}),
         }
     }

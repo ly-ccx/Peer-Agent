@@ -112,6 +112,8 @@ pub struct MatterRun {
     pub effort: String,
     pub git: String,
     pub output: String,
+    pub isolation_zh: Vec<String>,
+    pub isolation_en: Vec<String>,
     pub plan: Option<String>,
 }
 

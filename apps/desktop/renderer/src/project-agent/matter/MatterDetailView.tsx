@@ -44,7 +44,7 @@ function runStatus(run: MatterRun, isZh: boolean) {
   if (run.hostStatus === 'cancelled') return <MatterBadge status="cancelled" isZh={isZh} />;
   if (run.state === 'waiting') return <MatterBadge status="waiting" isZh={isZh} />;
   if (run.state === 'queued') return <MatterBadge status="pending" isZh={isZh} />;
-  const labels: Record<string, string> = { settled: '已结算', unknown: '结果待核对', stopping: '停止中' };
+  const labels: Record<string, string> = { blocked: '隔离受阻', settled: '已结算', unknown: '结果待核对', stopping: '停止中' };
   return <span className="matter-badge">{isZh ? labels[run.state] ?? run.state : run.state}</span>;
 }
 
@@ -169,7 +169,7 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
           <button className="matter-ghost" type="button" onClick={refresh}>{isZh ? '刷新' : 'Refresh'}</button>
         </div> : null}
         {detail && matter ? <>
-          <MatterAgreement matter={matter} git={matter.delivery?.git ?? detail.runs.find(run => run.git)?.git}
+          <MatterAgreement matter={matter} git={matter.delivery?.git ?? detail.runs.find(run => run.git && !run.liveIsolationLost)?.git}
             isZh={isZh} busy={busy} change={change} reason={reason}
             onChange={setChange} onReason={setReason} onSubmit={() => void changeStatus()} onEvidence={onEvidence} />
           <section className="matter-section">
@@ -186,7 +186,7 @@ export function MatterDetailView({ workspaceId, matterId, read, hidden, workInde
                   <span className="matter-run-head"><strong className="matter-role"><ExecutorIcon size={14} /><span>{matterRunRole(run, session, isZh)}</span></strong>
                     {runStatus(run, isZh)}<span className="matter-chip">{matterRunModel(session, isZh)}</span>
                     <span className="matter-run-enter">{isZh ? '进入现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span></span>
-                  <MatterLineage git={run.git} isZh={isZh} />
+                  <MatterLineage git={run.liveIsolationLost ? null : run.git} isZh={isZh} />
                   <code className="matter-run-meta" title={run.sessionId}>{run.sessionId.slice(0, 8)} · epoch {run.followUpEpoch}</code>
                 </button>
                 {session && canCancelTask(session.status, session.cancelable) ? <TaskCancelButton task={session} i18n={i18n} /> : null}

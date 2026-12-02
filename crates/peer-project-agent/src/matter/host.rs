@@ -70,7 +70,31 @@ impl MatterService {
                 session,
                 origin["followUpEpoch"].as_u64().unwrap_or_default(),
             )?;
-            Ok(run["state"] != "settled")
+            if !matches!(
+                run["state"].as_str(),
+                Some("queued" | "running" | "waiting")
+            ) {
+                return Ok(false);
+            }
+            let mode = run["executionMode"].as_str().unwrap_or_default();
+            if mode == "read_only_research" {
+                return Ok(true);
+            }
+            let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+            let admitted = read.runs(id, 0, 100, true)?.into_iter().all(|other| {
+                if other["state"] == "blocked"
+                    || other["sessionId"] == session && other["followUpEpoch"] == epoch
+                    || other["executionMode"] == "read_only_research" && other["state"] != "unknown"
+                {
+                    return true;
+                }
+                other["executionMode"] != mode
+                    && other["state"] != "unknown"
+                    && other["liveIsolationLost"] != true
+                    && other["git"]["isolation"] == "worktree"
+                    && run["git"]["isolation"] == "worktree"
+            });
+            Ok(admitted)
         })
         .unwrap_or(false)
     }
@@ -275,7 +299,7 @@ impl MatterService {
             };
             if matches!(
                 run["state"].as_str(),
-                Some("queued" | "running" | "waiting")
+                Some("queued" | "running" | "waiting" | "blocked")
             ) && supervisor
                 .control_session(scope, session, "cancel", "Matter cancelled", true)
                 .is_err()

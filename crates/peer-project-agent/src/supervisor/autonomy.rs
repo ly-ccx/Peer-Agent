@@ -235,6 +235,12 @@ impl SessionSupervisor {
             supersedes: Some(old_sid.to_owned()),
             objective_id: origin["objectiveId"].as_str().map(str::to_owned),
             isolation: origin["isolation"].as_str().unwrap_or(isolation).to_owned(),
+            target_repo: old["deliveryBinding"]["repoKey"]
+                .as_str()
+                .map(str::to_owned),
+            base_ref: old["deliveryBinding"]["baseRef"]
+                .as_str()
+                .map(str::to_owned),
             worker_model_selection: origin["modelSelection"]["worker"].clone(),
         };
         let summary = self.spawn_session_impl(req, Some((count, &old)), None, None, None)?;

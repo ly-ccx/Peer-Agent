@@ -437,6 +437,13 @@ fn lifecycle_presentation(
             status_label: "正在停止",
             action_label: "查看 →",
         },
+        "blocked" => ProjectionDecision {
+            action_right: "paused",
+            needs_you_reason: None,
+            next_action: "inspect",
+            status_label: "工作树准入受阻",
+            action_label: "诊断 →",
+        },
         "awaiting_outcome" => ProjectionDecision {
             action_right: "peer_advancing",
             needs_you_reason: None,
@@ -553,7 +560,7 @@ fn decide_follow_up(
     if stop_status {
         return make("none", "stop_confirmed");
     }
-    if status == "waiting_agent" {
+    if matches!(status, "waiting_agent" | "blocked") {
         return make("bot", "technical_block");
     }
     if status == "result_ready" {
@@ -663,6 +670,8 @@ pub fn decide_lifecycle(
         "starting"
     } else if superseded && plan_status != "completed" {
         "superseded"
+    } else if phase == Some("blocked") {
+        "blocked"
     } else if (phase == Some("paused") || runner_status == Some("paused"))
         && plan_status != "completed"
     {
@@ -1687,7 +1696,7 @@ fn obligation_disposition_for_session(
         .map(str::to_owned)
 }
 
-fn session_delivery_binding(plan: &Value) -> Option<Value> {
+pub(crate) fn session_delivery_binding(plan: &Value) -> Option<Value> {
     let binding = &plan["deliveryBinding"];
     let mut facts = Map::new();
     for key in [
@@ -1696,10 +1705,32 @@ fn session_delivery_binding(plan: &Value) -> Option<Value> {
         "taskBranch",
         "worktreePath",
         "targetWorkspacePath",
+        "requestedIsolation",
+        "effectiveIsolation",
+        "repoKey",
+        "repoCommonDir",
+        "repoRoot",
+        "baseRef",
+        "baseSha",
+        "executionRoot",
     ] {
         if opt_str(&binding[key]).is_some() {
             facts.insert(key.to_owned(), binding[key].clone());
         }
+    }
+    for key in ["targetBranch", "mainTreeDirty"] {
+        if let Some(value) = binding.get(key)
+            && (key == "mainTreeDirty" || binding["requestedIsolation"].is_string())
+            && (value.is_null() || value.is_boolean())
+        {
+            facts.insert(key.to_owned(), value.clone());
+        }
+    }
+    if binding["isolationDiagnostic"].is_object() {
+        facts.insert(
+            "isolationDiagnostic".into(),
+            binding["isolationDiagnostic"].clone(),
+        );
     }
     if matches!(
         binding["executionIsolation"].as_str(),
