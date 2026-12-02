@@ -80,7 +80,7 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
     await detail.waitFor({ state: 'hidden' });
     const boardRow = await workPanelSessionEntry(page, task);
     assert.equal(await boardRow.getAttribute('data-status') === 'failed', status === 'failed');
-    assert.equal(await page.locator('.bot-work-panel [data-group="closed"] [data-matter-row]').count(), 0);
+    assert.equal(await boardRow.getAttribute('data-matter-row'), null);
     const row = await taskEntry(page, task, { source: historical ? 'history' : 'active' });
     await row.click();
     await until(() => detail.getAttribute('data-status'), value => value === status);

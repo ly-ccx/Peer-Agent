@@ -30,7 +30,8 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   const otherRow = await workPanelSessionEntry(page, other);
   assert.match(await firstRow.getAttribute('aria-label'), /等待你的选择/);
   assert.match(await otherRow.innerText(), /另一件正在进行的工作/);
-  assert.equal(await page.locator('.bot-work-panel [data-group="doing"] [data-matter-row]').count(), 0);
+  assert.equal(await firstRow.evaluate(row => row.closest('[data-group]').dataset.group), 'needsYou');
+  assert.equal(await otherRow.evaluate(row => row.closest('[data-group]').dataset.group), 'doing');
   await (await taskEntry(page, first, { source: 'active' })).click();
   const workspace = page.locator('.bot-task-workspace');
   const parent = page.locator('.bot-crumb-parent');
@@ -82,7 +83,7 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   assert.doesNotMatch(await historical.innerText(), /等待你的选择|等待跟进|主对话中跟进/);
   await until(() => firstRow.getAttribute('aria-label'), text => text.includes('已取消'));
   assert.match(await otherRow.textContent(), /另一件正在进行的工作/);
-  assert.equal(await page.locator('.bot-work-panel [data-group="closed"] [data-matter-row]').count(), 0);
+  assert.equal(await firstRow.evaluate(row => row.closest('[data-group]').dataset.group), 'closed');
   assert.equal(await historical.locator('.bot-task-cancel button').count(), 0);
   const receipts = JSON.parse(readFileSync(commandFile, 'utf8')).cancelCalls;
   assert.equal(receipts.length, 2, 'failed attempt and one successful retry, no duplicate cancellation');

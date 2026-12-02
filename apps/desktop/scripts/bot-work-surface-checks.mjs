@@ -211,7 +211,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   change([{ ...initial.sessions[0], status: 'accepted' }]);
   await until(() => work.getAttribute('data-status'), value => value === 'accepted');
   assert.match(await work.locator(':scope > summary').textContent(), /已签收/);
-  assert.equal(await page.locator('.bot-work-panel [data-group="closed"] [data-matter-row]').count(), 0);
+  await until(() => compactRows.first().evaluate(row => row.closest('[data-group]').dataset.group), group => group === 'closed');
   assert.equal(await compactRows.count(), 1);
   change([]);
   await until(() => work.getAttribute('data-status'), value => value === 'unavailable');
