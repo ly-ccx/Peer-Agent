@@ -2,6 +2,32 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.50 - 2026-12-02
+
+### 新增、改进与修复
+
+- #439、#447、#448。主对话和任务书线程中的 Bot 按当前授权读写文件、运行命令、检索公网及使用已连接的 Skill/MCP 工具。支持直接执行、后台委派、长操作提示及安全交接，共享本机资源保护。Desktop 将详细审批和默认折叠的 28 px 工具步骤留在对话中。Native TUI 用 `F5` / `Shift+F5` 查看持久步骤，待批本机操作让出前台执行时间。
+- #437、#442。Desktop 与 Native TUI 将任务书和委派任务统一为紧凑单行清单，移除旧会话认领。Desktop 使用 32 px 行高，修正面板按钮关闭态及气泡、计数和悬停样式。短回复随内容收缩，长文、代码块及表格可占满可用宽度。
+- #438。探头猫主题色同步头像背景与聊天气泡，支持搭配或清空 19° 头饰和颈饰，随机组合达 3,584 种。
+- #440、#444。平台托管的写任务默认绑定独立 Git worktree，支持多仓选仓、固定基线和准备失败后重试。约束写入范围并隔离临时与构建目录，支持验证冲突回滚、合回、清理和重启核对。
+- #435、#441、#443、#446。Desktop 缓存最近 Bot 视图与阅读位置并在后台更新，读取失败或访问权限变化时可恢复。Core 增量读取历史并隔离不同类型的阻塞操作，Desktop 复用 Git 观察和模型目录。
+- #432、#433、#449。升级重启时替换旧版常驻 Core。并发追加执行证据时允许工具结果正常落盘，并修复资源账本首次初始化的竞态。
+- #434、#431、#436。委派保留最大思考强度并为 Anthropic 手动思考补齐默认预算。引用 Bot 回复重新执行时正确解析会话。缺失路径以结构化工具结果返回，并正确统计调用和结果。
+- #409、#410。优化紧凑视图的历史入口图标和协同记录展开控件。
+- #445。RC 列车合批，以同一候选完成 macOS、Linux 和 Windows 发版门禁。同步中英 README、双语官网指南和站点更新日志。
+
+### Highlights (English)
+
+- #439, #447, #448. The Bot in the main conversation or a Matter thread can use file, shell, web, Skill and MCP tools within current permissions. Direct work and background delegation share local resource safeguards, with progress updates and safe handoff. Desktop keeps detailed approvals and collapsed 28 px step summaries in the conversation. Native TUI preserves tool steps for `F5` / `Shift+F5` and yields foreground execution while a local approval is pending.
+- #437, #442. Desktop and Native TUI group Matters and delegated tasks in one compact, single-line list and retire legacy session claiming. Desktop uses 32 px rows, fixes the closed panel toggle state and aligns bubbles, count badges and hover backgrounds. Short replies fit their content, and longer replies, code and tables can fill the available width.
+- #438. The peek-in cat’s theme color links the avatar background and chat bubbles. Add or clear 19° headwear and neckwear, or randomize across 3,584 combinations.
+- #440, #444. Managed write tasks default to separate Git worktrees, with explicit repository selection, fixed baselines and retryable setup failures. Peer enforces write boundaries, separates temporary and build directories, and can verify rollback on integration conflicts, clean up safely and reconcile after a restart.
+- #435, #441, #443, #446. Desktop restores recent Bot views and reading positions while refreshing in the background, and recovers from failed reads or changes in access. Core reads history incrementally and schedules separate classes of blocking work. Desktop shares Git watchers and the model catalog.
+- #432, #433, #449. Desktop replaces the previous background Core on upgrade. Tool results settle during concurrent evidence appends, and the resource ledger is initialized safely under concurrent use.
+- #434, #431, #436. Delegation preserves maximum thinking effort and adds the missing Anthropic manual-thinking budget. Quoted rerun requests resolve to the correct session. Missing paths return structured tool results, and call and result counts are corrected.
+- #409, #410. Clarify compact history icons and align the Coordination Log disclosure with Frost.
+- #445. Validate the combined RC train candidate on macOS, Linux and Windows. Update both READMEs, the bilingual website guide and the website changelog.
+
 ## 0.1.0-rc.49 - 2026-12-02
 
 ### 改进与修复
