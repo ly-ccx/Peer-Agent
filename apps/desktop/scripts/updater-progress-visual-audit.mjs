@@ -162,6 +162,7 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
 
   await theme('light');
   await resizer.press('Home');
+  await page.waitForFunction(() => Math.round(document.querySelector('.bot-column')?.getBoundingClientRect().width) === 240);
   await page.locator('.bot-new').focus();
   await page.keyboard.press('Shift+Tab');
   await tooltip.waitFor();

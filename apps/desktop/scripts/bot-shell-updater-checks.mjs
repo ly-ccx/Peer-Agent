@@ -187,6 +187,9 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
         await page.locator('.bot-column-resizer').focus();
         if (width === 292) await page.locator('.bot-column-resizer').dblclick();
         else await page.locator('.bot-column-resizer').press(width === 240 ? 'Home' : 'End');
+        await page.waitForFunction(expected => (
+          Math.round(document.querySelector('.bot-column')?.getBoundingClientRect().width) === expected
+        ), width);
         await emitUpdaterEvent({ type: 'update-available', version: '0.1.0-rc.99' });
         await header.locator('.bot-upgrade svg').waitFor(); await fit();
         if (captureDirectory && locale === 'zh-CN' && theme === 'dark' && width === 240) {
