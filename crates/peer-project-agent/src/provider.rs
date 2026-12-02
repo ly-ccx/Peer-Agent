@@ -13,7 +13,7 @@ use crate::{
     acceptance::verdict_ref_for,
     memory_secret_reason, objective_action_card_id,
     objectives::{CreateObjectiveRequest, ObjectiveBudget, ObjectiveMilestone},
-    quote_scope::{QuoteScope, visible_session},
+    quote_scope::{QuoteScope, diagnostic_id, visible_session},
     reply::{
         ComposeReplyInput, SessionStatusFact, StatusClaim, Surfacing, SurfacingEvent,
         compose_reply, decide_surfacing, normalize_proactivity, resolve_user_anchors,
@@ -1185,7 +1185,7 @@ fn quote_scope_failure(
     supervisor: &SessionSupervisor,
     target_session: Option<&str>,
 ) -> CapFailure {
-    let attempted_session = target_session.filter(|id| {
+    let attempted_session = target_session.and_then(diagnostic_id).filter(|id| {
         supervisor
             .find_plan_by_session(&state.workspace_id, id)
             .is_some_and(|plan| {

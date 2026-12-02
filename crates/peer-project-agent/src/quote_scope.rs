@@ -7,6 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX_SUCCESSOR_DEPTH: usize = 32;
 const MAX_DIAGNOSTIC_IDS: usize = 32;
+// Match ConversationStore's committed message identity contract.
+const MAX_MESSAGE_ID_BYTES: usize = 200;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum QuoteScope {
@@ -70,8 +72,8 @@ impl QuoteScope {
             }
         };
         Some(json!({
-            "quotedMessageIds": quoted.iter().take(MAX_DIAGNOSTIC_IDS).collect::<Vec<_>>(),
-            "allowedSessionIds": allowed.into_iter().flatten().take(MAX_DIAGNOSTIC_IDS).collect::<Vec<_>>(),
+            "quotedMessageIds": quoted.iter().filter_map(|id| diagnostic_id(id)).take(MAX_DIAGNOSTIC_IDS).collect::<Vec<_>>(),
+            "allowedSessionIds": allowed.into_iter().flatten().filter_map(|id| diagnostic_id(id)).take(MAX_DIAGNOSTIC_IDS).collect::<Vec<_>>(),
             "reason": reason,
             "suggestedAction": action,
         }))
@@ -97,8 +99,8 @@ impl QuotedMessages {
         let mut messages = HashMap::new();
         let mut invalid_id = false;
         for id in inputs.iter().filter_map(|input| input.quote_refs.first()) {
-            if let Some(id) = diagnostic_id(id.trim()) {
-                messages.insert(id.to_owned(), None);
+            if (1..=MAX_MESSAGE_ID_BYTES).contains(&id.len()) {
+                messages.insert(id.clone(), None);
             } else {
                 invalid_id = true;
             }
@@ -154,7 +156,7 @@ impl QuotedMessages {
             .iter()
             .filter_map(|plan| {
                 let origin = &plan["delegationOrigin"];
-                let session_id = origin["sessionId"].as_str()?;
+                let session_id = origin["sessionId"].as_str().filter(|id| !id.is_empty())?;
                 visible_session(plan, workspace, conversation, session_id)
                     .then_some((session_id, origin))
             })
@@ -281,7 +283,6 @@ pub(crate) fn visible_session(
     let origin = &plan["delegationOrigin"];
     origin["workspaceId"] == workspace
         && origin["sessionId"] == session_id
-        && diagnostic_id(session_id).is_some()
         && if origin["matterId"].is_string()
             || !origin["matterThreadConversationId"].is_null()
             || !origin["matterBriefRevision"].is_null()
@@ -292,12 +293,12 @@ pub(crate) fn visible_session(
         }
 }
 
-fn diagnostic_id(id: &str) -> Option<&str> {
-    (id.len() <= 128
+pub(crate) fn diagnostic_id(id: &str) -> Option<&str> {
+    (id.len() <= MAX_MESSAGE_ID_BYTES
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'))
         && credential_kind(id).is_none())
     .then_some(id)
 }
