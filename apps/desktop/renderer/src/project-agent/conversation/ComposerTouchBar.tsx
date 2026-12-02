@@ -79,7 +79,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
             aria-expanded={props.trayMode === 'history'}
             onClick={() => props.onToggleTray('history')}
           >
-            <PeerIcon name="history" size={13} />
+            <PeerIcon name="historyLog" size={13} strokeWidth={1.85} />
             <span>{isZh ? '历史任务' : 'History'}</span>
             {props.historyTotal > 0 ? <span className="bot-tb-count">{props.historyTotal}</span> : null}
             <PeerIcon name={props.trayMode === 'history' ? 'chevronDown' : 'chevronUp'} size={12} />

@@ -27,6 +27,7 @@ export type PeerIconName =
   | 'stop'
   | 'settings'
   | 'history'
+  | 'historyLog'
   | 'clock'
   | 'listPanel'
   | 'gitBranch'
@@ -92,6 +93,7 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   listPanel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M8 9h8m-8 5h6" /></>,
   history: <><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2" /></>,
+  historyLog: <path d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10" />,
   search: <><circle cx="10.5" cy="10.5" r="7.5" /><path d="m16 16 5 5" /></>,
   repeat: <><path d="m17 2 4 4-4 4M3 11V8a2 2 0 0 1 2-2h16M7 22l-4-4 4-4m14-1v3a2 2 0 0 1-2 2H3" /></>,
   refresh: <path d="M20 10a8 8 0 1 0-.8 6M20 4v6h-6" />,

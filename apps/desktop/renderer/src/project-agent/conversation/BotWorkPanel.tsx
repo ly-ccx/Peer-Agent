@@ -166,7 +166,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
         </div>
         <div className="matter-actions">
           <button type="button" className="matter-ghost bot-work-panel-history" onClick={() => leave(onOpenHistory)}>
-            <PeerIcon name="history" size={13} />{isZh ? '历史' : 'History'}
+            <PeerIcon name="historyLog" size={13} />{isZh ? '历史' : 'History'}
           </button>
           <button ref={closeButton} type="button" className="matter-ghost matter-icon-button" aria-label={i18n.t('projectAgent.workPanel.close')}
             title={i18n.t('projectAgent.workPanel.close')} onClick={close}><PeerIcon name="close" size={14} /></button>
