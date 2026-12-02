@@ -1,4 +1,5 @@
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
+import { waitForWorkPanelMotion } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,14 +23,15 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
     const model = box(node.querySelector('.bot-model-toolbar'));
     const send = box(node.querySelector('button[type="submit"]'));
     const controls = [attach, model, send];
-    return { height: rect.height, inputHeight: box(textarea).height,
+    const input = box(textarea);
+    return { height: rect.height, inputHeight: input.height, inputWidth: input.width,
       fits: node.scrollWidth <= node.clientWidth && controls.every(b => b.left >= rect.left && b.right <= rect.right && b.bottom <= rect.bottom),
       grouped: attach.right < model.left && model.right <= send.left,
       centered: controls.every(b => Math.abs((b.top + b.bottom) / 2 - (send.top + send.bottom) / 2) < 1),
       radius: parseFloat(style.borderRadius), surface: style.backgroundColor,
       distinctSurface: style.backgroundColor !== getComputedStyle(node.closest('.bot-convo')).backgroundColor,
       scrolls: getComputedStyle(textarea).overflowY === 'auto' && textarea.scrollHeight > textarea.clientHeight,
-      textInset: box(textarea).left - rect.left,
+      textInset: input.left - rect.left,
       bottomInset: rect.bottom - send.bottom,
       toolbarHeight: box(node.querySelector('.bot-composer-bar')).height,
       controlSizes: [...node.querySelectorAll('.bot-composer-bar button')].map(el => ({
@@ -60,12 +62,14 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
       if (width === 760 && appearance === 'light') await composer.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'composer-multiline-760-light.png') });
     }
   }
-  // A width change must reflow an existing draft before the next keystroke.
-  await page.setViewportSize({ width: 1280, height: 860 });
+  // Leave enough width on the wide side with the floating work panel open and
+  // with the fallback font on CI. The same draft must wrap before the next input.
+  await page.setViewportSize({ width: 1600, height: 860 });
+  await waitForWorkPanelMotion(page);
   await input.fill('已有草稿在打开侧栏和改变窗口宽度时也应该自动换行并调整高度。'.repeat(4));
-  const wideHeight = (await measure()).inputHeight;
+  const wideDraft = await measure();
   await page.setViewportSize({ width: 760, height: 860 });
-  await until(measure, layout => layout.inputHeight > wideHeight);
+  const narrowDraft = await until(measure, layout => layout.inputWidth < wideDraft.inputWidth && layout.inputHeight > wideDraft.inputHeight);
   await input.fill('');
   assert.equal(await composer.locator('button[type="submit"]').isDisabled(), true);
   await page.setViewportSize({ width: 1280, height: 860 });
@@ -91,5 +95,6 @@ export async function checkBotComposerLayout({ page, until, report, captureDirec
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   report.composerLayout = { cases, multilineScroll: true, widthReflow: true, attachmentFits: true, keyboard: true,
+    draftReflow: { wide: [wideDraft.inputWidth, wideDraft.inputHeight], narrow: [narrowDraft.inputWidth, narrowDraft.inputHeight] },
     scope: 'Production composer, real draft and attachment admission in an isolated source Electron; no model message or permission change' };
 }
