@@ -403,6 +403,65 @@ impl<'a> BotShellState<'a> {
         self.selected_bot = self.selected_bot.min(self.bots.len().saturating_sub(1));
     }
 
+    fn open_task_report(&mut self, workspace: &str, session_id: &str) {
+        match self.host.supervisor().read_report(workspace, session_id) {
+            Ok(rep) => {
+                let result_refs = task_result_references(&rep.evidence_refs);
+                self.active_task_results = result_refs
+                    .iter()
+                    .map(|r| (session_id.to_owned(), r.clone()))
+                    .collect();
+                let results_section = if result_refs.is_empty() {
+                    String::new()
+                } else {
+                    let lines: Vec<String> = result_refs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| format!("  /result {} -> {r}", i + 1))
+                        .collect();
+                    format!("\n\n固定结果 (/result N):\n{}", lines.join("\n"))
+                };
+                let isolation = rep
+                    .delivery_binding
+                    .as_ref()
+                    .map(|binding| {
+                        crate::bots::matter::delivery_binding_lines(
+                            binding,
+                            self.prefs.locale.is_zh(),
+                        )
+                        .join("\n")
+                    })
+                    .filter(|details| !details.is_empty())
+                    .map(|details| format!("\n\n{details}"))
+                    .unwrap_or_default();
+                let body = format!(
+                    "状态: {}\n核验结论: {}（独立核验: {}）\n签收: {}\n证据引用 ({}): {}\n\n变更文件 ({}): {}\n\n摘要:\n{}{results_section}{isolation}",
+                    rep.summary.status,
+                    rep.verdict_outcome,
+                    rep.independent_verifier,
+                    if rep.summary.accepted {
+                        rep.summary.accepted_by.as_deref().unwrap_or("已签收")
+                    } else {
+                        "未签收"
+                    },
+                    rep.evidence_refs.len(),
+                    rep.evidence_refs.join(", "),
+                    rep.changed_files.len(),
+                    rep.changed_files.join(", "),
+                    rep.worker_output
+                );
+                self.coordination.select(&self.home, workspace, session_id);
+                self.screen = BotScreen::TaskDetail {
+                    title: rep.summary.title,
+                    body,
+                };
+            }
+            Err(err) => {
+                self.notice = Some(format!("无法读取任务详情（{}）。", err.code));
+            }
+        }
+    }
+
     fn refresh_snapshot(&mut self, load_draft: bool) {
         self.last_refresh = Instant::now();
         match &self.screen {
@@ -974,7 +1033,7 @@ impl<'a> BotShellState<'a> {
         }
 
         self.matter_panel
-            .refresh_list(&self.host, &ws_id, &self.tasks, zh);
+            .refresh_list(&self.host, &ws_id, &sessions, &self.cards, zh);
         self.matter_panel.refresh_detail(&self.host, &ws_id);
 
         let mut outputs = Vec::new();
@@ -1778,62 +1837,9 @@ impl<'a> BotShellState<'a> {
                     self.notice = Some(format!("未找到任务 #{num}。"));
                     return None;
                 };
-                match self.host.supervisor().read_report(ws_id, &row.session_id) {
-                    Ok(rep) => {
-                        let result_refs = task_result_references(&rep.evidence_refs);
-                        self.active_task_results = result_refs
-                            .iter()
-                            .map(|r| (row.session_id.clone(), r.clone()))
-                            .collect();
-                        let results_section = if result_refs.is_empty() {
-                            String::new()
-                        } else {
-                            let lines: Vec<String> = result_refs
-                                .iter()
-                                .enumerate()
-                                .map(|(i, r)| format!("  /result {} -> {r}", i + 1))
-                                .collect();
-                            format!("\n\n固定结果 (/result N):\n{}", lines.join("\n"))
-                        };
-                        let isolation = rep
-                            .delivery_binding
-                            .as_ref()
-                            .map(|binding| {
-                                crate::bots::matter::delivery_binding_lines(
-                                    binding,
-                                    self.prefs.locale.is_zh(),
-                                )
-                                .join("\n")
-                            })
-                            .filter(|details| !details.is_empty())
-                            .map(|details| format!("\n\n{details}"))
-                            .unwrap_or_default();
-                        let body = format!(
-                            "状态: {}\n核验结论: {}（独立核验: {}）\n签收: {}\n证据引用 ({}): {}\n\n变更文件 ({}): {}\n\n摘要:\n{}{results_section}{isolation}",
-                            rep.summary.status,
-                            rep.verdict_outcome,
-                            rep.independent_verifier,
-                            if rep.summary.accepted {
-                                rep.summary.accepted_by.as_deref().unwrap_or("已签收")
-                            } else {
-                                "未签收"
-                            },
-                            rep.evidence_refs.len(),
-                            rep.evidence_refs.join(", "),
-                            rep.changed_files.len(),
-                            rep.changed_files.join(", "),
-                            rep.worker_output
-                        );
-                        self.coordination.select(&self.home, ws_id, &row.session_id);
-                        self.screen = BotScreen::TaskDetail {
-                            title: rep.summary.title,
-                            body,
-                        };
-                    }
-                    Err(err) => {
-                        self.notice = Some(format!("无法读取任务详情（{}）。", err.code));
-                    }
-                }
+                let workspace = ws_id.to_owned();
+                let session_id = row.session_id.clone();
+                self.open_task_report(&workspace, &session_id);
                 None
             }
             ProjectCommand::Result(num) => {

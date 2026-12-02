@@ -10,7 +10,7 @@ import { createBotLifecycle, createMemoryStore, createProjectRegistry } from '@p
 import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
 import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 import { writeBotShellHistory } from './seed-bot-shell-home.mjs';
-import { openWorkPanel } from './bot-work-panel-checks.mjs';
+import { openWorkPanel, workPanelSessionEntry } from './bot-work-panel-checks.mjs';
 import { selectBotByName } from './bot-reply-details-checks.mjs';
 import { scenarios, startCoordinationModelFixture } from './adr-143-coordination-model-fixture.mjs';
 
@@ -162,7 +162,7 @@ function logPage(sessionId) {
 }
 
 function sessionRow(session, lane) {
-  const selector = `.bot-work-panel ${lane ? `[data-lane="${lane}"] ` : ''}.bot-work-panel-session[data-session-id="${session.sessionId}"]`;
+  const selector = `.bot-work-panel ${lane ? `[data-group="${lane}"] ` : ''}.bot-work-panel-row[data-session-id=${JSON.stringify(session.sessionId)}]`;
   return page.locator(selector);
 }
 
@@ -177,7 +177,7 @@ async function taskFor(scenario, predicate = () => true) {
 }
 
 async function openTask(session, lane) {
-  await openWorkPanel(page);
+  await workPanelSessionEntry(page, session);
   await sessionRow(session, lane).click();
   await page.locator('.bot-task-workspace').waitFor();
   assert.equal(await page.locator('.bot-main-head').getByRole('heading', { name: session.title, exact: true }).count(), 1);

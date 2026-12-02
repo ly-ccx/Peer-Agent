@@ -1,4 +1,4 @@
-import { closeCompactWorkPanel, legacySessionEntry, openWorkPanel, taskEntry } from './bot-work-panel-checks.mjs';
+import { closeCompactWorkPanel, workPanelSessionEntry, openWorkPanel, taskEntry } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -26,11 +26,12 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
     update({ [key]: [...(current[key] ?? []), sequence] }, false);
   };
   update({ sessions: [first, other], cancelMode: 'fail', cancelCalls: [], cancelHandshake: true, cancelRelease: [], cancelFinalize: [] });
-  const firstLegacy = await legacySessionEntry(page, first);
-  const otherLegacy = await legacySessionEntry(page, other);
-  assert.match(await firstLegacy.innerText(), /等待你的选择/);
-  assert.match(await otherLegacy.innerText(), /另一件正在进行的工作/);
-  assert.equal(await page.locator('.bot-work-panel [data-group="active"] [data-matter-row]').count(), 0);
+  const firstRow = await workPanelSessionEntry(page, first);
+  const otherRow = await workPanelSessionEntry(page, other);
+  assert.match(await firstRow.getAttribute('aria-label'), /等待你的选择/);
+  assert.match(await otherRow.innerText(), /另一件正在进行的工作/);
+  assert.equal(await firstRow.evaluate(row => row.closest('[data-group]').dataset.group), 'needsYou');
+  assert.equal(await otherRow.evaluate(row => row.closest('[data-group]').dataset.group), 'doing');
   await (await taskEntry(page, first, { source: 'active' })).click();
   const workspace = page.locator('.bot-task-workspace');
   const parent = page.locator('.bot-crumb-parent');
@@ -80,9 +81,9 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await until(() => historical.getAttribute('data-status'), value => value === 'cancelled');
   assert.match(await historical.innerText(), /已取消/);
   assert.doesNotMatch(await historical.innerText(), /等待你的选择|等待跟进|主对话中跟进/);
-  await until(() => firstLegacy.textContent(), text => text.includes('已取消'));
-  assert.match(await otherLegacy.textContent(), /另一件正在进行的工作/);
-  assert.equal(await page.locator('.bot-work-panel [data-group="delivered"] [data-matter-row]').count(), 0);
+  await until(() => firstRow.getAttribute('aria-label'), text => text.includes('已取消'));
+  assert.match(await otherRow.textContent(), /另一件正在进行的工作/);
+  assert.equal(await firstRow.evaluate(row => row.closest('[data-group]').dataset.group), 'closed');
   assert.equal(await historical.locator('.bot-task-cancel button').count(), 0);
   const receipts = JSON.parse(readFileSync(commandFile, 'utf8')).cancelCalls;
   assert.equal(receipts.length, 2, 'failed attempt and one successful retry, no duplicate cancellation');
@@ -92,7 +93,7 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   // A successful stop receipt may precede the final host fact/React commit.
   // Keep the production button mounted in stopping state across several frames.
   update({ sessions: [first, other], cancelMode: 'deferred-status' });
-  await until(() => firstLegacy.textContent(), text => text.includes('等待你的选择'));
+  await until(() => firstRow.getAttribute('aria-label'), text => text.includes('等待你的选择'));
   await (await taskEntry(page, first, { source: 'active' })).click();
   await page.locator('.bot-main-head').getByRole('heading', { name: first.title, exact: true }).waitFor();
   await page.setViewportSize({ width: 760, height: 860 });
@@ -126,10 +127,10 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await page.setViewportSize(originalViewport);
   await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, originalTheme);
   update({ ...initial, cancelMode: undefined, cancelCalls: undefined, cancelHandshake: undefined, cancelRelease: undefined, cancelFinalize: undefined });
-  await until(() => otherLegacy.count(), count => count === 0);
+  await until(() => otherRow.count(), count => count === 0);
 
   // A v1 Matter is cancelled from its own agreement. The real Core receipt
-  // moves it to the cancelled group while the unrelated legacy session stays put.
+  // moves it to Closed while the unrelated session stays in place.
   const created = await page.evaluate(workspaceId => window.peerAgent.projectMatter({ method: 'create', workspaceId,
     operationId: crypto.randomUUID(), brief: { title: '核对任务书取消分组', goal: '单独取消这一项', doneMeans: '收到真实取消回执' } }), initial.workspaceId);
   assert.equal(created.ok, true, JSON.stringify(created));
@@ -143,8 +144,8 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await agreement.locator('.matter-badge[data-status="cancelled"]').waitFor();
   await page.locator('.matter-breadcrumb-button').first().click();
   await openWorkPanel(page);
-  await until(() => matterRow.evaluate(node => node.closest('[data-group]').dataset.group), group => group === 'cancelled');
-  assert.equal(await firstLegacy.count(), 1);
+  await until(() => matterRow.evaluate(node => node.closest('[data-group]').dataset.group), group => group === 'closed');
+  assert.equal(await firstRow.count(), 1);
   await closeCompactWorkPanel(page);
   report.taskCancellation = { panelTaskAction: true, keyboard: true, detailAction: true, sharedPending: true,
     failureRetry: true, failureVisible: true, latestReceipt: true, noDuplicate: true, unrelatedPreserved: true, narrowFits: true,

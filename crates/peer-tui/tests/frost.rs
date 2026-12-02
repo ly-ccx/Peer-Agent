@@ -86,12 +86,11 @@ fn render(
             body: "保留并迁移全部旧字段".into(),
         });
     }
-    let row = |id: &str, number, title: &str, status: &str, reason: &str| WorkRow {
+    let row = |id: &str, number, title: &str, status: &str, _reason: &str| WorkRow {
         target: WorkTarget::Matter(id.into()),
         number: Some(number),
         title: title.into(),
         status: status.into(),
-        reason: reason.into(),
         when: "2m".into(),
     };
     let target = WorkTarget::Matter(matter_id.into());
@@ -122,29 +121,22 @@ fn render(
                 count: 2,
             },
             WorkGroup {
-                kind: MatterGroup::Delivered,
-                rows: vec![row("matter-24", 24, "验证配置写入", "delivered", "")],
-                count: 1,
-            },
-            WorkGroup {
-                kind: MatterGroup::Cancelled,
-                rows: vec![],
-                count: 0,
-            },
-            WorkGroup {
-                kind: MatterGroup::Legacy,
-                rows: vec![WorkRow {
-                    target: WorkTarget::Legacy("legacy-failed".into()),
-                    number: None,
-                    title: "旧会话 · 核验失败".into(),
-                    status: "failed".into(),
-                    reason: "只读详情".into(),
-                    when: "2h".into(),
-                }],
-                count: 1,
+                kind: MatterGroup::Closed,
+                rows: vec![
+                    row("matter-24", 24, "验证配置写入", "delivered", ""),
+                    WorkRow {
+                        target: WorkTarget::Session("failed".into()),
+                        number: None,
+                        title: "后台核验失败".into(),
+                        status: "failed".into(),
+                        when: "2h".into(),
+                    },
+                ],
+                count: 2,
             },
         ],
-        expanded: vec![MatterGroup::Legacy],
+        expanded: vec![],
+        collapsed: vec![],
         selected: Some(target),
         focused,
         visible: true,

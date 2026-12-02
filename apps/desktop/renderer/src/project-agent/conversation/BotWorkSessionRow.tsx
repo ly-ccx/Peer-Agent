@@ -1,37 +1,42 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
-import { PeerIcon } from '../../ui/icons';
-import { formatDrawerSessionStatus, isTaskStatusSpinning, type DrawerSession } from '../state/drawerState';
-import { workPanelNeedsUser, workPanelRelativeTime, workPanelRowTone, workPanelSessionTime, type WorkPanelLane } from '../state/botWorkPanelState';
+import { formatDrawerSessionStatus } from '../state/drawerState';
+import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
 
-const icons = { attention: 'info', queued: 'circle', running: 'loader', delivered: 'check', failed: 'close', cancelled: 'minus' } as const;
+const paths: Record<WorkPanelStatus, React.ReactNode> = {
+  attention: <><path d="M8 5.2v3.2" /><circle cx="8" cy="10.8" r=".7" fill="currentColor" stroke="none" /></>,
+  running: <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none" />,
+  waiting: <path d="M8 4.8V8l2 1.4" />,
+  delivered: <path d="m5.6 8.2 1.6 1.6 3.3-3.5" />,
+  failed: <path d="m6 6 4 4m0-4-4 4" />,
+  cancelled: <path d="M5.5 8h5" />,
+};
 
-export function BotWorkSessionRow({ session, question, lane, now, i18n, onOpen }: {
-  readonly session: DrawerSession;
-  readonly question?: string;
-  readonly lane: WorkPanelLane;
-  readonly now: number;
-  readonly i18n: I18nRuntime;
-  readonly onOpen: (sessionId: string) => void;
+export function BotWorkSessionRow({ row, now, selected, unread, i18n, onOpen }: {
+  row: WorkPanelRow;
+  now: number;
+  selected?: boolean;
+  unread?: boolean;
+  i18n: I18nRuntime;
+  onOpen: (row: WorkPanelRow) => void;
 }) {
-  const decisionQuestion = session.coordinationDecision?.question ?? question;
-  const tone = workPanelRowTone(session, lane, decisionQuestion !== undefined);
-  const knownStatus = WORK_SESSION_STATUSES.find(value => value === session.status);
-  const statusLabel = knownStatus ? i18n.t(`projectAgent.chat.sessionState.${knownStatus}`) : i18n.t('projectAgent.chat.work.unavailable');
-  const decisionLabel = lane === 'needsYou' && workPanelNeedsUser(session) ? session.statusLabel : '';
-  const status = formatDrawerSessionStatus(session, i18n,
-    session.status === 'waiting_user' && session.followUp?.owner === 'bot' ? i18n.t('projectAgent.chat.work.waiting')
-      : decisionLabel || statusLabel);
-  const title = session.title && session.title !== session.sessionId ? session.title : i18n.t('projectAgent.chat.work.related');
-  const timestamp = workPanelSessionTime(session);
-  const relativeTime = workPanelRelativeTime(timestamp, now, Boolean(i18n.locale?.startsWith('zh')));
-  const spin = tone === 'running' && isTaskStatusSpinning(session) && session.coordination?.phase !== 'stopping';
-  return <button type="button" className="bot-work-panel-session" data-tone={tone} data-session-id={session.sessionId}
-    aria-label={`${title} · ${status}${relativeTime ? ` · ${relativeTime}` : ''}`}
-    title={[title, status, decisionQuestion].filter(Boolean).join('\n')} onClick={() => onOpen(session.sessionId)}>
-    <PeerIcon name={icons[tone]} size={14} className={spin ? 'motion-spin' : undefined} />
+  const relative = workPanelRelativeTime(row.timestamp, now, Boolean(i18n.locale?.startsWith('zh')));
+  const status = i18n.t(`projectAgent.workPanel.row.${row.status}`);
+  const detail = row.session ? formatDrawerSessionStatus(row.session, i18n, row.session.statusLabel || status) : status;
+  const signal = row.status === 'attention' || !unread ? null
+    : i18n.t(row.status === 'failed' ? 'projectAgent.workPanel.unreadFailure' : 'projectAgent.workPanel.unreadProgress');
+  const title = row.title || status;
+  return <button type="button" className="bot-work-panel-row"
+    data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
+    data-status={row.status} aria-current={selected ? 'true' : undefined}
+    aria-label={[title, detail, signal, relative].filter(Boolean).join(' · ')} title={`${title}\n${detail}`}
+    onClick={() => onOpen(row)}>
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
+    </svg>
     <span className="bot-work-panel-row-title">{title}</span>
-    {tone === 'attention' || tone === 'running' || tone === 'failed' ? <span className="bot-work-panel-row-dot" aria-hidden="true" /> : null}
-    {relativeTime ? <time dateTime={timestamp}>{relativeTime}</time> : null}
+    {row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
+      : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
+    {relative ? <time dateTime={row.timestamp}>{relative}</time> : null}
   </button>;
 }
