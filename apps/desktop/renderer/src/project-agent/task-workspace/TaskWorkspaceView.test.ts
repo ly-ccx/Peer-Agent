@@ -65,10 +65,10 @@ const plan = {
   steps: [{ title: 'Verify', status: 'in_progress' }],
 };
 const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
-function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object) {
+function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object, failure?: { code: string }) {
   const session = readDrawerSession({
-    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: 'running', workingPlan: plan, deliveryBinding,
-    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release' },
+    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: failure ? 'failed' : 'running', workingPlan: plan, deliveryBinding,
+    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release', failure },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
     workspaceId: 'project', workspacePath: '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
@@ -118,4 +118,12 @@ test('stored branch lineage appears in the unified stage and its scope tab', () 
   assert.match(markup, /class="task-branch-lineage-trigger".*PeerAgent\/dev\/0\.1\.0@1bf19de8.*feat\/git-pill.*bot-task-conversation-stage/s);
   assert.match(markup, /<dt>Branching baseline<\/dt>.*title="1bf19de88496bddb5715286d98a8813964db8ff7"/s);
   assert.match(markup, /<dt>Worktree path<\/dt><dd><code title="\/tmp\/worker">\/tmp\/worker<\/code>/);
+});
+
+test('task failures report concurrent state changes and show the details action', () => {
+  const failure = { code: 'BACKGROUND_VERSION_CHANGED' };
+  const en = render(1, undefined, 'en-US', undefined, failure);
+  assert.match(en, /State changed concurrently during execution.*>Details<\/button>/);
+  const zh = render(1, undefined, 'zh-CN', undefined, failure);
+  assert.match(zh, /执行期间状态发生并发变更.*>详情<\/button>/);
 });

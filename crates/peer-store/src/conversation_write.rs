@@ -424,6 +424,7 @@ impl ConversationStore {
             || Ok(()),
         )
         .map(|(commit, _)| commit)
+        .map_err(|error| error.log_version_change("conversation", "append"))
     }
 
     pub(crate) fn commit_classic_message(
@@ -434,6 +435,7 @@ impl ConversationStore {
     ) -> Result<(Value, bool), StoreError> {
         self.commit_inner(id, None, message, at, None, true, || Ok(()))
             .map(|(commit, metadata)| (metadata, commit.already_committed))
+            .map_err(|error| error.log_version_change("conversation", "append"))
     }
 
     #[allow(clippy::too_many_arguments)]
