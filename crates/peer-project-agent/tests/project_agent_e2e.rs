@@ -11315,6 +11315,11 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
     let workspace = entry.workspace_id;
     let parent = profile.agent_conversation_id.unwrap();
     host.ensure_lease(&workspace).unwrap();
+    let cancel = CancellationToken::new();
+    // Start the live worker only after startup recovery has reconciled the queue.
+    host.recover_workspace_barrier(&workspace, &cancel)
+        .await
+        .unwrap();
     let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
     let visible_messages = || {
         host.conversations()
@@ -11407,7 +11412,6 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
     ]);
     let worker_model = mock_model(&worker.endpoint);
     let bot_model = mock_model(&bot.endpoint);
-    let cancel = CancellationToken::new();
     let mut permission = AutoAllowPermission;
     let work = host.run_promoted_session(
         &workspace,
@@ -11429,9 +11433,13 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
             .unwrap();
         let report = host
             .tick_foreground(&workspace, &bot_model, json!({}), &cancel)
-            .await;
+            .await
+            .unwrap();
+        assert_eq!(report.wake_turns_run, 1);
+        let plan = host.supervisor().read_plan(&session.plan_id).unwrap();
+        assert_eq!(plan["delegationOrigin"]["pendingSteerSeq"], 1);
         release_worker.send(()).unwrap();
-        report.unwrap()
+        report
     };
     let (episode, tick) = tokio::join!(work, steer);
     assert_eq!(episode.unwrap().status, "completed");
