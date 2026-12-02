@@ -214,9 +214,12 @@ export async function checkBotTaskDetails({ page, until, report, captureDirector
   const quoteRemove = page.getByRole('button', { name: '取消引用', exact: true });
   if (await quoteRemove.count()) await quoteRemove.click();
   conversationMessages = [note, question]; change('waiting_user');
-  const boardQuestion = await workPanelSessionEntry(page, task);
-  await boardQuestion.focus(); await page.keyboard.press('Enter');
   const answer = page.locator('#bot-msg-rc-task-question .bot-question button').first();
+  // The fixture publishes session and conversation facts independently.
+  await answer.waitFor();
+  const boardQuestion = await workPanelSessionEntry(page, task);
+  await until(() => boardQuestion.getAttribute('data-status'), value => value === 'attention');
+  await boardQuestion.focus(); await page.keyboard.press('Enter');
   await until(() => answer.evaluate(node => document.activeElement === node), Boolean);
   assert.equal(readTurns(), beforeNavigation, 'opening the decision does not submit an answer');
   await open('active');
