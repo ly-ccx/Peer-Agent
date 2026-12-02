@@ -644,6 +644,16 @@ pub async fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<V
                     .emit_conversation_changed(workspace_id, None);
                 return Ok(ok_fail("QUESTION_CLOSED"));
             }
+            if matches!(
+                err.code,
+                "IO_ERROR" | "CORRUPT_INPUT_QUEUE" | "INPUT_QUEUE_LIMIT" | "STORE_LOCK_BUSY"
+            ) {
+                ctx.project_host
+                    .report_input_queue_error(workspace_id, err.code);
+                // A write or fsync error may occur after recording the original
+                // identity. Keep the caller's receipt uncertain and retryable.
+                return Ok(ok_fail("INPUT_QUEUE_UNAVAILABLE"));
+            }
             let code = if matches!(
                 err.code,
                 "RESOURCE_FEEDBACK_RECIPIENT_CHANGED" | "INVALID_RESOURCE_FEEDBACK"

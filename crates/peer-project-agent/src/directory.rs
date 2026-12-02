@@ -1553,7 +1553,7 @@ impl BotDirectory {
             .into_iter()
             .skip(total.saturating_sub(LIMIT))
             .map(|row| {
-                let mut chars = row.text.chars();
+                let mut chars = row.conversation_text().chars();
                 let mut text: String = chars.by_ref().take(PREVIEW_CHARS).collect();
                 if chars.next().is_some() {
                     text.push('…');

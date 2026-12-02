@@ -187,6 +187,7 @@ struct BotShellState<'a> {
     worker_display_rx: watch::Receiver<Display>,
     queued_ticks: VecDeque<String>,
     takeover_pending_since: Option<Instant>,
+    yielded_until: HashMap<String, Instant>,
     last_activity_revision: u64,
     last_refresh: Instant,
     last_maintenance: Instant,
@@ -313,6 +314,7 @@ impl<'a> BotShellState<'a> {
             worker_display_rx,
             queued_ticks: VecDeque::new(),
             takeover_pending_since: None,
+            yielded_until: HashMap::new(),
             last_activity_revision: 0,
             last_refresh: Instant::now(),
             last_maintenance: Instant::now(),
@@ -1288,7 +1290,11 @@ impl<'a> BotShellState<'a> {
     }
 
     fn enqueue_tick(&mut self, workspace: &str) {
-        if !self.queued_ticks.iter().any(|queued| queued == workspace) {
+        let now = Instant::now();
+        self.yielded_until.retain(|_, until| *until > now);
+        if !self.yielded_until.contains_key(workspace)
+            && !self.queued_ticks.iter().any(|queued| queued == workspace)
+        {
             self.queued_ticks.push_back(workspace.to_owned());
         }
     }
@@ -1578,6 +1584,10 @@ impl<'a> BotShellState<'a> {
             }
         }
         let _ = self.host.release_lease(workspace);
+        self.yielded_until.insert(
+            workspace.to_owned(),
+            Instant::now() + Duration::from_millis(peer_store::HOST_LEASE_STALE_MS as u64),
+        );
         if self.active_workers.is_empty() {
             self.approval = None;
         }
@@ -1967,6 +1977,7 @@ impl<'a> BotShellState<'a> {
                 self.composer.accepted();
                 self.clear_persisted_draft();
                 if let Some(ws_id) = self.active_workspace_id.clone() {
+                    self.yielded_until.remove(&ws_id);
                     match self.host.ensure_lease(&ws_id) {
                         Ok(LeaseStatus::Acquired { .. }) => {
                             self.lease_banner = None;
@@ -3355,6 +3366,45 @@ mod tests {
             Some(b.workspace_id.as_str())
         );
         shell.host.close();
+    }
+
+    #[tokio::test]
+    async fn yielding_tui_does_not_reacquire_before_the_requesting_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("data");
+        let workspace = directory.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut prefs = theme_store::load_preferences(&home);
+        let mut shell =
+            BotShellState::open(home.clone(), workspace.clone(), true, &mut prefs).unwrap();
+        let (entry, _) = shell
+            .host
+            .bind_workspace(&workspace, Some("Handoff"))
+            .unwrap();
+        let ws = entry.workspace_id;
+        shell.active_workspace_id = Some(ws.clone());
+        shell.host.ensure_lease(&ws).unwrap();
+        shell
+            .host
+            .submit_user_input(&ws, "waiting", "?", None)
+            .unwrap();
+        let desktop = peer_project_agent::NativeProjectHost::new_for_surface(
+            &home,
+            peer_protocol::HostSurface::Desktop,
+            "test",
+            None,
+        )
+        .unwrap();
+        assert!(desktop.request_takeover(&ws).unwrap());
+        shell.yield_workspace(&ws).await;
+        shell.enqueue_tick(&ws);
+        shell.start_next_tick();
+        assert!(shell.active_tick.is_none());
+        assert!(!shell.host.holds_lease(&ws));
+        assert!(matches!(
+            desktop.ensure_lease(&ws),
+            Ok(peer_project_agent::LeaseStatus::Acquired { .. })
+        ));
     }
 
     #[test]

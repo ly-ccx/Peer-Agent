@@ -66,6 +66,82 @@ pub struct ProjectInput {
     pub history_confirmed: Option<bool>,
 }
 
+impl ProjectInput {
+    pub(crate) fn conversation_text(&self) -> &str {
+        if !has_user_content(&self.text, self.attachments.as_deref())
+            && self
+                .task_refs
+                .iter()
+                .chain(&self.attachment_refs)
+                .any(|reference| !peer_protocol::javascript_trim(reference).is_empty())
+        {
+            // Earlier releases durably accepted reference-only input. Keep its
+            // identity and structured refs in a canonical, deliverable record.
+            "[References]"
+        } else {
+            &self.text
+        }
+    }
+
+    fn conversation_message(&self) -> Result<Value, ProjectError> {
+        let msg_id = input_message_id(&self.input_id)?;
+        let mut msg = json!({
+            "id": msg_id,
+            "role": "user",
+            "kind": "user_input",
+            "inputId": self.input_id,
+            "surface": self.surface,
+            "content": self.conversation_text(),
+            "createdAt": self.created_at,
+        });
+        if !self.anchor_refs.is_empty() {
+            msg["anchorRefs"] = json!(self.anchor_refs);
+        }
+        if !self.quote_refs.is_empty() {
+            msg["quoteRefs"] = json!(self.quote_refs);
+        }
+        if !self.task_refs.is_empty() {
+            msg["taskRefs"] = json!(self.task_refs);
+        }
+        if !self.attachment_refs.is_empty() {
+            msg["attachmentRefs"] = json!(self.attachment_refs);
+        }
+        if let Some(ref atts) = self.attachments
+            && !atts.is_empty()
+        {
+            msg["attachments"] = json!(atts);
+        }
+        if let Some(ref answer_to) = self.answer_to {
+            msg["answerTo"] = json!(answer_to);
+        }
+        if let Some(ref history_ref) = self.history_ref
+            && !history_ref.is_null()
+        {
+            msg["historyRef"] = history_ref.clone();
+        }
+        if let Some(ref history_snapshot_id) = self.history_snapshot_id
+            && !history_snapshot_id.is_empty()
+        {
+            msg["historySnapshotId"] = json!(history_snapshot_id);
+        }
+        if self.history_confirmed == Some(true) {
+            msg["historyConfirmed"] = json!(true);
+        }
+        Ok(msg)
+    }
+
+    fn validate_for_delivery(&self) -> Result<(), ProjectError> {
+        if !has_user_content(self.conversation_text(), self.attachments.as_deref()) {
+            return Err(ProjectError::code("EMPTY_INPUT"));
+        }
+        ConversationStore::validate_project_message(&self.conversation_message()?, &self.created_at)
+            .map_err(|error| match error {
+                peer_store::StoreError::HistoryLimit => ProjectError::code("INPUT_TOO_LARGE"),
+                _ => ProjectError::code("INVALID_QUEUED_INPUT"),
+            })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CursorState {
@@ -151,7 +227,7 @@ pub struct InputQueue {
     runtime_root: PathBuf,
 }
 
-fn has_user_content(text: &str, attachments: Option<&Vec<Value>>) -> bool {
+fn has_user_content(text: &str, attachments: Option<&[Value]>) -> bool {
     !peer_protocol::javascript_trim(text).is_empty() || attachments.is_some_and(|a| !a.is_empty())
 }
 
@@ -325,9 +401,6 @@ impl InputQueue {
                     &request.attachments,
                 )?)
             };
-            if !has_user_content(request.text, normalized_attachments.as_ref()) {
-                return Err(ProjectError::code("EMPTY_INPUT"));
-            }
             if text.len() > MAX_TEXT_BYTES {
                 return Err(ProjectError::code("INPUT_TOO_LARGE"));
             }
@@ -365,6 +438,7 @@ impl InputQueue {
                 history_snapshot_id,
                 history_confirmed,
             };
+            row.validate_for_delivery()?;
             let file = self.queue_file(ws)?;
             let mut line = serde_json::to_string(&row)
                 .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
@@ -375,12 +449,14 @@ impl InputQueue {
                 .append(true)
                 .open(&file)
                 .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-            if handle
+            let bytes = handle
                 .metadata()
                 .map_err(|_| ProjectError::code("IO_ERROR"))?
-                .len()
-                > 0
-            {
+                .len();
+            if bytes.saturating_add(line.len() as u64) > MAX_QUEUE_BYTES {
+                return Err(ProjectError::code("INPUT_QUEUE_LIMIT"));
+            }
+            if bytes > 0 {
                 let mut last = [0];
                 handle
                     .seek(SeekFrom::End(-1))
@@ -480,7 +556,7 @@ impl InputQueue {
         }
         if inputs[delivered..]
             .iter()
-            .any(|item| !has_user_content(&item.text, item.attachments.as_ref()))
+            .any(|item| item.validate_for_delivery().is_err())
         {
             return Err(ProjectError::code("INVALID_QUEUED_INPUT"));
         }
@@ -613,49 +689,7 @@ impl InputQueue {
             let (inputs, mut cursor, start, _) = self.delivery_snapshot(ws)?;
             let mut consumed = Vec::new();
             for item in &inputs[start..] {
-                let msg_id = input_message_id(&item.input_id)?;
-                let mut msg = json!({
-                    "id": msg_id,
-                    "role": "user",
-                    "kind": "user_input",
-                    "inputId": item.input_id,
-                    "surface": item.surface,
-                    "content": item.text,
-                    "createdAt": item.created_at,
-                });
-                if !item.anchor_refs.is_empty() {
-                    msg["anchorRefs"] = json!(item.anchor_refs);
-                }
-                if !item.quote_refs.is_empty() {
-                    msg["quoteRefs"] = json!(item.quote_refs);
-                }
-                if !item.task_refs.is_empty() {
-                    msg["taskRefs"] = json!(item.task_refs);
-                }
-                if !item.attachment_refs.is_empty() {
-                    msg["attachmentRefs"] = json!(item.attachment_refs);
-                }
-                if let Some(ref atts) = item.attachments
-                    && !atts.is_empty()
-                {
-                    msg["attachments"] = json!(atts);
-                }
-                if let Some(ref answer_to) = item.answer_to {
-                    msg["answerTo"] = json!(answer_to);
-                }
-                if let Some(ref history_ref) = item.history_ref
-                    && !history_ref.is_null()
-                {
-                    msg["historyRef"] = history_ref.clone();
-                }
-                if let Some(ref history_snapshot_id) = item.history_snapshot_id
-                    && !history_snapshot_id.is_empty()
-                {
-                    msg["historySnapshotId"] = json!(history_snapshot_id);
-                }
-                if item.history_confirmed == Some(true) {
-                    msg["historyConfirmed"] = json!(true);
-                }
+                let msg = item.conversation_message()?;
                 conversations
                     .append_message_idempotent(&route(item)?, &msg, &item.created_at, None)
                     .map_err(|error| match error.code() {
@@ -1150,7 +1184,7 @@ mod tests {
         let mut poison = next;
         poison.input_id = "poison".into();
         poison.text = "\u{feff}".into();
-        poison.task_refs = vec!["only-task-ref".into()];
+        poison.task_refs = vec![" ".into()];
         writeln!(
             OpenOptions::new().append(true).open(&file).unwrap(),
             "{}",
@@ -1165,7 +1199,7 @@ mod tests {
         );
         let mut rejected = request("ref-only");
         rejected.text = "\u{feff}";
-        rejected.attachment_refs = vec!["only-ref".into()];
+        rejected.attachment_refs = vec![" ".into()];
         assert_eq!(
             queue.submit_input(&rejected).unwrap_err().code,
             "EMPTY_INPUT"
@@ -1186,6 +1220,100 @@ mod tests {
                 code: "INPUT_QUEUE_LIMIT"
             }
         );
+    }
+
+    #[test]
+    fn reference_only_receipts_are_delivered_with_the_original_identity_and_references() {
+        let home = tempdir().unwrap();
+        let ws_dir = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host
+            .bind_workspace(ws_dir.path(), Some("References"))
+            .unwrap();
+        let ws = &workspace.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        let queue = host.inputs();
+        let mut request = SubmitInputRequest {
+            workspace_id: ws,
+            input_id: "legacy-references",
+            surface: "desktop",
+            text: "",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec!["task-1".into()],
+            attachment_refs: vec!["attachment-1".into()],
+            attachments: vec![],
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let queued = queue.submit_input(&request).unwrap();
+        assert!(queued.text.is_empty());
+        request.input_id = "after-references";
+        request.text = "?";
+        request.task_refs.clear();
+        request.attachment_refs.clear();
+        queue.submit_input(&request).unwrap();
+        assert_eq!(
+            queue.pending_probe(ws),
+            PendingProbe::Pending {
+                count: 2,
+                unread: 2
+            }
+        );
+        let consumed = queue
+            .consume(ws, &conversation, host.conversations(), true)
+            .unwrap();
+        assert_eq!(consumed.consumed.len(), 2);
+        let stored = host
+            .conversations()
+            .read_committed_message(&conversation, "input-legacy-references")
+            .unwrap();
+        let row = &stored.history.messages[0];
+        assert_eq!(row["taskRefs"], json!(["task-1"]));
+        assert_eq!(row["attachmentRefs"], json!(["attachment-1"]));
+        assert_eq!(row["content"], "[References]");
+        assert_eq!(
+            queue.read_cursor(ws).unwrap().as_deref(),
+            Some("after-references")
+        );
+    }
+
+    #[test]
+    fn queue_rejects_an_attachment_group_beyond_the_canonical_record_budget() {
+        let home = tempdir().unwrap();
+        let queue = InputQueue::new(home.path());
+        let text = "x".repeat(crate::attachments::MAX_TEXT_ATTACHMENT_BYTES);
+        let attachments = (0..16)
+            .map(|id| {
+                json!({
+                    "kind": "text",
+                    "id": format!("attachment-{id}"),
+                    "name": format!("attachment-{id}.txt"),
+                    "mimeType": "text/plain",
+                    "size": text.len(),
+                    "text": text,
+                })
+            })
+            .collect();
+        let result = queue.submit_input(&SubmitInputRequest {
+            workspace_id: "payload-ws",
+            input_id: "oversize",
+            surface: "desktop",
+            text: "",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec![],
+            attachment_refs: vec![],
+            attachments,
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        });
+        assert_eq!(result.unwrap_err().code, "INPUT_TOO_LARGE");
+        assert_eq!(queue.pending_probe("payload-ws"), PendingProbe::Empty);
     }
 
     #[test]

@@ -432,6 +432,10 @@ impl ProjectHostRuntime {
         self.emit_changed(vec![workspace_id.to_owned()]);
     }
 
+    pub(crate) fn report_input_queue_error(&self, workspace_id: &str, code: &str) {
+        self.block_delivery(workspace_id, InputDeliveryStage::Queue, code);
+    }
+
     fn block_delivery(&self, workspace_id: &str, stage: InputDeliveryStage, code: &str) {
         self.set_delivery_blocker(
             workspace_id,
