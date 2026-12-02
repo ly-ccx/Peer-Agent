@@ -371,7 +371,7 @@
   --ui-focus-offset: 3px;
   --ui-focus-color: var(--azure-seal);
 
-  --ui-font-dense-label: 0.625rem;
+  --ui-font-dense-label: 10px;
   --ui-font-caption-small: 0.65625rem;
   --ui-font-caption: 0.6875rem;
   --ui-font-caption-emphasis: 0.71875rem;

@@ -156,6 +156,9 @@
 }
 
 .bot-version-subtitle.is-downloading {
+  /* Transfer labels can use half the gap before the update button on wider system fonts. */
+  width: calc(100% + var(--space-1));
+  max-width: none;
   color: var(--graphite-soft);
   letter-spacing: -0.02em;
   white-space: nowrap;
