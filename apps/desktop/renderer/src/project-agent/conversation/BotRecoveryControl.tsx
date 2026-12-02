@@ -148,9 +148,10 @@ export function BotRecoveryControl({ workspaceId, status, settled, i18n, onRetry
   </section>;
 }
 
-export function BotInputDeliveryControl({ workspaceId, matterId, blocker, i18n, reload, openSettings }: {
+export function BotInputDeliveryControl({ workspaceId, matterId, blocker, actionsReady = true, i18n, reload, openSettings }: {
   readonly workspaceId: string;
   readonly matterId?: string;
+  readonly actionsReady?: boolean;
   readonly blocker: BotInputDeliveryBlocker | null;
   readonly i18n: I18nRuntime;
   readonly reload: () => void;
@@ -186,7 +187,7 @@ export function BotInputDeliveryControl({ workspaceId, matterId, blocker, i18n, 
     finally { setBusy(false); }
   };
   if (!dismissal.present) return null;
-  const disabled = busy || recovery.busy;
+  const disabled = !actionsReady || busy || recovery.busy;
   return <section ref={dismissal.ref} className="bot-recovery-control" aria-label={i18n.t('recovery.title')} data-tone="blocked"
     inert={!blocker || undefined} aria-hidden={!blocker || undefined} onClickCapture={dismissal.captureFocus}>
     <div className="bot-recovery-head">

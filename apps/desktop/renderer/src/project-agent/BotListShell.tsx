@@ -826,7 +826,7 @@ export function BotListShell({
             )}
           </div>
         ) : opened ? (
-          <div className={warmThread ? 'bot-main-thread' : 'bot-main-thread motion-enter-fade'} key={switchKey}>
+          <div className={warmThread ? 'bot-main-thread' : 'bot-main-thread motion-enter-fade'} key={warmThread ? 'warm' : switchKey}>
             <header className={`bot-main-head${matterTarget ? ' is-matter' : activeTaskSessionId ? ' is-task' : ''}`}>
               {sidebarExpandButton}
               {matterTarget ? <MatterBreadcrumb key={matterTarget.matterId} workspaceId={opened.workspaceId}
@@ -934,7 +934,7 @@ export function BotListShell({
               )}
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
             </header>
-            <BotDocumentPreview key={opened.workspaceId} workspaceId={opened.workspaceId} i18n={i18n}>
+            <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
               <div className="bot-main-stage-convo">
                 <BotConversation
                   workIndex={work.index}

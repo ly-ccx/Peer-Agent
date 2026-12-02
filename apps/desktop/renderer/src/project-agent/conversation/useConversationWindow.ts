@@ -18,6 +18,12 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean;
     rememberReading?: (anchorId?: string) => void; canRememberReading?: () => boolean; onFollowLatest?: () => void; locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean> }) {
   const initial = useRef(conversationReadingMemory.read(options.identity));
+  const firstFrame = useRef(Boolean(initial.current?.viewportHeight));
+  useEffect(() => {
+    if (!firstFrame.current) return;
+    const frame = window.requestAnimationFrame(() => { firstFrame.current = false; });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
   const scrollerRef = useRef<HTMLDivElement>(null), originRef = useRef<HTMLDivElement>(null), tailRef = useRef<HTMLDivElement>(null);
   const heights = useRef(new Map(initial.current?.heights)), tailHeight = useRef(0);
   const pinned = useRef(!highlightedId && (initial.current?.following ?? true));
@@ -51,7 +57,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
   // A saved viewport already has measured visible rows. A small overscan
   // preserves those pixels while limiting the mounted work on a return visit.
   const view = conversationViewport(offsets, Math.max(0, viewportTop), height,
-    initial.current?.viewportHeight ? { overscan: 2, minRows: 8, virtualizeAfter: 16 } : undefined);
+    firstFrame.current ? { overscan: 1, minRows: 6, virtualizeAfter: 12 } : undefined);
   const updateTop = (value: number) => {
     lastTop.current = value;
     setTop(current => Math.abs(current - value) < 0.5 ? current : value);

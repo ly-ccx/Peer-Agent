@@ -387,6 +387,7 @@ export function useBotConversation(workspaceId: string, viewing = true) {
   return {
     status,
     actionsReady: cardsVerified && verified,
+    deliveryVerified: verified,
     readingIdentity,
     rememberReading: (anchorId?: string) => saveWindowRef.current(anchorId),
     canRememberReading: () => slot?.generation() === generation,

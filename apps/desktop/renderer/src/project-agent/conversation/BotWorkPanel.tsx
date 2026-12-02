@@ -80,6 +80,18 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
     if (anchor.focus && document.activeElement === document.body) target.focus({ preventScroll: true });
   }, [matters.value]);
   const panel = useRef<HTMLElement>(null);
+  const warmEntry = useRef(Boolean(switchSlot?.read('matter')?.value));
+  useLayoutEffect(() => {
+    if (!warmEntry.current) return;
+    let settled: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      settled = requestAnimationFrame(() => {
+        warmEntry.current = false;
+        panel.current?.removeAttribute('data-warm-entry');
+      });
+    });
+    return () => { cancelAnimationFrame(frame); if (settled !== undefined) cancelAnimationFrame(settled); };
+  }, []);
   const scrim = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -162,7 +174,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
       else { explicitFocus.current = true; setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true })); }
     }}><PeerIcon name="listPanel" size={14} />{needsYou ? <span className="bot-work-panel-notice" aria-hidden="true" /> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
-      data-motion-open={open} data-work-panel-wide={wide} hidden={!open && !paintedMode}
+      data-motion-open={open} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }
