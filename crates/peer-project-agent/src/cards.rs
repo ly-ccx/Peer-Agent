@@ -356,6 +356,51 @@ fn build_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
     }
 }
 
+/// Project a reviewed approval for its direct reply surface. Workspace cards
+/// use a separate source list and never receive these rows.
+pub fn project_direct_tool_approval_card(approval: &Value, review: &str) -> Option<Value> {
+    let state = approval["state"].as_str()?;
+    let closed = is_closed_approval(state);
+    if !ApprovalStore::is_project_turn(approval) || state != "open" && !closed {
+        return None;
+    }
+    let id = approval["approvalId"].as_str()?;
+    let mut actions = approval_actions(id, "open", "");
+    actions.retain(|action| action["id"] != "allow_task");
+    actions.push(json!({
+        "id": "cancel",
+        "channel": "project-agent:decide-approval",
+        "payload": {"approvalId":id,"decision":"cancel","duration":"denied"}
+    }));
+    if closed {
+        actions.clear();
+    }
+    let mut refs = approval_refs(approval, id);
+    refs.insert("turnId".into(), approval["turnId"].clone());
+    refs.insert("toolCallId".into(), approval["toolCallId"].clone());
+    let mut cards = finish_projected_cards(
+        vec![DraftCard::basic(
+            card_id_of("approval", id),
+            "approval",
+            approval_content(approval),
+            closed,
+            if closed {
+                state.to_owned()
+            } else {
+                String::new()
+            },
+            actions,
+            refs,
+        )],
+        &[],
+    );
+    let mut card = cards.pop()?;
+    if !closed {
+        card["approvalReview"] = json!(review);
+    }
+    Some(card)
+}
+
 fn build_plan_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
     for &approval in approvals {
         if !is_plan_approval(approval) {
@@ -787,7 +832,10 @@ pub fn project_workspace_cards(
     let approvals = ApprovalStore::new(data_home)
         .list(Some(workspace_id), None)
         .unwrap_or_default();
-    let approval_refs: Vec<&Value> = approvals.iter().collect();
+    let approval_refs: Vec<&Value> = approvals
+        .iter()
+        .filter(|row| !ApprovalStore::is_project_turn(row))
+        .collect();
 
     let supervisor = SessionSupervisor::new(data_home, None);
     let summaries = supervisor.projected_delegated_summaries();

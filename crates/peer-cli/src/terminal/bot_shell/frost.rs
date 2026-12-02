@@ -62,9 +62,8 @@ impl BotShellState<'_> {
 
     pub(super) fn release_idle_workspace(&self, workspace: &str) {
         let active = self
-            .active_tick
-            .as_ref()
-            .is_some_and(|tick| tick.workspace_id == workspace)
+            .foreground_ticks()
+            .any(|tick| tick.workspace_id == workspace)
             || self
                 .active_workers
                 .values()

@@ -18,6 +18,7 @@ import { BotWorkPanel } from './BotWorkPanel';
 import { BotConversationComposer, type CiteTaskRequest } from './BotConversationComposer';
 import type { SidebarTaskEntry, MatterTarget } from '../state/botNavigationState';
 import { BotMessageList } from './BotMessageList';
+import { DirectToolApprovalCards } from './DirectToolApprovalCards';
 import { ObligationGrantList } from './ObligationGrantCard';
 import { useObligationGrants } from '../state/useObligationGrants';
 import { BotInputDeliveryControl, BotRecoveryControl } from './BotRecoveryControl';
@@ -261,6 +262,8 @@ export function BotConversation({
           }}
         />
       )}
+      {viewing && !taskWorkspace && !matterPane && profile.agentConversationId ? <DirectToolApprovalCards
+        workspaceId={workspaceId} conversationId={profile.agentConversationId} i18n={i18n} /> : null}
       {conversation.stopError ? <p className="bot-thread-error" role="alert">{i18n.t('projectAgent.chat.stopFailed')}</p> : null}
       <ObligationGrantList grants={obligations.grants} error={obligations.error} writer={obligations.writer} submittingId={obligations.submittingId}
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />

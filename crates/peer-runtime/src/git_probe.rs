@@ -276,7 +276,7 @@ impl GitStatusProbe {
             Some(true)
         };
         Ok(
-            json!({"clean":clean,"changed":changed,"untracked":untracked,"consistent":consistent,"paths":paths}),
+            json!({"head":after["head"],"branch":after["branch"],"clean":clean,"changed":changed,"untracked":untracked,"consistent":consistent,"paths":paths}),
         )
     }
 }

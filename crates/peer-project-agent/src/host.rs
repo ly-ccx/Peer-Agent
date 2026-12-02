@@ -146,6 +146,20 @@ struct WakeAdmission<'a> {
     workspace_id: &'a str,
 }
 
+struct ConversationAdmission<'a> {
+    active: &'a Mutex<HashMap<String, String>>,
+    conversation: &'a str,
+}
+
+impl Drop for ConversationAdmission<'_> {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.conversation);
+    }
+}
+
 impl Drop for WakeAdmission<'_> {
     fn drop(&mut self) {
         if let Ok(mut active) = self.active.lock() {
@@ -212,6 +226,7 @@ pub struct NativeProjectHost {
     failure_holds: Mutex<HashMap<String, FailureHold>>,
     active_wake_trials: Mutex<HashSet<String>>,
     active_wakes: Mutex<HashMap<String, ActiveWakeEntry>>,
+    active_conversations: Mutex<HashMap<String, String>>,
     directory: BotDirectory,
     conversations: ConversationStore,
     digests: DigestQueue,
@@ -284,6 +299,7 @@ impl NativeProjectHost {
             failure_holds: Mutex::new(HashMap::new()),
             active_wake_trials: Mutex::new(HashSet::new()),
             active_wakes: Mutex::new(HashMap::new()),
+            active_conversations: Mutex::new(HashMap::new()),
             host_identity,
             data_home: home,
         })
@@ -517,6 +533,42 @@ impl NativeProjectHost {
         self.coordination.holds_generation(workspace_id, epoch)
     }
 
+    fn conversation_busy(&self, conversation: &str) -> bool {
+        self.active_conversations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(conversation)
+    }
+
+    fn workspace_busy(&self, workspace: &str) -> bool {
+        self.active_conversations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|owner| owner == workspace)
+    }
+
+    fn admit_conversation<'a>(
+        &'a self,
+        workspace: &str,
+        conversation: &'a str,
+    ) -> Option<ConversationAdmission<'a>> {
+        let mut active = self
+            .active_conversations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            active.entry(conversation.to_owned())
+        else {
+            return None;
+        };
+        entry.insert(workspace.to_owned());
+        Some(ConversationAdmission {
+            active: &self.active_conversations,
+            conversation,
+        })
+    }
+
     pub fn has_pending_work(&self, workspace_id: &str) -> bool {
         self.has_runnable_input(workspace_id).unwrap_or(true)
             || self
@@ -747,7 +799,9 @@ impl NativeProjectHost {
 
         if self.takeover_requested(workspace_id) {
             report.held_lease = false;
-            let _ = self.release_lease(workspace_id);
+            if !self.workspace_busy(workspace_id) {
+                let _ = self.release_lease(workspace_id);
+            }
             return Ok(Some((conv_id, ws_path, report, true)));
         }
 
@@ -766,10 +820,12 @@ impl NativeProjectHost {
                 .collect();
             let mut settled = Vec::new();
             for thread in threads {
-                if self.is_wake_held(
-                    &Self::thread_hold_key(workspace_id, &conv_id, thread),
-                    parse_iso_ms(&now_iso()).unwrap_or(0),
-                ) {
+                if self.conversation_busy(thread)
+                    || self.is_wake_held(
+                        &Self::thread_hold_key(workspace_id, &conv_id, thread),
+                        parse_iso_ms(&now_iso()).unwrap_or(0),
+                    )
+                {
                     continue;
                 }
                 let inputs: Vec<_> = pending
@@ -797,7 +853,17 @@ impl NativeProjectHost {
             let input_conversation = input.thread_target.conversation(&conv_id);
             let hold_key = Self::thread_hold_key(workspace_id, &conv_id, input_conversation);
             if blocked_threads.contains(input_conversation)
+                || self.conversation_busy(input_conversation)
                 || self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0))
+            {
+                continue;
+            }
+            if idx > 0
+                && !self
+                    .inputs
+                    .pending_execution(workspace_id)?
+                    .iter()
+                    .any(|row| row.input_id == input.input_id)
             {
                 continue;
             }
@@ -828,6 +894,10 @@ impl NativeProjectHost {
             if !self.holds_lease_generation(workspace_id, &epoch) {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
             }
+            let Some(_conversation) = self.admit_conversation(workspace_id, input_conversation)
+            else {
+                continue;
+            };
             let timed_trial = self.begin_timed_failure_trial(&hold_key);
             let outcome = Box::pin(self.runner.run_turn_with_verifier(
                 &RunTurnOptions {
@@ -914,6 +984,7 @@ impl NativeProjectHost {
             }
             let ends_slice = matches!(outcome.end, TurnEndKind::Yielded | TurnEndKind::UserStopped);
             report.last_turn = Some(outcome);
+            drop(_conversation);
             if ends_slice || cancel.is_cancelled() {
                 return Ok(Some((conv_id, ws_path, report, true)));
             }
@@ -924,8 +995,20 @@ impl NativeProjectHost {
 
         if self.takeover_requested(workspace_id) {
             report.held_lease = false;
-            let _ = self.release_lease(workspace_id);
+            if !self.workspace_busy(workspace_id) {
+                let _ = self.release_lease(workspace_id);
+            }
             return Ok(Some((conv_id, ws_path, report, true)));
+        }
+
+        if report.last_turn.as_ref().is_some_and(|turn| {
+            !matches!(
+                turn.end,
+                crate::runner::TurnEndKind::Failed { .. } | crate::runner::TurnEndKind::CircuitOpen
+            )
+        }) && self.has_runnable_input(workspace_id)?
+        {
+            report.continue_user_inputs = true;
         }
 
         Ok(Some((conv_id, ws_path, report, false)))
@@ -1322,7 +1405,9 @@ impl NativeProjectHost {
         self.inputs.has_runnable(workspace_id, |input| {
             parent.as_deref().is_some_and(|parent| {
                 let target = input.thread_target.conversation(parent);
-                !self.is_wake_held(&Self::thread_hold_key(workspace_id, parent, target), now_ms)
+                !self.conversation_busy(target)
+                    && !self
+                        .is_wake_held(&Self::thread_hold_key(workspace_id, parent, target), now_ms)
             })
         })
     }
@@ -1402,7 +1487,7 @@ impl NativeProjectHost {
             .retain(|event| matter_target(event).is_none());
         let filtered_matter_hints = root_batch.events.len() < original_events;
         let mut target = conv_id.to_owned();
-        let main_held = self.is_wake_held(workspace_id, now_ms);
+        let main_held = self.conversation_busy(conv_id) || self.is_wake_held(workspace_id, now_ms);
         let main_work = pending
             .iter()
             .any(|event| event["targetConversationId"] == conv_id)
@@ -1414,6 +1499,7 @@ impl NativeProjectHost {
                 .filter_map(|event| event["targetConversationId"].as_str())
                 .find(|target| {
                     *target != conv_id
+                        && !self.conversation_busy(target)
                         && !self.is_wake_held(
                             &Self::thread_hold_key(workspace_id, conv_id, target),
                             now_ms,
@@ -1432,6 +1518,9 @@ impl NativeProjectHost {
             self.ensure_matter_thread(workspace_id, &target)?;
         }
         let conv_id = target.as_str();
+        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id) else {
+            return Ok(None);
+        };
         let mut coordination_events: Vec<_> = pending
             .into_iter()
             .filter(|event| event["targetConversationId"] == conv_id)
@@ -2520,11 +2609,15 @@ impl NativeProjectHost {
                                 let _ = self.coordination.ensure_snapshot(workspace_id)?;
                             }
                             "inputs" => {
-                                if let Some(conv_id) = conv_id_opt
-                                    .as_deref()
-                                    .filter(|_| self.inputs.has_pending(workspace_id))
-                                {
+                                if let Some(conv_id) = conv_id_opt.as_deref() {
                                     let pending = self.inputs.pending_execution(workspace_id)?;
+                                    self.recover_direct_journals(
+                                        workspace_id,
+                                        conv_id,
+                                        &pending,
+                                        cancel,
+                                    )
+                                    .await?;
                                     // A standalone stopped input settles even when no
                                     // model can load. The foreground phase reconciles a
                                     // backlog and grants its next input a fresh trial.
@@ -2613,6 +2706,63 @@ impl NativeProjectHost {
                 },
             )
             .await
+    }
+
+    async fn recover_direct_journals(
+        &self,
+        workspace: &str,
+        parent: &str,
+        inputs: &[ProjectInput],
+        cancel: &CancellationToken,
+    ) -> Result<(), ProjectError> {
+        let targets: HashSet<_> = std::iter::once(parent)
+            .chain(
+                inputs
+                    .iter()
+                    .map(|input| input.thread_target.conversation(parent)),
+            )
+            .collect();
+        let Some(epoch) = self.lease_epoch(workspace) else {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        };
+        let access = crate::verifier::delegated_access(&self.data_home, workspace)?;
+        let runtime = peer_runtime::conversation_host::NativeConversationRuntime::new(
+            &self.data_home,
+            access,
+        );
+        for conversation in targets {
+            if cancel.is_cancelled() || !self.holds_lease_generation(workspace, &epoch) {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            if self.conversation_busy(conversation)
+                || !self
+                    .conversations
+                    .read_conversation_execution(conversation)?
+                    .is_some_and(|run| {
+                        run.owner.host_id != epoch
+                            && !run.permits_new_run()
+                            && run.attribution["workspaceId"] == workspace
+                            && matches!(
+                                run.attribution["role"].as_str(),
+                                Some("project_agent" | "matter_thread")
+                            )
+                    })
+            {
+                continue;
+            }
+            // A still-live owner or unresolved effect fences its original thread;
+            // other threads can use the workspace lease without replaying it.
+            match runtime.recover(conversation, cancel).await {
+                Ok(_)
+                | Err(peer_runtime::capability::CapabilityError(
+                    "native_execution_owner_live"
+                    | "native_execution_owner_unknown"
+                    | "native_execution_stop_unproven",
+                )) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     pub fn pending_obligation_grants(&self, workspace_id: &str) -> Vec<Value> {

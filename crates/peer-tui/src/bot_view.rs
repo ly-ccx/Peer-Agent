@@ -4081,6 +4081,7 @@ mod tests {
             location: "/Users/yinliang/Documents/Develop/peer-dev/Peer-Agent".into(),
             reason: "Outside workspace file read requires approval.".into(),
             risk: "l1_local_read".into(),
+            once_only: false,
             arguments: "{\"operation\":\"snapshot\",\"limit\":30}".into(),
         };
 

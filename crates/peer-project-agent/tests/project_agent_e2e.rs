@@ -1,3 +1,6 @@
+#[path = "project_agent_e2e/adr145.rs"]
+mod adr145;
+
 #[path = "project_agent_e2e/quoted_scope.rs"]
 mod quoted_scope;
 
@@ -138,13 +141,13 @@ async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_lo
     let anchor_for_spawn = anchor_msg_id.clone();
     let anchor_for_reply = anchor_msg_id.clone();
     let server = start_mock_server(vec![
-        // 1. Main Bot user turn round 1: verify read-only projection & delegate via spawn_session
+        // 1. Main Bot checks its role ceiling and delegates through spawn_session
         Box::new(move |req| {
             let tools = tool_names_from_request(req);
             assert!(tools.iter().any(|t| t == "spawn_session"));
             assert!(tools.iter().any(|t| t == "post_reply"));
             assert!(tools.iter().any(|t| t == "read_file"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -2836,7 +2839,7 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
         Box::new(|req| {
             let initial_tools = tool_names_from_request(req);
             assert!(initial_tools.iter().any(|t| t == "activate_skill_pack"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !initial_tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -2864,7 +2867,7 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
                     "expected projected tool {required}"
                 );
             }
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -6382,6 +6385,8 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         LeaseStatus::Acquired { .. }
     ));
 
+    host.runner()
+        .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
     let cancel = CancellationToken::new();
     let input_id = "in-git-query-1";
     let anchor = input_message_id(input_id).unwrap();
@@ -6427,10 +6432,14 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         .await
         .unwrap();
     assert_eq!(report.bot_turns_run, 1);
-    assert!(matches!(
-        report.last_turn.as_ref().map(|t| &t.end),
-        Some(TurnEndKind::ReplyCommitted { .. })
-    ));
+    assert!(
+        matches!(
+            report.last_turn.as_ref().map(|t| &t.end),
+            Some(TurnEndKind::ReplyCommitted { .. })
+        ),
+        "{:?}",
+        report.last_turn
+    );
 
     host.close();
 }
@@ -6469,7 +6478,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             let tools = tool_names_from_request(req);
             assert_eq!(
                 tools.len(),
-                20,
+                26,
                 "unexpected progressive core tools: {tools:?}"
             );
             for name in [
@@ -6489,7 +6498,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(!tools.iter().any(|t| t == "memory_remember"));
             assert!(!tools.iter().any(|t| t == "memory_write"));
             assert!(!tools.iter().any(|t| t == "create_objective"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -6527,7 +6536,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 !tools.iter().any(|t| t == "memory_write"),
                 "duplicate legacy memory_write stays hidden in Progressive mode"
             );
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            for forbidden in ["update_plan", "request_parent_input", "notify_parent"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "project_agent must never project {forbidden}"
@@ -9483,15 +9492,15 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
     host.ensure_lease(&ws_id).unwrap();
     let cancel = CancellationToken::new();
 
-    // 1. User requests read-only web research. Main Bot must NOT have `web_fetch`
-    //    or `web_search`, and spawns a `readOnly: true, capabilityPreset: "web_research"` worker.
+    // 1. The Bot can use the same web tools and delegates this research task
+    //    with the read-only web research preset.
     let spawn_bot = start_mock_server(vec![
         Box::new(|req| {
             let tools = tool_names_from_request(req);
             assert!(
-                !tools.contains(&"web_fetch".to_string())
-                    && !tools.contains(&"web_search".to_string()),
-                "main bot must remain offline: {tools:?}"
+                tools.contains(&"web_fetch".to_string())
+                    && tools.contains(&"web_search".to_string()),
+                "missing direct web tools: {tools:?}"
             );
             sse_tool_call(
                 "spawn-web",
@@ -12326,19 +12335,35 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     host.ensure_lease(&workspace).unwrap();
     let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
     let at = peer_project_agent::now_iso();
-    let thread = host
-        .conversations()
-        .create(
-            &peer_store::NewConversation {
+    let matter = peer_project_agent::matter::MatterService::new(home.path())
+        .create_user(
+            &workspace,
+            "adr143-matter-test",
+            serde_json::from_value(json!({
+                "title":"Worker question",
+                "goal":"Resolve the path for this Matter",
+                "doneMeans":"The Worker receives an answer",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let thread = matter.receipt["matterId"].as_str().unwrap();
+    host.conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(thread),
                 title: "Matter thread",
-                workspace_path: ws.path().to_str(),
-                mode: "chat",
+                workspace_id: &workspace,
+                workspace_path: None,
+                role: "matter_thread",
+                parent_conversation_id: Some(&parent),
+                mode: "project_agent",
                 created_at: &at,
             },
             None,
+            None,
         )
         .unwrap();
-    let thread = thread["id"].as_str().unwrap();
     host.conversations()
         .append_message_idempotent(
             thread,
@@ -12351,7 +12376,7 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
         )
         .unwrap();
     let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
-    plan["delegationOrigin"]["matterId"] = json!("matter-example");
+    plan["delegationOrigin"]["matterId"] = json!(thread);
     plan["delegationOrigin"]["matterThreadConversationId"] = json!(thread);
     host.supervisor().save_plan_json(&plan).unwrap();
     host.supervisor().promote_queued(&workspace, true).unwrap();
@@ -12385,13 +12410,13 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
             workspace_id: workspace.clone(),
             session_id: None,
             follow_up_epoch: None,
-            matter_id: Some("matter-example".into()),
+            matter_id: Some(thread.into()),
             before_cursor: None,
             limit: None,
         },
     )
     .unwrap();
-    assert_eq!(page.items[0].matter_id.as_deref(), Some("matter-example"));
+    assert_eq!(page.items[0].matter_id.as_deref(), Some(thread));
     let target = session.session_id.clone();
     let bot = start_mock_server(vec![
         Box::new(|req| {

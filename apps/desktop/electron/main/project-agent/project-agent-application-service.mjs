@@ -23,6 +23,7 @@ import {
   collectConversationSearchDocuments,
   createConversationSearchIndex,
   createImageReadAuthority,
+  isDirectTurnApproval,
   createProjectInputDraftStore,
   resolvePermissionPrincipal,
   projectClassicGoals,
@@ -1186,7 +1187,8 @@ export function createProjectAgentApplicationService({
     if (classicCoreBridge?.isAvailable?.()) {
       return classicCoreBridge.projectBotListApprovals(payload || {});
     }
-    return { ok: true, approvals: approvals.list(payload) };
+    if (payload.directTurn === true) return { ok: false, code: 'HOST_OFFLINE' };
+    return { ok: true, approvals: approvals.list(payload).filter(row => !isDirectTurnApproval(row)) };
   }
 
   async function decideApproval(payload = {}) {
@@ -1200,6 +1202,7 @@ export function createProjectAgentApplicationService({
     if (!decision) return { ok: false, code: 'INVALID_INPUT' };
     const listed = approvals.list({ workspaceId: payload.workspaceId });
     let current = listed.find((item) => item.approvalId === payload.approvalId);
+    if (isDirectTurnApproval(current)) return { ok: false, code: 'HOST_OFFLINE' };
     const expireDeadline = record => {
       const at = Date.parse(typeof now === 'function' ? now() : now);
       if (!record || !['open', 'stale'].includes(record.state) || !record.deadlineAt || Date.parse(record.deadlineAt) > (Number.isFinite(at) ? at : Date.now())) return record;

@@ -62,7 +62,7 @@ pub use goal_facts::GoalFactProjector;
 mod execution_identity;
 pub use evidence_refs::{
     EvidenceRefError, collect_tool_evidence_refs, collect_tool_result_evidence_refs,
-    javascript_trim,
+    javascript_trim, retired_tool_dispatch,
 };
 pub use execution_identity::{
     ExecutionResourceOwner, ExecutionResourceScope, SessionExecutionIdentity,

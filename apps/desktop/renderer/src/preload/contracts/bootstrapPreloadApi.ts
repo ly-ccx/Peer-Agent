@@ -1116,7 +1116,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentSetUnknownOutcomePolicy: (params: { workspaceId: string; tier: 'ask' | 'bot_verified' }) => Promise<{ ok: boolean; code?: string; policy?: { tier: 'ask' | 'bot_verified'; policyId: string; revision: number; delegatedAt?: string; updatedAt: string } | null }>;
   readonly projectAgentResumeSession: (params: { sessionId: string; workspaceId: string; requestId: string }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
   readonly projectAgentVerifySession: (params: { sessionId: string; workspaceId: string; focus?: string }) => Promise<{ ok: boolean; code?: string; message?: string; sessionId?: string; result?: unknown }>;
-  readonly projectAgentListApprovals: (params?: { workspaceId?: string }) => Promise<{ ok: boolean; code?: string; approvals?: readonly unknown[] }>;
+  readonly projectAgentListApprovals: (params?: { workspaceId?: string; conversationId?: string; directTurn?: boolean }) => Promise<{ ok: boolean; code?: string; approvals?: readonly unknown[]; directCards?: readonly unknown[] }>;
   readonly projectAgentDecideApproval: (params: {
     workspaceId: string;
     approvalId: string;

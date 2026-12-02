@@ -132,14 +132,20 @@ impl ConversationRecovery {
                 .unwrap_or("allow");
             segment["result"]["evidence"]["hookFinalDecision"] = serde_json::json!(decision);
         }
+        let reissuable = row["kind"] == "direct_tool_step"
+            && row["directReissued"] != true
+            && hook_records.is_empty()
+            && pending.admission.is_some();
+        if reissuable {
+            segment["result"]["evidence"]["retiredDispatchId"] =
+                serde_json::json!(pending.dispatch_id);
+        }
+        let mut patch = serde_json::json!({"segments":segments,"permissionGrants":grants});
+        if reissuable {
+            patch["recoveredPreparedIntent"] = serde_json::json!(pending);
+        }
         self.current(store)?;
-        store.commit_terminal_message(
-            &snapshot,
-            &pending.message_id,
-            &serde_json::json!({"segments":segments,"permissionGrants":grants}),
-            at,
-            None,
-        )?;
+        store.commit_terminal_message(&snapshot, &pending.message_id, &patch, at, None)?;
         self.current(store)?;
         Ok(())
     }

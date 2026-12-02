@@ -64,6 +64,37 @@ fn available(manifest: &Value, mode: RuntimeMode) -> Result<bool, HostError> {
     }
     Ok(scopes.iter().any(|s| s == mode.as_str()))
 }
+impl ProviderRegistry {
+    pub(crate) fn project_direct_turn(
+        &self,
+        allowlist: &[String],
+        mounted_aliases: Option<&[String]>,
+    ) -> Result<RuntimeProjection, HostError> {
+        let mut projection = self.project()?;
+        let mut selected = Vec::new();
+        for tool in projection.tools.drain(..) {
+            let mounted = tool.capability.starts_with(SKILL_PREFIX)
+                || tool.capability.starts_with("local.mcp.");
+            if (mounted && mounted_aliases.is_none_or(|names| names.contains(&tool.alias))
+                || !mounted && allowlist.contains(&tool.capability))
+                && (available(&tool.manifest, RuntimeMode::Chat)?
+                    || available(&tool.manifest, RuntimeMode::ProjectAgent)?)
+                && !matches!(
+                    tool.alias.as_str(),
+                    "update_plan" | "request_parent_input" | "notify_parent"
+                )
+                && !tool.alias.starts_with("browser_")
+            {
+                selected.push(tool);
+            }
+        }
+        selected.sort_by(|a, b| (&a.capability, &a.alias).cmp(&(&b.capability, &b.alias)));
+        projection.tools = selected;
+        projection.refresh_id()?;
+        Ok(projection)
+    }
+}
+
 impl RuntimeProjection {
     pub fn excluding(mut self, excludes: impl Fn(&str) -> bool) -> Result<Self, HostError> {
         self.tools.retain(|tool| !excludes(&tool.capability));

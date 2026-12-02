@@ -7,6 +7,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathOf } from '../data-store.mjs';
+import { isDirectTurnApproval } from './approval-store.mjs';
 import { projectReplyQuestions } from './question-lifecycle.mjs';
 import { formatGoalDeliveryHandoff } from '@peer-agent/protocol';
 
@@ -108,7 +109,7 @@ function isPlanApproval(approval) {
 function approvalCards(facts) {
   const cards = [];
   for (const approval of asList(facts.approvals)) {
-    if (isPlanApproval(approval) || approval.kind === 'image_read_grant') continue;
+    if (isDirectTurnApproval(approval) || isPlanApproval(approval) || approval.kind === 'image_read_grant') continue;
     const approvalId = boundedId(approval?.approvalId, ID_MAX);
     if (!approvalId) continue;
     const state = typeof approval.state === 'string' ? approval.state : 'open';
@@ -132,6 +133,7 @@ function planApprovalCards(facts) {
   const cards = [];
   for (const approval of [...asList(facts.planApprovals), ...asList(facts.approvals).filter(isPlanApproval)]) {
     const approvalId = boundedId(approval?.approvalId, ID_MAX);
+    if (isDirectTurnApproval(approval)) continue;
     const sessionId = boundedId(approval?.sessionId, ID_MAX);
     if (!approvalId && !sessionId) continue;
     const state = typeof approval.state === 'string' ? approval.state : 'open';

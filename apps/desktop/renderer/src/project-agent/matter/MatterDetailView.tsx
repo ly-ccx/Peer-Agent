@@ -1,3 +1,4 @@
+import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
@@ -222,6 +223,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
             </ol>
             {detail.nextActivitySeq !== null ? <button className="matter-text-button" type="button" onClick={() => void read.loadActivities()}>
               {isZh ? '加载更多活动' : 'Load more activity'}</button> : null}
+            {hidden ? null : <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
             <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId} blocker={read.deliveryBlocker ?? null}
               i18n={i18n} reload={() => void read.reload()} />
             {read.pendingInputsErrorCode ? <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p> : null}

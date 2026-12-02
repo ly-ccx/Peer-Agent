@@ -4,6 +4,7 @@
     "local.file.list",
     "local.file.read",
     "local.git.query",
+    "local.tool-result.read",
     "local.interactive.inspect",
     "local.image.read",
     "local.file.search",

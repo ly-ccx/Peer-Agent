@@ -5,6 +5,7 @@
     "local.file.list",
     "local.file.read",
     "local.git.query",
+    "local.tool-result.read",
     "local.interactive.inspect",
     "local.image.read",
     "local.file.search",
@@ -4815,6 +4816,152 @@
     {
       "input": {
         "role": "project_agent",
+        "capabilityId": "local.tool-result.read"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": true,
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "project_agent",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "file-write"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "permission_kind",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "project_agent",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "shell"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "permission_kind",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "project_agent",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "browser"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "permission_kind",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "project_agent",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "browser-launch"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "permission_kind",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "project_agent",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "browser_navigation"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "permission_kind",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "work_session",
+        "capabilityId": "local.tool-result.read"
+      },
+      "expected": {
+        "applies": false,
+        "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "work_session",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "file-write"
+      },
+      "expected": {
+        "applies": false,
+        "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "work_session",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "shell"
+      },
+      "expected": {
+        "applies": false,
+        "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "work_session",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "browser"
+      },
+      "expected": {
+        "applies": false,
+        "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "work_session",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "browser-launch"
+      },
+      "expected": {
+        "applies": false,
+        "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "work_session",
+        "capabilityId": "local.tool-result.read",
+        "permissionKind": "browser_navigation"
+      },
+      "expected": {
+        "applies": false,
+        "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "project_agent",
         "capabilityId": "local.interactive.inspect"
       },
       "expected": {
@@ -10510,6 +10657,80 @@
       "expected": {
         "applies": false,
         "allowed": true
+      }
+    },
+    {
+      "input": {
+        "role": "matter_thread",
+        "capabilityId": "local.file.read"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": true,
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "matter_thread",
+        "capabilityId": "local.tool-result.read"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": true,
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "matter_thread",
+        "capabilityId": "local.file.write"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "capability",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "matter_thread",
+        "capabilityId": "local.shell.exec"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "capability",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "matter_thread",
+        "capabilityId": "local.delegation.worker_question"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "capability",
+        "accessLevel": "restricted_local"
+      }
+    },
+    {
+      "input": {
+        "role": "matter_thread",
+        "capabilityId": "local.mcp.example"
+      },
+      "expected": {
+        "applies": true,
+        "allowed": false,
+        "reason": "project_agent_capability_denied",
+        "detail": "capability",
+        "accessLevel": "restricted_local"
       }
     }
   ]

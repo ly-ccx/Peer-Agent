@@ -114,6 +114,7 @@ pub(in crate::terminal) struct Approval {
     pub reply: oneshot::Sender<LocalPermissionDecision>,
     pub scroll: usize,
     pub shown_at: Option<(u16, u16)>,
+    pub turn_id: Option<String>,
 }
 impl Approval {
     pub fn expired(&self) -> bool {
@@ -176,6 +177,7 @@ pub(in crate::terminal) fn build_approval_card(
         reason: peer_tui::terminal_text(reason),
         risk: peer_tui::terminal_text(&risk),
         arguments: peer_tui::terminal_text(&compact_args),
+        once_only: peer_store::ApprovalStore::is_project_turn(&prompt["approval"]),
     }
 }
 
@@ -198,7 +200,8 @@ impl PermissionInput for PermissionPort {
             else {
                 return Deny;
             };
-            let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"]});
+            let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"],
+                "executionResourceScopes":prompt["executionResourceScopes"]});
             let Ok(details) = serde_json::to_string_pretty(&details) else {
                 return Deny;
             };
@@ -220,6 +223,7 @@ impl PermissionInput for PermissionPort {
                     reply,
                     scroll: 0,
                     shown_at: None,
+                    turn_id: prompt["approval"]["turnId"].as_str().map(str::to_owned),
                 })
                 .is_err()
             {

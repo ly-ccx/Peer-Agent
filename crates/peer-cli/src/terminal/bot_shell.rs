@@ -11,10 +11,14 @@
 //!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Classic switch + `F3` ModelPicker.
 
 mod coordination;
+mod foreground;
 mod frost;
 mod matter;
 
-use self::coordination::TaskCoordination;
+use self::{
+    coordination::TaskCoordination,
+    foreground::{DirectPermission, ForegroundTick},
+};
 use super::{
     ShellOutcome, TerminalGuard,
     model_picker_adapter::load_picker_groups,
@@ -50,11 +54,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Mutex as AsyncMutex, mpsc, watch},
     task::{JoinHandle, LocalSet},
 };
 
@@ -62,6 +67,7 @@ struct ActiveTick {
     workspace_id: String,
     cancel: CancellationToken,
     task: JoinHandle<Result<Option<ForegroundTickReport>, InputDeliveryBlocker>>,
+    foreground: Rc<ForegroundTick>,
 }
 
 struct ActiveWorker {
@@ -177,9 +183,12 @@ struct BotShellState<'a> {
     user_pinned_model: bool,
     model_picker: ModelPickerState,
     approval: Option<Approval>,
+    direct_approval_hidden: bool,
     overlay: ClassicOverlay,
     wrap_cache: ByteBudgetLru<WrapCacheKey, RenderedBlock>,
     active_tick: Option<ActiveTick>,
+    parked_ticks: Vec<ActiveTick>,
+    foreground_gate: Arc<AsyncMutex<()>>,
     active_workers: HashMap<String, ActiveWorker>,
     worker_prompt_tx: mpsc::Sender<Approval>,
     worker_prompt_rx: mpsc::Receiver<Approval>,
@@ -261,6 +270,16 @@ impl<'a> BotShellState<'a> {
 
         let (worker_prompt_tx, worker_prompt_rx) = mpsc::channel(8);
         let (worker_display_tx, worker_display_rx) = watch::channel(Display::default());
+        host.runner().set_direct_permission_factory(Arc::new({
+            let requests = worker_prompt_tx.clone();
+            let display = worker_display_tx.clone();
+            move |_| {
+                Box::new(DirectPermission(PermissionPort {
+                    requests: requests.clone(),
+                    display: display.clone(),
+                }))
+            }
+        }));
         let mut state = Self {
             home,
             workspace,
@@ -304,9 +323,12 @@ impl<'a> BotShellState<'a> {
             user_pinned_model: false,
             model_picker: ModelPickerState::default(),
             approval: None,
+            direct_approval_hidden: false,
             overlay: ClassicOverlay::None,
             wrap_cache: ByteBudgetLru::new(MARKDOWN_WRAP_CACHE_BYTES, 512),
             active_tick: None,
+            parked_ticks: Vec::new(),
+            foreground_gate: Arc::new(AsyncMutex::new(())),
             active_workers: HashMap::new(),
             worker_prompt_tx,
             worker_prompt_rx,
@@ -1388,7 +1410,12 @@ impl<'a> BotShellState<'a> {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let workspace_id = ws_id.clone();
-        let task = tokio::task::spawn_local(async move {
+        let foreground = Rc::new(ForegroundTick::new(
+            Arc::clone(&host),
+            ws_id.clone(),
+            Arc::clone(&self.foreground_gate),
+        ));
+        let task = tokio::task::spawn_local(Rc::clone(&foreground).run(async move {
             use InputDeliveryStage::*;
             let blocked = |stage, code: &str| {
                 InputDeliveryBlocker::new(stage, code, host.inputs().pending_probe(&ws_id).count())
@@ -1497,11 +1524,12 @@ impl<'a> BotShellState<'a> {
                     error.code,
                 )
             })
-        });
+        }));
         self.active_tick = Some(ActiveTick {
             workspace_id,
             cancel,
             task,
+            foreground,
         });
     }
 
@@ -1608,9 +1636,17 @@ impl<'a> BotShellState<'a> {
     async fn shutdown_background_tasks(&mut self) {
         self.approval = None;
         self.queued_ticks.clear();
-        if let Some(active) = self.active_tick.take() {
-            active.cancel.cancel();
-            let _ = active.task.await;
+        let ticks: Vec<_> = self
+            .active_tick
+            .take()
+            .into_iter()
+            .chain(self.parked_ticks.drain(..))
+            .collect();
+        for tick in &ticks {
+            tick.cancel.cancel();
+        }
+        for tick in ticks {
+            let _ = tick.task.await;
         }
         let workers: Vec<ActiveWorker> = self.active_workers.drain().map(|(_, w)| w).collect();
         for worker in workers {
@@ -1621,13 +1657,27 @@ impl<'a> BotShellState<'a> {
 
     async fn yield_workspace(&mut self, workspace: &str) {
         self.queued_ticks.retain(|queued| queued != workspace);
+        let mut ticks = Vec::new();
         if self
             .active_tick
             .as_ref()
             .is_some_and(|tick| tick.workspace_id == workspace)
             && let Some(tick) = self.active_tick.take()
         {
+            ticks.push(tick);
+        }
+        let mut index = 0;
+        while index < self.parked_ticks.len() {
+            if self.parked_ticks[index].workspace_id == workspace {
+                ticks.push(self.parked_ticks.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        for tick in &ticks {
             tick.cancel.cancel();
+        }
+        for tick in ticks {
             let _ = tick.task.await;
         }
         let sessions: Vec<_> = self
@@ -1647,7 +1697,7 @@ impl<'a> BotShellState<'a> {
             workspace.to_owned(),
             Instant::now() + Duration::from_millis(peer_store::HOST_LEASE_STALE_MS as u64),
         );
-        if self.active_workers.is_empty() {
+        if self.approval.as_ref().is_some_and(Approval::expired) {
             self.approval = None;
         }
     }
@@ -2365,7 +2415,15 @@ impl<'a> BotShellState<'a> {
             && self.messages.is_empty()
             && live_activity.is_none())
         .then(|| self.wordmark_started_at.elapsed().as_millis() as u64);
-        let approval_view = self.approval.as_ref().map(|a| (&a.card, a.selected));
+        let review = self
+            .approval
+            .as_ref()
+            .filter(|approval| approval.card.once_only && !self.direct_approval_hidden);
+        let approval_view = self
+            .approval
+            .as_ref()
+            .filter(|approval| !approval.card.once_only)
+            .map(|approval| (&approval.card, approval.selected));
         let coordination = self.coordination.view(locale.is_zh());
         let worker = self
             .matter_panel
@@ -2419,6 +2477,40 @@ impl<'a> BotShellState<'a> {
         let mut shown_size = None;
         terminal.draw_frame_with_links(&self.workspace, |frame, links| {
             shown_size = Some((frame.area().width, frame.area().height));
+            if let Some(approval) = review {
+                let size = (frame.area().width, frame.area().height);
+                let can_review = size.0 >= 30 && size.1 >= 12;
+                let status = if locale.is_zh() {
+                    "↑/↓ 查看详情 · y 允许本次 · n 拒绝 · 2 取消 · Esc 隐藏"
+                } else {
+                    "↑/↓ Review · y Allow once · n Deny · 2 Cancel · Esc Hide"
+                };
+                peer_tui::render_resume(
+                    frame,
+                    peer_tui::ResumeView {
+                        title: if locale.is_zh() {
+                            "本机工具授权"
+                        } else {
+                            "Local tool approval"
+                        },
+                        lines: &[],
+                        live: "",
+                        back: 0,
+                        composer,
+                        status,
+                        approval: Some((
+                            if can_review { &approval.text } else { "" },
+                            approval.scroll,
+                        )),
+                        palette,
+                    },
+                );
+                shown_size = can_review.then_some(size);
+                if !self.truecolor {
+                    frost_ansi(frame.buffer_mut(), self.prefs.scheme);
+                }
+                return;
+            }
             render_bot_shell_with_links(
                 frame,
                 BotShellView {
@@ -2507,7 +2599,36 @@ impl<'a> BotShellState<'a> {
                 true
             }
         };
+        let once_only = approval.card.once_only;
         match key.code {
+            KeyCode::Esc if once_only => {
+                self.direct_approval_hidden = true;
+                self.notice = Some(
+                    if self.prefs.locale.is_zh() {
+                        "授权待决定 · F4 查看"
+                    } else {
+                        "Approval pending · F4 to review"
+                    }
+                    .to_owned(),
+                );
+                true
+            }
+            KeyCode::Up if once_only => {
+                approval.scroll = approval.scroll.saturating_sub(1);
+                true
+            }
+            KeyCode::Down if once_only => {
+                approval.scroll = approval.scroll.saturating_add(1).min(8192);
+                true
+            }
+            KeyCode::PageUp if once_only => {
+                approval.scroll = approval.scroll.saturating_sub(8);
+                true
+            }
+            KeyCode::PageDown if once_only => {
+                approval.scroll = approval.scroll.saturating_add(8).min(8192);
+                true
+            }
             KeyCode::Up | KeyCode::Left => {
                 approval.selected = (approval.selected + 2) % 3;
                 true
@@ -2517,6 +2638,9 @@ impl<'a> BotShellState<'a> {
                 true
             }
             KeyCode::Char('1') | KeyCode::Char('y') | KeyCode::Char('Y') if no_ctrl_alt => {
+                if once_only && approval.shown_at != Some(terminal_size) {
+                    return true;
+                }
                 if !check_viewport(self) {
                     return true;
                 }
@@ -2526,11 +2650,16 @@ impl<'a> BotShellState<'a> {
                 true
             }
             KeyCode::Char('2') if no_ctrl_alt => {
-                if !check_viewport(self) {
+                if !once_only && !check_viewport(self) {
                     return true;
                 }
                 if let Some(a) = self.approval.take() {
-                    let _ = a.reply.send(LocalPermissionDecision::ApproveSession);
+                    let decision = if once_only {
+                        LocalPermissionDecision::Cancel
+                    } else {
+                        LocalPermissionDecision::ApproveSession
+                    };
+                    let _ = a.reply.send(decision);
                 }
                 true
             }
@@ -2542,13 +2671,17 @@ impl<'a> BotShellState<'a> {
                 }
                 true
             }
-            KeyCode::Enter if key.modifiers.is_empty() => {
+            KeyCode::Enter if !once_only && key.modifiers.is_empty() => {
                 let decision = match approval.selected.min(2) {
                     0 => LocalPermissionDecision::Approve,
                     1 => LocalPermissionDecision::ApproveSession,
                     _ => LocalPermissionDecision::Deny,
                 };
-                if decision != LocalPermissionDecision::Deny && !check_viewport(self) {
+                if matches!(
+                    decision,
+                    LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession
+                ) && !check_viewport(self)
+                {
                     return true;
                 }
                 if let Some(a) = self.approval.take() {
@@ -2558,10 +2691,14 @@ impl<'a> BotShellState<'a> {
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(a) = self.approval.take() {
+                    if let Some(turn) = a.turn_id.as_deref()
+                        && let Some(tick) = self
+                            .foreground_ticks()
+                            .find(|tick| tick.foreground.parked_turn().as_deref() == Some(turn))
+                    {
+                        tick.cancel.cancel();
+                    }
                     let _ = a.reply.send(LocalPermissionDecision::Cancel);
-                }
-                if let Some(active) = self.active_tick.as_ref() {
-                    active.cancel.cancel();
                 }
                 true
             }
@@ -2579,7 +2716,13 @@ impl<'a> BotShellState<'a> {
     }
 
     fn is_running_activity(&self) -> bool {
-        self.active_tick.is_some() || !self.active_workers.is_empty() || self.has_running_session()
+        self.foreground_ticks().next().is_some()
+            || !self.active_workers.is_empty()
+            || self.has_running_session()
+    }
+
+    fn foreground_ticks(&self) -> impl Iterator<Item = &ActiveTick> {
+        self.active_tick.iter().chain(self.parked_ticks.iter())
     }
 
     async fn run(
@@ -2619,17 +2762,34 @@ impl<'a> BotShellState<'a> {
                 && let Ok(req) = self.worker_prompt_rx.try_recv()
             {
                 self.approval = Some(req);
+                self.direct_approval_hidden = false;
                 self.card_focus = false;
                 dirty = true;
             }
 
+            if self
+                .active_tick
+                .as_ref()
+                .is_some_and(|tick| tick.foreground.parked_turn().is_some())
+                && let Some(tick) = self.active_tick.take()
+            {
+                self.queue_owned_work(&tick.workspace_id);
+                self.parked_ticks.push(tick);
+            }
+            let mut index = 0;
+            while index < self.parked_ticks.len() {
+                if self.parked_ticks[index].task.is_finished() {
+                    let completed = self.parked_ticks.remove(index);
+                    self.finish_tick(completed).await;
+                    dirty = true;
+                } else {
+                    index += 1;
+                }
+            }
             if let Some(active) = self.active_tick.as_ref()
                 && active.task.is_finished()
                 && let Some(done) = self.active_tick.take()
             {
-                if self.active_workers.is_empty() {
-                    self.approval = None;
-                }
                 self.finish_tick(done).await;
                 dirty = true;
             }
@@ -2659,9 +2819,6 @@ impl<'a> BotShellState<'a> {
                         }
                     }
                 }
-                if self.active_workers.is_empty() && self.active_tick.is_none() {
-                    self.approval = None;
-                }
                 self.refresh_snapshot(false);
                 if let Some(err) = any_error {
                     self.notice = Some(format!("后台任务暂停（{}）。", terminal_text(&err)));
@@ -2688,7 +2845,7 @@ impl<'a> BotShellState<'a> {
             }
 
             // Periodic low-frequency refresh & lease takeover/yield handshake.
-            let refresh_interval = if self.active_tick.is_some()
+            let refresh_interval = if self.foreground_ticks().next().is_some()
                 || !self.active_workers.is_empty()
                 || self.takeover_pending_since.is_some()
             {
@@ -2702,8 +2859,7 @@ impl<'a> BotShellState<'a> {
                     .values()
                     .map(|worker| worker.workspace_id.clone())
                     .chain(
-                        self.active_tick
-                            .iter()
+                        self.foreground_ticks()
                             .map(|tick| tick.workspace_id.clone()),
                     )
                     .filter(|id| Some(id.as_str()) != self.active_workspace_id.as_deref())
@@ -2832,7 +2988,7 @@ impl<'a> BotShellState<'a> {
                         dirty = true;
                     }
                     Event::Paste(pasted) => {
-                        if self.approval.is_none()
+                        if (self.approval.is_none() || self.direct_approval_hidden)
                             && !self.model_picker.open
                             && !self.overlay.is_open()
                             && !matches!(
@@ -2883,7 +3039,15 @@ impl<'a> BotShellState<'a> {
                                 }
                             }
                             dirty = true;
-                        } else if self.approval.is_some() {
+                        } else if key.code == KeyCode::F(4)
+                            && self
+                                .approval
+                                .as_ref()
+                                .is_some_and(|approval| approval.card.once_only)
+                        {
+                            self.direct_approval_hidden = !self.direct_approval_hidden;
+                            dirty = true;
+                        } else if self.approval.is_some() && !self.direct_approval_hidden {
                             let size = crossterm::terminal::size().unwrap_or((80, 24));
                             if self.handle_approval_key(key, size) {
                                 dirty = true;
@@ -3240,25 +3404,38 @@ impl<'a> BotShellState<'a> {
                                         && key.modifiers.contains(KeyModifiers::CONTROL)
                                         && self.active_workspace_id.as_deref().is_some_and(
                                             |workspace| {
-                                                self.active_tick.as_ref().is_some_and(|tick| {
-                                                    tick.workspace_id == workspace
-                                                }) || self
-                                                    .active_workers
-                                                    .values()
-                                                    .any(|worker| worker.workspace_id == workspace)
+                                                self.foreground_ticks()
+                                                    .any(|tick| tick.workspace_id == workspace)
+                                                    || self.active_workers.values().any(|worker| {
+                                                        worker.workspace_id == workspace
+                                                    })
                                             },
                                         )
                                     {
                                         let workspace =
                                             self.active_workspace_id.as_deref().unwrap_or_default();
-                                        if let Some(active) = self
-                                            .active_tick
+                                        let target = self
+                                            .approval
                                             .as_ref()
+                                            .and_then(|item| item.turn_id.as_deref());
+                                        let turn_cancel = self
+                                            .foreground_ticks()
                                             .filter(|tick| tick.workspace_id == workspace)
-                                        {
-                                            active.cancel.cancel();
+                                            .find(|tick| match target {
+                                                Some(turn) => {
+                                                    tick.foreground.parked_turn().as_deref()
+                                                        == Some(turn)
+                                                }
+                                                None => tick.foreground.holds_permit(),
+                                            })
+                                            .map(|tick| tick.cancel.clone());
+                                        if let Some(cancel) = turn_cancel {
+                                            cancel.cancel();
                                             self.notice = Some("正在停止本轮回复…".to_owned());
-                                        } else {
+                                        } else if !self
+                                            .foreground_ticks()
+                                            .any(|tick| tick.workspace_id == workspace)
+                                        {
                                             for worker in self
                                                 .active_workers
                                                 .values()
@@ -3335,9 +3512,54 @@ pub(super) async fn run_bot_shell(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveTick, BotShellState, CancellationToken, ForegroundTickReport,
-        is_transient_nav_command, theme_store,
+        ActiveTick, Arc, BotShellState, CancellationToken, ForegroundTick, ForegroundTickReport,
+        Rc, is_transient_nav_command, theme_store,
     };
+
+    #[tokio::test]
+    async fn direct_permission_card_cancel_answers_the_current_call() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use peer_runtime::session_host::{LocalPermissionDecision, PermissionInput};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let workspace = dir.path().join("checkout");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut prefs = theme_store::load_preferences(&home);
+        let mut shell = BotShellState::open(home, workspace, true, &mut prefs).unwrap();
+        let mut port = super::PermissionPort {
+            requests: shell.worker_prompt_tx.clone(),
+            display: shell.worker_display_tx.clone(),
+        };
+        let cancel = CancellationToken::new();
+        let result = port.decide(json!({
+            "approval":{
+                "approvalId":"direct-approval","turnId":"direct-turn","toolCallId":"direct-call",
+                "workspaceId":"fixture","conversationId":"fixture-chat","planId":null,"sessionId":null
+            },
+            "toolCallId":"direct-call","tool":"write_file",
+            "arguments":{"path":"marker.txt","content":"approved only once"}
+        }), &cancel);
+        let decide =
+            async {
+                let prompt = shell.worker_prompt_rx.recv().await.unwrap();
+                assert!(prompt.card.once_only);
+                assert!(prompt.text.contains("marker.txt"));
+                shell.approval = Some(prompt);
+                assert!(shell.handle_approval_key(
+                    KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                    (100, 30)
+                ));
+                assert!(shell.direct_approval_hidden && shell.approval.is_some());
+                assert!(shell.handle_approval_key(
+                    KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+                    (100, 30)
+                ));
+            };
+        let (decision, ()) = tokio::join!(result, decide);
+        assert_eq!(decision, LocalPermissionDecision::Cancel);
+    }
 
     #[tokio::test]
     async fn background_tick_keeps_the_lease_until_queued_work_can_continue() {
@@ -3374,6 +3596,11 @@ mod tests {
                 workspace_id: workspace.clone(),
                 cancel: CancellationToken::new(),
                 task: tokio::spawn(async move { Ok(Some(report)) }),
+                foreground: Rc::new(ForegroundTick::new(
+                    Arc::clone(&shell.host),
+                    workspace.clone(),
+                    Arc::clone(&shell.foreground_gate),
+                )),
             })
             .await;
         // Both a foreground slice and a worker completion can observe pending work.

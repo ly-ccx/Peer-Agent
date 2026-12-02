@@ -55,6 +55,12 @@ const DEFAULT_COMPACT_BYTES = 5 * 1024 * 1024;
 const SUMMARY_LIMIT = 240;
 
 
+/** Native direct approval history is opaque to the compatibility writer. */
+export function isDirectTurnApproval(record) {
+  return record != null && (Object.hasOwn(record, 'turnId') || Object.hasOwn(record, 'toolCallId'))
+    && record.planId == null && record.sessionId == null;
+}
+
 function redactSummary(value) {
   const text = typeof value === 'string' ? value : '';
   return text
@@ -102,6 +108,7 @@ export function createApprovalStore({
     const approvalId = nullableString(input.approvalId);
     if (!approvalId || approvalId.length > 200) return null;
     if (!STATES.has(input.state)) return null;
+    if (isDirectTurnApproval(input)) return input;
     const record = {
       approvalId,
       workspaceId: workspaceDir(input.workspaceId) === UNSCOPED_DIR ? null : input.workspaceId,
@@ -200,7 +207,9 @@ export function createApprovalStore({
       return;
     }
     if (size <= limit) return;
-    const kept = foldRecords(readLines(file)).filter((record) => KEPT_ON_COMPACT.has(record.state)
+    const rows = readLines(file);
+    if (rows.some(isDirectTurnApproval)) return;
+    const kept = foldRecords(rows).filter((record) => KEPT_ON_COMPACT.has(record.state)
       || record.state === 'approved' && (record.kind === 'plan_approval' && record.capabilityId === 'goal.plan'
         || record.imageReadGrant?.expiresAt > now().getTime()));
     const text = kept.length ? `${kept.map((record) => JSON.stringify(record)).join('\n')}\n` : '';
@@ -222,11 +231,12 @@ export function createApprovalStore({
    */
   function append(input) {
     const record = normalize(input);
-    if (!record) return null;
+    if (!record || isDirectTurnApproval(record)) return null;
     const file = fileFor(record.workspaceId);
     mkdirSync(path.dirname(file), { recursive: true });
     const saved = withStoreFileLock(file, () => {
       const current = latestInFile(file, record.approvalId);
+      if (isDirectTurnApproval(current)) return { record: null, changed: false };
       if (current && current.state === record.state) return { record: current, changed: false };
       appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: 'utf8', flush: true, mode: 0o600 });
       maybeCompact(file);
@@ -267,7 +277,7 @@ export function createApprovalStore({
     const decidedAt = now().toISOString();
     const changed = [];
     for (const record of list({ state: 'open' })) {
-      if (!canRecover(record)) continue;
+      if (isDirectTurnApproval(record) || !canRecover(record)) continue;
       const next = append({
         ...record,
         state: record.deadlineAt && Date.parse(record.deadlineAt) <= now().getTime() ? 'expired' : 'stale',

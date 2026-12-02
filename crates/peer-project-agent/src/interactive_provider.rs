@@ -425,10 +425,10 @@ impl PreparedEffect for InteractiveEffect {
     }
 
     fn permission(&self) -> ProviderPermission {
-        if self.capability == INTERACTIVE_PUBLISH_CAPABILITY {
-            ProviderPermission::External
-        } else {
-            ProviderPermission::Read
+        match (self.capability, self.ctx.role.as_str()) {
+            (INTERACTIVE_PUBLISH_CAPABILITY, "project_agent") => ProviderPermission::ProjectControl,
+            (INTERACTIVE_PUBLISH_CAPABILITY, _) => ProviderPermission::External,
+            _ => ProviderPermission::Read,
         }
     }
 

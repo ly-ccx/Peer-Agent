@@ -94,6 +94,8 @@ fn validate_report(report: &HostToolEvidence<'_>) -> Result<(), StoreError> {
             .is_some_and(|s| text(s, 200))
         || !result["evidence"]["summary"].is_string()
         || !result["evidence"]["artifactRefs"].is_array()
+        || result["evidence"].get("retiredDispatchId").is_some()
+            && peer_protocol::retired_tool_dispatch(result).is_none()
     {
         return Err(bad);
     }
@@ -586,7 +588,7 @@ fn merge(mut current: Value, incoming: &Value) -> Result<Value, StoreError> {
     }
     if current["evidenceRef"]
         .as_str()
-        .is_some_and(|id| id.starts_with("tool-result://"))
+        .is_some_and(|id| id.starts_with("tool-result://") || id.starts_with("tool-attempt://"))
         && ([
             "conversationId",
             "streamId",

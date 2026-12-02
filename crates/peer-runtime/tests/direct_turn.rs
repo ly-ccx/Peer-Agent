@@ -214,14 +214,16 @@ async fn real_project_turns_use_approval_claim_evidence_and_settlement() {
 
 struct EvidenceFault {
     ledger: std::path::PathBuf,
+    prompt: Option<Value>,
 }
 impl PermissionInput for EvidenceFault {
     fn decide<'a>(
         &'a mut self,
-        _prompt: Value,
+        prompt: Value,
         _cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
         fs::create_dir_all(&self.ledger).unwrap();
+        self.prompt = Some(prompt);
         Box::pin(async { LocalPermissionDecision::Approve })
     }
 }
@@ -239,6 +241,7 @@ async fn an_effect_without_registered_evidence_keeps_its_claim_until_reconciled(
     let evidence_path = home.path().join("goal-plans/evidence-index.jsonl");
     let mut input = EvidenceFault {
         ledger: evidence_path.clone(),
+        prompt: None,
     };
     let allowed = ["local.file.write".to_owned()];
     let mut direct = runtime
@@ -281,12 +284,20 @@ async fn an_effect_without_registered_evidence_keeps_its_claim_until_reconciled(
     assert_eq!(blocker.code, "execution_outcome_unknown");
     drop(store);
     fs::remove_dir(&evidence_path).unwrap();
+    let recovered = runtime.recover(BOT, &cancel).await.unwrap();
+    assert!(recovered.permits_new_run());
+    let prompt = input.prompt.unwrap();
     assert!(
         runtime
-            .recover(BOT, &cancel)
-            .await
+            .inspect_direct_reissue(
+                &recovered,
+                WS,
+                "replacement-host",
+                prompt["approval"]["approvalId"].as_str().unwrap(),
+                prompt["preparedMessageId"].as_str().unwrap()
+            )
             .unwrap()
-            .permits_new_run()
+            .is_none()
     );
     assert!(
         ExecutionResourceStore::open_existing(home.path())
@@ -299,4 +310,203 @@ async fn an_effect_without_registered_evidence_keeps_its_claim_until_reconciled(
         fs::read_to_string(cwd.path().join("effect.txt")).unwrap(),
         "approved"
     );
+}
+
+#[derive(Clone, Copy)]
+enum WaitInterruption {
+    Timeout,
+    Revoke,
+    AlterArguments,
+    LoseLease,
+}
+
+struct InterruptedDecision<'a> {
+    home: &'a Path,
+    valid_lease: &'a std::sync::atomic::AtomicBool,
+    interruption: WaitInterruption,
+    prompt: Option<Value>,
+}
+
+impl PermissionInput for InterruptedDecision<'_> {
+    fn decide<'a>(
+        &'a mut self,
+        prompt: Value,
+        _cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+        self.prompt = Some(prompt.clone());
+        Box::pin(async move {
+            match self.interruption {
+                WaitInterruption::Timeout => {
+                    tokio::time::pause();
+                    tokio::time::sleep(std::time::Duration::from_secs(310)).await;
+                }
+                WaitInterruption::Revoke => {
+                    let policies = PolicyStore::new(self.home);
+                    let current = policies.read_existing(WS).unwrap();
+                    policies
+                        .update_existing(
+                            WS,
+                            current.revision,
+                            LocalAccessLevel::RestrictedLocal,
+                            AT,
+                        )
+                        .unwrap();
+                }
+                WaitInterruption::AlterArguments => {
+                    let store = ConversationStore::new(self.home);
+                    let message_id = prompt["preparedMessageId"].as_str().unwrap();
+                    let snapshot = store.read_committed_message(BOT, message_id).unwrap();
+                    let mut segments = snapshot.history.messages[0]["segments"].clone();
+                    segments[0]["args"]["content"] = json!("unapproved content");
+                    store
+                        .commit_terminal_message(
+                            &snapshot,
+                            message_id,
+                            &json!({"segments":segments}),
+                            AT,
+                            None,
+                        )
+                        .unwrap();
+                }
+                WaitInterruption::LoseLease => {
+                    self.valid_lease
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            LocalPermissionDecision::Approve
+        })
+    }
+}
+
+async fn check_direct_interruption(interruption: WaitInterruption, expected_state: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let conversations = fixture(home.path(), cwd.path());
+    let access = ConversationAccess::for_bot(home.path(), WS).unwrap();
+    let runtime = NativeConversationRuntime::new(home.path(), access);
+    let valid_lease = AtomicBool::new(true);
+    let owns_lease = || valid_lease.load(Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    let mut permission = InterruptedDecision {
+        home: home.path(),
+        valid_lease: &valid_lease,
+        interruption,
+        prompt: None,
+    };
+    let allowlist = ["local.file.write".to_owned()];
+    let mut direct = runtime
+        .begin_direct_turn(
+            DirectTurnOptions {
+                workspace_id: WS,
+                workspace: cwd.path(),
+                conversation_id: BOT,
+                turn_id: "tested-turn",
+                host_epoch: "old-host",
+                holds_lease: &owns_lease,
+                allowlist: &allowlist,
+            },
+            &mut permission,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let effect = direct.execute(write("blocked-by-currentness.txt")).await;
+    assert!(
+        !effect
+            .as_ref()
+            .is_ok_and(|result| result.result["status"] == "success")
+    );
+    assert!(!cwd.path().join("blocked-by-currentness.txt").exists());
+    if matches!(interruption, WaitInterruption::Timeout) {
+        tokio::time::resume();
+    }
+    direct.finish().await.unwrap();
+    let prompt = permission.prompt.unwrap();
+    let approval_id = prompt["approval"]["approvalId"].as_str().unwrap();
+    let approvals = ApprovalStore::new(home.path());
+    let rows = approvals.list(Some(WS), None).unwrap();
+    assert_eq!(rows[0]["state"], expected_state, "{rows:?}");
+    let durable = conversations
+        .read_conversation_execution(BOT)
+        .unwrap()
+        .unwrap();
+    if matches!(interruption, WaitInterruption::AlterArguments) {
+        assert!(!durable.permits_new_run());
+        assert!(runtime.recover(BOT, &cancel).await.is_err());
+    }
+    if !matches!(interruption, WaitInterruption::LoseLease) {
+        return;
+    }
+    let message_id = prompt["preparedMessageId"].as_str().unwrap();
+    let stopped = runtime.recover(BOT, &cancel).await.unwrap();
+    let proof = runtime
+        .inspect_direct_reissue(&stopped, WS, "new-host", approval_id, message_id)
+        .unwrap()
+        .expect("unstarted call may be reissued once");
+    let call_id = proof.call().0.to_owned();
+    let call_name = proof.call().1.name.clone();
+    let args = proof.call().1.arguments.clone();
+    let mut next = InterruptedDecision {
+        home: home.path(),
+        valid_lease: &valid_lease,
+        interruption: WaitInterruption::LoseLease,
+        prompt: None,
+    };
+    valid_lease.store(true, Ordering::SeqCst);
+    let mut reissue = runtime
+        .begin_direct_turn_with_recovery(
+            DirectTurnOptions {
+                workspace_id: WS,
+                workspace: cwd.path(),
+                conversation_id: BOT,
+                turn_id: "tested-turn",
+                host_epoch: "new-host",
+                holds_lease: &owns_lease,
+                allowlist: &allowlist,
+            },
+            &mut next,
+            None,
+            &cancel,
+            Vec::new(),
+            Some(proof),
+        )
+        .await
+        .unwrap();
+    let rebound = reissue
+        .execute_with_id(
+            call_id,
+            ModelToolCall {
+                name: call_name,
+                arguments: args,
+                native_chat: None,
+            },
+        )
+        .await;
+    assert_eq!(rebound.unwrap_err().0, "project_host_lease_changed");
+    reissue.finish().await.unwrap();
+    let second = next.prompt.unwrap();
+    let retired_again = runtime.recover(BOT, &cancel).await.unwrap();
+    assert!(
+        runtime
+            .inspect_direct_reissue(
+                &retired_again,
+                WS,
+                "third-host",
+                second["approval"]["approvalId"].as_str().unwrap(),
+                second["preparedMessageId"].as_str().unwrap()
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(!cwd.path().join("blocked-by-currentness.txt").exists());
+}
+
+#[tokio::test]
+async fn adr145_direct_approval_currentness_matrix() {
+    check_direct_interruption(WaitInterruption::Timeout, "expired").await;
+    check_direct_interruption(WaitInterruption::Revoke, "stale").await;
+    check_direct_interruption(WaitInterruption::AlterArguments, "stale").await;
+    check_direct_interruption(WaitInterruption::LoseLease, "open").await;
 }

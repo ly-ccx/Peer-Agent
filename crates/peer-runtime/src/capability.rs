@@ -71,6 +71,7 @@ impl From<peer_store::ResourceError> for CapabilityError {
 pub enum ProviderPermission {
     Read,
     ConversationGoal,
+    ProjectControl,
     WorkingPlan,
     UserInput,
     FileWrite,

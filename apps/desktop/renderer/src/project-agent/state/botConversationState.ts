@@ -48,11 +48,12 @@ export interface BotChatCard {
   readonly cardId: string;
   readonly kind: string;
   readonly content: string;
+  readonly approvalReview?: string;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
   readonly actions?: readonly BotChatCardAction[];
-  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly deadlineAt?: string };
+  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly deadlineAt?: string };
   readonly resolution?: { readonly state: string };
   readonly recovery?: ProjectWorkRecovery;
   readonly recoveryWorkState?: ProjectWorkState;
@@ -751,6 +752,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
     cards.push({
       cardId,
       kind: readString(record.kind) || 'card',
+      ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
         ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
@@ -764,6 +766,9 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(record.refs && typeof record.refs === 'object' ? { refs: {
         ...(readString((record.refs as Record<string, unknown>).approvalId) ? { approvalId: readString((record.refs as Record<string, unknown>).approvalId) } : {}),
         sessionId: readString((record.refs as Record<string, unknown>).sessionId),
+        conversationId: readString((record.refs as Record<string, unknown>).conversationId),
+        turnId: readString((record.refs as Record<string, unknown>).turnId),
+        toolCallId: readString((record.refs as Record<string, unknown>).toolCallId),
         capabilityId: readString((record.refs as Record<string, unknown>).capabilityId),
         decisionReason: readString((record.refs as Record<string, unknown>).decisionReason),
         deadlineAt: readString((record.refs as Record<string, unknown>).deadlineAt),

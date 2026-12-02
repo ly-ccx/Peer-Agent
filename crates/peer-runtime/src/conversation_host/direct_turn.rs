@@ -19,8 +19,28 @@ pub struct DirectToolResult {
     pub tool_call_id: String,
     pub result: Value,
     pub evidence_ref: String,
+    pub admitted_at: Option<std::time::Instant>,
     /// Background start is a factual receipt; the owned process remains open.
     pub background: bool,
+}
+
+pub struct DirectProjectionGuard {
+    skills: Arc<peer_store::SkillCatalog>,
+    credentials: crate::mcp_oauth::CredentialEpoch,
+    access: ConversationAccess,
+    policy_revision: u64,
+}
+
+impl DirectProjectionGuard {
+    pub fn check(&self) -> Result<(), HostError> {
+        if self.access.snapshot()?.1 != self.policy_revision {
+            return Err(HostError("permission_policy_changed"));
+        }
+        self.skills
+            .check_current()
+            .map_err(|_| HostError("native_skill_source_changed"))?;
+        self.credentials.check().map_err(HostError)
+    }
 }
 
 /// Keep this executor across tool calls in the same project turn. Finish it
@@ -36,6 +56,38 @@ impl NativeConversationRuntime {
         permission: &'a mut dyn PermissionInput,
         output: Option<&'a mut dyn ConversationOutput>,
         cancel: &CancellationToken,
+    ) -> Result<DirectTurnToolExecutor<'a>, HostError> {
+        self.begin_direct_turn_with_providers(options, permission, output, cancel, Vec::new())
+            .await
+    }
+
+    pub async fn begin_direct_turn_with_providers<'a>(
+        &self,
+        options: DirectTurnOptions<'a>,
+        permission: &'a mut dyn PermissionInput,
+        output: Option<&'a mut dyn ConversationOutput>,
+        cancel: &CancellationToken,
+        extra_providers: Vec<Box<dyn CapabilityProvider>>,
+    ) -> Result<DirectTurnToolExecutor<'a>, HostError> {
+        self.begin_direct_turn_with_recovery(
+            options,
+            permission,
+            output,
+            cancel,
+            extra_providers,
+            None,
+        )
+        .await
+    }
+
+    pub async fn begin_direct_turn_with_recovery<'a>(
+        &self,
+        options: DirectTurnOptions<'a>,
+        permission: &'a mut dyn PermissionInput,
+        output: Option<&'a mut dyn ConversationOutput>,
+        cancel: &CancellationToken,
+        extra_providers: Vec<Box<dyn CapabilityProvider>>,
+        mut recovery: Option<DirectTurnRecovery>,
     ) -> Result<DirectTurnToolExecutor<'a>, HostError> {
         let bot = self
             .access
@@ -103,7 +155,7 @@ impl NativeConversationRuntime {
             &inventory.source_revision,
         )
         .map_err(HostError)?;
-        let providers = ProviderRegistry::with_extensions(
+        let mut providers = ProviderRegistry::with_extensions(
             &inventory,
             &json!({"recorder": owner}),
             &self.home,
@@ -111,7 +163,15 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
-        let projection = providers.project_for_mode(RuntimeMode::Chat, Some(options.allowlist))?;
+        for provider in extra_providers {
+            providers.register(provider);
+        }
+        let projection = providers.project_direct_turn(options.allowlist, None)?;
+        if recovery.as_ref().is_some_and(|proof| {
+            proof.stopped.identity != identity || proof.stopped.owner.host_id == options.host_epoch
+        }) {
+            return Err(HostError("project_reissue_scope_changed"));
+        }
         if cancel.is_cancelled() {
             return Err(HostError("CANCELLED"));
         }
@@ -143,6 +203,7 @@ impl NativeConversationRuntime {
             &intent,
             options.workspace_id,
             &bot.conversation_id,
+            recovery.as_ref().map(|proof| &proof.stopped),
         ) {
             Ok(claimed) => claimed,
             Err(error) => {
@@ -225,6 +286,11 @@ impl NativeConversationRuntime {
                 claims: Default::default(),
                 direct_result: None,
                 project_lease: Some(options.holds_lease),
+                direct_call_id: None,
+                direct_admitted_at: None,
+                direct_writes_closed: false,
+                direct_reissue: recovery.take(),
+                direct_remote: false,
             },
         })
     }
@@ -235,10 +301,107 @@ impl DirectTurnToolExecutor<'_> {
         &self.host.projection
     }
 
-    pub async fn execute(&mut self, call: ModelToolCall) -> Result<DirectToolResult, HostError> {
+    pub fn restrict_remote(&mut self) {
+        self.host.direct_remote = true;
+        self.host.direct_writes_closed = true;
+    }
+
+    pub fn projection_guard(&self) -> Result<DirectProjectionGuard, HostError> {
+        Ok(DirectProjectionGuard {
+            skills: self.host.skills.clone(),
+            credentials: self.host.credentials.clone(),
+            access: self.host.access.clone(),
+            policy_revision: self.host.access.snapshot()?.1,
+        })
+    }
+
+    pub async fn close_writes_for_handoff(&mut self) -> Result<(), HostError> {
+        self.host.authority()?;
+        self.host.expected = self
+            .host
+            .store
+            .read_execution_history(&self.host.identity.conversation_id)?;
+        self.host.reap_background_shells(true).await?;
+        if !self.host.background_shells.is_empty() {
+            return Err(HostError("project_handoff_active_process"));
+        }
+        self.host.direct_writes_closed = true;
+        Ok(())
+    }
+
+    pub async fn reject(
+        &mut self,
+        call_id: String,
+        tool: &str,
+        code: &'static str,
+    ) -> Result<DirectToolResult, HostError> {
+        self.host.authority()?;
+        self.host.expected = self
+            .host
+            .store
+            .read_execution_history(&self.host.identity.conversation_id)?;
+        self.host.direct_call_id = Some(call_id);
         self.host.direct_result = None;
-        let call = match self.host.tool(call).await? {
-            ToolStep::Continue(call) | ToolStep::RejectedInput(call, _) => call,
+        self.host.direct_admitted_at = None;
+        let result = self.host.reject_direct_tool(tool, code).await;
+        self.host.direct_call_id = None;
+        result?;
+        self.host
+            .direct_result
+            .take()
+            .ok_or(HostError("evidence_invalid"))
+    }
+
+    pub fn reproject(
+        &mut self,
+        allowlist: &[String],
+        mounted_aliases: Option<&[String]>,
+    ) -> Result<(), HostError> {
+        self.host.authority()?;
+        self.host.projection = self
+            .host
+            .providers
+            .project_direct_turn(allowlist, mounted_aliases)?;
+        Ok(())
+    }
+
+    pub async fn execute_with_id(
+        &mut self,
+        call_id: String,
+        call: ModelToolCall,
+    ) -> Result<DirectToolResult, HostError> {
+        self.host.direct_call_id = Some(call_id);
+        let result = self.execute(call).await;
+        self.host.direct_call_id = None;
+        self.host.direct_reissue = None;
+        result
+    }
+
+    pub async fn execute(&mut self, call: ModelToolCall) -> Result<DirectToolResult, HostError> {
+        self.host.authority()?;
+        self.host.expected = self
+            .host
+            .store
+            .read_execution_history(&self.host.identity.conversation_id)?;
+        self.host.direct_result = None;
+        self.host.direct_admitted_at = None;
+        let call = match self.host.tool(call).await {
+            Ok(ToolStep::Continue(call) | ToolStep::RejectedInput(call, _)) => call,
+            // A trusted project effect can commit the terminal reply within the
+            // conversation. If the host closes admission on that history change,
+            // return the already settled receipt without opening admission again.
+            Err(HostError("CANCELLED"))
+                if self.host.direct_result.as_ref().is_some_and(|result| {
+                    result.result["output"]["control"]["terminal"] == true
+                }) =>
+            {
+                return self
+                    .host
+                    .direct_result
+                    .take()
+                    .ok_or(HostError("evidence_invalid"));
+            }
+            Err(error) => return Err(error),
             _ => return Err(HostError("project_turn_tool_invalid")),
         };
         self.host
@@ -278,6 +441,7 @@ impl Host<'_> {
                 tool_call_id: call.into(),
                 result: result.clone(),
                 evidence_ref: evidence_ref.into(),
+                admitted_at: self.direct_admitted_at,
                 background,
             });
         }

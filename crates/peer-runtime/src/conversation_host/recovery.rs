@@ -228,7 +228,11 @@ impl NativeConversationRuntime {
             control(cancel, deadline)?;
             guard.cancel_prepared(store, &pending.tool_call_id, &now())?;
             let approvals = peer_store::ApprovalStore::new(&self.home);
-            for row in approvals.list(None, None)? {
+            let workspace = pending
+                .admission
+                .as_ref()
+                .map(|binding| binding.workspace_id.as_str());
+            for row in approvals.list(workspace, None)? {
                 control(cancel, deadline)?;
                 if row["state"] == "open"
                     && row["approvalId"]
@@ -240,12 +244,17 @@ impl NativeConversationRuntime {
                     && row["conversationId"] == run.identity.conversation_id
                     && row["streamId"] == run.identity.stream_id
                     && row["capabilityId"] == pending.capability_id
-                    && row["argsDigest"] == pending.args_digest
+                    && (row["argsDigest"] == pending.args_digest
+                        || row["operationArgsDigest"] == pending.args_digest)
                 {
                     guard.current(store)?;
                     approvals.decide(
                         &row,
-                        peer_store::ApprovalState::Cancelled,
+                        if peer_store::ApprovalStore::is_project_turn(&row) {
+                            peer_store::ApprovalState::Stale
+                        } else {
+                            peer_store::ApprovalState::Cancelled
+                        },
                         peer_store::ApprovalDecision::Policy,
                         &now(),
                         Some("permission_cancelled"),
