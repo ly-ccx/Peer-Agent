@@ -856,6 +856,27 @@ export type TranslationKey =
   | 'projectAgent.drawer.settings.save'
   | 'projectAgent.drawer.settings.avatar'
   | 'projectAgent.drawer.settings.avatarNew'
+  | 'projectAgent.drawer.settings.avatarSummary'
+  | 'projectAgent.drawer.settings.avatarClearAccessories'
+  | 'projectAgent.drawer.settings.avatarNoHead'
+  | 'projectAgent.drawer.settings.avatarNoNeck'
+  | 'projectAgent.drawer.settings.avatarTab.head'
+  | 'projectAgent.drawer.settings.avatarTab.neck'
+  | 'projectAgent.drawer.settings.avatarHead.none'
+  | 'projectAgent.drawer.settings.avatarHead.beret'
+  | 'projectAgent.drawer.settings.avatarHead.glasses'
+  | 'projectAgent.drawer.settings.avatarHead.beanie'
+  | 'projectAgent.drawer.settings.avatarHead.vermeer'
+  | 'projectAgent.drawer.settings.avatarHead.straw'
+  | 'projectAgent.drawer.settings.avatarHead.headphones'
+  | 'projectAgent.drawer.settings.avatarHead.crown'
+  | 'projectAgent.drawer.settings.avatarNeck.none'
+  | 'projectAgent.drawer.settings.avatarNeck.bowtie'
+  | 'projectAgent.drawer.settings.avatarNeck.scarf'
+  | 'projectAgent.drawer.settings.avatarNeck.sweater'
+  | 'projectAgent.drawer.settings.avatarNeck.moon'
+  | 'projectAgent.drawer.settings.avatarNeck.sailor'
+  | 'projectAgent.drawer.settings.avatarNeck.cape'
   | 'projectAgent.drawer.settings.avatarColor'
   | 'projectAgent.drawer.settings.avatarTab.coat'
   | 'projectAgent.drawer.settings.avatarCoat.circle'
@@ -2730,8 +2751,29 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.advancedModels': '更多角色与模型限制',
     'projectAgent.drawer.settings.save': '保存',
     'projectAgent.drawer.settings.avatar': '头像',
-    'projectAgent.drawer.settings.avatarNew': '随机换猫',
-    'projectAgent.drawer.settings.avatarColor': '聊天点缀色',
+    'projectAgent.drawer.settings.avatarNew': '随机换猫（组合）',
+    'projectAgent.drawer.settings.avatarSummary': '{color}底 · {head} · {neck}',
+    'projectAgent.drawer.settings.avatarClearAccessories': '清空配饰',
+    'projectAgent.drawer.settings.avatarNoHead': '无头饰',
+    'projectAgent.drawer.settings.avatarNoNeck': '无颈饰',
+    'projectAgent.drawer.settings.avatarTab.head': '头饰',
+    'projectAgent.drawer.settings.avatarTab.neck': '颈饰',
+    'projectAgent.drawer.settings.avatarHead.none': '无',
+    'projectAgent.drawer.settings.avatarHead.beret': '贝雷帽',
+    'projectAgent.drawer.settings.avatarHead.glasses': '圆眼镜',
+    'projectAgent.drawer.settings.avatarHead.beanie': '毛线帽',
+    'projectAgent.drawer.settings.avatarHead.vermeer': '珍珠耳饰',
+    'projectAgent.drawer.settings.avatarHead.straw': '草帽',
+    'projectAgent.drawer.settings.avatarHead.headphones': '耳机',
+    'projectAgent.drawer.settings.avatarHead.crown': '小皇冠',
+    'projectAgent.drawer.settings.avatarNeck.none': '无',
+    'projectAgent.drawer.settings.avatarNeck.bowtie': '蝴蝶结',
+    'projectAgent.drawer.settings.avatarNeck.scarf': '小围巾',
+    'projectAgent.drawer.settings.avatarNeck.sweater': '针织领',
+    'projectAgent.drawer.settings.avatarNeck.moon': '月亮铃铛',
+    'projectAgent.drawer.settings.avatarNeck.sailor': '水手领',
+    'projectAgent.drawer.settings.avatarNeck.cape': '小披风',
+    'projectAgent.drawer.settings.avatarColor': '主题颜色（同步头像背景与聊天气泡）',
     'projectAgent.drawer.settings.avatarTab.coat': '毛色花纹',
     'projectAgent.drawer.settings.avatarCoat.circle': '黑猫',
     'projectAgent.drawer.settings.avatarCoat.square': '三花猫',
@@ -2741,15 +2783,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.avatarCoat.diamond': '奶牛猫',
     'projectAgent.drawer.settings.avatarCoat.triangle': '奶油布偶',
     'projectAgent.drawer.settings.avatarCoat.star': '银渐层',
-    'projectAgent.drawer.settings.avatarColorImageHint': '选择点缀色会切换回生成头像。',
-    'projectAgent.drawer.settings.avatarColor.0': '鸢尾蓝',
-    'projectAgent.drawer.settings.avatarColor.1': '暖赤陶',
-    'projectAgent.drawer.settings.avatarColor.2': '杏子金',
-    'projectAgent.drawer.settings.avatarColor.3': '鼠尾草',
-    'projectAgent.drawer.settings.avatarColor.4': '雾薰衣草',
-    'projectAgent.drawer.settings.avatarColor.5': '干枯玫瑰',
+    'projectAgent.drawer.settings.avatarColorImageHint': '选择主题颜色会切换回生成头像。',
+    'projectAgent.drawer.settings.avatarColor.0': '钴蓝',
+    'projectAgent.drawer.settings.avatarColor.1': '珊瑚红',
+    'projectAgent.drawer.settings.avatarColor.2': '琥珀橘',
+    'projectAgent.drawer.settings.avatarColor.3': '薄荷绿',
+    'projectAgent.drawer.settings.avatarColor.4': '薰衣草',
+    'projectAgent.drawer.settings.avatarColor.5': '樱花粉',
     'projectAgent.drawer.settings.avatarColor.6': '松石青',
-    'projectAgent.drawer.settings.avatarColor.7': '暖燕麦',
+    'projectAgent.drawer.settings.avatarColor.7': '暖石炭',
     'projectAgent.drawer.settings.delete': '删除机器人',
     'projectAgent.drawer.settings.deleteManaged': '删除受管文件夹',
     'projectAgent.drawer.settings.deleteConfirm': '再点一次，确认删除',
@@ -4343,8 +4385,29 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.advancedModels': 'More roles and model limits',
     'projectAgent.drawer.settings.save': 'Save',
     'projectAgent.drawer.settings.avatar': 'Avatar',
-    'projectAgent.drawer.settings.avatarNew': 'Shuffle cat',
-    'projectAgent.drawer.settings.avatarColor': 'Chat accent',
+    'projectAgent.drawer.settings.avatarNew': 'Shuffle cat (combo)',
+    'projectAgent.drawer.settings.avatarSummary': '{color} background · {head} · {neck}',
+    'projectAgent.drawer.settings.avatarClearAccessories': 'Clear accessories',
+    'projectAgent.drawer.settings.avatarNoHead': 'No headwear',
+    'projectAgent.drawer.settings.avatarNoNeck': 'No neckwear',
+    'projectAgent.drawer.settings.avatarTab.head': 'Headwear',
+    'projectAgent.drawer.settings.avatarTab.neck': 'Neckwear',
+    'projectAgent.drawer.settings.avatarHead.none': 'None',
+    'projectAgent.drawer.settings.avatarHead.beret': 'Beret',
+    'projectAgent.drawer.settings.avatarHead.glasses': 'Round glasses',
+    'projectAgent.drawer.settings.avatarHead.beanie': 'Beanie',
+    'projectAgent.drawer.settings.avatarHead.vermeer': 'Pearl earring',
+    'projectAgent.drawer.settings.avatarHead.straw': 'Straw hat',
+    'projectAgent.drawer.settings.avatarHead.headphones': 'Headphones',
+    'projectAgent.drawer.settings.avatarHead.crown': 'Little crown',
+    'projectAgent.drawer.settings.avatarNeck.none': 'None',
+    'projectAgent.drawer.settings.avatarNeck.bowtie': 'Bow tie',
+    'projectAgent.drawer.settings.avatarNeck.scarf': 'Scarf',
+    'projectAgent.drawer.settings.avatarNeck.sweater': 'Knit collar',
+    'projectAgent.drawer.settings.avatarNeck.moon': 'Moon bell',
+    'projectAgent.drawer.settings.avatarNeck.sailor': 'Sailor collar',
+    'projectAgent.drawer.settings.avatarNeck.cape': 'Little cape',
+    'projectAgent.drawer.settings.avatarColor': 'Theme color (avatar background and chat bubbles)',
     'projectAgent.drawer.settings.avatarTab.coat': 'Coat',
     'projectAgent.drawer.settings.avatarCoat.circle': 'Black cat',
     'projectAgent.drawer.settings.avatarCoat.square': 'Calico',
@@ -4354,15 +4417,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.avatarCoat.diamond': 'Tuxedo',
     'projectAgent.drawer.settings.avatarCoat.triangle': 'Ragdoll',
     'projectAgent.drawer.settings.avatarCoat.star': 'Silver shaded',
-    'projectAgent.drawer.settings.avatarColorImageHint': 'Choosing a chat accent switches back to a generated avatar.',
-    'projectAgent.drawer.settings.avatarColor.0': 'Iris blue',
-    'projectAgent.drawer.settings.avatarColor.1': 'Terracotta',
-    'projectAgent.drawer.settings.avatarColor.2': 'Apricot',
-    'projectAgent.drawer.settings.avatarColor.3': 'Sage',
+    'projectAgent.drawer.settings.avatarColorImageHint': 'Choosing a theme color switches back to a generated avatar.',
+    'projectAgent.drawer.settings.avatarColor.0': 'Cobalt blue',
+    'projectAgent.drawer.settings.avatarColor.1': 'Coral red',
+    'projectAgent.drawer.settings.avatarColor.2': 'Amber orange',
+    'projectAgent.drawer.settings.avatarColor.3': 'Mint green',
     'projectAgent.drawer.settings.avatarColor.4': 'Lavender',
-    'projectAgent.drawer.settings.avatarColor.5': 'Dusty rose',
-    'projectAgent.drawer.settings.avatarColor.6': 'Lagoon',
-    'projectAgent.drawer.settings.avatarColor.7': 'Warm oat',
+    'projectAgent.drawer.settings.avatarColor.5': 'Cherry blossom pink',
+    'projectAgent.drawer.settings.avatarColor.6': 'Turquoise',
+    'projectAgent.drawer.settings.avatarColor.7': 'Warm charcoal',
     'projectAgent.drawer.settings.delete': 'Delete bot',
     'projectAgent.drawer.settings.deleteManaged': 'Delete the managed folder',
     'projectAgent.drawer.settings.deleteConfirm': 'Click again to confirm deletion',

@@ -36,7 +36,22 @@ pub const BOT_AVATAR_HEADS: [&str; 8] = [
     "crown",
 ];
 
-pub const BOT_AVATAR_NECKS: [&str; 6] = ["bowtie", "scarf", "sweater", "moon", "sailor", "cape"];
+pub const BOT_AVATAR_NECKS: [&str; 7] = [
+    "none", "bowtie", "scarf", "sweater", "moon", "sailor", "cape",
+];
+
+// Keep in sync with resolveLegacyBotAvatarShape in the TS protocol.
+const LEGACY_ROTATION_ORDER: [&str; 8] = [
+    "circle", "square", "pill", "arch", "hex", "diamond", "triangle", "star",
+];
+
+fn resolve_legacy_avatar_shape(shape: &str, variant: u32) -> &'static str {
+    let index = LEGACY_ROTATION_ORDER
+        .iter()
+        .position(|&item| item == shape)
+        .unwrap_or(0);
+    LEGACY_ROTATION_ORDER[(index + variant as usize) % LEGACY_ROTATION_ORDER.len()]
+}
 
 pub const BOT_COMMUNICATION_STYLES: [&str; 4] = ["natural", "concise", "detailed", "technical"];
 pub const BOT_PROFILE_COMMUNICATION_STYLES: [&str; 5] =
@@ -439,10 +454,14 @@ impl BotProfileStore {
             .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let _lock =
             peer_store::DirectoryLock::acquire(&path, std::time::Duration::from_millis(750), None)?;
+        Self::write_locked(&path, profile)
+    }
+
+    fn write_locked(path: &Path, profile: &BotProfile) -> Result<BotProfile, ProjectError> {
         let mut document = serde_json::to_value(profile)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         // Ordinary profile mutations must not roll back a newer policy update.
-        match fs::read(&path) {
+        match fs::read(path) {
             Ok(bytes) => {
                 let stored: Map<String, Value> = serde_json::from_slice(&bytes)
                     .map_err(|_| ProjectError::code("invalid_memory_profile"))?;
@@ -461,7 +480,7 @@ impl BotProfileStore {
         let mut body = serde_json::to_string_pretty(&document)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         body.push('\n');
-        atomic_write(&path, body.as_bytes())?;
+        atomic_write(path, body.as_bytes())?;
         serde_json::from_value(document).map_err(|_| ProjectError::code("invalid_memory_profile"))
     }
 
@@ -635,11 +654,7 @@ impl BotProfileStore {
         let visual_shape = if base_variant_opt.is_some() {
             base_shape
         } else {
-            let idx = BOT_AVATAR_SHAPES
-                .iter()
-                .position(|&s| s == base_shape)
-                .unwrap_or(0);
-            BOT_AVATAR_SHAPES[(idx + initial_variant as usize) % BOT_AVATAR_SHAPES.len()]
+            resolve_legacy_avatar_shape(base_shape, initial_variant)
         };
         let mut shape_order = Vec::with_capacity(BOT_AVATAR_SHAPES.len());
         shape_order.push(visual_shape);
@@ -694,6 +709,15 @@ impl BotProfileStore {
         {
             return Err(ProjectError::code("INVALID_AVATAR_PARTS"));
         }
+        if !is_valid_workspace_id(workspace_id) {
+            return Err(ProjectError::code("NOT_FOUND"));
+        }
+        let path = self.profile_file(workspace_id);
+        if !path.is_file() {
+            return Err(ProjectError::code("NOT_FOUND"));
+        }
+        let _lock =
+            peer_store::DirectoryLock::acquire(&path, std::time::Duration::from_millis(750), None)?;
         let mut current = self
             .read(workspace_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
@@ -743,11 +767,7 @@ impl BotProfileStore {
         let resolved_base_shape = if base_variant_opt.is_some() {
             base_shape
         } else {
-            let idx = BOT_AVATAR_SHAPES
-                .iter()
-                .position(|&s| s == base_shape)
-                .unwrap_or(0);
-            BOT_AVATAR_SHAPES[(idx + initial_variant as usize) % BOT_AVATAR_SHAPES.len()]
+            resolve_legacy_avatar_shape(base_shape, initial_variant)
         };
         current.avatar = BotAvatar::Generated {
             shape: patch.shape.unwrap_or(resolved_base_shape).to_owned(),
@@ -757,7 +777,13 @@ impl BotProfileStore {
             neck: patch.neck.map(str::to_owned).or(base_neck),
             backdrop: patch.backdrop.or(base_backdrop),
         };
-        self.save(current)
+        let name = clean_display_name(&current.display_name);
+        if name.is_empty() {
+            return Err(ProjectError::code("INVALID_NAME"));
+        }
+        current.display_name = name;
+        current.updated_at = Some(now_iso());
+        Self::write_locked(&path, &current)
     }
 
     pub fn install_avatar(
@@ -941,6 +967,7 @@ impl BotProfileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::tempdir;
 
     #[test]
@@ -1291,5 +1318,81 @@ mod tests {
                 .code,
             "INVALID_AVATAR_COLOR"
         );
+    }
+    #[test]
+    fn avatar_parts_freeze_legacy_coat_and_roundtrip_explicit_none() {
+        let dir = tempdir().unwrap();
+        let store = BotProfileStore::new(dir.path());
+        let initial = store
+            .create(&CreateBotProfile {
+                workspace_id: "legacy",
+                display_name: "Legacy Cat",
+                managed: false,
+                agent_conversation_id: "conv-legacy",
+                avatar_salt: "",
+            })
+            .unwrap()
+            .0;
+        for legacy_neck in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("retired")),
+            Some(json!("scarf")),
+        ] {
+            let mut document = serde_json::to_value(&initial).unwrap();
+            document["avatar"] = json!({
+                "kind": "generated", "shape": "pill", "color": "#0891b2", "backdrop": false,
+                "retiredKey": "discarded",
+            });
+            if let Some(value) = &legacy_neck {
+                document["avatar"]["neck"] = value.clone();
+            }
+            fs::write(
+                store.profile_file("legacy"),
+                serde_json::to_vec(&document).unwrap(),
+            )
+            .unwrap();
+
+            let saved = store
+                .set_avatar_parts(
+                    "legacy",
+                    AvatarPartsPatch {
+                        head: Some("beret"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut expected = json!({
+                "kind": "generated", "shape": "star", "color": "#0891b2", "backdrop": false,
+                "variant": serde_json::to_value(generate_avatar("legacy")).unwrap()["variant"],
+                "head": "beret",
+            });
+            if let Some(value) = legacy_neck.filter(|value| !value.is_null()) {
+                expected["neck"] = value;
+            }
+            assert_eq!(serde_json::to_value(saved.avatar).unwrap(), expected);
+        }
+
+        let mut cleared = store
+            .set_avatar_parts(
+                "legacy",
+                AvatarPartsPatch {
+                    head: Some("none"),
+                    neck: Some("none"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cleared_avatar = cleared.avatar.clone();
+        cleared.display_name = "Renamed".to_owned();
+        store.save(cleared).unwrap();
+        assert_eq!(store.read("legacy").unwrap().avatar, cleared_avatar);
+        let cleared = serde_json::to_value(cleared_avatar).unwrap();
+        assert_eq!(cleared["head"], "none");
+        assert_eq!(cleared["neck"], "none");
+        assert_eq!(cleared["backdrop"], false);
+        assert_eq!(cleared["shape"], "star");
+        assert_eq!(cleared["color"], "#0891b2");
     }
 }

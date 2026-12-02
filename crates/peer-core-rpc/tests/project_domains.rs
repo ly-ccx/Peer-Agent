@@ -850,6 +850,56 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
     assert_eq!(recolored_parts["profile"]["avatar"]["neck"], "bowtie");
     assert_eq!(recolored_parts["profile"]["avatar"]["backdrop"], false);
 
+    let shuffled = client
+        .call(
+            "project.profile.update",
+            json!({ "workspaceId": ws_id, "avatarParts": {
+                "shape": "pill", "head": "beret", "neck": "scarf",
+            }}),
+        )
+        .await["result"]
+        .clone();
+    assert_eq!(shuffled["profile"]["avatar"]["shape"], "pill");
+    assert_eq!(shuffled["profile"]["avatar"]["color"], "#f36d63");
+    assert_eq!(shuffled["profile"]["avatar"]["head"], "beret");
+    assert_eq!(shuffled["profile"]["avatar"]["neck"], "scarf");
+
+    let cleared = client
+        .call(
+            "project.profile.update",
+            json!({ "workspaceId": ws_id, "avatarParts": { "head": "none", "neck": "none" } }),
+        )
+        .await["result"]
+        .clone();
+    let cleared_avatar = &cleared["profile"]["avatar"];
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared_avatar["head"], "none");
+    assert_eq!(cleared_avatar["neck"], "none");
+    assert_eq!(cleared_avatar["shape"], "pill");
+    assert_eq!(cleared_avatar["color"], "#f36d63");
+    assert_eq!(cleared_avatar["backdrop"], false);
+    for patch in [
+        json!({ "neck": "chain" }),
+        json!({ "neck": "" }),
+        json!({ "neck": null }),
+        json!({ "neck": false }),
+        json!({ "accessory": "cape" }),
+    ] {
+        let invalid = client
+            .call(
+                "project.profile.update",
+                json!({ "workspaceId": ws_id, "avatarParts": patch }),
+            )
+            .await["result"]
+            .clone();
+        assert_eq!(invalid["code"], "INVALID_AVATAR_PARTS");
+    }
+    let disk: Value = serde_json::from_slice(
+        &std::fs::read(home.join("projects").join(&ws_id).join("profile.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(&disk["avatar"], cleared_avatar);
+
     // Installing raster avatar + reading dataUrl + clearing modelPolicy to null
     let with_img = client
         .call(

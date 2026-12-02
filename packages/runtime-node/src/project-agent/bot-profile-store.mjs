@@ -24,6 +24,7 @@ import {
   BOT_AVATAR_HEADS,
   BOT_AVATAR_NECKS,
   BOT_AVATAR_SHAPES,
+  resolveLegacyBotAvatarShape,
   generateAvatar,
 } from '@peer-agent/protocol';
 
@@ -102,11 +103,13 @@ export function createBotProfileStore({
     }
   }
 
-  function write(profile) {
-    const target = file(profile.workspaceId);
+  function write(workspaceId, prepare) {
+    const target = file(workspaceId);
     return withStoreFileLock(target, () => {
-      const current = read(profile.workspaceId);
+      const current = read(workspaceId);
       if (!current && existsSync(target)) throw Error('invalid_memory_profile');
+      const profile = prepare(current);
+      if (!profile) return null;
       const next = { ...profile };
       // Profile edits outside the native owner use the same file lock and
       // preserve the native policy field from the latest committed document.
@@ -114,7 +117,7 @@ export function createBotProfileStore({
         if (typeof current.memoryEnabled !== 'boolean') throw Error('invalid_memory_profile');
         next.memoryEnabled = current.memoryEnabled;
       } else delete next.memoryEnabled;
-      const temporary = path.join(directory(profile.workspaceId), `profile.${randomUUID()}.tmp`);
+      const temporary = path.join(directory(workspaceId), `profile.${randomUUID()}.tmp`);
       try {
         writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
         renameSync(temporary, target);
@@ -208,7 +211,7 @@ export function createBotProfileStore({
       createdAt: at,
       updatedAt: at,
     };
-    return { ok: true, profile: write(profile), created: true };
+    return { ok: true, profile: write(workspaceId, () => profile), created: true };
   }
 
   function save(profile) {
@@ -223,7 +226,7 @@ export function createBotProfileStore({
       createdAt: current.createdAt,
       updatedAt: stamp(now),
     };
-    return { ok: true, profile: write(next) };
+    return { ok: true, profile: write(next.workspaceId, () => next) };
   }
 
   function regenerateAvatar(workspaceId) {
@@ -257,7 +260,7 @@ export function createBotProfileStore({
     const initialVariant = Number.isInteger(base.variant) ? base.variant : generateAvatar(workspaceId).variant;
     const visualShape = Number.isInteger(base.variant)
       ? base.shape
-      : BOT_AVATAR_SHAPES[(Math.max(0, BOT_AVATAR_SHAPES.indexOf(base.shape)) + initialVariant) % BOT_AVATAR_SHAPES.length];
+      : resolveLegacyBotAvatarShape(base.shape, initialVariant);
     const extras = {
       ...(base.head !== undefined ? { head: base.head } : {}),
       ...(base.neck !== undefined ? { neck: base.neck } : {}),
@@ -276,33 +279,37 @@ export function createBotProfileStore({
 
   function setAvatarParts(workspaceId, parts) {
     if (!parts || typeof parts !== 'object' || Array.isArray(parts)) return fail('INVALID_AVATAR_PARTS');
+    if (Object.keys(parts).some(key => !['shape', 'color', 'head', 'neck', 'backdrop'].includes(key))) return fail('INVALID_AVATAR_PARTS');
     if (parts.shape !== undefined && !BOT_AVATAR_SHAPES.includes(parts.shape)) return fail('INVALID_AVATAR_PARTS');
     if (parts.color !== undefined && !BOT_AVATAR_COLORS.includes(parts.color)) return fail('INVALID_AVATAR_COLOR');
     if (parts.head !== undefined && !BOT_AVATAR_HEADS.includes(parts.head)) return fail('INVALID_AVATAR_PARTS');
     if (parts.neck !== undefined && !BOT_AVATAR_NECKS.includes(parts.neck)) return fail('INVALID_AVATAR_PARTS');
     if (parts.backdrop !== undefined && typeof parts.backdrop !== 'boolean') return fail('INVALID_AVATAR_PARTS');
-    const current = read(workspaceId);
-    if (!current) return fail('NOT_FOUND');
-    const base = current.avatar?.kind === 'generated'
-      ? current.avatar
-      : generatedAvatar(workspaceId, current.avatarSalt || '');
-    const initialVariant = Number.isInteger(base.variant) ? base.variant : generateAvatar(workspaceId).variant;
-    const baseShape = Number.isInteger(base.variant)
-      ? base.shape
-      : BOT_AVATAR_SHAPES[(Math.max(0, BOT_AVATAR_SHAPES.indexOf(base.shape)) + initialVariant) % BOT_AVATAR_SHAPES.length];
-    const nextHead = parts.head !== undefined ? parts.head : base.head;
-    const nextNeck = parts.neck !== undefined ? parts.neck : base.neck;
-    const nextBackdrop = parts.backdrop !== undefined ? parts.backdrop : base.backdrop;
-    const avatar = {
-      kind: 'generated',
-      shape: parts.shape ?? baseShape,
-      color: parts.color ?? base.color,
-      variant: initialVariant,
-      ...(nextHead !== undefined ? { head: nextHead } : {}),
-      ...(nextNeck !== undefined ? { neck: nextNeck } : {}),
-      ...(nextBackdrop !== undefined ? { backdrop: nextBackdrop } : {}),
-    };
-    return save({ ...current, avatar });
+    if (!isBotWorkspaceId(workspaceId) || !existsSync(file(workspaceId))) return fail('NOT_FOUND');
+    const profile = write(workspaceId, current => {
+      if (!current) return null;
+      const base = current.avatar?.kind === 'generated'
+        ? current.avatar
+        : generatedAvatar(workspaceId, current.avatarSalt || '');
+      const initialVariant = Number.isInteger(base.variant) ? base.variant : generateAvatar(workspaceId).variant;
+      const baseShape = Number.isInteger(base.variant)
+        ? base.shape
+        : resolveLegacyBotAvatarShape(base.shape, initialVariant);
+      const nextHead = parts.head !== undefined ? parts.head : base.head;
+      const nextNeck = parts.neck !== undefined ? parts.neck : base.neck;
+      const nextBackdrop = parts.backdrop !== undefined ? parts.backdrop : base.backdrop;
+      const avatar = {
+        kind: 'generated',
+        shape: parts.shape ?? baseShape,
+        color: parts.color ?? base.color,
+        variant: initialVariant,
+        ...(nextHead !== undefined ? { head: nextHead } : {}),
+        ...(nextNeck !== undefined ? { neck: nextNeck } : {}),
+        ...(nextBackdrop !== undefined ? { backdrop: nextBackdrop } : {}),
+      };
+      return { ...current, avatar, updatedAt: stamp(now) };
+    });
+    return profile ? { ok: true, profile } : fail('NOT_FOUND');
   }
 
   function installAvatar(workspaceId, sourcePath) {
