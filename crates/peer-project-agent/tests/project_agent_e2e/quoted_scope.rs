@@ -498,6 +498,7 @@ async fn legacy_direct_quote_only_accepts_the_first_canonical_session_id() {
         }),
         Box::new({
             let target = target.clone();
+            let other = other.clone();
             move |req| {
                 assert_quote_denial(req, &target, Some(&other), &[&target], "outside_quoted_scope");
                 sse_tool_call("right", "message_session", &json!({
@@ -517,19 +518,23 @@ async fn legacy_direct_quote_only_accepts_the_first_canonical_session_id() {
 async fn quoted_history_lookup_streams_beyond_the_snapshot_budget() {
     let fixture = QuoteFixture::new();
     let target = fixture.session("input-old", "old", "Historical work");
-    fixture.append(&fixture.parent, json!({
+    let mut history = vec![json!({
         "id":"reply-old","kind":"assistant","role":"assistant","content":"The older work remains open.",
         "meta":{"sessionStates":[{"sessionId":target.session_id}]},
+    })];
+    let payload = "x".repeat(190_000);
+    history.extend((0..45).map(|i| {
+        json!({
+            "id":format!("history-{i}"), "kind":"agent_turn", "role":"assistant", "content":"",
+            "rounds":[{"toolCalls":[{"result":{"blob":payload}}]}],
+        })
     }));
-    let filler = "x".repeat(1024 * 1024);
-    for i in 0..9 {
-        fixture.append(
-            &fixture.parent,
-            json!({
-                "id":format!("history-{i}"), "kind":"agent_turn", "role":"assistant", "content":filler,
-            }),
-        );
-    }
+    fixture
+        .host
+        .conversations()
+        .replace_messages(&fixture.parent, &history, false)
+        .unwrap()
+        .unwrap();
     assert_large_history(
         fixture.home.path(),
         &fixture.parent,
