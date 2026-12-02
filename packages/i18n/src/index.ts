@@ -1554,6 +1554,22 @@ export type TranslationKey =
   | 'updater.modal.installing'
   | 'updater.modal.installHint'
   | 'updater.modal.downloading'
+  | 'updater.transfer.connecting'
+  | 'updater.transfer.preparing'
+  | 'updater.transfer.verifying'
+  | 'updater.transfer.verifyingDetail'
+  | 'updater.transfer.verifyingHint'
+  | 'updater.transfer.downloadingVersion'
+  | 'updater.transfer.transferred'
+  | 'updater.transfer.subtitleTransferred'
+  | 'updater.transfer.packageSize'
+  | 'updater.transfer.hoverHint'
+  | 'updater.transfer.hoverHintOnly'
+  | 'updater.transfer.etaSeconds'
+  | 'updater.transfer.etaMinutes'
+  | 'updater.transfer.etaMinutesSeconds'
+  | 'updater.transfer.backgroundHint'
+  | 'updater.transfer.fallbackFull'
   | 'updater.modal.restartNow'
   | 'updater.modal.openReleasePage'
   | 'updater.modal.upToDate'
@@ -3144,6 +3160,22 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'updater.modal.installing': '正在安装 {version}',
     'updater.modal.installHint': '当前工作已保存。安装完成后将自动重启，通常需要 10–30 秒。',
     'updater.modal.downloading': '正在下载更新…',
+    'updater.transfer.connecting': '正在连接下载源…',
+    'updater.transfer.preparing': '准备下载 · {size}',
+    'updater.transfer.verifying': '正在校验安装包…',
+    'updater.transfer.verifyingDetail': '正在校验完整性并准备安装…',
+    'updater.transfer.verifyingHint': '即将准备就绪，完成后点击安装',
+    'updater.transfer.downloadingVersion': '正在下载 v{version}',
+    'updater.transfer.transferred': '已下载 {size}',
+    'updater.transfer.subtitleTransferred': '已下载 {size}',
+    'updater.transfer.packageSize': '约 {size}',
+    'updater.transfer.hoverHint': '点击查看详情',
+    'updater.transfer.hoverHintOnly': '点击查看下载详情',
+    'updater.transfer.etaSeconds': '剩余约 {seconds} 秒',
+    'updater.transfer.etaMinutes': '剩余约 {minutes} 分',
+    'updater.transfer.etaMinutesSeconds': '剩余约 {minutes} 分 {seconds} 秒',
+    'updater.transfer.backgroundHint': '下载在后台继续，关闭窗口不会中断。',
+    'updater.transfer.fallbackFull': '差分包不可用，已切换为完整安装包下载',
     'updater.modal.restartNow': '立即重启安装',
     'updater.modal.openReleasePage': '打开下载页面',
     'updater.modal.upToDate': '当前已是最新版本。',
@@ -4732,6 +4764,22 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'updater.modal.installHint':
       'Your work is saved. The app will restart automatically after install, usually 10–30 seconds.',
     'updater.modal.downloading': 'Downloading update…',
+    'updater.transfer.connecting': 'Connecting…',
+    'updater.transfer.preparing': 'Preparing · {size}',
+    'updater.transfer.verifying': 'Verifying update…',
+    'updater.transfer.verifyingDetail': 'Checking integrity and preparing to install…',
+    'updater.transfer.verifyingHint': 'Almost ready. Click Install when complete.',
+    'updater.transfer.downloadingVersion': 'Downloading v{version}',
+    'updater.transfer.transferred': '{size} downloaded',
+    'updater.transfer.subtitleTransferred': '{size}',
+    'updater.transfer.packageSize': '~{size}',
+    'updater.transfer.hoverHint': 'Click for details',
+    'updater.transfer.hoverHintOnly': 'Click for download details',
+    'updater.transfer.etaSeconds': '~{seconds}s left',
+    'updater.transfer.etaMinutes': '~{minutes}m left',
+    'updater.transfer.etaMinutesSeconds': '~{minutes}m {seconds}s left',
+    'updater.transfer.backgroundHint': 'The download continues in the background after you close this window.',
+    'updater.transfer.fallbackFull': 'The differential update couldn’t be used. Downloading the full installer.',
     'updater.modal.restartNow': 'Restart & install',
     'updater.modal.openReleasePage': 'Open download page',
     'updater.modal.upToDate': 'You are on the latest version.',

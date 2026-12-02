@@ -2,6 +2,9 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { UpdateChannelPreference } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { useUpdater } from '../state/useUpdater';
+import { useSmoothedUpdateProgress } from '../state/useSmoothedUpdateProgress';
+import { describeUpdateTransfer } from '../state/formatUpdateTransfer';
+import { UpdateProgressRing } from './UpdateProgressRing';
 import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import { Dropdown } from './Dropdown';
 
@@ -41,7 +44,12 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   const isAvailable = phase === 'available';
   const isDownloading = phase === 'downloading';
   const isReady = phase === 'downloaded';
-  const percent = Math.max(0, Math.min(100, Math.round(status?.percent ?? 0)));
+  const displayPercent = useSmoothedUpdateProgress(
+    status?.percent, status?.downloadStage, status?.totalBytes, isDownloading, status?.isFallbackFull,
+  );
+  const percent = Math.round(displayPercent);
+  const { verifying, pair, speed, title, connection, hasPercent } = describeUpdateTransfer(status ?? {}, i18n);
+  const telemetry = verifying ? title : [pair ?? connection, speed].filter(Boolean).join(' · ');
 
   return (
     <div className="general-panel">
@@ -63,9 +71,21 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
                 {i18n.t('updater.badge.install')}
               </button>
             ) : isDownloading ? (
-              <span className="updater-inline-progress">
-                {i18n.t('updater.badge.downloading', { percent })}
-              </span>
+              <div
+                className="updater-inline-progress"
+                role="progressbar"
+                aria-label={title}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={hasPercent ? percent : undefined}
+                aria-valuetext={[hasPercent ? `${percent}%` : null, telemetry].filter(Boolean).join(' · ')}
+              >
+                <span className="updater-inline-progress-value">
+                  <UpdateProgressRing size="sm" percent={hasPercent ? displayPercent : undefined} stage={status?.downloadStage} />
+                  {hasPercent ? <span>{percent}%</span> : null}
+                </span>
+                {telemetry ? <span>{telemetry}</span> : null}
+              </div>
             ) : (
               <button
                 type="button"

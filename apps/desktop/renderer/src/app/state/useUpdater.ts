@@ -1,5 +1,5 @@
-import type { UpdaterStatus } from '@peer-agent/protocol';
-import { useCallback, useEffect, useState } from 'react';
+import type { UpdaterEvent, UpdaterStatus } from '@peer-agent/protocol';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import { reduceUpdaterStatus } from './updaterStatus';
 
@@ -39,48 +39,50 @@ const channelStatusSubscribers = new Set<(status: UpdaterStatus) => void>();
 export function useUpdater(): UseUpdaterResult {
   const [status, setStatus] = useState<UpdaterStatus | null>(null);
 
+  const eventRevision = useRef(0);
   useEffect(() => {
-    channelStatusSubscribers.add(setStatus);
-    return () => { channelStatusSubscribers.delete(setStatus); };
+    const updateChannel = (next: UpdaterStatus) => setStatus(previous => previous
+      ? { ...previous, channel: next.channel, preference: next.preference }
+      : next);
+    channelStatusSubscribers.add(updateChannel);
+    return () => { channelStatusSubscribers.delete(updateChannel); };
   }, []);
-
-  // 初始快照。
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      try {
-        const snapshot = await clientApi.updaterGetStatus();
-        if (!cancelled) setStatus(snapshot ?? FALLBACK);
-      } catch {
-        if (!cancelled) setStatus(FALLBACK);
-      }
-    })();
+    let duringSnapshot: UpdaterEvent[] | null = [];
+    const unsubscribe = clientApi.onUpdaterEvent((event) => {
+      eventRevision.current += 1;
+      duringSnapshot?.push(event);
+      setStatus((prev) => reduceUpdaterStatus(prev ?? FALLBACK, event));
+    });
+    const receiveSnapshot = (snapshot: UpdaterStatus | undefined) => {
+      if (cancelled) return;
+      const events = duringSnapshot ?? [];
+      duringSnapshot = null;
+      setStatus(events.reduce(reduceUpdaterStatus, snapshot ?? FALLBACK));
+    };
+    void clientApi.updaterGetStatus().then(receiveSnapshot, () => receiveSnapshot(undefined));
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 
-  // 订阅主进程事件，增量合并到状态快照。
-  useEffect(() => {
-    const unsubscribe = clientApi.onUpdaterEvent((event) => {
-      setStatus((prev) => reduceUpdaterStatus(prev ?? FALLBACK, event));
-    });
-    return unsubscribe;
-  }, []);
-
   const check = useCallback(async () => {
+    const revision = eventRevision.current;
     try {
       const next = await clientApi.updaterCheck();
-      if (next) setStatus(next);
+      if (next && revision === eventRevision.current) setStatus(next);
     } catch {
       /* 错误经 updater:event(error) 反映 */
     }
   }, []);
 
   const download = useCallback(async () => {
+    const revision = eventRevision.current;
     try {
       const next = await clientApi.updaterDownload();
-      if (next) setStatus(next);
+      if (next && revision === eventRevision.current) setStatus(next);
     } catch {
       /* 错误经 updater:event(error) 反映 */
     }
@@ -95,9 +97,10 @@ export function useUpdater(): UseUpdaterResult {
   }, []);
 
   const openReleasePage = useCallback(async () => {
+    const revision = eventRevision.current;
     try {
       const next = await clientApi.updaterOpenReleasePage();
-      if (next) setStatus(next);
+      if (next && revision === eventRevision.current) setStatus(next);
     } catch {
       /* 打开外链失败，忽略 */
     }

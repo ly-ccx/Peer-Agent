@@ -80,12 +80,8 @@
     padding: 0 2px;
   }
 
-  .sidebar-version-percent {
-    font-size: 10px;
-    font-weight: 600;
-    color: var(--azure-seal);
+  .sidebar-version-progress-text {
     font-variant-numeric: tabular-nums;
-    min-width: 24px;
   }
 
   /* 完成态安装按钮：遵循 Frost 红线 1（Azure 不上 CTA），采用 G 级键帽 */
@@ -110,46 +106,89 @@
     opacity: 0.88;
   }
 
-  .sidebar-version-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: var(--ui-radius-circle);
-    background: var(--azure-seal);
-    box-shadow: 0 0 0 2px var(--paper-base);
+  .update-progress-ring {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
   }
 
-  /* 下载中：圆点原地升级为 mini 环形进度，按 --pa-update-pct(0~100) 顺时针填充。 */
-  .sidebar-version-dot.is-progress {
-    position: relative;
-    width: 12px;
-    height: 12px;
-    background:
-      conic-gradient(
-        var(--azure-seal) calc(var(--pa-update-pct, 0) * 1%),
-        var(--paper-sunken) 0
-      );
-    box-shadow: none;
-    transition: background var(--za-motion-medium) var(--za-ease-standard);
-    animation: motion-pulse-attention var(--za-motion-slow) var(--za-ease-spring) both;
+  .update-progress-ring > * {
+    grid-area: 1 / 1;
   }
 
-  .sidebar-version-dot.is-progress::after {
-    content: '';
-    position: absolute;
-    inset: 3px;
-    border-radius: var(--ui-radius-circle);
-    background: var(--paper-base);
+  .update-progress-ring-track {
+    stroke: color-mix(in srgb, var(--graphite-base) 14%, transparent);
   }
 
-  /* 进度环出现时的一次性强调：从徽标向外扩散的柔光环（不占布局、不挡点击）。 */
-  .sidebar-version-dot.is-progress::before {
-    content: '';
-    position: absolute;
-    inset: -3px;
-    border-radius: var(--ui-radius-circle);
+  .update-progress-ring-arc {
+    stroke: var(--azure-seal);
+  }
+
+  .update-progress-ring-arc.motion-pulse-soft {
+    --motion-pulse-floor: 0.78;
+    animation-duration: calc(var(--za-motion-slow) * 6);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .update-progress-ring-arc.motion-pulse-soft {
+      animation: none;
+    }
+  }
+
+  .bot-upgrade-value {
+    color: var(--graphite-base);
+    font-size: var(--ui-font-ring-value);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    letter-spacing: -0.02em;
+  }
+
+  .bot-upgrade-value[data-digits='3'] {
+    font-size: var(--ui-font-ring-value-compact);
+  }
+
+  .update-progress-tooltip {
+    position: fixed;
+    z-index: 999;
+    width: max-content;
+    min-width: min(196px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+    padding: 8px 10px;
+    border: 1px solid var(--chrome-hairline);
+    border-radius: var(--ui-radius-control);
+    color: var(--graphite-base);
+    background: var(--paper-raised);
+    box-shadow: var(--shadow-popover);
+    font-variant-numeric: tabular-nums;
+    line-height: var(--ui-line-control);
     pointer-events: none;
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--azure-seal) 55%, transparent);
-    animation: motion-halo var(--za-motion-slow) var(--za-ease-decelerate) 2 both;
+  }
+
+  .update-progress-tooltip-title {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: var(--ui-font-caption-emphasis);
+    font-weight: 600;
+  }
+
+  .update-progress-percent {
+    color: var(--azure-seal);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .update-progress-tooltip-transfer {
+    margin-top: 3px;
+    color: var(--graphite-soft);
+    font-size: var(--ui-font-caption);
+  }
+
+  .update-progress-tooltip-hint {
+    margin-top: 2px;
+    color: var(--graphite-fade);
+    font-size: var(--ui-font-caption-small);
   }
 
   /* ── 更新弹窗 ── */
@@ -437,16 +476,90 @@
     color: var(--graphite-soft);
   }
 
-  .updater-modal-error,
-  .updater-modal-downloading {
+  .updater-modal-error {
     margin: 0;
     font-size: 13px;
     line-height: 1.5;
     color: var(--graphite-soft);
   }
 
+  .updater-modal-transfer {
+    gap: 0;
+  }
+
+  .updater-modal-transfer-heading,
+  .updater-modal-telemetry,
+  .updater-modal-transfer-footer {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .updater-modal-transfer-heading .updater-modal-title {
+    font-size: var(--ui-font-body-lg);
+  }
+
+  .updater-modal-transfer-heading .update-progress-percent {
+    font-size: var(--ui-font-control);
+  }
+
+  .updater-modal-telemetry {
+    margin-top: 8px;
+    color: var(--graphite-soft);
+    font-size: var(--ui-font-meta);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .updater-modal-telemetry > :last-child:not(:only-child) {
+    text-align: end;
+  }
+
+  .updater-modal-fallback {
+    margin: 8px 0 0;
+    color: var(--graphite-soft);
+    font-size: var(--ui-font-meta);
+  }
+
+  .updater-modal-transfer-footer {
+    align-items: center;
+    margin-top: 12px;
+    color: var(--graphite-fade);
+    font-size: var(--ui-font-caption-emphasis);
+  }
+
+  .updater-modal-transfer-footer p {
+    margin: 0;
+  }
+
+  .updater-modal-transfer-footer .updater-btn {
+    flex: none;
+  }
+
+  .updater-inline-progress,
+  .updater-inline-progress-value {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .updater-inline-progress {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    color: var(--graphite-soft);
+    font-size: var(--ui-font-meta);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .updater-inline-progress-value {
+    flex: none;
+    color: var(--graphite-base);
+    font-weight: 600;
+  }
+
   .updater-modal-progress {
     height: 6px;
+    margin-top: 12px;
     border-radius: var(--ui-radius-pill);
     background: var(--paper-sunken);
     overflow: hidden;
@@ -458,6 +571,5 @@
     width: calc(var(--pa-update-pct, 0) * 1%);
     border-radius: inherit;
     background: var(--azure-seal);
-    transition: width var(--za-motion-medium) var(--za-ease-standard);
   }
 }

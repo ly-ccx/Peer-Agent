@@ -33,7 +33,7 @@ export async function checkUpdaterMinimize({ page, app, emitUpdaterEvent, report
               event,
               panel: box && { left: box.left, top: box.top, width: box.width, height: box.height },
               target: target && { left: target.left, top: target.top, width: target.width, height: target.height },
-              progress: bar?.getAttribute('aria-valuenow'), animation: panel.isConnected && panel.getAnimations().some(animation => animation.playState === 'running'),
+              progress: bar?.querySelector('.update-progress-ring')?.getAttribute('data-percent'), animation: panel.isConnected && panel.getAnimations().some(animation => animation.playState === 'running'),
               animations: panel.getAnimations().map(animation => ({ name: animation.animationName,
                 state: animation.playState, pending: animation.pending, currentTime: animation.currentTime,
                 endTime: animation.effect?.getComputedTiming().endTime })) });
@@ -101,8 +101,9 @@ export async function checkUpdaterMinimize({ page, app, emitUpdaterEvent, report
         assert.ok(active.some(frame => frame.animation));
       } else assert.equal(frames.slice(1).some(frame => frame.animation), false);
       const progress = page.locator('.bot-column-top .bot-upgrade.is-progress');
-      assert.equal(await progress.getAttribute('aria-valuenow'), '42');
+      await page.waitForFunction(() => document.querySelector('.bot-upgrade.is-progress .update-progress-ring')?.getAttribute('data-percent') === '42');
       assert.equal(await progress.locator('.bot-upgrade-value').textContent(), '42');
+      assert.ok(frames.some(frame => frame.progress === '0'), 'download starts at zero while the modal closes');
       const ring = await progress.boundingBox();
       assert.ok(ring && Math.abs(ring.width - ring.height) <= 6 && ring.width >= 24 && ring.width <= 34,
         'header must show a circular progress control');

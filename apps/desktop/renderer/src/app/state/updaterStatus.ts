@@ -1,43 +1,77 @@
 import type { UpdaterEvent, UpdaterStatus } from '@peer-agent/protocol';
 
-/**
- * 把主进程 updater 事件并进渲染层快照。
- *
- * 已下载或已失败之后不再接受 download-progress。字节下完时经常还会
- * 补一条 100% 的进度；若把它写回 downloading，进度弹窗会停在满格，
- * 安装按钮也不会出现。
- */
+const clearedTransfer = {
+  percent: undefined,
+  transferredBytes: undefined,
+  totalBytes: undefined,
+  bytesPerSecond: undefined,
+  downloadStage: undefined,
+  packageSizeBytes: undefined,
+  isFallbackFull: undefined,
+};
+
 export function reduceUpdaterStatus(base: UpdaterStatus, event: UpdaterEvent): UpdaterStatus {
-  switch (event.type) {
+  const { type, version, message, releaseUrl, releaseNotes, percent, ...telemetry } = event;
+  switch (type) {
     case 'checking-for-update':
-      return { ...base, phase: 'checking', error: undefined };
+      return { ...base, ...clearedTransfer, phase: 'checking', error: undefined };
     case 'update-available':
       return {
         ...base,
+        ...clearedTransfer,
         phase: 'available',
-        availableVersion: event.version,
-        releaseNotes: event.releaseNotes ?? base.releaseNotes,
+        availableVersion: version,
+        releaseNotes,
+        packageSizeBytes: event.packageSizeBytes,
         error: undefined,
+        releaseUrl: undefined,
       };
     case 'update-not-available':
-      return { ...base, phase: 'not-available', availableVersion: undefined };
+      return {
+        ...base,
+        ...clearedTransfer,
+        phase: 'not-available',
+        availableVersion: undefined,
+        releaseNotes: undefined,
+        error: undefined,
+        releaseUrl: undefined,
+      };
     case 'download-progress':
-      if (base.phase === 'downloaded' || base.phase === 'error') return base;
-      return { ...base, phase: 'downloading', percent: event.percent ?? base.percent };
+      // A connecting event explicitly starts a retry. Late samples leave terminal phases intact.
+      if (base.phase === 'downloaded' || (base.phase === 'error' && telemetry.downloadStage !== 'connecting')) return base;
+      return {
+        ...base,
+        // A staged event carries a fresh sample. Legacy percent-only events remain partial updates.
+        ...(telemetry.downloadStage ? {
+          transferredBytes: undefined,
+          totalBytes: undefined,
+          bytesPerSecond: undefined,
+        } : {}),
+        ...telemetry,
+        phase: 'downloading',
+        percent: percent ?? base.percent,
+        error: undefined,
+        releaseUrl: undefined,
+      };
     case 'update-downloaded':
       return {
         ...base,
+        ...telemetry,
         phase: 'downloaded',
         percent: 100,
-        availableVersion: event.version ?? base.availableVersion,
-        releaseNotes: event.releaseNotes ?? base.releaseNotes,
+        bytesPerSecond: undefined,
+        availableVersion: version ?? base.availableVersion,
+        releaseNotes: releaseNotes ?? base.releaseNotes,
+        error: undefined,
+        releaseUrl: undefined,
       };
     case 'error':
       return {
         ...base,
+        ...clearedTransfer,
         phase: 'error',
-        error: event.message,
-        releaseUrl: event.releaseUrl ?? base.releaseUrl,
+        error: message,
+        releaseUrl: releaseUrl ?? base.releaseUrl,
       };
     default:
       return base;
