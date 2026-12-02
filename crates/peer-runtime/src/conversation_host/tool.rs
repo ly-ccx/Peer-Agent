@@ -229,7 +229,7 @@ impl Host<'_> {
         } else {
             effect.read_scope()?
         }
-        .map(Path::to_owned);
+        .map(|path| (path.to_owned(), effect.read_path_unavailable()));
         let (call_id, dispatch, message_id) = self
             .prepare_tool_intent(
                 &call.name,
@@ -314,6 +314,8 @@ impl Host<'_> {
                 self.publication(receipt)?;
                 self.launch(effect, &mut grant, &dispatch).await?
             }
+        } else if let Some(error) = grant.read_path_error {
+            (EffectOutcome::not_dispatched(error.0), None, false)
         } else {
             (
                 EffectOutcome {
@@ -389,7 +391,7 @@ impl Host<'_> {
             None
         };
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",call.name,outcome.status),"artifactRefs":outcome.artifacts}});
-        if let Some(extra) = evidence {
+        if let Some(extra) = evidence.filter(|_| grant.read_path_error.is_none()) {
             result["evidence"]
                 .as_object_mut()
                 .ok_or(HostError("evidence_invalid"))?
@@ -407,6 +409,11 @@ impl Host<'_> {
         }
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
+        }
+        if let Some(error) = grant.read_path_error {
+            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
+            result["evidence"]["summary"] =
+                json!(format!("{}: not dispatched ({})", call.name, error.0));
         }
         if !grant.additional.is_empty() {
             result["evidence"]["readScopeDecisions"] = json!(grant.additional);

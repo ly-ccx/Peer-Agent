@@ -164,7 +164,7 @@ function AssistantContentImpl({
     return null;
   }
 
-  const processingSummary = buildProcessingSummary(groups, durationMs, isStreaming, isZh);
+  const processingSummary = buildProcessingSummary(groups, durationMs, processingIsActive, isZh);
   // 过程进行中：按「思考段(可折叠) ↔ 工具卡(外露) ↔ 正文(外露)」交错渲染，
   // 保持思考→工具→正文→思考的原始顺序；只有末尾思考段是 live 状态栏，
   // 之前的思考段收起为「已思考」摘要；工具卡片始终可见，不被折进思考块。
