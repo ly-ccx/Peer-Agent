@@ -3618,6 +3618,10 @@ impl NativeProjectHost {
         let at = now_iso();
         if !conflict && text == "合回改动" {
             plan["delegationOrigin"]["handoffAuthorizedAt"] = json!(at);
+            if plan["handoffRepair"]["targetTip"].is_string() {
+                plan["delegationOrigin"]["handoffAuthorizedTargetTip"] =
+                    plan["deliveryBinding"]["expectedTargetTip"].clone();
+            }
             plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
             plan["updatedAt"] = json!(at);
             self.supervisor.save_plan_json(&plan)?;
@@ -3628,11 +3632,22 @@ impl NativeProjectHost {
             let stopped_reason = plan["deliveryHandoff"]["stoppedReason"]
                 .as_str()
                 .unwrap_or("merge_conflict");
+            let repair_tip = if stopped_reason == "target_tip_changed"
+                || plan["handoffRepair"]["targetTip"].is_string()
+            {
+                Some(self.supervisor.target_tip_for_handoff_repair(&plan)?)
+            } else {
+                None
+            };
             let target_branch = plan["deliveryBinding"]["targetBranch"]
                 .as_str()
                 .unwrap_or("HEAD");
+            let target = repair_tip.as_deref().map_or_else(
+                || target_branch.into(),
+                |tip| format!("{target_branch}（提交 {tip}）"),
+            );
             let instruction = format!(
-                "用户要求解决合回问题：{stopped_reason}。在自己的 worktree 中整合目标分支 {target_branch}，解决冲突并重新验证，再交回结果。"
+                "用户要求解决合回问题：{stopped_reason}。基于目标分支 {target} 处理合回问题，只修改自己的 worktree，提交并重新验证，再交回结果。"
             );
             let origin = &plan["delegationOrigin"];
             let next = |key: &str| {
@@ -3671,6 +3686,7 @@ impl NativeProjectHost {
             plan["qualityReview"] = Value::Null;
             plan["handoffRepair"] = json!({
                 "requestedAt":at, "priorHandoff":std::mem::take(&mut plan["deliveryHandoff"]),
+                "targetTip": repair_tip,
             });
             for key in [
                 "deliveryReview",
@@ -3685,6 +3701,7 @@ impl NativeProjectHost {
             // This answer authorizes work on the task branch. The next
             // reviewed result has its own handoff card and authorization.
             plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
+            plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
             plan["delegationOrigin"]["independentVerifier"] = Value::Null;
             plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
             plan["delegationOrigin"]["executionGeneration"] =

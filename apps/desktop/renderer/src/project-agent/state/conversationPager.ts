@@ -155,6 +155,8 @@ export function createConversationPager({ read, publish, seed, onHistoryReplaced
     if (!before && !bridge && latest?.sourceVersion) {
       firstRead = await conditional(latest.sourceVersion);
       if (!firstRead || stopped) return;
+      // Core reserves refresh for a broken history boundary. A continuous
+      // fallback arrives as a regular window and shares the merge path below.
       if (firstRead.status === 'refresh') {
         if (!firstRead.sourceVersion || !Array.isArray(firstRead.messages)) throw new Error('Conversation window is incomplete');
         const previous = new Map(messages.map(message => [message.id, message]));

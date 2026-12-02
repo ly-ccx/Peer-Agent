@@ -849,20 +849,46 @@ async fn adr144_user_controls_reconcile_interrupted_writes_after_git_settles() {
 
 #[tokio::test]
 async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval() {
+    repaired_handoff(false).await;
+}
+
+#[tokio::test]
+async fn adr144_repaired_target_tip_requires_review_and_a_fresh_handoff_approval() {
+    repaired_handoff(true).await;
+}
+
+async fn repaired_handoff(tip_changed: bool) {
     let f = Fixture::new();
     let mut profile = f.host.profiles().read(&f.scope).unwrap();
     profile.acceptance_policy = Some("confirm".into());
-    profile.auto_handoff_on_policy_accept = false;
+    profile.auto_handoff_on_policy_accept = tip_changed;
     f.host.profiles().save(profile).unwrap();
     let repo = f.workspace.path();
     init(repo);
-    git(repo, &["branch", "baseline"]);
-    fs::write(repo.join("file"), "worker target").unwrap();
-    git(repo, &["add", "file"]);
-    let target = commit(repo, "target");
-    let (summary, mut plan) = f.spawn("auto", None, Some("baseline"));
+    let supervisor = f.host.supervisor();
+    let mut request = f.request("auto", None, None);
+    if !tip_changed {
+        git(repo, &["branch", "baseline"]);
+        fs::write(repo.join("file"), "worker target").unwrap();
+        git(repo, &["add", "file"]);
+        commit(repo, "target");
+        request.base_ref = Some("baseline".into());
+    }
+    let summary = supervisor.spawn_session(request, true).unwrap();
+    let mut plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    let bound_tip = plan["deliveryBinding"]["expectedTargetTip"].clone();
     let original = worker_commit(&plan);
     reviewed(&f, &mut plan);
+    let (target, stopped_reason) = if tip_changed {
+        fs::write(repo.join("target-only"), "new target content").unwrap();
+        git(repo, &["add", "target-only"]);
+        (
+            commit(repo, "advance target after review"),
+            "target_tip_changed",
+        )
+    } else {
+        (git(repo, &["rev-parse", "HEAD"]), "merge_conflict")
+    };
     let answer_id = |plan: &Value, conflict| {
         let handoff = &plan["deliveryHandoff"];
         let question = crate::acceptance::handoff_question_id(
@@ -880,9 +906,9 @@ async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval
             .unwrap()
     };
     let first = answer(&answer_id(&plan, false), "合回改动");
-    assert_eq!(first["outcome"]["reason"], "merge_conflict");
-    let supervisor = f.host.supervisor();
+    assert_eq!(first["outcome"]["reason"], stopped_reason);
     let stopped = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(stopped["deliveryBinding"]["expectedTargetTip"], bound_tip);
     assert!(stopped["delegationOrigin"]["handoffAuthorizedAt"].is_string());
     let stale = answer_id(&stopped, true);
     assert_eq!(answer(&stale, "让任务自己解决")["repairing"], true);
@@ -892,23 +918,37 @@ async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval
     assert!(repairing["deliveryHandoff"].is_null());
     assert_eq!(
         repairing["handoffRepair"]["priorHandoff"]["stoppedReason"],
-        "merge_conflict"
+        stopped_reason
     );
+    assert_eq!(repairing["deliveryBinding"]["expectedTargetTip"], bound_tip);
 
     let root = tree(&repairing["deliveryBinding"]);
-    fs::write(root.join("file"), "worker target").unwrap();
-    fs::write(root.join("delivered"), "resolution").unwrap();
-    let model = start_mock_server(vec![
-        Box::new(|req| {
-            assert!(req.to_string().contains("用户要求解决合回问题"));
+    let mut responses: Vec<ScriptHandler> = Vec::new();
+    if tip_changed {
+        assert_eq!(repairing["handoffRepair"]["targetTip"], target);
+        let target_commit = target.clone();
+        responses.push(Box::new(move |req| {
+            assert!(req.to_string().contains(&target_commit));
             sse_tool_call(
-                "repair-commit",
-                "commit_task_changes",
-                &json!({"paths":["file","delivered"],"message":"Preserve target and finish repair"}),
+                "repair-files",
+                "write_file",
+                &json!({"path":"delivered", "content":"resolution"}),
             )
-        }),
-        Box::new(|_| sse_text("Committed and repaired the merge.")),
-    ]);
+        }));
+    } else {
+        fs::write(root.join("file"), "worker target").unwrap();
+        fs::write(root.join("delivered"), "resolution").unwrap();
+    }
+    responses.push(Box::new(|req| {
+        assert!(req.to_string().contains("用户要求解决合回问题"));
+        sse_tool_call(
+            "repair-commit",
+            "commit_task_changes",
+            &json!({"paths":["file","delivered"],"message":"Preserve target and finish repair"}),
+        )
+    }));
+    responses.push(Box::new(|_| sse_text("Committed and repaired the merge.")));
+    let model = start_mock_server(responses);
     let episode = f
         .host
         .run_promoted_session(
@@ -932,9 +972,13 @@ async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval
     assert!(repaired["resultAcceptance"].is_null());
     let new_head = repaired["deliveryReview"]["snapshot"]["taskHead"]
         .as_str()
-        .unwrap();
+        .unwrap_or_else(|| panic!("delivery review missing after repair: {repaired}"));
     assert_ne!(new_head, original);
     assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
+    if tip_changed {
+        assert_eq!(repaired["deliveryReview"]["snapshot"]["targetTip"], target);
+        assert_eq!(repaired["deliveryBinding"]["expectedTargetTip"], target);
+    }
 
     let decision = f
         .host
@@ -943,8 +987,20 @@ async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval
     assert_eq!(decision.accepted_by.as_deref(), Some("user"));
     let awaiting = supervisor.read_plan(&summary.plan_id).unwrap();
     assert!(awaiting["delegationOrigin"]["handoffAuthorizedAt"].is_null());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
     assert_eq!(answer(&stale, "让任务自己解决")["handled"], false);
     let handed_off = answer(&answer_id(&awaiting, false), "合回改动");
     assert_eq!(handed_off["outcome"]["status"], "delivered");
     assert_eq!(fs::read(repo.join("delivered")).unwrap(), b"resolution");
+    if tip_changed {
+        let delivered = supervisor.read_plan(&summary.plan_id).unwrap();
+        assert_eq!(
+            delivered["delegationOrigin"]["handoffAuthorizedTargetTip"],
+            target
+        );
+        assert_eq!(
+            fs::read(repo.join("target-only")).unwrap(),
+            b"new target content"
+        );
+    }
 }

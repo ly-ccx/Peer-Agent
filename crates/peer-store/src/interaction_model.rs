@@ -106,6 +106,27 @@ fn query_version(source: &str, query: &str) -> String {
     format!("{source}.{:x}", Sha256::digest(query))
 }
 
+// The version is opaque to consumers. The canonical file identity and length
+// let a bounded fallback distinguish an append from an atomic history rewrite
+// even while the disposable SQLite index has no matching append boundary.
+fn same_history(previous: &str, current: &str) -> bool {
+    fn boundary(version: &str) -> Option<(&str, u64, &str, &str)> {
+        let (_, suffix) = version.split_once('.')?;
+        let (generation, suffix) = suffix.split_once('.')?;
+        let (bytes, suffix) = suffix.split_once('.')?;
+        let (body, query) = suffix.split_once('.')?;
+        Some((generation, bytes.parse().ok()?, body, query))
+    }
+    let Some((generation, bytes, body, query)) = boundary(previous) else {
+        return false;
+    };
+    boundary(current).is_some_and(|(new_generation, new_bytes, new_body, new_query)| {
+        generation == new_generation
+            && query == new_query
+            && (new_bytes > bytes || (new_bytes == bytes && new_body == body))
+    })
+}
+
 impl ConversationStore {
     pub fn interaction_reader<'a>(
         &self,
@@ -158,8 +179,21 @@ impl ConversationStore {
             ))
         );
         let scope_epoch = files::fingerprint(&scopes);
+        #[cfg(not(windows))]
+        let body_key = records
+            .body_version
+            .as_ref()
+            .map(|body| (body.dev, body.ino));
+        #[cfg(windows)]
+        let body_key = physical_sources[1];
+        let history_generation = Sha256::digest(format!(
+            "{namespace}:{body_key:?}:{}",
+            files::fingerprint(std::slice::from_ref(&records.stream_version))
+        ));
+        let body_bytes = records.body_version.as_ref().map_or(0, |body| body.size);
+        let body_stamp = files::fingerprint(std::slice::from_ref(&records.body_version));
         let version = format!(
-            "{:x}",
+            "{:x}.{history_generation:x}.{body_bytes}.{body_stamp}",
             Sha256::digest(format!("{projection_version}:{index}:{scope_epoch}"))
         );
         let model = root
@@ -245,7 +279,10 @@ impl InteractionReader<'_> {
             verify_on_miss,
         } = query;
         let source_version = query_version(&self.version, query);
-        let refreshing = offered_version.is_some();
+        let full_window_change = match offered_version {
+            Some(offered) if !same_history(offered, &source_version) => InteractionChange::Refresh,
+            _ => InteractionChange::Window,
+        };
         let mut window = match self.checked_model() {
             Ok((db, published)) => {
                 if offered_version == Some(source_version.as_str()) && continuation.is_none() {
@@ -317,18 +354,19 @@ impl InteractionReader<'_> {
                         turns,
                         has_more,
                         source_version,
-                        change: if refreshing {
-                            InteractionChange::Refresh
-                        } else {
-                            InteractionChange::Window
-                        },
+                        change: full_window_change,
                     }
                 }
             }
             Err(StoreError::ReadModelRebuilding) => {
                 let tail = match self.tail() {
                     Err(StoreError::ReadModelRebuilding) if verify_on_miss => {
-                        return self.compatibility_window(limit, before, source_version);
+                        return self.compatibility_window(
+                            limit,
+                            before,
+                            source_version,
+                            full_window_change,
+                        );
                     }
                     result => result?,
                 };
@@ -351,7 +389,12 @@ impl InteractionReader<'_> {
                 }
                 if !tail.complete && (!before_found || visible.is_empty()) {
                     if verify_on_miss {
-                        return self.compatibility_window(limit, before, source_version);
+                        return self.compatibility_window(
+                            limit,
+                            before,
+                            source_version,
+                            full_window_change,
+                        );
                     }
                     return Err(StoreError::ReadModelRebuilding);
                 }
@@ -380,11 +423,7 @@ impl InteractionReader<'_> {
                     turns,
                     has_more,
                     source_version,
-                    change: if refreshing {
-                        InteractionChange::Refresh
-                    } else {
-                        InteractionChange::Window
-                    },
+                    change: full_window_change,
                 }
             }
             Err(error) => return Err(error),
@@ -407,6 +446,7 @@ impl InteractionReader<'_> {
         limit: usize,
         before: Option<&str>,
         source_version: String,
+        change: InteractionChange,
     ) -> Result<InteractionWindow, StoreError> {
         let mut selected = VecDeque::new();
         let mut offset = 0;
@@ -460,7 +500,7 @@ impl InteractionReader<'_> {
             turns,
             has_more: has_more || clipped,
             source_version,
-            change: InteractionChange::Window,
+            change,
         })
     }
 
@@ -1488,6 +1528,42 @@ mod tests {
     }
 
     #[test]
+    fn bounded_tail_during_rebuild_keeps_continuous_history_and_detects_replacement() {
+        let fixture = Fixture::new();
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let first = read(&reader, 1, None, "latest", None, None).unwrap();
+        fs::remove_file(&reader.model).unwrap();
+        fixture.append("reply-3", 3);
+        let reader = fixture.reader();
+        let append = read(
+            &reader,
+            1,
+            None,
+            "latest",
+            Some(&first.source_version),
+            None,
+        )
+        .unwrap();
+        assert_eq!(append.change, InteractionChange::Window);
+        assert_eq!(append.messages[0]["id"], "reply-3");
+
+        fixture.replace(&["input-rewritten", "reply-2", "reply-3"], 4);
+        let reader = fixture.reader();
+        let replacement = read(
+            &reader,
+            1,
+            None,
+            "latest",
+            Some(&append.source_version),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replacement.change, InteractionChange::Refresh);
+        assert_eq!(replacement.messages[0]["id"], "reply-3");
+    }
+
+    #[test]
     fn provisional_and_damaged_sources_never_match_an_old_window() {
         let fixture = Fixture::new();
         let reader = fixture.reader();
@@ -1546,7 +1622,12 @@ mod tests {
         fixture.metadata(4, 4);
         let reader = fixture.reader();
         let page = reader
-            .compatibility_window(1, Some("anchor"), "before".into())
+            .compatibility_window(
+                1,
+                Some("anchor"),
+                "before".into(),
+                InteractionChange::Window,
+            )
             .unwrap();
         assert_eq!(page.messages[0]["id"], "first");
     }

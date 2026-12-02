@@ -1241,7 +1241,7 @@ mod tests {
         run_git(&handle.worktree_path, &["add", "new.txt"]).unwrap();
         run_git(&handle.worktree_path, &["commit", "-m", "add new"]).unwrap();
 
-        let task = adapter.delivery_snapshot(&handle).unwrap().unwrap();
+        let task = adapter.delivery_snapshot(&handle, None).unwrap().unwrap();
         let merge = adapter
             .plan_merge(&handle, &handle.baseline_commit, &task.task_head)
             .unwrap()

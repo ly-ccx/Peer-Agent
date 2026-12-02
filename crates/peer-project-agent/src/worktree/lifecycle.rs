@@ -15,6 +15,8 @@ pub(crate) struct DeliverySnapshot {
     pub task_head: String,
     pub base_sha: String,
     pub diff_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_tip: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -212,15 +214,35 @@ impl GoalWorktreeAdapter {
         clean(&handle.worktree_path, false)
     }
 
+    pub(crate) fn target_tip_for_repair(
+        &self,
+        handle: &WorktreeHandle,
+    ) -> Result<String, ProjectError> {
+        let tip = resolve_commit(&handle.repository_root, "HEAD")
+            .ok_or_else(|| ProjectError::code("target_tip_changed"))?;
+        if let Some(HandoffOutcome::Stopped { reason, detail }) =
+            self.verify_target_tip(handle, &tip)?
+        {
+            return Err(ProjectError::new(reason, detail));
+        }
+        Ok(tip)
+    }
+
     pub(crate) fn delivery_snapshot(
         &self,
         handle: &WorktreeHandle,
+        repair_tip: Option<&str>,
     ) -> Result<Option<DeliverySnapshot>, ProjectError> {
         if !clean(&handle.worktree_path, false)? {
             return Ok(None);
         }
         let task_head = resolve_commit(&handle.worktree_path, "HEAD")
             .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+        if let Some(tip) = repair_tip
+            && self.verify_target_tip(handle, tip)?.is_some()
+        {
+            return Ok(None);
+        }
         let diff = self.delivery_diff(handle, &task_head)?;
         if resolve_commit(&handle.worktree_path, "HEAD").as_ref() != Some(&task_head)
             || !clean(&handle.worktree_path, false)?
@@ -231,6 +253,7 @@ impl GoalWorktreeAdapter {
             task_head,
             base_sha: handle.baseline_commit.clone(),
             diff_sha256: format!("{:x}", Sha256::digest(diff.as_bytes())),
+            target_tip: repair_tip.map(str::to_owned),
         }))
     }
 
