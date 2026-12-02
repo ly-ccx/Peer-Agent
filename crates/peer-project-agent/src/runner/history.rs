@@ -43,7 +43,7 @@ pub(super) fn model_row(message: &Value) -> bool {
 }
 
 impl TurnHistory {
-    pub(super) fn withheld(inputs: &[ProjectInput]) -> Self {
+    pub(super) fn new(inputs: &[ProjectInput]) -> Self {
         Self {
             quoted_messages: QuotedMessages::new(inputs),
             ..Self::default()
@@ -208,7 +208,7 @@ pub(super) fn read_turn_history(
 ) -> Result<TurnHistory, StoreError> {
     let (mut history, source) = store.fold_committed(
         id,
-        || TurnHistory::withheld(inputs),
+        || TurnHistory::new(inputs),
         |history, row, bytes| {
             history.observe(row, bytes, anchors, deferred);
             Ok(())

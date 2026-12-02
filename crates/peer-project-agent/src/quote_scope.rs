@@ -1,6 +1,7 @@
 //! Resolve ADR 80 quote scope from committed messages and delegated plan facts.
 
 use crate::{ProjectInput, SessionSupervisor};
+use peer_store::memory_markdown::credential_kind;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -296,13 +297,24 @@ fn diagnostic_id(id: &str) -> Option<&str> {
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        && credential_kind(id).is_none())
     .then_some(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_ids_exclude_paths_and_credential_shaped_values() {
+        assert_eq!(diagnostic_id("reply-turn-123"), Some("reply-turn-123"));
+        assert_eq!(diagnostic_id("path/to/a/file"), None);
+        assert_eq!(
+            diagnostic_id("ghp_000000000000000000000000000000000000"),
+            None
+        );
+    }
 
     #[test]
     fn successor_walk_stops_at_cycles_and_depth_limit() {

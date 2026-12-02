@@ -2475,7 +2475,7 @@ impl ProjectAgentRunner {
                 opts.user_inputs,
             )?
         } else {
-            history::TurnHistory::withheld(opts.user_inputs)
+            history::TurnHistory::new(opts.user_inputs)
         };
         let quote_scope = selected.quoted_messages.resolve(
             &self.supervisor,
