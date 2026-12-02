@@ -304,6 +304,7 @@ fn truncation_replacement_rewrite_and_conflicting_suffix_retain_pending() {
         "replace",
         "rewrite-and-append",
         "conflict",
+        "timestamp-conflict",
         "corrupt",
         "partial",
     ] {
@@ -359,6 +360,11 @@ fn truncation_replacement_rewrite_and_conflicting_suffix_retain_pending() {
                             .replace("tool-result://call-A", "tool-result://call-\\u0041");
                         append_bytes(&path, format!("{escaped}\n").as_bytes());
                     }
+                    "timestamp-conflict" => {
+                        let mut conflict = row.clone();
+                        conflict["createdAt"] = json!("2026-11-18T00:01:00.000Z");
+                        append_bytes(&path, format!("{conflict}\n").as_bytes());
+                    }
                     "corrupt" => append_bytes(&path, b"{unrelated broken json}\n"),
                     "partial" => append_bytes(&path, br#"{"evidenceRef":"unrelated""#),
                     _ => unreachable!(),
@@ -369,7 +375,7 @@ fn truncation_replacement_rewrite_and_conflicting_suffix_retain_pending() {
         assert_eq!(
             error,
             Some(match mutation {
-                "conflict" => StoreError::EvidenceInvalid,
+                "conflict" | "timestamp-conflict" => StoreError::EvidenceInvalid,
                 "corrupt" | "partial" => StoreError::HistoryCorrupt,
                 _ => StoreError::VersionChanged,
             }),

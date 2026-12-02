@@ -333,7 +333,7 @@ fn refs_for_plan_and_conversations_matches_list_queries_and_refreshes_on_append(
 }
 
 #[test]
-fn a_streamless_criterion_can_be_checked_again_under_the_same_reference() {
+fn a_host_criterion_can_be_checked_again_under_the_same_reference() {
     let root = tempfile::tempdir().unwrap();
     let index = EvidenceIndexStore::new(root.path());
     let (grant, mut result) = facts();
@@ -343,8 +343,8 @@ fn a_streamless_criterion_can_be_checked_again_under_the_same_reference() {
     let save = |result: &Value| {
         index.register(
             &HostToolEvidence {
-                stream_id: None,
-                tool_name: "verify_criterion",
+                stream_id: Some("host-verifier"),
+                tool_name: "host_verify_criterion",
                 capability_id: "local.verify.criterion",
                 ..report(&grant, result)
             },

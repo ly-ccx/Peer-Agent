@@ -572,6 +572,14 @@ fn interactive(row: &Value) -> bool {
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["kind"] == "interactive"))
 }
+fn is_repeated_host_criterion(row: &Value) -> bool {
+    // Deterministic verification re-observes a criterion under a synthetic
+    // origin, using a fixed key and a new checked-at time on each observation.
+    row["streamId"] == "host-verifier"
+        && row["toolName"] == "host_verify_criterion"
+        && row["capabilityId"] == "local.verify.criterion"
+}
+
 fn merge(mut current: Value, incoming: &Value) -> Result<Value, StoreError> {
     if interactive(&current) || interactive(incoming) {
         return Err(StoreError::EvidenceUnsupported);
@@ -588,9 +596,8 @@ fn merge(mut current: Value, incoming: &Value) -> Result<Value, StoreError> {
         ]
         .iter()
         .any(|key| current[*key] != incoming[*key])
-            // A stream-bound key is a single dispatch. A streamless criterion
-            // can be observed again under the same synthetic tool-result key.
-            || current["streamId"].is_string() && current["createdAt"] != incoming["createdAt"]
+            || !is_repeated_host_criterion(&current)
+                && current["createdAt"] != incoming["createdAt"]
             || ["planId", "bodyPreview"].iter().any(|key| {
                 current
                     .get(key)
