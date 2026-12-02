@@ -154,7 +154,11 @@ export function registerDesktopProjectAgent({
     classicCoreBridge?.isProjectBotHostOwnedOrPending?.() === true
     || classicCoreBridge?.isProjectBotHostActive?.() === true
   );
-  const ownsProject = workspaceId => runtimeEnabled() && !rustBotHostOwned() && profileStore.read(workspaceId)?.status === 'active' && holdsLease(workspaceId) === true;
+  function isStockProject(workspaceId) {
+    const profile = profileStore.read(workspaceId);
+    return profile?.status === 'active' && profile.kind !== 'global';
+  }
+  const ownsProject = workspaceId => runtimeEnabled() && !rustBotHostOwned() && isStockProject(workspaceId) && holdsLease(workspaceId) === true;
   const executionScheduler = agentTurnExecutor?.executionScheduler ?? goalRunner?.executionScheduler ?? createExecutionScheduler();
   executionScheduler.configure({ rootDir: runtimeRoot, getConcurrency: () => readRuntimePolicy()?.projectAgent?.concurrency, isWorkspaceReady: workspaceId => host?.isReady(workspaceId) === true,
     isPlanRecoveryHeld: plan => host?.sessionHeld(plan?.delegationOrigin?.workspaceId, plan?.delegationOrigin?.sessionId) === true });
@@ -449,14 +453,14 @@ export function registerDesktopProjectAgent({
     rootDir: runtimeRoot,
     readLeaseEpoch,
     holdsLease: ownsProject,
-    acquireLease: workspaceId => { if (runtimeEnabled() && !rustBotHostOwned() && profileStore.read(workspaceId)?.status === 'active') return acquireLease?.(workspaceId); },
+    acquireLease: workspaceId => { if (runtimeEnabled() && !rustBotHostOwned() && isStockProject(workspaceId)) return acquireLease?.(workspaceId); },
     readMessages: readCanonicalMessages,
     readInputFacts: inputFacts || readCanonicalMessages,
     restoreQueue: workspaceId => { interactive.recoverWorkspace(workspaceId); applyStartupApprovalRecovery({approvalStore, goalPlanStore, canRecover: row => row.workspaceId === workspaceId}); return supervisor.recoverQueue(workspaceId); },
     recoverTasks: workspaceId => goalRunner?.recoverContextCheckpoints?.({ workspaceId, deferPump: true }),
     restoreWatches:objectiveWatches.restore,stopWatches:objectiveWatches.stopWorkspace,
     activateSessions: workspaceId => supervisor.resumeRecovered(workspaceId),
-    listWorkspaceIds: () => (rustBotHostOwned() ? [] : directory.workspaceIds()),
+    listWorkspaceIds: () => (rustBotHostOwned() ? [] : directory.workspaceIds().filter(isStockProject)),
     readOwnedWorkspaceIds: ids => (runtimeEnabled() && !rustBotHostOwned()) ? ids.filter(id => holdsLease(id) === true) : [],
     resolveConversationId,
     hasMessage,

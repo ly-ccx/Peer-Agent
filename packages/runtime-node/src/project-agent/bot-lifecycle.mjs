@@ -309,7 +309,7 @@ export function createBotLifecycle({
     if (!isBotWorkspaceId(workspaceId)) return fail('INVALID_WORKSPACE');
     let profile = profiles.read(workspaceId);
     if (!profile) return fail('NOT_FOUND');
-    if (profile.kind === 'global') return fail('BUILTIN_GLOBAL_BOT_PROTECTED');
+    if (profile.kind === 'global' || registry?.isProtectedWorkspace?.(workspaceId)) return fail('BUILTIN_GLOBAL_BOT_PROTECTED');
     if (profile.status === 'archived' && !profile.deletionCleanup) return { ok: true, profile, reused: true };
     if (profile.managed === true && options.confirmManaged !== true) return fail('CONFIRM_REQUIRED');
     const folder = profile.deletionCleanup?.folder || workspacePath(workspaceId);

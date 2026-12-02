@@ -326,6 +326,11 @@ export function createProjectRegistry({
 
   return {
     diagnosticSnapshot,
+    isProtectedWorkspace(workspaceId) {
+      const entry = findById({ projects: list() }, workspaceId);
+      return isRemoteWorkspaceId(workspaceId)
+        && (protectedBot(workspaceId) || (entry !== null && protectedTarget(entry.path)));
+    },
     ensureForPath(folderPath) {
       const folder = normalizePath(folderPath);
       if (!folder) return null;

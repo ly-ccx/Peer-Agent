@@ -1146,10 +1146,17 @@ mod tests {
         let path = root.path().canonicalize().unwrap();
         std::fs::write(sandbox.join("example.txt"), "private sandbox text").unwrap();
         let store = PolicyStore::new(home.path());
+        let managed_root = path.join("managed");
+        std::fs::write(
+            home.path().join("settings.json"),
+            json!({"projectAgent":{"managedRoot":managed_root}}).to_string(),
+        )
+        .unwrap();
         for (index, decision) in [
             LocalPermissionDecision::Deny,
             LocalPermissionDecision::ApproveSession,
             LocalPermissionDecision::Cancel,
+            LocalPermissionDecision::Approve,
             LocalPermissionDecision::Approve,
         ]
         .into_iter()
@@ -1219,15 +1226,33 @@ mod tests {
                 assert_eq!(list.result["status"], "success");
                 assert_eq!(list.result["output"]["items"], json!([]));
             }
-            let receipt = native.execute_with_id(format!("create-{index}"),ModelToolCall {
-                name:"create_project_bot".into(),arguments:json!({"mode":"bind","folderPath":path,"displayName":"Reviewed"}),native_chat:None,
-            }).await.unwrap();
+            let expected_path = if index == 4 {
+                managed_root.join("Native reports")
+            } else {
+                path.clone()
+            };
+            let args = if index == 4 {
+                json!({"mode":"managed","displayName":"Native reports"})
+            } else {
+                json!({"mode":"bind","folderPath":path,"displayName":"Reviewed"})
+            };
+            let receipt = native
+                .execute_with_id(
+                    format!("create-{index}"),
+                    ModelToolCall {
+                        name: "create_project_bot".into(),
+                        arguments: args,
+                        native_chat: None,
+                    },
+                )
+                .await
+                .unwrap();
             native.finish().await.unwrap();
             let prompts = prompts.lock().unwrap();
             assert_eq!(prompts.len(), if index == 0 { 2 } else { 1 });
             assert_eq!(
                 prompts.last().unwrap()["scopes"][0]["path"],
-                path.to_string_lossy().as_ref()
+                expected_path.to_string_lossy().as_ref()
             );
             assert_eq!(prompts.last().unwrap()["approval"]["planId"], Value::Null);
             assert_eq!(
@@ -1235,11 +1260,17 @@ mod tests {
                 Value::Null
             );
             let count = host.registry().diagnostic_snapshot().unwrap().len();
-            if index == 3 {
+            if index >= 3 {
                 assert_eq!(receipt.result["output"]["ok"], true, "{:?}", receipt.result);
                 let workspace = receipt.result["output"]["workspaceId"].as_str().unwrap();
                 assert!(is_uuid_v4(workspace));
-                assert_eq!(count, 2);
+                assert_eq!(count, index - 1);
+                assert_eq!(
+                    receipt.result["output"]["path"],
+                    expected_path.to_string_lossy().as_ref()
+                );
+                assert!(expected_path.is_dir());
+                assert!(prompts.last().unwrap()["scopes"][0]["avatar"].is_object());
                 assert!(receipt.result["evidence"]["permissionGrantId"].is_string());
                 assert!(!receipt.evidence_ref.is_empty());
                 assert_eq!(
