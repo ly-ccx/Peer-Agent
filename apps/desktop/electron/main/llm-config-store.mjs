@@ -2,6 +2,7 @@ import { classifyGemini429 } from './gemini-error.mjs';
 import electron from 'electron';
 import { createPredictionCredentialResolver } from './input-prediction/credential-resolver.mjs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { modelReasoningLevels } from '@peer-agent/protocol';
 import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock, modelConfigBinding, retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
 import {
   modelApiKeyCredentialKey,
@@ -971,6 +972,15 @@ export function createLlmConfigStore({
         return null;
       }
     })();
+    const syncedEffortLevels = modelReasoningLevels({
+      reasoningEffortLevels: Array.isArray(item.reasoningEffortValues)
+        ? item.reasoningEffortValues.map((value) => {
+          if (typeof value !== 'string') return undefined;
+          const effort = value.trim().toLowerCase();
+          return effort === 'none' || effort === 'minimal' ? 'off' : effort;
+        })
+        : undefined,
+    });
     return {
       id: item.id,
       groupId: item.groupId || item.id,
@@ -1041,8 +1051,8 @@ export function createLlmConfigStore({
       // opencode-go 等按模型声明的渠道，同步声明（如 models.dev effort values）覆盖
       // 静态兜底表；未声明时保持渠道级兜底（空声明不发明档位）。
       reasoningEffortLevels: (
-        Array.isArray(item.reasoningEffortValues) && item.reasoningEffortValues.length
-          ? item.reasoningEffortValues
+        syncedEffortLevels.length
+          ? syncedEffortLevels
           : (
               item.channelId === 'deepseek'
               || item.channelId === 'kimi-coding-plan'

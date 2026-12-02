@@ -95,10 +95,13 @@ fn declared_effort_levels(value: &Value) -> Option<Vec<String>> {
     let levels: Vec<_> = ["off", "low", "medium", "default", "high", "xhigh", "max"]
         .into_iter()
         .filter(|level| {
-            declared
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|value| trim(value).eq_ignore_ascii_case(level))
+            declared.iter().filter_map(Value::as_str).any(|value| {
+                let value = trim(value);
+                value.eq_ignore_ascii_case(level)
+                    || (*level == "off"
+                        && (value.eq_ignore_ascii_case("none")
+                            || value.eq_ignore_ascii_case("minimal")))
+            })
         })
         .map(str::to_owned)
         .collect();

@@ -833,6 +833,20 @@ mod tests {
                 Some("high")
             );
         }
+
+        for alias in [" NONE ", "minimal"] {
+            providers["models"][0]["reasoningEffortValues"] = json!([alias, "low", "high", "max"]);
+            save(&providers);
+            let worker = select(Some("off"));
+            assert_eq!(
+                worker.entry.supported_reasoning_efforts,
+                ["off", "low", "high", "max"]
+            );
+            assert_eq!(worker.selection["reasoningEffort"].as_str(), Some("off"));
+            let desktop =
+                resolve_desktop_model(dir.path(), Some("glm-5-4"), Some("off"), false).unwrap();
+            assert_eq!(desktop.selection["reasoningEffort"].as_str(), Some("off"));
+        }
     }
 
     #[test]
