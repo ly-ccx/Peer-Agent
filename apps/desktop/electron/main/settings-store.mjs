@@ -1,3 +1,4 @@
+import { readFileRevision } from './file-revision.mjs';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -85,6 +86,7 @@ function withoutRetiredShortcutSettings(settings) {
 }
 
 export function createSettingsStore({ settingsFile = pathOf('settings'), onChange = null } = {}) {
+  let runtimePolicy;
   // The native policy writer uses the same mkdir lock for settings.json CAS.
   function withSettingsLock(run) {
     const lock = `${settingsFile}.lock`;
@@ -107,6 +109,7 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
     try {
       writeFileSync(stage, JSON.stringify(obj, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       renameSync(stage, settingsFile);
+      runtimePolicy = undefined;
     } finally {
       if (existsSync(stage)) unlinkSync(stage);
     }
@@ -127,6 +130,8 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
   // Runtime gates need fresh policy, not a repeated full workspace identity repair.
   // This projection cannot supply workspace/remote scope or permission truth.
   function getRuntimePolicy() {
+    const revision = readFileRevision(settingsFile);
+    if (revision !== undefined && runtimePolicy?.revision === revision) return structuredClone(runtimePolicy.value);
     let settings;
     try { settings = JSON.parse(readFileSync(settingsFile, 'utf8')); } catch { return {}; }
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return {};
@@ -134,11 +139,16 @@ export function createSettingsStore({ settingsFile = pathOf('settings'), onChang
     if (!Number.isSafeInteger(settings.schemaVersion) || settings.schemaVersion < current) settings = getAll();
     const agent = normalizeProjectAgentSettings(settings.projectAgent);
     const modelRouting = sanitizeRuntimeModelRouting(settings.modelRouting);
-    return {
+    const value = {
       projectAgent: Object.fromEntries(['shell', 'concurrency', 'proactivity', 'communicationStyle', 'quietHours', 'digestTime', 'interactiveResults']
         .map(key => [key, agent[key]])),
       ...(modelRouting ? { modelRouting } : {}),
     };
+    if (revision !== undefined && settings.schemaVersion >= current && readFileRevision(settingsFile) === revision) {
+      runtimePolicy = { revision, value };
+      return structuredClone(value);
+    }
+    return value;
   }
 
   /** 浅合并写入（只覆盖传入的顶层 key），返回合并后的完整设置。 */

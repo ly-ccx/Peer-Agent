@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createBotProfileStore } from '@peer-agent/runtime-node';
-import { projectBotModelViews } from './model-controls.mjs';
+import { createBotModelDirectory, projectBotModelViews } from './model-controls.mjs';
 import { profilePolicyPatch } from './profile-policy.mjs';
 
 const model = { id: 'm', model: 'test', apiKeyConfigured: true, supportsTools: true,
@@ -67,4 +67,34 @@ test('editing one role is not blocked by an untouched stale role or scope entry'
     },
   };
   assert.equal(profilePolicyPatch({ modelPolicy: badEdit }, [model], currentPolicy).ok, false);
+});
+
+test('Bot detail shares the model catalogue across policies, revisions and the OAuth expiry boundary', () => {
+  let now = 1, modelRevision = 1, routingRevision = 1;
+  let modelReads = 0, routingReads = 0;
+  const directory = createBotModelDirectory({
+    clock: () => now,
+    revision: () => `${modelRevision}:${routingRevision}`,
+    listModels: () => {
+      modelReads++;
+      return [model, { ...model, id: 'oauth', supportsVision: true, apiKeyConfigured: now < 10,
+        oauthStatus: { status: now < 10 ? 'connected' : 'expired', expiresAt: new Date(10).toISOString() } }];
+    },
+    readRouting: () => { routingReads++; return undefined; },
+  });
+  const first = directory.project();
+  assert.equal(directory.project().modelViews, first.modelViews);
+  const scoped = directory.project({ scope: { modelProviderIds: ['oauth'] } });
+  assert.equal(scoped.modelOptions, first.modelOptions);
+  assert.deepEqual(scoped.modelViews.visual_verifier.eligibleModelIds, ['oauth']);
+  assert.deepEqual([modelReads, routingReads], [1, 1]);
+  modelRevision++;
+  assert.notEqual(directory.project().modelOptions, first.modelOptions);
+  routingRevision++;
+  directory.project();
+  now = 10;
+  assert.deepEqual(directory.project().modelViews.visual_verifier.eligibleModelIds, []);
+  directory.invalidate();
+  directory.project();
+  assert.deepEqual([modelReads, routingReads], [5, 5]);
 });

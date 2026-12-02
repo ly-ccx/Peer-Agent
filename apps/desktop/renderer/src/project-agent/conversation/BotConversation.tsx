@@ -213,6 +213,7 @@ export function BotConversation({
         <BotMessageList key={`thread:${workspaceId}`} ready={conversation.status === 'ready'} locateMessage={conversation.locateMessage}
           workspaceId={workspaceId}
           readingIdentity={conversation.readingIdentity}
+          historyRevision={conversation.historyRevision}
           rememberReading={conversation.rememberReading}
           canRememberReading={conversation.canRememberReading}
           detached={conversation.detached}

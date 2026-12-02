@@ -345,9 +345,14 @@ test('hook reads only while open and discards old responses on workspace, sessio
   const state: unknown[] = [];
   const effects: { deps: unknown[]; cleanup: (() => void) | undefined }[] = [];
   let effectCursor = 0;
-  const requests: { owner: string; resolve: (result: WorkPanelGitStatus) => void }[] = [];
+  const requests: { owner: string; refresh?: true; resolve: (result: WorkPanelGitStatus) => void }[] = [];
   const { useBotWorkPanelGitStatus } = load<typeof import('../state/useBotWorkPanelGitStatus')>('../state/useBotWorkPanelGitStatus.ts', {
     react: {
+      useRef(initial: unknown) {
+        const index = cursor++;
+        if (!(index in state)) state[index] = { current: initial };
+        return state[index];
+      },
       useState(initial: unknown) {
         const index = cursor++;
         if (!(index in state)) state[index] = initial;
@@ -362,7 +367,7 @@ test('hook reads only while open and discards old responses on workspace, sessio
       },
     },
     './botGitRefresh': { BOT_GIT_REFRESH: 'git-refresh' },
-    '../../clientApi': { clientApi: { projectAgentReadGitStatus: ({ workspaceId }: { workspaceId: string }) => new Promise<WorkPanelGitStatus>(resolve => requests.push({ owner: workspaceId, resolve })) } },
+    '../../clientApi': { clientApi: { projectAgentReadGitStatus: ({ workspaceId, refresh }: { workspaceId: string; refresh?: true }) => new Promise<WorkPanelGitStatus>(resolve => requests.push({ owner: workspaceId, refresh, resolve })) } },
   }, { window: new EventTarget(), setTimeout: (callback: () => Promise<void>) => { timers.set(++timerId, callback); return timerId; }, clearTimeout: (id: number) => timers.delete(id) });
   const render = (owner: string, open: boolean, revision = 'running') => { cursor = 0; effectCursor = 0; return useBotWorkPanelGitStatus(owner, `/${owner}`, open, revision); };
   const start = () => { const next = [...timers.values()]; assert.equal(next.length, 1); timers.clear(); return next[0]!(); };
@@ -383,5 +388,6 @@ test('hook reads only while open and discards old responses on workspace, sessio
   requests[4]!.resolve(status); await closing;
   assert.equal(render('b', false, 'done').status, undefined);
   assert.deepEqual(requests.map(request => request.owner), ['a', 'b', 'b', 'b', 'b']);
+  assert.deepEqual(requests.map(request => request.refresh), [undefined, undefined, undefined, true, true]);
   assert.equal(timers.size, 0);
 });

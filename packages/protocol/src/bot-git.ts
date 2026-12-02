@@ -19,6 +19,7 @@ export interface BotGitRepository {
 }
 
 export interface BotGitWorkspaceRequest { readonly workspaceId: string }
+export interface BotGitOverviewRequest extends BotGitWorkspaceRequest { readonly refresh?: true }
 export interface BotGitRepositoryRequest extends BotGitWorkspaceRequest { readonly repoKey: string }
 export interface BotGitSwitchRequest extends BotGitRepositoryRequest { readonly branch: string }
 export interface BotGitCreateRequest extends BotGitRepositoryRequest { readonly name: string; readonly startPoint: string }

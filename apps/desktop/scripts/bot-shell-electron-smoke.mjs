@@ -317,7 +317,14 @@ const serviceText = readFileSync(applicationService, 'utf8');
 const readSeam = '      if (!page?.ok) return { ...page, recovery };';
 assert.equal(serviceText.split(readSeam).length, 2, 'exact conversation read seam required');
 let observedService = serviceText.replace('function readConversation(payload = {}) {', `function readConversation(payload = {}) {
-    if(payload.workspaceId===globalThis.rcBotWorkWorkspace && (globalThis.rcInteractionReadMode==='all'||globalThis.rcInteractionReadMode==='cards'&&payload.view==='cards'))return {ok:false,code:'CONTROLLED_READ_FAILURE'};`).replace(readSeam, `${readSeam}\n  const result = page;
+    if(payload.workspaceId===globalThis.rcBotWorkWorkspace && (globalThis.rcInteractionReadMode==='all'||globalThis.rcInteractionReadMode==='cards'&&payload.view==='cards'))return {ok:false,code:'CONTROLLED_READ_FAILURE'};
+    // Fixture overlays can change without advancing the native transcript version.
+    if (payload.workspaceId === globalThis.rcBotWorkWorkspace && payload.view === 'interactions' && !payload.before) {
+      payload = { ...payload, sourceVersion: undefined, deltaCursor: undefined };
+    }`).replace(readSeam, `${readSeam}\n  const result = page;
+  if (payload.workspaceId === globalThis.rcBotWorkWorkspace && payload.view === 'interactions' && !payload.before) {
+    delete result.sourceVersion;
+  }
   if (payload.view === 'cards' && globalThis.rcBotWorkWorkspace === payload.workspaceId) {
     const knownCards = new Set((result.cards || []).map(card => card.cardId));
     result.cards = [...(result.cards || []), ...(globalThis.rcBotWorkMessages || []).flatMap(message => message.cards || []).filter(card => {

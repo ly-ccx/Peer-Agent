@@ -31,7 +31,7 @@ export function createWorkPanelGitRead(options) {
 
 /** Fixed argv and a clean Git environment are the execution seam, never a shell. */
 function createReader({ binary = 'git', timeoutMs = 15_000, maxBytes = 8 * 1024 * 1024 } = {}, workPanel = false) {
-  return async function query(input, { signal, authorize, checkAuthority = () => {} } = {}) {
+  return async function query(input, { signal, authorize, checkAuthority = () => {}, worktree } = {}) {
     const args = validateGitReadQuery(input);
     const startedAt = new Date().toISOString();
     let remainingMs = timeoutMs;
@@ -86,10 +86,15 @@ function createReader({ binary = 'git', timeoutMs = 15_000, maxBytes = 8 * 1024 
     }
     const path = await realpath(args.path);
     await authorize(path); guard();
-    const top = (await run(path, ['rev-parse', '--show-toplevel'])).stdout.replace(/\r?\n$/, '');
-    const repositoryPath = await realpath(top);
-    const gitDirectory = await realpath((await run(path, ['rev-parse', '--absolute-git-dir'])).stdout.replace(/\r?\n$/, ''));
-    const common = (await run(path, ['rev-parse', '--git-common-dir'])).stdout.replace(/\r?\n$/, '');
+    // Desktop discovery can pass a Main-validated binding. The tool route
+    // still resolves its own binding and admits all configuration sources.
+    const binding = workPanel ? worktree : undefined;
+    const repositoryPath = await realpath(binding?.directory ??
+      (await run(path, ['rev-parse', '--show-toplevel'])).stdout.replace(/\r?\n$/, ''));
+    const gitDirectory = await realpath(binding?.gitDir ??
+      (await run(path, ['rev-parse', '--absolute-git-dir'])).stdout.replace(/\r?\n$/, ''));
+    const common = binding?.commonDir ??
+      (await run(path, ['rev-parse', '--git-common-dir'])).stdout.replace(/\r?\n$/, '');
     const commonDirectory = await realpath(resolve(path, common));
     for (const directory of new Set([repositoryPath, gitDirectory, commonDirectory])) { await authorize(directory); guard(); }
     repositoryBinding = [`--git-dir=${gitDirectory}`, `--work-tree=${repositoryPath}`];
@@ -118,7 +123,7 @@ function createReader({ binary = 'git', timeoutMs = 15_000, maxBytes = 8 * 1024 
     if (workPanel) {
       // Porcelain v2 carries branch identity in the same observation as the worktree.
       const { stdout } = await run(path, ['-c', 'core.autocrlf=false', 'status', '--porcelain=v2', '-z',
-        '--branch', '--no-ahead-behind', '--untracked-files=all', '--ignore-submodules=all', '--no-renames']);
+        '--branch', '--ahead-behind', '--untracked-files=all', '--ignore-submodules=all', '--no-renames']);
       return { repositoryPath, workspacePath: path, filtersDisabled: keys.length > 0, records: stdout,
         observedAt: new Date().toISOString() };
     }

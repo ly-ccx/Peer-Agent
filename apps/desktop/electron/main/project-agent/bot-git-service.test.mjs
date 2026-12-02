@@ -189,3 +189,66 @@ test('a second execution host can read existing claims but cannot reserve during
   assert.deepEqual(await operation, { ok: true });
   assert.equal(otherHost.reserveResources(plan).allowed, true);
 });
+
+test('panel and pill share one observed worktree, with explicit refresh, TTL and policy invalidation', async t => {
+  const { root, request, repository, scheduler } = fixture(t);
+  const { put } = repository(root);
+  let now = 0, revision = 'active';
+  const service = createBotGitService({ resolveWorkspaceRoot: () => root,
+    withUserDirectoryMutation: scheduler.withUserDirectoryMutation,
+    scopeRevision: () => revision, clock: () => now });
+  const [overview, panel] = await Promise.all([service.overview(request), service.readGitStatus(request)]);
+  assert.equal(overview.repos[0].clean, true);
+  assert.equal(panel.kind, 'status');
+  assert.strictEqual((await service.readGitStatus(request)).observedAt, panel.observedAt);
+  put('new.txt', 'change');
+  assert.equal((await service.overview(request)).repos[0].clean, true);
+  assert.equal((await service.readGitStatus({ ...request, refresh: true })).clean, false);
+  assert.equal((await service.overview(request)).repos[0].changedCount, 1);
+  put('another.txt', 'change');
+  now += 1501;
+  assert.equal((await service.overview(request)).repos[0].changedCount, 2);
+  put('third.txt', 'change');
+  revision = 'downgraded';
+  assert.equal((await service.overview(request)).repos[0].changedCount, 3);
+  revision = null;
+  assert.deepEqual(await service.overview(request), { ok: false, code: 'invalid_workspace' });
+  assert.equal((await service.readGitStatus(request)).kind, 'invalid-workspace');
+});
+
+test('overlapping seven-worktree reads launch one status per canonical index', { skip: process.platform === 'win32' }, async t => {
+  const { folder, root, request, repository, service } = fixture(t);
+  const parent = join(root, 'repo-0');
+  const { git } = repository(parent);
+  for (let i = 1; i < 7; i++) git('worktree', 'add', '-qb', `branch-${i}`, join(root, `repo-${i}`));
+  writeFileSync(join(root, 'repo-2', 'tracked.txt'), 'staged on worktree two\n');
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: join(root, 'repo-2') });
+
+  const commands = join(folder, 'commands');
+  const bin = join(folder, 'bin');
+  mkdirSync(bin);
+  const binary = execFileSync('/usr/bin/env', ['which', 'git'], { encoding: 'utf8' }).trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+printf '%s\\t%s\\n' "$PWD" "$*" >> "${commands}"
+exec "${binary}" "$@"
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; });
+
+  const [pill, panel] = await Promise.all([
+    service.overview(request),
+    service.readGitStatus(request).then(async status => {
+      assert.equal(status.kind, 'not-git');
+      assert.equal('clean' in status, false);
+      return service.overview(request);
+    }),
+  ]);
+  assert.deepEqual(pill, panel);
+  assert.equal(pill.repos.length, 7);
+  assert.deepEqual(pill.repos.map(repo => [repo.repoKey, repo.stagedCount, repo.clean]),
+    Array.from({ length: 7 }, (_, i) => [`repo-${i}`, i === 2 ? 1 : 0, i !== 2]));
+  const statusRuns = readFileSync(commands, 'utf8').split('\n').filter(row => row.includes('status --porcelain=v2'));
+  assert.equal(statusRuns.length, 7);
+  assert.equal(new Set(statusRuns.map(row => row.split('\t')[0])).size, 7);
+});
