@@ -147,6 +147,10 @@ pub trait PreparedEffect {
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {
         self.read_scope()
     }
+    /// Diagnostic for a target the Host could not resolve before dispatch.
+    fn read_path_unavailable(&self) -> &'static str {
+        "file_unavailable"
+    }
     fn risk(&self) -> Option<HostShellRisk> {
         None
     }

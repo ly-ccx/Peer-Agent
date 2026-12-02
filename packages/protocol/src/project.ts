@@ -70,6 +70,7 @@ export const BOT_AVATAR_HEADS = [
 export type BotAvatarHead = (typeof BOT_AVATAR_HEADS)[number];
 
 export const BOT_AVATAR_NECKS = [
+  'none',
   'bowtie',
   'scarf',
   'sweater',
@@ -291,6 +292,16 @@ export const BOT_AVATAR_COLORS = [
   '#55bac7',
   '#a8a59f',
 ] as const;
+
+// Profiles saved before variant was persisted used this order when rotating coats.
+const LEGACY_ROTATION_ORDER = [
+  'circle', 'square', 'pill', 'arch', 'hex', 'diamond', 'triangle', 'star',
+] as const satisfies readonly (typeof BOT_AVATAR_SHAPES)[number][];
+
+export function resolveLegacyBotAvatarShape(shape: string, variant: number) {
+  const index = LEGACY_ROTATION_ORDER.findIndex(item => item === shape);
+  return LEGACY_ROTATION_ORDER[(Math.max(0, index) + variant) % LEGACY_ROTATION_ORDER.length] ?? 'circle';
+}
 
 const RUNNING_STATUSES = new Set<WorkSessionStatus>(['starting', 'running', 'verifying']);
 

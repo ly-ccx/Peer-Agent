@@ -7,12 +7,13 @@ const interactiveCss = readFileSync(new URL('./InlineInteractiveReplies.css', im
 
 function ruleBody(css: string, selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = css.match(new RegExp(`^${escaped}(?:,\\n[^{}]+)?\\s*\\{([^}]*)\\}`, 'm'));
+  const match = css.match(new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm'))
+    ?? css.match(new RegExp(`^${escaped},\\n[^{}]+\\{([^}]*)\\}`, 'm'));
   assert.ok(match, `Missing CSS rule for ${selector}`);
   return match[1];
 }
 
-test('bot bubbles and inline interactive cards fill the conversation column', () => {
+test('bot text bubbles fit their content and can grow to the conversation width', () => {
   for (const selector of [
     '.bot-reply > .bot-reply-body',
     '.bot-stopped-reply > .bot-reply-body',
@@ -21,11 +22,15 @@ test('bot bubbles and inline interactive cards fill the conversation column', ()
     '.bot-narration:not(.bot-continuous-paragraphs) .markdown-content > *',
   ]) {
     const body = ruleBody(conversationCss, selector);
-    assert.match(body, /^\s*width: 100%;/m, selector);
+    assert.match(body, /^\s*width: fit-content;/m, selector);
     assert.match(body, /^\s*max-width: 100%;/m, selector);
-    assert.doesNotMatch(body, /680px/, selector);
+    assert.match(body, /^\s*min-width: 0;/m, selector);
+    assert.match(body, /^\s*align-self: flex-start;/m, selector);
   }
+});
 
+test('reply action and card host and inline interactive cards retain the full column', () => {
+  assert.match(ruleBody(conversationCss, '.bot-reply'), /^\s*width: 100%;/m);
   const cards = ruleBody(interactiveCss, '.bot-inline-interactive-list');
   assert.match(cards, /^\s*width: 100%;/m);
   assert.match(cards, /^\s*max-width: 100%;/m);

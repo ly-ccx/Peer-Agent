@@ -132,7 +132,7 @@ test('旧版无表情编号的头像选色后保留屏幕上的轮廓', () => {
     const profile = store.create({ workspaceId, displayName: '旧头像', agentConversationId: 'conv-legacy' }).profile;
     store.save({ ...profile, avatar: { kind: 'generated', shape: 'square', color: '#dc2626' } });
     const oldVariant = generateAvatar(workspaceId).variant;
-    const expectedShape = ['circle', 'square', 'triangle', 'diamond', 'hex', 'pill', 'star', 'arch'][(1 + oldVariant) % 8];
+    const expectedShape = ['circle', 'square', 'pill', 'arch', 'hex', 'diamond', 'triangle', 'star'][(1 + oldVariant) % 8];
     const result = store.setAvatarColor(workspaceId, BOT_AVATAR_COLORS[3]);
     assert.equal(result.ok, true);
     assert.equal(result.profile.avatar.shape, expectedShape);
@@ -181,9 +181,38 @@ test('模块化小猫工坊部件更新校验合法性、保留未改动部件�
     assert.equal(colorOnly.profile.avatar.backdrop, false);
 
     assert.equal(store.setAvatarParts(workspaceId, { head: 'wizard' }).code, 'INVALID_AVATAR_PARTS');
-    assert.equal(store.setAvatarParts(workspaceId, { neck: 'chain' }).code, 'INVALID_AVATAR_PARTS');
+    for (const patch of [{ neck: 'chain' }, { neck: '' }, { neck: null }, { accessory: 'cape' }]) {
+      assert.equal(store.setAvatarParts(workspaceId, patch).code, 'INVALID_AVATAR_PARTS');
+      assert.deepEqual(store.read(workspaceId).avatar, colorOnly.profile.avatar);
+    }
     assert.equal(store.setAvatarParts(workspaceId, { color: '#111111' }).code, 'INVALID_AVATAR_COLOR');
     assert.equal(store.setAvatarParts(workspaceId, { backdrop: 'yes' }).code, 'INVALID_AVATAR_PARTS');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('legacy variants and accessories survive partial edits and explicit none survives rereading', () => {
+  const root = tempRoot();
+  try {
+    const workspaceId = 'legacy';
+    const store = createBotProfileStore({ rootDir: root });
+    const initial = store.create({ workspaceId, displayName: '旧头像', agentConversationId: 'conv-legacy' }).profile;
+    const legacy = { kind: 'generated', shape: 'pill', color: '#0891b2', backdrop: false };
+    for (const accessory of [undefined, null, '', 'retired', 'scarf']) {
+      store.save({ ...initial, avatar: { ...legacy, neck: accessory } });
+      const patch = store.setAvatarParts(workspaceId, { head: 'beret' });
+      assert.deepEqual(patch.profile.avatar, {
+        ...legacy, shape: 'star', variant: generateAvatar(workspaceId).variant, head: 'beret',
+        ...(accessory !== undefined ? { neck: accessory } : {}),
+      });
+    }
+    const cleared = store.setAvatarParts(workspaceId, { head: 'none', neck: 'none' }).profile;
+    const renamed = store.save({ ...cleared, displayName: '重命名' }).profile;
+    assert.deepEqual(store.read(workspaceId).avatar, renamed.avatar);
+    assert.deepEqual(renamed.avatar, {
+      ...legacy, shape: 'star', variant: generateAvatar(workspaceId).variant, head: 'none', neck: 'none',
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -104,6 +104,9 @@ impl PreparedEffect for ReadGit {
             .map(|p| Some(p.as_path()))
             .map_err(|e| *e)
     }
+    fn read_path_unavailable(&self) -> &'static str {
+        "git_path_not_found"
+    }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
         Ok(vec![])
     }

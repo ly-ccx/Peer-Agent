@@ -33,7 +33,7 @@ export function useReplyFooterBounds() {
       footer.style.paddingInlineEnd = '0';
       if (!bounds) {
         footer.style.marginInlineStart = `${padStart}px`;
-        footer.style.width = `calc(100% - ${padStart + padEnd}px)`;
+        footer.style.width = 'fit-content';
         footer.style.minWidth = '';
         footer.style.maxWidth = `calc(100% - ${padStart + padEnd}px)`;
       } else {

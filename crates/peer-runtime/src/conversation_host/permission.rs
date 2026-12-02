@@ -3,7 +3,7 @@ use super::goal_intake::GoalIntake;
 use super::*;
 use crate::{
     capability::{ProviderPermission, ShellRisk},
-    read_scope::ResolvedReadScope,
+    read_scope::{ReadScopeObservation, ResolvedReadScope},
 };
 use peer_store::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval};
 #[derive(Clone, Copy)]
@@ -33,6 +33,7 @@ pub(super) struct ToolGrant {
     goal_intake: GoalIntake,
     pub goal_denial: Option<&'static str>,
     pub prompted: bool,
+    pub read_path_error: Option<HostError>,
 }
 struct DecisionContext<'a> {
     risk_level: &'a str,
@@ -231,7 +232,7 @@ impl Host<'_> {
         operation: PermissionCall<'_>,
         permission: ProviderPermission,
         risk: Option<ShellRisk>,
-        read_path: Option<PathBuf>,
+        read_path: Option<(PathBuf, &'static str)>,
         hook: (crate::hook_policy::HookDecision, Option<HostError>),
         goal_intake: GoalIntake,
     ) -> Result<ToolGrant, HostError> {
@@ -249,25 +250,31 @@ impl Host<'_> {
         let digest = peer_protocol::approval_args_digest(args)
             .map_err(|_| HostError("permission_arguments_invalid"))?;
         let (level, revision) = self.access.snapshot()?;
-        let (scope, inside) = if let Some(path) = read_path {
+        let (scope, inside, read_path_error) = if let Some((path, path_unavailable)) = read_path {
             let workspace = self.workspace.clone();
-            let capability = capability.to_owned();
-            let observed = self
-                .wait_owned(async {
-                    let root = ResolvedReadScope::observe(
-                        workspace.clone(),
-                        capability.clone(),
-                        workspace.clone(),
-                    )
-                    .await?;
-                    let target = ResolvedReadScope::observe(path, capability, workspace).await?;
-                    let inside = root.covers(Path::new(&target.facts.path));
-                    Ok::<_, HostError>((if inside { root } else { target }, inside))
-                })
-                .await??;
-            (Some(observed.0), Some(observed.1))
+            match self
+                .wait_owned(ResolvedReadScope::observe_request(
+                    path,
+                    capability.to_owned(),
+                    workspace,
+                    path_unavailable,
+                ))
+                .await??
+            {
+                ReadScopeObservation::Resolved { scope, inside } => {
+                    (Some(scope), Some(inside), None)
+                }
+                ReadScopeObservation::InvalidTarget(error) => {
+                    self.source_current()?;
+                    self.check_delegated_action_gate()?;
+                    if self.access.snapshot()?.1 != revision {
+                        return Err(HostError("permission_policy_changed"));
+                    }
+                    (None, None, Some(error))
+                }
+            }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let scope_value = scope
             .as_ref()
@@ -276,6 +283,10 @@ impl Host<'_> {
             .unwrap_or_else(|| json!(capability));
         let permitted =
             !operation.requires_process_approval && automatic(level, permission, risk, inside);
+        let automation = self
+            .automation_policy
+            .as_ref()
+            .and_then(|policy| evaluate_automation_policy(policy, capability, permission, risk));
         let mut goal_denial = goal_intake.denial(&self.home);
         let (mut granted, mut reason, terminal, prompted) = if self.worker.is_some()
             && (permission != ProviderPermission::Read || inside == Some(false))
@@ -303,14 +314,14 @@ impl Host<'_> {
             (false, reason, None, false)
         } else if hook == HookDecision::Deny {
             (false, "hook_denied", None, false)
-        } else if let Some((allowed, auto_reason)) = self
-            .automation_policy
-            .as_ref()
-            .and_then(|policy| evaluate_automation_policy(policy, capability, permission, risk))
+        } else if let Some((false, auto_reason)) = automation {
+            (false, auto_reason, None, false)
+        } else if let Some(error) = read_path_error {
+            (false, error.0, None, false)
+        } else if let Some((true, auto_reason)) = automation
+            && !operation.requires_process_approval
         {
-            if !allowed {
-                (false, auto_reason, None, false)
-            } else if hook == HookDecision::Allow {
+            if hook == HookDecision::Allow {
                 (true, auto_reason, None, false)
             } else {
                 (false, "hook_denied", None, false)
@@ -407,6 +418,7 @@ impl Host<'_> {
             goal_intake,
             goal_denial,
             prompted,
+            read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
         if let Some(worker) = &self.worker {
             grant.facts["metadata"]["readonlyWorkerId"] = json!(worker.lease.id());
