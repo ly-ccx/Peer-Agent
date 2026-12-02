@@ -82,7 +82,7 @@ async function unixDaemonIdentity({ pid, startedAt }) {
   }
 }
 
-async function ownsUnixEndpoint({ pid, endpoint }) {
+async function ownsUnixEndpoint({ pid, endpoint }, deadline) {
   try {
     if (process.platform === 'linux') {
       const socketTable = await readFile('/proc/net/unix', 'utf8');
@@ -94,6 +94,7 @@ async function ownsUnixEndpoint({ pid, endpoint }) {
       const procFd = '/proc/' + pid + '/fd';
       const handles = await readdir(procFd);
       for (const handle of handles) {
+        if (Date.now() >= deadline) return false;
         const link = await readlink(path.join(procFd, handle)).catch(() => null);
         if (listenerInodes.has(link)) return true;
       }
@@ -118,7 +119,7 @@ export async function signalLegacyDaemon(descriptor, readCurrent, { authenticate
   // supported daemon versions use the authenticated shutdown RPC.
   if (process.platform === 'win32' || !sameDaemon(readCurrent(), descriptor)) return false;
   const identity = await unixDaemonIdentity(descriptor);
-  if (!identity || (!authenticated && !await ownsUnixEndpoint(descriptor))) return false;
+  if (!identity || (!authenticated && !await ownsUnixEndpoint(descriptor, deadline))) return false;
   const currentIdentity = await unixDaemonIdentity(descriptor);
   const current = readCurrent();
   if (currentIdentity !== identity || !sameDaemon(current, descriptor)
@@ -136,7 +137,7 @@ export async function signalLegacyDaemon(descriptor, readCurrent, { authenticate
     throw error;
   }
   try {
-    if (!sameDaemon(readCurrent(), descriptor) || isDaemonProcessGone(descriptor.pid)) return false;
+    if (Date.now() >= deadline || !sameDaemon(readCurrent(), descriptor) || isDaemonProcessGone(descriptor.pid)) return false;
     process.kill(descriptor.pid, 'SIGTERM');
     await waitForDaemonExit(descriptor.pid, deadline);
     return true;

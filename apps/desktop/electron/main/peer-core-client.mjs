@@ -24,6 +24,7 @@ const DEFAULT_DAEMON_READY_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_CONNECT_TIMEOUT_MS = 1_500;
 const DAEMON_HANDOFF_TIMEOUT_MS = 3_000;
 const CORE_SHUTTING_DOWN = -32003;
+const RPC_METHOD_NOT_FOUND = -32601;
 const MAX_DAEMON_STARTUP_STDERR_BYTES = 2 * 1024;
 const MAX_STDERR_LINE_BYTES = 16 * 1024;
 
@@ -693,11 +694,19 @@ export function createPeerCoreClient(options = {}) {
         const result = await sendRequestOnChannel(authenticatedChannel, 'core.shutdown', { shutdownDaemon: true }, {
           timeoutMs: DAEMON_HANDOFF_TIMEOUT_MS,
         });
-        if (result?.daemonShutdown && await waitForDaemonExit(descriptor.pid, deadline)) {
+        if (result?.daemonShutdown !== true) {
+          throw daemonHandoffError('peer_core_daemon_shutdown_refused', 'Peer Core daemon declined its shutdown request');
+        }
+        if (await waitForDaemonExit(descriptor.pid, deadline)) {
           logger?.info?.(`[peer-core] stopped older daemon ${descriptor.serverVersion} (PID ${descriptor.pid}) via core.shutdown`);
           return;
         }
       } catch (error) {
+        if (error.daemonHandoff) throw error;
+        const lostConnection = !Number.isInteger(error.code) && !isSocketAlive(authenticatedChannel.socket);
+        if (error.code !== RPC_METHOD_NOT_FOUND && error.code !== 'peer_core_rpc_timeout' && !lostConnection) {
+          throw daemonHandoffError('peer_core_daemon_shutdown_refused', 'Peer Core daemon rejected its shutdown request', error);
+        }
         cause = error;
       } finally {
         authenticatedChannel.socket.destroy();

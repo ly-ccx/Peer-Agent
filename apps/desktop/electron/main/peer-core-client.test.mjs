@@ -123,6 +123,10 @@ const legacyDaemonFixture = String.raw`
         reply({ result: { protocolVersion: 1, pid: process.pid, server: { version: options.serverVersion } } });
       } else if (method === 'core.shutdown') {
         if (options.hangShutdown) return;
+        if (options.refuseShutdown) {
+          reply({ error: { code: -32005, message: 'shutdown refused' } });
+          return;
+        }
         if (!options.shutdownRpc) {
           reply({ error: { code: -32601, message: 'Method not found' } });
           return;
@@ -160,6 +164,7 @@ async function startLegacyFixture(t, home, {
   shutdownRpc = false,
   hangInitialize = false,
   hangShutdown = false,
+  refuseShutdown = false,
   forceNativeName = false,
 } = {}) {
   writeFileSync(path.join(home, 'core'), legacyDaemonFixture);
@@ -186,6 +191,7 @@ async function startLegacyFixture(t, home, {
         shutdownRpc,
         hangInitialize,
         hangShutdown,
+        refuseShutdown,
       }),
     },
   });
@@ -291,6 +297,20 @@ test('daemon upgrade never signals a stale descriptor PID belonging to another p
   } finally {
     await client.dispose({ shutdownDaemon: true });
   }
+});
+
+test('daemon upgrade respects an explicit shutdown refusal', { timeout: 10_000 }, async (t) => {
+  const home = makeTempDataHome();
+  t.after(home.cleanup);
+  const older = await startLegacyFixture(t, home.dir, {
+    refuseShutdown: true,
+    forceNativeName: process.platform !== 'win32',
+  });
+  const client = upgradeClient(home.dir);
+  await assert.rejects(client.start(), { code: 'peer_core_daemon_shutdown_refused' });
+  assert.doesNotThrow(() => process.kill(older.child.pid, 0));
+  assert.equal(existsSync(path.join(home.dir, 'stopped')), false);
+  await client.dispose();
 });
 
 test('daemon upgrade can reuse an exact match and forces an authenticated stop before installing', { timeout: 10_000 }, async () => {
