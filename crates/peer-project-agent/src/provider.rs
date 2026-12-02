@@ -13,6 +13,7 @@ use crate::{
     acceptance::verdict_ref_for,
     memory_secret_reason, objective_action_card_id,
     objectives::{CreateObjectiveRequest, ObjectiveBudget, ObjectiveMilestone},
+    quote_scope::{QuoteScope, visible_session},
     reply::{
         ComposeReplyInput, SessionStatusFact, StatusClaim, Surfacing, SurfacingEvent,
         compose_reply, decide_surfacing, normalize_proactivity, resolve_user_anchors,
@@ -46,7 +47,7 @@ pub struct TurnExecutionState {
     pub kind: String,
     pub current_input_anchors: Vec<String>,
     pub current_input_id: String,
-    pub quote_session_ids: Vec<String>,
+    pub(crate) quote_scope: QuoteScope,
     pub valid_user_message_ids: HashSet<String>,
     pub answered_user_message_ids: HashSet<String>,
     pub user_anchor_candidates: Vec<UserAnchorCandidate>,
@@ -1128,7 +1129,7 @@ impl PreparedProjectEffect {
             if !state.holds_lease {
                 return Err(ProjectError::code("LEASE_REQUIRED").into());
             }
-            check_quote_scope(&state, sid)?;
+            check_quote_scope(&state, &self.supervisor, sid)?;
             let plan =
                 self.supervisor
                     .plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
@@ -1179,16 +1180,39 @@ impl PreparedProjectEffect {
     }
 }
 
-fn check_quote_scope(state: &TurnExecutionState, target_session: &str) -> Result<(), ProjectError> {
-    if !state.quote_session_ids.is_empty()
-        && !state.quote_session_ids.iter().any(|s| s == target_session)
-    {
-        return Err(ProjectError::new(
+fn quote_scope_failure(
+    state: &TurnExecutionState,
+    supervisor: &SessionSupervisor,
+    target_session: Option<&str>,
+) -> CapFailure {
+    let attempted_session = target_session.filter(|id| {
+        supervisor
+            .find_plan_by_session(&state.workspace_id, id)
+            .is_some_and(|plan| {
+                visible_session(&plan, &state.workspace_id, &state.conversation_id, id)
+            })
+    });
+    let mut extra = state.quote_scope.diagnostic().unwrap_or_default();
+    extra["attemptedSessionId"] = json!(attempted_session);
+    CapFailure {
+        err: ProjectError::new(
             "out_of_scope",
             "Target session is outside quoted user message scope",
-        ));
+        ),
+        extra: Some(extra),
     }
-    Ok(())
+}
+
+fn check_quote_scope(
+    state: &TurnExecutionState,
+    supervisor: &SessionSupervisor,
+    target_session: &str,
+) -> Result<(), CapFailure> {
+    if state.quote_scope.allows(target_session) {
+        Ok(())
+    } else {
+        Err(quote_scope_failure(state, supervisor, Some(target_session)))
+    }
 }
 
 fn resolve_anchors_for_state(
@@ -1949,12 +1973,23 @@ fn execute_objective_capability(
     }
 }
 
+fn supersedes_target(args: &Value) -> Option<&str> {
+    args["supersedes"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn spawn_from_args(
     args: &Value,
     state: &mut TurnExecutionState,
     supervisor: &SessionSupervisor,
     coordination: &CoordinationHub,
 ) -> Result<crate::WorkSessionSummary, CapFailure> {
+    let superseded_id = supersedes_target(args);
+    if let Some(sid) = superseded_id {
+        check_quote_scope(state, supervisor, sid)?;
+    }
     if state.matter.target.is_some() {
         return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
     }
@@ -1996,24 +2031,16 @@ fn spawn_from_args(
         return Err(ProjectError::code("invalid_anchor").into());
     }
     let anchors = if let Some(dispatch) = dispatch.as_ref() {
-        check_quote_scope(state, &dispatch.binding.session_id)?;
+        check_quote_scope(state, supervisor, &dispatch.binding.session_id)?;
         dispatch.anchors.clone()
     } else {
         resolve_anchors_for_state(&raw_anchors, state)?
     };
-    let superseded_id = args["supersedes"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let superseded_plan = match superseded_id {
-        Some(sup) => {
-            check_quote_scope(state, sup)?;
-            supervisor
-                .plan_for_bot(&state.workspace_id, &state.conversation_id, sup)
-                .ok()
-        }
-        None => None,
-    };
+    let superseded_plan = superseded_id.and_then(|sid| {
+        supervisor
+            .plan_for_bot(&state.workspace_id, &state.conversation_id, sid)
+            .ok()
+    });
     let criteria_inherited =
         args.get("successCriteria").is_none_or(Value::is_null) && superseded_plan.is_some();
     let mut criteria: Vec<SpawnCriterion> = if criteria_inherited {
@@ -2458,6 +2485,7 @@ fn execute_send_agent_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProjectError::code("agent_identity_mismatch"))?;
+    check_quote_scope(state, supervisor, sid)?;
     let plan = supervisor
         .find_plan_by_session(&state.workspace_id, sid)
         .ok_or_else(|| ProjectError::code("agent_out_of_scope"))?;
@@ -2618,6 +2646,9 @@ fn execute_coordinate_work(
         })
         .unwrap_or_else(|| state.work_id.clone());
 
+    if let Some(sid) = sid_opt {
+        check_quote_scope(state, supervisor, sid)?;
+    }
     if action == "query" {
         let mandate = &coord_state["mandates"][&work_id];
         let work = &coord_state["works"][&work_id];
@@ -2651,8 +2682,31 @@ fn execute_coordinate_work(
     if state.current_input_anchors.is_empty() {
         return Err(ProjectError::code("current_user_required").into());
     }
-    if let Some(sid) = sid_opt {
-        check_quote_scope(state, sid)?;
+    if matches!(action, "parallel" | "replace")
+        && let Some(predecessor) = supersedes_target(&args["task"])
+    {
+        check_quote_scope(state, supervisor, predecessor)?;
+    }
+    if state.quote_scope.is_scoped() {
+        // A work-wide decision can also change existing sessions addressed by workId.
+        for sid in [
+            &coord_state["works"][&work_id]["sessionIds"],
+            &coord_state["mandates"][&work_id]["sessionIds"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        {
+            check_quote_scope(state, supervisor, sid)?;
+        }
+    }
+    if matches!(
+        action,
+        "cancel" | "resume" | "answer" | "augment" | "revise" | "handoff"
+    ) && sid_opt.is_none()
+    {
+        return Err(ProjectError::code("invalid_input").into());
     }
 
     coordination.ensure_work(
@@ -2784,10 +2838,16 @@ fn execute_project_capability(
         && plan["delegationOrigin"]["matterBriefRevision"].is_number()
         && plan["delegationOrigin"]["matterThreadConversationId"] != state.conversation_id
     {
+        check_quote_scope(&state, supervisor, session)?;
         return Err(ProjectError::code("out_of_scope").into());
     }
     match capability {
         cap if crate::matter::tools::CAPABILITIES.contains(&cap) => {
+            if cap == "local.matter.dispatch_matter_run"
+                && let Some(sid) = args["run"]["sessionId"].as_str()
+            {
+                check_quote_scope(&state, supervisor, sid)?;
+            }
             crate::matter::MatterService::new(data_home)
                 .execute_tool(supervisor, &mut state, cap, tool_call_id, args)
                 .map_err(|error| {
@@ -2802,9 +2862,6 @@ fn execute_project_capability(
                 })
         }
         "local.delegation.spawn_session" => {
-            if state.matter.target.is_some() {
-                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
-            }
             let related =
                 args.get("relatedNoticeId").is_some() || args.get("relatedRequestId").is_some();
             let (spawned, retry_count) = if state.current_input_anchors.is_empty() && !related {
@@ -2812,7 +2869,10 @@ fn execute_project_capability(
                     .as_str()
                     .filter(|_| state.kind == "wake")
                     .ok_or_else(|| ProjectError::code("current_user_required"))?;
-                check_quote_scope(&state, predecessor)?;
+                check_quote_scope(&state, supervisor, predecessor)?;
+                if state.matter.target.is_some() {
+                    return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+                }
                 let (spawned, count) = supervisor.retry_session(&state, predecessor, args)?;
                 state.spawned_session_ids.push(spawned.session_id.clone());
                 (spawned, Some(count))
@@ -2854,7 +2914,7 @@ fn execute_project_capability(
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
             if args["detail"] == "coordination" {
-                check_quote_scope(&state, sid)?;
+                check_quote_scope(&state, supervisor, sid)?;
                 let plan =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
                 let origin = &plan["delegationOrigin"];
@@ -2939,7 +2999,7 @@ fn execute_project_capability(
         "local.delegation.escalate_worker_question" => {
             let input: peer_protocol::EscalateWorkerQuestion = serde_json::from_value(args.clone())
                 .map_err(|_| ProjectError::code("tool_arguments_invalid"))?;
-            if !state.quote_session_ids.is_empty() {
+            if state.quote_scope.is_scoped() {
                 let ledger = coordination.read_state(&state.workspace_id)?;
                 let sid = input
                     .request_id
@@ -2951,8 +3011,8 @@ fn execute_project_capability(
                             .as_ref()
                             .and_then(|id| ledger["agentMessages"][id]["sessionId"].as_str())
                     })
-                    .ok_or_else(|| ProjectError::code("out_of_scope"))?;
-                check_quote_scope(&state, sid)?;
+                    .ok_or_else(|| quote_scope_failure(&state, supervisor, None))?;
+                check_quote_scope(&state, supervisor, sid)?;
             }
             Ok(supervisor.escalate_worker_question(
                 &state.workspace_id,
@@ -2972,7 +3032,7 @@ fn execute_project_capability(
                 let revision = identity
                     .expected_revision
                     .ok_or_else(|| ProjectError::code("coordination_request_stale"))?;
-                check_quote_scope(&state, sid)?;
+                check_quote_scope(&state, supervisor, sid)?;
                 let summary = supervisor.consume_coordination_cancel(
                     &state.workspace_id,
                     &state.conversation_id,
@@ -2991,9 +3051,7 @@ fn execute_project_capability(
             if !autonomous_cleanup && state.current_input_anchors.is_empty() {
                 return Err(ProjectError::code("current_user_required").into());
             }
-            if !autonomous_cleanup {
-                check_quote_scope(&state, sid)?;
-            }
+            check_quote_scope(&state, supervisor, sid)?;
             let reason = args["reason"].as_str().unwrap_or("cancelled");
             let updated = if autonomous_cleanup && state.current_input_anchors.is_empty() {
                 supervisor.cleanup_session(&state.workspace_id, sid, reason, true)?
@@ -3015,9 +3073,7 @@ fn execute_project_capability(
             if !autonomous_cleanup && state.current_input_anchors.is_empty() {
                 return Err(ProjectError::code("current_user_required").into());
             }
-            if !autonomous_cleanup {
-                check_quote_scope(&state, sid)?;
-            }
+            check_quote_scope(&state, supervisor, sid)?;
             let updated = if autonomous_cleanup && state.current_input_anchors.is_empty() {
                 supervisor.cleanup_session(&state.workspace_id, sid, "bot_cleanup", true)?
             } else if action == "cancel" {
@@ -3051,20 +3107,12 @@ fn execute_project_capability(
             let priority = args["priority"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            check_quote_scope(&state, sid)?;
+            check_quote_scope(&state, supervisor, sid)?;
             let updated =
                 supervisor.reprioritize_session(&state.workspace_id, sid, priority, true)?;
             Ok(json!({ "ok": true, "sessionId": updated.session_id, "priority": updated.priority }))
         }
         "local.delegation.message_session" => {
-            if args["intent"] == "followup"
-                && args["sessionId"]
-                    .as_str()
-                    .and_then(|id| supervisor.find_plan_by_session(&state.workspace_id, id))
-                    .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_string())
-            {
-                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
-            }
             let sid = args["sessionId"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
@@ -3074,7 +3122,14 @@ fn execute_project_capability(
             let intent = args["intent"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            check_quote_scope(&state, sid)?;
+            check_quote_scope(&state, supervisor, sid)?;
+            if intent == "followup"
+                && supervisor
+                    .find_plan_by_session(&state.workspace_id, sid)
+                    .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_string())
+            {
+                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+            }
             let autonomous = state.current_input_anchors.is_empty();
             if autonomous && state.kind != "wake" {
                 return Err(ProjectError::code("current_user_required").into());
@@ -3153,7 +3208,7 @@ fn execute_project_capability(
             {
                 let _ = resolve_anchors_for_state(&[raw_anchor.to_owned()], &state)?;
             }
-            check_quote_scope(&state, sid)?;
+            check_quote_scope(&state, supervisor, sid)?;
             let updated = if state.current_input_anchors.is_empty() {
                 if state.kind != "wake" {
                     return Err(ProjectError::code("current_user_required").into());

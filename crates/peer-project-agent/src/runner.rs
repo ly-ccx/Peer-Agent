@@ -2325,13 +2325,15 @@ impl ProjectAgentRunner {
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let conv_store = ConversationStore::new(&self.data_home);
-        let thread = conv_store
+        let conversation_metadata = conv_store
             .read_metadata(opts.conversation_id)
             .ok()
-            .and_then(|snapshot| snapshot.metadata)
-            .filter(|meta| {
-                meta["role"] == "matter_thread" && meta["workspaceId"] == opts.workspace_id
-            })
+            .and_then(|snapshot| snapshot.metadata);
+        let owned_conversation = conversation_metadata
+            .as_ref()
+            .filter(|meta| meta["workspaceId"] == opts.workspace_id);
+        let thread = owned_conversation
+            .filter(|meta| meta["role"] == "matter_thread")
             .map(|_| opts.conversation_id.to_owned());
         let provider_scope = match &thread {
             Some(id) => format!("matter:{id}\0provider:{}", model.provider()),
@@ -2435,11 +2437,7 @@ impl ProjectAgentRunner {
         }
         let conv_dir = self.data_home.join("conversations");
         let conv_file = conv_dir.join(format!("{}.jsonl", opts.conversation_id));
-        if !conv_file.exists()
-            && conv_store
-                .read_metadata(opts.conversation_id)
-                .is_ok_and(|snap| snap.metadata.is_some())
-        {
+        if !conv_file.exists() && conversation_metadata.is_some() {
             let _ = std::fs::create_dir_all(&conv_dir);
             let _ = std::fs::OpenOptions::new()
                 .create_new(true)
@@ -2474,10 +2472,23 @@ impl ProjectAgentRunner {
                 opts.conversation_id,
                 &current_input_anchors,
                 &deferred_ids,
+                opts.user_inputs,
             )?
         } else {
-            history::TurnHistory::default()
+            history::TurnHistory::withheld(opts.user_inputs)
         };
+        let quote_scope = selected.quoted_messages.resolve(
+            &self.supervisor,
+            opts.workspace_id,
+            opts.conversation_id,
+            history_allowed
+                && owned_conversation.is_some_and(|meta| {
+                    matches!(
+                        meta["role"].as_str(),
+                        Some("project_agent" | "matter_thread")
+                    )
+                }),
+        );
         let mut valid_user_ids = selected.user_ids;
         let answered_user_ids = selected.answered_ids;
         let mut prior_report_fact_keys = selected.report_keys;
@@ -2497,11 +2508,6 @@ impl ProjectAgentRunner {
             .first()
             .map(|i| i.input_id.clone())
             .unwrap_or_default();
-        let quote_session_ids: Vec<String> = opts
-            .user_inputs
-            .iter()
-            .flat_map(|i| i.quote_refs.iter().cloned())
-            .collect();
         let input_ids: Vec<String> = opts
             .user_inputs
             .iter()
@@ -3065,6 +3071,7 @@ impl ProjectAgentRunner {
                 },
                 &prior,
                 if include_memory { &index_content } else { &[] },
+                &quote_scope,
             )
         };
         let mut memory_refs: Vec<_> = managed_indexes
@@ -3124,7 +3131,7 @@ impl ProjectAgentRunner {
             kind: opts.kind.to_owned(),
             current_input_anchors: current_input_anchors.clone(),
             current_input_id,
-            quote_session_ids,
+            quote_scope: quote_scope.clone(),
             valid_user_message_ids: valid_user_ids,
             answered_user_message_ids: answered_user_ids,
             user_anchor_candidates,

@@ -1,5 +1,6 @@
 //! Project only the committed history needed by a Bot turn.
 use super::{MAX_BOT_HISTORY_MESSAGES, UserAnchorCandidate, compaction_marker};
+use crate::{ProjectInput, quote_scope::QuotedMessages};
 use peer_store::{ConversationStore, StoreError};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -8,6 +9,7 @@ const CONTEXT_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct TurnHistory {
+    pub quoted_messages: QuotedMessages,
     pub users: Vec<UserAnchorCandidate>,
     pub user_ids: HashSet<String>,
     pub answered_ids: HashSet<String>,
@@ -41,6 +43,13 @@ pub(super) fn model_row(message: &Value) -> bool {
 }
 
 impl TurnHistory {
+    pub(super) fn withheld(inputs: &[ProjectInput]) -> Self {
+        Self {
+            quoted_messages: QuotedMessages::new(inputs),
+            ..Self::default()
+        }
+    }
+
     fn observe_reply(&mut self, row: &Value) {
         self.answered_ids.extend(
             row["replyTo"]
@@ -101,11 +110,13 @@ impl TurnHistory {
         self.ordinal += 1;
         let kind = row["kind"].as_str().unwrap_or("");
         let id = row["id"].as_str().unwrap_or("");
-        if kind == "user_input"
-            && id
-                .strip_prefix("input-")
-                .is_some_and(|id| deferred.contains(id))
-        {
+        let is_deferred = id
+            .strip_prefix("input-")
+            .is_some_and(|id| deferred.contains(id));
+        self.quoted_messages.observe(&row, || {
+            !is_deferred && !anchors.iter().any(|anchor| anchor == id)
+        });
+        if kind == "user_input" && is_deferred {
             return;
         }
         if compaction_marker(&row).is_some() {
@@ -193,13 +204,16 @@ pub(super) fn read_turn_history(
     id: &str,
     anchors: &[String],
     deferred: &HashSet<&str>,
+    inputs: &[ProjectInput],
 ) -> Result<TurnHistory, StoreError> {
-    let (mut history, source) =
-        store.fold_committed(id, TurnHistory::default, |history, row, bytes| {
+    let (mut history, source) = store.fold_committed(
+        id,
+        || TurnHistory::withheld(inputs),
+        |history, row, bytes| {
             history.observe(row, bytes, anchors, deferred);
             Ok(())
-        })?;
-
+        },
+    )?;
     let retained: HashSet<_> = history
         .boundary
         .as_ref()
