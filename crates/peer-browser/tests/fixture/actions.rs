@@ -20,6 +20,55 @@ fn reference<'a>(obs: &'a Observation, name: &str) -> ActionTarget<'a> {
 }
 
 #[tokio::test]
+#[ignore = "one real Chromium request with delayed response headers"]
+async fn navigation_keeps_the_original_receipt_until_the_document_deadline() {
+    let site = fixture::Fixture::start("127.0.0.1", None).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let manager = TargetManager::default();
+    let owner = Owner {
+        bot: "slow-response".into(),
+        conversation: "main".into(),
+        target_key: "page".into(),
+    };
+    let stop = CancellationToken::new();
+    let target = manager
+        .open(
+            home.path(),
+            owner.clone(),
+            TargetKind::ManagedIsolated,
+            Visibility::Headless,
+            &stop,
+        )
+        .await
+        .unwrap();
+    target
+        .bind_admission(
+            &owner,
+            Arc::new(FixtureAccess {
+                owner: owner.clone(),
+                origins: [
+                    ("127.0.0.1".into(), site.port),
+                    ("localhost".into(), site.port),
+                ],
+            }),
+        )
+        .unwrap();
+    let result = target
+        .supervisor
+        .navigate(&format!("{}/slow-navigation", site.origin), &stop)
+        .await;
+    let count = site
+        .paths()
+        .iter()
+        .filter(|p| p.as_str() == "/slow-navigation")
+        .count();
+    manager.close(&owner).await.unwrap();
+    site.close().await;
+    assert_eq!(count, 1);
+    assert_eq!(result, Ok(()));
+}
+
+#[tokio::test]
 #[ignore = "uses two isolated loopback origins and an installed real Chromium"]
 async fn real_oopif_input_checks_parent_masks_and_partial_hits() {
     qualify_oopif_input(TargetManager::default(), None).await;

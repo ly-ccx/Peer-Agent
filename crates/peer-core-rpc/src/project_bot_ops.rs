@@ -5,7 +5,7 @@
 //! - `project.bot.writeInputDraft`
 //! - `project.bot.readEvidence`
 
-use crate::{project_bot::read_approval_jsonl_lines, protocol::RpcError, server::ServerContext};
+use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     BotProfileStore, InputDraftStore, InputQueue, ObjectiveStore, ProjectInbox, ProjectRegistry,
     SessionSupervisor, SubmitInputRequest, capture_inherited_background,
@@ -406,7 +406,12 @@ pub fn handle_bot_diagnostics(ctx: &ServerContext, params_val: Value) -> Result<
             Ok(_) => {
                 let mut folded = Vec::new();
                 let mut pos = HashMap::new();
-                read_approval_jsonl_lines(&approvals_file, &mut folded, &mut pos);
+                peer_store::ApprovalStore::fold_legacy_file(
+                    &approvals_file,
+                    &mut folded,
+                    &mut pos,
+                    |row| matches!(row["state"].as_str(), Some("open" | "stale")),
+                );
                 folded
                     .into_iter()
                     .map(|(_, r)| r)

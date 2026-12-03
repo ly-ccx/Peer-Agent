@@ -37,7 +37,12 @@ pub(crate) async fn request(
     method: &str,
     params: Value,
 ) -> Reply<Value> {
-    match client.request_with_timeout(method, params, TIMEOUT).await {
+    let timeout = if method == "browser.control" && params["action"] == "discover" {
+        Duration::from_secs(70)
+    } else {
+        TIMEOUT
+    };
+    match client.request_with_timeout(method, params, timeout).await {
         Ok(Ok(value)) if value["ok"] == false => Err(value),
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => {

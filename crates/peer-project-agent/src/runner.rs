@@ -2659,6 +2659,14 @@ impl ProjectAgentRunner {
             }
             None => format!("turn-{}", uuid::Uuid::new_v4()),
         };
+        let _attached_turn = peer_runtime::providers::browser::control::bind_turn(
+            &self.data_home,
+            opts.workspace_id,
+            opts.conversation_id,
+            &turn_id,
+            &current_input_anchors,
+        )
+        .map_err(ProjectError::code)?;
         let conversation_metadata = conv_store
             .read_metadata(opts.conversation_id)
             .ok()

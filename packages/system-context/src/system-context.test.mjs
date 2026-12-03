@@ -55,9 +55,9 @@ test('web task default entry is assembled as an L5 tool rule', () => {
   const section = assembled.sections.find((item) => item.id === 'runtime.web-entry');
   assert.ok(section);
   assert.equal(section.layer, 'L5_TOOL_RULES');
-  assert.match(section.content, /browser_\*/);
-  assert.match(section.content, /browser_external_\*/);
-  assert.match(section.content, /Do not open Playwright/);
+  for (const kind of ['embedded_workbench', 'managed_isolated', 'explicit_attach']) {
+    assert.ok(section.content.includes(kind));
+  }
 });
 
 test('automation intent policy classifies ordinary chat without leaking into non-chat modes', () => {

@@ -188,7 +188,10 @@ pub(in crate::terminal) fn build_approval_card(
         reason: peer_tui::terminal_text(reason),
         risk: peer_tui::terminal_text(&risk),
         arguments: peer_tui::terminal_text(&compact_args),
-        once_only: peer_store::ApprovalStore::is_project_turn(&prompt["approval"]),
+        once_only: peer_store::ApprovalStore::is_project_turn(&prompt["approval"])
+            || cap
+                .and_then(peer_protocol::browser::BrowserCapability::from_id)
+                .is_some(),
     }
 }
 

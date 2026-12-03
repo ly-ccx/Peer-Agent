@@ -1694,11 +1694,18 @@ impl<'a> ClassicSession<'a> {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        let once_only = approval.card.once_only;
+        let shown_at = approval.shown_at;
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let check_viewport = |session: &mut Self| -> bool {
-            if terminal_size.0 < 30 || terminal_size.1 < 10 {
+            if !peer_tui::frost::project_review_fits(terminal_size)
+                || shown_at != Some(terminal_size)
+            {
                 session.set_notice(
                     "终端视口过小，无法完整核验授权详情，请调大窗口或按 n / 3 / Esc 拒绝。",
                     true,
@@ -1731,7 +1738,12 @@ impl<'a> ClassicSession<'a> {
                     return true;
                 }
                 if let Some(a) = self.approval.take() {
-                    let _ = a.reply.send(LocalPermissionDecision::ApproveSession);
+                    let decision = if once_only {
+                        LocalPermissionDecision::Cancel
+                    } else {
+                        LocalPermissionDecision::ApproveSession
+                    };
+                    let _ = a.reply.send(decision);
                 }
                 true
             }
@@ -1746,6 +1758,7 @@ impl<'a> ClassicSession<'a> {
             KeyCode::Enter if key.modifiers.is_empty() => {
                 let decision = match approval.selected.min(2) {
                     0 => LocalPermissionDecision::Approve,
+                    1 if once_only => LocalPermissionDecision::Cancel,
                     1 => LocalPermissionDecision::ApproveSession,
                     _ => LocalPermissionDecision::Deny,
                 };
@@ -2543,7 +2556,7 @@ impl<'a> ClassicSession<'a> {
                         }
                     }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        let size = crossterm::terminal::size().unwrap_or((80, 24));
+                        let size = crossterm::terminal::size().unwrap_or_default();
                         let slash_ctx = SlashFilterContext {
                             fast_available: self.fast_available,
                             goal_status: self.goal_menu_status(),

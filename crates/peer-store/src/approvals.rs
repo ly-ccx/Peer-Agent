@@ -104,6 +104,184 @@ fn charge_approval(
     Ok(decoded)
 }
 
+fn scan_approval_lines(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut visit: impl FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<Option<crate::files::FileIdentity>, StoreError> {
+    use std::io::{BufRead, BufReader, Read};
+    let Some((file, version)) = crate::files::open(path, log::MAX_BYTES as u64)? else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file.take(version.size));
+    let mut count = 0;
+    let mut line = Vec::new();
+    let mut read = 0;
+    loop {
+        log::check_cancel(cancel)?;
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| StoreError::ReadFailed)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        let raw = line.strip_suffix(b"\n").ok_or(StoreError::HistoryCorrupt)?;
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        count += 1;
+        if count > 4096 {
+            return Err(StoreError::HistoryLimit);
+        }
+        visit(raw)?;
+    }
+    if read != version.size || crate::files::identity(path)?.as_ref() != Some(&version) {
+        return Err(StoreError::VersionChanged);
+    }
+    Ok(Some(version))
+}
+
+// Cache validation costs and read-only projections. Decisions always re-read the exact payload.
+// Every hit is bound to all bytes of one line. File size, framing, identity, total
+// budgets, cancellation and the newest revision of each ID still apply to each scan.
+#[derive(Clone, Copy)]
+struct JsonCost {
+    nodes: usize,
+    strings: usize,
+}
+impl JsonCost {
+    fn from(decoded: &peer_protocol::DecodedJson) -> Self {
+        Self {
+            nodes: decoded.nodes,
+            strings: decoded.string_bytes,
+        }
+    }
+    fn charge(self, budget: &mut peer_protocol::JsonLimits) -> Result<(), StoreError> {
+        budget.nodes = budget
+            .nodes
+            .checked_sub(self.nodes)
+            .ok_or(StoreError::HistoryLimit)?;
+        budget.string_bytes = budget
+            .string_bytes
+            .checked_sub(self.strings)
+            .ok_or(StoreError::HistoryLimit)?;
+        Ok(())
+    }
+}
+struct ApprovalLine {
+    id: String,
+    workspace: Option<String>,
+    project_turn: Option<(String, String)>,
+    open_for_presence: bool,
+    deadline: Option<Box<str>>,
+    wire: JsonCost,
+    encoded: Option<(usize, JsonCost)>,
+}
+impl ApprovalLine {
+    fn inspect(
+        raw: &[u8],
+        workspace: Option<&str>,
+    ) -> Result<(std::sync::Arc<Self>, Option<Value>), StoreError> {
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, LazyLock, Mutex};
+        type Lines = std::collections::HashMap<[u8; 32], Arc<ApprovalLine>>;
+        static LINES: LazyLock<Mutex<Lines>> = LazyLock::new(Mutex::default);
+        let key: [u8; 32] = Sha256::digest(raw).into();
+        let cached = LINES
+            .lock()
+            .map_err(|_| StoreError::ReadFailed)?
+            .get(&key)
+            .cloned();
+        if let Some(hit) = cached {
+            if hit.workspace.as_deref() != workspace {
+                return Err(StoreError::HistoryCorrupt);
+            }
+            return Ok((hit, None));
+        }
+        let decoded = peer_protocol::decode_json_bounded(raw, log::RECORD_LIMITS).map_err(
+            |error| match error {
+                peer_protocol::JsonDecodeError::LimitExceeded => StoreError::HistoryLimit,
+                peer_protocol::JsonDecodeError::InvalidJson => StoreError::HistoryCorrupt,
+            },
+        )?;
+        validate(&decoded.value, workspace)?;
+        let wire = JsonCost::from(&decoded);
+        let row = decoded.value;
+        let encoded = peer_protocol::javascript_json_string(&row)
+            .ok()
+            .and_then(|canonical| {
+                let cost = if canonical.as_bytes() == raw {
+                    wire
+                } else {
+                    JsonCost::from(
+                        &peer_protocol::decode_json_bounded(
+                            canonical.as_bytes(),
+                            log::RECORD_LIMITS,
+                        )
+                        .ok()?,
+                    )
+                };
+                Some((canonical.len() + 1, cost))
+            });
+        let info = Arc::new(Self {
+            id: row["approvalId"]
+                .as_str()
+                .ok_or(StoreError::HistoryCorrupt)?
+                .to_owned(),
+            workspace: workspace.map(str::to_owned),
+            project_turn: if ApprovalStore::is_project_turn(&row) {
+                row["conversationId"]
+                    .as_str()
+                    .zip(row["turnId"].as_str())
+                    .map(|(c, t)| (c.to_owned(), t.to_owned()))
+            } else {
+                None
+            },
+            open_for_presence: row["state"] == "open",
+            deadline: row["deadlineAt"].as_str().map(Into::into),
+            wire,
+            encoded,
+        });
+        // No unbounded retention of user input or fixture workspaces.
+        if info.id.len() <= 200
+            && info
+                .project_turn
+                .as_ref()
+                .is_none_or(|(c, t)| c.len() <= 200 && t.len() <= 200)
+        {
+            let mut lines = LINES.lock().map_err(|_| StoreError::ReadFailed)?;
+            if lines.len() >= 4096 {
+                lines.clear();
+            }
+            lines.insert(key, Arc::clone(&info));
+        }
+        Ok((info, Some(row)))
+    }
+}
+fn scan_approved_history(
+    path: &Path,
+    workspace: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    mut visit: impl FnMut(&[u8], &ApprovalLine, Option<Value>) -> Result<(), StoreError>,
+) -> Result<Option<crate::files::FileIdentity>, StoreError> {
+    let mut budget = log::RECORD_LIMITS;
+    scan_approval_lines(path, cancel, |raw| {
+        let (line, row) = ApprovalLine::inspect(raw, workspace)?;
+        line.wire.charge(&mut budget)?;
+        visit(raw, &line, row)
+    })
+}
+fn materialize(raw: &[u8], row: Option<Value>) -> Result<Value, StoreError> {
+    match row {
+        Some(row) => Ok(row),
+        None => peer_protocol::decode_json_bounded(raw, log::RECORD_LIMITS)
+            .map(|d| d.value)
+            .map_err(|_| StoreError::HistoryCorrupt),
+    }
+}
+
 impl BrowserApprovalScan {
     fn read(
         path: &Path,
@@ -111,7 +289,6 @@ impl BrowserApprovalScan {
         id: &Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, StoreError> {
-        use std::io::{BufRead, BufReader, Read};
         let mut scan = Self {
             latest: None,
             count: 0,
@@ -119,58 +296,16 @@ impl BrowserApprovalScan {
             encoded_budget: log::RECORD_LIMITS,
             version: None,
         };
-        let Some((file, version)) = crate::files::open(path, log::MAX_BYTES as u64)? else {
-            return Ok(scan);
-        };
-        let mut reader = BufReader::new(file.take(version.size));
-        let mut wire_budget = log::RECORD_LIMITS;
-        let mut line = Vec::new();
-        let mut read = 0;
-        loop {
-            log::check_cancel(cancel)?;
-            line.clear();
-            let n = reader
-                .read_until(b'\n', &mut line)
-                .map_err(|_| StoreError::ReadFailed)?;
-            if n == 0 {
-                break;
-            }
-            read += n as u64;
-            let raw = line.strip_suffix(b"\n").ok_or(StoreError::HistoryCorrupt)?;
-            if raw.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
+        scan.version = scan_approved_history(path, workspace, cancel, |raw, line, row| {
             scan.count += 1;
-            if scan.count > 4096 {
-                return Err(StoreError::HistoryLimit);
+            let (bytes, cost) = line.encoded.ok_or(StoreError::HistoryLimit)?;
+            scan.encoded_bytes += bytes;
+            cost.charge(&mut scan.encoded_budget)?;
+            if id.as_str() == Some(&line.id) {
+                scan.latest = Some(materialize(raw, row)?);
             }
-            let decoded = charge_approval(raw, &mut wire_budget)?;
-            validate(&decoded.value, workspace)?;
-            let canonical = peer_protocol::javascript_json_string(&decoded.value)
-                .map_err(|_| StoreError::HistoryLimit)?;
-            scan.encoded_bytes += canonical.len() + 1;
-            if canonical.as_bytes() == raw {
-                scan.encoded_budget.nodes = scan
-                    .encoded_budget
-                    .nodes
-                    .checked_sub(decoded.nodes)
-                    .ok_or(StoreError::HistoryLimit)?;
-                scan.encoded_budget.string_bytes = scan
-                    .encoded_budget
-                    .string_bytes
-                    .checked_sub(decoded.string_bytes)
-                    .ok_or(StoreError::HistoryLimit)?;
-            } else {
-                charge_approval(canonical.as_bytes(), &mut scan.encoded_budget)?;
-            }
-            if decoded.value["approvalId"] == *id {
-                scan.latest = Some(decoded.value);
-            }
-        }
-        if read != version.size || crate::files::identity(path)?.as_ref() != Some(&version) {
-            return Err(StoreError::VersionChanged);
-        }
-        scan.version = Some(version);
+            Ok(())
+        })?;
         Ok(scan)
     }
 
@@ -204,6 +339,76 @@ pub struct ApprovalStore {
     root: PathBuf,
 }
 impl ApprovalStore {
+    /// Preserve the legacy listing semantics: malformed JSON rows are skipped,
+    /// and a file with an I/O or UTF-8 error contributes no revisions. A null
+    /// slot shadows an older revision without retaining rejected record payloads.
+    pub fn fold_legacy_file(
+        file: &Path,
+        folded: &mut Vec<(String, Value)>,
+        pos: &mut std::collections::HashMap<String, usize>,
+        matches: impl Fn(&Value) -> bool,
+    ) {
+        use std::io::{BufRead, BufReader};
+        let Ok(file) = std::fs::File::open(file) else {
+            return;
+        };
+        let mut records = Vec::<(String, Value)>::new();
+        let mut file_positions = std::collections::HashMap::<String, usize>::new();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Err(_) => return, // Legacy readers discard an unreadable file as a unit.
+                Ok(_) => (),
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(approval_id) = record
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 200)
+            else {
+                continue;
+            };
+            if record["state"]
+                .as_str()
+                .and_then(ApprovalState::from_str)
+                .is_none()
+            {
+                continue;
+            }
+            let approval_id = approval_id.to_owned();
+            let record = if matches(&record) {
+                record
+            } else {
+                Value::Null
+            };
+            if let Some(&idx) = file_positions.get(&approval_id) {
+                records[idx].1 = record;
+            } else {
+                let idx = records.len();
+                file_positions.insert(approval_id.clone(), idx);
+                records.push((approval_id, record));
+            }
+        }
+        for (id, record) in records {
+            if let Some(&idx) = pos.get(&id) {
+                folded[idx].1 = record;
+            } else {
+                pos.insert(id.clone(), folded.len());
+                folded.push((id, record));
+            }
+        }
+    }
+
     /// No mkdir or migration during discovery.
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         Self {
@@ -225,12 +430,66 @@ impl ApprovalStore {
         workspace: Option<&str>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Value>, StoreError> {
-        let path = self.path(workspace)?;
+        self.list_filtered(workspace, cancel, |_| true)
+    }
+
+    /// Presence needs only currently open identities and their display deadlines.
+    /// Fold every revision in order, including terminal revisions outside the time window.
+    pub fn pending_presence_ids(
+        &self,
+        workspace: &str,
+        deadline_current: impl Fn(Option<&str>) -> bool,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut pending = std::collections::HashSet::new();
+        scan_approved_history(
+            &self.path(Some(workspace))?,
+            Some(workspace),
+            None,
+            |_, line, _| {
+                if line.open_for_presence && deadline_current(line.deadline.as_deref()) {
+                    pending.insert(line.id.clone());
+                } else {
+                    pending.remove(&line.id);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(pending)
+    }
+
+    pub fn list_project_turn(
+        &self,
+        workspace: &str,
+        conversation: &str,
+        turn: &str,
+    ) -> Result<Vec<Value>, StoreError> {
+        self.list_filtered(Some(workspace), None, |line| {
+            line.project_turn
+                .as_ref()
+                .is_some_and(|(c, t)| c == conversation && t == turn)
+        })
+    }
+
+    fn list_filtered(
+        &self,
+        workspace: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        matches: impl Fn(&ApprovalLine) -> bool,
+    ) -> Result<Vec<Value>, StoreError> {
         let mut folded = BTreeMap::new();
-        for row in log::read(&path, cancel)? {
-            validate(&row, workspace)?;
-            folded.insert(row["approvalId"].as_str().unwrap().to_owned(), row);
-        }
+        scan_approved_history(
+            &self.path(workspace)?,
+            workspace,
+            cancel,
+            |raw, line, row| {
+                if matches(line) {
+                    folded.insert(line.id.clone(), materialize(raw, row)?);
+                } else {
+                    folded.remove(&line.id);
+                }
+                Ok(())
+            },
+        )?;
         Ok(folded.into_values().collect())
     }
     /// The ID format selects a lookup strategy, never authority. Both strategies
@@ -778,6 +1037,41 @@ mod browser_approval_tests {
     use std::fs;
 
     #[test]
+    fn streamed_legacy_revisions_respect_file_order_and_unreadable_files() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("approvals.jsonl");
+        let mut rows = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        let record = |id, matches| json!({"approvalId":id, "state":"open", "matches":matches});
+        let mut fold = |contents: &[u8]| {
+            fs::write(&path, contents).unwrap();
+            ApprovalStore::fold_legacy_file(&path, &mut rows, &mut positions, |v| {
+                v["matches"] == true
+            });
+        };
+        fold(
+            format!(
+                "{}\ninvalid JSON\n{}\n",
+                record("a", true),
+                record("b", true)
+            )
+            .as_bytes(),
+        );
+        let mut invalid = format!("{}\n", record("b", false)).into_bytes();
+        invalid.push(0xff);
+        fold(&invalid);
+        fold(format!("{}\n{}\n", record("c", true), record("a", false)).as_bytes());
+        assert_eq!(
+            rows,
+            vec![
+                ("a".to_owned(), Value::Null),
+                ("b".to_owned(), record("b", true)),
+                ("c".to_owned(), record("c", true)),
+            ]
+        );
+    }
+
+    #[test]
     fn browser_approval_stream_checks_complete_log_budget_and_exact_cas() {
         const AT: &str = "2026-11-14T04:00:00.000Z";
         let home = tempfile::tempdir().unwrap();
@@ -838,12 +1132,49 @@ mod browser_approval_tests {
         ] {
             assert_ne!(bad, original);
             fs::write(&path, &bad).unwrap();
+            assert!(
+                store
+                    .list_project_turn("workspace", "other", "missing")
+                    .is_err()
+            );
             assert!(decide(&row).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), bad);
         }
         fs::write(&path, original).unwrap();
         let approved = decide(&row).unwrap();
+        assert_eq!(
+            store.pending_presence_ids("workspace", |_| true).unwrap(),
+            ["unrelated".to_owned()].into()
+        );
+        assert!(
+            store
+                .pending_presence_ids("workspace", |_| false)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(decide(&row).unwrap(), approved);
+        for _ in 0..2 {
+            assert!(
+                store
+                    .list_project_turn("workspace", "other", "turn")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .list_project_turn("workspace", "conv", "other")
+                    .unwrap()
+                    .is_empty()
+            );
+            let current = store
+                .list_project_turn("workspace", "conv", "turn")
+                .unwrap();
+            assert_eq!(current.len(), 2);
+            assert_eq!(
+                current.iter().find(|v| v["approvalId"] == "target"),
+                Some(&approved)
+            );
+        }
         assert!(
             store
                 .list(Some("workspace"), None)

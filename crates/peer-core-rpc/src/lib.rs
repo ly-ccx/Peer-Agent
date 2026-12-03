@@ -5,6 +5,7 @@
 //! Exposes the local Rust runtime to thin UI shells (`peer core --stdio`) while
 //! keeping capability projection, permission gates, storage and Evidence local.
 
+mod browser_control;
 pub mod classic;
 mod classic_conversations;
 mod classic_goal;
@@ -131,6 +132,11 @@ mod tests {
                     "protocolVersion": PROTOCOL_VERSION,
                     "client": { "name": "peer-desktop", "version": "0.1.0-test" },
                     "externalCapabilities": [
+                        {
+                            "alias": "browser_external_open",
+                            "capabilityId": "local.web.external.open",
+                            "manifest": { "description": "Legacy desktop browser" }
+                        },
                         {
                             "alias": "browser_open",
                             "capabilityId": "local.web.control.open",

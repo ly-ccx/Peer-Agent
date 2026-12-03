@@ -16,7 +16,6 @@ import {
  */
 export const DESKTOP_EXTERNAL_CAPABILITY_PREFIXES = Object.freeze([
   'local.web.control.',
-  'local.web.external.',
   'local.desktop_preview.',
   'local.image.',
   'local.automation.propose',
@@ -1475,7 +1474,7 @@ export function createClassicCoreBridge({
     'presence.snapshot', 'presence.markRead',
     'vault.summary', 'vault.global_rules.get', 'vault.global_rules.set',
     'vault.templates.list', 'vault.templates.get', 'vault.templates.save', 'vault.templates.delete',
-    'vault.rules.list', 'vault.rules.upsert', 'vault.rules.revoke',
+    'vault.rules.list', 'vault.rules.upsert', 'vault.rules.revoke', 'browser.control',
     'page.list', 'page.get', 'page.create', 'page.update', 'page.revisions', 'page.pin', 'page.archive',
     'group.chat.list', 'group.chat.get', 'group.chat.create', 'group.chat.update',
     'group.chat.archive', 'group.chat.window', 'group.chat.send', 'group.chat.cancel',

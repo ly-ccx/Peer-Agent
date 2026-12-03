@@ -21,8 +21,9 @@ pub(super) enum Location {
     Rules,
     Templates,
     GlobalRules,
+    Browser(String, String),
     Approval {
-        group: String,
+        group: Option<String>,
         turn: String,
         workspace: String,
         conversation: String,
@@ -50,7 +51,9 @@ impl Location {
             Self::GlobalRules => "Global rules",
             Self::Templates | Self::Template(_) => "Templates",
             Self::Group(_) => "Group Chats",
-            Self::Approval { .. } => "Group tool approval",
+            Self::Approval { group: Some(_), .. } => "Group tool approval",
+            Self::Approval { group: None, .. } => "Daemon browser approval",
+            Self::Browser(..) => "Browser · Daemon",
             Self::Members(_) => "Group members",
             Self::Origin(..) => "Source conversation",
             Self::Matter(..) => "Matter",
@@ -369,7 +372,7 @@ impl WorkspaceView {
                             }else {text.to_owned()};
                             let target = match kind {
                                 "approval_ref" => Some(Location::Approval {
-                                    group: id.clone(),
+                                    group: Some(id.clone()),
                                     turn: string(payload, "turnId").into(),
                                     workspace: string(payload, "workspaceId").into(),
                                     conversation: string(payload, "conversationId").into(),
@@ -403,6 +406,39 @@ impl WorkspaceView {
                 }
                 Location::Origin(workspace, matter) => {
                     (self.selected, rows) = source_conversation(&mut client, workspace, matter).await?;
+                }
+                Location::Browser(workspace, conversation) => {
+                    let status = request(
+                        &mut client, "browser.control",
+                        json!({"action":"status","workspaceId":workspace,"conversationId":conversation}),
+                    ).await?;
+                    let takeover = &status["takeover"];
+                    let entry = takeover["entry"].as_str().or_else(|| takeover["reason"].as_str())
+                        .or_else(|| takeover["surface"].as_str()).unwrap_or_default();
+                    rows.push(Row::text(format!("Default · {}\nTakeover · {entry}", string(&status, "defaultTarget"))));
+                    let approvals = request(
+                        &mut client, "project.bot.listApprovals",
+                        json!({"workspaceId":workspace,"conversationId":conversation,"directTurn":true}),
+                    ).await?;
+                    for choice in items(&status, "selections") {
+                        let id = string(choice, "selectionId");
+                        let details = &choice["details"];
+                        let name = details["origin"].as_str().or_else(|| details["profile"]["name"].as_str()).unwrap_or_default();
+                        let target = details["targetId"].as_str().or_else(|| details["profile"]["profileId"].as_str()).unwrap_or_default();
+                        rows.push(Row::text(format!("{} · {name}\n{id} · {}s\nTarget · {target}",
+                            string(details, "targetKind"), choice["expiresInSeconds"])));
+                        if let Some(turn) = choice["turnId"].as_str() {
+                            for card in items(&approvals,"directCards").filter(|row| {
+                                row["refs"]["turnId"] == turn && row["allowedDecisions"].is_array()
+                            }) {
+                                rows.push(Row::link(format!("Review · {}",string(card,"content")), Location::Approval {
+                                    group: None, turn: turn.into(), workspace: workspace.clone(), conversation: conversation.clone(),
+                                    id: string(&card["refs"], "approvalId").into(),
+                                }));
+                            }
+                        }
+                    }
+                    rows.push(Row::text("/browser run <selection-id> <request>"));
                 }
                 Location::Vault => rows.extend(
                     [Location::GlobalRules, Location::Templates, Location::Rules]
@@ -544,12 +580,14 @@ impl WorkspaceView {
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
     }
     pub(super) async fn refresh_group(&mut self, home: &Path, bots: &[BotRowView]) -> bool {
-        if (matches!(self.location(), Some(Location::Group(_)))
-            || (self.active()
-                && matches!(
-                    self.error.as_str(),
-                    "DAEMON_UNAVAILABLE" | "RPC_DISCONNECTED" | "RPC_TIMEOUT"
-                )))
+        if (matches!(
+            self.location(),
+            Some(Location::Group(_) | Location::Browser(..))
+        ) || (self.active()
+            && matches!(
+                self.error.as_str(),
+                "DAEMON_UNAVAILABLE" | "RPC_DISCONNECTED" | "RPC_TIMEOUT"
+            )))
             && self
                 .last_refresh
                 .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
@@ -639,12 +677,21 @@ impl WorkspaceView {
                 KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                     let result = async {
                         let mut client = connect(home).await?;
-                        request(
-                            &mut client,
-                            "group.chat.cancel",
-                            json!({"groupChatId":group,"turnId":turn,"scope":"turn"}),
-                        )
-                        .await
+                        if let Some(group) = group {
+                            request(
+                                &mut client,
+                                "group.chat.cancel",
+                                json!({"groupChatId":group,"turnId":turn,"scope":"turn"}),
+                            )
+                            .await
+                        } else {
+                            request(
+                                &mut client,
+                                "project.bot.stopResponse",
+                                json!({"workspaceId":workspace,"turnId":turn}),
+                            )
+                            .await
+                        }
                     }
                     .await;
                     if let Err(e) = result {
@@ -940,7 +987,7 @@ impl WorkspaceView {
                 self.error,
                 workspace,
                 id,
-                serde_json::to_string_pretty(&card["approvalReview"]).unwrap_or_default(),
+                card["approvalReview"].as_str().unwrap_or_default(),
                 serde_json::to_string_pretty(&card["suggestedRuleScope"]).unwrap_or_default()
             );
             let blocked =

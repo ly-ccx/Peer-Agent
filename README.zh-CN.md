@@ -29,6 +29,31 @@
 
 委派的 Git 写入默认在独立 worktree 中执行，保护主工作目录中的未提交改动。一个目录含有多个仓库时，可明确选择要改动的仓库。Peer 会记录基线，隔离准备失败时会显示原因并可重试。同一份任务书同时允许一个写入 Run，只读调研及绑定固定提交的复核可以与隔离写入并行。合回前可查看核验证据和 Git 血统。
 
+### 为项目 Bot 选择浏览器
+
+Browser Use 2.0 共用 Rust 引擎。在内嵌工作台（`embedded_workbench`）中可查看页面、人工接管，或进入 Design Mode 指定元素。终端和后台任务默认使用全新的 `managed_isolated` 临时配置。若所选目标失效，Peer 保留目标标识，由用户决定如何继续。
+
+在浏览器工作台或 Vault 展开 **浏览器会话与配置**。如需保留登录态，先创建命名配置，再为当前对话显式选择。创建时的工作区和 Bot 永久持有该配置，同一时间只允许一个会话使用。会话关闭后，仅原 Bot 可重新选择。删除配置会清除登录数据并撤销关联的作用域授权。
+
+如要连接运行中的 Chrome 144+，在目标实例打开 `chrome://inspect/#remote-debugging` 并启用远程调试。在 Peer 输入该实例的 `DevToolsActivePort` 路径，在 Chrome 审阅连接请求，然后选择标签页，设置 1 至 900 秒的有效期。将界面显示的选择 ID 交给当前对话中的 Bot，再在 Peer 的单次审批卡上核对站点、标签页、Bot 和时限。可在工作台、Vault 或 CLI 撤销。到期或断开后，Chrome 和标签页保持打开。群成员、Routine 与子 Worker 无法继承该选择。
+
+在已绑定的项目目录中运行：
+
+```sh
+peer browser status --json
+peer browser profiles --json
+peer browser create-profile --name Research --json
+peer browser select-profile <profile-id> --json
+peer browser discover --endpoint-file <DevToolsActivePort-绝对路径> --json
+peer browser attach <instance-id> --target-id <tab-id> --ttl-seconds 300 --json
+peer browser sessions --json
+peer browser revoke <selection-id> --json
+```
+
+在 Bot TUI 中，输入 `/browser` 查看守护进程持有的目标。用 `/browser run <选择 ID> <请求>` 将本回合交给持有该标签连接的守护进程。连接中断或选择失效时需要重新选择。如从本终端交出了工作区执行权，可在该回合结束后用 `/takeover` 切回本终端继续普通对话。终端少于 30 列或 10 行时仍可拒绝或取消，放大终端后才能批准。
+
+运行 `peer browser detach <selection-id>` 可主动断开。页面弹窗和文件传输均展示本次审批范围。未绑定 Bot 的 Classic 会话上传文件会返回 `CLASSIC_UPLOAD_UNAVAILABLE`，请在项目 Bot 对话中选择文件并审阅传输范围。
+
 ## 看得见的项目记忆
 
 打开机器人档案的 **记忆** 页，可管理全局记忆、项目记忆、自动整理与跨项目偏好学习。现有记忆检索使用可重建的本地 SQLite FTS5 索引，按需召回相关细节，并保持提示前缀稳定，便于支持缓存的服务商复用。委派工作可以带上只读快照。记忆策略的变更在模型请求发出前生效。

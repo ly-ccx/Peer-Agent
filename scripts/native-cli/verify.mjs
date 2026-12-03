@@ -139,4 +139,10 @@ run('python3', ['scripts/native-cli/resume_pty.py', '--binary', 'target/release/
   '--output', join(output, 'resume-pty')]);
 run('python3', ['scripts/native-cli/tui_e2e_pty.py', '--binary', 'target/release/peer-native',
   '--output', join(output, 'tui-e2e-pty')]);
+run('python3', ['scripts/native-cli/browser_approval_pty.py', 'target/release/peer-native'],
+  { PYTHONDONTWRITEBYTECODE: '1' });
+if (process.env.PEER_BROWSER_EXECUTABLE) {
+  run('python3', ['scripts/native-cli/browser_attach_pty.py', 'target/release/peer-native', process.env.PEER_BROWSER_EXECUTABLE],
+    { PYTHONDONTWRITEBYTECODE: '1' });
+}
 process.stdout.write(`Native scoped verification passed; PTY evidence: ${output}\n`);

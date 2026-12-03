@@ -554,6 +554,11 @@ fn store_rule(
     rule: &VaultApprovalRule,
     event: Option<(&str, &str)>,
 ) -> Result<()> {
+    if rule.revoked_at.is_none()
+        && let VaultScopeConstraint::BrowserOrigin(origin) = &rule.scope_constraint
+    {
+        browser::ensure_profile_current(db, &origin.profile_id)?;
+    }
     let bot = match &rule.bot_scope {
         VaultBotScope::Global => None,
         VaultBotScope::Bot { bot_id } => Some(bot_id),

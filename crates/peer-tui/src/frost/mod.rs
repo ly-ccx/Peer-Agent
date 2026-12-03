@@ -202,7 +202,7 @@ pub enum FrostOverlay<'a> {
     },
 }
 
-const FROST_COMMANDS: [(&str, &str, &str); 18] = [
+const FROST_COMMANDS: [(&str, &str, &str); 19] = [
     ("/global-settings", "全局 Bot 设置", "Global bot settings"),
     (
         "/bind",
@@ -228,6 +228,11 @@ const FROST_COMMANDS: [(&str, &str, &str); 18] = [
     ("/export", "导出 Markdown", "Export Markdown"),
     ("/pages", "Pages · 页面目录", "Pages"),
     ("/routines", "Routines · 例程", "Routines"),
+    (
+        "/browser",
+        "Daemon 浏览器会话与审批",
+        "Daemon browser sessions and approvals",
+    ),
     ("/vault", "Vault · 规则与模板", "Vault"),
     ("/expand", "展开 / 回到分栏", "Expand / return to split"),
     ("/members", "管理群成员", "Manage group members"),

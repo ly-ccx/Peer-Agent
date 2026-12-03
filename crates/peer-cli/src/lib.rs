@@ -115,7 +115,7 @@ pub fn command(argv: &[String]) -> Command {
     if argv.first().is_some_and(|s| {
         matches!(
             s.as_str(),
-            "group" | "page" | "routine" | "vault" | "skills" | "skill"
+            "browser" | "group" | "page" | "routine" | "vault" | "skills" | "skill"
         )
     }) {
         return workspace::parse(argv);

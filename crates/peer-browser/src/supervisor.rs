@@ -120,6 +120,26 @@ impl CdpSupervisor {
         .await
     }
 
+    pub(crate) async fn start_persistent(
+        transport: Arc<dyn CdpTransport>,
+        proxy: Arc<Proxy>,
+    ) -> Result<Self> {
+        let stop = CancellationToken::new();
+        let began = tokio::time::Instant::now();
+        let page = command(
+            &transport,
+            &CdpTarget::Browser,
+            Method::CreateTarget,
+            json!({"url":"about:blank"}),
+            &stop,
+        )
+        .await?;
+        let root = page["targetId"]
+            .as_str()
+            .ok_or(BrowserError::Protocol)?
+            .to_owned();
+        Self::watch(transport, proxy, root, String::new(), began.elapsed(), stop).await
+    }
     pub(crate) async fn start_embedded(
         transport: Arc<dyn CdpTransport>,
         proxy: Arc<Proxy>,
@@ -145,7 +165,8 @@ impl CdpSupervisor {
         context_creation_time: Duration,
         stop: CancellationToken,
     ) -> Result<Self> {
-        let embedded = proxy.kind() == crate::TargetKind::EmbeddedWorkbench;
+        let kind = proxy.kind();
+        let external_root = root_target.clone();
         let (event_epoch, mut events) = transport.subscribe();
         let state = Arc::new(Mutex::new(State {
             subscription: event_epoch,
@@ -177,7 +198,10 @@ impl CdpSupervisor {
                     (subscription, events) = router.transport.subscribe();
                     // Reattach only to the original managed page. Fetch stays enabled;
                     // lost or interrupted requests never acquire a replacement grant.
-                    if !embedded
+                    if kind == crate::TargetKind::ExplicitAttach {
+                        break;
+                    }
+                    if kind == crate::TargetKind::ManagedIsolated
                         && command(
                             &router.transport,
                             &CdpTarget::Browser,
@@ -212,9 +236,22 @@ impl CdpSupervisor {
             }
             router.proxy.suspend();
             router.invalidate();
+            if kind == crate::TargetKind::ExplicitAttach {
+                let _ = router.transport.unbind().await;
+            }
             router.proxy.close().await;
         });
-        if !embedded {
+        if kind == crate::TargetKind::ExplicitAttach {
+            command(
+                &transport,
+                &CdpTarget::Browser,
+                Method::Attach,
+                json!({"targetId":external_root,"flatten":true}),
+                &stop,
+            )
+            .await?;
+        }
+        if kind == crate::TargetKind::ManagedIsolated {
             command(
                 &transport,
                 &CdpTarget::Browser,
@@ -337,14 +374,19 @@ impl CdpSupervisor {
         self.proxy.check_request(url, "GET").await?;
         let target = self.main()?;
         let mut changed = self.changed.clone();
-        let result = command(
-            &self.transport,
-            &target,
-            Method::Navigate,
-            json!({"url":url}),
-            cancel,
-        )
-        .await?;
+        // Page.navigate can withhold its receipt until Chrome receives HTTP response
+        // headers. Share the two original five-second budgets across receipt and load.
+        let deadline = tokio::time::Instant::now() + CALL_LIMIT * 2;
+        let result = self
+            .transport
+            .call(
+                &target,
+                Method::Navigate,
+                json!({"url":url}),
+                cancel,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await?;
         if let Some(error) = result["errorText"].as_str() {
             return Err(
                 if matches!(
@@ -376,7 +418,7 @@ impl CdpSupervisor {
                     .map_err(|_| BrowserError::Disconnected)?;
             }
         };
-        tokio::select! {biased;_=cancel.cancelled()=>Err(BrowserError::Cancelled),r=tokio::time::timeout(CALL_LIMIT,wait)=>r.map_err(|_|BrowserError::Timeout)?}
+        tokio::select! {biased;_=cancel.cancelled()=>Err(BrowserError::Cancelled),r=tokio::time::timeout_at(deadline,wait)=>r.map_err(|_|BrowserError::Timeout)?}
     }
     async fn admitted_dialog(&self) -> Result<Option<OpenDialog>> {
         let pending = {
@@ -598,6 +640,16 @@ impl Router {
                     session_id: session.clone(),
                 }
             };
+            if self.proxy.kind() == crate::TargetKind::ExplicitAttach {
+                command(
+                    &self.transport,
+                    &target,
+                    Method::EnableFetch,
+                    json!({}),
+                    &self.stop,
+                )
+                .await?;
+            }
             for (method, params) in [
                 (Method::EnablePage, json!({})),
                 (Method::EnableDom, json!({})),

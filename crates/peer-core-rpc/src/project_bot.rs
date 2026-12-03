@@ -817,49 +817,6 @@ pub fn handle_bot_mark_read(ctx: &ServerContext, params_val: Value) -> Result<Va
     }
 }
 
-pub(crate) fn read_approval_jsonl_lines(
-    file: &Path,
-    folded: &mut Vec<(String, Value)>,
-    pos: &mut HashMap<String, usize>,
-) {
-    let Ok(raw) = fs::read_to_string(file) else {
-        return;
-    };
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(approval_id) = record
-            .get("approvalId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 200)
-        else {
-            continue;
-        };
-        let Some(state) = record.get("state").and_then(Value::as_str) else {
-            continue;
-        };
-        if !matches!(
-            state,
-            "open" | "approved" | "denied" | "expired" | "stale" | "cancelled"
-        ) {
-            continue;
-        }
-        if let Some(&idx) = pos.get(approval_id) {
-            folded[idx].1 = record;
-        } else {
-            let idx = folded.len();
-            pos.insert(approval_id.to_owned(), idx);
-            folded.push((approval_id.to_owned(), record));
-        }
-    }
-}
-
 pub fn handle_bot_list_approvals(
     ctx: &ServerContext,
     params_val: Value,
@@ -872,16 +829,26 @@ pub fn handle_bot_list_approvals(
     let mut folded: Vec<(String, Value)> = Vec::new();
     let mut pos: HashMap<String, usize> = HashMap::new();
 
+    let field = |key: &str| params_val[key].as_str().filter(|v| !v.is_empty());
+    let matches = |row: &Value| {
+        !ApprovalStore::is_project_turn(row)
+            && ["state", "streamId", "conversationId"]
+                .iter()
+                .all(|key| field(key).is_none_or(|value| row[*key].as_str() == Some(value)))
+            && filter_obj
+                .and_then(|f| f.get("workspaceId"))
+                .is_none_or(|ws| row["workspaceId"] == *ws)
+    };
     if let Some(ws_val) = filter_obj.and_then(|o| o.get("workspaceId")) {
         if ws_val.is_null() {
             let file = runtime_root.join("_unscoped").join("approvals.jsonl");
             if file.is_file() {
-                read_approval_jsonl_lines(&file, &mut folded, &mut pos);
+                ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, matches);
             }
         } else if let Some(ws_id) = ws_val.as_str().filter(|s| is_valid_workspace_id(s)) {
             let file = runtime_root.join(ws_id).join("approvals.jsonl");
             if file.is_file() {
-                read_approval_jsonl_lines(&file, &mut folded, &mut pos);
+                ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, matches);
             }
         } else {
             return Ok(json!({ "ok": true, "approvals": [] }));
@@ -895,60 +862,16 @@ pub fn handle_bot_list_approvals(
         for entry in subdirs {
             let file = entry.path().join("approvals.jsonl");
             if file.is_file() {
-                read_approval_jsonl_lines(&file, &mut folded, &mut pos);
+                ApprovalStore::fold_legacy_file(&file, &mut folded, &mut pos, matches);
             }
         }
     }
 
-    let state_filter = filter_obj
-        .and_then(|o| o.get("state"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let stream_filter = filter_obj
-        .and_then(|o| o.get("streamId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let conv_filter = filter_obj
-        .and_then(|o| o.get("conversationId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let ws_filter = filter_obj.and_then(|o| o.get("workspaceId"));
-
-    let approvals: Vec<Value> = folded
+    let approvals = folded
         .into_iter()
-        .map(|(_, record)| record)
-        .filter(|record| {
-            if ApprovalStore::is_project_turn(record) {
-                return false;
-            }
-            if let Some(st) = state_filter
-                && record["state"].as_str() != Some(st)
-            {
-                return false;
-            }
-            if let Some(sid) = stream_filter
-                && record["streamId"].as_str() != Some(sid)
-            {
-                return false;
-            }
-            if let Some(cid) = conv_filter
-                && record["conversationId"].as_str() != Some(cid)
-            {
-                return false;
-            }
-            if let Some(ws_wanted) = ws_filter {
-                if ws_wanted.is_null() {
-                    if !record["workspaceId"].is_null() {
-                        return false;
-                    }
-                } else if record.get("workspaceId") != Some(ws_wanted) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
+        .map(|(_, row)| row)
+        .filter(|row| !row.is_null())
+        .collect::<Vec<_>>();
     Ok(json!({ "ok": true, "approvals": approvals }))
 }
 
@@ -1244,15 +1167,13 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
             run.attribution["role"].as_str(),
             Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
         )
-        && let Ok(approvals) = ApprovalStore::new(home).list(Some(workspace), None)
+        && let Ok(approvals) = ApprovalStore::new(home).list_project_turn(
+            workspace,
+            conversation,
+            &run.identity.stream_id,
+        )
     {
         for approval in approvals {
-            if !ApprovalStore::is_project_turn(&approval)
-                || approval["conversationId"] != conversation
-                || approval["turnId"] != run.identity.stream_id
-            {
-                continue;
-            }
             if approval["state"] != "open" {
                 if approval["capabilityId"]
                     .as_str()

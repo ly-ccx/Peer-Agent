@@ -43,6 +43,7 @@ pub(super) struct ToolGrant {
     goal_intake: GoalIntake,
     pub goal_denial: Option<&'static str>,
     pub prompted: bool,
+    browser_selection: Option<std::sync::Arc<crate::providers::browser::control::SelectionReview>>,
     vault_binding: Option<VaultBinding>,
     pub(super) related_browser_origins: Vec<peer_store::vault_rules::browser::RelatedOriginGrant>,
     pub read_path_error: Option<HostError>,
@@ -61,6 +62,10 @@ struct DecisionContext<'a> {
     reason: &'a str,
     session_key: Option<String>,
     suggested_rule_scope: Option<VaultScopeConstraint>,
+}
+
+fn eligible_for_browser_selection(role: Option<&str>, worker: bool, remote: bool) -> bool {
+    !worker && !remote && matches!(role, Some("project_agent" | "matter_thread"))
 }
 
 fn risk_label(permission: ProviderPermission, risk: Option<ShellRisk>) -> &'static str {
@@ -282,6 +287,55 @@ impl Host<'_> {
             args,
             ..
         } = operation;
+        if peer_protocol::browser::BrowserCapability::from_id(capability).is_some() {
+            crate::providers::browser::control::check_turn(
+                &self.home,
+                &self.identity.conversation_id,
+                &self.identity.stream_id,
+                capability,
+                args,
+            )?;
+        }
+        let selection = if capability == "local.browser.session"
+            && args["action"] == "open"
+            && (args.get("selectionId").is_some() || args["targetKind"] == "explicit_attach")
+        {
+            let kind = serde_json::from_value(args["targetKind"].clone())
+                .map_err(|_| HostError("browser_selection_unavailable"))?;
+            let owner = peer_browser::managed::Owner {
+                bot: self.browser_owner_id()?,
+                conversation: self.identity.conversation_id.clone(),
+                target_key: args["targetKey"].as_str().unwrap_or("page").into(),
+            };
+            let run = self
+                .store
+                .read_conversation_execution(&owner.conversation)?
+                .ok_or(HostError("browser_selection_unavailable"))?;
+            if run.identity.stream_id != self.identity.stream_id
+                || run.attribution["workspaceId"] != owner.bot
+                || !eligible_for_browser_selection(
+                    run.attribution["role"].as_str(),
+                    self.worker.is_some(),
+                    self.direct_remote,
+                )
+            {
+                return Err(HostError("browser_selection_unavailable"));
+            }
+            Some(
+                crate::providers::browser::control::SelectionReview::reserve(
+                    &self.home,
+                    &owner,
+                    args["selectionId"]
+                        .as_str()
+                        .ok_or(HostError("browser_selection_unavailable"))?,
+                    kind,
+                    call,
+                    &self.identity.stream_id,
+                )?,
+            )
+        } else {
+            None
+        };
         let (hook, hook_interrupted) = hook;
         if hook_interrupted.is_none() {
             self.source_current()?;
@@ -329,6 +383,9 @@ impl Host<'_> {
                             operation.resource_scopes
                     {
                         review["uploadRef"] = json!(r#ref);
+                    }
+                    if let Some(selected) = &selection {
+                        review["userSelection"] = selected.details.clone();
                     }
                     let origin = vault_binding.as_ref().map(|binding| &binding.target);
                     json!({"arguments":review,"originScope":origin})
@@ -476,7 +533,9 @@ impl Host<'_> {
                         call,
                     )?;
                 }
-                let reason_hint = if operation.requires_scoped_approval {
+                let reason_hint = if selection.is_some() {
+                    "Review the browser target, owner and scope before approving this call once."
+                } else if operation.requires_scoped_approval {
                     "Review the target and its expected revision before applying this update."
                 } else if operation.requires_once_approval {
                     "Review the canonical folder and initial Bot settings. This request requires approval for this call only."
@@ -554,6 +613,7 @@ impl Host<'_> {
             goal_intake,
             goal_denial,
             prompted,
+            browser_selection: None,
             vault_binding,
             related_browser_origins: Vec::new(),
             read_path_error: read_path_error.filter(|error| error.0 == reason),
@@ -588,6 +648,17 @@ impl Host<'_> {
                 self.authorize_related_browser_origins(&mut grant, operation, risk)
                     .await?;
             }
+        }
+        if granted && let Some(selected) = selection {
+            if !grant.prompted || grant.facts["duration"] != "once" {
+                return Err(HostError("permission_grant_invalid"));
+            }
+            selected.approve(
+                grant.facts["grantId"]
+                    .as_str()
+                    .ok_or(HostError("permission_grant_invalid"))?,
+            )?;
+            grant.browser_selection = Some(std::sync::Arc::new(selected));
         }
         Ok(grant)
     }
@@ -1084,6 +1155,22 @@ const GIT_CONFIG_REASON: &str = "Git configuration outside the workspace require
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_group_speaker_and_delegated_workers_cannot_inherit_browser_selections() {
+        assert!(eligible_for_browser_selection(
+            Some("project_agent"),
+            false,
+            false
+        ));
+        for role in [Some("routine_run"), Some("group_speaker"), None] {
+            assert!(!eligible_for_browser_selection(role, false, false));
+        }
+        for role in ["project_agent", "matter_thread"] {
+            assert!(!eligible_for_browser_selection(Some(role), true, false));
+            assert!(!eligible_for_browser_selection(Some(role), false, true));
+        }
+    }
 
     #[test]
     fn evaluate_automation_policy_enforces_grants_and_blocks_high_risk() {

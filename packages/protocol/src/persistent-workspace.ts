@@ -113,7 +113,48 @@ type GroupWrite = GroupTarget & { readonly operationId: string; readonly expecte
 type GroupDetails = Pick<GroupChatMeta, 'title' | 'memberBotIds'> & Partial<Pick<GroupChatMeta, 'description' | 'coordinatorBotId'>>;
 type RoutineWrite = { readonly routineId: string; readonly operationId: string; readonly expectedRevision: number };
 
+export interface BrowserProfileView {
+  readonly workspaceId: string;
+  readonly ownerBotId: string;
+  readonly profileId: string;
+  readonly name: string;
+}
+export interface BrowserTabChoice {
+  readonly targetId: string;
+  readonly origin: string;
+}
+export type BrowserControlAction =
+  | { action: 'status' | 'sessions' | 'profiles' }
+  | { action: 'create_profile'; name: string }
+  | { action: 'delete_profile' | 'select_profile'; profileId: string }
+  | { action: 'discover'; endpointFile: string; discoveryId?: string }
+  | { action: 'attach'; instanceId: string; targetId: string; ttlSeconds: number }
+  | { action: 'detach' | 'revoke'; selectionId: string };
+export interface BrowserSelectionView {
+  readonly selectionId: string;
+  readonly details: { readonly targetKind: 'explicit_attach' | 'managed_isolated'; readonly origin?: string; readonly profile?: BrowserProfileView; readonly targetId?: string; readonly profileCategory?: 'external'; readonly connectionGeneration?: number; readonly ttlSeconds?: number };
+  readonly turnId?: string | null;
+  readonly expiresInSeconds: number;
+}
+export interface BrowserControlResult {
+  readonly defaultTarget?: 'embedded_workbench' | 'managed_isolated';
+  readonly takeover?:
+    | { readonly available: true; readonly surface: 'embedded_workbench'; readonly workspaceId: string; readonly conversationId: string }
+    | { readonly available: false; readonly reason: 'TARGET_NOT_EMBEDDED' | 'NO_FOREGROUND_DESKTOP'; readonly entry: string | null };
+  readonly details?: BrowserSelectionView['details'];
+  readonly expiresInSeconds?: number;
+  readonly deleted?: boolean;
+  readonly disconnected?: boolean;
+  readonly profiles?: readonly BrowserProfileView[];
+  readonly profile?: BrowserProfileView;
+  readonly instanceId?: string;
+  readonly tabs?: readonly BrowserTabChoice[];
+  readonly selectionId?: string;
+  readonly session?: { readonly targetKind: string; readonly profileId: string; readonly headed: boolean } | null;
+  readonly selections?: readonly BrowserSelectionView[];
+}
 export interface PersistentWorkspaceRpc {
+  readonly 'browser.control': Wire<{ workspaceId: string; conversationId: string } & BrowserControlAction, BrowserControlResult>;
   readonly 'group.chat.list': Wire<IndexQuery & { readonly archived?: boolean }, IndexWindow<GroupChatView>>;
   readonly 'group.chat.get': Wire<GroupTarget, GroupChatView>;
   readonly 'group.chat.create': Wire<GroupDetails & { readonly operationId: string }, { readonly meta: GroupChatMeta }>;

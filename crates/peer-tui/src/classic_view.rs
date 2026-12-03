@@ -40,7 +40,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -697,6 +697,16 @@ pub(crate) fn render_approval_dock(
     palette: &TuiPalette,
 ) {
     if area.height < 4 || area.width == 0 {
+        return;
+    }
+    let viewport = frame.area();
+    if !crate::frost::project_review_fits((viewport.width, viewport.height)) {
+        let message = if locale.is_zh() {
+            "放大终端后审阅 · 3 拒绝 · Ctrl+C 取消"
+        } else {
+            "Enlarge to review · 3 Deny · Ctrl+C Cancel"
+        };
+        frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), area);
         return;
     }
     let panel_bg = palette.panel;

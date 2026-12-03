@@ -54,6 +54,7 @@ impl CdpTarget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Version,
+    Targets,
     Close,
     CreateTarget,
     CreateContext,
@@ -96,6 +97,7 @@ impl Method {
     pub(crate) fn name(self) -> &'static str {
         use Method::*;
         match self {
+            Targets => "Target.getTargets",
             Version => "Browser.getVersion",
             Close => "Browser.close",
             CreateTarget => "Target.createTarget",
@@ -140,6 +142,7 @@ impl Method {
         !matches!(
             self,
             Self::Version
+                | Self::Targets
                 | Self::FrameTree
                 | Self::AxTree
                 | Self::BoxModel
@@ -154,6 +157,7 @@ impl Method {
     pub(crate) fn supports(self, target: &CdpTarget) -> bool {
         match self {
             Self::Version
+            | Self::Targets
             | Self::Close
             | Self::CreateContext
             | Self::CreateTarget
@@ -254,6 +258,9 @@ pub trait CdpTransport: Send + Sync {
 }
 
 pub struct WebSocketCdpTransport {
+    // A user-owned connection can enumerate pages and attach only to its selected page.
+    external: bool,
+    selected: std::sync::OnceLock<String>,
     generation: u64,
     next: AtomicU64,
     state: Shared,
@@ -265,16 +272,21 @@ pub struct WebSocketCdpTransport {
 impl WebSocketCdpTransport {
     /// The manager supplies only the port/path read from its own new profile.
     pub(crate) async fn connect(port: u16, path: &str) -> Result<Self> {
-        let token = path
+        Self::connect_endpoint(port, path, false).await
+    }
+
+    pub(crate) async fn connect_endpoint(port: u16, path: &str, external: bool) -> Result<Self> {
+        let instance_path = path
             .strip_prefix("/devtools/browser/")
-            .ok_or(BrowserError::Protocol)?;
-        if port == 0
-            || token.is_empty()
-            || token.len() > 128
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
+            .is_some_and(|token| {
+                !token.is_empty()
+                    && token.len() <= 128
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        // Chrome's interactive consent endpoint has no instance token.
+        if port == 0 || !(instance_path || external && path == "/devtools/browser") {
             return Err(BrowserError::Protocol);
         }
         let socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
@@ -417,6 +429,8 @@ impl WebSocketCdpTransport {
             changes.send_modify(|n| *n = n.wrapping_add(1));
         });
         Ok(Self {
+            external,
+            selected: Default::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             next: AtomicU64::new(1),
             state,
@@ -440,6 +454,20 @@ fn disconnect(state: &Shared) {
     }
 }
 
+impl WebSocketCdpTransport {
+    pub(crate) fn select_tab(&self, id: &str) -> Result<()> {
+        self.selected
+            .set(id.to_owned())
+            .map_err(|_| BrowserError::Protocol)
+    }
+    pub(crate) fn connection_cancel(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+    pub(crate) fn disconnect(&self) {
+        self.stop.cancel();
+    }
+}
+
 impl Drop for WebSocketCdpTransport {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -448,6 +476,14 @@ impl Drop for WebSocketCdpTransport {
 
 #[async_trait]
 impl CdpTransport for WebSocketCdpTransport {
+    async fn unbind(&self) -> Result<()> {
+        if !self.external {
+            return Err(BrowserError::UnsupportedCapability);
+        }
+        self.disconnect();
+        self.disconnected().await;
+        Ok(())
+    }
     fn pending_dialog_input(&self, target: &CdpTarget) -> Option<DialogInputReceipt> {
         let CdpTarget::Page {
             target_id,
@@ -512,6 +548,23 @@ impl CdpTransport for WebSocketCdpTransport {
         cancel: &CancellationToken,
         limit: Duration,
     ) -> Result<Value> {
+        if self.external {
+            let allowed = match target {
+                CdpTarget::Browser => match method {
+                    Method::Targets | Method::Version => true,
+                    Method::Attach => self
+                        .selected
+                        .get()
+                        .is_some_and(|id| params["targetId"].as_str() == Some(id)),
+                    _ => false,
+                },
+                CdpTarget::Page { .. } => self.selected.get().is_some(),
+                CdpTarget::ElectronGuest { .. } => false,
+            };
+            if !allowed {
+                return Err(BrowserError::UnsupportedCapability);
+            }
+        }
         if !method.supports(target) {
             return Err(BrowserError::UnsupportedCapability);
         }

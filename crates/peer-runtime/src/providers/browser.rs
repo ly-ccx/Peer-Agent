@@ -1,4 +1,5 @@
 //! Public browser argument records contain only fields that can be safely replayed as context.
+pub mod control;
 pub mod upload;
 use peer_protocol::browser::BrowserCapability;
 use serde_json::{Value, json};
@@ -54,12 +55,25 @@ pub fn argument_record(capability: &str, args: &Value) -> Option<Value> {
         })
     {
         record["targetKind"] = json!(kind);
+        if let Some(id) = args["selectionId"]
+            .as_str()
+            .and_then(|v| uuid::Uuid::parse_str(v).ok())
+        {
+            record["selectionId"] = json!(id.to_string());
+        }
     }
     if args["localPreview"] == true {
         record["localPreview"] = json!(true);
     }
     if cap == BrowserCapability::Interact && args["submit"] == true {
         record["submit"] = json!(true);
+    }
+    if cap == BrowserCapability::Dialog
+        && let Some(id) = args["dialogId"]
+            .as_str()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+    {
+        record["dialogId"] = json!(id.to_string());
     }
     if cap == BrowserCapability::Transfer && record["action"] == "publish_download" {
         if let Some(id) = args["transferRef"]
@@ -284,6 +298,7 @@ fn schema(cap: BrowserCapability) -> Value {
     if cap == Session {
         properties["action"] = json!({"type":"string","enum":["open","close","pause"]});
         properties["targetKind"] = json!({"type":"string","enum":["managed_isolated","embedded_workbench","explicit_attach"]});
+        properties["selectionId"] = json!({"type":"string","description":"One-time selection ID issued by the local browser controls."});
         properties["headed"] = json!({"type":"boolean"});
         required.push("action");
     } else {
@@ -604,6 +619,10 @@ impl PreparedEffect for BrowserEffect {
         Some(
             if self.cap.persistent_on_managed_origin()
                 && self.args["targetKind"] != "explicit_attach"
+                && self.args["profileId"]
+                    .as_str()
+                    .and_then(|id| self.targets.profile_kind(id))
+                    != Some(TargetKind::ExplicitAttach)
             {
                 HostShellRisk::ExternalRead
             } else {
@@ -616,7 +635,7 @@ impl PreparedEffect for BrowserEffect {
             || self.args["profileId"]
                 .as_str()
                 .and_then(|id| self.targets.profile_kind(id))
-                == Some(TargetKind::EmbeddedWorkbench)
+                .is_some_and(|kind| kind != TargetKind::ManagedIsolated)
             || self.cap == BrowserCapability::Session
             || !self.cap.persistent_on_managed_origin()
     }
@@ -703,7 +722,7 @@ impl PreparedEffect for BrowserEffect {
         }))
     }
 }
-fn error_code(e: BrowserError) -> &'static str {
+pub fn error_code(e: BrowserError) -> &'static str {
     use BrowserError::*;
     match e {
         TargetKindUnavailable => "TARGET_KIND_UNAVAILABLE",
@@ -745,6 +764,7 @@ impl BrowserEffect {
                 Some("open") => {
                     use peer_browser::host_bridge::DesktopRegistration;
                     let kind = match args.get("targetKind").and_then(Value::as_str) {
+                        Some("explicit_attach") => TargetKind::ExplicitAttach,
                         Some("embedded_workbench") => TargetKind::EmbeddedWorkbench,
                         Some("managed_isolated") => TargetKind::ManagedIsolated,
                         None if self.classic => TargetKind::EmbeddedWorkbench,
@@ -752,9 +772,22 @@ impl BrowserEffect {
                         None => TargetKind::ManagedIsolated,
                         _ => return Err(BrowserError::TargetKindUnavailable),
                     };
-                    let visibility = if kind == TargetKind::EmbeddedWorkbench || args["headed"] == true { Visibility::Headed } else { Visibility::Headless };
+                    let visibility = if kind != TargetKind::ManagedIsolated || args["headed"] == true { Visibility::Headed } else { Visibility::Headless };
                     let root = if kind == TargetKind::EmbeddedWorkbench { self.home.clone() } else { self.home.join("project-runtime/browser-profiles") };
-                    let target = self.targets.open(&root, owner.clone(), kind, visibility, cancel).await?;
+                    let target = if let Some(id)=args["selectionId"].as_str() {
+                        if !authority.prompted || port.confined_reads {return Err(BrowserError::OriginDenied);}
+                        match control::claim(&self.home,&owner,id,kind,&tool_call,&authority.grant)? {
+                            control::Choice::Attached(tab)=>{
+                                let target = self.targets.open_external(owner.clone(),&tab,cancel).await?;
+                                if let Err(error) = control::opened_external(id,target.profile_id()) {
+                                    tab.disconnect();
+                                    return Err(error);
+                                }
+                                target
+                            },
+                            control::Choice::Named(profile)=>self.targets.open_selected(&root,owner.clone(),kind,visibility,Some((&peer_browser::named_profile::ProfileCatalog::new(&self.home),&owner.bot,&profile)),cancel).await?,
+                        }
+                    }else{self.targets.open(&root, owner.clone(), kind, visibility, cancel).await?};
                     let mut owners = OPEN_TARGETS.lock().map_err(|_| BrowserError::Disconnected)?;
                     owners.retain(|_, manager| manager.strong_count() != 0);
                     owners.insert((self.home.clone(), owner.clone()), Arc::downgrade(&self.targets));

@@ -768,6 +768,49 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             task_refs.truncate(5);
         }
     }
+    if params.get("browserSelection").is_some()
+        || input_id.starts_with(peer_protocol::browser::ATTACH_INPUT_PREFIX)
+    {
+        if !ctx.daemon_runtime() {
+            return Ok(ok_fail("DAEMON_NOT_EXECUTION_HOST"));
+        }
+        let Ok(binding) = serde_json::from_value::<peer_protocol::browser::BrowserTurnSelection>(
+            params["browserSelection"].clone(),
+        ) else {
+            return Ok(ok_fail("BROWSER_SELECTION_REQUIRED"));
+        };
+        let selection = binding.selection_id.as_str();
+        let conversation = binding.conversation_id.as_str();
+        if surface != "tui"
+            || matter_id.is_some()
+            || answer_to.is_some()
+            || input_id != peer_protocol::browser::attach_input_id(selection)
+            || !host
+                .profiles()
+                .read(workspace_id)
+                .is_some_and(|p| p.agent_conversation_id.as_deref() == Some(conversation))
+        {
+            return Ok(ok_fail("BROWSER_ATTACH_SCOPE_CHANGED"));
+        }
+        let owner = peer_browser::managed::Owner {
+            bot: workspace_id.into(),
+            conversation: conversation.into(),
+            target_key: "page".into(),
+        };
+        if !ctx.project_host.is_enabled() || !host.holds_lease(workspace_id) {
+            return Ok(ok_fail("DAEMON_NOT_EXECUTION_HOST"));
+        }
+        if peer_runtime::providers::browser::control::assign_input(
+            &ctx.config.data_home,
+            &owner,
+            selection,
+            binding.connection_generation,
+        )
+        .is_err()
+        {
+            return Ok(ok_fail("BROWSER_ATTACH_SELECTION_EXPIRED"));
+        }
+    }
     let input_request = SubmitInputRequest {
         workspace_id,
         input_id: &input_id,

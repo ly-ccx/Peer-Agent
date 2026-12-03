@@ -76,13 +76,13 @@
           "layer": "L5_TOOL_RULES",
           "priority": 4,
           "title": "Web task default entry",
-          "content": "Web task default entry (ADR 72).\n\nFor ordinary webpage work, use the in-app `browser_*` tools (`browser_open_panel`, `browser_navigate`, `browser_click`, `browser_type`, `browser_hover`, `browser_scroll`, `browser_key`, `browser_drag`, `browser_screenshot`, `browser_read_dom`).\n\nThe user should see the same Workbench page you operate. Do not open Playwright / `browser_external_*` as the default path because L1 click is weak, a locator is missing, or the page looks hard.\n\n`browser_external_*` is an explicit isolated Chromium session, not the visible in-app browser and not the user daily Chrome profile. Use it only when the task needs a separate profile, multiple pages/contexts, or an environment L1 cannot host.\n\nNever attach the in-app webview as a Playwright page, and never expose raw Playwright/CDP.",
+          "content": "Browser target selection (ADR 149).\n\nUse the projected browser tools. Foreground Desktop work uses embedded_workbench on the same visible tab. Background and native tasks use managed_isolated with an owned profile.\n\nUse explicit_attach only after the user selects the instance and tab, permits the connection and approves the one-time request. Respect the selected scope and expiry.\n\nKeep the original target on locator failure, denial or disconnection. Report the outcome. Switching targets requires a fresh explicit selection and authorization.",
           "source": {
             "id": "runtime.web-entry",
             "kind": "runtime"
           },
           "trust": "runtime",
-          "checksum": "148d91fafd31539ac5c40916baca6ee1aa876847bcde3e91168ea09be1378472"
+          "checksum": "a7f33b88efa4b662fe9d7b0ce250d86d8c53011cad3e01caea8a5eebefd79817"
         },
         {
           "id": "automation.intent-policy",
@@ -166,13 +166,13 @@
           "layer": "L5_TOOL_RULES",
           "priority": 4,
           "title": "Web task default entry",
-          "content": "Web task default entry (ADR 72).\n\nFor ordinary webpage work, use the in-app `browser_*` tools (`browser_open_panel`, `browser_navigate`, `browser_click`, `browser_type`, `browser_hover`, `browser_scroll`, `browser_key`, `browser_drag`, `browser_screenshot`, `browser_read_dom`).\n\nThe user should see the same Workbench page you operate. Do not open Playwright / `browser_external_*` as the default path because L1 click is weak, a locator is missing, or the page looks hard.\n\n`browser_external_*` is an explicit isolated Chromium session, not the visible in-app browser and not the user daily Chrome profile. Use it only when the task needs a separate profile, multiple pages/contexts, or an environment L1 cannot host.\n\nNever attach the in-app webview as a Playwright page, and never expose raw Playwright/CDP.",
+          "content": "Browser target selection (ADR 149).\n\nUse the projected browser tools. Foreground Desktop work uses embedded_workbench on the same visible tab. Background and native tasks use managed_isolated with an owned profile.\n\nUse explicit_attach only after the user selects the instance and tab, permits the connection and approves the one-time request. Respect the selected scope and expiry.\n\nKeep the original target on locator failure, denial or disconnection. Report the outcome. Switching targets requires a fresh explicit selection and authorization.",
           "source": {
             "id": "runtime.web-entry",
             "kind": "runtime"
           },
           "trust": "runtime",
-          "checksum": "148d91fafd31539ac5c40916baca6ee1aa876847bcde3e91168ea09be1378472"
+          "checksum": "a7f33b88efa4b662fe9d7b0ce250d86d8c53011cad3e01caea8a5eebefd79817"
         }
       ],
       "reminder": {
@@ -270,13 +270,13 @@
           "layer": "L5_TOOL_RULES",
           "priority": 4,
           "title": "Web task default entry",
-          "content": "Web task default entry (ADR 72).\n\nFor ordinary webpage work, use the in-app `browser_*` tools (`browser_open_panel`, `browser_navigate`, `browser_click`, `browser_type`, `browser_hover`, `browser_scroll`, `browser_key`, `browser_drag`, `browser_screenshot`, `browser_read_dom`).\n\nThe user should see the same Workbench page you operate. Do not open Playwright / `browser_external_*` as the default path because L1 click is weak, a locator is missing, or the page looks hard.\n\n`browser_external_*` is an explicit isolated Chromium session, not the visible in-app browser and not the user daily Chrome profile. Use it only when the task needs a separate profile, multiple pages/contexts, or an environment L1 cannot host.\n\nNever attach the in-app webview as a Playwright page, and never expose raw Playwright/CDP.",
+          "content": "Browser target selection (ADR 149).\n\nUse the projected browser tools. Foreground Desktop work uses embedded_workbench on the same visible tab. Background and native tasks use managed_isolated with an owned profile.\n\nUse explicit_attach only after the user selects the instance and tab, permits the connection and approves the one-time request. Respect the selected scope and expiry.\n\nKeep the original target on locator failure, denial or disconnection. Report the outcome. Switching targets requires a fresh explicit selection and authorization.",
           "source": {
             "id": "runtime.web-entry",
             "kind": "runtime"
           },
           "trust": "runtime",
-          "checksum": "148d91fafd31539ac5c40916baca6ee1aa876847bcde3e91168ea09be1378472"
+          "checksum": "a7f33b88efa4b662fe9d7b0ce250d86d8c53011cad3e01caea8a5eebefd79817"
         }
       ],
       "reminder": {

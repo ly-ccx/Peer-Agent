@@ -23,7 +23,6 @@ import { createLocalShellProvider } from './local-shell-provider.mjs';
 import { getApplicationShellTasks } from './application-shell-tasks.mjs';
 import { getApplicationShellSessions } from './application-shell-sessions.mjs';
 import { createLocalWebProvider } from './local-web-provider.mjs';
-import { createLocalExternalBrowserProvider } from './local-external-browser-provider.mjs';
 import { createConfiguredHookRunner } from './hook-config.mjs';
 import { appendHookEvidence } from './hook-evidence.mjs';
 import { createFailedClientToolResult, createPermissionGrant } from './tool-result-factory.mjs';
@@ -44,7 +43,6 @@ export function createLocalToolHost({
   memoryProvider = null,
   interactionProvider = createLocalInteractionProvider(),
   webProvider = createLocalWebProvider({ userDataPath }),
-  externalBrowserProvider = createLocalExternalBrowserProvider({ userDataPath }),
   searchAggregateProvider = createLocalSearchAggregateProvider({ workspaceRoot }),
   automationProposalService = null,
   automationProposalProvider = createLocalAutomationProposalProvider({
@@ -96,7 +94,6 @@ export function createLocalToolHost({
       interactionProvider,
       automationProposalProvider,
       webProvider,
-      externalBrowserProvider,
       searchAggregateProvider,
       ...(mcpProvider ? [mcpProvider] : []),
       ...extraProviders,
