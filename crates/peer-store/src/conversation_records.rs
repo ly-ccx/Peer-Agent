@@ -408,7 +408,42 @@ impl<'a> ConversationRecords<'a> {
         if indexed > count || (self.body_version.is_none() && self.revision > 0) {
             return Err(StoreError::HistoryMissing);
         }
+        if self.revalidate_target && indexed < count {
+            // Only open_execution_read enables this branch. Writers and callers
+            // already holding the index/conversation locks keep their original result.
+            return Err(if self.index_published_after_scan(count).unwrap_or(false) {
+                StoreError::VersionChanged
+            } else {
+                StoreError::CommitUncertain
+            });
+        }
         Ok(indexed)
+    }
+
+    fn index_published_after_scan(&self, count: u64) -> Result<bool, StoreError> {
+        #[cfg(windows)]
+        let body_key = crate::platform::physical_file_key(&self.body)?;
+        #[cfg(feature = "test-fixtures")]
+        sample_hook(self.id, "body_ahead");
+        let directory = self.index.parent().ok_or(StoreError::InvalidInput)?;
+        let held = crate::conversation_write::locks(directory, Some(self.id), None)?;
+        let published = find_index_row(&self.index, self.id, None)?.is_some_and(|row| {
+            row.digest != self.row.digest
+                && row.version != self.row.version
+                && row.metadata["messageCount"].as_u64() == Some(count)
+                && row.metadata["contentRevision"]
+                    .as_u64()
+                    .is_some_and(|v| v > self.revision)
+        });
+        self.check_body_stream()?;
+        #[cfg(windows)]
+        if body_key != crate::platform::physical_file_key(&self.body)? {
+            return Ok(false);
+        }
+        for lock in &held {
+            lock.check_owned()?;
+        }
+        Ok(published)
     }
 
     pub fn prepare_index(

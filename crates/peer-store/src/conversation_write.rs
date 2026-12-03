@@ -1054,6 +1054,73 @@ mod prefix_tests {
         compare_classic_appends(1000);
     }
 
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn shadow_execution_read_waits_for_index_publication() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("conversations");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("index.jsonl"),
+            b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+        )
+        .unwrap();
+        let store = ConversationStore::new(root.path());
+        let row = json!({"id":"one","role":"assistant","content":"committed"});
+        let (synced, paused) = mpsc::channel();
+        let (publish, resume) = mpsc::channel();
+        let (ahead, waiting) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let store = &store;
+            let row = &row;
+            let writer = scope.spawn(move || {
+                store
+                    .commit_inner(
+                        "shadow",
+                        None,
+                        row,
+                        "2026-12-01T00:00:00Z",
+                        None,
+                        true,
+                        0,
+                        || {
+                            synced.send(()).unwrap();
+                            resume.recv_timeout(timeout).unwrap();
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            });
+            paused.recv_timeout(timeout).unwrap();
+            let reader = scope.spawn(move || {
+                let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                    if id == "shadow" && phase == "body_ahead" {
+                        ahead.send(()).unwrap();
+                    }
+                });
+                store
+                    .fold_committed("shadow", Vec::new, |rows, value, _| {
+                        rows.push(value);
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            waiting.recv_timeout(timeout).unwrap();
+            assert!(!reader.is_finished());
+            publish.send(()).unwrap();
+            let (rows, snapshot) = reader.join().unwrap();
+            let (commit, _) = writer.join().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "one");
+            assert_eq!(rows[0]["content"], "committed");
+            assert_eq!(snapshot.source_revision, commit.snapshot.source_revision);
+        });
+    }
+
     fn compare_classic_appends(n: u64) {
         let run = |oracle: bool| {
             let dir = tempfile::tempdir().unwrap();
