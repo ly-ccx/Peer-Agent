@@ -44,8 +44,8 @@ function readRing() {
 export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, report, directory }) {
   const shots = path.join(directory, 'screenshots');
   await mkdir(shots, { recursive: true });
-  const button = page.locator('.bot-column-top .bot-upgrade');
-  const tooltip = page.getByRole('tooltip');
+  const button = page.locator('.ws-footer-version .bot-upgrade');
+  const tooltip = page.getByRole('tooltip').and(page.locator('.update-progress-tooltip'));
   const ring = page.locator('.bot-upgrade .update-progress-ring');
   const resizer = page.locator('.bot-column-resizer');
   const theme = (value) => page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, value);

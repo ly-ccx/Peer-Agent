@@ -109,10 +109,10 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   const active = groups.needsYou.length > 0 || groups.doing.length > 0;
   const previousActive = useRef(active);
   useEffect(() => {
-    if (active && !previousActive.current) setChoices({});
+    if (active && !previousActive.current) setChoices(current => ({ ...current, wide: undefined }));
     previousActive.current = active;
   }, [active]);
-  const open = !suppressed && (choices[wide ? 'wide' : 'compact'] ?? active);
+  const open = !suppressed && (wide ? choices.wide ?? active : choices.compact === true);
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
     trigger.current?.focus({ preventScroll: true });
@@ -310,7 +310,7 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
     <div className="bot-work-primary">
       {!selectedMatterId && !selectedSessionId && !suppressed && (matters.value?.needsYou.length || matters.value?.active.length) ? <div className="ws-matter-capsules">
         {[...matters.value!.needsYou,...matters.value!.active].map(matter => <button key={matter.matterId} className="matter-chip" onClick={() => onOpenMatter(matter)}>
-          <PeerIcon name="fileText" className="inline-icon" size={14} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> ›</button>)}
+          <PeerIcon name="fileText" className="inline-icon" size={14} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> <PeerIcon name="chevronRight" size={12} /></button>)}
       </div> : null}{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}

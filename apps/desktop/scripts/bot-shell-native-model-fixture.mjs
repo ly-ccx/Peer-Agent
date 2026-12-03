@@ -83,22 +83,29 @@ export async function startBotShellModelFixture() {
       active.set(scenario, { record, text: content => send({ content }, null), finish });
       return;
     }
-    if (scenario === WORK_INPUT && messages.at(-1)?.role !== 'tool') {
-      assert.ok(body.tools.some(tool => tool.function?.name === 'spawn_session'), 'the real Bot runtime must project spawn_session');
-      const args = {
-        title: '核对项目说明',
-        brief: '请读取 README.md 并汇报标记。',
-        kind: 'research',
-        readOnly: true,
-        requiredCapabilities: ['local.file.read'],
-        successCriteria: [{ kind: 'file-contains', description: '说明文件包含验收标记', path: 'README.md', expect: 'RC_FIXTURE_OK' }],
-      };
-      send({ role: 'assistant', tool_calls: [{
-        index: 0, id: 'rc-native-spawn', type: 'function',
-        function: { name: 'spawn_session', arguments: JSON.stringify(args) },
-      }] }, null);
-      finish('tool_calls');
-      return;
+    if (scenario === WORK_INPUT) {
+      const last = messages.at(-1);
+      const previousCall = messages.findLast(message => message.tool_calls?.length)?.tool_calls[0].function.name;
+      let name, args;
+      if (last.role !== 'tool') {
+        name = 'create_matter';
+        args = { brief: { title: '核对项目说明', goal: '读取 README.md 并核对标记。', doneMeans: '说明文件包含 RC_FIXTURE_OK。' } };
+      } else if (previousCall === 'create_matter') {
+        const result = JSON.parse(last.content);
+        const receipt = result.output ?? result;
+        assert.ok(receipt.matterId && Number.isInteger(receipt.revision), last.content);
+        name = 'dispatch_matter_run';
+        args = { matterId: receipt.matterId, revision: receipt.revision, run: {
+          executionMode: 'read_only_review', instruction: '请读取 README.md 并汇报标记。', requiredCapabilities: ['local.file.read'],
+        } };
+      }
+      if (name) {
+        assert.ok(body.tools.some(tool => tool.function?.name === name), name);
+        send({ role: 'assistant', tool_calls: [{ index: 0, id: 'rc-native-' + name, type: 'function',
+          function: { name, arguments: JSON.stringify(args) } }] }, null);
+        finish('tool_calls');
+        return;
+      }
     }
     if (scenario.startsWith('Delegated Task: 核对项目说明')) {
       if (messages.at(-1)?.role === 'tool') {
@@ -119,7 +126,7 @@ export async function startBotShellModelFixture() {
     const reply = scenario === WORK_INPUT
       ? '正在核对项目说明。'
       : scenario.startsWith('[Host Wake Event Payload')
-        ? (scenario.includes('RC_FIXTURE_OK') ? '项目说明已核对，找到 RC_FIXTURE_OK。' : 'NO_REPLY')
+        ? (scenario.includes('已读取项目说明并核对 RC_FIXTURE_OK。') ? '项目说明已核对，找到 RC_FIXTURE_OK。' : 'NO_REPLY')
         : scenario ? 'RC scripted reply: ' + scenario : 'NO_REPLY';
     send({ role: 'assistant', content: reply }, null);
     finish();

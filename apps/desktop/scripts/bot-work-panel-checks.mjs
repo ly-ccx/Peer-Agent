@@ -27,9 +27,15 @@ export async function closeCompactWorkPanel(page) {
 
 export async function taskEntry(page, session, { source = 'active' } = {}) {
   await closeCompactWorkPanel(page);
-  const trigger = source === 'history'
-    ? page.getByRole('button', { name: /^历史任务(?:\s*\d+)?$/ })
-    : page.locator('.bot-touchbar-summary .bot-tb-status');
+  if (source === 'history') {
+    const row = await workPanelSessionEntry(page, session);
+    // A paused session remains in the work panel. Terminal sessions also
+    // appear in its searchable history, which opens the original workspace.
+    if (await row.evaluate(node => node.closest('[data-group]').dataset.group) !== 'closed') return row;
+    await page.locator('.bot-work-panel-history').click();
+    return page.locator(`.bot-work-history [data-session-id=${JSON.stringify(session.sessionId)}]`);
+  }
+  const trigger = page.locator('.bot-touchbar-summary .bot-tb-status');
   if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
   return page.locator('.bot-touchbar-tray .bot-tray-row').filter({ has: page.getByText(session.title, { exact: true }) });
 }

@@ -64,6 +64,8 @@ export async function checkBotProgressiveLoading({page,until,report,captureDirec
     workspaceId, view: 'interactions', latest: true, limit: 1, presentationOnly: true,
   }), original.workspaceId), result => result?.ok === true);
   const retry = page.locator('.bot-thread-failed').getByRole('button', { name: '重试', exact: true });
+  assert.equal(await page.locator('.bot-work-panel-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('.bot-work-panel-scrim[data-motion-open="true"]').count(), 0);
   await retry.click();
   await until(()=>page.locator('[id^="bot-msg-"]').count(),count=>count>0);
   await until(()=>page.locator('.bot-thread-error, .bot-thread-feedback').count(),count=>count===0);

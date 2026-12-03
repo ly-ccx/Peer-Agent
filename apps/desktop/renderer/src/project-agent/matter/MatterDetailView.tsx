@@ -77,7 +77,7 @@ function ActivityRow({ activity, isZh, onEvidence, onQuote, onRun, steps }: {
     <div><strong>{isZh ? actorLabels[activity.actorKind] ?? activity.actorKind : activity.actorKind}</strong>
       {' · '}{label}{activity.body ? <p>{activity.body}</p> : null}
       {steps}
-      {onRun && <button type="button" className="matter-text-button" onClick={onRun}>{isZh ? '进入执行现场' : 'Open run'} ›</button>}
+      {onRun && <button type="button" className="matter-text-button" onClick={onRun}>{isZh ? '进入执行现场' : 'Open run'} <PeerIcon name="chevronRight" size={12} /></button>}
       <MatterEvidence refs={references(activity)} onOpen={onEvidence} />
     </div>
     <div><MatterTime value={activity.createdAt} isZh={isZh} />

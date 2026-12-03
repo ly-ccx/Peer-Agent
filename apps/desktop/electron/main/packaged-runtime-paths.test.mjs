@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import browserRuntime from '../../scripts/check-browser-runtime.cjs';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -32,6 +33,7 @@ function verify(nativePath, missingEntry) {
     require: name => {
       if (name === 'node:path') return nativePath;
       if (name === 'node:fs') return fs;
+      if (name === './check-browser-runtime.cjs') return browserRuntime;
       assert.equal(name, '@electron/asar');
       return asar;
     },

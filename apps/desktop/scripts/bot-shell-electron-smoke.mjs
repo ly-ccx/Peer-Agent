@@ -671,10 +671,12 @@ const fullSuites = [
     assert.equal(readObserved('turns').length, 0, 'idle bots must not open model turns');
     report.avatarAnimation = await page.evaluate(() => ({ avatars: document.querySelectorAll('.bot-avatar').length, activeAvatars: document.querySelectorAll('[data-avatar-animated="true"]').length, animations: document.getAnimations().length }));
     report.checks.push('200 real bot rows; no idle model turns');
-    report.listInitialMs = readObserved('list').find(sample => sample.count === fixture.scale.bots)?.durationMs;
+    assert.equal(await page.locator('.bot-row').count(), fixture.scale.bots);
+    const catalogSize = fixture.scale.bots + 1;
+    report.listInitialMs = readObserved('list').find(sample => sample.count === catalogSize)?.durationMs;
     const listSamples = [];
     for (let i = 0; i < 5; i++) {
-      assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots);
+      assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, catalogSize);
       listSamples.push(readObserved('list').at(-1).durationMs);
     }
     report.metrics = { productionList: metric('list', listSamples) };
@@ -892,7 +894,7 @@ const fullSuites = [
     // Shell mount precedes its asynchronous visible-list projection after settings.
     // Keyboard checks must target the complete real rows, not the loading shell.
     await until(() => page.locator('.bot-row').count(), count => count === fixture.scale.bots);
-    assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots);
+    assert.equal((await page.evaluate(() => window.peerAgent.projectAgentList())).items.length, fixture.scale.bots + 1);
     report.checks.push('bot shell returns with all persisted identities');
     if (args.includes('--accessibility')) await checkBotShellAccessibility({ page, app, until, report,
       captureDirectory: root, fixtureBot: fixture.bots[0], effortCommandFile: args.includes('--effort-stability') ? effortCommand : null });
@@ -1015,7 +1017,7 @@ try {
   await page.bringToFront();
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
   await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
-  if (l1Smoke) {
+  if (l1Smoke || mode.suites?.includes('catalog-scale')) {
     const ids = fixture.bots.map(bot => bot.workspaceId);
     const catalog = await until(() => page.evaluate(() => window.peerAgent.projectAgentList()), result =>
       result.ok && result.items?.length === ids.length + 1);

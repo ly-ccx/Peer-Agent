@@ -381,6 +381,7 @@ describe('Mode-scoped tool projection (ADR 35)', () => {
       }],
     };
     const registry = createRuntimeToolRegistry({ mcpRegistry, skillStore });
+    registry.register({ ...makeTool('browser_observe'), capabilityId: 'local.browser.observe', availableInModes: ['chat'] });
     const projection = createRuntimeProjectionFromToolRegistry(registry, { mode: 'project_agent' });
     const names = buildOpenAIToolsFromRuntimeProjection(projection, registry).map(
       (tool) => tool.function.name,
@@ -403,6 +404,7 @@ describe('Mode-scoped tool projection (ADR 35)', () => {
       createRuntimeProjectionFromToolRegistry(registry, { mode: 'chat' }),
       registry,
     ).map((tool) => tool.function.name);
+    assert.ok(chatNames.includes('browser_observe'));
     assert.ok(chatNames.includes('bash'));
     assert.ok(chatNames.includes('mcp__demo'));
     assert.ok(chatNames.includes('skill__weather-plus'));
