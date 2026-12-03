@@ -65,12 +65,12 @@ export function NewBotSheet({
             <h2 id={titleId}>{i18n.t('projectAgent.list.newSheetTitle')}</h2>
             <button
               type="button"
-              className="bot-sheet-close ui-button is-icon"
+              className="pa-overlay-close"
               aria-label={i18n.t('projectAgent.list.close')}
               onClick={requestClose}
               disabled={busy}
             >
-              <PeerIcon name="close" size={18} />
+              <PeerIcon name="close" size={16} />
             </button>
           </header>
           <form

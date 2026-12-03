@@ -1933,21 +1933,6 @@
   letter-spacing: -0.011em;
 }
 
-.bot-new-sheet .bot-sheet-close {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: var(--ui-control-height-compact);
-  height: auto; min-height: var(--ui-control-height-compact);
-  padding: 0;
-  border-radius: var(--ui-radius-control);
-}
-
-.bot-new-sheet .bot-sheet-close:hover:not(:disabled) {
-  color: var(--graphite-base);
-  background: var(--control-fill-hover);
-}
-
 .bot-new-sheet .bot-sheet-choice,
 .bot-new-sheet .bot-sheet-blank {
   gap: 6px;
@@ -2009,7 +1994,6 @@
 }
 
 .bot-new-sheet .bot-sheet-choice:focus-visible,
-.bot-new-sheet .bot-sheet-close:focus-visible,
 .bot-new-sheet .bot-sheet-name:focus-visible,
 .bot-new-sheet .bot-sheet-submit:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
