@@ -22,7 +22,14 @@ run('node', ['--test', 'scripts/native-cli/run-verification-command.test.mjs']);
 if(!existsSync(join(root,'packages/runtime-core/dist/index.js')))run('pnpm',['--filter','@peer-agent/runtime-core','build']);
 run('pnpm',['--filter','@peer-agent/credential-helper','build']);
 run('pnpm',['--filter','@peer-agent/runtime-node','build']);
-run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures', '--example', 'model-config-conformance']);
+run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures',
+  '--example', 'model-config-conformance',
+  '--example', 'terminal-conformance',
+  '--example', 'usage-conformance',
+  '--example', 'fence-conformance',
+  '--example', 'resource-conformance',
+  '--example', 'durable-conformance',
+]);
 run('node', ['scripts/native-cli/model-config-store.mjs']);
 run('node', ['--test', 'packages/runtime-node/src/model-config-file.test.mjs', 'packages/runtime-node/src/shared-model-config.test.ts', 'apps/desktop/electron/main/llm-config-store.test.mjs']);
 run('cargo',['build','--locked','-p','peer-credential-helper','--features','test-fixtures','--example','vault-fixture']);
@@ -32,7 +39,6 @@ run('node',['--test','apps/desktop/electron/main/mcp-credential-store.test.mjs',
 run('bun', ['scripts/native-cli/contracts.ts']);
 run('bun', ['scripts/native-cli/control-contracts.ts']);
 run('bun', ['scripts/native-cli/projection-contracts.ts']);
-run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures', '--example', 'terminal-conformance']);
 run('node', ['scripts/native-cli/terminal-store-conformance.mjs']);
 run('bun', ['scripts/native-cli/native-process-contracts.ts']);
 run('bun', ['scripts/native-cli/work-hook-contracts.ts']);
@@ -74,7 +80,6 @@ run('bun', ['scripts/native-cli/instruction-contracts.ts']);
 run('bun', ['scripts/native-cli/usage-contracts.ts']);
 run('node', ['scripts/native-cli/usage-ledger-contract.mjs']);
 run('node', ['--test', 'packages/conversation-store/src/usage-ledger.test.mjs']);
-run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures', '--example', 'usage-conformance']);
 run('node', ['scripts/native-cli/usage-ledger-conformance.mjs']);
 run('bun', ['scripts/native-cli/usage-ledger-conformance.mjs']);
 run('cargo', ['build', '--locked', '-p', 'peer-runtime', '--features', 'test-fixtures', '--example', 'instruction-conformance']);
@@ -106,12 +111,9 @@ run('cargo', ['build', '--locked', '-p', 'peer-store', '--example', 'lease-confo
 run('bun', ['scripts/native-cli/lease-conformance.ts', 'target/debug/examples/lease-conformance']);
 run('cargo', ['build', '--locked', '-p', 'peer-store', '--example', 'transcript-conformance']);
 run('bun', ['scripts/native-cli/transcript-conformance.ts', 'target/debug/examples/transcript-conformance']);
-run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures', '--example', 'fence-conformance']);
 run('bun', ['scripts/native-cli/fence-conformance.ts', 'target/debug/examples/fence-conformance']);
-run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures', '--example', 'resource-conformance']);
 run('bun', ['scripts/native-cli/resource-conformance.ts', 'target/debug/examples/resource-conformance']);
 run('node', ['--test', 'packages/runtime-node/src/project-agent/execution-resources.test.mjs']);
-run('cargo', ['build', '--locked', '-p', 'peer-store', '--features', 'test-fixtures', '--example', 'durable-conformance']);
 run('bun', ['scripts/native-cli/durable-conformance.ts', 'target/debug/examples/durable-conformance']);
 run('node',['scripts/native-cli/context-store-conformance.mjs']);
 run('bun',['scripts/native-cli/context-store-conformance.mjs']);

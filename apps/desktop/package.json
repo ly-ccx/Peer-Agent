@@ -37,11 +37,10 @@
     "smoke:bots": "node scripts/bot-shell-electron-smoke.mjs",
     "perf:bots": "node scripts/perf-project-agent.mjs",
     "perf:bots:live": "node scripts/perf-project-agent-real-model.mjs",
-    "check:project-i18n": "node scripts/check-project-agent-i18n.mjs"
+    "check:project-i18n": "node scripts/check-project-agent-i18n.mjs",
+    "test:property": "node --test \"renderer/src/**/*.property.test.ts\""
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "@peer-agent/chat-kernel": "workspace:*",
     "@peer-agent/conversation-store": "workspace:*",
     "@peer-agent/credential-helper": "workspace:*",
     "@peer-agent/i18n": "workspace:*",
@@ -50,7 +49,6 @@
     "@peer-agent/runtime-node": "workspace:*",
     "@peer-agent/runtime-sdk": "workspace:*",
     "@peer-agent/system-context": "workspace:*",
-    "@peer-agent/task-thread": "workspace:*",
     "@peer-agent/ui": "workspace:*",
     "@vitejs/plugin-react": "^5.1.0",
     "adm-zip": "^0.5.17",
@@ -64,8 +62,7 @@
     "vite": "^7.2.4",
     "yaml": "^2.9.0",
     "@openuidev/react-lang": "1.0.0",
-    "@peer-agent/interactive-content": "workspace:*",
-    "zod": "4.4.3"
+    "@peer-agent/interactive-content": "workspace:*"
   },
   "devDependencies": {
     "@electron/asar": "3.4.1",
@@ -76,6 +73,7 @@
     "cross-env": "^10.1.0",
     "electron": "^41.2.0",
     "electron-builder": "^26.0.12",
+    "fast-check": "4.3.0",
     "tailwindcss": "^4.3.0",
     "typescript": "^5.9.3",
     "wait-on": "^9.0.3"
