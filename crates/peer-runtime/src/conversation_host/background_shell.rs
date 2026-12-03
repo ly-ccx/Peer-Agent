@@ -85,7 +85,7 @@ impl Host<'_> {
             return;
         }
         let current = match &self.cognition_source {
-            Some(source) => self.source_matches(&source.revision, source.content_revision),
+            Some(source) => self.source_matches(source),
             None => self.source_current(),
         };
         for running in self.background_shells.values() {

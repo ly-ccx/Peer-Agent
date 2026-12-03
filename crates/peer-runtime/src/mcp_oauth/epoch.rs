@@ -63,6 +63,10 @@ impl CredentialEpoch {
         {
             return Err("mcp_credential_changed");
         }
+        self.check_registry()
+    }
+
+    fn check_registry(&self) -> Result<(), &'static str> {
         if McpRegistryStore::new(&self.0.home)
             .read()
             .map_err(|e| e.code())?
@@ -137,14 +141,7 @@ impl CredentialEpoch {
         McpCredentialStore::new(&self.0.home)
             .check(binding)
             .map_err(|_| "mcp_credential_changed")?;
-        if McpRegistryStore::new(&self.0.home)
-            .read()
-            .map_err(|e| e.code())?
-            .source_revision
-            != self.0.registry
-        {
-            return Err("native_capability_inventory_changed");
-        }
+        self.check_registry()?;
         *current = binding.revision.clone();
         Ok(())
     }
@@ -153,6 +150,67 @@ impl CredentialEpoch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_epoch_rejects_independent_registry_and_credential_publications() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = peer_protocol::ConversationExecutionIdentity {
+            conversation_id: "c".into(),
+            stream_id: "s".into(),
+        };
+        use sha2::{Digest, Sha256};
+        let vault_key = format!(
+            "mcp/{:x}/{}",
+            Sha256::digest(b"mcp-cred:new"),
+            uuid::Uuid::new_v4()
+        );
+        for (file, replacement, code) in [
+            (
+                "mcp-registry.json",
+                serde_json::json!({"version":1,"servers":[{"id":"new","transport":"sse","tools":[{"name":"read","inputSchema":{}}]}]}),
+                "native_capability_inventory_changed",
+            ),
+            (
+                "mcp-credentials.json",
+                serde_json::json!({"version":2,"credentials":[{"id":"new","kind":"oauth2","credentialRef":"mcp-cred:new","vaultKey":vault_key,"oauth":{"tokenStatus":"available"}}]}),
+                "mcp_credential_changed",
+            ),
+        ] {
+            let registry = McpRegistryStore::new(root.path())
+                .read()
+                .unwrap()
+                .source_revision;
+            let epoch =
+                CredentialEpoch::open_conversation(root.path(), &identity, &registry).unwrap();
+            epoch.check().unwrap();
+            let staged = root.path().join("next");
+            std::fs::write(&staged, replacement.to_string()).unwrap();
+            let installed = root.path().join(file);
+            #[cfg(feature = "test-fixtures")]
+            {
+                // Epoch checks credentials first. For a registry rotation, arm the
+                // second sample at the credential boundary.
+                if file == "mcp-registry.json" {
+                    McpRegistryStore::fixture_on_next_authority_read(move |domain| {
+                        assert_eq!(domain, "mcp_credentials");
+                        McpRegistryStore::fixture_on_next_authority_read(move |domain| {
+                            assert_eq!(domain, "mcp_inventory");
+                            std::fs::rename(staged, installed).unwrap();
+                        });
+                    });
+                } else {
+                    McpRegistryStore::fixture_on_next_authority_read(move |domain| {
+                        assert_eq!(domain, "mcp_credentials");
+                        std::fs::rename(staged, installed).unwrap();
+                    });
+                }
+            }
+            #[cfg(not(feature = "test-fixtures"))]
+            std::fs::rename(staged, installed).unwrap();
+            assert_eq!(epoch.check(), Err(code));
+            assert_eq!(epoch.normalized_conversation(&identity), Err(code));
+        }
+    }
+
     #[test]
     fn ordinary_epoch_never_normalizes_as_goal_or_another_stream() {
         let root = tempfile::tempdir().unwrap();

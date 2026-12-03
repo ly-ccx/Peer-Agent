@@ -1,7 +1,7 @@
 //! Existing ConversationStore JSONL write seam. No private execution journal.
 use crate::{
     ConversationStore, DirectoryLock, HistorySnapshot, StoreError, durable_jsonl as log, files,
-    valid_id,
+    history::ExpectedSource, valid_id,
 };
 use crate::{
     conversation_preview::{facts, preview},
@@ -562,7 +562,28 @@ impl ConversationStore {
     ) -> Result<MessageCommit, StoreError> {
         self.commit_inner(
             &expected.history.conversation_id,
-            Some(expected),
+            Some(ExpectedSource::Strict(expected)),
+            message,
+            at,
+            cancel,
+            false,
+            4096,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
+        .map_err(|error| error.log_storage_error("conversation", "append"))
+    }
+
+    pub fn commit_execution_message(
+        &self,
+        expected: &HistorySnapshot,
+        message: &Value,
+        at: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<MessageCommit, StoreError> {
+        self.commit_inner(
+            &expected.history.conversation_id,
+            Some(ExpectedSource::Execution(expected)),
             message,
             at,
             cancel,
@@ -583,7 +604,7 @@ impl ConversationStore {
     ) -> Result<MessageCommit, StoreError> {
         self.commit_inner(
             &expected.history.conversation_id,
-            Some(expected),
+            Some(ExpectedSource::Execution(expected)),
             message,
             at,
             None,
@@ -610,7 +631,7 @@ impl ConversationStore {
     fn commit_inner(
         &self,
         id: &str,
-        expected: Option<&HistorySnapshot>,
+        expected: Option<ExpectedSource<'_>>,
         message: &Value,
         at: &str,
         cancel: Option<&AtomicBool>,
@@ -672,9 +693,8 @@ impl ConversationStore {
             if indexed != count {
                 return Err(StoreError::CommitUncertain);
             }
-            if matches == 0
-                && (records.revision != expected.history.content_revision
-                    || records.snapshot(Vec::new()).source_revision != expected.source_revision)
+            if (matches == 0 || matches!(expected, ExpectedSource::Execution(_)))
+                && !expected.matches(&records.snapshot(Vec::new()))
             {
                 return Err(StoreError::VersionChanged);
             }
@@ -822,7 +842,7 @@ impl ConversationStore {
     ) -> Result<MessageCommit, StoreError> {
         self.commit_inner(
             &expected.history.conversation_id,
-            Some(expected),
+            Some(ExpectedSource::Strict(expected)),
             message,
             at,
             None,

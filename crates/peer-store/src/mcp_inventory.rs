@@ -1,6 +1,31 @@
 //! Read-only existing registry seam. No diagnostics/config writes or transport.
 use crate::{StoreError, files};
 use std::path::{Path, PathBuf};
+/// Both MCP authorities bind an opaque revision to the exact bytes read.
+pub(crate) fn read_mcp_file(
+    path: &Path,
+    domain: &'static str,
+) -> Result<(String, Option<Vec<u8>>), StoreError> {
+    crate::history::read_stable_snapshot(|| {
+        let before = files::identity(path)?;
+        #[cfg(feature = "test-fixtures")]
+        if let Some(hook) = SAMPLE.with(|slot| slot.borrow_mut().take()) {
+            hook(domain);
+        }
+        let raw = files::read(path, 1024 * 1024)?;
+        if files::identity(path)? != before {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok((files::fingerprint(&[before]), raw))
+    })
+    .map_err(|error| error.log_storage_error(domain, "sample"))
+}
+
+#[cfg(feature = "test-fixtures")]
+type Sample = Box<dyn FnOnce(&str)>;
+#[cfg(feature = "test-fixtures")]
+thread_local! { static SAMPLE: std::cell::RefCell<Option<Sample>> = Default::default(); }
+
 pub struct McpRegistryStore {
     pub(crate) file: PathBuf,
 }
@@ -28,6 +53,11 @@ impl McpRegistrySnapshot {
     }
 }
 impl McpRegistryStore {
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture_on_next_authority_read(hook: impl FnOnce(&str) + 'static) {
+        SAMPLE.with(|slot| slot.replace(Some(Box::new(hook))));
+    }
+
     pub fn new(home: impl AsRef<Path>) -> Self {
         Self {
             file: home.as_ref().join("mcp-registry.json"),
@@ -42,8 +72,7 @@ impl McpRegistryStore {
         enabled_ids: &[String],
         disabled_ids: &[String],
     ) -> Result<McpRegistrySnapshot, StoreError> {
-        let before = files::identity(&self.file)?;
-        let raw = files::read(&self.file, 1024 * 1024)?;
+        let (source_revision, raw) = read_mcp_file(&self.file, "mcp_inventory")?;
         let mut value = match raw {
             None => serde_json::json!({"version":1,"servers":[]}),
             Some(bytes) => {
@@ -60,9 +89,6 @@ impl McpRegistryStore {
                 .value
             }
         };
-        if files::identity(&self.file)? != before {
-            return Err(StoreError::VersionChanged);
-        }
         if !enabled_ids.is_empty() || !disabled_ids.is_empty() {
             let apply = |servers: &mut [serde_json::Value]| {
                 for server in servers {
@@ -89,7 +115,7 @@ impl McpRegistryStore {
         let inventory = peer_protocol::project_mcp_inventory(&value)
             .map_err(|_| StoreError::McpInventoryInvalid)?;
         Ok(McpRegistrySnapshot {
-            source_revision: files::fingerprint(&[before]),
+            source_revision,
             inventory,
             servers: value
                 .as_array()

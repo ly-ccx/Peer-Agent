@@ -496,6 +496,39 @@ pub fn is_safe_diagnostic_relative_path(item: &str) -> bool {
     !re.is_match(item)
 }
 
+/// Select the acknowledged steer range from one committed mailbox snapshot.
+pub(crate) fn committed_steers(
+    store: &peer_store::ConversationStore,
+    id: &str,
+    epoch: u64,
+    after: u64,
+    through: u64,
+) -> Result<Vec<serde_json::Value>, peer_store::StoreError> {
+    let (mut messages, _) = store.fold_committed(id, Vec::new, |rows, row, _| {
+        if row["followUpEpoch"].as_u64() == Some(epoch)
+            && row["steerSeq"]
+                .as_u64()
+                .is_some_and(|seq| after < seq && seq <= through)
+        {
+            if row["role"] != "user"
+                || !matches!(row["kind"].as_str(), Some("user_correction" | "user_input"))
+            {
+                return Err(peer_store::StoreError::HistoryCorrupt);
+            }
+            rows.push(row);
+        }
+        Ok(())
+    })?;
+    messages.sort_by_key(|row| row["steerSeq"].as_u64());
+    if messages
+        .windows(2)
+        .any(|pair| pair[0]["steerSeq"] == pair[1]["steerSeq"])
+    {
+        return Err(peer_store::StoreError::HistoryCorrupt);
+    }
+    Ok(messages)
+}
+
 /// Stream-read every committed message in a conversation without enforcing the
 /// bounded 4–8 MiB snapshot cap used by `read_committed`.
 pub(crate) fn read_full_conversation_messages(

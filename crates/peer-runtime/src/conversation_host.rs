@@ -813,13 +813,7 @@ impl NativeConversationRuntime {
         };
         let owned = attempt.cancellation();
         let mut expected = initial;
-        expected.source_revision = publication
-            .advance(
-                conversation_id,
-                expected.history.content_revision,
-                &expected.source_revision,
-            )?
-            .into();
+        publication.advance_execution(&mut expected)?;
         struct CompactionDenyPermission;
         impl PermissionInput for CompactionDenyPermission {
             fn decide<'a>(
@@ -1384,6 +1378,9 @@ impl NativeConversationRuntime {
             || 0u64,
             |latest, row, _| {
                 if row["role"] == "user"
+                    && self.delegated_contract.as_ref().is_none_or(|contract| {
+                        row["followUpEpoch"].as_u64().unwrap_or(0) == contract.follow_up_epoch
+                    })
                     && let Some(seq) = row["steerSeq"].as_u64()
                 {
                     *latest = (*latest).max(seq);
@@ -1391,7 +1388,7 @@ impl NativeConversationRuntime {
                 Ok(())
             },
         )?;
-        if source.source_revision != initial.source_revision {
+        if !source.same_execution_source(&initial) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         let identity = ConversationExecutionIdentity {
@@ -1446,13 +1443,7 @@ impl NativeConversationRuntime {
         };
         let owned = attempt.cancellation();
         let mut expected = initial;
-        expected.source_revision = publication
-            .advance(
-                &conversation,
-                expected.history.content_revision,
-                &expected.source_revision,
-            )?
-            .into();
+        publication.advance_execution(&mut expected)?;
         let mut host = Host {
             home: self.home.clone(),
             store,
@@ -1545,6 +1536,8 @@ impl NativeConversationRuntime {
             .await?;
             let result =
                 crate::turn_loop::run(&mut host, options.max_turns, &owned, external).await?;
+            #[cfg(feature = "test-fixtures")]
+            execution_fixture::at("loop_finished", &host.identity.conversation_id, "")?;
             if result.stop == crate::turn_loop::LoopStop::Replied {
                 host.drive_requested_explorers().await?;
             }
@@ -1601,7 +1594,7 @@ impl NativeConversationRuntime {
         let failure_detail = result
             .as_ref()
             .err()
-            .filter(|err| Some(err.code()) == error_code)
+            .filter(|err| cleanup.is_err() || Some(err.code()) == error_code)
             .and_then(TurnError::failure_detail)
             .or(exhausted_input_detail)
             .or_else(|| {
@@ -1609,6 +1602,11 @@ impl NativeConversationRuntime {
                     .and_then(HostError::failure_message)
                     .map(str::to_owned)
             });
+        let failure_detail = finish_diagnostic(
+            result.as_ref().err().map(TurnError::code),
+            cleanup.as_ref().err(),
+            failure_detail,
+        );
         let (parent_question, model_error) = match result {
             Ok(out) => (
                 match out.stop {
@@ -1811,7 +1809,7 @@ impl NativeConversationRuntime {
         };
         let initial = store.read_execution_history(&conversation)?;
         let prepared = store.read_committed_message(&conversation, options.assistant_message_id)?;
-        if prepared.source_revision != initial.source_revision {
+        if !prepared.same_execution_source(&initial) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         let attempt = self
@@ -1856,13 +1854,7 @@ impl NativeConversationRuntime {
         };
         let owned = attempt.cancellation();
         let mut expected = initial;
-        expected.source_revision = publication
-            .advance(
-                &conversation,
-                expected.history.content_revision,
-                &expected.source_revision,
-            )?
-            .into();
+        publication.advance_execution(&mut expected)?;
 
         let started_at_ms = crate::capability::milliseconds(&at).unwrap_or(0);
         let prepared_assistant = if let Some(existing) = prepared.history.messages.first() {
@@ -1888,7 +1880,7 @@ impl NativeConversationRuntime {
                     "streamFailure": Value::Null,
                 });
                 expected = store
-                    .commit_terminal_message(
+                    .commit_execution_terminal(
                         &expected,
                         options.assistant_message_id,
                         &patch,
@@ -1916,7 +1908,7 @@ impl NativeConversationRuntime {
                 "permissionGrants": [],
             });
             expected = store
-                .commit_message(&expected, &placeholder, &now(), None)?
+                .commit_execution_message(&expected, &placeholder, &now(), None)?
                 .snapshot;
             PreparedAssistant {
                 message_id: options.assistant_message_id.to_owned(),
@@ -2083,11 +2075,14 @@ impl NativeConversationRuntime {
             && result
                 .as_ref()
                 .is_ok_and(|outcome| outcome.input_rejection.is_some());
-        let failure_detail = failure_detail.filter(|_| err_code == error).or_else(|| {
-            final_error
-                .and_then(HostError::failure_message)
-                .map(str::to_owned)
-        });
+        let failure_detail = failure_detail
+            .filter(|_| cleanup.is_err() || err_code == error)
+            .or_else(|| {
+                final_error
+                    .and_then(HostError::failure_message)
+                    .map(str::to_owned)
+            });
+        let failure_detail = finish_diagnostic(err_code, cleanup.as_ref().err(), failure_detail);
         let model_error = result
             .err()
             .and_then(TurnError::into_inference)
@@ -2264,13 +2259,7 @@ impl NativeConversationRuntime {
         };
         let owned = attempt.cancellation();
         let mut expected = initial;
-        expected.source_revision = publication
-            .advance(
-                &conversation,
-                expected.history.content_revision,
-                &expected.source_revision,
-            )?
-            .into();
+        publication.advance_execution(&mut expected)?;
 
         let mut host = Host {
             home: self.home.clone(),
@@ -2466,6 +2455,37 @@ impl NativeConversationRuntime {
         })
     }
 }
+#[doc(hidden)]
+#[cfg(feature = "test-fixtures")]
+pub mod execution_fixture {
+    use super::HostError;
+    use std::{cell::RefCell, rc::Rc};
+    type Hook = Rc<dyn Fn(&str, &str, &str, Option<&serde_json::Value>) -> Result<(), HostError>>;
+    thread_local! { static HOOK: RefCell<Option<Hook>> = Default::default(); }
+    pub fn install(
+        hook: impl Fn(&str, &str, &str, Option<&serde_json::Value>) -> Result<(), HostError> + 'static,
+    ) -> impl Drop {
+        struct Reset(Option<Hook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        Reset(HOOK.with(|slot| slot.replace(Some(Rc::new(hook)))))
+    }
+    pub(super) fn at(phase: &str, conversation: &str, call: &str) -> Result<(), HostError> {
+        with_patch(phase, conversation, call, None)
+    }
+    pub(super) fn with_patch(
+        phase: &str,
+        conversation: &str,
+        call: &str,
+        patch: Option<&serde_json::Value>,
+    ) -> Result<(), HostError> {
+        HOOK.with(|slot| slot.borrow().clone())
+            .map_or(Ok(()), |hook| hook(phase, conversation, call, patch))
+    }
+}
 #[cfg(feature = "test-fixtures")]
 fn fixture_fault(home: &Path, stage: &str) {
     if home.join(".native-cli-fixture").is_file()
@@ -2473,6 +2493,23 @@ fn fixture_fault(home: &Path, stage: &str) {
     {
         std::process::exit(88);
     }
+}
+/// Both phases may fail independently. Keep the public recovery code and retain
+/// the first cause, even when both phases reported the same code.
+fn finish_diagnostic(
+    primary: Option<&str>,
+    cleanup: Option<&HostError>,
+    detail: Option<String>,
+) -> Option<String> {
+    let (Some(primary), Some(cleanup)) = (primary, cleanup) else {
+        return detail;
+    };
+    let phases = format!("loop={primary} cleanup={}", cleanup.0);
+    eprintln!("conversation {phases}");
+    Some(match detail {
+        Some(detail) => format!("{detail} ({phases})"),
+        None => phases,
+    })
 }
 fn binding(meta: &Value) -> Result<String, HostError> {
     peer_protocol::approval_args_digest(&json!({"mode":meta["mode"],"role":meta["role"],"parentConversationId":meta["parentConversationId"],"workspacePath":meta["workspacePath"]})).map_err(|_|HostError("conversation_scope_changed"))
@@ -2514,7 +2551,7 @@ struct Host<'a> {
     background_shells: BTreeMap<String, background_shell::BackgroundShell>,
     completed_shells: BTreeMap<String, crate::providers::EffectOutcome>,
     foreground_authority: Option<foreground_shell::ForegroundAuthority>,
-    cognition_source: Option<CognitionSource>,
+    cognition_source: Option<HistorySnapshot>,
     interactive_user_input: bool,
     surface: ExecutionSurface,
     delegated_contract: Option<DelegatedTaskContract>,
@@ -2554,10 +2591,6 @@ struct PreparedAssistant {
     segments: Vec<Value>,
     permission_grants: Vec<Value>,
     started_at_ms: i64,
-}
-struct CognitionSource {
-    revision: String,
-    content_revision: u64,
 }
 impl Host<'_> {
     pub(super) fn finalize_prepared_assistant(
@@ -2619,22 +2652,14 @@ impl Host<'_> {
                 "totalTokens": amounts.total_tokens,
             });
         }
-        if let Ok(fresh) = self
-            .store
-            .read_execution_history(&self.identity.conversation_id)
-        {
-            let expected_matches = fresh.source_revision == self.expected.source_revision
-                && fresh.history.content_revision == self.expected.history.content_revision;
-            if let Ok(committed) = self.store.commit_terminal_message(
-                &fresh,
-                &pa.message_id,
-                &terminal_patch,
-                &now(),
-                None,
-            ) && expected_matches
-            {
-                self.expected = committed.snapshot;
-            }
+        if let Ok(committed) = self.store.commit_execution_terminal(
+            &self.expected,
+            &pa.message_id,
+            &terminal_patch,
+            &now(),
+            None,
+        ) {
+            self.expected = committed.snapshot;
         }
     }
 
@@ -2735,29 +2760,20 @@ impl Host<'_> {
             }
             return Ok(());
         }
-        self.source_matches(
-            &self.expected.source_revision,
-            self.expected.history.content_revision,
-        )
+        self.source_matches(&self.expected)
     }
-    fn source_matches(&self, revision: &str, content_revision: u64) -> Result<(), HostError> {
+    fn source_matches(&self, expected: &HistorySnapshot) -> Result<(), HostError> {
         self.authority()?;
         let fresh = self
             .store
             .read_execution_history(&self.identity.conversation_id)?;
-        if fresh.source_revision != revision || fresh.history.content_revision != content_revision {
+        if !fresh.same_execution_source(expected) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         Ok(())
     }
     fn publication(&mut self, receipt: ConversationMetadataPublication) -> Result<(), HostError> {
-        self.expected.source_revision = receipt
-            .advance(
-                &self.identity.conversation_id,
-                self.expected.history.content_revision,
-                &self.expected.source_revision,
-            )?
-            .into();
+        receipt.advance_execution(&mut self.expected)?;
         Ok(())
     }
     fn append(&mut self, message: &Value) -> Result<(), HostError> {
@@ -2780,7 +2796,7 @@ impl Host<'_> {
                 .commit_browser_dispatch_message(&self.expected, message, &now())?
         } else {
             self.store
-                .commit_message(&self.expected, message, &now(), None)?
+                .commit_execution_message(&self.expected, message, &now(), None)?
         }
         .snapshot;
         Ok(())
@@ -2805,7 +2821,7 @@ impl Host<'_> {
         }
     }
     async fn finish(&mut self) -> Result<Option<Value>, HostError> {
-        self.providers.close_browsers().await?;
+        let browsers = self.providers.close_browsers().await;
         // The shared loop and all model-observation callbacks have returned.
         // Closing admission cannot replace their actual completion.
         let closing = self
@@ -2824,6 +2840,7 @@ impl Host<'_> {
             .drain(&self.identity, Duration::from_secs(5))
             .await;
         let stopped = async {
+            browsers?;
             closing?;
             closed?;
             drained.map_err(|_| HostError("native_execution_stop_unproven"))?;
@@ -2874,6 +2891,8 @@ impl Host<'_> {
         self.live
             .forget_ended(&self.identity)
             .map_err(|_| HostError("native_execution_stop_unproven"))?;
+        #[cfg(feature = "test-fixtures")]
+        execution_fixture::at("cleanup", &self.identity.conversation_id, "")?;
         Ok(lifetime)
     }
 }
@@ -3087,17 +3106,15 @@ impl CognitionHost for Host<'_> {
     }
     fn advance_owned_source(
         &mut self,
-        previous: &str,
-        revision: &str,
-        content_revision: u64,
+        previous: &HistorySnapshot,
+        next: &HistorySnapshot,
     ) -> Result<(), HostError> {
         if let Some(current) = &mut self.cognition_source {
-            if current.revision != previous {
+            if !previous.same_execution_source(current) {
                 self.owned.cancel();
                 return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
             }
-            current.revision = revision.into();
-            current.content_revision = content_revision;
+            *current = next.source_only();
         }
         Ok(())
     }
@@ -3294,10 +3311,8 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         };
         let owned = self.owned.clone();
         let external = self.external.clone();
-        self.cognition_source = (!self.background_shells.is_empty()).then(|| CognitionSource {
-            revision: self.expected.source_revision.clone(),
-            content_revision: self.expected.history.content_revision,
-        });
+        self.cognition_source =
+            (!self.background_shells.is_empty()).then(|| self.expected.source_only());
         let request = CognitionRequest {
             home: &home,
             model,
@@ -3374,7 +3389,7 @@ impl crate::turn_loop::TurnHost for Host<'_> {
             self.source_current()?;
             self.expected = self
                 .store
-                .commit_terminal_message(&self.expected, &message_id, &patch, &now(), None)?
+                .commit_execution_terminal(&self.expected, &message_id, &patch, &now(), None)?
                 .snapshot;
             self.prepared_assistant = Some(pa);
         } else {

@@ -248,13 +248,7 @@ impl NativeConversationRuntime {
                 return Err(original.into());
             }
         };
-        expected.source_revision = publication
-            .advance(
-                options.conversation_id,
-                expected.history.content_revision,
-                &expected.source_revision,
-            )?
-            .into();
+        publication.advance_execution(&mut expected)?;
         let owned = attempt.cancellation();
         Ok(DirectTurnToolExecutor {
             host: Host {

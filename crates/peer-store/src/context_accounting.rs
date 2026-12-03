@@ -217,7 +217,22 @@ impl ConversationStore {
         expected: &HistorySnapshot,
         snapshot: &Value,
     ) -> Result<HistorySnapshot, StoreError> {
-        self.write_context_inner(expected, snapshot, || Ok(()))
+        self.write_context_inner(
+            crate::history::ExpectedSource::Strict(expected),
+            snapshot,
+            || Ok(()),
+        )
+    }
+    pub fn write_execution_context_snapshot(
+        &self,
+        expected: &HistorySnapshot,
+        snapshot: &Value,
+    ) -> Result<HistorySnapshot, StoreError> {
+        self.write_context_inner(
+            crate::history::ExpectedSource::Execution(expected),
+            snapshot,
+            || Ok(()),
+        )
     }
     #[cfg(feature = "test-fixtures")]
     pub fn write_context_snapshot_fixture(
@@ -225,22 +240,24 @@ impl ConversationStore {
         expected: &HistorySnapshot,
         snapshot: &Value,
     ) -> Result<HistorySnapshot, StoreError> {
-        self.write_context_inner(expected, snapshot, || {
-            Err(StoreError::ContextCommitUncertain)
-        })
+        self.write_context_inner(
+            crate::history::ExpectedSource::Strict(expected),
+            snapshot,
+            || Err(StoreError::ContextCommitUncertain),
+        )
     }
     fn write_context_inner(
         &self,
-        expected: &HistorySnapshot,
+        expected: crate::history::ExpectedSource<'_>,
         snapshot: &Value,
         before_index: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<HistorySnapshot, StoreError> {
-        let id = &expected.history.conversation_id;
+        let id = &expected.snapshot().history.conversation_id;
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, Some(id), None)?;
-        let current = self.read_execution_history(id)?;
+        let current = self.execution_history(id, true)?;
         let records = crate::conversation_records::ConversationRecords::open(&directory, id, None)?;
-        if current.source_revision != expected.source_revision
+        if !expected.matches(&current)
             || records.snapshot(Vec::new()).source_revision != current.source_revision
             || records.excluded().is_some()
         {

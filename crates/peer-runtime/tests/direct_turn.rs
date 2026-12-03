@@ -146,6 +146,11 @@ async fn real_project_turns_use_approval_claim_evidence_and_settlement() {
         .begin_direct_turn(options(MATTER, "turn-matter"), &mut approved, None, &cancel)
         .await
         .unwrap();
+    conversations
+        .update_title(MATTER, "Renamed after claim", Some("manual"))
+        .unwrap()
+        .unwrap();
+    conversations.pin_conversation(MATTER).unwrap().unwrap();
     let blocked = direct.execute(write("blocked.txt")).await.unwrap();
     assert_eq!(
         blocked.result["error"]["code"],
@@ -167,6 +172,13 @@ async fn real_project_turns_use_approval_claim_evidence_and_settlement() {
     assert!(ledger.inspect_owned_resources(&[scope]).unwrap().is_none());
     direct.finish().await.unwrap();
 
+    let row = conversations
+        .read_metadata(MATTER)
+        .unwrap()
+        .metadata
+        .unwrap();
+    assert_eq!(row["title"], "Renamed after claim");
+    assert!(row["pinnedAt"].is_string());
     let evidence = EvidenceIndexStore::new(home.path())
         .find(&[success.evidence_ref], None)
         .unwrap();

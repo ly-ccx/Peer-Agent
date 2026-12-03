@@ -79,7 +79,7 @@ impl HookMessage<'_> {
         if let Some(result) = result {
             segment["result"] = result.clone();
         }
-        store.commit_terminal_message(
+        store.commit_execution_terminal(
             &expected,
             &self.intent.message_id,
             &json!({"segments":[segment],"permissionGrants":grants}),

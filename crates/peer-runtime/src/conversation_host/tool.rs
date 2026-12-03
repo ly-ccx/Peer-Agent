@@ -66,6 +66,8 @@ pub(super) struct ToolSettlement {
 impl Host<'_> {
     fn commit_tool_patch(
         &self,
+        phase: &str,
+        call: &str,
         source: &HistorySnapshot,
         message: &str,
         patch: &Value,
@@ -73,11 +75,19 @@ impl Host<'_> {
         let at = now();
         let commit = if self.browser_dispatch {
             self.store
-                .commit_browser_dispatch_terminal(source, message, patch, &at)?
+                .commit_browser_dispatch_terminal(source, message, patch, &at)
         } else {
             self.store
-                .commit_terminal_message(source, message, patch, &at, None)?
-        };
+                .commit_execution_terminal(source, message, patch, &at, None)
+        }
+        .inspect_err(|error| {
+            let digest = Sha256::digest(call.as_bytes());
+            eprintln!(
+                "{} host=conversation phase={phase} call_hash={:x}",
+                error.code(),
+                u64::from_be_bytes(digest[..8].try_into().unwrap())
+            );
+        })?;
         Ok(commit.snapshot)
     }
 
@@ -401,6 +411,8 @@ impl Host<'_> {
         // A real permission fact is canonical before dispatch can be confirmed.
         if grant.facts["granted"] == true {
             self.source_current()?;
+            #[cfg(feature = "test-fixtures")]
+            super::execution_fixture::at("grant_source", &self.identity.conversation_id, &call_id)?;
             let grants_patch = if self.worker.is_none()
                 && let Some(pa) = &mut self.prepared_assistant
             {
@@ -409,7 +421,13 @@ impl Host<'_> {
             } else {
                 json!({"permissionGrants":[grant.facts]})
             };
-            self.expected = self.commit_tool_patch(&self.expected, &message_id, &grants_patch)?;
+            self.expected = self.commit_tool_patch(
+                "grant",
+                &call_id,
+                &self.expected,
+                &message_id,
+                &grants_patch,
+            )?;
         }
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_grant");
@@ -557,6 +575,14 @@ impl Host<'_> {
         };
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_effect");
+        #[cfg(feature = "test-fixtures")]
+        if outcome.ended && !outcome.not_dispatched {
+            super::execution_fixture::at(
+                "effect_observed",
+                &self.identity.conversation_id,
+                &call_id,
+            )?;
+        }
         let observation = if self
             .worker
             .as_ref()
@@ -697,6 +723,7 @@ impl Host<'_> {
         self.tool_facts(
             &message_id,
             &call_id,
+            &dispatch,
             &name,
             &capability,
             &args,
@@ -799,20 +826,43 @@ impl Host<'_> {
         &mut self,
         message_id: &str,
         call: &str,
+        dispatch: &str,
         tool: &str,
         capability: &str,
         args: &Value,
         result: &Value,
         grants: &[Value],
     ) -> Result<(), HostError> {
-        let fresh = self
+        let (fresh, siblings) = self
             .store
-            .read_committed_message(&self.identity.conversation_id, message_id)?;
+            .read_tool_intent(&self.identity.conversation_id, message_id)?;
         // Accept only a late factual update to this exact owned intent. This
         // cannot rebase cognition or authorize another effect after foreign input.
-        if fresh.source_revision != self.expected.source_revision {
+        if !fresh.same_execution_source(&self.expected) {
             self.owned.cancel();
+            let run = self
+                .store
+                .read_conversation_execution(&self.identity.conversation_id)?
+                .ok_or(HostError("conversation_execution_changed"))?;
+            let digest = peer_protocol::approval_args_digest(args)
+                .map_err(|_| HostError("permission_arguments_invalid"))?;
+            if !fresh.same_authority_after_content_commit(&self.expected)
+                || run.identity != self.identity
+                || run.owner != *self.run.owner()
+                || !run.pending_tools.iter().any(|pending| {
+                    pending.tool_call_id == call
+                        && pending.dispatch_id == dispatch
+                        && pending.args_digest == digest
+                        && pending.message_id == message_id
+                        && pending.capability_id == capability
+                        && pending.phase != peer_protocol::ConversationDispatchPhase::OutcomeUnknown
+                })
+            {
+                return Err(HostError("conversation_execution_changed"));
+            }
         }
+        #[cfg(feature = "test-fixtures")]
+        super::execution_fixture::at("result_source", &self.identity.conversation_id, call)?;
         let row = fresh
             .history
             .messages
@@ -844,69 +894,97 @@ impl Host<'_> {
         {
             return Err(HostError("conversation_tool_intent_changed"));
         }
-        let prepared_mode = self.worker.is_none() && self.prepared_assistant.is_some();
-        if !prepared_mode {
-            let expected_grants = if grants.first().is_some_and(|g| g["granted"] == true) {
-                json!([grants[0]])
-            } else {
-                json!([])
-            };
-            // Late outcomes may finish the exact intent whose Grant was persisted
-            // before dispatch. Foreign authorization edits cannot be overwritten.
-            if row["permissionGrants"] != expected_grants
-                && !(original.get("result") == Some(result)
-                    && row["permissionGrants"] == json!(grants))
-            {
-                return Err(HostError("conversation_tool_intent_changed"));
+        let prepared = self
+            .prepared_assistant
+            .as_ref()
+            .filter(|_| self.worker.is_none());
+        let expected_grants = match prepared {
+            Some(assistant) => assistant.permission_grants.clone(),
+            None if grants.first().is_some_and(|grant| grant["granted"] == true) => {
+                vec![grants[0].clone()]
+            }
+            None => Vec::new(),
+        };
+        let mut merged_grants = expected_grants.clone();
+        for grant in grants {
+            let stored = grant["grantId"]
+                .as_str()
+                .and_then(|id| merged_grants.iter().find(|g| g["grantId"] == id));
+            match stored {
+                Some(existing) if existing != grant => {
+                    return Err(HostError("conversation_tool_intent_changed"));
+                }
+                Some(_) => {}
+                None => merged_grants.push(grant.clone()),
             }
         }
+        // A previously recorded identical result can already own the final grant list.
+        // A late observed result cannot replace a foreign authorization.
+        // Prepared assistant rows created by older clients can omit the grant
+        // array until the first decision is published.
+        let original_grants = match row.get("permissionGrants") {
+            None if prepared.is_some() => expected_grants.is_empty(),
+            Some(stored) => stored == &json!(expected_grants),
+            None => false,
+        };
+        if !original_grants
+            && !(original.get("result") == Some(result)
+                && row["permissionGrants"] == json!(merged_grants))
+        {
+            return Err(HostError("conversation_tool_intent_changed"));
+        }
+        let prepared_mode = prepared.is_some();
         let mut segments = row["segments"].as_array().unwrap().clone();
         let ended_at_ms = crate::capability::milliseconds(&now()).unwrap_or(0);
         let mut matched = 0;
         for segment in &mut segments {
             if segment["type"] == "tool-call" && segment["toolCallId"] == call {
                 matched += 1;
-                segment["result"] = result.clone();
-                if prepared_mode {
+                if prepared_mode && segment.get("result").is_none() {
                     segment["endedAtMs"] = json!(ended_at_ms);
                     if let Some(started) = segment["startedAtMs"].as_i64() {
                         segment["durationMs"] = json!((ended_at_ms - started).max(0));
                     }
                 }
+                segment["result"] = result.clone();
             }
         }
         if matched != 1 {
             return Err(HostError("conversation_tool_intent_changed"));
         }
-        let merged_grants = if self.worker.is_none()
-            && let Some(pa) = &mut self.prepared_assistant
-        {
-            let mut merged = row["permissionGrants"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for grant in grants {
-                let gid = grant.get("grantId").and_then(Value::as_str);
-                let already = gid.is_some_and(|id| {
-                    merged
-                        .iter()
-                        .any(|g| g.get("grantId").and_then(Value::as_str) == Some(id))
-                });
-                if !already {
-                    merged.push(grant.clone());
-                }
-            }
-            pa.segments = segments.clone();
-            pa.permission_grants = merged.clone();
-            Value::Array(merged)
-        } else {
-            json!(grants)
-        };
-        self.expected = self.commit_tool_patch(
-            &fresh,
-            message_id,
-            &json!({"segments":segments,"permissionGrants":merged_grants}),
+        if prepared_mode && let Some(assistant) = &mut self.prepared_assistant {
+            assistant.segments = segments.clone();
+            assistant.permission_grants = merged_grants.clone();
+        }
+        let patch = json!({"segments":segments,"permissionGrants":merged_grants});
+        #[cfg(feature = "test-fixtures")]
+        super::execution_fixture::with_patch(
+            "result_patch",
+            &self.identity.conversation_id,
+            call,
+            Some(&patch),
         )?;
+        self.expected = match self.commit_tool_patch("result", call, &fresh, message_id, &patch) {
+            Ok(committed) => committed,
+            Err(error) if error.0 == peer_store::StoreError::VersionChanged.code() => {
+                // Another publisher can already have recorded this exact observation.
+                // Verify the remaining transcript too before accepting the receipt.
+                let (observed, observed_siblings) = self
+                    .store
+                    .read_tool_intent(&self.identity.conversation_id, message_id)?;
+                let mut canonical = row.clone();
+                canonical["segments"] = patch["segments"].clone();
+                canonical["permissionGrants"] = patch["permissionGrants"].clone();
+                if observed_siblings != siblings
+                    || !observed.same_result_publication(&fresh)
+                    || observed.history.messages.as_slice() != [canonical]
+                {
+                    return Err(error);
+                }
+                observed
+            }
+            Err(error) => return Err(error),
+        };
         Ok(())
     }
 
@@ -958,6 +1036,8 @@ impl Host<'_> {
             };
             self.source_current()?;
             self.expected = self.commit_tool_patch(
+                "intent",
+                &call_id,
                 &self.expected,
                 &message_id,
                 &json!({"segments": segments_value, "streamId": self.identity.stream_id}),
@@ -1036,7 +1116,7 @@ impl Host<'_> {
         rejection: UnpreparedRejection<'_>,
     ) -> Result<ToolStep, HostError> {
         let reason = rejection.code;
-        let (call_id, _dispatch, message_id) = self
+        let (call_id, dispatch, message_id) = self
             .prepare_tool_intent(tool_name, capability, &args, vec![])
             .await?;
         let revision = self.access.snapshot()?.1;
@@ -1077,6 +1157,7 @@ impl Host<'_> {
         self.tool_facts(
             &message_id,
             &call_id,
+            &dispatch,
             tool_name,
             capability,
             &args,

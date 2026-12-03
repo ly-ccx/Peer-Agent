@@ -426,40 +426,41 @@ impl SessionSupervisor {
         else {
             return Ok(false);
         };
-        let history = crate::read_full_conversation_messages(
-            &self.conversations,
+        let ((after_answer, progressed), _) = self.conversations.fold_committed(
             &bound.worker_conversation_id,
+            || (false, false),
+            |(after_answer, progressed), message, _| {
+                if message["kind"] == "agent_answer" && message["replyTo"] == json!([previous]) {
+                    *after_answer = true;
+                    return Ok(());
+                }
+                if *after_answer
+                    && message["segments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|segment| {
+                            let result = &segment["result"];
+                            segment["type"] == "tool-call"
+                                && result.is_object()
+                                && result["evidence"]["dispatchOutcome"] != "not_dispatched"
+                                && result["status"] != "denied"
+                                && result["capabilityId"].as_str().is_some_and(|capability| {
+                                    !matches!(
+                                        capability,
+                                        "local.interaction.request_parent_input"
+                                            | "local.interaction.notify_parent"
+                                    )
+                                })
+                        })
+                {
+                    *progressed = true;
+                }
+                Ok(())
+            },
         )?;
-        let mut after_answer = false;
-        for message in history {
-            if message["kind"] == "agent_answer" && message["replyTo"] == json!([previous]) {
-                after_answer = true;
-                continue;
-            }
-            if after_answer
-                && message["segments"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|segment| {
-                        let result = &segment["result"];
-                        segment["type"] == "tool-call"
-                            && result.is_object()
-                            && result["evidence"]["dispatchOutcome"] != "not_dispatched"
-                            && result["status"] != "denied"
-                            && result["capabilityId"].as_str().is_some_and(|capability| {
-                                !matches!(
-                                    capability,
-                                    "local.interaction.request_parent_input"
-                                        | "local.interaction.notify_parent"
-                                )
-                            })
-                    })
-            {
-                return Ok(false);
-            }
-        }
         Ok(after_answer
+            && !progressed
             && plan["delegationOrigin"]["coordinationAnswerProgress"]
                 == self.parent_progress_stamp(plan, bound))
     }

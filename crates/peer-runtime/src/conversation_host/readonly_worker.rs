@@ -219,7 +219,7 @@ impl Host<'_> {
         let history = self
             .store
             .read_execution_history(&self.identity.conversation_id)?;
-        if history.source_revision != self.expected.source_revision {
+        if !history.same_execution_source(&self.expected) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         Ok(history)
@@ -271,7 +271,7 @@ impl Host<'_> {
                 Ok(())
             },
         )?;
-        if source.source_revision != self.expected.source_revision {
+        if !source.same_execution_source(&self.expected) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         Ok(denied)
@@ -326,7 +326,7 @@ impl Host<'_> {
                 peer_store::StoreError::EvidenceInvalid => HostError("readonly_evidence_invalid"),
                 other => other.into(),
             })?;
-        if source.source_revision != self.expected.source_revision {
+        if !source.same_execution_source(&self.expected) {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }
         Ok(observed)

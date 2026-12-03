@@ -2752,6 +2752,10 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
+        self.fail_plan(&mut plan, code, detail)
+    }
+
+    fn fail_plan(&self, plan: &mut Value, code: &str, detail: &str) -> Result<bool, ProjectError> {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2783,19 +2787,45 @@ impl SessionSupervisor {
             progress.insert("failed".to_owned(), json!(failed_tasks));
         }
         plan["runner"]["status"] = json!("failed");
-        self.persist_terminal_transition(&mut plan, "worker")?;
+        self.persist_terminal_transition(plan, "worker")?;
         Ok(true)
     }
 
-    fn cancel_session_on_abort(
+    fn check_episode_generation(expected: &Value, current: &Value) -> Result<(), ProjectError> {
+        let expected = &expected["delegationOrigin"];
+        let current = &current["delegationOrigin"];
+        if current["followUpEpoch"] != expected["followUpEpoch"]
+            || current["executionGeneration"] != expected["executionGeneration"]
+        {
+            return Err(ProjectError::code("session_state_changed"));
+        }
+        Ok(())
+    }
+
+    fn record_episode_error(
         &self,
-        workspace_id: &str,
-        session_id: &str,
+        plan_id: &str,
+        expected: &Value,
+        owns_lease: &impl Fn() -> bool,
+        cancelled: bool,
+        error: peer_runtime::capability::CapabilityError,
     ) -> Result<(), ProjectError> {
         let _transition = self.transition_lock()?;
-        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
+        if !owns_lease() {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let mut plan = self.read_plan(plan_id)?;
+        Self::check_episode_generation(expected, &plan)?;
+        if !cancelled && error.0 != "CANCELLED" {
+            self.fail_plan(
+                &mut plan,
+                error.0,
+                error
+                    .failure_message()
+                    .unwrap_or("The host could not run the delegated task."),
+            )?;
             return Ok(());
-        };
+        }
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
@@ -2935,18 +2965,13 @@ impl SessionSupervisor {
             {
                 Ok(out) => out,
                 Err(err) => {
-                    if cancel.is_cancelled() {
-                        let _ = self.cancel_session_on_abort(workspace_id, session_id);
-                    } else {
-                        let _ = self.fail_session(
-                            workspace_id,
-                            session_id,
-                            err.0,
-                            err.failure_message()
-                                .unwrap_or("The host could not run the delegated task."),
-                            holds_lease,
-                        );
-                    }
+                    self.record_episode_error(
+                        &plan_id,
+                        &plan,
+                        &owns_lease,
+                        cancel.is_cancelled(),
+                        err,
+                    )?;
                     return Err(err.into());
                 }
             };
@@ -3084,23 +3109,29 @@ impl SessionSupervisor {
                 })
                 .unwrap_or_default();
             let input_attachments = if plan["delegationOrigin"]["startedFreshFollowUp"] == true {
-                crate::read_full_conversation_messages(&self.conversations, session_id)
+                self.conversations
+                    .read_committed_message(session_id, &format!("brief-{session_id}"))
                     .ok()
-                    .and_then(|messages| {
-                        messages
-                            .into_iter()
-                            .find(|message| message["id"] == format!("brief-{session_id}"))
-                    })
+                    .and_then(|source| source.history.messages.into_iter().next())
                     .and_then(|message| message["attachments"].as_array().cloned())
                     .unwrap_or_default()
             } else if let (Some(parent_cid), false) = (
                 plan["delegationOrigin"]["parentConversationId"].as_str(),
                 anchor_ids.is_empty(),
             ) {
-                crate::read_full_conversation_messages(&self.conversations, parent_cid)
+                self.conversations
+                    .fold_committed(parent_cid, Vec::new, |rows, message, _| {
+                        if message["id"]
+                            .as_str()
+                            .is_some_and(|id| anchor_ids.iter().any(|anchor| anchor == id))
+                        {
+                            rows.push(message);
+                        }
+                        Ok(())
+                    })
                     .ok()
-                    .and_then(|msgs| {
-                        crate::attachments::attachments_from_messages_persisted(&msgs, &anchor_ids)
+                    .and_then(|(rows, _)| {
+                        crate::attachments::attachments_from_messages_persisted(&rows, &anchor_ids)
                             .ok()
                     })
                     .unwrap_or_default()
@@ -3257,18 +3288,15 @@ impl SessionSupervisor {
                     &checkpoint.identity.conversation_id,
                     || 0,
                     |through, row, _| {
-                        *through = (*through).max(row["steerSeq"].as_u64().unwrap_or(0));
+                        if row["followUpEpoch"] == epoch {
+                            *through = (*through).max(row["steerSeq"].as_u64().unwrap_or(0));
+                        }
                         Ok(())
                     },
                 )?;
-                let inputs = crate::read_full_conversation_messages(&mailbox, &mailbox_id)?;
+                let inputs = crate::committed_steers(&mailbox, &mailbox_id, epoch, 0, through)?;
                 context_extensions.extend(inputs.into_iter().filter_map(|mut message| {
-                    (message["followUpEpoch"] == epoch
-                        && message["steerSeq"]
-                            .as_u64()
-                            .is_some_and(|seq| seq <= through))
-                    .then(|| crate::direct_handoff::steer_context(&mut message, binding))
-                    .flatten()
+                    crate::direct_handoff::steer_context(&mut message, binding)
                 }));
             }
             let success_criteria = plan["successCriteria"]
@@ -3300,6 +3328,7 @@ impl SessionSupervisor {
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
+            let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
@@ -3317,24 +3346,27 @@ impl SessionSupervisor {
                         .ok_or(peer_runtime::capability::CapabilityError(
                             "delegation_plan_unavailable",
                         ))?;
-                    let through = plan["delegationOrigin"]["pendingSteerSeq"]
+                    let origin = &plan["delegationOrigin"];
+                    if origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
+                        || origin["executionGeneration"] != input_generation
+                    {
+                        return Err(peer_runtime::capability::CapabilityError(
+                            "session_state_changed",
+                        ));
+                    }
+                    if origin["pendingSteerEpoch"]
                         .as_u64()
-                        .unwrap_or(0);
+                        .is_some_and(|pending| pending != epoch)
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let through = origin["pendingSteerSeq"].as_u64().unwrap_or(0);
                     if through <= after {
                         return Ok(Vec::new());
                     }
-                    let rows = crate::read_full_conversation_messages(&mailbox, &mailbox_id)
-                        .map_err(|e| peer_runtime::capability::CapabilityError(e.code()))?;
-                    let mut pending: Vec<_> = rows
-                        .into_iter()
-                        .filter(|message| {
-                            message["followUpEpoch"].as_u64() == Some(epoch)
-                                && message["steerSeq"]
-                                    .as_u64()
-                                    .is_some_and(|seq| seq > after && seq <= through)
-                        })
-                        .collect();
-                    pending.sort_by_key(|message| message["steerSeq"].as_u64());
+                    let pending =
+                        crate::committed_steers(&mailbox, &mailbox_id, epoch, after, through)
+                            .map_err(|e| peer_runtime::capability::CapabilityError(e.code()))?;
                     Ok(pending
                         .into_iter()
                         .map(|mut message| {
@@ -3426,18 +3458,13 @@ impl SessionSupervisor {
             let mut conv_out = match conv_res {
                 Ok(out) => out,
                 Err(err) => {
-                    if cancel.is_cancelled() || err.0 == "CANCELLED" {
-                        let _ = self.cancel_session_on_abort(workspace_id, session_id);
-                    } else {
-                        let _ = self.fail_session(
-                            workspace_id,
-                            session_id,
-                            err.0,
-                            err.failure_message()
-                                .unwrap_or("The host could not run the delegated task."),
-                            holds_lease,
-                        );
-                    }
+                    self.record_episode_error(
+                        &plan_id,
+                        &plan,
+                        &owns_lease,
+                        cancel.is_cancelled(),
+                        err,
+                    )?;
                     return Err(err.into());
                 }
             };
@@ -3507,6 +3534,7 @@ impl SessionSupervisor {
             }
             let question = conv_out.parent_question;
             let status: &'static str = match conv_out.error {
+                _ if cancel.is_cancelled() => "cancelled",
                 None if question.is_some() => "waiting_agent",
                 None => "completed",
                 Some("CANCELLED") => "cancelled",
@@ -3535,6 +3563,10 @@ impl SessionSupervisor {
         let verification;
         let mut transition = Some(self.transition_lock()?);
         if let Ok(mut updated) = self.read_plan(&plan_id) {
+            if !owns_lease() {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            Self::check_episode_generation(&plan, &updated)?;
             if let Some(waiting) = self.coordination_stopped_episode(&updated) {
                 return Ok(EpisodeOutcome {
                     status: waiting,
@@ -3568,9 +3600,18 @@ impl SessionSupervisor {
                 && let Some(seq) = origin["pendingSteerSeq"].as_u64()
                 && let Some(conversation) = worker_conv_id.as_deref()
                 && self.load_worker_checkpoint(&updated)?.is_some()
-                && !crate::read_full_conversation_messages(&self.conversations, conversation)?
-                    .iter()
-                    .any(|message| message["steerSeq"] == seq)
+                && !self
+                    .conversations
+                    .fold_committed(
+                        conversation,
+                        || false,
+                        |found, row, _| {
+                            *found |= row["followUpEpoch"] == origin["pendingSteerEpoch"]
+                                && row["steerSeq"] == seq;
+                            Ok(())
+                        },
+                    )?
+                    .0
             {
                 updated["delegationOrigin"]["continueWorkerConversation"] = json!(true);
                 updated["delegationOrigin"]["phase"] = json!("queued");

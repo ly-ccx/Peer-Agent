@@ -13,14 +13,14 @@ impl ContextPipeline {
         capacity_bearing: bool,
     ) -> Result<(Result<ModelTurn, ModelError>, HistorySnapshot), HostError> {
         let store = ConversationStore::new(f.home);
-        let mut revision = history.source_revision.clone();
+        let mut source = history.source_only();
         let mut policy = host.retry_policy();
         let mut deadline = None;
         let mut permit = None;
         let mut attempts = 0;
         let (turn, checked) = loop {
             Self::guard(host, f)?;
-            self.check_attempt_source(&store, &revision)?;
+            self.check_attempt_source(&store, &source)?;
             host.admit_request(capacity_bearing)?;
             attempts += 1;
             let mut observed = None;
@@ -41,15 +41,9 @@ impl ContextPipeline {
                 Ok(())
             };
             if let Some(publication) = host.observe(accounting, observed, capacity_bearing)? {
-                let next = publication
-                    .advance(
-                        &self.conversation,
-                        history.history.content_revision,
-                        &revision,
-                    )?
-                    .to_owned();
-                host.advance_owned_source(&revision, &next, history.history.content_revision)?;
-                revision = next;
+                let previous = source.source_only();
+                publication.advance_execution(&mut source)?;
+                host.advance_owned_source(&previous, &source)?;
             }
             capacity?;
             // Preserve factual usage even when the owner rejected a late result.
@@ -58,7 +52,7 @@ impl ContextPipeline {
                 error
             });
             Self::authority(host, f)?;
-            let checked = self.check_attempt_source(&store, &revision)?;
+            let checked = self.check_attempt_source(&store, &source)?;
             let Err(error) = &turn else {
                 break (turn, checked);
             };
@@ -80,7 +74,7 @@ impl ContextPipeline {
                 f.owned, f.external,
             ).await??;
             Self::authority(host, f)?;
-            let checked = self.check_attempt_source(&store, &revision)?;
+            let checked = self.check_attempt_source(&store, &source)?;
             if permit.is_none()
                 || tokio::time::Instant::now() >= retry.deadline
                 || !host.can_retry()?
@@ -106,10 +100,10 @@ impl ContextPipeline {
     fn check_attempt_source(
         &self,
         store: &ConversationStore,
-        revision: &str,
+        source: &HistorySnapshot,
     ) -> Result<HistorySnapshot, HostError> {
         let fresh = store.read_execution_history(&self.conversation)?;
-        if fresh.source_revision != revision {
+        if !fresh.same_execution_source(source) {
             return Err(peer_store::StoreError::ContextConflict.into());
         }
         Ok(fresh)

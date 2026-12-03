@@ -518,3 +518,56 @@ async fn adr144_parallel_same_title_and_invalid_worktree_never_runs_worker() {
     assert_eq!(plan["deliveryBinding"]["taskBranch"], first_branch);
     assert_eq!(tree(&plan["deliveryBinding"]), path);
 }
+
+#[cfg(feature = "test-fixtures")]
+#[tokio::test]
+async fn worktree_generation_changes_between_grant_and_dispatch_preserve_the_new_owner() {
+    use peer_runtime::conversation_host::execution_fixture;
+    use std::{cell::Cell, rc::Rc};
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (session, plan) = f.spawn("worktree", None, None);
+    let path = tree(&plan["deliveryBinding"]).join("owned.txt");
+    let supervisor = f.host.supervisor();
+    supervisor.promote_queued(&f.scope, true).unwrap();
+    let plan_path = supervisor.plan_file(&session.plan_id);
+    let hits = Rc::new(Cell::new(0));
+    let observed = Rc::clone(&hits);
+    let _hook = execution_fixture::install(move |stage, _, _, _| {
+        if stage == "grant_source" {
+            let mut plan: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+            plan["delegationOrigin"]["executionGeneration"] = json!("new-worktree-owner");
+            fs::write(&plan_path, plan.to_string()).unwrap();
+            observed.set(observed.get() + 1);
+        }
+        Ok(())
+    });
+    let server = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "scoped-write",
+            "write_file",
+            &json!({"path":"owned.txt","content":"attempt"}),
+        )
+    })]);
+    let run = f
+        .host
+        .run_promoted_session(
+            &f.scope,
+            &session.session_id,
+            &mock_model(&server.endpoint),
+            None,
+            &mut AutoAllowPermission,
+            8,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(hits.get(), 1);
+    assert_eq!(run.err().unwrap().code, "session_state_changed");
+    assert!(!path.exists());
+    let plan = supervisor.read_plan(&session.plan_id).unwrap();
+    assert_eq!(
+        plan["delegationOrigin"]["executionGeneration"],
+        "new-worktree-owner"
+    );
+    assert!(plan["delegationOrigin"]["terminalEvent"].is_null());
+}

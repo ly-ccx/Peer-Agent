@@ -432,3 +432,234 @@ fn update_workspace_path_updates_index_without_bumping_updated_at_or_losing_hist
         StoreError::InvalidInput
     );
 }
+
+#[test]
+fn execution_cas_accepts_real_rename_then_pin_and_preserves_both_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let id = create(&store);
+    let initial = snapshot(&store, &id);
+    let intent = json!({"id":"tool","role":"assistant","content":"checking"});
+    let admitted = store
+        .commit_message(&initial, &intent, AT, None)
+        .unwrap()
+        .snapshot;
+    store
+        .update_title(&id, "Reader's title", Some("manual"))
+        .unwrap()
+        .unwrap();
+    store.pin_conversation(&id).unwrap().unwrap();
+    let patch = json!({"permissionGrants":[{"grantId":"observed"}]});
+    assert_eq!(
+        store
+            .commit_terminal_message(&admitted, "tool", &patch, AT, None)
+            .unwrap_err(),
+        StoreError::VersionChanged
+    );
+    let receipt = store
+        .commit_execution_terminal(&admitted, "tool", &patch, AT, None)
+        .unwrap();
+    assert_eq!(
+        receipt.snapshot.history.messages[0]["permissionGrants"],
+        patch["permissionGrants"]
+    );
+    let latest = store.read_metadata(&id).unwrap().metadata.unwrap();
+    assert_eq!(latest["title"], "Reader's title");
+    assert!(latest["pinnedAt"].is_string());
+    assert!(latest["pinnedOrder"].is_number());
+}
+
+#[test]
+fn execution_cas_rejects_a_public_revision_without_its_store_witness() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let id = create(&store);
+    let mut forged = snapshot(&store, &id);
+    store
+        .update_title(&id, "Current title", Some("manual"))
+        .unwrap()
+        .unwrap();
+    let current = snapshot(&store, &id);
+    forged.source_revision.clone_from(&current.source_revision);
+    assert!(!current.same_execution_source(&forged));
+    let append = json!({"id":"unverified","role":"user","content":"unverified"});
+    assert_eq!(
+        store
+            .commit_execution_message(&forged, &append, AT, None)
+            .unwrap_err(),
+        StoreError::VersionChanged
+    );
+}
+
+#[test]
+fn execution_cas_rejects_unowned_fields_timestamps_and_preview_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let id = create(&store);
+    let index = root.path().join("conversations/index.jsonl");
+    let initial = snapshot(&store, &id);
+    let message = json!({"id":"a","role":"user","content":"existing"});
+    let old = store
+        .commit_message(&initial, &message, AT, None)
+        .unwrap()
+        .snapshot;
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    for (path, value) in [
+        ("/preview/title", json!("forged")),
+        ("/preview/updatedAt", json!("2026-11-15T00:00:00Z")),
+        ("/updatedAt", json!("2026-11-15T00:00:00Z")),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        fs::write(&index, format!("{changed}\n")).unwrap();
+        assert!(!snapshot(&store, &id).same_execution_source(&old), "{path}");
+    }
+    let mut stale_preview = original.clone();
+    stale_preview["title"] = json!("Renamed without the writer's mirror");
+    fs::write(&index, format!("{stale_preview}\n")).unwrap();
+    assert!(!snapshot(&store, &id).same_execution_source(&old));
+    fs::write(&index, format!("{original}\n")).unwrap();
+    store.update_title(&id, "renamed", None).unwrap();
+    let renamed: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    for (parent, key) in [
+        ("", "future"),
+        ("/preview", "future"),
+        ("/preview", "excerpt"),
+        ("/preview", "title"),
+        ("/preview", "updatedAt"),
+        ("", "runtimeExecution"),
+    ] {
+        let mut changed = renamed.clone();
+        changed.pointer_mut(parent).unwrap()[key] = json!("tampered");
+        fs::write(&index, format!("{changed}\n")).unwrap();
+        assert!(
+            !snapshot(&store, &id).same_execution_source(&old),
+            "{parent}/{key}"
+        );
+    }
+}
+
+#[test]
+fn display_edits_never_mask_a_replaced_body_or_provisional_stream() {
+    for domain in ["body", "stream"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(root.path());
+        let id = create(&store);
+        let message = json!({"id":"target","role":"assistant","content":"before"});
+        let saved = store
+            .commit_message(&snapshot(&store, &id), &message, AT, None)
+            .unwrap()
+            .snapshot;
+        store
+            .update_title(&id, "Worker title", Some("manual"))
+            .unwrap()
+            .unwrap();
+        if domain == "stream" {
+            store
+                .patch_stream_message(
+                    &snapshot(&store, &id),
+                    "target",
+                    &json!({"content":"live"}),
+                    AT,
+                    None,
+                )
+                .unwrap();
+        } else {
+            let body = root.path().join(format!("conversations/{id}.jsonl"));
+            let contents = fs::read_to_string(&body)
+                .unwrap()
+                .replace("before", "edited");
+            fs::write(body, contents).unwrap();
+        }
+        assert_eq!(
+            store
+                .commit_execution_terminal(
+                    &saved,
+                    "target",
+                    &json!({"content":"overwritten"}),
+                    AT,
+                    None
+                )
+                .unwrap_err(),
+            StoreError::VersionChanged
+        );
+        if domain == "stream" {
+            assert!(
+                store
+                    .fold_committed(&id, Vec::new, |items, row, _| {
+                        items.push(row);
+                        Ok(())
+                    })
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+        } else {
+            assert_eq!(
+                snapshot(&store, &id).history.messages[0]["content"],
+                "edited"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn unrelated_index_swaps_during_open_scan_and_recheck_preserve_both_histories() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let a = create(&store);
+    let b = create(&store);
+    store
+        .append_classic_message(
+            &a,
+            &json!({"id":"a-one","role":"user","content":"original"}),
+        )
+        .unwrap();
+    let before = store.read_execution_history(&a).unwrap();
+    store
+        .append_classic_message(
+            &b,
+            &json!({"id":"b-zero","role":"user","content":"invalidate cache"}),
+        )
+        .unwrap();
+    let (entered, start) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let observed = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let target = a.clone();
+            let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                if id == target && phase != "before_index" {
+                    entered.send(phase.to_owned()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            });
+            store.read_execution_history(&a).unwrap()
+        });
+        for (i, expected) in ["index_scan", "body_scan", "after_scan"].iter().enumerate() {
+            assert_eq!(
+                start.recv_timeout(Duration::from_secs(10)).unwrap(),
+                *expected
+            );
+            for n in 0..6 {
+                let msg = json!({"id":format!("b-{i}-{n}"),"role":"user","content":"independent publication"});
+                store.append_classic_message(&b, &msg).unwrap().unwrap();
+            }
+            release.send(()).unwrap();
+        }
+        reader.join().unwrap()
+    });
+    assert_eq!(before.source_revision, observed.source_revision);
+    assert_eq!(before.history, observed.history);
+    assert_eq!(
+        store
+            .read_execution_history(&b)
+            .unwrap()
+            .history
+            .messages
+            .len(),
+        19
+    );
+}

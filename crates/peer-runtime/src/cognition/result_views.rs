@@ -23,7 +23,7 @@ impl ContextPipeline {
             .map_err(|e| HostError(e.code))?;
         Self::guard(host, f)?;
         let fresh = ConversationStore::new(f.home).read_execution_history(&self.conversation)?;
-        if fresh.source_revision != history.source_revision {
+        if !fresh.same_execution_source(history) {
             return Err(peer_store::StoreError::ContextConflict.into());
         }
         Ok(encoded)
