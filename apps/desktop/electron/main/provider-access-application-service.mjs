@@ -158,24 +158,20 @@ export function createProviderAccessApplicationService({
 
   async function listModels(id) {
     if (!id) throw new Error('provider id required');
-    const credential = ports.getCredential(id);
-    const provider = providerById(id);
-    const authMethod = credential?.authMethod || provider?.authMethod || 'oauth_chatgpt';
-    if (authMethod === 'api_key') {
-      const requestConfig = ports.getApiKeyRequestConfig(id);
-      if (!requestConfig) return { success: false, models: [], error: 'api_key_not_configured' };
-      try {
+    try {
+      const credential = ports.getCredential(id);
+      const provider = providerById(id);
+      const authMethod = credential?.authMethod || provider?.authMethod || 'oauth_chatgpt';
+      if (authMethod === 'api_key') {
+        const requestConfig = ports.getApiKeyRequestConfig(id);
+        if (!requestConfig) return { success: false, models: [], error: 'api_key_not_configured' };
         // 渠道声明目录平面覆盖(如 DeepSeek)时由统一入口切平面并按需兜底；
         // 其余渠道与历史行为一致，失败原样报错。
         const { models, source, error } = await ops.listModelCatalogForChannel(requestConfig);
         return { success: true, models, source, ...(error ? { error } : {}) };
-      } catch (error) {
-        return { success: false, models: [], error: error?.message || 'models_list_failed' };
       }
-    }
-    const tokens = credential?.tokens || null;
-    if (!tokens?.access) return { success: false, models: [], error: 'oauth_not_logged_in' };
-    try {
+      const tokens = credential?.tokens || null;
+      if (!tokens?.access) return { success: false, models: [], error: 'oauth_not_logged_in' };
       const ensureFresh = authMethod === 'oauth_grok' ? ops.ensureFreshGrokTokens : ops.ensureFreshTokens;
       const { tokens: fresh } = await ports.refreshOAuthTokens(id, tokens, ensureFresh);
       const { models, source, error } = authMethod === 'oauth_grok'
@@ -183,6 +179,21 @@ export function createProviderAccessApplicationService({
           : await ops.listSubscriptionModels(fresh);
       return { success: true, models, source, error };
     } catch (error) {
+      if (error?.message === 'model_config_lock_busy') {
+        // A credential and endpoint must come from the same transaction.
+        // During contention, the local catalog can use public configuration alone.
+        const providers = ports.listProviders();
+        const current = providers.find(row => row.id === id);
+        if (!current) return { success: false, models: [], error: 'provider_not_found' };
+        const group = current.groupId || current.id;
+        const models = new Map();
+        for (const row of providers) {
+          if ((row.groupId || row.id) === group && row.model && !models.has(row.model)) {
+            models.set(row.model, { id: row.model, label: row.modelLabel || row.model });
+          }
+        }
+        return { success: true, models: [...models.values()], source: 'local' };
+      }
       return { success: false, models: [], error: error?.message || 'models_list_failed' };
     }
   }

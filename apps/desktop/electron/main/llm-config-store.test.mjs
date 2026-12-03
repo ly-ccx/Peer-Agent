@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { createConversationStore } from '@peer-agent/conversation-store';
+import { createProjectRegistry } from '@peer-agent/runtime-node/providers';
+import { createGoalPlanStore, readModelConfigFile } from '@peer-agent/runtime-node/storage';
 
 import {
   modelApiKeyCredentialKey,
   modelOauthCredentialKey,
 } from '@peer-agent/credential-helper';
 import { createLlmConfigStore as createLlmConfigStoreImpl } from './llm-config-store.mjs';
+import { createProviderAccessIpcRegistrations } from './ipc/register-provider-access-ipc.mjs';
+import { createProviderAccessApplicationService } from './provider-access-application-service.mjs';
+import { registerDesktopProjectAgent } from './project-agent/project-agent-host.mjs';
 
 const credentialStores = new Map();
 
@@ -35,6 +43,7 @@ function createLlmConfigStore(options = {}) {
     credentialStores.set(configFile, secrets);
   }
   return createLlmConfigStoreImpl({
+    credentialDataHome: path.dirname(configFile),
     ...options,
     credentialClient: options.credentialClient || createMemoryCredentialClient(secrets),
   });
@@ -90,6 +99,201 @@ function holdFixtureLock(configFile) {
   writeFileSync(ownerFile, owner);
   return { ownerFile, owner };
 }
+
+const legacyChannels = [
+  ['DeepSeek chat wire', 'deepseek', { wireOverride: 'openai-chat' }, { wireOverride: undefined }],
+  ['DeepSeek responses wire', 'deepseek', { wireOverride: 'openai-responses' }, { wireOverride: undefined }],
+  ['OAuth client fields', 'openai', { oauthClientId: 'old', oauthClientSecret: 'old', oauthClientSecretConfigured: true },
+    { oauthClientId: undefined, oauthClientSecret: undefined, oauthClientSecretConfigured: undefined }],
+  ['invalid custom headers', 'openai', { customHeaders: { 'content-type': 'application/json' } },
+    { customHeaders: { 'content-type': 'application/json' }, customHeadersInvalid: true }],
+  ['subscription channel model metadata', 'openai', { cacheWritePrice: 2, reasoningEffortLevels: ['low', 'medium'] },
+    { cacheWritePrice: undefined, reasoningEffortLevels: undefined }, 'oauth_chatgpt'],
+];
+
+function writeLegacyChannelFixture(configFile, [name, channelId, fields, , authMethod = 'api_key']) {
+  const store = createLlmConfigStore({ configFile });
+  const first = store.addProvider({ channelId, authMethod, name, model: authMethod === 'oauth_chatgpt' ? 'gpt-5.3-codex-spark' : 'first' });
+  if (authMethod === 'api_key') store.addModel(first.groupId, { model: 'second' });
+  // Keep an unrelated valid override and unknown channel properties in the same file.
+  const other = store.addProvider({ channelId: 'openai-compatible', baseUrl: 'https://fixture.invalid/v1', wireOverride: 'openai-responses', model: 'other' });
+  const doc = readModelConfigFile(configFile).value;
+  Object.assign(doc.channels.find(row => row.id === first.groupId), { future: { keep: true }, ...fields });
+  writeFileSync(configFile, JSON.stringify(doc));
+  return { store, first, other };
+}
+
+for (const fixture of legacyChannels) {
+  test(`${fixture[0]} migrates once and later reads perform no writes or lock acquisition`, t => withStore(({ configFile }) => {
+    const { store, first, other } = writeLegacyChannelFixture(configFile, fixture);
+    const mkdir = mkdirSync;
+    const rename = renameSync;
+    let acquisitions = 0;
+    let replacements = 0;
+    const mkdirSpy = t.mock.method(fs, 'mkdirSync', (target, ...options) => {
+      // The lock path resolves directory aliases (e.g. /var → /private/var).
+      if (path.basename(target) === 'llm-providers.json.lock') acquisitions++;
+      return mkdir(target, ...options);
+    });
+    const renameSpy = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === configFile) replacements++;
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const items = store.listProviders();
+      assert.ok(items.some(row => row.id === first.id));
+      if (fixture[0] === 'invalid custom headers') {
+        assert.equal(items.find(row => row.id === first.id).customHeadersInvalid, true);
+      }
+      const saved = readModelConfigFile(configFile);
+      const inode = statSync(configFile, { bigint: true }).ino;
+      const savedChannel = saved.value.channels.find(row => row.id === first.groupId);
+      assert.deepEqual(savedChannel.future, { keep: true });
+      for (const [field, value] of Object.entries(fixture[3])) {
+        assert.deepEqual(savedChannel[field], value, field);
+      }
+      assert.equal(saved.value.channels.find(row => row.id === other.groupId).wireOverride, 'openai-responses');
+      assert.equal(acquisitions, 1);
+      assert.equal(replacements, 1);
+      for (let i = 0; i < 3; i++) {
+        assert.deepEqual(store.listProviders().map(row => row.model), items.map(row => row.model));
+        assert.deepEqual(readModelConfigFile(configFile), saved);
+        assert.equal(statSync(configFile, { bigint: true }).ino, inode);
+      }
+      assert.equal(acquisitions, 1);
+      assert.equal(replacements, 1);
+    } finally {
+      mkdirSpy.mock.restore();
+      renameSpy.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }));
+}
+
+test('an obsolete DeepSeek model override cannot erase the valid override on its channel', () => withStore(({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const first = store.addProvider({ channelId: 'deepseek', model: 'first', wireOverride: 'anthropic-messages' });
+  const last = store.addModel(first.groupId, { model: 'last' });
+  const doc = readModelConfigFile(configFile).value;
+  doc.models.find(row => row.id === last.id).wireOverride = 'openai-responses';
+  writeFileSync(configFile, JSON.stringify(doc));
+  assert.equal(store.listProviders().length, 2);
+  const saved = readModelConfigFile(configFile);
+  assert.equal(saved.value.channels[0].wireOverride, 'anthropic-messages');
+  assert.equal(saved.value.models.find(row => row.id === last.id).wireOverride, undefined);
+  assert.ok(store.listProviders().every(model => model.resolvedWire === 'anthropic-messages'));
+  assert.deepEqual(readModelConfigFile(configFile), saved);
+}));
+
+test('several stores normalize a busy v2 snapshot without waiting or touching credentials', t => withStore(async ({ configFile }) => {
+  const { first } = writeLegacyChannelFixture(configFile, legacyChannels[0]);
+  const { ownerFile, owner } = holdFixtureLock(configFile);
+  const before = readModelConfigFile(configFile);
+  const waits = t.mock.method(Atomics, 'wait', () => assert.fail('a busy model lookup must not wait'));
+  t.mock.method(console, 'warn', () => {});
+  const results = await Promise.all(Array.from({ length: 4 }, async () => (
+    createLlmConfigStore({ configFile }).listProviders()
+  )));
+  assert.equal(waits.mock.callCount(), 0);
+  for (const items of results) {
+    const model = items.find(row => row.id === first.id);
+    assert.equal(model.model, 'first');
+    assert.equal(model.resolvedWire, 'anthropic-messages');
+  }
+  assert.deepEqual(readModelConfigFile(configFile), before);
+  assert.equal(readFileSync(ownerFile, 'utf8'), owner);
+}));
+
+test('llm:models:list serves only saved models from the selected channel during contention', t => withStore(async ({ configFile }) => {
+  const { store, first } = writeLegacyChannelFixture(configFile, legacyChannels[0]);
+  const { ownerFile, owner } = holdFixtureLock(configFile);
+  const before = readModelConfigFile(configFile);
+  t.mock.method(console, 'warn', () => {});
+  const unused = () => assert.fail('unexpected provider port');
+  const providers = createProviderAccessApplicationService({
+    fetchQuota: unused, listProviders: store.listProviders, addProvider: unused, updateProvider: unused,
+    removeProvider: unused, getCredential: id => store.getCredential(id, { timeoutMs: 0 }),
+    setOAuthTokens: unused, refreshOAuthTokens: unused,
+    getApiKeyRequestConfig: id => store.getApiKeyRequestConfig(id, { timeoutMs: 0 }),
+    fetchWithRecovery: unused, openExternal: unused, writeClipboard: unused, sendOAuthEvent: unused,
+    recordBaseline: unused, operations: { listModelCatalogForChannel: unused },
+  });
+  const handlers = new Map();
+  createProviderAccessIpcRegistrations({ providers })[0].register({ handle: (name, handler) => handlers.set(name, handler) });
+  assert.deepEqual(await handlers.get('llm:models:list')({}, { id: first.id }), {
+    success: true, source: 'local', models: [{ id: 'first', label: 'first' }, { id: 'second', label: 'second' }],
+  });
+  assert.deepEqual(readModelConfigFile(configFile), before);
+  assert.equal(readFileSync(ownerFile, 'utf8'), owner);
+}));
+
+test('Desktop model watcher broadcasts each migration and later edit exactly once', async t => {
+  for (const fixture of [legacyChannels[0], legacyChannels[2], legacyChannels[3]]) {
+    await t.test(fixture[0], () => withStore(async ({ dir, configFile }) => {
+      const { store, other } = writeLegacyChannelFixture(configFile, fixture);
+      mkdirSync(path.join(dir, 'projects'));
+      const registry = createProjectRegistry({ filePath: path.join(dir, 'projects', 'registry.json') });
+      const { workspaceId } = registry.ensureForPath(dir);
+      const reply = { ok: true, item: { workspaceId, profile: {} }, pathExists: true };
+      const handlers = new Map();
+      let dispose;
+      let pending;
+      let notifications = 0;
+      let reloads = 0;
+      let latest;
+      const readDetail = () => handlers.get('project-agent:get')({}, { workspaceId });
+      const registrations = registerDesktopProjectAgent({
+        dataHome: dir,
+        enabled: () => true,
+        getSettings: () => ({}),
+        holdsLease: () => false,
+        conversationStore: createConversationStore({ storeDir: path.join(dir, 'conversations') }),
+        goalPlanStore: createGoalPlanStore({ storeDir: path.join(dir, 'goal-plans') }),
+        classicCoreBridge: {
+          isAvailable: () => true,
+          isProjectBotHostActive: () => true,
+          projectBotGet: async () => reply,
+          readProjectBotAgentStatus: () => null,
+        },
+        listModels: store.listProviders,
+        broadcast(channel, event) {
+          if (channel !== 'project-agent:changed' || !event.memoryPolicyChanged || !event.workspaceIds.includes(workspaceId)) return;
+          notifications++;
+          clearTimeout(pending);
+          pending = setTimeout(() => { reloads++; latest = readDetail(); }, 80);
+        },
+        onReady: host => { dispose = host.dispose; },
+      });
+      for (const registration of registrations) registration.register({ handle: (name, handler) => handlers.set(name, handler) });
+      async function expectRefresh(count) {
+        for (let i = 0; i < 100 && reloads < count; i++) await delay(20);
+        assert.equal(reloads, count);
+        const detail = await latest;
+        await delay(250);
+        assert.equal(notifications, count);
+        assert.equal(reloads, count);
+        return detail;
+      }
+      try {
+        const old = readModelConfigFile(configFile);
+        assert.equal((await readDetail()).ok, true);
+        const migrated = readModelConfigFile(configFile);
+        assert.notEqual(migrated.revision, old.revision);
+        assert.equal((await expectRefresh(1)).ok, true);
+        assert.equal(readModelConfigFile(configFile).revision, migrated.revision);
+
+        store.updateProvider(other.id, { model: 'updated-other' });
+        const detail = await expectRefresh(2);
+        assert.ok(detail.modelOptions.some(model => model.model === 'updated-other'));
+      } finally {
+        clearTimeout(pending);
+        await latest;
+        dispose();
+      }
+    }));
+  }
+});
 
 test('bootstrap model lists read a v2 snapshot while a live owner blocks writes', () => withStore(({ configFile }) => {
   const store = createLlmConfigStore({ configFile });

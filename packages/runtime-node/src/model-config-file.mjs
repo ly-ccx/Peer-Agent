@@ -374,9 +374,13 @@ export function withModelConfigLock(file, action, options) {
 export function replaceModelConfigFile(file, expected, value) {
   return withModelConfigLock(file, () => {
     validate(value);
-    const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+    const content = `${JSON.stringify(value, null, 2)}\n`;
+    const bytes = Buffer.from(content);
     if (bytes.length > MAX_BYTES) fail('model_config_limit');
-    if (readModelConfigFile(file).revision !== expected) fail('model_config_changed');
+    const current = readModelConfigFile(file);
+    if (current.revision !== expected) fail('model_config_changed');
+    // Identical UTF-8 bytes leave the revision and file-watch identity intact.
+    if (current.content === content) return current;
     const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
     const canonical = canonicalFile(file);
     const owner = owners.get(canonical);

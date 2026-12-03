@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { _electron } from 'playwright-core';
+import { build } from 'vite';
+
+const desktop = fileURLToPath(new URL('../../../', import.meta.url));
+const require = createRequire(import.meta.url);
+const bridge = `
+  const listeners = new Set();
+  const pending = [];
+  let reads = 0;
+  window.peerAgent = {
+    projectMemoryList({ workspaceId }) {
+      if (workspaceId !== 'fixture-bot') throw Error('unexpected memory scope');
+      reads++;
+      return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    },
+    onProjectAgentChanged(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  window.memoryFixture = {
+    state: () => ({ reads, listeners: listeners.size }),
+    emit: () => listeners.forEach(listener => listener({ workspaceIds: ['fixture-bot'] })),
+    complete(kind, text) {
+      const request = pending.shift();
+      if (!request) throw Error('missing memory request');
+      if (kind === 'error') return request.reject(Error('fixture read failed'));
+      request.resolve({ ok: true, items: [{ id: 'brief', kind: 'responsibility', text }], policy: {
+        useMemory: kind !== 'disabled', rootStatus: { readOnly: kind === 'readOnly' }, reasonCodes: [],
+        globalEnabled: kind !== 'disabled', projectEnabled: true, policyEpoch: 1,
+      } });
+    },
+  };
+`;
+const renderer = `
+  import React, { useRef, useState } from 'react';
+  import { createRoot } from 'react-dom/client';
+  import { createI18n } from '@peer-agent/i18n';
+  import { BotProfileDrawer } from './renderer/src/project-agent/drawer/BotProfileDrawer.tsx';
+  import './renderer/src/styles.css';
+
+  const i18n = createI18n('en');
+  const workspaceId = 'fixture-bot';
+  const noop = () => {};
+  function Fixture() {
+    const [memory, setMemory] = useState({ tab: 'overview', open: true, sessionId: null });
+    const triggerRef = useRef(null);
+    return React.createElement(BotProfileDrawer, { workspaceId, i18n, isZh: false,
+      profile: { workspaceId, displayName: 'Fixture Bot', avatar: { kind: 'generated', color: '#6474e5' } }, memory, onMemory: setMemory,
+      modelControls: { views: {}, models: [] }, capabilities: { mountedSkillCount: 0, mountedMcpCount: 0 },
+      sessions: [], sessionsAvailable: true, onRefreshSessions: async () => {}, triggerRef,
+      onRestoreInspect: noop, onCloseInspect: noop, onProfile: noop, onDeleted: noop,
+      taskContext: null, onTaskConversation: noop, locateSessionId: null });
+  }
+  createRoot(document.getElementById('root')).render(React.createElement(Fixture));
+`;
+
+test('the selected Bot drawer tab owns its memory reads and displays only confirmed data', { timeout: 60_000 }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'peer-memory-tab-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const entry = '\0peer-memory-tab-fixture.tsx';
+  await build({ root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error',
+    plugins: [{ name: 'peer-memory-tab-fixture', enforce: 'pre',
+      resolveId(id, importer) {
+        if (id === entry) return entry;
+        if (importer === entry && id.startsWith('./')) return path.resolve(desktop, id);
+      },
+      load(id) { if (id === entry) return renderer; },
+    }],
+    build: { outDir: root, emptyOutDir: true, cssCodeSplit: false, rollupOptions: { input: entry,
+      output: { entryFileNames: 'fixture.js', assetFileNames: '[name][extname]', format: 'iife', inlineDynamicImports: true } } },
+  });
+  const html = path.join(root, 'index.html');
+  writeFileSync(html, `<!doctype html><html><meta charset="utf-8"><link rel="stylesheet" href="./style.css"><div id="root"></div><script>${bridge}</script><script src="./fixture.js"></script></html>`);
+  const main = path.join(root, 'main.cjs');
+  writeFileSync(main, `const {app,BrowserWindow}=require('electron');
+    app.setPath('userData', ${JSON.stringify(path.join(root, 'user-data'))});
+    app.whenReady().then(() => new BrowserWindow({ width: 920, height: 780, show: process.platform === 'linux',
+      webPreferences: { backgroundThrottling: false } }).loadURL('about:blank'));`);
+  const app = await _electron.launch({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [main] });
+  try {
+    const page = await app.firstWindow();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route(/^https?:/, route => route.abort());
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(pathToFileURL(html).href);
+    const complete = (kind, text = 'Saved responsibility') => page.evaluate(([status, value]) => window.memoryFixture.complete(status, value), [kind, text]);
+    const emit = () => page.evaluate(() => window.memoryFixture.emit());
+    const saved = page.getByText('Saved responsibility', { exact: true });
+    const empty = page.locator('.bot-memory-filter-empty');
+    const memoryList = page.locator('.bot-memory-list');
+    async function expectReadCount(reads) {
+      await page.waitForFunction(expected => window.memoryFixture?.state().reads >= expected, reads, { timeout: 5000 })
+        .catch(error => { throw new Error(`Expected ${reads} memory reads. Renderer errors: ${errors.join('\n')}`, { cause: error }); });
+      assert.deepEqual(await page.evaluate(() => window.memoryFixture.state()), { reads, listeners: 1 });
+    }
+
+    await expectReadCount(1);
+    await complete('ok');
+    await saved.waitFor();
+    await page.getByRole('tab', { name: 'Memory', exact: true }).click();
+    await expectReadCount(2);
+    await complete('ok');
+    await saved.waitFor();
+    await emit();
+    await expectReadCount(3);
+    assert.equal(await saved.isVisible(), true, 'the previous list remains visible while revalidating');
+    await complete('ok');
+
+    await page.getByRole('button', { name: 'Status', exact: true }).click();
+    await page.getByRole('option', { name: 'Revoked', exact: true }).click();
+    await empty.waitFor();
+    await emit();
+    await expectReadCount(4);
+    assert.equal(await empty.isVisible(), true, 'zero matching rows remains visible while revalidating');
+    await complete('disabled', 'Policy-protected content');
+    await memoryList.waitFor({ state: 'detached' });
+    assert.equal(await empty.count(), 0);
+    assert.equal(await page.getByText('Policy-protected content', { exact: true }).count(), 0);
+
+    await emit();
+    await expectReadCount(5);
+    await complete('ok');
+    await empty.waitFor();
+    await emit();
+    await expectReadCount(6);
+    await complete('error');
+    await memoryList.waitFor({ state: 'detached' });
+    await page.locator('.ui-form-feedback[role="alert"]').waitFor();
+    await emit();
+    await expectReadCount(7);
+    assert.equal(await memoryList.count(), 0, 'failed data must stay hidden while retrying');
+    await complete('readOnly', 'Read-only content');
+    assert.equal(await page.getByText('Read-only content', { exact: true }).count(), 0);
+
+    await page.getByRole('tab', { name: 'Overview', exact: true }).click();
+    await expectReadCount(8);
+    assert.equal(await saved.count(), 0);
+    await complete('ok', 'Fresh responsibility');
+    await page.getByText('Fresh responsibility', { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally {
+    await app.close();
+  }
+});

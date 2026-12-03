@@ -16,6 +16,7 @@ import { watchVisualMotion } from '../../app/state/visualMotion';
 import { botSwitchViewCache } from '../state/botSwitchViewCache';
 import { readBotDetails } from '../state/botDetails';
 import { clientApi } from '../../clientApi';
+import { useResourceRead } from '../../ui/resources/useResourceState';
 import { EvidenceView } from './EvidenceView';
 import { PeerIcon } from '../../ui/icons';
 import {
@@ -24,7 +25,6 @@ import {
   readMemoryItems,
   resizeDrawer,
   type DrawerMemory,
-  type DrawerMemoryItem,
   type DrawerSession,
   type DrawerTab,
 } from '../state/drawerState';
@@ -130,7 +130,6 @@ export function BotProfileDrawer({
   const [pathExists, setPathExists] = useState(modelControls.pathExists);
   const [rebinding, setRebinding] = useState(false);
   const [rebindFeedback, setRebindFeedback] = useState<{ readonly kind: 'error' | 'success'; readonly message: string } | null>(null);
-  const [memories, setMemories] = useState<readonly DrawerMemoryItem[]>([]);
   const modelRoute = modelControls.views.project_agent?.resolution;
   const modelLabel = modelRoute?.ok
     ? modelControls.models.find(model => model.id === modelRoute.selection.modelProviderId)?.label || modelRoute.selection.modelId : '';
@@ -252,20 +251,20 @@ export function BotProfileDrawer({
     setPathExists(modelControls.pathExists);
   }, [modelControls.path, modelControls.pathExists]);
 
+  const overviewVisible = visible && !inspect && memory.tab === 'overview';
+  const brief = useResourceRead(overviewVisible ? workspaceId : null, async () => {
+    let result;
+    try { result = await clientApi.projectMemoryList({ workspaceId }); }
+    catch { return ''; }
+    if (!result?.ok || result.policy?.useMemory !== true || result.policy.rootStatus.readOnly) return '';
+    return readMemoryItems(result.items).find(item => item.kind === 'responsibility')?.text ?? '';
+  }, overviewVisible);
   useEffect(() => {
-    if (!memory.open) return;
-    let cancelled = false;
-    const refreshMemories = () => {
-      void clientApi.projectMemoryList({ workspaceId }).then(result => {
-        if (!cancelled) setMemories(readMemoryItems(result?.items));
-      }).catch(() => {});
-    };
-    refreshMemories();
-    const off = clientApi.onProjectAgentChanged(event => {
-      if (event.workspaceIds?.includes(workspaceId)) refreshMemories();
+    if (!overviewVisible) return;
+    return clientApi.onProjectAgentChanged(event => {
+      if (event.workspaceIds?.includes(workspaceId)) void brief.reload();
     });
-    return () => { cancelled = true; off?.(); };
-  }, [memory.open, workspaceId]);
+  }, [overviewVisible, workspaceId, brief.reload]);
 
   const handleRebindFolder = async () => {
     if (rebinding) return;
@@ -383,7 +382,7 @@ export function BotProfileDrawer({
             }
             onMemory({ open: true, tab: 'tasks', sessionId: null });
           }}
-          brief={memories.find(item => item.kind === 'responsibility' && item.status === 'active')?.text ?? ''}
+          brief={brief.value ?? ''}
           running={groupDrawerSessions(sessions).running}
           modelLabel={modelLabel}
           mountedSkillCount={capabilities.mountedSkillCount}
@@ -480,8 +479,8 @@ export function BotProfileDrawer({
           onOpenGlobalPlugins={onOpenCapabilities}
         />
       ) : null}
-      {memory.tab === 'memory' ? (
-        <MemoryTab workspaceId={workspaceId} global={isGlobalBotProfile(profile)} i18n={i18n} onItems={setMemories} />
+      {memory.tab === 'memory' && visible ? (
+        <MemoryTab workspaceId={workspaceId} global={isGlobalBotProfile(profile)} i18n={i18n} />
       ) : null}
       {memory.tab === 'settings' ? (
         <BotSettingsTab

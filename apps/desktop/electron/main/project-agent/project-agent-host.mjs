@@ -215,6 +215,7 @@ export function registerDesktopProjectAgent({
   // Decisions and revisions still come from Native Core after invalidation.
   const modelFile = path.join(dataHome, 'llm-providers.json');
   const settingsFile = path.join(dataHome, 'settings.json');
+  let observedModelRevision = readFileRevision(modelFile);
   const modelDirectory = createBotModelDirectory({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
@@ -234,6 +235,11 @@ export function registerDesktopProjectAgent({
     try {
       const watcher = watch(directory, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
+        if (directory === dataHome && filename === 'llm-providers.json') {
+          const revision = readFileRevision(modelFile);
+          if (revision !== undefined && revision === observedModelRevision) return;
+          observedModelRevision = revision;
+        }
         if (directory === dataHome) modelDirectory.invalidate();
         if (directory === dataHome && filename === 'settings.json') {
           void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});

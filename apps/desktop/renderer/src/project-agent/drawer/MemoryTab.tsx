@@ -10,11 +10,7 @@ import { ResourceEditor } from '../../ui/resources/ResourceEditor';
 import { useResourceActions, useResourceRead } from '../../ui/resources/useResourceState';
 import { PeerIcon } from '../../ui/icons';
 import { memoryPage } from '../state/memoryPage';
-import {
-  readMemoryItems,
-  readMemoryRecords,
-  type DrawerMemoryItem,
-} from '../state/drawerState';
+import { readMemoryRecords } from '../state/drawerState';
 
 const KINDS = [
   { value: '', key: 'projectAgent.drawer.memory.filter.all' },
@@ -70,18 +66,20 @@ function memoryLabel(i18n: I18nRuntime, value: string, options: readonly { value
 
 export function MemoryTab(props: MemoryTabProps) { return <MemoryScope key={props.workspaceId} {...props} />; }
 interface MemoryTabProps {
-  readonly workspaceId: string; readonly global?: boolean; readonly i18n: I18nRuntime; readonly onItems?: (items: readonly DrawerMemoryItem[]) => void;
+  readonly workspaceId: string; readonly global?: boolean; readonly i18n: I18nRuntime;
 }
 
 function MemoryScope({
   workspaceId,
   global = false,
   i18n,
-  onItems,
 }: MemoryTabProps) {
   const resource = useResourceRead(workspaceId, async () => {
-    const result = await clientApi.projectMemoryList({ workspaceId });
-    if (!result.ok || !result.items || !result.policy) throw Error(result.code || 'READ_FAILED');
+    let result;
+    try { result = await clientApi.projectMemoryList({ workspaceId }); }
+    catch { return null; }
+    // A confirmed failure supersedes the previous list, including during retry.
+    if (!result?.ok || !result.items || !result.policy) return null;
     return { items: readMemoryRecords(result.items), policy: result.policy };
   });
   useEffect(() => clientApi.onProjectAgentChanged(event => {
@@ -91,16 +89,13 @@ function MemoryScope({
   const [receipt, setReceipt] = useState<ProjectMemorySetSwitchesResult | null>(null);
   const [controlsOpen, setControlsOpen] = useState<boolean>();
   const policy = resource.value?.policy;
-  const canUse = !resource.error && policy?.useMemory === true && !policy.rootStatus.readOnly;
+  const readFailed = resource.error || (resource.loaded && !resource.value);
+  const canUse = !readFailed && policy?.useMemory === true && !policy.rootStatus.readOnly;
   const items = canUse ? resource.value?.items ?? [] : [];
-  const notify = useRef(onItems); notify.current = onItems;
-  useEffect(() => {
-    if (resource.loaded) notify.current?.(readMemoryItems(canUse ? resource.value?.items : []));
-  }, [resource.loaded, resource.value, canUse]);
   const [exported, setExported] = useState<string | null>(null);
   const memoryRoot = useRef<HTMLDivElement | null>(null);
   const editorTrigger = useRef<HTMLButtonElement | null>(null);
-  const locked = !resource.loaded || resource.error;
+  const locked = !resource.loaded || readFailed;
   const [kind, setKind] = useState('');
   const [trust, setTrust] = useState('');
   const [status, setStatus] = useState('');
@@ -161,7 +156,7 @@ function MemoryScope({
 
   return (
     <div ref={memoryRoot} tabIndex={-1} className="bot-drawer-tab bot-memory-tab">
-      <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={resource.error} onReload={reload} />
+      <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={readFailed} onReload={reload} />
       {global ? <section className="bot-memory-section">
         <h2>{i18n.t('globalBot.memory.title')}</h2>
         <p className="bot-drawer-note">{i18n.t('globalBot.memory.scope')}</p>
@@ -171,7 +166,7 @@ function MemoryScope({
       {canUse ? <section className="bot-memory-section">
         <h2>{i18n.t('projectAgent.drawer.memory.saved')}</h2>
         {!global ? <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p> : null}
-        {resource.loaded && !resource.error && items.length === 0 ? (
+        {resource.loaded && items.length === 0 ? (
           <div className="bot-memory-empty" role="status">
             <svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
               <path d="M8 10c4-2 8-2 12 0 4-2 8-2 12 0v20c-4-2-8-2-12 0-4-2-8-2-12 0V10Z" />
@@ -214,7 +209,7 @@ function MemoryScope({
                 />
               </div>
             </div>
-            {visible.length === 0 && !resource.error && !resource.loading ? <p className="bot-memory-filter-empty">{i18n.t('projectAgent.drawer.memory.filterEmpty')}</p> : null}
+            {visible.length === 0 ? <p className="bot-memory-filter-empty">{i18n.t('projectAgent.drawer.memory.filterEmpty')}</p> : null}
             <ul className="bot-memory-list">
               {visible.map((item) => (
                 <li key={item.id}>
@@ -323,7 +318,7 @@ function MemoryScope({
         }}>
         <summary id="bot-memory-policy-title"><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
         <section className="bot-memory-policy" aria-labelledby="bot-memory-policy-title">
-          {policy && !resource.error ? <>
+          {policy && !readFailed ? <>
             <div className="bot-memory-settings-card" aria-busy={policyBusy}>
               {POLICY_CONTROLS.map(control => {
                 const botSwitch = global && control.key === 'projectEnabled';
