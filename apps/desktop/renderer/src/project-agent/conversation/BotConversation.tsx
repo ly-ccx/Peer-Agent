@@ -1,8 +1,10 @@
 import { GlobalBotModelConnection } from './GlobalBotModelConnection';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue } from '@peer-agent/protocol';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { clientApi } from '../../clientApi';
+import { PeerIcon } from '../../ui/icons/PeerIcon';
 import type { BotInspect } from '../drawer/agentProcess';
 import type { BotAvatarMood } from '../state/botAvatarState';
 import { relatedReplyDetailIds, replyRowContains, replyRowMood, replyRowRunning, type BotReplyRow } from '../state/botReplyContinuity';
@@ -59,6 +61,7 @@ export function BotConversation({
   replyDetailsId = null,
   replyDetailsTarget = null,
   workPanelTarget = null,
+  newConversationTarget = null,
   taskWorkspace,
   matterPane,
   selectedMatterId,
@@ -96,6 +99,7 @@ export function BotConversation({
   readonly replyDetailsId?: string | null;
   readonly replyDetailsTarget?: HTMLElement | null;
   readonly workPanelTarget?: HTMLElement | null;
+  readonly newConversationTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
   readonly matterPane?: ReactNode;
   readonly selectedMatterId: string | null;
@@ -175,6 +179,32 @@ export function BotConversation({
   const obligations = useObligationGrants(workspaceId, profile.agentConversationId, onRefreshWork);
   const thread = useRef<HTMLDivElement>(null);
   const directCards = useDirectToolApprovalCards(workspaceId, global && viewing ? profile.agentConversationId ?? null : null);
+  const [startingConversation, setStartingConversation] = useState(false);
+  const [newConversationError, setNewConversationError] = useState<'busy' | 'failed' | null>(null);
+  const latestPublic = conversation.messages.filter(message => message.kind !== 'agent_turn').at(-1);
+  const canStartConversation = conversation.status === 'ready' && !startingConversation
+    && !conversation.generating && !conversation.stopping
+    && !conversation.inputDelivery.pendingInputs?.length
+    && !directCards.some(card => card.resolvedState !== 'resolved')
+    && Boolean(latestPublic && latestPublic.kind !== BOT_CONTEXT_BOUNDARY_KIND);
+  const startConversation = async () => {
+    setStartingConversation(true);
+    setNewConversationError(null);
+    try {
+      const result = await clientApi.projectAgentNewConversation({ workspaceId });
+      if (!result.ok) {
+        setNewConversationError(result.code === 'BOT_TURN_IN_FLIGHT' ? 'busy' : 'failed');
+        return;
+      }
+      if (conversation.detached) conversation.resumeLatest();
+      else if (result.boundaryId) void conversation.reload();
+      thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus({ preventScroll: true });
+    } catch {
+      setNewConversationError('failed');
+    } finally {
+      setStartingConversation(false);
+    }
+  };
   const creationCards = directCards.filter(card => card.refs?.capabilityId === PROJECT_CREATION_CAPABILITY);
   const visibleTurns = new Set(conversation.viewRows.flatMap(row => row.type === 'reply'
     ? [row.activity?.turnId, ...row.messages.map(message => message.turnId)] : []));
@@ -203,6 +233,12 @@ export function BotConversation({
     <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace || matterPane)} style={{
       '--bot-message-accent': avatar.kind === 'generated' ? resolveCatTheme(avatar.color).accent : generateAvatar(workspaceId).color,
     } as CSSProperties}>
+      {global && viewing && !taskWorkspace && !matterPane && newConversationTarget ? createPortal(
+      <button type="button" className="bot-profile is-icon"
+        title={i18n.t('globalBot.conversation.new')} aria-label={i18n.t('globalBot.conversation.new')}
+        disabled={!canStartConversation} onClick={() => void startConversation()}>
+        <PeerIcon name="plus" size={16} strokeWidth={1.75} />
+      </button>, newConversationTarget) : null}
       {replyDetailsId && replyDetailsTarget ? createPortal(<BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
         fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
         workspaceId={workspaceId} botName={label} workIndex={workIndex} i18n={i18n}
@@ -292,6 +328,7 @@ export function BotConversation({
           }}
         />
       )}
+      {newConversationError ? <p className="bot-thread-error" role="status">{i18n.t(newConversationError === 'busy' ? 'globalBot.conversation.busy' : 'globalBot.conversation.failed')}</p> : null}
       {conversation.stopError ? <p className="bot-thread-error" role="alert">{i18n.t('projectAgent.chat.stopFailed')}</p> : null}
       <ObligationGrantList grants={obligations.grants} error={obligations.error} writer={obligations.writer} submittingId={obligations.submittingId}
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />

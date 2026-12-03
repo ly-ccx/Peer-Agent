@@ -109,11 +109,11 @@ impl BotShellState<'_> {
         }
     }
 
-    fn handle_frost_command(&mut self, command: &str) -> Option<ShellOutcome> {
+    async fn handle_frost_command(&mut self, command: &str) -> Option<ShellOutcome> {
         // Menu actions and Ctrl+T leave the current input untouched.
         let draft = std::mem::take(&mut self.composer);
         let persisted = std::mem::take(&mut self.has_persisted_draft);
-        let outcome = self.handle_submit(command);
+        let outcome = self.handle_submit(command).await;
         self.composer = draft;
         self.has_persisted_draft = persisted;
         outcome
@@ -158,11 +158,14 @@ impl BotShellState<'_> {
                     .draft()
                     .is_empty())
         {
-            self.matter_panel.command_picker(&self.project_open_actions);
+            self.matter_panel.command_picker(
+                &self.project_open_actions,
+                self.active_is_global && self.matter_panel.is_chat(),
+            );
             return (true, None);
         }
         if ctrl && key.code == KeyCode::Char('t') && workspace.is_some() {
-            let outcome = self.handle_frost_command("/takeover");
+            let outcome = self.handle_frost_command("/takeover").await;
             return (true, outcome);
         }
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'd')) {
@@ -288,6 +291,7 @@ impl BotShellState<'_> {
                     );
                 }
             }
+            FrostEvent::Command("/new") => self.start_new_conversation().await,
             FrostEvent::Command("/global-settings") => self.matter_panel.global_settings(),
             FrostEvent::Command("/bind") => {
                 self.screen = BotScreen::BindWorkspace {
@@ -298,7 +302,9 @@ impl BotShellState<'_> {
             FrostEvent::Command("/export") if !self.matter_panel.is_chat() => {
                 self.export_matter(workspace)
             }
-            FrostEvent::Command(command) => return (true, self.handle_frost_command(command)),
+            FrostEvent::Command(command) => {
+                return (true, self.handle_frost_command(command).await);
+            }
         }
         (true, None)
     }

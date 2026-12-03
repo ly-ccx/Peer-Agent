@@ -1302,6 +1302,7 @@ fn render_conversation_body(
     wordmark_elapsed_ms: Option<u64>,
     frost: Option<&FrostView<'_>>,
     animation_frame: usize,
+    ascii: bool,
     out_links: &mut Vec<ScreenHyperlink>,
 ) {
     let width = usize::from(area.width).max(1);
@@ -1514,6 +1515,22 @@ fn render_conversation_body(
 
     let mut process_focus_row = None;
     for (msg_idx, msg) in messages.iter().enumerate() {
+        if msg.kind == peer_protocol::CONTEXT_BOUNDARY_KIND {
+            let label = if zh { "新对话" } else { "New conversation" };
+            let glyph = if ascii { "-" } else { SEPARATOR };
+            let rule = width.saturating_sub(label.width() + 2).min(24) / 2;
+            let text = if rule > 0 {
+                let rule = glyph.repeat(rule);
+                format!("{rule} {label} {rule}")
+            } else {
+                clip_bot_line(label, width)
+            };
+            all_lines.push((
+                Line::styled(text, bg.fg(palette.text_soft)).centered(),
+                Vec::new(),
+            ));
+            continue;
+        }
         if let Some(frost) = frost {
             if let Some((_, delivery)) = frost.deliveries.iter().find(|(id, _)| id == &msg.id) {
                 all_lines.extend(
@@ -2643,6 +2660,7 @@ pub fn render_bot_shell_with_links(
                     view.wordmark_elapsed_ms,
                     frost,
                     view.animation_frame,
+                    view.ascii,
                     out_links,
                 );
             }

@@ -22,7 +22,15 @@ use std::{
 };
 
 const PREVIEW_MAX: usize = 80;
-const VISIBLE_KINDS: [&str; 4] = ["user_input", "agent_reply", "system_card", "agent_activity"];
+use peer_protocol::CONTEXT_BOUNDARY_KIND;
+
+const VISIBLE_KINDS: [&str; 5] = [
+    "user_input",
+    "agent_reply",
+    "system_card",
+    "agent_activity",
+    CONTEXT_BOUNDARY_KIND,
+];
 const RUNNING_STATUSES: [&str; 3] = ["starting", "running", "verifying"];
 const TERMINAL_SESSION_STATUSES: [&str; 4] = ["accepted", "cancelled", "failed", "superseded"];
 
@@ -875,7 +883,10 @@ fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
     messages
         .iter()
         .rev()
-        .find(|m| is_visible_bot_message(m) && message_kind(m) != "agent_activity")
+        .find(|m| {
+            is_visible_bot_message(m)
+                && !matches!(message_kind(m), "agent_activity" | CONTEXT_BOUNDARY_KIND)
+        })
         .map(project_bot_list_message)
 }
 

@@ -77,7 +77,9 @@ pub mod interactive_result;
 mod permission_digest;
 mod store;
 mod transcript;
-pub use transcript::{TranscriptCursor, TranscriptPage, TranscriptRange, TranscriptRow};
+pub use transcript::{
+    CONTEXT_BOUNDARY_KIND, TranscriptCursor, TranscriptPage, TranscriptRange, TranscriptRow,
+};
 
 pub use bounded_json::{
     DecodedJson, JsonDecodeError, JsonLimits, JsonSelection, ProjectedJson, ProjectionError,

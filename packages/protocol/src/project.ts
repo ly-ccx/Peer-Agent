@@ -200,7 +200,14 @@ export type EnsureGlobalBotResult =
   | { readonly ok: true; readonly workspaceId: string; readonly profile: BotProfile; readonly created: boolean }
   | GlobalBotRpcFailure;
 
+export const BOT_CONTEXT_BOUNDARY_KIND = 'context_boundary';
+
+export type NewBotConversationResult =
+  | { readonly ok: true; readonly created: boolean; readonly boundaryId: string | null; readonly revision: number; readonly timestamp: string | null }
+  | { readonly ok: false; readonly code: string };
+
 export interface GlobalBotRpc {
+  readonly 'project.bot.newConversation': { readonly params: { readonly workspaceId: string }; readonly result: NewBotConversationResult };
   readonly 'project.bot.ensureGlobal': { readonly params: Record<string, never>; readonly result: EnsureGlobalBotResult };
   readonly 'project.bot.globalPreferences.get': { readonly params: Record<string, never>; readonly result: GlobalBotPreferencesResult };
   readonly 'project.bot.globalPreferences.update': { readonly params: GlobalBotPreferencesUpdate; readonly result: GlobalBotPreferencesResult };

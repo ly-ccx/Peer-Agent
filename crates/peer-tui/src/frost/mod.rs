@@ -184,6 +184,7 @@ pub enum FrostOverlay<'a> {
     Commands {
         selected: usize,
         project_open_actions: &'a [(String, String)],
+        commands: &'a [(&'static str, &'static str, &'static str)],
     },
     GlobalSettings {
         selected: usize,
@@ -192,7 +193,7 @@ pub enum FrostOverlay<'a> {
     },
 }
 
-pub const FROST_COMMANDS: [(&str, &str, &str); 11] = [
+const FROST_COMMANDS: [(&str, &str, &str); 12] = [
     ("/global-settings", "全局 Bot 设置", "Global bot settings"),
     (
         "/bind",
@@ -216,7 +217,16 @@ pub const FROST_COMMANDS: [(&str, &str, &str); 11] = [
     ("/bots", "机器人列表 · Ctrl+B / F2", "Bots · Ctrl+B / F2"),
     ("/panel", "工作现场 · F4 / F6", "Work panel · F4 / F6"),
     ("/export", "导出 Markdown", "Export Markdown"),
+    ("/new", "新开对话", "New conversation"),
 ];
+
+pub fn frost_commands(global_chat: bool) -> &'static [(&'static str, &'static str, &'static str)] {
+    if global_chat {
+        &FROST_COMMANDS
+    } else {
+        &FROST_COMMANDS[..FROST_COMMANDS.len() - 1]
+    }
+}
 
 pub struct FrostView<'a> {
     pub page: FrostPage<'a>,

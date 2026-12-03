@@ -1108,8 +1108,9 @@ pub(crate) fn render_overlay(
         FrostOverlay::Bots { indices, .. } => (indices.len().min(8) as u16 + 5).max(6),
         FrostOverlay::Commands {
             project_open_actions,
+            commands,
             ..
-        } => (FROST_COMMANDS.len() + project_open_actions.len()) as u16 + 3,
+        } => (commands.len() + project_open_actions.len()) as u16 + 3,
         FrostOverlay::GlobalSettings { .. } => 9,
     }
     .min(bounds.height.saturating_sub(2));
@@ -1178,6 +1179,7 @@ pub(crate) fn render_overlay(
             FrostOverlay::Commands {
                 selected,
                 project_open_actions,
+                commands,
             } => {
                 let mut rows = vec![section(
                     if zh {
@@ -1191,7 +1193,7 @@ pub(crate) fn render_overlay(
                     project_open_actions
                         .iter()
                         .map(|(_, name)| format!("{} {name}", if zh { "打开" } else { "Open" }))
-                        .chain(FROST_COMMANDS.iter().map(|(cmd, cn, en)| {
+                        .chain(commands.iter().map(|(cmd, cn, en)| {
                             format!("{cmd:<16} {}", if zh { cn } else { en })
                         }));
                 let slots = usize::from(inner.height.saturating_sub(1));

@@ -1,5 +1,9 @@
 export const globalBotZh = {
   'globalBot.identity': '全局助手',
+  'globalBot.conversation.new': '新开对话',
+  'globalBot.conversation.boundary': '新对话',
+  'globalBot.conversation.busy': '请等当前回复或审批结束后再开新对话。',
+  'globalBot.conversation.failed': '暂时无法新开对话。',
   'globalBot.row': '{name}，全局助手',
   'globalBot.row.pinned': '{name}，全局助手，已置顶',
   'globalBot.createProject': '新建／绑定项目 Bot',
@@ -55,6 +59,10 @@ export type GlobalBotTranslationKey = keyof typeof globalBotZh;
 
 export const globalBotEn = {
   'globalBot.identity': 'Global assistant',
+  'globalBot.conversation.new': 'New conversation',
+  'globalBot.conversation.boundary': 'New conversation',
+  'globalBot.conversation.busy': 'Wait for the current reply or approval before starting a new conversation.',
+  'globalBot.conversation.failed': 'Could not start a new conversation.',
   'globalBot.row': '{name}, global assistant',
   'globalBot.row.pinned': '{name}, global assistant, pinned',
   'globalBot.createProject': 'New or bind project bot',

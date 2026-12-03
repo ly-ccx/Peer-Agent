@@ -75,6 +75,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.export_markdown" => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),
+        "project.bot.newConversation" => (Write, project_bot_live::handle_new_conversation),
         "project.bot.markRead" => (Write, project_bot::handle_bot_mark_read),
         "project.bot.submitInput" => (Write, project_bot_live::handle_submit_input),
         "project.bot.continueHistory" => (Write, project_bot_ops::handle_bot_continue_history),

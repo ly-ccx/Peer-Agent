@@ -4746,3 +4746,158 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
     second.shutdown(handle).await;
     stop.cancel();
 }
+
+#[tokio::test]
+async fn global_bot_new_conversation_fences_live_approval_and_survives_restart() {
+    const OLD: &str = "OLD_CONTEXT_SECRET_146";
+    const NEXT: &str = "NEW_CONTEXT_QUESTION_146";
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let first_request = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let provider = {
+        let first_request = first_request.clone();
+        let release_first = release_first.clone();
+        let checkout = checkout.path().canonicalize().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            assert!(request.contains(OLD));
+            first_request.notify_one();
+            release_first.notified().await;
+            write_sse_reply(
+                &mut socket,
+                &sse_tool_call_response(
+                    "old-segment-approval",
+                    "create_project_bot",
+                    &json!({"mode":"bind","folderPath":checkout,"displayName":"Fixture"})
+                        .to_string(),
+                ),
+            )
+            .await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            assert!(!request.contains(NEXT));
+            write_sse_reply(&mut socket, &sse_text_response("Original turn completed.")).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            assert!(request.contains(NEXT));
+            assert!(
+                !request.contains(OLD),
+                "prior segment entered provider request"
+            );
+            assert!(!request.contains("OLD_COMPACTION_SUMMARY_146"));
+            write_sse_reply(&mut socket, &sse_text_response("New turn completed.")).await;
+        })
+    };
+
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
+    let bot = client.call("project.bot.ensureGlobal", json!({})).await;
+    let workspace = bot["workspaceId"].as_str().unwrap();
+    let conversation = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let scope = json!({"workspaceId": workspace});
+    let empty = client
+        .call("project.bot.newConversation", scope.clone())
+        .await;
+    assert_eq!(empty["ok"], true, "{empty}");
+    assert_eq!(empty["created"], false);
+    assert!(empty["boundaryId"].is_null());
+
+    let (mut contender, contender_handle) = spawn_live_server(home.path(), None).await;
+    client
+        .call("project.bot.hostConfigure", json!({"enabled": true}))
+        .await;
+    let result = client.call("project.bot.submitInput", json!({
+        "workspaceId": workspace, "surface": "desktop", "inputId": "old-segment", "text": OLD,
+    })).await;
+    assert_eq!(result["ok"], true, "{result}");
+    tokio::time::timeout(Duration::from_secs(10), first_request.notified())
+        .await
+        .unwrap();
+    let busy = contender
+        .call("project.bot.newConversation", scope.clone())
+        .await;
+    assert_eq!(busy, json!({"ok":false,"code":"BOT_TURN_IN_FLIGHT"}));
+
+    release_first.notify_one();
+    let approval = direct_approval_card(&mut client, workspace, conversation).await;
+    let busy = client
+        .call("project.bot.newConversation", scope.clone())
+        .await;
+    assert_eq!(busy, json!({"ok":false,"code":"BOT_TURN_IN_FLIGHT"}));
+    let decision = client.call("project.bot.decideApproval", json!({
+        "workspaceId": workspace, "approvalId": approval["refs"]["approvalId"], "decision": "deny",
+    })).await;
+    assert_eq!(decision["approval"]["state"], "denied", "{decision}");
+    expect_thread_reply(&mut client, scope.clone(), "Original turn completed.").await;
+    client.shutdown(handle).await;
+
+    let store = peer_store::ConversationStore::new(home.path());
+    let at = peer_project_agent::now_iso();
+    store.append_message_idempotent(conversation, &json!({
+        "id":"old-compaction","role":"assistant","content":"OLD_COMPACTION_SUMMARY_146","createdAt":at,
+        "_compaction":{"summary":"OLD_COMPACTION_SUMMARY_146"}
+    }), &at, None).unwrap();
+    let body = home
+        .path()
+        .join("conversations")
+        .join(format!("{conversation}.jsonl"));
+    let old_bytes = fs::read(&body).unwrap();
+    let created = contender
+        .call("project.bot.newConversation", scope.clone())
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["created"], true);
+    assert!(created["boundaryId"].is_string() && created["timestamp"].is_string());
+    let again = contender
+        .call("project.bot.newConversation", scope.clone())
+        .await;
+    assert_eq!(again["created"], false);
+    assert_eq!(again["boundaryId"], created["boundaryId"]);
+    assert_eq!(again["revision"], created["revision"]);
+    assert!(fs::read(&body).unwrap().starts_with(&old_bytes));
+    contender.shutdown(contender_handle).await;
+
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    let reopened = client.call("project.bot.ensureGlobal", json!({})).await;
+    assert_eq!(reopened["workspaceId"], workspace);
+    assert_eq!(reopened["profile"]["agentConversationId"], conversation);
+    let read_scope =
+        json!({"workspaceId": workspace, "view":"interactions", "presentationOnly":true});
+    let page = client
+        .call("project.bot.readConversation", read_scope.clone())
+        .await;
+    let messages = page["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|row| row["content"] == OLD));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|row| row["kind"] == peer_protocol::CONTEXT_BOUNDARY_KIND)
+            .count(),
+        1
+    );
+    let transcript = peer_store::TranscriptReader::new(home.path())
+        .read_page(conversation, None, Default::default(), None)
+        .unwrap();
+    assert!(transcript.rows.iter().any(|row| {
+        matches!(row, peer_protocol::TranscriptRow::Message { raw, .. } if raw["id"] == created["boundaryId"])
+    }));
+
+    client
+        .call("project.bot.hostConfigure", json!({"enabled": true}))
+        .await;
+    let result = client.call("project.bot.submitInput", json!({
+        "workspaceId": workspace, "surface": "desktop", "inputId": "new-segment", "text": NEXT,
+    })).await;
+    assert_eq!(result["ok"], true, "{result}");
+    expect_thread_reply(&mut client, read_scope, "New turn completed.").await;
+    provider.await.unwrap();
+    client.shutdown(handle).await;
+}

@@ -32,8 +32,9 @@ use peer_runtime::{
     session_host::{EpisodeOutcome, PermissionInput},
 };
 use peer_store::{
-    AcquireLease, ApprovalStore, ConversationStore, HostIdentity, HostLeaseRecord, HostLeaseStore,
-    HostSurface, NewProjectConversation, PolicyStore, StoreError, read_interactive_result,
+    AcquireLease, ApprovalStore, ContextBoundaryCommit, ConversationStore, DirectoryLock,
+    HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface, NewProjectConversation,
+    PolicyStore, StoreError, read_interactive_result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +46,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
@@ -150,10 +152,12 @@ struct WakeAdmission<'a> {
 struct ConversationAdmission<'a> {
     active: &'a Mutex<HashMap<String, String>>,
     conversation: &'a str,
+    process_lock: Option<DirectoryLock>,
 }
 
 impl Drop for ConversationAdmission<'_> {
     fn drop(&mut self) {
+        drop(self.process_lock.take());
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -556,7 +560,8 @@ impl NativeProjectHost {
         &'a self,
         workspace: &str,
         conversation: &'a str,
-    ) -> Option<ConversationAdmission<'a>> {
+        global_main: bool,
+    ) -> Result<Option<ConversationAdmission<'a>>, ProjectError> {
         let mut active = self
             .active_conversations
             .lock()
@@ -564,12 +569,74 @@ impl NativeProjectHost {
         let std::collections::hash_map::Entry::Vacant(entry) =
             active.entry(conversation.to_owned())
         else {
-            return None;
+            return Ok(None);
+        };
+        // Desktop Core and Native TUI have separate in-memory admission
+        // maps. Global main-chat turns and context boundaries share this
+        // recoverable lock even when the other process owns the host lease.
+        let process_lock = if global_main {
+            if !crate::is_uuid_v4(workspace) {
+                return Err(ProjectError::code("INVALID_WORKSPACE"));
+            }
+            let path = self
+                .data_home
+                .join("conversations")
+                .join(format!("{workspace}.bot-turn"));
+            match DirectoryLock::acquire_recoverable(&path, Duration::ZERO, None) {
+                Ok(lock) => Some(lock),
+                Err(StoreError::LockBusy) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
         };
         entry.insert(workspace.to_owned());
-        Some(ConversationAdmission {
+        Ok(Some(ConversationAdmission {
             active: &self.active_conversations,
             conversation,
+            process_lock,
+        }))
+    }
+
+    pub fn new_conversation(&self, workspace: &str) -> Result<ContextBoundaryCommit, ProjectError> {
+        let profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        if !profile.is_global() {
+            return Err(ProjectError::code("GLOBAL_BOT_REQUIRED"));
+        }
+        let conversation = profile
+            .agent_conversation_id
+            .as_deref()
+            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        let admission = self
+            .admit_conversation(workspace, conversation, true)?
+            .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
+        self.inputs.with_idle_main(workspace, || {
+            if self
+                .approvals
+                .list(Some(workspace), None)?
+                .iter()
+                .any(|approval| {
+                    approval["conversationId"] == conversation
+                        && approval["state"] == "open"
+                        && ApprovalStore::is_project_turn(approval)
+                })
+                || self
+                    .conversations
+                    .read_conversation_execution(conversation)?
+                    .is_some_and(|run| !run.permits_new_run())
+            {
+                return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
+            }
+            if let Some(lock) = &admission.process_lock {
+                lock.check_owned()?;
+            }
+            self.conversations
+                .append_context_boundary(conversation, &now_iso(), crate::is_visible_bot_message)
+                .map_err(ProjectError::from)
         })
     }
 
@@ -898,7 +965,11 @@ impl NativeProjectHost {
             if !self.holds_lease_generation(workspace_id, &epoch) {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
             }
-            let Some(_conversation) = self.admit_conversation(workspace_id, input_conversation)
+            let Some(_conversation) = self.admit_conversation(
+                workspace_id,
+                input_conversation,
+                profile.is_global() && input_conversation == conv_id,
+            )?
             else {
                 continue;
             };
@@ -1522,7 +1593,13 @@ impl NativeProjectHost {
             self.ensure_matter_thread(workspace_id, &target)?;
         }
         let conv_id = target.as_str();
-        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id) else {
+        let global_main = !matter_thread
+            && self
+                .profiles
+                .read(workspace_id)
+                .is_some_and(|p| p.is_global());
+        let Some(_conversation) = self.admit_conversation(workspace_id, conv_id, global_main)?
+        else {
             return Ok(None);
         };
         let mut coordination_events: Vec<_> = pending
@@ -2761,6 +2838,15 @@ impl NativeProjectHost {
             {
                 continue;
             }
+            let global_main = conversation == parent
+                && self
+                    .profiles
+                    .read(workspace)
+                    .is_some_and(|profile| profile.is_global());
+            let Some(_admission) = self.admit_conversation(workspace, conversation, global_main)?
+            else {
+                continue;
+            };
             // A still-live owner or unresolved effect fences its original thread;
             // other threads can use the workspace lease without replaying it.
             match runtime.recover(conversation, cancel).await {

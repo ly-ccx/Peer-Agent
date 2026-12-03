@@ -114,6 +114,64 @@ pub(super) async fn startup(
 }
 
 impl BotShellState<'_> {
+    pub(super) async fn start_new_conversation(&mut self) {
+        let zh = self.prefs.locale.is_zh();
+        let Some(workspace) = self
+            .active_workspace_id
+            .as_deref()
+            .filter(|_| self.active_is_global && self.matter_panel.is_chat())
+        else {
+            self.notice = Some(
+                if zh {
+                    "请在全局 Bot 中新开对话。"
+                } else {
+                    "Open the global bot to start a new conversation."
+                }
+                .to_owned(),
+            );
+            return;
+        };
+        let result = match rpc(
+            &self.home,
+            "project.bot.newConversation",
+            json!({"workspaceId":workspace}),
+        )
+        .await
+        {
+            Ok(Some(reply)) => Ok(reply["created"] == true),
+            Ok(None) => self
+                .host
+                .new_conversation(workspace)
+                .map(|receipt| receipt.created)
+                .map_err(io::Error::other),
+            Err(error) => Err(error),
+        };
+        self.notice = match result {
+            Ok(created) => {
+                if created {
+                    self.anchor.jump_to_latest();
+                }
+                self.refresh_snapshot(false);
+                None
+            }
+            Err(error) => {
+                let code = error.to_string();
+                let message = if code == "BOT_TURN_IN_FLIGHT" {
+                    if zh {
+                        "请等当前回复或审批结束后再开新对话。"
+                    } else {
+                        "Wait for the current reply or approval before starting a new conversation."
+                    }
+                } else if zh {
+                    "暂时无法新开对话。"
+                } else {
+                    "Could not start a new conversation."
+                };
+                Some(format!("{message} ({code})"))
+            }
+        };
+    }
+
     pub(super) async fn toggle_global_preference(&mut self, index: usize) {
         let result = self.commit_global_preference(index).await;
         self.notice = match result {

@@ -1613,6 +1613,11 @@ export function createProjectAgentApplicationService({
   }
 
   return {
+    newConversation: payload => {
+      if (!open()) return disabled();
+      if (!rustBotHostActive()) return { ok: false, code: 'RUNTIME_UNAVAILABLE' };
+      return globalBotRpc('projectBotNewConversation', payload);
+    },
     ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),
     globalPreferencesGet: () => globalBotRpc('projectBotGlobalPreferencesGet'),
     globalPreferencesUpdate: payload => globalBotRpc('projectBotGlobalPreferencesUpdate', payload),

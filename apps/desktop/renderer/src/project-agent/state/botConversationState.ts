@@ -1,3 +1,4 @@
+import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
@@ -185,7 +186,7 @@ export type ConversationRow =
 
 export type ConversationDisplayRow = ConversationRow | { readonly type: 'activity'; readonly activity: import('@peer-agent/protocol').ProjectAgentActivity };
 
-const VISIBLE_KINDS = new Set(['user_input', 'agent_reply', 'system_card', 'agent_activity']);
+const VISIBLE_KINDS = new Set([BOT_CONTEXT_BOUNDARY_KIND, 'user_input', 'agent_reply', 'system_card', 'agent_activity']);
 
 export function optimisticInputMessageId(inputId: string): string {
   return `input-${inputId}`;

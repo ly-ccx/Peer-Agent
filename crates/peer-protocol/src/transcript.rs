@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A visible Bot transcript record that starts an empty model context.
+pub const CONTEXT_BOUNDARY_KIND: &str = "context_boundary";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscriptCursor {

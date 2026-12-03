@@ -1415,6 +1415,10 @@ export function createClassicCoreBridge({
     return res;
   }
 
+  async function projectBotNewConversation(params) {
+    return requireClient().request('project.bot.newConversation', params);
+  }
+
   async function projectBotEnsureGlobal() {
     return requireClient().request('project.bot.ensureGlobal', {}, { timeoutMs: 60_000 });
   }
@@ -1646,6 +1650,7 @@ export function createClassicCoreBridge({
     projectBotHostStatus,
     projectBotCreate,
     projectBotEnsureGlobal,
+    projectBotNewConversation,
     projectBotGlobalPreferencesGet,
     projectBotGlobalPreferencesUpdate,
     refreshGlobalBotPreferences,

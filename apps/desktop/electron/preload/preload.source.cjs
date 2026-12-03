@@ -281,6 +281,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadAccessPolicy: (params) => ipcRenderer.invoke('project-agent:read-access-policy', params),
   projectAgentUpdateAccessPolicy: (params) => ipcRenderer.invoke('project-agent:update-access-policy', params),
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
+  projectAgentNewConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', payload),
   projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
   projectAgentGlobalPreferencesGet: () => ipcRenderer.invoke('project-agent:global-preferences-get'),
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
