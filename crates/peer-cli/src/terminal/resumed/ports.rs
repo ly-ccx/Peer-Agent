@@ -110,6 +110,8 @@ impl ConversationOutput for OutputPort {
 pub(in crate::terminal) struct Approval {
     pub text: String,
     pub card: peer_tui::ApprovalCard,
+    pub row: Value,
+    pub operation: String,
     pub selected: usize,
     pub reply: oneshot::Sender<LocalPermissionDecision>,
     pub scroll: usize,
@@ -119,6 +121,13 @@ pub(in crate::terminal) struct Approval {
     pub project_review: Option<peer_tui::frost::ProjectCreationReview>,
 }
 impl Approval {
+    pub fn allows_persistent(&self) -> bool {
+        self.row["allowedDecisions"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d == "allow_always"))
+            && self.row["suggestedRuleScope"].is_object()
+    }
+
     pub fn expired(&self) -> bool {
         self.reply.is_closed()
     }
@@ -263,7 +272,8 @@ impl PermissionInput for PermissionPort {
                 String::new()
             } else {
                 let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"],
-                    "executionResourceScopes":prompt["executionResourceScopes"]});
+                    "executionResourceScopes":prompt["executionResourceScopes"],
+                    "suggestedRuleScope":prompt["approval"]["suggestedRuleScope"],"policyRevision":prompt["approval"]["policyRevision"]});
                 let Ok(details) = serde_json::to_string_pretty(&details) else {
                     return Deny;
                 };
@@ -285,6 +295,8 @@ impl PermissionInput for PermissionPort {
                     workspace_id: prompt["approval"]["workspaceId"]
                         .as_str()
                         .map(str::to_owned),
+                    row: prompt["approval"].clone(),
+                    operation: uuid::Uuid::new_v4().to_string(),
                     selected: 0,
                     reply,
                     scroll: 0,

@@ -110,19 +110,25 @@ pub(crate) fn topbar(
     let rest = budget.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
     let separator = if frost.page.is_chat() { "  " } else { " " };
     let rest = rest.saturating_sub(display_width(separator));
+    let breadcrumb = if view.ascii { ">" } else { "›" };
     let trail = match frost.page {
         FrostPage::Chat => view
             .workspace_path
             .map(|path| middle_path(path, rest))
             .unwrap_or_default(),
-        FrostPage::Matter(detail) => format!(" › #{} {}", detail.number, detail.title),
+        FrostPage::Matter(detail) => format!(" {breadcrumb} #{} {}", detail.number, detail.title),
         FrostPage::Run(detail, run) => {
             let role = format!(
-                " › 🐱 {}",
+                " {breadcrumb} {}{}",
+                if view.ascii { "" } else { "🐱 " },
                 clip_bot_line(&terminal_text(&run.role), rest.saturating_sub(10).min(24))
             );
             let title = clip_bot_line(
-                &format!(" › #{} {}", detail.number, terminal_text(&detail.title)),
+                &format!(
+                    " {breadcrumb} #{} {}",
+                    detail.number,
+                    terminal_text(&detail.title)
+                ),
                 rest.saturating_sub(display_width(&role)),
             );
             format!("{title}{role}")
@@ -172,12 +178,19 @@ pub(crate) fn composer_title(view: &BotShellView<'_>, frost: &FrostView<'_>, wid
             if zh { "发给" } else { "To" },
             view.active_bot_name.unwrap_or("Peer")
         ),
-        FrostPage::Matter(detail) | FrostPage::Run(detail, _) => format!(
-            " {} #{} · {} ",
-            if zh { "发到" } else { "To" },
-            detail.number,
-            detail.title
-        ),
+        FrostPage::Matter(detail) | FrostPage::Run(detail, _) => {
+            if let Some((cn, en)) = frost.compose_label {
+                format!(" {} · #{} ", if zh { cn } else { en }, detail.number)
+            } else {
+                format!(
+                    " {} {} · {} #{} ",
+                    if zh { "发给" } else { "To" },
+                    view.active_bot_name.unwrap_or("Peer"),
+                    if zh { "任务书" } else { "Matter" },
+                    detail.number
+                )
+            }
+        }
     };
     format!(" {} ", fit(&title, width.saturating_sub(4)))
 }
@@ -198,8 +211,8 @@ pub(crate) fn touch_bar(
         }
         (FrostPage::Run(..), true) => "c 协同记录 · Esc 返回",
         (FrostPage::Run(..), false) => "c Coordination · Esc Back",
-        (FrostPage::Matter(_), true) => "Tab 输入/选择 · Esc 返回",
-        (FrostPage::Matter(_), false) => "Tab Input/Select · Esc Back",
+        (FrostPage::Matter(_), true) => "Tab 输入 · Ctrl+N 静默备注 · Ctrl+R 自由回答",
+        (FrostPage::Matter(_), false) => "Tab Input · Ctrl+N Note · Ctrl+R Free answer",
         (_, true) => "Tab 切工作现场 · F4 面板 · Ctrl+B 切Bot",
         (_, false) => "Tab Focus · F4 Work · Ctrl+B Bots",
     };
@@ -249,16 +262,6 @@ pub(crate) fn status_bar(
         )),
         area,
     );
-}
-
-pub(crate) fn panel_rect(body: Rect) -> Rect {
-    let width = 38.min(body.width.saturating_sub(4));
-    Rect::new(
-        body.right().saturating_sub(width),
-        body.y,
-        width,
-        body.height,
-    )
 }
 
 fn work_counts(work: &WorkView, zh: bool) -> String {
@@ -592,10 +595,31 @@ pub(crate) fn render_detail(
             "waived" => p.warning,
             _ => p.subtle,
         };
+        let mark = match (status.as_str(), view.ascii) {
+            ("met", true) => "[OK]",
+            ("waived", true) => "[~]",
+            (_, true) => "[ ]",
+            ("met", false) => "✓",
+            ("waived", false) if zh => "已豁免",
+            ("waived", false) => "Waived",
+            _ => "○",
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!("  [{status}] "), fg(color)),
+            Span::styled(format!("  {mark} "), fg(color)),
             Span::styled(terminal_text(item), fg(p.text)),
         ]));
+    }
+    if let Some(source) = &detail.source {
+        lines.push(plain(
+            format!(
+                "Ctrl+O · {} · {source}",
+                if zh { "来源对话" } else { "Source chat" }
+            ),
+            p,
+        ));
+    }
+    for item in &detail.deliverables {
+        body_lines(&mut lines, item, area.width, 8, p);
     }
     for item in detail
         .outputs
@@ -603,7 +627,8 @@ pub(crate) fn render_detail(
         .filter(|item| human_output(item))
         .take(4)
     {
-        lines.push(plain(format!("  ↳ {item}"), p));
+        let link = if view.ascii { "->" } else { "↳" };
+        lines.push(plain(format!("  {link} {item}"), p));
     }
     lines.push(plain(
         fit(
@@ -641,15 +666,25 @@ pub(crate) fn render_detail(
             Line::from(vec![
                 Span::styled(
                     format!(
-                        "{}🐱 {}  ",
-                        if is_current { "› " } else { "  " },
+                        "{}{}{}  ",
+                        if is_current && view.ascii {
+                            "> "
+                        } else if is_current {
+                            "› "
+                        } else {
+                            "  "
+                        },
+                        if view.ascii { "" } else { "🐱 " },
                         terminal_text(&run.role)
                     ),
                     fg(p.text),
                 ),
                 Span::styled(format!("{mark} [{}]  ", label(&run.status, zh)), fg(color)),
                 Span::styled(
-                    terminal_text(&format!("{} · {}  {id}", run.model, run.effort)),
+                    terminal_text(&format!(
+                        "{} · {}  {id} · epoch {}",
+                        run.model, run.effort, run.epoch
+                    )),
                     fg(p.muted),
                 ),
             ])
@@ -681,26 +716,26 @@ pub(crate) fn render_detail(
     ));
     if let Some(decision) = &detail.decision {
         let card_width = area.width.min(76);
+        let flag = if view.ascii { "[!]" } else { "⚑" };
         let mut card = vec![Line::styled(
-            if zh {
-                "⚑ Needs You · 快捷决策"
-            } else {
-                "⚑ Needs You · Quick decision"
-            },
+            format!(
+                "{flag} Needs You · {}",
+                if zh { "快捷决策" } else { "Quick decision" }
+            ),
             fg(p.warning).add_modifier(Modifier::BOLD),
         )];
         body_lines(
             &mut card,
             &decision.context,
             card_width.saturating_sub(4),
-            4,
+            usize::MAX,
             p,
         );
         body_lines(
             &mut card,
             &decision.question,
             card_width.saturating_sub(4),
-            4,
+            usize::MAX,
             p,
         );
         for (index, (option, recommended)) in decision.options.iter().enumerate() {
@@ -714,54 +749,63 @@ pub(crate) fn render_detail(
             } else {
                 ""
             };
-            card.push(Line::styled(
-                format!("[{}] {}{rec}", index + 1, terminal_text(option)),
-                if is_current {
-                    fg(p.warning)
-                        .bg(p.panel_raised)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    fg(if *recommended { p.warning } else { p.text })
-                },
-            ));
+            let style = if is_current {
+                fg(p.warning)
+                    .bg(p.panel_raised)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                fg(if *recommended { p.warning } else { p.text })
+            };
+            let label = format!("[{}] {}{rec}", index + 1, terminal_text(option));
+            let mut wrapped = Vec::new();
+            for line in label.lines() {
+                super::project_review::wrap_cells(
+                    line,
+                    usize::from(card_width.saturating_sub(4)).max(1),
+                    &mut wrapped,
+                );
+            }
+            card.extend(wrapped.into_iter().map(|line| Line::styled(line, style)));
         }
         lines.extend(box_lines(card, card_width, warm, border));
     }
+    let mut anchor_row = 0;
     for activity in &detail.activities {
-        let (actor, action) = match (activity.actor.as_str(), activity.kind.as_str(), zh) {
-            ("user", "decision_answered", true) => ("你", "已决定"),
-            ("user", "decision_answered", false) => ("You", "Decided"),
-            ("user", "comment", true) => ("你", "评论"),
-            ("user", "comment", false) => ("You", "Commented"),
-            ("user", kind, true) => ("你", kind),
-            ("user", kind, false) => ("You", kind),
-            (actor, kind, _) => (actor, kind),
+        if detail.history_anchor.as_deref() == Some(&activity.id) {
+            anchor_row = lines.len();
+        }
+        let actor = if activity.actor == "user" {
+            if zh { "你" } else { "You" }
+        } else {
+            &activity.actor
         };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("#{} {actor} · {action}  ", activity.seq),
-                fg(p.muted),
-            ),
-            Span::styled(terminal_text(&activity.body), fg(p.text_soft)),
-        ]));
-    }
-    for message in &detail.thread {
-        lines.push(Line::styled(
-            if message.role == "user" {
-                if zh { "你" } else { "You" }
-            } else {
-                if zh { "主 Bot" } else { "Bot" }
-            },
-            fg(p.muted),
-        ));
-        body_lines(
-            &mut lines,
-            &message.content,
-            area.width.saturating_sub(2),
-            2,
+        let action = match (activity.kind.as_str(), zh) {
+            ("decision_answered", true) => "已决定",
+            ("decision_answered", false) => "Decided",
+            ("matter_comment", true) => "静默备注",
+            ("matter_comment", false) => "Silent note",
+            (kind, _) => kind,
+        };
+        let rail = if view.ascii { "|" } else { "│" };
+        let node = if activity.kind == "decision_asked" {
+            "?"
+        } else {
+            "o"
+        };
+        lines.push(plain(
+            format!("{rail} {node} #{} {actor} · {action}", activity.seq),
             p,
-        );
-        if let Some(process) = view.process.filter(|_| !message.direct_steps.is_empty()) {
+        ));
+        for record in &activity.decision_record {
+            body_lines(&mut lines, record, area.width, 16, p);
+        }
+        body_lines(&mut lines, &activity.body, area.width, 32, p);
+        if let Some(message) = detail
+            .thread
+            .iter()
+            .find(|m| Some(&m.id) == activity.message_id.as_ref())
+            && let Some(process) = view.process.filter(|_| !message.direct_steps.is_empty())
+        {
             if process.focused(&message.id) {
                 selected = Some(lines.len());
             }
@@ -776,7 +820,7 @@ pub(crate) fn render_detail(
         }
     }
     let max = lines.len().saturating_sub(usize::from(area.height));
-    let mut start = usize::from(frost.scroll).min(max);
+    let mut start = (anchor_row + usize::from(frost.scroll)).min(max);
     if let Some(row) = selected {
         start = start
             .max(row.saturating_sub(usize::from(area.height.saturating_sub(2))))
@@ -819,7 +863,10 @@ pub(crate) fn render_run(
             ),
             Line::from(vec![
                 Span::styled(format!("{glyph} [{}]  ", label(&run.status, zh)), fg(color)),
-                Span::styled(format!("{} · {}", run.model, run.effort), fg(p.muted)),
+                Span::styled(
+                    format!("{} · {} · epoch {}", run.model, run.effort, run.epoch),
+                    fg(p.muted),
+                ),
             ]),
         ]),
         heading,

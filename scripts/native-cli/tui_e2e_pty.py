@@ -80,9 +80,11 @@ def current_screen(raw, rows, cols):
 
 
 class MockModelServer:
-    def __init__(self, project_creations=None):
+    def __init__(self, project_creations=None, requested_tools=None, responder=None):
         self.projects = project_creations or {}
+        self.requested_tools = dict(requested_tools or {})
         self.requests = []
+        self.queued_responses = []
         self.release_cancel = threading.Event()
         self.stream_started = threading.Event()
         self.errors = []
@@ -109,7 +111,10 @@ class MockModelServer:
                     last_user = next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), '')
                     last_role = body['messages'][-1]['role']
 
-                    if 'Project Agent Role Rules' in sys_msg:
+                    if responder or parent.queued_responses:
+                        delta = responder(body) if responder else parent.queued_responses.pop(0)
+                        emit(frame(delta, 'tool_calls' if 'tool_calls' in delta else 'stop'))
+                    elif 'Project Agent Role Rules' in sys_msg:
                         context = next((
                             m['content'] for m in body['messages']
                             if m['role'] == 'user' and m['content'].startswith('Host turn context.')
@@ -124,7 +129,14 @@ class MockModelServer:
                             if m['role'] == 'user' and isinstance(m['content'], str)
                             and m['content'] in parent.projects
                         ), None)
-                        if creation and last_role == 'user':
+                        scenario = next((m['content'] for m in reversed(body['messages'])
+                                         if m['role'] == 'user' and isinstance(m['content'], str)
+                                         and m['content'] in parent.requested_tools), None)
+                        if scenario and last_role == 'user':
+                            tool, args = parent.requested_tools.pop(scenario)
+                            emit(frame({'tool_calls': [{'index': 0, 'id': 'phase3-tool',
+                                'type': 'function', 'function': {'name': tool, 'arguments': json.dumps(args)}}]}, 'tool_calls'))
+                        elif creation and last_role == 'user':
                             emit(frame({'tool_calls': [{
                                 'index': 0,
                                 'id': 'concierge-create',
@@ -245,12 +257,12 @@ class PtyRunner:
             f'tail={visible_text(bytes(self.captured[since:]))[-600:]!r}'
         )
 
-    def wait_screen(self, needle, timeout=10):
+    def wait_screen(self, needle, timeout=10, absent=()):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.drain(0.04)
             screen = current_screen(bytes(self.captured), *self.size)
-            if needle in ''.join(screen.split()):
+            if needle in ''.join(screen.split()) and all(text not in screen for text in absent):
                 return screen
             if self.proc.poll() is not None:
                 break
@@ -414,10 +426,11 @@ def run_frost(binary, output, env, c1_ws, c1_home):
     matter = PtyRunner(binary, c1_ws, c1_home, [], extra_env={**env, 'COLORTERM': 'truecolor'}, size=(34, 120))
     try:
         matter.wait_screen('·case1-ws')
-        matter.wait_screen('工作现场')
         matter.send(b'\x1b[200~Main chat draft\x1b[201~')
         matter.wait_screen('Mainchatdraft')
-        matter.send(b'\x1b[14~')  # F4 closes the default dock.
+        matter.send(b'\x1b[14~')  # F4 opens Tier 2 from the chat-only default.
+        matter.wait_screen('工作现场')
+        matter.send(b'\x1b[14~')
         matter.drain(0.2)
         assert all('工作现场' not in row for row in current_screen(bytes(matter.captured), *matter.size).splitlines()[1:4])
         matter.send(b'\x1b[17~')  # F6 opens and focuses the same dock.
@@ -426,19 +439,21 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.wait_screen('①约定与产物')
         matter.wait_screen('Settingssurviverestart')
         matter.wait_screen('Keepbothfields?')
-        matter.wait_screen('发到#1·Checkpersistence')
+        matter.wait_screen('发给case1-ws·任务书#1')
         matter.send(b'\x10')  # Command picker can open a retained legacy surface from Matter.
         matter.wait_screen('命令与快捷键')
         matter.send(b'\x1b[B' * 7 + b'\r')  # /cards
         matter.wait_screen('待处理·↑↓选卡片')
         matter.send(b'\x1b')
-        matter.wait_screen('发到#1·Checkpersistence')
+        matter.wait_screen('发给case1-ws·任务书#1')
         matter.send(b'1')
-        settled = matter.wait_screen(f'#{decision_seq}你·已决定')
+        settled = matter.wait_screen(f'#{decision_seq}你·已决定', absent=('快捷决策', '1 待确认'))
         assert '快捷决策' not in settled and '1 待确认' not in settled
         (output / 'frost-settled.ansi').write_bytes(matter.captured)
-        matter.send(b'\tMatter thread only\r')  # Tab focuses the independent composer.
-        matter.wait_screen(f'#{decision_seq + 1}你·评论')
+        matter.send(b'\x0e')  # Silent notes have an explicit composer.
+        matter.wait_screen('静默备注')
+        matter.send(b'Matter thread only\r')
+        matter.wait_screen(f'#{decision_seq + 1}你·静默备注')
         matter.send(b'\t\r')
         matter.wait_screen('›🐱R3implementsettings')
         matter.wait_screen('WorkeroutputfromthesavedRun.')
@@ -450,7 +465,7 @@ def run_frost(binary, output, env, c1_ws, c1_home):
         matter.send(b'\x1b')
         matter.wait_screen('Mainchatdraft')
         matter.send(b'\x02')  # Ctrl+B
-        matter.wait_screen('切换Bot')
+        matter.wait_screen('Workspace')
         matter.send(b'second\r')
         matter.wait_screen('发给second-frost-bot')
         matter.send(b'\x02case1\r')
@@ -619,7 +634,7 @@ def run_all(binary: Path, output: Path):
         try:
             r3.wait_text('暂无可见的Bot')
             r3.send(b'\x1bOQ')  # F2
-            r3.wait_text('切换Bot')
+            r3.wait_text('Workspace')
             r3.send(b'\x1b')
             r3.drain(0.15)
             r3.send(b'\x10')  # Ctrl+P

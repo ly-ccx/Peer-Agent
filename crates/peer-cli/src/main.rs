@@ -117,6 +117,16 @@ fn run() -> io::Result<CliExit> {
             return peer_cli::bots::session::run(command, &mut out);
         }
         Command::BotsSessionHelp(help) => finish_stdout(writeln!(out, "{help}"))?,
+        Command::Workspace(command) => return peer_cli::workspace::run(command, &mut out),
+        Command::WorkspaceInvalidJson(help) => {
+            finish_stdout(writeln!(
+                out,
+                "{}",
+                serde_json::json!({"ok":false,"code":"INVALID_INPUT","message":help})
+            ))?;
+            return Ok(CliExit::Usage);
+        }
+        Command::WorkspaceHelp(help) => finish_stdout(writeln!(out, "{help}"))?,
         Command::BotsMatter(command) => return peer_cli::bots::matter::run(command, &mut out),
         Command::BotsMatterInvalidJson => return peer_cli::bots::matter::invalid_json(&mut out),
         Command::BotsMatterHelp => {

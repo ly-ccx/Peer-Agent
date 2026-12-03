@@ -171,7 +171,7 @@ def accept(binary, output):
             tui.wait_screen('Reviewedproject', timeout=20)
             tui.wait_screen('Silvercat·Indigo·Moon')
             tui.resize(9, 29)
-            tui.wait_screen('Terminaltoosmall')
+            tui.wait_screen('Enlargeterminal')
             capture(tui, output, '29x9-review-blocked')
             tui.send(b'y1')
             tui.drain(0.35)
@@ -226,7 +226,7 @@ def accept(binary, output):
             pinned = tui.wait_screen('[Global]Peer')
             assert any('─' * 50 in row and '╭' not in row and '╰' not in row for row in pinned.splitlines()), pinned
             capture(tui, output, '80x24-pinned')
-            tui.send(HOME + ENTER)
+            tui.send(b'Peer' + ENTER)
             tui.wait_screen('draftremainshere')
             # Open settings from the palette after its one reply action.
             tui.send(CTRL_P)
@@ -252,7 +252,7 @@ def accept(binary, output):
             tui.send(ESC)
             tui.wait_screen('draftremainshere')
             tui.send(CTRL_B)
-            hidden_list = tui.wait_screen('SwitchBot')
+            hidden_list = tui.wait_screen('Workspace')
             assert '[Global]' not in hidden_list
             tui.send(ESC)
             tui.drain(0.1)

@@ -100,6 +100,9 @@ fn dispatch(
         "create" => groups.create(parse(params)?),
         "update" => groups.update(parse(params)?),
         "archive" => groups.archive(parse(params)?),
+        "newConversation" if params.get("expectedRevision").is_none() => {
+            groups.append_boundary(parse(params)?)
+        }
         "newConversation" => groups.new_conversation(parse(params)?),
         "send" => groups.admit(parse(params)?),
         _ => return Err(RpcError::method_not_found(method)),

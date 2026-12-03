@@ -15,19 +15,17 @@ Tell the Bot what you want to achieve and where it should stop for your input. I
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
-## Work with a Matter
+## The persistent workspace
 
-A **Matter** is a numbered brief for one outcome. Open it from the Work Panel to read three sections.
+Peer is pinned by default. Its AskBeforeLocal policy asks for approval before local work. Choose a Project Bot for a single project, or start a group chat with two to six Bots. The member strip identifies the coordinator and each speaker. Cat presence indicates availability, with more detail on hover in graphical clients.
 
-| Section | What you’ll find |
-| --- | --- |
-| Agreement and deliverables | The goal, what counts as done, and the recorded Git lineage when available, shown as `repo · base@sha → branch`. |
-| Execution and evidence | The Runs that worked on the Matter, the evidence behind the result, and the reason for any wait. |
-| Discussion and decisions | The Matter’s own thread for comments, follow-ups and decisions. |
+Open **Chats**, **Pages**, **Routines** or **Vault** from the navigator. Pages brings Matter dossiers, Markdown documents and sandboxed HTML canvases into one catalogue. The daemon schedules Routines and exposes read-only Watches. Vault holds global rules, templates and scoped approval rules.
 
-The Work Panel on Desktop and in the native terminal lists Matters and delegated tasks together in compact, single-line rows. **Needs You** appears when work awaits a decision. **In Progress** includes running, queued and waiting work. **Closed** includes delivered, successful, failed and cancelled work. Open an item for its current details, or use **History** on Desktop to search the Bot’s archive.
+### Follow a Matter from request to delivery
 
-Workers bring routine questions to the main Bot. If it can decide within the agreed scope, work proceeds. A product trade-off, destructive action or missing preference can bring up a **Needs You** decision. Choose an option on Desktop or press the option number shown in the terminal. Peer records the choice and routes it back to the work. Open a Run’s collapsed **Coordination Log** to see what was discussed. Tool permissions still use their own approval controls.
+A new outcome normally gets a numbered Matter. Its dossier keeps the agreed goal, completion criteria and waivers, Run identities, review evidence and typed deliverables together. Follow the activity timeline from agreement through execution, verification and delivery. Open a Run to examine the exact session and follow-up epoch that produced the evidence.
+
+Send a message to the main Bot from the dossier. Choose a numbered decision or enter a free answer when a decision needs you. A silent note records context without waking the Bot. Tool approvals have their own scope and revision.
 
 Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and Git lineage before integrating the changes.
 
@@ -62,28 +60,34 @@ peer --version
 peer
 ```
 
-Run `peer` to open the Bot bound to your current folder. From an unbound folder, Peer opens the global Bot or shows the Bot list if you’ve hidden it. Use `peer --global` to open Peer from any folder, including when it’s hidden. Press `F3` to connect a model. **Peer Frost v2 Terminal Edition** shares local project state with Desktop.
+Run `peer` to open the Bot bound to your current folder. From an unbound folder, Peer opens the global Bot or shows the Bot list if you’ve hidden it. Use `peer --global` to open Peer from any folder, including when it’s hidden. Press `F3` to connect a model. **Peer Frost v2 Terminal Edition** shares local project state with Desktop. Tier 1 keeps the chat in focus. Tier 2 opens the work panel beside it on wider terminals. Tier 3 gives the selected dossier or Run the full reading area.
 
 | Key | Action |
 | --- | --- |
-| `F4` / `F6` | Toggle / focus the same Work Panel. |
-| `F5` / `Shift+F5` | Toggle the focused or latest tool steps / open older steps in the conversation or Matter thread. |
-| `Enter` | Open the selected Matter or Run. Run breadcrumbs show the way back. |
-| `1` / `2` | Choose a numbered decision option while viewing the Matter outside the composer. Follow the numbers shown. |
-| `Tab` | In Matter details, switch focus to or from its comment composer. |
-| `Ctrl+B` or `F2` | Switch Bots. The global Bot carries a `[Global]` label. |
-| `Ctrl+P` | Change global Bot visibility or pinning. After a Project Bot is created, choose **Open** to switch to it. |
-| `Ctrl+T` | Request execution takeover from the current host. |
+| `Ctrl+B / F2` | Open Chats, Pages, Routines, Vault, teams and group chats. |
+| `Ctrl+P / F3` | Open the command palette / model connection. |
+| `F4 / F6` | Show or hide the work panel / focus it. Open a dossier for a full-width view. |
+| `F5 / Shift+F5` | Inspect current or earlier Bot tool steps. F5 in a Run opens its coordination record. |
+| `Enter / Esc` | Send to the Matter’s main Bot from the composer, or open the selected Run. Esc returns. |
+| `1–5 / Ctrl+R` | Choose a focused decision option / write a free answer. |
+| `Ctrl+N` | Write a silent Matter note. |
+| `1 / 2 / 3` | On a focused tool approval, allow once, always allow the displayed scope if eligible, or deny. For Peer’s project-creation card, 2 cancels. |
 
-Use `/theme` for Obsidian or Paper. The layout adapts across compact, medium and wide terminals. Use `peer --classic` for a regular task session. Scripts can read and comment on the same Matters.
+The native CLI uses the same local daemon. `peer bots matter` accepts the same commands as `peer matter`.
 
 ```sh
-peer bots matter list --json
-peer bots matter show '#12'
-peer bots matter comment '#12' --text "Keep the public API unchanged."
+peer matter list --json
+peer matter show '#12' --limit 20 --json
+peer matter send '#12' --text "Please review the latest evidence."
+peer matter comment '#12' --text "Keep the public API unchanged."
+peer group list --json
+peer page list --kind canvas --json
+peer routine list --json
+peer vault summary --json
+peer skills save-from-prompt --help
 ```
 
-Replace `#12` with a Matter from the list. These commands use the Bot bound to the current directory unless you pass `--workspace <id>`. GitHub Releases also supplies native CLI archives for Apple silicon macOS and Linux x64. [CLI guide](docs/docs.html#cli)
+Replace `#12` with a Matter from the list. Matter commands use the Bot bound to the current directory. Pass `--workspace <id|path>` to select another registered workspace. Group, Pages, Routines and Vault lists use the device daemon’s directory. GitHub Releases also supplies native CLI archives for Apple silicon macOS and Linux x64. [CLI guide](docs/docs.html#cli)
 
 <a id="-architecture-at-a-glance"></a>
 

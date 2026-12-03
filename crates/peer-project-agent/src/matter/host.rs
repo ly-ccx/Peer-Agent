@@ -759,17 +759,12 @@ impl MatterService {
         scope: &str,
         operation: &str,
         id: &str,
-        versions: MatterVersions,
+        versions: impl Into<Option<MatterVersions>>,
         answer: Answer,
     ) -> Result<MatterCommit> {
         validate_key(operation)?;
-        let fingerprint = json!([
-            "answer",
-            id,
-            versions.revision,
-            versions.brief_revision,
-            answer
-        ]);
+        let versions = versions.into();
+        let fingerprint = answer.fingerprint(id, versions)?;
         let (prior, decision) = self.read(scope, |read| {
             let read = read.ok_or(MatterStoreError::NotFound)?;
             let doc = read.get(id)?;
@@ -810,7 +805,10 @@ impl MatterService {
                 .to_owned()
         } else {
             self.read(scope, |read| {
-                let doc = checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)?;
+                let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
+                if let Some(versions) = versions {
+                    MatterWrite::verify(&doc, versions)?;
+                }
                 require_active(&doc)
             })?;
             let input = peer_protocol::SubmitCoordinationDecision {

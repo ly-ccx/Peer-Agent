@@ -23,6 +23,7 @@ pub(super) struct TaskCoordination {
     state: CoordinationState<CoordinationExchangeItem, Value>,
     active: Option<(CoordinationRequest, JoinHandle<Response>)>,
     queued: Option<CoordinationRequest>,
+    epoch: Option<u64>,
     last_poll: Option<Instant>,
 }
 
@@ -36,12 +37,14 @@ impl Drop for TaskCoordination {
 
 impl TaskCoordination {
     pub(super) fn select(&mut self, home: &Path, workspace: &str, session: &str) {
+        self.epoch = None;
         if let Some(request) = self.state.select(workspace, session) {
             self.schedule(home, request);
         }
     }
 
-    pub(super) fn select_run(&mut self, home: &Path, workspace: &str, session: &str) {
+    pub(super) fn select_run(&mut self, home: &Path, workspace: &str, session: &str, epoch: u64) {
+        self.epoch = Some(epoch);
         if let Some(request) = self.state.select_preview(workspace, session) {
             self.schedule(home, request);
         }
@@ -90,7 +93,8 @@ impl TaskCoordination {
         self.last_poll = Some(Instant::now());
         let home = home.to_owned();
         let query = request.clone();
-        let job = tokio::task::spawn_blocking(move || load(&home, &query));
+        let epoch = self.epoch;
+        let job = tokio::task::spawn_blocking(move || load(&home, &query, epoch));
         self.active = Some((request, job));
     }
 
@@ -136,7 +140,7 @@ impl TaskCoordination {
     }
 }
 
-fn load(home: &Path, request: &CoordinationRequest) -> Response {
+fn load(home: &Path, request: &CoordinationRequest, epoch: Option<u64>) -> Response {
     let page = (request.load != CoordinationLoad::Decision).then(|| {
         if let Some(cursor) = &request.scope_cursor {
             // Core revalidates scope/visibility before cached older rows may
@@ -147,6 +151,7 @@ fn load(home: &Path, request: &CoordinationRequest) -> Response {
                 &request.session,
                 Some(cursor.clone()),
                 Some(1),
+                epoch,
             )?;
         }
         read_log(
@@ -155,12 +160,18 @@ fn load(home: &Path, request: &CoordinationRequest) -> Response {
             &request.session,
             request.before_cursor.clone(),
             None,
+            epoch,
         )
         .map(tui_page)
     });
     let decision = get_session_projected(home, &request.session, None)
         .filter(|session| session["workspaceId"] == request.workspace)
-        .map(|session| session.get("coordinationDecision").cloned())
+        .map(|session| {
+            session
+                .get("coordinationDecision")
+                .filter(|d| epoch.is_none_or(|e| d["followUpEpoch"] == e))
+                .cloned()
+        })
         .ok_or_else(|| "out_of_scope".to_owned());
     CoordinationResponse { page, decision }
 }
