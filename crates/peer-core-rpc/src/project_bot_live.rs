@@ -1,6 +1,8 @@
 //! Live Project Agent Bot RPC handlers (`project.bot.*` mutations, session control,
 //! live approvals, obligations, familiarization, recovery, and host lease orchestration).
 
+mod vault_approval;
+
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     BotProfile, FamiliarizeKind, LeaseStatus, SubmitInputRequest, execute_recovery_restore,
@@ -1256,6 +1258,10 @@ pub async fn handle_request_claim_closure(
 // ---------------------------------------------------------------------------
 
 pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    vault_approval::decide(ctx, params).await
+}
+
+async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)

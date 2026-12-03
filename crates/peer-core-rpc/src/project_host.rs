@@ -7,6 +7,7 @@
 //! periodic maintenance, and graceful shutdown draining.
 
 mod foreground_slice;
+pub(crate) mod presence;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
 use crate::{
@@ -254,6 +255,7 @@ struct ActiveTurnGuard<'a> {
     turns: &'a Mutex<HashMap<String, ActiveTurnEntry>>,
     workspace_id: &'a str,
     tick_id: uuid::Uuid,
+    presence: &'a presence::Presence,
 }
 
 impl Drop for ActiveTurnGuard<'_> {
@@ -264,6 +266,7 @@ impl Drop for ActiveTurnGuard<'_> {
             .is_some_and(|entry| entry.tick_id == self.tick_id)
         {
             turns.remove(self.workspace_id);
+            self.presence.invalidate([self.workspace_id.to_owned()]);
         }
     }
 }
@@ -291,6 +294,8 @@ pub struct ProjectHostRuntime {
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
     interactive_catalog: Arc<RwLock<Option<String>>>,
+    presence: presence::Presence,
+    presence_observation: Mutex<()>,
 }
 
 impl ProjectHostRuntime {
@@ -313,6 +318,16 @@ impl ProjectHostRuntime {
             catalog_prompt: Arc::clone(&interactive_catalog),
         })));
         let live_approvals = Arc::new(Mutex::new(HashMap::new()));
+        host.runner().set_page_changed_listener(Arc::new({
+            let peer = peer.clone();
+            let spawner = spawner.clone();
+            move |update| {
+                let peer = peer.clone();
+                spawner.spawn_send(async move {
+                    let _ = peer.notify("page.updated", json!(update)).await;
+                });
+            }
+        }));
         host.runner().set_direct_permission_factory(Arc::new({
             let approvals = Arc::clone(&live_approvals);
             let peer = peer.clone();
@@ -347,6 +362,8 @@ impl ProjectHostRuntime {
             yielded_until: Mutex::new(HashMap::new()),
             loop_cancel: Mutex::new(None),
             interactive_catalog,
+            presence: presence::Presence::new(),
+            presence_observation: Mutex::new(()),
         })
     }
 
@@ -596,6 +613,29 @@ impl ProjectHostRuntime {
         let payload = json!({"workspaceId":workspace,"matterId":matter,"revision":revision});
         self.spawner.spawn_send(async move {
             let _ = peer.notify("project.matter.changed", payload).await;
+        });
+    }
+
+    pub(crate) fn emit_vault_changed(&self, notification: Value) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer.notify("vault.changed", notification).await;
+        });
+    }
+
+    pub(crate) fn emit_bot_teams_changed(&self, revision: u64) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer
+                .notify("workspace.botTeams.changed", json!({"revision":revision}))
+                .await;
+        });
+    }
+
+    pub fn emit_page_updated(&self, update: peer_protocol::pages::PageUpdated) {
+        let peer = self.peer.clone();
+        self.spawner.spawn_send(async move {
+            let _ = peer.notify("page.updated", json!(update)).await;
         });
     }
 
@@ -1296,7 +1336,9 @@ impl ProjectHostRuntime {
             turns: &self.active_turns,
             workspace_id,
             tick_id,
+            presence: &self.presence,
         };
+        self.presence.invalidate([workspace_id.to_owned()]);
         let model_result = tokio::select! {
             biased;
             _ = turn_cancel.cancelled() => return,
@@ -2285,7 +2327,8 @@ impl PermissionInput for BotApprovalPermissionInput {
                             | LocalPermissionDecision::ApproveSession => {
                                 (ApprovalState::Approved, ApprovalDecision::LocalUser, None)
                             }
-                            LocalPermissionDecision::Deny => (
+                            LocalPermissionDecision::Deny
+                            | LocalPermissionDecision::ApprovePersistent => (
                                 ApprovalState::Denied,
                                 ApprovalDecision::LocalUser,
                                 Some("local_user_denied"),

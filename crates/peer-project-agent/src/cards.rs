@@ -400,6 +400,16 @@ pub fn project_direct_tool_approval_card(approval: &Value, review: &str) -> Opti
     let mut card = cards.pop()?;
     if !closed {
         card["approvalReview"] = json!(review);
+        for field in [
+            "allowedDecisions",
+            "persistentRuleBlockedReason",
+            "suggestedRuleScope",
+            "policyRevision",
+        ] {
+            if let Some(value) = approval.get(field) {
+                card[field] = value.clone();
+            }
+        }
     }
     Some(card)
 }

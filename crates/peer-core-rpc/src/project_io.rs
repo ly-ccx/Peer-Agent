@@ -1,7 +1,7 @@
 //! Bounded admission and priority for synchronous project projections.
 use crate::{
-    project, project_bot, project_bot_live, project_bot_ops, project_bot_read, project_matter,
-    protocol::RpcError, server::ServerContext,
+    pages, project, project_bot, project_bot_live, project_bot_ops, project_bot_read,
+    project_matter, protocol::RpcError, server::ServerContext,
 };
 use peer_project_agent::{BotProfileStore, is_valid_workspace_id};
 use serde_json::Value;
@@ -27,6 +27,49 @@ pub(crate) enum Lane {
 pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)> {
     use Lane::{Background, Interactive, Write};
     let entry: (Lane, Handler) = match method {
+        "workspace.botTeams.get" => (Interactive, crate::workspace::bot_teams),
+        "workspace.botTeams.update" => (Write, crate::workspace::update_bot_teams),
+        "vault.summary" => (Background, |ctx, params| {
+            crate::vault::handle(ctx, "vault.summary", params)
+        }),
+        "vault.global_rules.get" => (Interactive, |ctx, params| {
+            crate::vault::handle(ctx, "vault.global_rules.get", params)
+        }),
+        "vault.global_rules.set" => (Write, |ctx, params| {
+            crate::vault::handle(ctx, "vault.global_rules.set", params)
+        }),
+        "vault.templates.list" => (Background, |ctx, params| {
+            crate::vault::handle(ctx, "vault.templates.list", params)
+        }),
+        "vault.templates.get" => (Interactive, |ctx, params| {
+            crate::vault::handle(ctx, "vault.templates.get", params)
+        }),
+        "vault.templates.save" => (Write, |ctx, params| {
+            crate::vault::handle(ctx, "vault.templates.save", params)
+        }),
+        "vault.templates.delete" => (Write, |ctx, params| {
+            crate::vault::handle(ctx, "vault.templates.delete", params)
+        }),
+        "vault.rules.list" => (Background, |ctx, params| {
+            crate::vault::handle(ctx, "vault.rules.list", params)
+        }),
+        "vault.rules.upsert" => (Write, |ctx, params| {
+            crate::vault::handle(ctx, "vault.rules.upsert", params)
+        }),
+        "vault.rules.revoke" => (Write, |ctx, params| {
+            crate::vault::handle(ctx, "vault.rules.revoke", params)
+        }),
+        "presence.snapshot" => (Interactive, crate::project_host::presence::snapshot),
+        "presence.markRead" => (Write, crate::project_host::presence::mark_read),
+        "page.list" => (Background, |ctx, params| pages::handle(ctx, "list", params)),
+        "page.get" => (Interactive, |ctx, params| pages::handle(ctx, "get", params)),
+        "page.revisions" => (Background, |ctx, params| {
+            pages::handle(ctx, "revisions", params)
+        }),
+        "page.create" => (Write, |ctx, params| pages::handle(ctx, "create", params)),
+        "page.update" => (Write, |ctx, params| pages::handle(ctx, "update", params)),
+        "page.archive" => (Write, |ctx, params| pages::handle(ctx, "archive", params)),
+        "page.pin" => (Write, |ctx, params| pages::handle(ctx, "pin", params)),
         "project.bot.get" => (Interactive, project_bot_read::handle_bot_get),
         "project.bot.listSessions" => (Interactive, project_bot_read::handle_bot_list_sessions),
         "project.bot.listObligationGrants" => (

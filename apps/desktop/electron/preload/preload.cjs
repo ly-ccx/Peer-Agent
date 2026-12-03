@@ -285,6 +285,29 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
   projectAgentGlobalPreferencesGet: () => ipcRenderer.invoke('project-agent:global-preferences-get'),
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
+  projectAgentWorkspaceRequest: (method, params) => ipcRenderer.invoke('project-agent:persistent-workspace', { method, params }),
+  onProjectAgentPresenceChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:presence-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:presence-changed', listener);
+  },
+  onProjectAgentVaultChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:vault-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:vault-changed', listener);
+  },
+  onProjectAgentPageUpdated: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:page-updated', listener);
+    return () => ipcRenderer.removeListener('project-agent:page-updated', listener);
+  },
+  projectAgentBotTeamsGet: () => ipcRenderer.invoke('project-agent:bot-teams-get'),
+  projectAgentBotTeamsUpdate: (params) => ipcRenderer.invoke('project-agent:bot-teams-update', params),
+  onProjectAgentBotTeamsChanged: (callback) => {
+    const listener = (_event, teams) => callback(teams);
+    ipcRenderer.on('project-agent:bot-teams-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:bot-teams-changed', listener);
+  },
   onProjectAgentGlobalPreferencesChanged: (callback) => {
     const listener = (_event, snapshot) => callback(snapshot);
     ipcRenderer.on('project-agent:global-preferences-changed', listener);

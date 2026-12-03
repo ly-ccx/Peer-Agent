@@ -15,7 +15,9 @@ mod evidence;
 mod files;
 mod model_config;
 mod platform;
-pub use approvals::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval};
+pub use approvals::{
+    ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, ProjectTurnApproval,
+};
 pub use evidence::{EvidenceIndexStore, HostToolEvidence};
 pub use model_config::{ModelConfigSnapshot, ModelConfigStore, ModelConfigTransaction};
 mod interactive_result;
@@ -121,6 +123,7 @@ pub use lease::{
     HostLeaseStore, HostSurface, LeaseToken,
 };
 pub use lock::DirectoryLock;
+pub use policy::vault_rules;
 pub use policy::{PolicyInitialization, PolicyStore, PolicyUpdateError};
 use std::fmt;
 
@@ -250,3 +253,6 @@ fn valid_id(id: &str, workspace: bool) -> bool {
 pub mod memory_governance;
 pub mod memory_markdown;
 pub mod memory_migration_io;
+pub mod pages;
+pub mod presence;
+pub mod vault;

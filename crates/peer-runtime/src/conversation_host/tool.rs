@@ -320,6 +320,7 @@ impl Host<'_> {
             write_scope: write_scope.as_ref(),
             requires_process_approval: effect.requires_process_approval(),
             requires_once_approval: effect.requires_once_approval(),
+            requires_scoped_approval: effect.requires_scoped_approval(),
             resource_scopes: &scopes,
         };
         let mut hook =

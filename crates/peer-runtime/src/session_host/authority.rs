@@ -106,6 +106,7 @@ impl PendingPermission {
 pub enum LocalPermissionDecision {
     Approve,
     ApproveSession,
+    ApprovePersistent,
     Deny,
     Cancel,
     Unavailable,
@@ -540,7 +541,7 @@ impl NativeSessionHost {
                     None,
                     None,
                 ),
-                LocalPermissionDecision::Deny => (
+                LocalPermissionDecision::Deny | LocalPermissionDecision::ApprovePersistent => (
                     ApprovalState::Denied,
                     ApprovalDecision::LocalUser,
                     Some("local_user_denied"),

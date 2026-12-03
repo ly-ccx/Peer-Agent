@@ -354,6 +354,17 @@ impl MemoryDirectory {
         }
     }
 
+    pub(crate) fn replace(&self, stage: &str, target: &str) -> Result<()> {
+        self.check_current()?;
+        #[cfg(unix)]
+        rustix::fs::renameat(&self.file, stage, &self.file, target)
+            .map_err(|error| safe_io(error.into()))?;
+        #[cfg(windows)]
+        fs::rename(self.path.join(stage), self.path.join(target)).map_err(safe_io)?;
+        self.check_current()?;
+        self.sync().map_err(safe_io)
+    }
+
     /// An exchange preserves the actual target inode, including any writes to
     /// already open handles. The caller must validate the displaced entry.
     #[cfg(unix)]

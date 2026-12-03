@@ -255,6 +255,7 @@ pub struct ProjectAgentRunner {
     activities: Mutex<Activities>,
     statuses: Arc<Mutex<HashMap<String, String>>>,
     activity_listener: Mutex<Option<ActivityListener>>,
+    page_changed_listener: Mutex<Option<crate::pages::tools::PageChangedListener>>,
     direct_permission_factory: Mutex<Option<DirectPermissionFactory>>,
 }
 
@@ -301,6 +302,7 @@ impl ProjectAgentRunner {
             activities: Mutex::new(Activities::default()),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             activity_listener: Mutex::new(None),
+            page_changed_listener: Mutex::new(None),
             direct_permission_factory: Mutex::new(None),
         }
     }
@@ -358,6 +360,12 @@ impl ProjectAgentRunner {
     pub fn set_activity_listener(&self, listener: Option<ActivityListener>) {
         if let Ok(mut guard) = self.activity_listener.lock() {
             *guard = listener;
+        }
+    }
+
+    pub fn set_page_changed_listener(&self, listener: crate::pages::tools::PageChangedListener) {
+        if let Ok(mut guard) = self.page_changed_listener.lock() {
+            *guard = Some(listener);
         }
     }
 
@@ -3329,6 +3337,12 @@ impl ProjectAgentRunner {
             model.provider(),
             model.model_id()
         );
+        let home = self.data_home.clone();
+        let vault_rules = read_context("vault_global_rules", move || {
+            peer_store::vault::Vault::new(&home).global_rules().ok()
+        })
+        .await
+        .flatten();
         let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
             let prior = self.context_tracker.prior(&context_id, epoch);
             crate::system_context::assemble_thread_context(
@@ -3341,6 +3355,7 @@ impl ProjectAgentRunner {
                     model: model.model_id(),
                     turn_kind: opts.kind,
                     instructions: &instructions,
+                    vault_rules: vault_rules.as_ref(),
                     memories: if include_memory { &memories } else { &[] },
                     sessions: &sessions,
                     objectives: &objectives,
@@ -3534,6 +3549,18 @@ impl ProjectAgentRunner {
             .user_inputs
             .iter()
             .any(|input| input.surface == "remote");
+        providers.push(Box::new(crate::pages::tools::PageTools {
+            home: self.data_home.clone(),
+            workspace: opts.workspace_id.to_owned(),
+            epoch: Some(host_epoch.clone()),
+            coordination: Arc::clone(&self.coordination),
+            listener: self
+                .page_changed_listener
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone()),
+            remote,
+        }));
         if global
             && opts.kind == "user"
             && !opts.user_inputs.is_empty()
@@ -3587,8 +3614,9 @@ impl ProjectAgentRunner {
             }
             if remote {
                 capabilities.retain(|id| {
-                    !crate::verifier::WORKER_CAPABILITY_CEILING.contains(&id.as_str())
-                        || crate::verifier::READ_ONLY_CAPABILITY_CEILING.contains(&id.as_str())
+                    !matches!(id.as_str(), "local.page.create" | "local.page.update")
+                        && (!crate::verifier::WORKER_CAPABILITY_CEILING.contains(&id.as_str())
+                            || crate::verifier::READ_ONLY_CAPABILITY_CEILING.contains(&id.as_str()))
                 });
             }
             capabilities
@@ -4437,6 +4465,7 @@ impl ProjectAgentRunner {
                     "toolCallId": call_id,
                     "capabilityId": cap_id,
                     "effectStatus": result["status"],
+                    "dispatchOutcome": if direct_result.background { json!("unknown") } else { result["evidence"]["dispatchOutcome"].clone() },
                 }));
 
                 if tool_output["error"]
@@ -5031,6 +5060,11 @@ impl ProjectAgentRunner {
             "finishedAt": finished_at,
             "durationMs": duration_ms,
             "outcome": outcome_label,
+            "completedForPresence": matches!(final_end, TurnEndKind::ReplyCommitted { .. })
+                && !cancel.is_cancelled()
+                && rounds_record.iter().flat_map(|round| round["toolCalls"].as_array().into_iter().flatten())
+                    .all(|call| call["effectStatus"].as_str().is_none_or(|status| status == "success")
+                        && call["dispatchOutcome"].as_str().is_none_or(|outcome| outcome != "unknown")) ,
             "wakeReportReadDegraded": wake_report_read_degraded,
             "wakeBudgetNudged": wake_budget_nudged,
             "wakeBudgetExhausted": opts.kind == "wake" && budget_exhausted,

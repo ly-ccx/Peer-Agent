@@ -72,7 +72,7 @@ pub(super) fn inspect_schema(
     if !matches!(version, 0 | 1) {
         return Err(StoreError::PolicyUnavailable);
     }
-    let unexpected:i64=connection.query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND ((type='table' AND name NOT IN ('access_policy','access_meta')) OR type IN ('view','trigger'))",[],|r|r.get(0)).map_err(|_|StoreError::PolicyUnavailable)?;
+    let unexpected:i64=connection.query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND ((type='table' AND name NOT IN ('access_policy','access_meta','vault_rules','vault_rule_events','vault_rule_matches','vault_rule_operations','vault_approval_intents')) OR type IN ('view','trigger'))",[],|r|r.get(0)).map_err(|_|StoreError::PolicyUnavailable)?;
     if unexpected != 0 {
         return Err(StoreError::PolicyUnavailable);
     }

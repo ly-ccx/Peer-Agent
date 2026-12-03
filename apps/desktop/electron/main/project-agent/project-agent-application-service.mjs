@@ -1621,6 +1621,10 @@ export function createProjectAgentApplicationService({
     ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),
     globalPreferencesGet: () => globalBotRpc('projectBotGlobalPreferencesGet'),
     globalPreferencesUpdate: payload => globalBotRpc('projectBotGlobalPreferencesUpdate', payload),
+    persistentWorkspaceRequest: ({ method, params } = {}) => classicCoreBridge?.isAvailable?.()
+      ? classicCoreBridge.persistentWorkspaceRequest(method, params) : { ok: false, code: 'RUNTIME_UNAVAILABLE' },
+    botTeamsGet: () => globalBotRpc('botTeamsGet'),
+    botTeamsUpdate: payload => globalBotRpc('botTeamsUpdate', payload),
     diagnostics: (...args) => typeof diagnostics === 'function' ? diagnostics(...args) : { ok: false, code: 'DIAGNOSTICS_UNAVAILABLE' },
     takeoverHost,
     controlRecovery,

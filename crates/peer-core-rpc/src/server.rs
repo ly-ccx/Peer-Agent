@@ -125,6 +125,7 @@ pub struct PeerHub {
     next_client_id: AtomicU64,
     next_host_call_id: AtomicU64,
     clients: Mutex<HashMap<u64, ClientSlot>>,
+    presence_runtime: Mutex<std::sync::Weak<ProjectHostRuntime>>,
 }
 
 impl PeerHub {
@@ -133,6 +134,7 @@ impl PeerHub {
             next_client_id: AtomicU64::new(1),
             next_host_call_id: AtomicU64::new(1),
             clients: Mutex::new(HashMap::new()),
+            presence_runtime: Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -440,6 +442,22 @@ impl RpcPeer {
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> io::Result<()> {
+        if matches!(
+            method,
+            "project.bot.changed"
+                | "project.bot.conversationChanged"
+                | "project.bot.activity"
+                | "project.matter.changed"
+                | "project.bot.globalPreferences.changed"
+        ) && let Some(runtime) = self
+            .hub
+            .presence_runtime
+            .lock()
+            .ok()
+            .and_then(|runtime| runtime.upgrade())
+        {
+            runtime.invalidate_presence(method, &params);
+        }
         self.hub.broadcast_notification(method, params).await
     }
 
@@ -723,6 +741,10 @@ impl CoreEngine {
             )
             .map_err(|err| io::Error::other(err.detail))?,
         );
+        if let Ok(mut runtime) = hub.presence_runtime.lock() {
+            *runtime = Arc::downgrade(&project_host);
+        }
+        project_host.start_presence();
 
         Ok(Arc::new(Self {
             config,
@@ -824,6 +846,13 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
+    pub(crate) async fn project_write_guard(
+        &self,
+        params: &Value,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.engine.project_io.write_key(params).await
+    }
+
     pub fn snapshot_external_capabilities(
         &self,
     ) -> Result<Vec<ExternalCapabilityManifest>, RpcError> {

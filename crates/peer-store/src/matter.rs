@@ -294,7 +294,7 @@ pub struct MatterRead<'a> {
     version: i64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MatterGroup {
     NeedsYou,
     Active,
@@ -302,7 +302,45 @@ pub enum MatterGroup {
     Cancelled,
 }
 
+#[derive(Default)]
+pub struct MatterPresenceFacts {
+    pub active: u64,
+    pub blocked: bool,
+    pub decisions: Vec<String>,
+    pub completion: Option<(String, String)>,
+}
+
 impl MatterRead<'_> {
+    pub fn presence_facts(&self) -> MatterStoreResult<MatterPresenceFacts> {
+        let mut statement = self.db.prepare(
+            "SELECT matter_id, status, needs_you,
+                    json_extract(document, '$.needsYouDecision.requestId'),
+                    json_extract(document, '$.waiting.reason')
+               FROM matters WHERE scope=?1 AND status NOT IN ('delivered','cancelled')",
+        )?;
+        let mut rows = statement.query([self.scope])?;
+        let mut facts = MatterPresenceFacts::default();
+        while let Some(row) = rows.next()? {
+            facts.active += 1;
+            let status: String = row.get(1)?;
+            let needs_you: bool = row.get(2)?;
+            let decision: Option<String> = row.get(3)?;
+            if needs_you {
+                if let Some(decision) = decision {
+                    facts.decisions.push(decision);
+                }
+            } else if status == "waiting" && row.get::<_, Option<String>>(4)?.is_some() {
+                facts.blocked = true;
+            }
+        }
+        facts.completion = self.db.query_row(
+            "SELECT matter_id, delivered_at FROM matters WHERE scope=?1 AND status='delivered' AND delivered_at IS NOT NULL
+             ORDER BY delivered_at DESC, number DESC LIMIT 1",
+            [self.scope], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?;
+        Ok(facts)
+    }
+
     pub fn replay(
         &self,
         operation: &str,

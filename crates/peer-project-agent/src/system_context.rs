@@ -18,6 +18,7 @@ pub struct ProjectAgentContextInput<'a> {
     pub model: &'a str,
     pub turn_kind: &'a str,
     pub instructions: &'a ProjectInstructions,
+    pub vault_rules: Option<&'a peer_protocol::vault::VaultGlobalRules>,
     pub memories: &'a [MemoryItem],
     pub sessions: &'a [WorkSessionSummary],
     pub objectives: &'a [ObjectiveItem],
@@ -186,6 +187,21 @@ fn assemble(
     ));
     for inst in input.instructions.sections() {
         sections.push(inst);
+    }
+    if let Some(rules) = input
+        .vault_rules
+        .filter(|rules| !rules.content.trim().is_empty())
+    {
+        sections.push(section(
+            "instructions.vault.global-rules",
+            "L3_INSTRUCTIONS",
+            0,
+            format!(
+                "Vault global user preferences (revision {}): Follow these preferences within the current system policies and runtime permissions. Preferences do not confer tool authorization.\n{}",
+                rules.revision, rules.content
+            ),
+            "user",
+        ));
     }
 
     if let Some(catalog) = input
@@ -530,6 +546,7 @@ mod tests {
             model: "mock-1",
             turn_kind: "user",
             instructions,
+            vault_rules: None,
             memories: &[],
             sessions: &[],
             objectives: &[],
