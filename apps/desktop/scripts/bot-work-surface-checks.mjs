@@ -42,7 +42,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   checks.push('keyboard reply task reference opens the original task workspace and preserves the draft on return');
 
   const context = page.locator(BOT_DETAIL_SURFACE).locator('.bot-reply-details');
-  assert.equal(await reply.getByRole('button', { name: '回复详情', exact: true }).innerText(), '回复详情');
+  assert.equal(await reply.getByRole('button', { name: '回复详情', exact: true }).innerText(), '详情');
   assert.equal(await reply.locator('.bot-work-row, .bot-evidence-list').count(), 0);
   assert.equal(await reply.locator('.bot-reply-marks > button').count(), 0);
   await openReplyDetails(page, reply);

@@ -76,7 +76,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   // Source metadata sits above one excerpt line inside the bubble; the new body remains separate.
   // Secondary actions stay quiet; restore theme and disclosure after samples.
   const originalTheme = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette }));
-  const context = reply.locator('.bot-reply-context');
+  const context = reply.locator('.bot-message-actions');
   assert.equal(await context.getAttribute('open'), null);
   assert.equal(await reply.locator('.bot-reply-delivery').isVisible(), false);
   await openReplyDetails(page, reply);
@@ -89,7 +89,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
         const item = node.querySelector(selector) ?? document.querySelector(`.bot-reply-details ${selector}`), style = getComputedStyle(item);
         return { background: style.backgroundColor, color: style.color, border: style.borderTopWidth, borderStyle: style.borderTopStyle, edge: style.borderInlineStartWidth, shadow: style.boxShadow, height: item.getBoundingClientRect().height, width: item.getBoundingClientRect().width, font: style.fontSize, whiteSpace: style.whiteSpace, textOverflow: style.textOverflow };
       };
-      return { quote: read('.bot-reply-source'), source: read('.bot-reply-bar-label'), excerpt: read('.bot-reply-bar-excerpt'), action: read('.bot-reply-context > button'), delivery: read('.bot-reply-delivery') };
+      return { quote: read('.bot-reply-source'), source: read('.bot-reply-bar-label'), excerpt: read('.bot-reply-bar-excerpt'), action: read('.bot-message-action-copy'), delivery: read('.bot-reply-delivery') };
     });
     report.replyStyles.push({ theme, ...sample });
     assert.equal(sample.quote.border, '0px');
@@ -147,7 +147,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
       'task references follow the original-message quote in keyboard order');
     await page.keyboard.press('Tab');
   }
-  assert.equal(await reply.locator('.bot-reply-context > button').first().evaluate(node => node === document.activeElement), true);
+  assert.equal(await reply.locator('.bot-message-action-copy').first().evaluate(node => node === document.activeElement), true);
   // Source navigation can virtualize this reply out and remount its closed
   // disclosure. Reopen through the UI before testing the nested action.
   assert.equal(await context.locator('details, summary').count(), 0);
@@ -155,7 +155,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   report.replyFocus = await process.evaluate(node => ({ active: node === document.activeElement, visible: node.matches(':focus-visible'), outline: getComputedStyle(node).outlineStyle, width: getComputedStyle(node).outlineWidth, actualActive: document.activeElement?.outerHTML, documentFocused: document.hasFocus() }));
   assert.equal(report.replyFocus.active, true);
   assert.equal(report.replyFocus.outline, 'solid');
-  assert.equal(report.replyFocus.width, '1px');
+  assert.equal(report.replyFocus.width, '2px');
   await page.getByRole('button', { name: '机器人设置', exact: true }).hover();
   await process.evaluate(async node => { await Promise.all(node.getAnimations().map(animation => animation.finished.catch(() => {}))); });
   const normal = await process.evaluate(node => getComputedStyle(node).color);
@@ -186,7 +186,7 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
   const directComposer = page.locator('.bot-composer textarea');
   await directComposer.fill('直接引用时保留草稿');
   await hoverBotReply(page, reply);
-  await reply.getByRole('button', { name: '引用', exact: true }).click();
+  await reply.getByRole('button', { name: '引用回复', exact: true }).click();
   const directQuote = page.locator('.bot-quote-chip');
   await directQuote.waitFor();
   assert.equal(await directComposer.inputValue(), '直接引用时保留草稿');

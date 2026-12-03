@@ -67,7 +67,9 @@ export { agentFailurePresentation } from './recoveryPresentation.ts';
 
 export interface BotChatMeta {
   readonly workId?: string;
-  readonly diagnosticTiming?: { readonly startedAt: string };
+  readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
+  readonly modelLabel?: string;
+  readonly modelId?: string;
   readonly sessionStates?: readonly ReplySessionState[];
   readonly replyTo?: readonly string[];
   readonly sources?: readonly string[];
@@ -204,7 +206,7 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
   const cards = readBotCards(raw.cards);
   if (kind === 'system_card' && cards.length && cards.every(card => card.kind === 'verdict')) return null;
   const material = projectResourceFeedbackTransport(raw.resourceFeedback, raw.attachments);
-  const meta = readMeta(raw.meta);
+  const meta = readMeta(raw);
   const replyTo = readStringList(raw.replyTo).length > 0 ? readStringList(raw.replyTo) : (meta.replyTo ?? []);
   const sources = readStringList(raw.sources).length > 0 ? readStringList(raw.sources) : (meta.sources ?? []);
   return {
@@ -698,17 +700,27 @@ export function formatConversationSeparator(
   return when;
 }
 
-function readMeta(value: unknown): BotChatMeta {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const record = value as Record<string, unknown>;
+function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
+  const hasMeta = raw.meta !== null && typeof raw.meta === 'object' && !Array.isArray(raw.meta);
+  const record = hasMeta ? raw.meta as Record<string, unknown> : {};
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
-  const timing = record.diagnosticTiming as { startedAt?: unknown } | undefined;
+  const timing = record.diagnosticTiming as { startedAt?: unknown; durationMs?: unknown } | undefined;
   const startedAt = readString(timing?.startedAt);
+  const durationMs = [raw.durationMs, timing?.durationMs].find((value): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  const modelLabel = readString(record.modelLabel) || readString(raw.modelLabel);
+  const modelId = readString(record.modelId) || readString(raw.modelId);
+  if (!hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
-    ...(startedAt ? { diagnosticTiming: { startedAt } } : {}),
+    ...(startedAt || durationMs !== undefined ? { diagnosticTiming: {
+      ...(startedAt ? { startedAt } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    } } : {}),
+    ...(modelLabel ? { modelLabel } : {}),
+    ...(modelId ? { modelId } : {}),
     sources: readStringList(record.sources),
     sessionStates: Array.isArray(record.sessionStates) ? record.sessionStates.flatMap((item: unknown) => {
       if (!item || typeof item !== 'object') return [];

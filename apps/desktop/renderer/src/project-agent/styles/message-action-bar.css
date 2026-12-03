@@ -1,0 +1,165 @@
+.bot-message-actions {
+  --message-copy-bg: rgba(45, 157, 103, 0.11);
+  --message-copy-ink: #1f8252;
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 2px;
+  min-height: 28px;
+  max-width: 100%;
+  margin-top: 6px;
+  opacity: 0;
+  transform: translateY(-1px);
+  pointer-events: none;
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+[data-theme="dark"] .bot-message-actions {
+  --message-copy-bg: rgba(83, 199, 140, 0.14);
+  --message-copy-ink: #66d99e;
+}
+
+/* The message columns already space their children by 8px and 7px. */
+.bot-reply > .bot-message-actions { margin-top: -2px; }
+.bot-user > .bot-message-actions { margin-top: -1px; align-self: flex-end; }
+
+.bot-message-actions[data-latest="true"] {
+  opacity: 0.78;
+  transform: none;
+  pointer-events: auto;
+}
+
+@media (hover: none), (forced-colors: active) {
+  .bot-message-actions {
+    opacity: 0.78;
+    transform: none;
+    pointer-events: auto;
+  }
+}
+
+.bot-thread-row:is(:hover, :focus-within) .bot-message-actions,
+:is(.bot-user, .bot-reply):is(:hover, :focus-within) > .bot-message-actions,
+.bot-message-actions[data-pinned="true"] {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+.bot-message-actions > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  border: 0;
+  border-radius: calc(var(--ui-radius-control-compact) - 1px);
+  padding: 0;
+  background: transparent;
+  color: var(--graphite-soft);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, transform 90ms ease;
+}
+
+.bot-message-actions > button:hover,
+.bot-message-actions > button[aria-expanded="true"] {
+  background: var(--paper-hover);
+  color: var(--graphite-base);
+}
+
+.bot-message-actions > button:active { transform: scale(0.95); }
+.bot-message-actions > button:focus-visible {
+  outline: 2px solid var(--azure-seal);
+  outline-offset: -2px;
+}
+
+.bot-message-actions > button > svg { flex: none; }
+
+.bot-message-action-icon {
+  position: relative;
+  flex: none;
+  width: 28px;
+}
+
+.bot-message-actions > .bot-message-action-copy {
+  interpolate-size: allow-keywords;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, transform 90ms ease, width 150ms ease, padding 150ms ease;
+}
+
+.bot-message-actions > .bot-message-action-copy[data-copied="true"] {
+  width: auto;
+  padding: 0 9px 0 7px;
+  background: var(--message-copy-bg);
+  color: var(--message-copy-ink);
+}
+
+.bot-message-action-icon[data-copied="true"] > span {
+  min-width: 0;
+  overflow: clip;
+}
+
+.bot-message-action-icon::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 6px);
+  transform: translate(-50%, -2px);
+  z-index: 20;
+  padding: 3px 7px;
+  border-radius: calc(var(--ui-radius-chip) - 2px);
+  background: var(--graphite-base);
+  color: var(--paper-sheet);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.bot-message-action-icon:is(:hover, :focus-visible, [data-failed="true"])::after {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.bot-message-action-icon[data-copied="true"]::after { content: none; }
+
+.bot-message-action-separator {
+  flex: none;
+  width: 1px;
+  height: 12px;
+  margin-inline: 4px;
+  background: var(--graphite-hairline);
+}
+
+.bot-message-actions > .bot-message-action-details {
+  min-width: 0;
+  padding-inline: 8px;
+  color: var(--graphite-fade);
+  font-size: 11.5px;
+}
+
+.bot-message-action-details > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-message-action-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-message-actions,
+  .bot-message-actions > button,
+  .bot-message-actions > .bot-message-action-copy,
+  .bot-message-action-icon::after { transition: none; }
+  .bot-message-actions > button:active { transform: none; }
+}

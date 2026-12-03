@@ -75,7 +75,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
           return { ...scroll(node), distance };
         };
         const tinyBody = body('tiny');
-        const context = get('#bot-msg-fit-tiny .bot-reply-context');
+        const context = get('#bot-msg-fit-tiny .bot-message-actions');
         const continuous = get('#bot-msg-fit-paused').querySelectorAll('.bot-continuous-paragraphs > .bot-reply-body');
         const thread = get('.bot-thread');
         const style = getComputedStyle(tinyBody);

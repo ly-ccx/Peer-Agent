@@ -10,14 +10,14 @@ import { stripHistoricalLocalRecordForDisplay } from '../../chat/state/historica
 function loadReplyBubble() {
   const renderedMarkdown: string[] = [];
   const quotedValues: string[] = [];
-  let replyContextQuote: (() => void) | undefined;
+  let actionBarQuote: (() => void) | undefined;
 
   const stubComponent = (name: string) => (props: Record<string, unknown>) => {
     if (name === 'MarkdownMessage' && typeof props.content === 'string') {
       renderedMarkdown.push(props.content);
     }
-    if (name === 'ReplyContext') {
-      replyContextQuote = typeof props.onQuote === 'function' ? (props.onQuote as () => void) : undefined;
+    if (name === 'MessageActionBar') {
+      actionBarQuote = typeof props.onQuote === 'function' ? (props.onQuote as () => void) : undefined;
     }
     if (name === 'BotNarration' && Array.isArray(props.segments)) {
       for (const seg of props.segments as Array<{ text?: string }>) {
@@ -37,7 +37,7 @@ function loadReplyBubble() {
       ReplyResourceContext: ({ children }: { children: unknown }) => children,
     },
     './BotSelectionQuote': { BotSelectionQuote: stubComponent('BotSelectionQuote') },
-    './ReplyContext': { ReplyContext: stubComponent('ReplyContext') },
+    './MessageActionBar': { MessageActionBar: stubComponent('MessageActionBar') },
     './CardView': { CardView: stubComponent('CardView') },
     './ReplyAnchors': { ReplyAnchors: stubComponent('ReplyAnchors') },
     './BotNarration': { BotNarration: stubComponent('BotNarration') },
@@ -78,7 +78,7 @@ function loadReplyBubble() {
     render(content: string, narration: Array<{ id: string; text: string }> = []) {
       renderedMarkdown.length = 0;
       quotedValues.length = 0;
-      replyContextQuote = undefined;
+      actionBarQuote = undefined;
       const tree = exports.ReplyBubble({
         workspaceId: 'ws-1',
         message: {
@@ -112,9 +112,9 @@ function loadReplyBubble() {
       collect(tree);
       return {
         rendered: [...renderedMarkdown],
-        replyContextQuote,
+        actionBarQuote,
         triggerQuote: () => {
-          replyContextQuote?.();
+          actionBarQuote?.();
           return [...quotedValues];
         },
       };
@@ -135,7 +135,7 @@ test('ReplyBubble replaces pure DSML markup with localized fallback and disables
 
   const pure = harness.render(dsml, [{ id: 'seg-1', text: dsml }]);
   assert.deepEqual(pure.rendered, ['该回复仅包含无效的工具调用格式，已自动隐藏。请重试或继续追问。']);
-  assert.equal(pure.replyContextQuote, undefined);
+  assert.equal(pure.actionBarQuote, undefined);
 
   const mixed = harness.render(`前一半排查完成。\n\n${dsml}`);
   assert.deepEqual(mixed.rendered, ['前一半排查完成。']);
@@ -145,15 +145,17 @@ test('ReplyBubble replaces pure DSML markup with localized fallback and disables
 function loadContinuousAndNarration() {
   const renderedMarkdown: string[] = [];
   const renderedBodyCount = { value: 0 };
-  let capturedPresenceQuote: (() => void) | undefined;
+  let capturedActionQuote: (() => void) | undefined;
+  let copyContent: unknown;
   let selectionQuoteCount = 0;
 
   const stubComponent = (name: string) => (props: Record<string, unknown>) => {
     if (name === 'MarkdownMessage' && typeof props.content === 'string') {
       renderedMarkdown.push(props.content);
     }
-    if (name === 'ReplyPresence') {
-      capturedPresenceQuote = typeof props.onQuote === 'function' ? (props.onQuote as () => void) : undefined;
+    if (name === 'MessageActionBar') {
+      copyContent = props.content;
+      capturedActionQuote = typeof props.onQuote === 'function' ? (props.onQuote as () => void) : undefined;
     }
     if (name === 'BotSelectionQuote') {
       selectionQuoteCount += 1;
@@ -174,7 +176,9 @@ function loadContinuousAndNarration() {
     './BotSelectionQuote': { BotSelectionQuote: stubComponent('BotSelectionQuote') },
     './CardView': { CardView: stubComponent('CardView') },
     './ReplyAnchors': { ReplyAnchors: stubComponent('ReplyAnchors') },
+    '@peer-agent/protocol': { parseQuietReply },
     './ReplyPresence': { ReplyPresence: stubComponent('ReplyPresence') },
+    './MessageActionBar': { MessageActionBar: stubComponent('MessageActionBar') },
     './ReplyTaskReferences': { ReplyTaskReferences: stubComponent('ReplyTaskReferences') },
   };
 
@@ -220,7 +224,8 @@ function loadContinuousAndNarration() {
     renderContinuous(reply: Record<string, unknown>) {
       renderedMarkdown.length = 0;
       renderedBodyCount.value = 0;
-      capturedPresenceQuote = undefined;
+      capturedActionQuote = undefined;
+      copyContent = undefined;
       selectionQuoteCount = 0;
       const quoted: Array<{ id: string; excerpt: string }> = [];
       const tree = ContinuousReply({
@@ -247,10 +252,11 @@ function loadContinuousAndNarration() {
       return {
         rendered: [...renderedMarkdown],
         bodyCount: renderedBodyCount.value,
-        hasQuoteButton: Boolean(capturedPresenceQuote),
+        hasQuoteButton: Boolean(capturedActionQuote),
+        copyContent,
         selectionQuoteCount,
         triggerQuote: () => {
-          capturedPresenceQuote?.();
+          capturedActionQuote?.();
           return quoted;
         },
       };
@@ -291,6 +297,7 @@ test('ContinuousReply and BotNarration hide pure DSML pills and preserve clean p
   assert.deepEqual(deliveredPure.rendered, ['该回复仅包含无效的工具调用格式，已自动隐藏。请重试或继续追问。']);
   assert.equal(deliveredPure.bodyCount, 1);
   assert.equal(deliveredPure.hasQuoteButton, false);
+  assert.equal(deliveredPure.copyContent, '');
   assert.equal(deliveredPure.selectionQuoteCount, 0);
 
   const deliveredMixed = harness.renderContinuous({
@@ -313,6 +320,7 @@ test('ContinuousReply and BotNarration hide pure DSML pills and preserve clean p
   });
   assert.deepEqual(deliveredMixed.rendered, ['已完成检查。']);
   assert.equal(deliveredMixed.hasQuoteButton, true);
+  assert.equal(deliveredMixed.copyContent, '已完成检查。');
   assert.equal(deliveredMixed.selectionQuoteCount, 1);
   assert.deepEqual(deliveredMixed.triggerQuote(), [{ id: 'reply-msg-2', excerpt: '已完成检查。' }]);
 
@@ -327,6 +335,7 @@ test('ContinuousReply and BotNarration hide pure DSML pills and preserve clean p
   });
   assert.deepEqual(livePure.rendered, []);
   assert.equal(livePure.bodyCount, 0);
+  assert.equal(livePure.copyContent, undefined);
 
   const narration = harness.renderNarration([{ id: 'seg-1', text: dsml }]);
   assert.equal(narration.isNull, true);

@@ -2,6 +2,7 @@ import { ResourceFeedbackCards } from './ResourceFeedbackCards';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import type { ProjectInputMutationResult } from '@peer-agent/protocol';
 import type { BotChatMessage } from '../state/botConversationState';
+import { MessageActionBar } from './MessageActionBar';
 import { BotAttachments } from './BotAttachments';
 import { ReplyAnchorPreview } from './ReplyAnchors';
 import type { ReplyAnchor } from '../state/replyReferenceState';
@@ -20,6 +21,7 @@ export function UserBubble({
   i18n,
   anchors,
   onJump,
+  onQuote,
   onRetry,
   onDiscard,
   onRestoreToDraft,
@@ -34,6 +36,7 @@ export function UserBubble({
   readonly i18n: I18nRuntime;
   readonly anchors: ReadonlyMap<string, ReplyAnchor>;
   readonly onJump: (messageId: string) => void;
+  readonly onQuote?: (excerpt: string) => void;
   readonly onRetry: (inputId: string) => void;
   readonly onDiscard?: (inputId: string) => Promise<ProjectInputMutationResult> | void;
   readonly onRestoreToDraft?: (inputId: string) => Promise<ProjectInputMutationResult> | void;
@@ -172,6 +175,8 @@ export function UserBubble({
             : <span key={`${item.kind}-${index}`}>{markText(item)}</span>
         ))}
       </div>
+      <MessageActionBar i18n={i18n} content={message.content}
+        onQuote={onQuote && !message.pending && message.content.trim() ? () => onQuote(message.content) : undefined} />
     </article>
   );
 }

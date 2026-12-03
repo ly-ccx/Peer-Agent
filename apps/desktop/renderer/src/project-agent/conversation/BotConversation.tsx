@@ -60,6 +60,8 @@ export function BotConversation({
   taskRequest = null,
   replyDetailsId = null,
   replyDetailsTarget = null,
+  expandedReplyId,
+  onCloseReplyDetails,
   workPanelTarget = null,
   newConversationTarget = null,
   taskWorkspace,
@@ -98,6 +100,8 @@ export function BotConversation({
   readonly taskRequest?: TaskConversationRequest | null;
   readonly replyDetailsId?: string | null;
   readonly replyDetailsTarget?: HTMLElement | null;
+  readonly expandedReplyId?: string | null;
+  readonly onCloseReplyDetails?: () => void;
   readonly workPanelTarget?: HTMLElement | null;
   readonly newConversationTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
@@ -319,13 +323,18 @@ export function BotConversation({
           onLocateSession={onLocateSession}
           onOpenMatter={onOpenMatter}
           onOpenMatterEvidence={openEvidence}
-          onOpenDetails={(replyId) => {
-            onInspect?.({
+          expandedReplyId={expandedReplyId}
+          onOpenDetails={onInspect ? (replyId) => {
+            if (expandedReplyId && (expandedReplyId === replyId || relatedReply && replyRowContains(relatedReply, replyId))) {
+              onCloseReplyDetails?.();
+              return;
+            }
+            onInspect({
               replyId,
               evidence: null,
               rounds: null,
             });
-          }}
+          } : undefined}
         />
       )}
       {newConversationError ? <p className="bot-thread-error" role="status">{i18n.t(newConversationError === 'busy' ? 'globalBot.conversation.busy' : 'globalBot.conversation.failed')}</p> : null}

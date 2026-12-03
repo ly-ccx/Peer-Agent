@@ -4,7 +4,7 @@ import path from 'node:path';
 /** Assert the actual rendered bubble edge, rather than the full-width article. */
 export async function checkReplyPresence({ page, reply, report, until, state, quiet = false, captureDirectory, shot }) {
   const samples = report.replyPresence ??= { cases: [] };
-  const footer = reply.locator('.bot-reply-context');
+  const footer = reply.locator('.bot-reply-context, .bot-message-actions');
   if (quiet) {
     // Public prose keeps a concise single-line activity cue; parameters, results and elapsed-time copy stay in details.
     const labels = await footer.locator('.bot-context-running').allTextContents();
@@ -20,19 +20,18 @@ export async function checkReplyPresence({ page, reply, report, until, state, qu
       + ':scope > .bot-cards > .bot-unavailable-reply > .bot-reply-body')];
     const bubble = bubbles.findLast(element => element.getBoundingClientRect().width > 0);
     if (!bubble) return null;
-    const body = bubble.getBoundingClientRect(), style = getComputedStyle(bubble), footerNode = node.querySelector('.bot-reply-context');
+    const body = bubble.getBoundingClientRect(), style = getComputedStyle(bubble), footerNode = node.querySelector('.bot-reply-context, .bot-message-actions');
     const buttonNode = footerNode.querySelector('button');
     if (!buttonNode) return null;
     const footer = footerNode.getBoundingClientRect(), button = buttonNode.getBoundingClientRect(), column = node.getBoundingClientRect();
     const anchor = (buttonNode.querySelector('svg') ?? buttonNode.querySelector('span') ?? buttonNode).getBoundingClientRect();
     const textLeft = body.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
     const textRight = body.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
-    const quote = [...footerNode.querySelectorAll(':scope > button')].find(item => item !== buttonNode && item.textContent.trim() === '引用');
-    const quoteRight = quote ? quote.getBoundingClientRect().right : null;
+    const aligned = footerNode.matches('.bot-message-actions') ? Math.abs(body.left - footer.left) <= 1
+      : Math.abs(textLeft - footer.left) <= 1 && Math.abs(textLeft - anchor.left) <= 1;
     return { bodyRight: body.right, bodyLeft: body.left, textLeft, textRight, footerLeft: footer.left, actionLeft: button.left,
       columnRight: column.right, fits: button.left >= column.left && button.right <= column.right && footer.right <= column.right + 1,
-      aligned: Math.abs(textLeft - footer.left) <= 1 && Math.abs(textLeft - anchor.left) <= 1
-        && (quoteRight === null || Math.abs(quoteRight - Math.max(textRight, footer.right)) <= 2),
+      aligned,
       unifiedActivity: !footerNode.querySelector('.bot-context-running') || footerNode.querySelector('button .bot-context-running') !== null,
       stableHeight: footer.height >= 28 && button.height >= 28, singleAction: footerNode.querySelectorAll(':scope > button:not(:disabled)').length >= 1 };
   }), value => value?.aligned);

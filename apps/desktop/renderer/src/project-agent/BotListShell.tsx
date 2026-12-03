@@ -205,6 +205,11 @@ export function BotListShell({
   const publishResourceOwner = useBotResourceOwner(opened?.workspaceId ?? null, onResourceOwnerChange, opened?.profile.agentConversationId, modelControls.path);
   const currentDrawerMemory = drawerLoadedFor === opened?.workspaceId ? drawerMemory : closeDrawer(drawerMemory);
   const detailsVisible = inspect && resources ? resources.detailsVisible : currentDrawerMemory.open;
+  const closeInspect = () => {
+    if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
+    setInspect(current => current?.evidence && current.replyId
+      ? { replyId: current.replyId, evidence: null, rounds: null } : null);
+  };
 
   const activeNavView = currentNavigationView(nav);
   const activeTaskSessionId = activeNavView?.kind === 'task' && activeNavView.workspaceId === opened?.workspaceId
@@ -1038,6 +1043,8 @@ export function BotListShell({
                   historyTotal={openedHistoryTotal}
                   replyDetailsId={inspect?.replyId ?? null}
                   replyDetailsTarget={replyDetailsTarget}
+                  expandedReplyId={detailsVisible && !inspect?.evidence ? inspect?.replyId : null}
+                  onCloseReplyDetails={closeInspect}
                   onInspect={(next) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;
@@ -1198,11 +1205,7 @@ export function BotListShell({
           onTaskConversation={openTaskConversation}
           onOpenTask={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
           onRefreshSessions={work.reload}
-          onCloseInspect={() => {
-            if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
-            setInspect(current => current?.evidence && current.replyId
-              ? { replyId: current.replyId, evidence: null, rounds: null } : null);
-          }}
+          onCloseInspect={closeInspect}
           triggerRef={drawerTriggerRef}
           i18n={i18n}
           isZh={isZh}
