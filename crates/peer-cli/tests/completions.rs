@@ -1,9 +1,6 @@
 //! Public shell entry against the golden scripts and parser vectors, without HOME, JS or a TTY.
 use serde_json::Value;
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 fn contract() -> Value {
     serde_json::from_str(include_str!(
         "../../../packages/protocol/contracts/native-cli/shell-completions.json"
@@ -88,6 +85,8 @@ fn completion_scripts_help_and_usage_match_contract_and_never_create_data() {
 #[cfg(unix)]
 #[test]
 fn printed_bash_completion_actually_completes_models_and_session_actions() {
+    use std::io::Write;
+
     let out = Command::new(binary())
         .args(["completions", "bash"])
         .env_clear()

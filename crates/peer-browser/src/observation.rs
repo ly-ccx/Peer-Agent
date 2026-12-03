@@ -59,10 +59,23 @@ fn next_revision() -> Result<u64> {
         })
         .as_ref()
         .map_err(|e| *e)?;
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        (v < (1 << 53) - 1).then_some(v + 1)
-    })
-    .map_err(|_| BrowserError::BrowserUnavailable)
+    take_revision(next)
+}
+
+fn take_revision(next: &AtomicU64) -> Result<u64> {
+    let mut revision = next.load(Ordering::Relaxed);
+    while revision < (1 << 53) - 1 {
+        match next.compare_exchange_weak(
+            revision,
+            revision + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(taken) => return Ok(taken),
+            Err(current) => revision = current,
+        }
+    }
+    Err(BrowserError::BrowserUnavailable)
 }
 
 #[derive(Default)]
@@ -801,7 +814,16 @@ impl ManagedTarget {
 
 #[cfg(test)]
 mod tests {
-    use super::controlled_text;
+    use super::{AtomicU64, BrowserError, controlled_text, take_revision};
+
+    #[test]
+    fn last_snapshot_revision_is_issued_once() {
+        let last = (1 << 53) - 2;
+        let next = AtomicU64::new(last);
+        assert_eq!(take_revision(&next), Ok(last));
+        assert_eq!(take_revision(&next), Err(BrowserError::BrowserUnavailable));
+        assert_eq!(take_revision(&next), Err(BrowserError::BrowserUnavailable));
+    }
 
     #[test]
     fn url_and_header_secrets_in_accessible_names_are_never_returned() {
