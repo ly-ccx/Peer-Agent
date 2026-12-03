@@ -119,6 +119,35 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 type PendingMap = HashMap<String, oneshot::Sender<Result<Value, RpcError>>>;
 
+/// One connection owns both the reverse-call ID and its cancellation frame.
+struct PendingReverseCall {
+    pending: Arc<Mutex<PendingMap>>,
+    writer: FrameWriter,
+    id: String,
+    sent: bool,
+}
+
+impl Drop for PendingReverseCall {
+    fn drop(&mut self) {
+        let unresolved = self
+            .pending
+            .lock()
+            .is_ok_and(|mut map| map.remove(&self.id).is_some());
+        if self.sent
+            && unresolved
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let writer = self.writer.clone();
+            let notice =
+                json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":self.id}});
+            // Backpressure on cancellation must not extend the caller's deadline.
+            runtime.spawn(async move {
+                let _ = writer.send_value(&notice).await;
+            });
+        }
+    }
+}
+
 struct ClientSlot {
     writer: FrameWriter,
     initialized: bool,
@@ -524,49 +553,31 @@ impl RpcPeer {
             "method": method,
             "params": params,
         });
-        if let Err(err) = writer.send_value(&payload).await {
-            if let Ok(mut map) = pending.lock() {
-                map.remove(&id);
-            }
-            return Err(RpcError::host_call_failed(
-                format!("Failed to write host request: {err}"),
-                None,
-            ));
-        }
-
-        let sleep_timer = tokio::time::sleep(timeout);
-        tokio::pin!(sleep_timer);
-
-        let remove_pending = || {
-            if let Ok(mut map) = pending.lock() {
-                map.remove(&id);
-            }
+        let mut call = PendingReverseCall {
+            pending,
+            writer,
+            id,
+            sent: false,
         };
-
-        tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => {
-                remove_pending();
-                Err(RpcError::shutting_down())
-            }
-            _ = cancel.cancelled() => {
-                remove_pending();
-                Err(RpcError::host_call_failed("Host request cancelled", None))
-            }
-            _ = &mut sleep_timer => {
-                remove_pending();
+        let exchange = async {
+            call.writer.send_value(&payload).await.map_err(|err| {
+                RpcError::host_call_failed(format!("Failed to write host request: {err}"), None)
+            })?;
+            call.sent = true;
+            rx.await.unwrap_or_else(|_| {
                 Err(RpcError::host_call_failed(
-                    format!("Host request '{method}' timed out"),
-                    None,
-                ))
-            }
-            res = rx => match res {
-                Ok(inner) => inner,
-                Err(_) => Err(RpcError::host_call_failed(
                     format!("Host request '{method}' closed before reply"),
                     None,
-                )),
-            }
+                ))
+            })
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(RpcError::shutting_down()),
+            _ = cancel.cancelled() => Err(RpcError::host_call_failed("Host request cancelled", None)),
+            _ = tokio::time::sleep(timeout) => Err(RpcError::host_call_failed(
+                format!("Host request '{method}' timed out"), None)),
+            res = exchange => res,
         }
     }
 }
@@ -1630,4 +1641,77 @@ fn extract_raw_request_id(frame: &[u8]) -> Value {
         }
     }
     Value::Null
+}
+
+#[cfg(test)]
+mod reverse_cancellation_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn timed_out_and_cancelled_calls_notify_only_the_selected_connection() {
+        let hub = Arc::new(PeerHub::new());
+        let (writer, reader) = tokio::io::duplex(8192);
+        let writer = FrameWriterHandle::spawn(writer);
+        let id = hub.register_client(writer.writer());
+        hub.clients
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .initialized = true;
+        let peer = RpcPeer::new(
+            hub.clone(),
+            Some(id),
+            CancellationToken::new(),
+            Duration::from_secs(3),
+        );
+        let mut frames = BufReader::new(reader).lines();
+        for explicit in [true, false] {
+            let cancel = CancellationToken::new();
+            let call = {
+                let peer = peer.clone();
+                let token = cancel.clone();
+                tokio::spawn(async move {
+                    peer.call_host_with_timeout(
+                        "host.ping",
+                        json!({}),
+                        if explicit {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_millis(40)
+                        },
+                        &token,
+                    )
+                    .await
+                })
+            };
+            let request: Value =
+                serde_json::from_str(&frames.next_line().await.unwrap().unwrap()).unwrap();
+            if explicit {
+                cancel.cancel();
+            }
+            assert!(call.await.unwrap().is_err());
+            let notice: Value =
+                serde_json::from_str(&frames.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                notice,
+                json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":request["id"]}})
+            );
+            hub.resolve_pending(
+                id,
+                request["id"].as_str().unwrap(),
+                &json!({"result":"late"}),
+            );
+            assert!(
+                hub.clients.lock().unwrap()[&id]
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        hub.unregister_client(id);
+        writer.finish().await.unwrap();
+    }
 }

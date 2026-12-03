@@ -3,6 +3,10 @@ use peer_protocol::memory::{MemoryRef, MemoryScopeKey};
 use peer_store::{matter::MatterErasureReceipt, memory_governance::MemoryGovernance};
 
 impl MatterService {
+    pub(crate) fn begin_page_read(&mut self) -> Result<()> {
+        Ok(self.store.begin_read_request()?)
+    }
+
     pub(super) fn read<T>(
         &self,
         scope: &str,
@@ -223,5 +227,57 @@ impl MatterService {
             refs, created_ms:occurred, updated_ms:occurred,
         }, &|| false).map_err(|_| error())?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod request_read_tests {
+    use super::*;
+
+    #[test]
+    fn reusable_connection_rechecks_original_refs_after_projection() {
+        let home = tempfile::tempdir().unwrap();
+        let mut service = MatterService::new(home.path());
+        let governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
+        let scope = "protected";
+        let reference = MemoryRef {
+            scope_key: MemoryScopeKey::project(scope).unwrap(),
+            id: "source".into(),
+            revision: peer_protocol::memory::MemoryRevision::from_bytes(b"original"),
+        };
+        let op = Operation {
+            scope,
+            id: "create",
+            actor: Actor::MainBot("input"),
+            memory_refs: std::slice::from_ref(&reference),
+        };
+        service
+            .create_with_operation(
+                &op,
+                parse(json!({"title":"Private","goal":"Protected","doneMeans":"Complete"}))
+                    .unwrap(),
+            )
+            .unwrap();
+        service.begin_page_read().unwrap();
+        assert!(service.page_dossiers("empty", None).unwrap().is_empty());
+        assert_eq!(service.page_dossiers(scope, None).unwrap().len(), 1);
+        let read = service.read(scope, |view| {
+            let private = view.unwrap().list(MatterGroup::Active, None, 10)?;
+            governance
+                .revoke(
+                    &reference,
+                    peer_protocol::memory::MemoryErrorCode::Revoked,
+                    "mid-read",
+                    &|| false,
+                )
+                .unwrap();
+            Ok(private)
+        });
+        assert!(matches!(
+            read,
+            Err(MatterError::Rejected("MEMORY_REFERENCE_UNAVAILABLE"))
+        ));
+        assert!(service.page_dossiers(scope, None).is_err());
+        assert!(service.page_dossiers("empty", None).unwrap().is_empty());
     }
 }

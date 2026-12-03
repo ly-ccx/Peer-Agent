@@ -120,3 +120,4 @@ CREATE TABLE matter_memory_erasures (
     state TEXT NOT NULL CHECK(state IN ('pending','scrubbed','settled')),
     affected_count INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');

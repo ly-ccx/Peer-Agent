@@ -389,11 +389,10 @@ impl PartitionedSearchIndex {
 
 pub struct ConversationSearchIndex {
     conn: Connection,
-    paired_rowids: bool,
 }
 
 impl ConversationSearchIndex {
-    fn init(conn: Connection, paired_rowids: bool) -> Result<Self, ProjectError> {
+    fn init(mut conn: Connection) -> Result<Self, ProjectError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
@@ -412,10 +411,29 @@ impl ConversationSearchIndex {
                USING fts5(id UNINDEXED, title, body, tokenize='trigram');",
         )
         .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Ok(Self {
-            conn,
-            paired_rowids,
-        })
+        // Version zero allowed independent FTS rowids. Publish the rebuilt postings and
+        // generation together so concurrent readers see one consistent index.
+        const PAIRED_ROWIDS: i64 = 1;
+        let generation =
+            |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
+        if generation(&conn).map_err(sql_error)? != PAIRED_ROWIDS {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            match generation(&tx).map_err(sql_error)? {
+                0 => {
+                    tx.execute_batch("DELETE FROM search_fts;
+                        INSERT INTO search_fts(rowid,id,title,body) SELECT rowid,id,title,body FROM search_doc;")
+                        .map_err(sql_error)?;
+                    tx.pragma_update(None, "user_version", PAIRED_ROWIDS)
+                        .map_err(sql_error)?;
+                }
+                PAIRED_ROWIDS => (),
+                _ => return Err(ProjectError::code("SEARCH_INDEX_VERSION_UNSUPPORTED")),
+            }
+            tx.commit().map_err(sql_error)?;
+        }
+        Ok(Self { conn })
     }
 
     pub fn open(file: &Path) -> Result<Self, ProjectError> {
@@ -424,13 +442,13 @@ impl ConversationSearchIndex {
         }
         let conn =
             Connection::open(file).map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Self::init(conn, false)
+        Self::init(conn)
     }
 
     pub fn open_in_memory() -> Result<Self, ProjectError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?;
-        Self::init(conn, true)
+        Self::init(conn)
     }
 
     pub fn size(&self) -> Result<usize, ProjectError> {
@@ -472,13 +490,8 @@ impl ConversationSearchIndex {
     }
 
     fn remove_tokens(&self, conn: &Connection, id: &str) -> Result<(), ProjectError> {
-        // The disposable index uses the same rowid in both normal-content
-        // tables. Older disk indexes can have independently assigned rowids.
-        let sql = if self.paired_rowids {
-            "DELETE FROM search_fts WHERE rowid = (SELECT rowid FROM search_doc WHERE id = ?1)"
-        } else {
-            "DELETE FROM search_fts WHERE id = ?1"
-        };
+        let sql =
+            "DELETE FROM search_fts WHERE rowid = (SELECT rowid FROM search_doc WHERE id = ?1)";
         conn.prepare_cached(sql)
             .map_err(sql_error)?
             .execute([id])
@@ -560,12 +573,7 @@ impl ConversationSearchIndex {
                 ])
                 .map_err(sql_error)?;
             insert_fts
-                .execute(params![
-                    self.paired_rowids.then(|| conn.last_insert_rowid()),
-                    id,
-                    doc.title,
-                    doc.text,
-                ])
+                .execute(params![conn.last_insert_rowid(), id, doc.title, doc.text,])
                 .map_err(sql_error)?;
         }
         Ok(())
@@ -684,6 +692,46 @@ mod tests {
     use super::*;
     use crate::memory::MemoryItem;
     use serde_json::json;
+
+    #[test]
+    fn legacy_disk_rowids_rebuild_atomically_across_concurrent_readers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("search.sqlite");
+        let previous = ConversationSearchIndex::open(&path).unwrap();
+        let doc = |id: &str, kind: &str| ConversationSearchDocument {
+            id: id.into(),
+            kind: kind.into(),
+            workspace_id: "scope".into(),
+            title: "物料清单".into(),
+            text: "项目物料清单".into(),
+            message_id: None,
+            session_id: None,
+            memory_id: None,
+            updated_at: "t".into(),
+        };
+        let a = doc("a", "message");
+        let b = doc("b", "memory");
+        previous.apply_delta([], [&a, &b]).unwrap();
+        previous
+            .conn
+            .execute_batch("PRAGMA user_version=0; UPDATE search_fts SET rowid=rowid+200; BEGIN;")
+            .unwrap();
+        let old = previous.search("物料清单", None, None, 10).unwrap();
+        let current = ConversationSearchIndex::open(&path).unwrap();
+        let matching:i64=current.conn.query_row("SELECT count(*) FROM search_doc d JOIN search_fts f ON d.rowid=f.rowid AND d.id=f.id",[],|r|r.get(0)).unwrap();
+        assert_eq!(matching, 2);
+        assert_eq!(current.search("物料清单", None, None, 10).unwrap(), old);
+        assert_eq!(
+            current
+                .search("物料清单", None, Some(&["memory"]), 10)
+                .unwrap(),
+            std::slice::from_ref(&b)
+        );
+        current.apply_delta(["a"], []).unwrap();
+        assert_eq!(previous.search("物料清单", None, None, 10).unwrap(), old);
+        previous.conn.execute_batch("COMMIT;").unwrap();
+        assert_eq!(previous.search("物料清单", None, None, 10).unwrap(), [b]);
+    }
 
     #[test]
     fn delta_rolls_back_both_tables_and_respects_cross_partition_last_wins() {

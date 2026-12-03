@@ -40,7 +40,7 @@ impl GroupChatOrchestrator {
                         turn,
                         json!({"state":"unknown","code":"GROUP_INTERRUPTED"}),
                     )?;
-                    return Ok(false);
+                    return Ok(activity.queued_seq.is_some());
                 }
                 Ok(activity.busy())
             });
@@ -317,4 +317,71 @@ fn verify_claim(journal: &GroupJournal, turn: &GroupTurn) -> Result<()> {
         return Err(ProjectError::code("STALE_GROUP_GENERATION"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn restart_signals_queued_input_and_claims_it_once_after_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let service = GroupChatOrchestrator::new(home.path());
+        let members = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+        for id in &members {
+            service
+                .profiles
+                .create(&crate::profile::CreateBotProfile {
+                    workspace_id: id,
+                    display_name: id,
+                    managed: false,
+                    agent_conversation_id: id,
+                    avatar_salt: id,
+                })
+                .unwrap();
+        }
+        let created = service
+            .create(
+                serde_json::from_value(
+                    json!({"title":"Test","memberBotIds":members,"operationId":"create"}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let id = created["meta"]["id"].as_str().unwrap();
+        let input = |name: &str| {
+            serde_json::from_value(json!({"groupChatId":id,"inputId":name,"operationId":name,"text":name,"onBusy":"queue"})).unwrap()
+        };
+        service.admit(input("first")).unwrap();
+        let first = service.claim(id).unwrap().unwrap();
+        let queued = service.admit(input("second")).unwrap();
+        assert_eq!(queued["status"], "queued");
+        drop(service);
+        let restarted = GroupChatOrchestrator::new(home.path());
+        assert_eq!(restarted.recover().unwrap(), [id]);
+        let second = restarted.claim(id).unwrap().unwrap();
+        assert_eq!(second.input_seq, queued["seq"].as_u64().unwrap());
+        assert!(restarted.claim(id).unwrap().is_none());
+        assert!(
+            restarted
+                .state(&first, json!({"state":"completed"}))
+                .is_err()
+        );
+        assert!(
+            restarted
+                .window(id, None, None, 100)
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| e.turn_id.as_deref() == Some(&first.turn_id)
+                    && e.payload["state"] == "unknown")
+        );
+        restarted
+            .state(&second, json!({"state":"completed"}))
+            .unwrap();
+        assert_eq!(
+            restarted.admit(input("third")).unwrap()["status"],
+            "accepted"
+        );
+    }
 }

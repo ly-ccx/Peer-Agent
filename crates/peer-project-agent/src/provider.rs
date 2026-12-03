@@ -1775,9 +1775,7 @@ fn execute_search_conversation(
         .join(&state.workspace_id)
         .join("search-index.sqlite");
     let idx = ConversationSearchIndex::open(&db_path)?;
-    for doc in &docs {
-        let _ = idx.upsert(doc)?;
-    }
+    idx.apply_delta(std::iter::empty(), &docs)?;
     let hits = idx.search(query, Some(&state.workspace_id), Some(&["message"]), 200)?;
 
     let mut matches = Vec::new();
