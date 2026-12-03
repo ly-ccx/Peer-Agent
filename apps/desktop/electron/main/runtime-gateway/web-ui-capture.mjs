@@ -15,7 +15,7 @@ export function createWebUiCapture({ goalPlanStore, authority, artifacts, hostVi
   if (!goalPlanStore || !authority?.requirePreview || !artifacts?.write) return null;
   const hash = value => createHash('sha256').update(String(value ?? '')).digest('hex');
   // 会改动页面、从而让先前截图不再代表当前交付物的动作。
-  const PAGE_CHANGING = new Set(['navigate', 'click', 'type', 'key', 'drag']);
+  const PAGE_CHANGING = new Set(['navigate', 'click', 'type', 'key', 'drag', 'input', 'document', 'closed']);
 
   function capture({ planId, conversationId, toolCallId, png, width, height, finalUrl, renderedText, instanceId, scene = 'application' }) {
     const plan = planId ? goalPlanStore.getPlan(planId) : null;
@@ -38,9 +38,9 @@ export function createWebUiCapture({ goalPlanStore, authority, artifacts, hostVi
     return stored;
   }
 
-  function invalidateAfterAction({ conversationId, action }) {
+  function invalidateAfterAction({ conversationId, instanceId, action }) {
     if (!conversationId || !PAGE_CHANGING.has(action)) return { invalidated: [] };
-    return authority.invalidateWebRequirements(conversationId, `web-page-changed:${action}`);
+    return authority.invalidateWebRequirements(conversationId, `web-page-changed:${action}`, instanceId);
   }
 
   return { capture, invalidateAfterAction, isPageChanging: action => PAGE_CHANGING.has(action) };

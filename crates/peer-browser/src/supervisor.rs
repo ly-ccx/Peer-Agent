@@ -82,17 +82,12 @@ pub(crate) async fn command(
 }
 impl CdpSupervisor {
     pub(crate) async fn start(transport: Arc<dyn CdpTransport>, proxy: Arc<Proxy>) -> Result<Self> {
-        let (event_epoch, mut events) = transport.subscribe();
-        let state = Arc::new(Mutex::new(State {
-            subscription: event_epoch,
-            ..State::default()
-        }));
         let stop = CancellationToken::new();
         // The default profile's startup tab is never selected. Only this owned
         // browser context and its explicitly created page can become the root.
         let began = tokio::time::Instant::now();
         let context_id = command(&transport, &CdpTarget::Browser, Method::CreateContext,
-            json!({"disposeOnDetach":true,"proxyServer":format!("http://{}",proxy.address),"proxyBypassList":"<-loopback>"}), &stop)
+            json!({"disposeOnDetach":true,"proxyServer":format!("http://{}",proxy.address.ok_or(BrowserError::TargetKindUnavailable)?),"proxyBypassList":"<-loopback>"}), &stop)
             .await?["browserContextId"].as_str().ok_or(BrowserError::Protocol)?.to_owned();
         let context_creation_time = began.elapsed();
         command(
@@ -114,6 +109,48 @@ impl CdpSupervisor {
             .as_str()
             .ok_or(BrowserError::Protocol)?
             .to_owned();
+        Self::watch(
+            transport,
+            proxy,
+            root_target,
+            context_id,
+            context_creation_time,
+            stop,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_embedded(
+        transport: Arc<dyn CdpTransport>,
+        proxy: Arc<Proxy>,
+        root_target: String,
+        elapsed: Duration,
+    ) -> Result<Self> {
+        Self::watch(
+            transport,
+            proxy,
+            root_target,
+            String::new(),
+            elapsed,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn watch(
+        transport: Arc<dyn CdpTransport>,
+        proxy: Arc<Proxy>,
+        root_target: String,
+        context_id: String,
+        context_creation_time: Duration,
+        stop: CancellationToken,
+    ) -> Result<Self> {
+        let embedded = proxy.kind() == crate::TargetKind::EmbeddedWorkbench;
+        let (event_epoch, mut events) = transport.subscribe();
+        let state = Arc::new(Mutex::new(State {
+            subscription: event_epoch,
+            ..State::default()
+        }));
         let (tx, mut rx) = watch::channel(0u64);
         let router = Router {
             root_target,
@@ -140,15 +177,16 @@ impl CdpSupervisor {
                     (subscription, events) = router.transport.subscribe();
                     // Reattach only to the original managed page. Fetch stays enabled;
                     // lost or interrupted requests never acquire a replacement grant.
-                    if command(
-                        &router.transport,
-                        &CdpTarget::Browser,
-                        Method::Attach,
-                        json!({"targetId":router.root_target,"flatten":true}),
-                        &router.stop,
-                    )
-                    .await
-                    .is_err()
+                    if !embedded
+                        && command(
+                            &router.transport,
+                            &CdpTarget::Browser,
+                            Method::Attach,
+                            json!({"targetId":router.root_target,"flatten":true}),
+                            &router.stop,
+                        )
+                        .await
+                        .is_err()
                     {
                         break;
                     }
@@ -176,32 +214,34 @@ impl CdpSupervisor {
             router.invalidate();
             router.proxy.close().await;
         });
-        command(
-            &transport,
-            &CdpTarget::Browser,
-            Method::SetDownload,
-            json!({"behavior":"deny","eventsEnabled":true}),
-            &stop,
-        )
-        .await?;
-        // Register network admission at the browser root before any untrusted document.
-        // Child attachment is asynchronous and cannot by itself guard its first request.
-        command(
-            &transport,
-            &CdpTarget::Browser,
-            Method::EnableFetch,
-            json!({"handleAuthRequests":true}),
-            &stop,
-        )
-        .await?;
-        command(
-            &transport,
-            &CdpTarget::Browser,
-            Method::AutoAttach,
-            attach_args(),
-            &stop,
-        )
-        .await?;
+        if !embedded {
+            command(
+                &transport,
+                &CdpTarget::Browser,
+                Method::SetDownload,
+                json!({"behavior":"deny","eventsEnabled":true}),
+                &stop,
+            )
+            .await?;
+            // Register network admission at the browser root before any untrusted document.
+            // Child attachment is asynchronous and cannot by itself guard its first request.
+            command(
+                &transport,
+                &CdpTarget::Browser,
+                Method::EnableFetch,
+                json!({"handleAuthRequests":true}),
+                &stop,
+            )
+            .await?;
+            command(
+                &transport,
+                &CdpTarget::Browser,
+                Method::AutoAttach,
+                attach_args(),
+                &stop,
+            )
+            .await?;
+        }
         tokio::time::timeout(CALL_LIMIT, async {
             loop {
                 if state.lock().expect("browser state").root.is_some() {
@@ -234,6 +274,18 @@ impl CdpSupervisor {
         let state = self.state.lock().expect("browser state");
         self.transport.check_observation(state.subscription)?;
         Ok(state.epoch)
+    }
+    pub fn main_origin(&self) -> Result<String> {
+        let document = self
+            .documents()?
+            .into_iter()
+            .find(|doc| doc.main)
+            .ok_or(BrowserError::Disconnected)?;
+        let url = url::Url::parse(&document.url).map_err(|_| BrowserError::OriginDenied)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(BrowserError::OriginDenied);
+        }
+        Ok(url.origin().ascii_serialization())
     }
     pub(crate) fn documents(&self) -> Result<Vec<Document>> {
         self.document_epoch()?;
@@ -293,8 +345,17 @@ impl CdpSupervisor {
             cancel,
         )
         .await?;
-        if result["errorText"].is_string() {
-            return Err(BrowserError::OriginDenied);
+        if let Some(error) = result["errorText"].as_str() {
+            return Err(
+                if matches!(
+                    error,
+                    "net::ERR_BLOCKED_BY_CLIENT" | "net::ERR_ACCESS_DENIED"
+                ) {
+                    BrowserError::OriginDenied
+                } else {
+                    BrowserError::NavigationFailed
+                },
+            );
         }
         let Some(loader) = result["loaderId"].as_str() else {
             // Chromium omits the loader for a successful same-document navigation.
@@ -442,13 +503,22 @@ impl Router {
             }
             return Ok(());
         }
-        if e.session.is_none() && e.method.starts_with("Fetch.") {
+        if e.method.starts_with("Fetch.") {
+            let target = if let Some(session) = &e.session {
+                let state = self.state.lock().expect("browser state");
+                let Some(doc) = state.documents.get(session) else {
+                    return Ok(());
+                };
+                doc.target.clone()
+            } else {
+                CdpTarget::Browser
+            };
             match e.method.as_str() {
                 "Fetch.authRequired" => {
                     let reply = self.proxy.credentials(&p["authChallenge"]);
                     command(
                         &self.transport,
-                        &CdpTarget::Browser,
+                        &target,
                         Method::AnswerAuth,
                         json!({"requestId":p["requestId"],"authChallengeResponse":reply}),
                         &self.stop,
@@ -471,14 +541,7 @@ impl Router {
                             json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
                         )
                     };
-                    command(
-                        &self.transport,
-                        &CdpTarget::Browser,
-                        method,
-                        params,
-                        &self.stop,
-                    )
-                    .await?;
+                    command(&self.transport, &target, method, params, &self.stop).await?;
                 }
                 _ => {}
             }
@@ -515,9 +578,25 @@ impl Router {
             if kind == "page" && id != self.root_target {
                 return Ok(());
             }
-            let target = CdpTarget::Page {
-                target_id: id,
-                session_id: session.clone(),
+            let target = if self.proxy.kind() == crate::TargetKind::EmbeddedWorkbench {
+                let target = CdpTarget::ElectronGuest {
+                    target_id: id,
+                    session_id: session.clone(),
+                };
+                command(
+                    &self.transport,
+                    &target,
+                    Method::EnableFetch,
+                    json!({"handleAuthRequests":true}),
+                    &self.stop,
+                )
+                .await?;
+                target
+            } else {
+                CdpTarget::Page {
+                    target_id: id,
+                    session_id: session.clone(),
+                }
             };
             for (method, params) in [
                 (Method::EnablePage, json!({})),
@@ -565,7 +644,7 @@ impl Router {
                     let mut s = self.state.lock().expect("browser state");
                     s.epoch += 1;
                     let is_root = p["frame"]["parentId"].is_null()
-                        || matches!(&doc.target, CdpTarget::Page {target_id,..} if Some(target_id.as_str()) == p["frame"]["id"].as_str());
+                        || matches!(&doc.target, CdpTarget::Page {target_id,..} | CdpTarget::ElectronGuest {target_id,..} if Some(target_id.as_str()) == p["frame"]["id"].as_str());
                     if is_root && let Some(doc) = s.documents.get_mut(&session) {
                         doc.loader = p["frame"]["loaderId"].as_str().map(str::to_owned);
                         doc.loaded = false;
@@ -586,7 +665,10 @@ impl Router {
                 "Page.navigatedWithinDocument" => {
                     self.state.lock().expect("browser state").epoch += 1;
                 }
-                "DOM.documentUpdated" | "Page.frameDetached" | "Page.frameResized" => {
+                "Peer.forceReobserve"
+                | "DOM.documentUpdated"
+                | "Page.frameDetached"
+                | "Page.frameResized" => {
                     self.state.lock().expect("browser state").epoch += 1;
                 }
                 "Page.javascriptDialogOpening" => {

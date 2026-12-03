@@ -52,7 +52,7 @@ fn ok_fail(code: &str) -> Value {
     json!({ "ok": false, "code": code })
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if input.is_empty() {
         return String::new();

@@ -38,7 +38,9 @@ export function MatterSplit({
 }) {
   const titleId = useId();
   const read = useMatterDetail(target.workspaceId, target.matterId);
-  const [evidence, setEvidence] = useState('');
+  const [evidence, setEvidence] = useState<{
+    evidenceRef: string; turnId?: string; matterId: string; task?: { sessionId: string; planId: string; followUpEpoch: number };
+  } | null>(null);
   const sessions = useWorkspaceRead(
     target.workspaceId,
     useCallback(async () => {
@@ -67,7 +69,7 @@ export function MatterSplit({
             isZh={zh}
             titleId={titleId}
             onBot={onBot}
-            onMatter={() => setEvidence('')}
+            onMatter={() => setEvidence(null)}
           />
         ) : (
           <b>
@@ -89,10 +91,10 @@ export function MatterSplit({
       )}
       {evidence && (
         <section>
-          <button className="matter-text-button" onClick={() => setEvidence('')}>
+          <button className="matter-text-button" onClick={() => setEvidence(null)}>
             {zh ? '返回任务手册' : 'Back to dossier'}
           </button>
-          <EvidenceView evidence={{ evidenceRef: evidence }} workspaceId={target.workspaceId} i18n={i18n} />
+          <EvidenceView evidence={evidence} task={evidence.task} workspaceId={target.workspaceId} i18n={i18n} />
         </section>
       )}
       <MatterDetailView
@@ -102,7 +104,7 @@ export function MatterSplit({
         workIndex={work ?? sessions.data ?? indexBotWork([], false)}
         i18n={i18n}
         isZh={zh}
-        onEvidence={setEvidence}
+        onEvidence={(evidenceRef, turnId, task) => setEvidence({ evidenceRef, turnId, task, matterId: target.matterId })}
         onRun={(run) => {
           if (matter) onRun(matter, run);
         }}

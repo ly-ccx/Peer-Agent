@@ -536,11 +536,61 @@ impl EvidenceIndexStore {
             }
             scan?;
         }
+        let mut goal_refs = artifacts
+            .iter()
+            .filter(|r| r.starts_with("local-web-ui-artifact://"));
+        let verified = match (report.capability_id, goal_refs.next()) {
+            ("local.browser.observe", Some(artifact)) => {
+                if goal_refs.next().is_some()
+                    || !matches!(report.tool_name, "browser_observe" | "browser_screenshot")
+                    || report.result["status"] != "success"
+                {
+                    return Err(StoreError::EvidenceInvalid);
+                }
+                let home = self
+                    .file
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or(StoreError::EvidenceInvalid)?;
+                let pair = crate::PolicyStore::new(home)
+                    .verified_goal_image(
+                        report.conversation_id,
+                        report.tool_call_id,
+                        report.grant["grantId"]
+                            .as_str()
+                            .ok_or(StoreError::EvidenceInvalid)?,
+                        artifact,
+                    )
+                    .map_err(|_| StoreError::EvidenceInvalid)?;
+                if report.plan_id.is_some_and(|id| id != pair.1.plan_id)
+                    || report.result["output"]
+                        .get("goalPlanId")
+                        .is_some_and(|id| id != &pair.1.plan_id)
+                    || report.result["output"]
+                        .get("documentEpoch")
+                        .is_some_and(|v| v.as_u64() != Some(pair.1.document_epoch))
+                    || report.result["output"]
+                        .get("goalTargetGeneration")
+                        .is_some_and(|v| v != &pair.1.target_generation)
+                    || report.result["output"]
+                        .get("goalArtifactRef")
+                        .is_some_and(|v| v != artifact)
+                {
+                    return Err(StoreError::EvidenceInvalid);
+                }
+                Some(pair)
+            }
+            _ => None,
+        };
+        let plan_id = verified
+            .as_ref()
+            .map(|(_, receipt)| receipt.plan_id.as_str())
+            .or(report.plan_id);
         let mut saved = Vec::new();
         let mut changes = Vec::new();
         for evidence_ref in refs {
             let mut row = json!({"evidenceRef":evidence_ref,"createdAt":report.result["completedAt"],"conversationId":report.conversation_id,"toolCallId":report.tool_call_id,"capabilityId":report.capability_id,"toolName":report.tool_name});
-            if let Some(plan) = report.plan_id {
+            if let Some(plan) = plan_id {
                 row["planId"] = json!(plan)
             }
             if let Some(stream) = report.stream_id {

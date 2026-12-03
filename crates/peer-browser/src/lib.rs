@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Managed browser surfaces. Endpoints and CDP frames stay inside this crate.
+pub mod host_bridge;
 mod transport;
 pub use peer_protocol::browser::TargetKind;
 pub use tokio_util::sync::CancellationToken;
@@ -23,6 +24,7 @@ pub enum BrowserError {
     Busy,
     Unknown,
     OriginDenied,
+    NavigationFailed,
     UnstableOrObstructed,
     SensitiveControl,
     TransferRequired,

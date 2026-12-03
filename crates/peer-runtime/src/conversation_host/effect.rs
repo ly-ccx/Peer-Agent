@@ -143,16 +143,14 @@ impl Host<'_> {
             let id = grant.facts["grantId"]
                 .as_str()
                 .ok_or(HostError("permission_grant_invalid"))?;
-            provider_call.browser_owner = self.access.bot_principal()?.map(|bot| {
-                crate::providers::browser::BrowserCallAuthority {
-                    bot: bot.workspace_id,
-                    stream_id: self.identity.stream_id.clone(),
-                    generation: grant.revision,
-                    prompted: grant.prompted,
-                    grant: id.into(),
-                    rule: grant.browser_rule_stamp(),
-                    related_origins: grant.related_browser_origins.clone(),
-                }
+            provider_call.browser_owner = Some(crate::providers::browser::BrowserCallAuthority {
+                bot: self.browser_owner_id()?,
+                stream_id: self.identity.stream_id.clone(),
+                generation: grant.revision,
+                prompted: grant.prompted,
+                grant: id.into(),
+                rule: grant.browser_rule_stamp(),
+                related_origins: grant.related_browser_origins.clone(),
             });
         }
         let browser_grant = provider_call
@@ -160,8 +158,37 @@ impl Host<'_> {
             .as_ref()
             .map(|owner| (owner.bot.clone(), owner.grant.clone()));
         if let Some((bot, id)) = &browser_grant {
+            use peer_protocol::vault::VaultScopeConstraint;
+            let origin = if grant.capability == "local.browser.session" {
+                None
+            } else {
+                match serde_json::from_value(grant.facts["scope"]["originScope"].clone()) {
+                    Ok(VaultScopeConstraint::BrowserOrigin(origin)) => Some(origin),
+                    _ => return Err(HostError("browser_target_unavailable")),
+                }
+            };
+            if (peer_store::vault_rules::browser::is_classic_owner(bot)
+                || origin
+                    .as_ref()
+                    .is_some_and(|s| s.target_kind == peer_browser::TargetKind::EmbeddedWorkbench))
+                && (!grant.prompted || grant.facts["duration"] != "once")
+            {
+                return Err(HostError("permission_grant_invalid"));
+            }
+            let scope = peer_store::vault_rules::browser::AdmittedBrowserScope {
+                capability: &grant.capability,
+                origin: origin.as_ref(),
+                related_origins: &grant.related_browser_origins,
+                revision: grant.revision,
+            };
             peer_store::PolicyStore::new(&self.home)
-                .register_browser_grant(bot, &self.identity.conversation_id, &grant.call, id)
+                .register_browser_dispatch(
+                    bot,
+                    &self.identity.conversation_id,
+                    &grant.call,
+                    id,
+                    Some(&scope),
+                )
                 .map_err(|e| HostError(e.code()))?;
         }
         let browser_policy = peer_store::PolicyStore::new(&self.home);

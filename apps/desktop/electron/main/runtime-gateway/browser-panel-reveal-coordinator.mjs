@@ -12,6 +12,7 @@ export function createBrowserPanelRevealCoordinator({
   broadcast,
   revealNative = () => null,
   isBrowserReady = () => true,
+  visibleGuest,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   retryIntervalMs = DEFAULT_RETRY_INTERVAL_MS,
 } = {}) {
@@ -20,14 +21,37 @@ export function createBrowserPanelRevealCoordinator({
   const pending = new Map();
   const pendingByConversation = new Map();
 
-  function ensureBrowserReady({ conversationId, focus = true, timeoutMs: requestTimeoutMs } = {}) {
+  function join(request, signal) {
+    if (!signal) {
+      request.hasUncancelledCaller = true;
+      return request.promise;
+    }
+    request.waiters++;
+    return new Promise((resolve, reject) => {
+      const abort = () => {
+        if (!pending.has(request.requestId)) return;
+        if (--request.waiters === 0 && !request.hasUncancelledCaller) {
+          request.clear();
+          request.reject(Error('BROWSER_CANCELLED'));
+        }
+        reject(Error('BROWSER_CANCELLED'));
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      request.promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    });
+  }
+
+  function ensureBrowserReady({ conversationId, focus = true, requireVisible = false, signal, timeoutMs: requestTimeoutMs } = {}) {
+    if (signal?.aborted) return Promise.reject(Error("BROWSER_CANCELLED"));
+    if (requireVisible && !visibleGuest) return Promise.reject(Error("BROWSER_HOST_UNAVAILABLE"));
     if (typeof conversationId !== 'string' || !conversationId.trim()) {
       return Promise.reject(new Error('conversationId is required'));
     }
-    try { const native = revealNative({ conversationId, focus }); if (native) return Promise.resolve(native); }
+    try { const native = !requireVisible && revealNative({ conversationId, focus }); if (native) return Promise.resolve(native); }
     catch (error) { return Promise.reject(error); }
-    const existing = pendingByConversation.get(conversationId);
-    if (existing) return existing.promise;
+    const key = JSON.stringify([conversationId, requireVisible]);
+    const existing = pendingByConversation.get(key);
+    if (existing) return join(existing, signal);
     const requestId = randomUUID();
     const effectiveTimeout = Math.max(100, Number(requestTimeoutMs) || timeoutMs);
     let resolveRequest;
@@ -40,6 +64,7 @@ export function createBrowserPanelRevealCoordinator({
       requestId,
       conversationId,
       focus: focus !== false,
+      requireVisible,
       accepted: false,
       acceptedPayload: null,
       resolve: resolveRequest,
@@ -47,15 +72,30 @@ export function createBrowserPanelRevealCoordinator({
       timeoutTimer: null,
       retryTimer: null,
       promise,
+      hasUncancelledCaller: false,
+      waiters: 0,
     };
 
     const clearRequest = () => {
       clearTimeout(request.timeoutTimer);
       clearInterval(request.retryTimer);
       pending.delete(requestId);
-      pendingByConversation.delete(conversationId);
+      if (pendingByConversation.get(key) === request) pendingByConversation.delete(key);
     };
+
     const finishIfReady = () => {
+      if (requireVisible) {
+        let guest;
+        try {
+          guest = request.accepted && visibleGuest(request.acceptedPayload, request.sender);
+        } catch {
+          clearRequest();
+          request.reject(Error('BROWSER_GUEST_UNREGISTERED'));
+          return true;
+        }
+        if (!guest) return false;
+        clearRequest(); request.resolve(guest); return true;
+      }
       try { const native = revealNative({ conversationId, focus: request.focus });
         if (native) { clearRequest(); request.resolve(native); return true; }
       } catch (error) { clearRequest(); request.reject(error); return true; }
@@ -71,28 +111,35 @@ export function createBrowserPanelRevealCoordinator({
     };
     const sendReveal = () => {
       if (finishIfReady()) return;
-      broadcast('browser:panel-reveal-request', {
-        requestId,
-        conversationId,
-        focus: request.focus,
-        sessionPolicy: 'reuse-or-create',
-      });
+      try {
+        broadcast('browser:panel-reveal-request', {
+          requestId,
+          conversationId,
+          focus: request.focus,
+          sessionPolicy: 'reuse-or-create',
+          ...(requireVisible ? { requireVisible: true } : {}),
+        });
+      } catch {
+        clearRequest();
+        request.reject(Error('BROWSER_HOST_UNAVAILABLE'));
+      }
     };
 
     request.timeoutTimer = setTimeout(() => {
       clearRequest();
-      rejectRequest(new Error('Timed out while opening the Browser workspace'));
+      rejectRequest(new Error(requireVisible ? 'BROWSER_GUEST_UNREGISTERED' : 'Timed out while opening the Browser workspace'));
     }, effectiveTimeout);
     request.retryTimer = setInterval(sendReveal, Math.max(25, Number(retryIntervalMs) || DEFAULT_RETRY_INTERVAL_MS));
     request.finishIfReady = finishIfReady;
     request.clear = clearRequest;
     pending.set(requestId, request);
-    pendingByConversation.set(conversationId, request);
+    pendingByConversation.set(key, request);
+    const caller = join(request, signal);
     sendReveal();
-    return promise;
+    return caller;
   }
 
-  function acknowledge(payload = {}) {
+  function acknowledge(payload = {}, sender) {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
     const request = pending.get(requestId);
     if (!request) return false;
@@ -102,6 +149,8 @@ export function createBrowserPanelRevealCoordinator({
       request.reject(new Error(payload.error || 'Renderer could not open the Browser workspace'));
       return true;
     }
+    if (request.requireVisible && payload.visible !== true) return false;
+    request.sender = sender;
     request.accepted = true;
     request.acceptedPayload = payload;
     request.finishIfReady();

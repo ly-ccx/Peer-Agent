@@ -13,7 +13,8 @@ import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
 import { installPageCanvasHost } from './page-canvas-host.mjs';
 import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -22,8 +23,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
-/** 内嵌 Browser 持久分区（与 renderer BrowserView 一致）。 */
-const PEER_BROWSER_PARTITION = 'persist:peer-browser';
 const execFileAsync = promisify(execFile);
 import { resolveRoleRoute } from '@peer-agent/runtime-node/models';
 import { createUsageRequestLog } from './usage-request-log.mjs';
@@ -655,6 +654,12 @@ const taskOverviewAggregator = createTaskOverviewAggregator({
 let browserWindowController = null;
 const browserPanelRevealCoordinator = createBrowserPanelRevealCoordinator({
   broadcast: broadcastToAllWindows,
+  visibleGuest: (payload, sender) => {
+    const window = getPeerAgentMainWindow();
+    if (!window?.isVisible() || window.isMinimized() || window.webContents !== sender) return null;
+    if (!isBrowserForeground(payload.conversationId)) return null;
+    return browserCoreApplicationService.visibleGuest(payload, sender);
+  },
   revealNative: request => browserWindowController?.reveal(request),
   isBrowserReady: (conversationId) => {
     const entry = getActiveBrowserEntry(conversationId);
@@ -1664,7 +1669,43 @@ const resourceFeedbackPreparation = createResourceFeedbackPreparation({
   },
 });
 
+function browserOwner(conversationId) {
+  if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 200) return null;
+  const conversation = conversationStore.getConversation(conversationId);
+  if (!conversation || conversation.archivedAt) return null;
+  const bot = projectAgentDirectory.workspaceIdForConversation(conversationId);
+  if (bot) return bot;
+  if (!conversation.workspacePath || !path.isAbsolute(conversation.workspacePath)) return null;
+  try {
+    const workspace = realpathSync(conversation.workspacePath);
+    return '@classic-' + createHash('sha256').update(JSON.stringify([workspace, conversationId])).digest('hex');
+  } catch { return null; }
+}
+function isBrowserForeground(conversationId) {
+  const win = getPeerAgentMainWindow();
+  const owner = browserOwner(conversationId);
+  if (!owner || !win?.isVisible() || win.isMinimized()) return false;
+  if (owner.startsWith('@classic-')) {
+    return !viewingBotWorkspaceId && conversationSessionApplicationService.getActiveConversationId() === conversationId;
+  }
+  return viewingBotWorkspaceId === owner;
+}
+function browserPartition(conversationId) {
+  const bot = browserOwner(conversationId);
+  if (!bot) return null;
+  return 'peer-browser-' + createHash('sha256').update(JSON.stringify([bot, conversationId])).digest('hex');
+}
+function activeBrowserSession() {
+  const wc = getOrdinaryBrowserContents(getActiveWebContentsId());
+  if (!wc || wc.isDestroyed()) throw Error('browser_guest_unregistered');
+  return wc.session;
+}
+
 const browserCoreApplicationService = createBrowserCoreApplicationService({
+  matchesPartition: (wc, registration) => {
+    const partition = browserPartition(registration.conversationId);
+    return partition && wc.session === session.fromPartition(partition);
+  },
   bindSelectionFeedback: ({ contents, getRegistration, sourceSender }) => bindBrowserSelectionFeedback({ contents,
     getBinding: () => { const owned = getRegistration(), registration = owned?.registration;
       const recipient = registration ? feedbackRecipientForConversation(registration.conversationId) : null;
@@ -1674,14 +1715,14 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
     popup: item => popupResourceFeedback(BrowserWindow.fromWebContents(sourceSender), item),
     report: notice => { if (!sourceSender.isDestroyed()) sourceSender.send('resource-feedback:notice', notice); },
   }),
-  getActiveWebContentsId: () => getActiveWebContentsId(),
+  getActiveWebContentsId,
   registerWebContents: (registration) => {
     if (!getOrdinaryBrowserContents(Number(registration?.webContentsId))) return { ok: false, error: "invalid_web_contents_id" };
     return registerBrowserWebContents(registration);
   },
   unregisterWebContents: (registration) => unregisterBrowserWebContents(registration),
   rebuildMenu: () => rebuildAppMenu(),
-  getBrowserSession: () => session.fromPartition(PEER_BROWSER_PARTITION),
+  getBrowserSession: activeBrowserSession,
   getWebContentsById: getOrdinaryBrowserContents,
   resolveWindowFromSender: (sender) => BrowserWindow.fromWebContents(sender),
   showSaveDialog: (window, options) => dialog.showSaveDialog(window, options),
@@ -1690,6 +1731,39 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
   now: () => new Date(),
   writeFile: (targetPath, content) => writeFile(targetPath, content),
   openExternal: (url) => shell.openExternal(url),
+});
+
+const embeddedBrowserHost = createEmbeddedBrowserHost({
+  dataHome,
+  recordGoal: ({goal, source, generation, toolCallId}) => {
+    if (!webUiCapture || browserOwner(source.conversation) !== source.bot) throw Error('BROWSER_SCOPE_DENIED');
+    const image = nativeImage.createFromBuffer(Buffer.from(goal.image, 'base64'));
+    const size = image.getSize();
+    if (image.isEmpty() || size.width !== goal.width || size.height !== goal.height) throw Error('BROWSER_IMAGE_INVALID');
+    return webUiCapture.capture({planId:goal.planId, conversationId:source.conversation, toolCallId,
+      instanceId:generation, png:image.toPNG(), ...size, finalUrl:source.wc.getURL(), renderedText:goal.contentFingerprint}).artifactRef;
+  },
+  invalidateGoal: (conversationId, instanceId, action) => webUiCapture?.invalidateAfterAction({conversationId, instanceId, action}),
+  recipientFor: feedbackRecipientForConversation,
+  activeGuest: getActiveWebContentsId,
+  prepareFeedback: resourceFeedbackPreparation.prepare,
+  revokeObservation: async request => (await peerCoreClient?.request('browser.host.revokeObservation', request))?.revoked === true,
+  checkObservation: async request => (await peerCoreClient?.request('browser.host.checkObservation', request))?.current === true,
+  isForeground: owner => browserOwner(owner.conversation) === owner.bot && isBrowserForeground(owner.conversation),
+  ensureGuest: async (owner, signal) => {
+    if (browserOwner(owner.conversation) !== owner.bot) throw Error('BROWSER_OWNER_MISMATCH');
+    const guest = await browserPanelRevealCoordinator.ensureBrowserReady({ conversationId: owner.conversation, requireVisible: true, signal });
+    return { ...guest, bot: owner.bot };
+  },
+  isOwned: (source, wc) => {
+    const record = browserCoreApplicationService.getOwnedGuest(wc.id);
+    return record?.wc === wc && record.sender === source.sender && wc.hostWebContents === source.sender
+      && record.registration.conversationId === source.conversation && record.registration.browserTabId === source.tab
+      && browserOwner(source.conversation) === source.bot;
+  },
+  publish: (source, phase) => {
+    if (!source.sender.isDestroyed()) source.sender.send('browser:control-state', { tab: source.tab, phase });
+  },
 });
 
 const browserSessionImportApplicationService = createBrowserSessionImportApplicationService({
@@ -1705,7 +1779,7 @@ const browserSessionImportApplicationService = createBrowserSessionImportApplica
   listBrowserSources: () => listChromeBrowserSources(),
   scanProfileSites: (profileId) => scanProfileSites(profileId),
   loadCookiesForSites: (input) => loadCookiesForSites(input),
-  getBrowserSession: () => session.fromPartition(PEER_BROWSER_PARTITION),
+  getBrowserSession: activeBrowserSession,
   applyCookiesToSession: (browserSession, cookies) =>
     applyCookiesToSession(browserSession, cookies),
   redactLoadedCookies: (loaded) => redactLoadedCookies(loaded),
@@ -1923,6 +1997,15 @@ const resourceEditSubmissionHost = createResourceEditSubmissionHost({ edits: res
   authority: resourceEditAuthority, approvalStore: createApprovalStore({ rootDir: path.join(dataHome, 'project-runtime') }), sessionStore, userDataPath: dataHome });
 
 browserWindowController = createBrowserWindowController({
+  restoreSource(sender, id, conversationId, tab) {
+    const record = browserCoreApplicationService.getOwnedGuest(id);
+    if (!record || record.sender !== sender || record.wc.isDestroyed() || record.wc.isCrashed()
+      || record.registration.conversationId !== conversationId || record.registration.browserTabId !== tab
+      || !record.registration.claimForeground || !isBrowserForeground(conversationId) || getActiveWebContentsId() != null) return;
+    browserCoreApplicationService.registerWebContents({
+      ...record.registration, metadataOnly: false, active: true, claimForeground: true,
+    }, sender);
+  },
   getFeedbackRecipient: feedbackRecipientForConversation,
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request), popupFeedback: popupResourceFeedback, isZh: () => sessionStore.getSession().locale?.startsWith('zh'),
   BrowserWindow, WebContentsView, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
@@ -2201,7 +2284,11 @@ function registerDesktopIpcHost() {
       host: hostRestartApplicationService,
     }),
     ...createBrowserIpcRegistrations({
-      browser: browserCoreApplicationService,
+      browser: {
+        ...browserCoreApplicationService,
+        preparePartition: (sender, { conversationId }) => ({ partition: trustedWindowRegistry.getRole(sender) === 'main' ? browserPartition(conversationId) : null }),
+        control: (sender, payload) => embeddedBrowserHost.control(sender, payload),
+      },
       sessionImport: browserSessionImportApplicationService,
       fdaDrag: browserFdaDragApplicationService,
       panelReveal: browserPanelRevealCoordinator,
@@ -2670,6 +2757,7 @@ function registerDesktopIpcHost() {
     ...createResourceFeedbackIpcRegistrations({ preparation: resourceFeedbackPreparation }),
     ...createBrowserWindowIpcRegistrations({ browserWindows: browserWindowController }),
     ...registerDesktopProjectAgent({
+      validateDesignFeedback: embeddedBrowserHost.acceptsDesign,
       enabled: () => true,
       classicCoreBridge,
       dataHome, conversationStore, goalPlanStore, goalRunner,
@@ -2680,6 +2768,7 @@ function registerDesktopIpcHost() {
       readUiDelivery: (plan) => desktopPreviewProvider?.authority.read(plan.planId, plan),
       onReady: (api) => { projectAgentDirectory = api; },
       onViewing: (workspaceId) => {
+        if (workspaceId !== viewingBotWorkspaceId) embeddedBrowserHost.invalidatePicks();
         viewingBotWorkspaceId = typeof workspaceId === 'string' && workspaceId ? workspaceId : null;
         // Opening Settings ends read tracking but preserves the Bot that led to the skill picker.
         if (viewingBotWorkspaceId) lastViewedBotWorkspaceId = viewingBotWorkspaceId;
@@ -2789,7 +2878,7 @@ function rebuildAppMenu() {
  * 站点会话导入（仅 Cookie，不导入密码）。
  * - list-sources: 发现本机 Chromium 系浏览器 Profile 摘要
  * - list-sites: 扫描选定 Profile 的站点聚合（无 value）
- * - import-site-session: 解密选定站点 Cookie 并写入 persist:peer-browser
+ * - import-site-session: 解密选定站点 Cookie 并写入前台会话分区
  */
 
 
@@ -3853,9 +3942,6 @@ function startLocalRuntime() {
     // 让 AI 工具路径（goal_create_plan / goal_update_task）与 IPC 路径共享同一个
     // goalPlanStore 实例，避免出现"两个实例指向同磁盘、需重挂载才同步"的 bug。
     goalProvider: createLocalGoalProvider({ goalPlanStore }),
-    ensureBrowserReady: browserPanelRevealCoordinator.ensureBrowserReady,
-    resolveBrowserContents: getOrdinaryBrowserContents,
-    webUiCapture,
     extraProviders: [
       ...(skillStore ? [createLocalSkillProvider({ skillStore })] : []),
       ...(desktopPreviewProvider ? [desktopPreviewProvider] : []),
@@ -4092,6 +4178,7 @@ async function startPeerCoreBridge() {
       }
     },
     hostHandlers: classicCoreBridge.createHostHandlers(),
+    embeddedBrowserHost,
     onUnexpectedExit: classicCoreBridge.handleUnexpectedExit,
     logger: console,
   });

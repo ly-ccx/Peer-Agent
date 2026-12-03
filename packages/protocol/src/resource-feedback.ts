@@ -14,6 +14,18 @@ export interface ResourceFeedbackSourceRange {
   readonly start: number; readonly end: number;
   readonly startLine: number; readonly startColumn: number; readonly endLine: number; readonly endColumn: number;
 }
+export interface DesignSelection {
+  readonly kind: 'design';
+  readonly source: 'external_untrusted';
+  readonly owner: string;
+  readonly sourceConversation: string;
+  readonly target: string;
+  readonly guestGeneration: string;
+  readonly documentId: string;
+  readonly role: string;
+  readonly rect: readonly number[];
+  readonly crop: readonly number[];
+}
 export interface ResourceFeedback {
   readonly id: string;
   readonly recipient: ResourceFeedbackRecipient;
@@ -21,7 +33,7 @@ export interface ResourceFeedback {
   readonly resource: ResourceFeedbackResource;
   readonly version: ResourceFeedbackVersion;
   readonly excerpt: string;
-  readonly selection: { readonly kind: 'discussion'; readonly path?: string } | { readonly kind: 'source'; readonly range: ResourceFeedbackSourceRange } | { readonly kind: 'conditions' };
+  readonly selection: DesignSelection | { readonly kind: 'discussion'; readonly path?: string } | { readonly kind: 'source'; readonly range: ResourceFeedbackSourceRange } | { readonly kind: 'conditions' };
 }
 export const RESOURCE_FEEDBACK_LIMIT = 8;
 export const RESOURCE_FEEDBACK_EXCERPT_LIMIT = 8192;
@@ -87,6 +99,22 @@ export function normalizeResourceFeedback(raw: unknown): ResourceFeedback | unde
       || Number(s.range.startLine) < 1 || Number(s.range.startColumn) < 1 || Number(s.range.endLine) < Number(s.range.startLine) || Number(s.range.endColumn) < 1
       || s.range.endLine === s.range.startLine && Number(s.range.endColumn) <= Number(s.range.startColumn)) return;
     selection = { kind: 'source', range: { start: Number(s.range.start), end: Number(s.range.end), startLine: Number(s.range.startLine), startColumn: Number(s.range.startColumn), endLine: Number(s.range.endLine), endColumn: Number(s.range.endColumn) } };
+  } else if (s.kind === 'design') {
+    const designToken = (v: unknown): v is string => token(v) && v.length <= 200;
+    const integers = (v: unknown, size: number, max: number): v is number[] =>
+      Array.isArray(v) && v.length === size && v.every(n => Number.isInteger(n) && n >= 0 && n <= max);
+    if (!keys(s, ['kind', 'source', 'owner', 'sourceConversation', 'target', 'guestGeneration', 'documentId', 'role', 'rect', 'crop'])
+      || resource.kind !== 'web' || version.kind !== 'web-document' || typeof raw.resource.url !== 'string'
+      || raw.resource.url !== new URL(resource.url).origin + '/' || raw.resource.pageUrl !== undefined
+      || s.source !== 'external_untrusted' || !designToken(s.owner) || s.owner !== raw.recipient.workspaceId
+      || !designToken(s.sourceConversation) || s.sourceConversation !== resource.conversationId
+      || !designToken(s.target) || s.target !== resource.browserTabId || !designToken(s.guestGeneration)
+      || !designToken(s.documentId) || s.documentId !== version.documentId || !designToken(raw.id)
+      || !designToken(raw.recipient.conversationId) || s.role !== raw.excerpt
+      || !['button','link','heading','paragraph','image','region','list','listitem','navigation','article','table','cell','label'].includes(raw.excerpt)
+      || !integers(s.rect, 4, 65535) || !s.rect[2] || !s.rect[3] || !integers(s.crop, 12, 3)) return;
+    selection = { kind: 'design', source: 'external_untrusted', owner: s.owner, sourceConversation: s.sourceConversation,
+      target: s.target, guestGeneration: s.guestGeneration, documentId: s.documentId, role: raw.excerpt, rect: [...s.rect], crop: [...s.crop] };
   } else if (s.kind === 'discussion') {
     if (!keys(s, ['kind', 'path']) || s.path !== undefined && (typeof s.path !== 'string' || s.path.length > 8192 || /[\u0000-\u001f]/.test(s.path))) return;
     selection = { kind: 'discussion', ...(typeof s.path === 'string' ? { path: s.path } : {}) };

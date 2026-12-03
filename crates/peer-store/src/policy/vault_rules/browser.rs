@@ -1,7 +1,10 @@
 //! Exact browser origins have no path, user information, wildcard, or implicit port.
 use super::{Result, RuleError};
 use peer_protocol::browser::{BrowserOriginScope, TargetKind};
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+};
 use url::{Host, Url};
 
 fn domain(raw: &str) -> Result<String> {
@@ -201,8 +204,37 @@ pub struct TransferReceipt {
     pub transfer_ref: Option<String>,
     pub published: Option<crate::ToolArtifactRef>,
 }
+/// Core derives Classic ownership from the authenticated execution workspace and conversation.
+pub fn classic_owner(workspace: &Path, conversation: &str) -> Result<String> {
+    if !workspace.is_absolute() || !crate::valid_id(conversation, false) {
+        return Err(RuleError::Scope);
+    }
+    // '@' cannot start a Bot workspace id. Neither component appears in the public owner key.
+    Ok(format!(
+        "@classic-{}",
+        super::hash(&(workspace, conversation))?
+    ))
+}
+
+pub fn is_classic_owner(owner: &str) -> bool {
+    owner
+        .strip_prefix("@classic-")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Scope frozen by the permission host before the provider starts. Old managed
+/// grants have no scope record and retain their original read contract.
+#[derive(serde::Serialize)]
+pub struct AdmittedBrowserScope<'a> {
+    pub capability: &'a str,
+    pub origin: Option<&'a BrowserOriginScope>,
+    pub related_origins: &'a [RelatedOriginGrant],
+    pub revision: u64,
+}
+
 /// The transaction orders the first transport poll with Vault and Bot revocation.
 pub struct BrowserImageGate {
+    owner: String,
     database: rusqlite::Connection,
 }
 
@@ -212,11 +244,34 @@ fn current_binding(
     capability: &str,
 ) -> Result<bool> {
     use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
-    let policy = super::current(db, &binding.workspace_id)?;
-    if binding.expires_at <= chrono::Utc::now().timestamp()
-        || binding.policy_revision != policy.revision
-        || binding.related_origins.len() > 8
-    {
+    if binding.expires_at <= chrono::Utc::now().timestamp() || binding.related_origins.len() > 8 {
+        return Ok(false);
+    }
+    let call = call_key(&binding.conversation_id, &binding.tool_call_id)?;
+    let grant = grant_key(&binding.workspace_id, &binding.grant_id)?;
+    let scope = super::replay(db, &format!("{grant}/scope"), "browser_dispatch_scope")?;
+    let classic = is_classic_owner(&binding.workspace_id);
+    if classic || binding.origin.target_kind == TargetKind::EmbeddedWorkbench || scope.is_some() {
+        let expected = serde_json::json!(AdmittedBrowserScope {
+            capability,
+            origin: Some(&binding.origin),
+            related_origins: &binding.related_origins,
+            revision: binding.policy_revision,
+        });
+        if scope != Some(expected)
+            || super::replay(db, &grant, "browser_grant")? != Some(serde_json::json!(call))
+        {
+            return Ok(false);
+        }
+    }
+    if classic {
+        return Ok(binding.rule.is_none()
+            && binding
+                .related_origins
+                .iter()
+                .all(|related| related.rule.is_none()));
+    }
+    if binding.policy_revision != super::current(db, &binding.workspace_id)?.revision {
         return Ok(false);
     }
     let rules = super::rows(db, Some(capability), Some(&binding.workspace_id), false)?;
@@ -282,12 +337,38 @@ impl super::PolicyStore {
         grant: &str,
     ) -> Result<()> {
         self.read_existing(workspace)?;
+        self.register_browser_dispatch(workspace, conversation, call, grant, None)
+    }
+
+    pub fn register_browser_dispatch(
+        &self,
+        workspace: &str,
+        conversation: &str,
+        call: &str,
+        grant: &str,
+        scope: Option<&AdmittedBrowserScope<'_>>,
+    ) -> Result<()> {
+        if is_classic_owner(workspace) {
+            if scope.is_none() {
+                return Err(RuleError::Scope);
+            }
+        } else {
+            self.read_existing(workspace)?;
+        }
         let key = call_key(conversation, call)?;
         let grant_key = grant_key(workspace, grant)?;
         let owner = serde_json::json!({"workspace":workspace,"conversation":conversation,"call":call,"grant":grant});
         self.vault_write(|tx| {
             publish_receipt(tx, &format!("{key}/owner"), "browser_owner", &owner)?;
             publish_receipt(tx, &grant_key, "browser_grant", &serde_json::json!(key))?;
+            if let Some(scope) = scope {
+                publish_receipt(
+                    tx,
+                    &format!("{grant_key}/scope"),
+                    "browser_dispatch_scope",
+                    &serde_json::json!(scope),
+                )?;
+            }
             ensure_unrevoked(tx, &grant_key)
         })
     }
@@ -300,6 +381,32 @@ impl super::PolicyStore {
     }
 
     pub fn revoke_browser_call(
+        &self,
+        workspace: &str,
+        conversation: &str,
+        call: &str,
+        operation: &str,
+    ) -> Result<serde_json::Value> {
+        self.read_existing(workspace)?;
+        self.revoke_owned_call(workspace, conversation, call, operation)
+    }
+
+    pub fn revoke_classic_browser_call(
+        &self,
+        workspace: &Path,
+        conversation: &str,
+        call: &str,
+        operation: &str,
+    ) -> Result<serde_json::Value> {
+        self.revoke_owned_call(
+            &classic_owner(workspace, conversation)?,
+            conversation,
+            call,
+            operation,
+        )
+    }
+
+    fn revoke_owned_call(
         &self,
         workspace: &str,
         conversation: &str,
@@ -428,7 +535,7 @@ impl super::PolicyStore {
         let mut origin = binding.origin.clone();
         normalize(&mut origin)?;
         if origin != binding.origin
-            || origin.target_kind != TargetKind::ManagedIsolated
+            || origin.target_kind == TargetKind::ExplicitAttach
             || binding.artifact.format != format
             || binding.artifact.conversation_id != binding.conversation_id
             || [
@@ -442,7 +549,9 @@ impl super::PolicyStore {
         {
             return Err(RuleError::Scope);
         }
-        self.read_existing(&binding.workspace_id)?;
+        if !is_classic_owner(&binding.workspace_id) {
+            self.read_existing(&binding.workspace_id)?;
+        }
         self.vault_write(|tx| {
             let capability = if kind == "browser_transfer" {
                 "local.browser.transfer"
@@ -472,9 +581,24 @@ impl super::PolicyStore {
 
     pub fn browser_image_gate(&self, workspace: &str) -> Result<BrowserImageGate> {
         self.read_existing(workspace)?;
+        self.owner_image_gate(workspace)
+    }
+
+    pub fn classic_image_gate(
+        &self,
+        workspace: &Path,
+        conversation: &str,
+    ) -> Result<BrowserImageGate> {
+        self.owner_image_gate(&classic_owner(workspace, conversation)?)
+    }
+
+    fn owner_image_gate(&self, workspace: &str) -> Result<BrowserImageGate> {
         let database = self.connect(true)?;
         database.execute_batch("BEGIN IMMEDIATE")?;
-        Ok(BrowserImageGate { database })
+        Ok(BrowserImageGate {
+            database,
+            owner: workspace.to_owned(),
+        })
     }
 
     pub fn revoke_browser_image(&self, workspace: &str, grant_id: &str) -> Result<()> {
@@ -492,7 +616,123 @@ impl super::PolicyStore {
     }
 }
 
+/// Identity of a masked delivery returned by the authenticated guest lease.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalImageReceipt {
+    pub owner: String,
+    pub conversation: String,
+    pub tool_call: String,
+    pub grant: String,
+    pub profile: String,
+    pub target_generation: String,
+    pub document_epoch: u64,
+    pub plan_id: String,
+    pub artifact_ref: String,
+}
+
+impl super::PolicyStore {
+    /// Keep revocation ordered with the Evidence log commit, including recovery.
+    pub(crate) fn verified_goal_image(
+        &self,
+        conversation: &str,
+        call: &str,
+        grant: &str,
+        artifact: &str,
+    ) -> Result<(BrowserImageGate, GoalImageReceipt)> {
+        let key = call_key(conversation, call)?;
+        let db = self.connect(true)?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let doc = super::replay(&db, &format!("{key}/goal"), "browser_goal_image")?
+            .ok_or(RuleError::Scope)?;
+        let receipt: GoalImageReceipt =
+            serde_json::from_value(doc).map_err(|_| RuleError::Scope)?;
+        if receipt.conversation != conversation
+            || receipt.tool_call != call
+            || receipt.grant != grant
+            || receipt.artifact_ref != artifact
+        {
+            return Err(RuleError::Scope);
+        }
+        if !is_classic_owner(&receipt.owner) {
+            self.read_existing(&receipt.owner)?;
+        }
+        let gate = BrowserImageGate {
+            database: db,
+            owner: receipt.owner.clone(),
+        };
+        gate.verify_goal_image(&receipt, &crate::ToolArtifactStore::new(&self.home))?;
+        Ok((gate, receipt))
+    }
+}
+
 impl BrowserImageGate {
+    fn verify_goal_image(
+        &self,
+        receipt: &GoalImageReceipt,
+        artifacts: &crate::ToolArtifactStore,
+    ) -> Result<()> {
+        let r = receipt;
+        if r.plan_id.is_empty()
+            || r.plan_id.len() > 200
+            || !r
+                .plan_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            || uuid::Uuid::parse_str(&r.target_generation).is_err()
+            || r.artifact_ref
+                .strip_prefix("local-web-ui-artifact://")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_none()
+        {
+            return Err(RuleError::Scope);
+        }
+        let observation = self.observation(&r.owner, &r.conversation, &r.tool_call)?;
+        let binding = self.resolve(&r.owner, &r.conversation, &r.tool_call)?;
+        if observation.image.as_ref() != Some(&binding.artifact)
+            || observation.document_epoch != r.document_epoch
+            || binding.grant_id != r.grant
+            || binding.origin.profile_id != r.profile
+            || binding.origin.target_kind != TargetKind::EmbeddedWorkbench
+        {
+            return Err(RuleError::Scope);
+        }
+        let (info, _) = artifacts
+            .read_browser_pixels(
+                &binding.artifact,
+                &crate::browser_image::ImageAccess {
+                    owner_bot_id: &r.owner,
+                    conversation_id: &r.conversation,
+                    tool_call_id: &r.tool_call,
+                    grant_active: &|g| g == r.grant,
+                },
+                &|| false,
+            )
+            .map_err(|_| RuleError::ApprovalUnavailable)?;
+        if info.capture.sensitivity_class != crate::browser_image::SensitivityClass::D2
+            || info.capture.document_epoch != r.document_epoch
+        {
+            return Err(RuleError::Scope);
+        }
+        Ok(())
+    }
+    pub fn bind_goal_image(
+        self,
+        receipt: &GoalImageReceipt,
+        artifacts: &crate::ToolArtifactStore,
+    ) -> Result<()> {
+        self.verify_goal_image(receipt, artifacts)?;
+        let key = call_key(&receipt.conversation, &receipt.tool_call)?;
+        publish_receipt(
+            &self.database,
+            &format!("{key}/goal"),
+            "browser_goal_image",
+            &serde_json::json!(receipt),
+        )?;
+        self.database.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
     pub fn resolve(
         &self,
         workspace: &str,
@@ -565,6 +805,7 @@ impl BrowserImageGate {
     ) -> Result<()> {
         let grant = grant_key(workspace, &binding.grant_id)?;
         if super::replay(&self.database, &format!("{grant}/revoke"), "browser_revoke")?.is_some()
+            || self.owner != workspace
             || binding.workspace_id != workspace
             || binding.conversation_id != conversation
             || binding.tool_call_id != call
@@ -573,5 +814,280 @@ impl BrowserImageGate {
             return Err(RuleError::ApprovalUnavailable);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod embedded_grant_tests {
+    use super::*;
+
+    #[test]
+    fn evidence_requires_exact_admitted_scope_and_stays_with_its_principal() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("projects/bot");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("profile.json"), r#"{"workspaceId":"bot","agentConversationId":"bot-conversation","displayName":"Bot","avatar":{}}"#).unwrap();
+        let store = crate::PolicyStore::new(root.path());
+        store
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, "now", None)
+            .unwrap();
+        let classic = classic_owner(root.path(), "conversation").unwrap();
+        let origin = destination(
+            "https://example.test",
+            TargetKind::EmbeddedWorkbench,
+            "profile",
+        )
+        .unwrap();
+        for (owner, conversation) in [("bot", "bot-conversation"), (&classic, "conversation")] {
+            let mut binding = ImageGrantBinding {
+                workspace_id: owner.into(),
+                conversation_id: conversation.into(),
+                tool_call_id: "call".into(),
+                grant_id: "grant".into(),
+                origin: origin.clone(),
+                related_origins: vec![],
+                policy_revision: 1,
+                rule: None,
+                expires_at: chrono::Utc::now().timestamp() + 100,
+                artifact: crate::ToolArtifactRef {
+                    schema_version: 1,
+                    conversation_id: conversation.into(),
+                    sha256: "a".repeat(64),
+                    bytes: 2,
+                    format: crate::ToolArtifactFormat::ImageManifest,
+                },
+            };
+            assert!(store.bind_browser_image(&binding).is_err());
+            store
+                .register_browser_dispatch(
+                    owner,
+                    conversation,
+                    "call",
+                    "grant",
+                    Some(&AdmittedBrowserScope {
+                        capability: "local.browser.observe",
+                        revision: 1,
+                        origin: Some(&origin),
+                        related_origins: &[],
+                    }),
+                )
+                .unwrap();
+            binding.origin.profile_id = "other".into();
+            assert!(store.bind_browser_image(&binding).is_err());
+            binding.origin = origin.clone();
+            binding.origin.target_kind = TargetKind::ManagedIsolated;
+            assert!(store.bind_browser_image(&binding).is_err());
+            binding.origin = origin.clone();
+            binding.origin.host = "other.test".into();
+            assert!(store.bind_browser_image(&binding).is_err());
+            binding.origin = origin.clone();
+            store.bind_browser_image(&binding).unwrap();
+        }
+        let bot_gate = store.browser_image_gate("bot").unwrap();
+        bot_gate.resolve("bot", "bot-conversation", "call").unwrap();
+        assert!(bot_gate.resolve(&classic, "conversation", "call").is_err());
+        drop(bot_gate);
+        let classic_gate = store
+            .classic_image_gate(root.path(), "conversation")
+            .unwrap();
+        classic_gate
+            .resolve(&classic, "conversation", "call")
+            .unwrap();
+        assert!(
+            classic_gate
+                .resolve("bot", "bot-conversation", "call")
+                .is_err()
+        );
+        drop(classic_gate);
+        assert!(
+            store
+                .revoke_browser_call("bot", "conversation", "call", "foreign")
+                .is_err()
+        );
+        assert!(
+            store
+                .revoke_classic_browser_call(root.path(), "bot-conversation", "call", "foreign-bot")
+                .is_err()
+        );
+        store
+            .revoke_classic_browser_call(root.path(), "conversation", "call", "own")
+            .unwrap();
+        assert!(
+            store
+                .classic_image_gate(root.path(), "conversation")
+                .unwrap()
+                .resolve(&classic, "conversation", "call")
+                .is_err()
+        );
+        store
+            .browser_image_gate("bot")
+            .unwrap()
+            .resolve("bot", "bot-conversation", "call")
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod goal_delivery_tests {
+    use super::*;
+    use crate::{
+        EvidenceIndexStore, HostToolEvidence, PolicyStore, ToolArtifactStore,
+        browser_image::{ImageCapture, SensitivityClass},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn only_the_live_d2_receipt_can_attribute_a_plan_during_commit_or_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let conversation = "classic-chat";
+        std::fs::create_dir(home.path().join("conversations")).unwrap();
+        std::fs::write(
+            home.path().join("conversations/classic-chat.jsonl"),
+            b"{}\n",
+        )
+        .unwrap();
+        let owner = classic_owner(home.path(), conversation).unwrap();
+        let policy = PolicyStore::new(home.path());
+        policy
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, "now", None)
+            .unwrap();
+        let artifacts = ToolArtifactStore::new(home.path());
+        let index = EvidenceIndexStore::new(home.path());
+        let scope = destination(
+            "https://example.test",
+            TargetKind::EmbeddedWorkbench,
+            "profile",
+        )
+        .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        for (call, class) in [
+            ("ordinary", SensitivityClass::D2),
+            ("sensitive", SensitivityClass::D3),
+        ] {
+            let grant = format!("grant-{call}");
+            policy
+                .register_browser_dispatch(
+                    &owner,
+                    conversation,
+                    call,
+                    &grant,
+                    Some(&AdmittedBrowserScope {
+                        capability: "local.browser.observe",
+                        origin: Some(&scope),
+                        related_origins: &[],
+                        revision: 1,
+                    }),
+                )
+                .unwrap();
+            let expiry = chrono::Utc::now().timestamp() + 900;
+            let capture = ImageCapture {
+                owner_bot_id: owner.clone(),
+                conversation_id: conversation.into(),
+                tool_call_id: call.into(),
+                grant_id: grant.clone(),
+                document_epoch: 2,
+                logical_width: 2,
+                logical_height: 2,
+                dpr: 1.,
+                crop_scale_transform: [1., 0., 0., 1., 0., 0.],
+                sensitivity_class: class,
+                expires_at: expiry,
+            };
+            let pixels = png.get_ref().as_slice();
+            let manifest = artifacts
+                .publish_browser_image(
+                    capture,
+                    pixels,
+                    (class == SensitivityClass::D2).then_some(pixels),
+                    &|| false,
+                )
+                .unwrap();
+            let bound = ImageGrantBinding {
+                grant_id: grant.clone(),
+                workspace_id: owner.clone(),
+                conversation_id: conversation.into(),
+                tool_call_id: call.into(),
+                origin: scope.clone(),
+                related_origins: vec![],
+                policy_revision: 1,
+                rule: None,
+                artifact: manifest.clone(),
+                expires_at: expiry,
+            };
+            policy.bind_browser_image(&bound).unwrap();
+            let observation = artifacts
+                .publish_browser_observation(conversation, "button", &|| false)
+                .unwrap();
+            let time = "2026-12-04T00:00:00Z";
+            policy
+                .bind_browser_observation(&ObservationReceipt {
+                    observation: ImageGrantBinding {
+                        artifact: observation,
+                        ..bound
+                    },
+                    stream_id: "turn".into(),
+                    document_epoch: 2,
+                    captured_at: time.into(),
+                    image: Some(manifest),
+                })
+                .unwrap();
+            let goal = GoalImageReceipt {
+                owner: owner.clone(),
+                conversation: conversation.into(),
+                tool_call: call.into(),
+                grant: grant.clone(),
+                profile: "profile".into(),
+                target_generation: uuid::Uuid::new_v4().to_string(),
+                document_epoch: 2,
+                plan_id: "plan-a".into(),
+                artifact_ref: format!("local-web-ui-artifact://{}", uuid::Uuid::new_v4()),
+            };
+            let grant_row = json!({"toolCallId":call,"grantId":grant,"granted":true,"duration":"once","decidedAt":time});
+            let output = json!({"goalPlanId":"plan-a","documentEpoch":2,"goalTargetGeneration":goal.target_generation,"goalArtifactRef":goal.artifact_ref});
+            let result = json!({"toolCallId":call,"completedAt":time,"status":"success","output":output,"outputPreview":{},
+                "evidence":{"toolCallId":call,"evidenceId":"ev","summary":"Observed","artifactRefs":[goal.artifact_ref]}});
+            let report = |res: &serde_json::Value, plan| {
+                index.register(
+                    &HostToolEvidence {
+                        conversation_id: conversation,
+                        plan_id: plan,
+                        stream_id: Some("turn"),
+                        tool_name: "browser_observe",
+                        capability_id: "local.browser.observe",
+                        tool_call_id: call,
+                        grant: &grant_row,
+                        result: res,
+                    },
+                    None,
+                )
+            };
+            assert!(report(&result, None).is_err());
+            let bound = policy
+                .classic_image_gate(home.path(), conversation)
+                .unwrap()
+                .bind_goal_image(&goal, &artifacts);
+            if class == SensitivityClass::D3 {
+                assert!(bound.is_err());
+                continue;
+            }
+            bound.unwrap();
+            assert!(report(&result, Some("worker-plan")).is_err());
+            let mut wrong = result.clone();
+            wrong["output"]["goalPlanId"] = json!("other");
+            assert!(report(&wrong, None).is_err());
+            let saved = report(&result, None).unwrap();
+            assert!(saved.iter().all(|r| r["planId"] == "plan-a"));
+            let file = home.path().join("goal-plans/evidence-index.jsonl");
+            let before = std::fs::read(&file).unwrap();
+            assert_eq!(report(&result, None).unwrap(), saved);
+            assert_eq!(std::fs::read(file).unwrap(), before);
+            policy
+                .revoke_classic_browser_call(home.path(), conversation, call, "revoke")
+                .unwrap();
+            assert!(report(&result, None).is_err());
+        }
     }
 }

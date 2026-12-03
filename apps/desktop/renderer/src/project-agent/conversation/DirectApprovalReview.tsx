@@ -20,6 +20,22 @@ function readReview(raw: string) {
   return { tool: '', args: new Map<string, unknown>() };
 }
 
+export function browserApprovalReview(raw: string | undefined, capability: string | undefined) {
+  if (!raw || !capability?.startsWith('local.browser.')) return null;
+  try {
+    const review = JSON.parse(raw);
+    const related = !!review.approvalScope?.browserOrigin;
+    const origin = typeof review.arguments?.origin === 'string' ? new URL(review.arguments.origin) : null;
+    return {
+      related,
+      origin: origin && ['https:', 'http:'].includes(origin.protocol) ? origin.origin : '',
+      upload: capability === 'local.browser.transfer' && review.arguments?.action === 'upload' && !related,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function humanReview(capability: string, raw: string, i18n: I18nRuntime) {
   const action = directActionForCapability(capability);
   const { tool, args } = readReview(raw);
@@ -57,6 +73,8 @@ export function DirectApprovalReview({ capability, raw, i18n }: {
   const id = useId();
   const [open, setOpen] = useState(false);
   const { action, target, preview } = humanReview(capability, raw, i18n);
+  const browser = browserApprovalReview(raw, capability);
+  const zh = i18n.locale.startsWith('zh');
   return <>
     <div className="bot-direct-approval-heading">
       <div className="bot-direct-approval-title">
@@ -66,6 +84,10 @@ export function DirectApprovalReview({ capability, raw, i18n }: {
       </div>
       {capability ? <code className="bot-direct-capability">{capability}</code> : null}
     </div>
+    {browser?.origin && <p className="ws-approval-scope">
+      {browser.related ? (zh ? '额外来源' : 'Additional origin') : (zh ? '主来源' : 'Primary origin')}
+      {' · '}<code>{browser.origin}</code>
+    </p>}
     {preview ? <pre className="bot-direct-preview" tabIndex={0}>{preview}</pre> : null}
     <button className="bot-direct-raw-toggle" type="button" aria-controls={id} aria-expanded={open}
       onClick={() => setOpen(value => !value)}>

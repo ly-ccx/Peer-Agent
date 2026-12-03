@@ -79,7 +79,7 @@ export function BotComposer({
   const trimmed = text.trim();
   const taskRefs = draft.taskRefs ?? [];
   const resourceRecipientChanged = !!resourceRecipientConversationId && !!draft.resourceFeedback?.some(row => row.recipient.conversationId !== resourceRecipientConversationId);
-  const hasContent = Boolean(trimmed) || uploads.attachments.length > 0 || taskRefs.length > 0 || !!draft.resourceFeedback?.some(row => row.resource.kind === 'interactive');
+  const hasContent = Boolean(trimmed) || uploads.attachments.length > 0 || taskRefs.length > 0 || !!draft.resourceFeedback?.some(row => row.resource.kind === 'interactive' || row.selection.kind === 'design');
   const tooLong = trimmed.length > 100_000;
   const prompt = i18n.t('projectAgent.chat.placeholder', { name: botName });
   const modelWaitId = useId();

@@ -238,6 +238,28 @@ fn sensitive_path(path: &Path) -> bool {
         })
 }
 
+pub fn observe_browser_target(
+    cap: BrowserCapability,
+    args: &Value,
+    target_kind: TargetKind,
+) -> Option<ObservedRuleTarget> {
+    let profile = args["profileId"].as_str()?;
+    let origin = browser::destination(
+        args.get("url").or_else(|| args.get("origin"))?.as_str()?,
+        target_kind,
+        profile,
+    )
+    .ok()?;
+    let eligible = target_kind == TargetKind::ManagedIsolated
+        && cap.persistent_on_managed_origin()
+        && cap != BrowserCapability::Session
+        && browser::origin_address_allowed(&origin, args["localPreview"] == true);
+    Some(ObservedRuleTarget {
+        scope: VaultScopeConstraint::BrowserOrigin(origin),
+        persistent_eligible: eligible,
+    })
+}
+
 pub fn observe_target(
     home: &Path,
     workspace: &str,
@@ -246,21 +268,9 @@ pub fn observe_target(
     args: &Value,
     read: Option<&Path>,
 ) -> Option<ObservedRuleTarget> {
-    if let Some(cap) = BrowserCapability::from_id(capability) {
-        let profile = args["profileId"].as_str()?;
-        let origin = browser::destination(
-            args.get("url").or_else(|| args.get("origin"))?.as_str()?,
-            peer_protocol::browser::TargetKind::ManagedIsolated,
-            profile,
-        )
-        .ok()?;
-        let eligible = cap.persistent_on_managed_origin()
-            && cap != BrowserCapability::Session
-            && browser::origin_address_allowed(&origin, args["localPreview"] == true);
-        return Some(ObservedRuleTarget {
-            scope: VaultScopeConstraint::BrowserOrigin(origin),
-            persistent_eligible: eligible,
-        });
+    if BrowserCapability::from_id(capability).is_some() {
+        // A browser scope requires the host's actual target binding.
+        return None;
     }
     let (scope, persistent_eligible) = match capability {
         "local.file.read" | "local.file.list" => {

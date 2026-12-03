@@ -506,26 +506,26 @@ async fn external_rpc_provider_reverse_capability_roundtrip() {
     let (endpoint, _recorded, server_task) = spawn_mock_openai_sse(vec![
         sse_tool_call_response(
             "tc-ext-1",
-            "browser_open_panel",
-            r#"{"url":"https://example.com"}"#,
+            "fixture_read_note",
+            r#"{"name":"station-notes"}"#,
         ),
-        sse_text_and_thinking_response("", "Opened browser panel cleanly."),
+        sse_text_and_thinking_response("", "Read the fixture note."),
     ])
     .await;
 
     let ext_caps = vec![json!({
-        "alias": "browser_open_panel",
-        "capabilityId": "local.web.control.openPanel",
+        "alias": "fixture_read_note",
+        "capabilityId": "local.fixture.readNote",
         "manifest": {
-            "capabilityId": "local.web.control.openPanel",
-            "name": "browser_open_panel",
-            "description": "Open browser panel",
+            "capabilityId": "local.fixture.readNote",
+            "name": "fixture_read_note",
+            "description": "Read fixture note",
             "riskLevel": "L1_local_read",
             "modeScopes": ["chat", "goal"],
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string" }
+                    "name": { "type": "string" }
                 }
             }
         }
@@ -535,7 +535,7 @@ async fn external_rpc_provider_reverse_capability_roundtrip() {
     let conv_id = create_prepared_conversation(
         home.path(),
         workspace.path(),
-        "Open https://example.com in browser",
+        "Read the fixture note.",
         assistant_id,
     );
     let (mut client, _shutdown, rpc_task) =
@@ -589,12 +589,9 @@ async fn external_rpc_provider_reverse_capability_roundtrip() {
         .iter()
         .find(|e| e["method"] == "host.capability.execute")
         .unwrap();
-    assert_eq!(rev_req["params"]["alias"], "browser_open_panel");
-    assert_eq!(
-        rev_req["params"]["capabilityId"],
-        "local.web.control.openPanel"
-    );
-    assert_eq!(rev_req["params"]["arguments"]["url"], "https://example.com");
+    assert_eq!(rev_req["params"]["alias"], "fixture_read_note");
+    assert_eq!(rev_req["params"]["capabilityId"], "local.fixture.readNote");
+    assert_eq!(rev_req["params"]["arguments"]["name"], "station-notes");
 
     client
         .send(&json!({
@@ -602,7 +599,7 @@ async fn external_rpc_provider_reverse_capability_roundtrip() {
             "id": rev_req["id"],
             "result": {
                 "status": "success",
-                "output": { "opened": true, "url": "https://example.com" },
+                "output": { "read": true, "name": "station-notes" },
                 "artifacts": []
             }
         }))

@@ -79,6 +79,7 @@ function defaultSchedule(fn, ms) {
 }
 
 export function createProjectAgentApplicationService({
+  validateDesignFeedback,
   enabled = () => false,
   directory = null,
   lifecycle = null,
@@ -89,6 +90,7 @@ export function createProjectAgentApplicationService({
   approvals = null,
   bindWorkspace = null,
   chooseFolder = null,
+  chooseUploadFile = null,
   relinkWorkspace = null,
   syncReboundWorkspace = null,
   rememberWorkspace = null,
@@ -641,6 +643,15 @@ export function createProjectAgentApplicationService({
   async function submitInput(payload = {}) {
     if (!open()) return disabled();
     try {
+      if (Array.isArray(payload.resourceFeedback) && payload.resourceFeedback.some(row => row?.selection?.kind === 'design')) {
+        if (!rustBotHostActive() || payload.matterId !== undefined || payload.resourceFeedback.length > 8
+          || Buffer.byteLength(JSON.stringify(payload.resourceFeedback)) > 8192) return { ok:false, code:'RESOURCE_FEEDBACK_SOURCE_CHANGED' };
+        for (const row of payload.resourceFeedback) {
+          if (row?.selection?.kind !== 'design' || !await validateDesignFeedback?.(row, payload.workspaceId)) {
+            return { ok:false, code:'RESOURCE_FEEDBACK_SOURCE_CHANGED' };
+          }
+        }
+      }
       const answerTo = typeof payload.answerTo === 'string' ? payload.answerTo.trim() : '';
       const taskRefs = Array.isArray(payload.taskRefs)
         ? [...new Set(payload.taskRefs.map(item => (typeof item === 'string' ? item : item?.sessionId || '').trim()).filter(Boolean))].slice(0, 16)
@@ -1193,10 +1204,16 @@ export function createProjectAgentApplicationService({
     return { ok: true, approvals: approvals.list(payload).filter(row => !isDirectTurnApproval(row)) };
   }
 
-  async function decideApproval(payload = {}) {
+  async function decideApproval(payload = {}, sender) {
     if (!open()) return disabled();
+    if (Object.hasOwn(payload, 'selectedUploadPath')) return { ok: false, code: 'INVALID_INPUT' };
     if (rustBotHostActive()) {
-      return classicCoreBridge.projectBotDecideApproval(payload);
+      const result = await classicCoreBridge.projectBotDecideApproval(payload);
+      if (result?.code !== 'BROWSER_UPLOAD_SELECTION_REQUIRED' || payload.decision !== 'allow_once'
+        || !chooseUploadFile) return result;
+      const selectedUploadPath = await chooseUploadFile(sender);
+      if (!selectedUploadPath) return { ok: false, code: 'FILE_SELECTION_CANCELLED' };
+      return classicCoreBridge.projectBotDecideApproval({ ...payload, selectedUploadPath });
     }
     const decision = payload.decision === 'approve'
       ? 'approved'

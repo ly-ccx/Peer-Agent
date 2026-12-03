@@ -70,15 +70,12 @@ impl ManagedTarget {
                         let target = frames.get(tag).ok_or(BrowserError::StaleElementRef)?;
                         self.proxy.check_request(&target.url, "GET").await?;
                         let ctx = world(self, &target.target, &target.id, c).await?;
-                        let expr = format!(
-                            "(s=>{{const a=document.querySelectorAll(s);if(a.length>1)return null;if(!a.length)return false;const e=a[0],r=e.getBoundingClientRect();return e.checkVisibility({{opacityProperty:true,visibilityProperty:true}})&&r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.x<innerWidth&&r.y<innerHeight;}})({})",
-                            json!(value)
-                        );
+                        let selector_visible = "function(s){const a=document.querySelectorAll(s);if(a.length>1)return null;if(!a.length)return false;const e=a[0],r=e.getBoundingClientRect();return e.checkVisibility({opacityProperty:true,visibilityProperty:true})&&r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.x<innerWidth&&r.y<innerHeight;}";
                         let r = command(
                             &self.transport,
                             &target.target,
-                            Method::Evaluate,
-                            json!({"expression":expr,"contextId":ctx,"returnByValue":true}),
+                            Method::CallOn,
+                            json!({"functionDeclaration":selector_visible,"executionContextId":ctx,"returnByValue":true,"arguments":[{"value":value}]}),
                             c,
                         )
                         .await?;

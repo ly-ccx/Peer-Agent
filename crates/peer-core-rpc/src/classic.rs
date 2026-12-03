@@ -380,7 +380,17 @@ async fn run_classic_turn(
         }
     };
 
-    let mut extra_providers: Vec<Box<dyn CapabilityProvider>> = Vec::new();
+    let mut extra_providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(
+        peer_runtime::providers::browser::BrowserProvider::classic_for(&conversation_id),
+    )];
+    let mut external_capabilities = external_capabilities;
+    external_capabilities.retain(|cap| {
+        !cap.capability_id.starts_with("local.web.control")
+            && peer_protocol::browser::BrowserCapability::from_id(&cap.capability_id).is_none()
+            && !peer_protocol::browser::BrowserCapability::ALL
+                .iter()
+                .any(|c| c.names().0 == cap.alias)
+    });
     if !external_capabilities.is_empty() {
         extra_providers.push(Box::new(ExternalRpcProvider::new(
             external_capabilities,

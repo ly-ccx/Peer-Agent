@@ -5,7 +5,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { createExternalBrowserAdapter } from './external-browser-adapter.mjs';
 import { createLocalExternalBrowserProvider } from './local-external-browser-provider.mjs';
-import { createLocalBrowserControlProvider } from './local-browser-control-provider.mjs';
 
 function createFakePlaywright() {
   let currentUrl = 'about:blank';
@@ -167,17 +166,10 @@ test('whitelist click/type/screenshot/readDom succeed; download/dialog are refus
   });
 });
 
-test('L2 provider does not claim L1 capabilities; L1 provider does not claim L2', async () => {
-  await withProvider(async ({ provider, tmp }) => {
-    const l1 = createLocalBrowserControlProvider({
-      userDataPath: tmp,
-      artifactStore: {},
-      headlessManager: false,
-    });
-    assert.equal(provider.capabilityIds.includes('local.web.control.click'), false);
-    assert.equal(l1.capabilityIds.includes('local.web.external.open'), false);
+test('external provider remains isolated from the Rust browser capabilities', async () => {
+  await withProvider(async ({ provider }) => {
     assert.equal(provider.providerId, 'local.browser.external');
-    assert.equal(l1.providerId, 'local.browser.control');
+    assert.ok(provider.capabilityIds.every(id => id.startsWith('local.web.external.')));
   });
 });
 

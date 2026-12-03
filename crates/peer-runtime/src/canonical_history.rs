@@ -272,10 +272,20 @@ fn folded(values: &[Value]) -> Vec<Value> {
 fn user(m: &Value, workspace_images: bool) -> Result<Option<Value>, &'static str> {
     // Interactive material requires its governed transport adapter, never silent
     // omission or reinterpretation as project/system instructions.
-    if !m["resourceFeedback"].is_null() && m["resourceFeedback"] != json!([]) {
-        return Err("history_resource_feedback_unsupported");
-    }
     let mut blocks = Vec::<String>::new();
+    if !m["resourceFeedback"].is_null() && m["resourceFeedback"] != json!([]) {
+        let reject = "history_resource_feedback_unsupported";
+        if m["kind"] != "user_input" {
+            return Err(reject);
+        }
+        let summary = peer_protocol::design_selection::reviewed_summary(
+            m["resourceFeedback"].as_array().ok_or(reject)?,
+            m["feedbackOwner"].as_str().ok_or(reject)?,
+            m["feedbackConversation"].as_str().ok_or(reject)?,
+        )
+        .ok_or(reject)?;
+        blocks.push(summary.to_string());
+    }
     let mut images = Vec::<Value>::new();
     if let Some(s) = m["content"]
         .as_str()

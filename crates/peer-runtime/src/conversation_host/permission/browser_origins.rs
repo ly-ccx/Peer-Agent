@@ -10,7 +10,17 @@ impl Host<'_> {
             return Ok(());
         }
         let changed = HostError("permission_policy_changed");
-        let principal = self.access.bot_principal()?.ok_or(changed)?;
+        let Some(principal) = self.access.bot_principal()? else {
+            return if grant
+                .related_browser_origins
+                .iter()
+                .all(|r| r.rule.is_none())
+            {
+                Ok(())
+            } else {
+                Err(changed)
+            };
+        };
         let store = PolicyStore::new(&self.home);
         for related in &grant.related_browser_origins {
             let scope = VaultScopeConstraint::BrowserOrigin(related.origin.clone());
@@ -34,20 +44,28 @@ impl Host<'_> {
         operation: PermissionCall<'_>,
         risk: Option<ShellRisk>,
     ) -> Result<(), HostError> {
-        let origins = crate::providers::browser::related_origins(operation.args)?;
+        if operation.args.get("relatedOrigins").is_none() {
+            return Ok(());
+        }
+        let owner = self.browser_owner_id()?;
+        let kind = self
+            .browser_target_kind(&owner, operation.args)
+            .ok_or(HostError("browser_target_unavailable"))?;
+        let origins = crate::providers::browser::related_origins(operation.args, kind)?;
         if origins.is_empty() {
             return Ok(());
         }
-        let principal = self
-            .access
-            .bot_principal()?
-            .ok_or(HostError("browser_owner_unavailable"))?;
+        let principal = self.access.bot_principal()?;
         let store = PolicyStore::new(&self.home);
         for (origin, local_preview) in origins {
             let scope = VaultScopeConstraint::BrowserOrigin(origin.clone());
-            let rule = store
-                .match_vault_rule(&principal.workspace_id, operation.capability, &scope)
-                .map_err(|err| HostError(err.code()))?;
+            let rule = if let Some(principal) = &principal {
+                store
+                    .match_vault_rule(&principal.workspace_id, operation.capability, &scope)
+                    .map_err(|err| HostError(err.code()))?
+            } else {
+                None
+            };
             let mut approval_scope = json!({"browserOrigin":origin,"localPreview":local_preview});
             if let Some(action) =
                 crate::providers::browser::argument_record(operation.capability, operation.args)
@@ -63,7 +81,7 @@ impl Host<'_> {
             if let Some(rule) = &rule {
                 store
                     .record_vault_match(
-                        &principal.workspace_id,
+                        &owner,
                         operation.capability,
                         &scope,
                         rule,

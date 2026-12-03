@@ -2160,6 +2160,7 @@ version = "0.1.0-rc.50"
 dependencies = [
  "chrono",
  "fs2",
+ "peer-browser",
  "peer-project-agent",
  "peer-protocol",
  "peer-runtime",

@@ -20,6 +20,29 @@ pub struct Screenshot {
     pub sensitive_surface: bool,
     pub output_scale: [f64; 2],
 }
+/// The desktop Goal ledger accepts PNG. Only its verified, masked model derivative
+/// crosses this boundary, with the dimensions rechecked before decoding.
+pub fn goal_preview_png(masked: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width.max(height) > 1280 || masked.len() > 256 * 1024 {
+        return Err(BrowserError::Protocol);
+    }
+    let reader = image::ImageReader::with_format(Cursor::new(masked), ImageFormat::WebP);
+    if reader
+        .into_dimensions()
+        .map_err(|_| BrowserError::Protocol)?
+        != (width, height)
+    {
+        return Err(BrowserError::Protocol);
+    }
+    let image = image::load_from_memory_with_format(masked, ImageFormat::WebP)
+        .map_err(|_| BrowserError::Protocol)?;
+    let mut png = Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|_| BrowserError::Protocol)?;
+    Ok(png.into_inner())
+}
+
 #[derive(PartialEq)]
 struct MaskPlan {
     masks: Vec<[f64; 4]>,
@@ -223,5 +246,26 @@ impl ManagedTarget {
         )
         .await?;
         result
+    }
+}
+
+#[cfg(test)]
+mod goal_preview_tests {
+    use super::*;
+
+    #[test]
+    fn goal_png_preserves_verified_pixel_values_and_dimensions() {
+        let image = image::RgbaImage::from_pixel(3, 2, Rgba([31, 61, 59, 255]));
+        let mut masked = Cursor::new(Vec::new());
+        image.write_to(&mut masked, ImageFormat::WebP).unwrap();
+        let png = goal_preview_png(masked.get_ref(), 3, 2).unwrap();
+        assert_eq!(
+            image::load_from_memory_with_format(&png, ImageFormat::Png)
+                .unwrap()
+                .into_rgba8(),
+            image
+        );
+        assert!(goal_preview_png(masked.get_ref(), 2, 3).is_err());
+        assert!(goal_preview_png(&png, 3, 2).is_err());
     }
 }

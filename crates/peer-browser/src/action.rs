@@ -531,8 +531,10 @@ impl ManagedTarget {
         let frame = frames.first().ok_or(BrowserError::Disconnected)?;
         self.proxy.check_request(&frame.url, "GET").await?;
         let context = crate::observation::world(self, &frame.target, &frame.id, c).await?;
-        let run=command(&self.transport,&frame.target,Method::Evaluate,json!({"contextId":context,"returnByValue":true,
-            "expression":format!("(()=>{{const before=[scrollX,scrollY];scrollBy({{left:{x},top:{y},behavior:'instant'}});return {{before,after:[scrollX,scrollY]}}}})()")}),c).await?;
+        let run = command(&self.transport, &frame.target, Method::CallOn, json!({
+            "executionContextId":context, "returnByValue":true, "arguments":[{"value":x},{"value":y}],
+            "functionDeclaration":"function(x,y){const before=[scrollX,scrollY];scrollBy({left:x,top:y,behavior:'instant'});return {before,after:[scrollX,scrollY]};}"
+        }), c).await?;
         let v = run["result"]["value"].clone();
         if v["before"].is_array() && v["after"].is_array() {
             Ok(v)

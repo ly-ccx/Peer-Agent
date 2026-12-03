@@ -86,7 +86,8 @@ function matchesIndex(record, stored) {
   const expected = HOST_TOOL_IDENTITY[stored.host ?? 'desktop'];
   return record?.planId === stored.planId && record?.conversationId === stored.conversationId
     && record?.toolCallId === stored.toolCallId && record?.evidenceRef === stored.evidenceRef
-    && !!expected && record?.capabilityId === expected.capabilityId && record?.toolName === expected.toolName
+    && !!expected && (record.capabilityId === expected.capabilityId && record.toolName === expected.toolName
+      || stored.host === 'web' && record.capabilityId === 'local.browser.observe' && ['browser_observe','browser_screenshot'].includes(record.toolName))
     && record.artifactRefs?.includes(stored.artifactRef);
 }
 

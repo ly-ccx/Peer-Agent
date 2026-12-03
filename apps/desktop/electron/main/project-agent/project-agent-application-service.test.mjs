@@ -1254,3 +1254,31 @@ test('rust bot host compacts draft-backed images to draftBlobDigest on submit an
   assert.equal('dataUrl' in submittedCalls[0].attachments[0], false);
   assert.equal(submittedCalls[0].attachments[1].dataUrl, 'data:image/png;base64,BBBB');
 });
+
+test('browser upload uses the requesting window picker after Core requests a file', async () => {
+  const sender = { id: 4 };
+  const payload = { workspaceId: 'w', approvalId: 'upload', operationId: 'op', decision: 'allow_once' };
+  const requests = [];
+  let selection = null;
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: {
+      isProjectBotHostActive: () => true,
+      projectBotDecideApproval: async request => {
+        requests.push(request);
+        return request.selectedUploadPath ? { ok: true } : { ok: false, code: 'BROWSER_UPLOAD_SELECTION_REQUIRED' };
+      },
+    },
+    chooseUploadFile: async window => {
+      assert.equal(window, sender);
+      return selection;
+    },
+  });
+  assert.equal((await service.decideApproval({ ...payload, selectedUploadPath: '/forged' }, sender)).code, 'INVALID_INPUT');
+  assert.equal(requests.length, 0);
+  assert.equal((await service.decideApproval(payload, sender)).code, 'FILE_SELECTION_CANCELLED');
+  assert.deepEqual(requests, [payload]);
+  selection = '/fixture/selected-file';
+  assert.deepEqual(await service.decideApproval(payload, sender), { ok: true });
+  assert.deepEqual(requests.slice(1), [payload, { ...payload, selectedUploadPath: selection }]);
+});

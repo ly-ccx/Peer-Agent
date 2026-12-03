@@ -62,7 +62,10 @@ function normalizeInput(raw: string): string {
 
 function displayUrl(url: string): string {
   if (!url || url === BROWSER_HOME_URL) return '';
-  return url;
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === 'null' ? '' : parsed.origin;
+  } catch { return ''; }
 }
 
 function tabLabel(tab: BrowserTabSession, untitled: string): string {
@@ -154,6 +157,15 @@ export function BrowserView({
   lazyTabs = false,
 }: BrowserViewProps) {
   const tabsId = useId();
+  const [prepared, setPrepared] = useState<{ conversation: string, partition: string } | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (conversationId) void clientApi.prepareBrowserPartition(conversationId).then(result => {
+      if (active && result.partition) setPrepared({ conversation: conversationId, partition: result.partition });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [conversationId]);
+  const partition = prepared?.conversation === conversationId ? prepared?.partition : null;
   const mountedTabs = useRef(new Set<string>());
   const availableIds = new Set(session.tabs.map(tab => tab.id));
   for (const id of mountedTabs.current) if (!availableIds.has(id)) mountedTabs.current.delete(id);
@@ -357,6 +369,39 @@ export function BrowserView({
     }
   }, [activeTab.id, activeWebview, handleRuntimeChange, isZh]);
 
+  useEffect(() => clientApi.onBrowserPanelRevealRequest(request => {
+    if (!request.requireVisible || request.conversationId !== conversationId || !claimForeground) return;
+    const guest = activeWebview();
+    const id = safeGetWebContentsId(guest);
+    if (!guest || !id || !conversationId || document.visibilityState !== 'visible' || guest.closest('[inert], [aria-hidden=true]')) return;
+    const rect = guest.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (rect.width < 1 || rect.height < 1 || document.elementFromPoint(x, y) !== guest && !guest.parentElement?.querySelector('.browser-blank')?.contains(document.elementFromPoint(x, y))) return;
+    void clientApi.acknowledgeBrowserPanelReveal({ requestId: request.requestId, conversationId, ok: true,
+      visible: true, webContentsId: id, browserTabId: activeTab.id });
+  }), [activeWebview, activeTab.id, conversationId, claimForeground]);
+
+  const [control, setControl] = useState<{ tab: string, phase: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    const apply = (state: { tab: string, phase: string }) => {
+      if (live && state.tab === activeTab.id) setControl(state);
+    };
+    const unsubscribe = clientApi.onBrowserControlState(apply);
+    void clientApi.browserControl({ tab: activeTab.id, action: 'status' }).then(state => {
+      if (state.ok && state.phase) apply({ tab: activeTab.id, phase: state.phase });
+    }).catch(() => {});
+    return () => { live = false; unsubscribe(); };
+  }, [activeTab.id]);
+  const phase = control?.tab === activeTab.id ? control.phase : null;
+  const governed = !!phase && phase !== 'TargetClosed';
+  const agentInput = governed && phase !== 'UserTakeover';
+  const canTakeOver = phase === 'AgentRunning' || phase === 'waiting_user';
+  const phaseLabel = phase === 'AgentRunning' ? (isZh ? 'Bot 操作中' : 'Bot in control')
+    : phase === 'waiting_user' ? (isZh ? '需要你完成网站验证' : 'Site verification needs you')
+    : phase === 'PauseAndDrain' ? (isZh ? '等待操作停稳' : 'Waiting for actions to settle')
+    : phase === 'UserTakeover' ? (isZh ? '已停稳 · 你在操作' : 'Settled · You are in control')
+    : (isZh ? '等待已授权的新观测' : 'Waiting for an approved observation');
   const handleSubmit = useCallback(() => {
     const url = normalizeInput(address);
     if (!url) return;
@@ -416,7 +461,29 @@ export function BrowserView({
         action={{ label: t.newTab, icon: <IconPlus />, onClick: createTab }}
       />
 
-      <div className="browser-toolbar">
+      {governed && <div className="browser-control-bar" data-phase={phase}>
+        <span><PeerIcon name="globe" size={14} />{isZh ? '内嵌工作台' : 'Embedded workbench'}</span>
+        <span role="status">{phaseLabel}</span>
+        {(canTakeOver || phase === 'UserTakeover') && <button className="ui-button" type="button"
+          onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: canTakeOver ? 'takeover' : 'handback' })
+            .catch(() => setMenuNotice(isZh ? '未取得宿主回执' : 'No host receipt'))}>
+          {canTakeOver ? (isZh ? '接管' : 'Take over') : (isZh ? '交还 Bot' : 'Hand back to Bot')}
+        </button>}
+        {phase === 'UserTakeover' && <button className="ui-button" type="button"
+          onClick={() => void clientApi.browserControl({tab:activeTab.id, action:'pick'}).then(result => setMenuNotice(result.ok
+            ? (isZh ? '请点选网页元素' : 'Select an element on the page') : (isZh ? '此页面的选区已失效' : 'Selection is unavailable for this page'))).catch(() => setMenuNotice(isZh ? '宿主连接已中断' : 'Host disconnected'))}>
+          {isZh ? '设计拾取' : 'Design Mode'}
+        </button>}
+        {phase === 'UserTakeover' && <button className="ui-button browser-revoke-observation" type="button"
+          onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: 'revoke' }).then(result => {
+            if (result.ok) window.dispatchEvent(new Event('browser-observation-revoked'));
+            setMenuNotice(result.ok ? (isZh ? '本次观测授权已撤销' : 'Observation grant revoked')
+              : (isZh ? '没有可撤销的本次观测' : 'No active observation grant'));
+          }).catch(() => setMenuNotice(isZh ? '未取得撤权回执' : 'No revocation receipt'))}>
+          {isZh ? '撤销观测授权' : 'Revoke observation'}
+        </button>}
+      </div>}
+      <div className="browser-toolbar" inert={agentInput}>
         <div className="browser-nav-group">
           <button
             type="button"
@@ -548,11 +615,11 @@ export function BrowserView({
         </div>
       </div>
 
-      <div className="browser-stage">
+      <div className="browser-stage" inert={agentInput}>
         <div className={`browser-progress${activeRuntime.loading ? ' browser-progress--active' : ''}`} />
 
-        {renderedTabs.map((tab) => (
-          <BrowserPage isZh={isZh} idPrefix={tabsId}
+        {partition && renderedTabs.map((tab) => (
+          <BrowserPage partition={partition} isZh={isZh} idPrefix={tabsId}
             key={tab.id}
             tab={tab}
             active={tab.id === session.activeTabId}
@@ -572,7 +639,7 @@ export function BrowserView({
               {activeRuntime.failure.desc} ({activeRuntime.failure.code})
             </div>
             {activeRuntime.failure.url ? (
-              <div className="browser-error-url">{activeRuntime.failure.url}</div>
+              <div className="browser-error-url">{displayUrl(activeRuntime.failure.url)}</div>
             ) : null}
             <button
               type="button"
