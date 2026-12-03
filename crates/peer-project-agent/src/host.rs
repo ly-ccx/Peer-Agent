@@ -2551,7 +2551,13 @@ impl NativeProjectHost {
             independent_verifier,
             true,
         )?;
-        if decision.accepted_by.is_some() && profile.auto_handoff_on_policy_accept {
+        if decision.accepted_by.is_some()
+            && profile.auto_handoff_on_policy_accept
+            && self
+                .supervisor
+                .find_plan_by_session(workspace_id, session_id)
+                .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_null())
+        {
             let _ = self
                 .supervisor
                 .handoff_worktree(workspace_id, session_id, true);
@@ -3670,6 +3676,9 @@ impl NativeProjectHost {
         {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
+        MatterService::new(&self.data_home)
+            .accepts_thread_input(req.workspace_id, matter_id)
+            .map_err(|error| error.project_error())?;
         self.ensure_matter_thread(req.workspace_id, matter_id)?;
         self.inputs
             .submit_input_target(req, ConversationThreadTarget::Matter(matter_id.to_owned()))

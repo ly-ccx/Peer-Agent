@@ -679,10 +679,31 @@ impl SessionSupervisor {
             .filter_map(|row| {
                 let (binding, plan) = self.checked_plan_for_row(workspace, None, row).ok()?;
                 let safe = crate::coordination_log::safe_coordination_row(&self.data_home, &plan, row);
+                let escalation = state["parentCoordination"]["items"].as_object().into_iter()
+                    .flat_map(|items| items.values())
+                    .find(|item| item["kind"] == "escalated" && item["requestId"] == row["requestId"]
+                        && item["disposition"] == "open")?;
+                let original = if safe["decisionCard"].is_object() && safe["decisionCard"]["unavailable"] != true {
+                    safe["decisionCard"].clone()
+                } else if safe["userDecisionReceipt"]["receiptId"].is_string()
+                    && safe["payload"]["question"].is_string()
+                {
+                    let mut options = safe["payload"]["options"].as_array().cloned().unwrap_or_default();
+                    if safe["recommendedOptionId"].is_string() {
+                        for option in &mut options {
+                            option["recommended"] = json!(option["id"] == safe["recommendedOptionId"]);
+                        }
+                    }
+                    json!({"kind":"needs-you","requestId":safe["requestId"],
+                        "revision":safe["userDecisionReceipt"]["requestRevision"],
+                        "question":safe["payload"]["question"],"context":safe["payload"]["context"],
+                        "parentRationale":safe["parentRationale"],"options":options,"freeText":true})
+                } else { Value::Null };
                 Some(json!({
                     "matterId":binding.matter_id, "requestId":row["requestId"],"revision":row["revision"],
+                    "escalationItemId":escalation["itemId"], "escalatedAt":escalation["occurredAt"],
                     "open":row["status"] == "open" && row["responder"] == "user",
-                    "card":safe["decisionCard"],"receipt":safe["userDecisionReceipt"],
+                    "card":original,"receipt":safe["userDecisionReceipt"],
                 }))
             })
             .collect())

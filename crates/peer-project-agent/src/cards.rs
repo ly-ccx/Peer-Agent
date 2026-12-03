@@ -2985,6 +2985,7 @@ mod tests {
 
         // Also verify waiting_user dependency task question closes when answer is queued.
         let waiting = BotListSession {
+            matter_owner: None,
             session_id: "sess-dep-1".into(),
             title: "Blocked Task".into(),
             status: "waiting_user".into(),

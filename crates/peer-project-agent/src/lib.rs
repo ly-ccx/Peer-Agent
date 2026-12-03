@@ -193,8 +193,8 @@ pub use search_index::{
 pub use session_projection::{
     FollowUpProjection, LifecycleDecision, ListSessionsQuery, PagedSessions, build_session_report,
     build_verification_detail, decide_lifecycle, get_session_projected, list_sessions_paged,
-    list_sessions_projected, project_completion_review_for_plan, session_observation_revision,
-    supervision_recovery, verification_content_hash,
+    list_sessions_projected, list_sessions_with_matter_owners, project_completion_review_for_plan,
+    session_observation_revision, supervision_recovery, verification_content_hash,
 };
 pub use skill_packs::{
     ACTIVATE_SKILL_PACK_CAPABILITY, ACTIVATE_SKILL_PACK_TOOL, CORE_CAPABILITIES, SKILL_PACKS,

@@ -1,0 +1,1093 @@
+use super::*;
+use std::collections::HashMap;
+
+async fn dossier_model(
+    responder: impl Fn(&Value) -> String + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>, CancellationToken) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let records = Arc::clone(&observed);
+    let stop = CancellationToken::new();
+    let stop_server = stop.clone();
+    let responder = Arc::new(responder);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_server.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (mut socket, _) = accepted.unwrap();
+                    let responder = Arc::clone(&responder);
+                    let records = Arc::clone(&records);
+                    let cancel = stop_server.clone();
+                    tokio::spawn(async move {
+                        let request = read_http_request(&mut socket).await;
+                        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        let reply = responder(&body);
+                        eprintln!("dossier request {} tool outputs {:?} response {}", live_matter_context(&body).is_some(),
+                            body["messages"].as_array().into_iter().flatten().filter(|message| message["role"] == "tool").collect::<Vec<_>>(),
+                            reply.lines().next().unwrap_or_default());
+                        records.lock().await.push(body);
+                        if reply.is_empty() {
+                            let mut buffer = [0u8; 1];
+                            tokio::select! {
+                                _ = cancel.cancelled() => {},
+                                _ = socket.read(&mut buffer) => {},
+                            }
+                        } else {
+                            write_sse_reply(&mut socket, &reply).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (endpoint, observed, stop)
+}
+
+fn tool_output(body: &Value, id: &str) -> Option<Value> {
+    let messages = body["messages"].as_array()?;
+    let call_id = messages
+        .iter()
+        .rev()
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .find_map(|call| {
+            let name = call["function"]["name"].as_str()?;
+            let args: Value = serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
+            let matches = match id {
+                "open-direct-matter" => name == "create_matter",
+                "direct-proof" => name == "read_file",
+                "worker-write" => name == "write_file",
+                "dispatch-run-matter" => name == "dispatch_matter_run",
+                "run-escalate" => name == "escalate_worker_question",
+                "run-answer" => name == "message_session",
+                "rejected-epoch"
+                | "rejected-revision"
+                | "rejected-waiver"
+                | "rejected-main-proof"
+                | "rejected-foreign-proof" => {
+                    name == "update_matter"
+                        && args["patch"]["review"]["criteria"][0]["summary"] == id
+                }
+
+                "direct-forge" => {
+                    name == "update_matter"
+                        && args["patch"]["review"]["candidate"]["evidenceRefs"][0]
+                            == "tool-result://forged"
+                }
+                "direct-review" => {
+                    name == "update_matter"
+                        && args["patch"]["review"].is_object()
+                        && args["patch"]["review"]["candidate"]["evidenceRefs"][0]
+                            != "tool-result://forged"
+                        && !args["patch"]["review"]["criteria"][0]["summary"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("rejected-"))
+                }
+                "direct-deliver" => {
+                    name == "update_matter" && args["patch"]["status"] == "delivered"
+                }
+                _ => false,
+            };
+            matches.then(|| call["id"].as_str()).flatten()
+        })?;
+    messages.iter().rev().find_map(|message| {
+        if message["role"] == "tool" && message["tool_call_id"] == call_id {
+            serde_json::from_str(message["content"].as_str()?).ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn call(id: &str, tool: &str, args: Value) -> String {
+    sse_tool_call_response(id, tool, &args.to_string())
+}
+
+fn live_matter_context(body: &Value) -> Option<Value> {
+    body["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let content = message["content"].as_str()?;
+            let context = content
+                .split_once("<matter-data>")?
+                .1
+                .split_once("</matter-data>")?
+                .0;
+            let context: Value = serde_json::from_str(context).ok()?;
+            context["matter"]
+                .is_object()
+                .then(|| context["matter"].clone())
+        })
+}
+
+async fn wait_for_matter(
+    client: &mut LiveTestClient,
+    scope: &str,
+    id: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    loop {
+        let result = client
+            .call(
+                "project.matter.get",
+                json!({"workspaceId":scope,"matterId":id}),
+            )
+            .await;
+        if predicate(&result) {
+            return result;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let status = client
+                .call("project.bot.hostStatus", json!({"workspaceId":scope}))
+                .await;
+            let history = client
+                .call(
+                    "project.bot.readConversation",
+                    json!({
+                        "workspaceId":scope,"matterId":result["matter"]["matterId"]
+                    }),
+                )
+                .await;
+            panic!(
+                "Matter {id} did not reach the expected state: {result}\nstatus: {status}\nthread: {history}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forgery() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let foreign_workspace = TempDir::new().unwrap();
+    init_committed_task_repo(workspace.path());
+    init_committed_task_repo(foreign_workspace.path());
+    for path in [workspace.path(), foreign_workspace.path()] {
+        fs::write(path.join("proof.txt"), "Dossier evidence on disk").unwrap();
+    }
+    let unowned = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let proofs = Arc::clone(&unowned);
+    let (endpoint, observed, stop) = dossier_model(move |body| {
+        if let Some(receipt) = tool_output(body, "direct-deliver") {
+            assert_eq!(receipt["status"], "delivered", "{receipt}");
+            return sse_text_response("Verified proof.txt and recorded its evidence.");
+        }
+        if let Some(receipt) = tool_output(body, "direct-review") {
+            assert_eq!(receipt["ok"], true, "{receipt}");
+            return call("direct-deliver", "update_matter", json!({
+                "matterId":receipt["matterId"],"revision":receipt["revision"],"briefRevision":receipt["briefRevision"],
+                "patch":{"status":"delivered","delivery":{"summary":"Read proof.txt from the Matter thread.","reviewId":receipt["reviewId"]}}
+            }));
+        }
+        if let Some(context) = live_matter_context(body) {
+            let proof = tool_output(body, "direct-proof");
+            let proof_ref = proof.as_ref().and_then(|output| output["evidenceRef"].as_str());
+            let forged = tool_output(body, "direct-forge");
+            if let Some(result) = &forged {
+                assert_eq!(result["ok"], false, "{result}");
+            }
+            return match (proof_ref, forged.is_some()) {
+                (Some(reference), tried_forge) => {
+                    if tried_forge {
+                        for id in ["rejected-main-proof", "rejected-foreign-proof"] {
+                            if let Some(result) = tool_output(body, id) {
+                                assert_eq!(result["ok"], false, "{id}: {result}");
+                                continue;
+                            }
+                            let unowned = proofs.lock().unwrap();
+                            return call(id, "update_matter", json!({
+                                "matterId":context["target"]["matterId"],"revision":context["revision"],"briefRevision":context["briefRevision"],
+                                "patch":{"review":{"candidate":{"kind":"direct","evidenceRefs":[unowned[id]]},"criteria":[{
+                                    "criterionId":"matter","status":"met","evidenceRefs":[unowned[id]],"summary":id
+                                }]}}
+                            }));
+                        }
+                    }
+                    let target = if tried_forge { reference } else { "tool-result://forged" };
+                    call(if tried_forge { "direct-review" } else { "direct-forge" }, "update_matter", json!({
+                        "matterId": context["target"]["matterId"], "revision":context["revision"],"briefRevision":context["briefRevision"],
+                        "patch":{"review":{"candidate":{"kind":"direct","evidenceRefs":[target]},"criteria":[{
+                            "criterionId":"matter","status":"met","evidenceRefs":[target],"summary":"Read the exact proof text from disk."
+                        }]}}
+                    }))
+                }
+                _ => call("direct-proof", "read_file", json!({"path":"proof.txt"})),
+            };
+        }
+        if tool_output(body, "open-direct-matter").is_some() {
+            return sse_text_response("I opened the task dossier.");
+        }
+        let request = body["messages"].as_array().unwrap().iter().rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str()).unwrap_or_default();
+        if request.contains("record the direct proof") {
+            return call("open-direct-matter", "create_matter", json!({"brief":{
+                "title":"Check proof file","goal":"Read the proof file directly in this Matter",
+                "doneMeans":"The proof text has been read from disk."
+            }}));
+        }
+        for id in ["rejected-main-proof", "rejected-foreign-proof"] {
+            if request.contains(id) {
+                if let Some(proof) = tool_output(body, "direct-proof") {
+                    assert!(proof.to_string().contains("Dossier evidence on disk"), "{proof}");
+                    return sse_text_response("Read the proof in main chat without opening a Matter.");
+                }
+                return call("direct-proof", "read_file", json!({"path":"proof.txt"}));
+            }
+        }
+        sse_text_response("A short reply stays in the main chat.")
+    }).await;
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace.path(),"name":"ADR 147 direct","startFamiliarize":false
+            }),
+        )
+        .await;
+    let scope = bot["profile"]["workspaceId"].as_str().unwrap();
+    let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    assert_eq!(
+        client
+            .call(
+                "project.bot.submitInput",
+                json!({
+                    "workspaceId":scope,"inputId":"short-answer","text":"Please say hello."
+                })
+            )
+            .await["ok"],
+        true
+    );
+    expect_thread_reply(
+        &mut client,
+        json!({"workspaceId":scope}),
+        "A short reply stays in the main chat.",
+    )
+    .await;
+    let foreign_bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":foreign_workspace.path(),"name":"ADR 147 foreign","startFamiliarize":false
+            }),
+        )
+        .await;
+    let foreign_scope = foreign_bot["profile"]["workspaceId"].as_str().unwrap();
+    let sources = peer_store::ConversationStore::new(home.path());
+    for (id, source_scope, conversation) in [
+        ("rejected-main-proof", scope, main),
+        (
+            "rejected-foreign-proof",
+            foreign_scope,
+            foreign_bot["profile"]["agentConversationId"]
+                .as_str()
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(client.call("project.bot.submitInput", json!({
+            "workspaceId":source_scope,"inputId":id,"text":format!("Read proof.txt once in this chat. Test identity: {id}.")
+        })).await["ok"], true);
+        expect_thread_reply(
+            &mut client,
+            json!({"workspaceId":source_scope}),
+            "Read the proof in main chat without opening a Matter.",
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let reference = loop {
+            let (reference, _) = sources
+                .fold_committed(
+                    conversation,
+                    || None,
+                    |value, row, _| {
+                        if row["kind"] != "direct_tool_step" {
+                            return Ok(());
+                        }
+                        for segment in row["segments"].as_array().into_iter().flatten() {
+                            let result = &segment["result"];
+                            if result["capabilityId"] == "local.file.read"
+                                && result["status"] == "success"
+                                && result["output"]["path"] == "proof.txt"
+                            {
+                                *value = peer_protocol::collect_tool_result_evidence_refs(
+                                    segment["toolCallId"].as_str(),
+                                    result,
+                                )
+                                .unwrap()
+                                .into_iter()
+                                .find(|reference| reference.starts_with("tool-result://"));
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            if let Some(reference) = reference {
+                break reference;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "main tool Evidence was absent for {id}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(reference.starts_with("tool-result://"));
+        unowned.lock().unwrap().insert(id.to_owned(), reference);
+        assert_eq!(
+            client
+                .call("project.matter.list", json!({"workspaceId":source_scope}))
+                .await["activeCount"],
+            0
+        );
+    }
+    assert_eq!(client.call("project.bot.submitInput", json!({
+        "workspaceId":scope,"inputId":"direct-dossier","text":"Please record the direct proof in a Matter."
+    })).await["ok"], true);
+    let result = wait_for_matter(&mut client, scope, "#1", |result| {
+        result["matter"]["status"] == "delivered"
+    })
+    .await;
+    assert_eq!(result["matter"]["originChatId"], main);
+    assert_eq!(
+        result["matter"]["originMessageId"],
+        input_message_id("direct-dossier").unwrap()
+    );
+    assert_eq!(result["matter"]["doneMeans"][0]["status"], "met");
+    assert_eq!(result["runs"], json!([]));
+    assert_eq!(result["matter"]["delivery"]["acceptance"], Value::Null);
+    assert!(
+        result["matter"]["delivery"]["evidenceRefs"][0]
+            .as_str()
+            .is_some_and(|value| value.starts_with("tool-result://"))
+    );
+    assert!(
+        observed
+            .lock()
+            .await
+            .iter()
+            .any(|request| tool_output(request, "direct-forge").is_some())
+    );
+    let id = result["matter"]["matterId"].as_str().unwrap().to_owned();
+    let store = peer_store::ConversationStore::new(home.path());
+    let cards = || {
+        store
+            .fold_committed(main, Vec::new, |cards, row, _| {
+                if row["card"] == "matter_delivery" && row["matterId"] == id {
+                    cards.push(row);
+                }
+                Ok(())
+            })
+            .unwrap()
+            .0
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while cards().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(cards().len(), 1);
+    let card = cards().pop().unwrap();
+    assert!(
+        result["activityPage"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["activityId"] == card["activityId"] && row["kind"] == "matter_delivered"
+            })
+    );
+    client.shutdown(handle).await;
+
+    let (mut restarted, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    restarted
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let persisted = wait_for_matter(&mut restarted, scope, &id, |result| {
+        result["matter"]["status"] == "delivered"
+    })
+    .await;
+    assert_eq!(
+        persisted["matter"]["delivery"],
+        result["matter"]["delivery"]
+    );
+    assert_eq!(cards().len(), 1);
+    restarted.shutdown(handle).await;
+    stop.cancel();
+}
+
+fn tool_available(body: &Value, name: &str) -> bool {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|tool| tool["function"]["name"] == name)
+}
+
+fn envelope(body: &Value, tag: &str) -> Option<Value> {
+    body["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let (_, remaining) = message["content"]
+                .as_str()?
+                .split_once(&format!("<{tag}>"))?;
+            let (value, _) = remaining.split_once(&format!("</{tag}>"))?;
+            serde_json::from_str(value).ok()
+        })
+}
+
+fn git(workspace: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn adr147_isolated_run_decision_review_acceptance_delivery() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    init_committed_task_repo(workspace.path());
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(
+        workspace.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(workspace.path(), &["push", "origin", "main"]);
+    let remote_refs = git(remote.path(), &["show-ref"]);
+    let head = git(workspace.path(), &["rev-parse", "HEAD"]);
+    let index = git(workspace.path(), &["ls-files", "--stage"]);
+    let dirty = git(workspace.path(), &["status", "--porcelain"]);
+    let interrupt_accepted_wake = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let interrupt_in_model = Arc::clone(&interrupt_accepted_wake);
+    let (endpoint, observed, stop) = dossier_model(move |body| {
+        if tool_available(body, "request_parent_input") {
+            let history = body["messages"].to_string();
+            if history.contains("Recorded user decision") {
+                if let Some(receipt) = tool_output(body, "worker-write") {
+                    assert_ne!(receipt["ok"], false, "{receipt}");
+                    return sse_text_response("I wrote result.txt with choice 5.");
+                }
+                return call("worker-write", "write_file", json!({
+                    "path":"result.txt","content":"Recorded choice 5"
+                }));
+            }
+            return call("worker-question", "request_parent_input", json!({
+                "question":"Which of the five choices should be written?",
+                "context":"This choice controls the isolated file contents.",
+                "kind":"decision",
+                "options":(1..=5).map(|n| json!({
+                    "id":format!("choice-{n}"),"label":format!("Choice {n}"),"summary":format!("Write choice {n}."),
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        if let Some(ctx) = live_matter_context(body) {
+            if let Some(delivered) = tool_output(body, "direct-deliver") {
+                assert_eq!(delivered["status"], "delivered", "{delivered}");
+                return sse_text_response("The task dossier is closed.");
+            }
+            if let Some(result) = tool_output(body, "direct-review") {
+                assert_eq!(result["ok"], true, "{result}");
+                return sse_text_response("The Worker completed the isolated file and I verified its indexed write Evidence.");
+            }
+            if let Some(result) = tool_output(body, "run-escalate") {
+                assert_eq!(result["ok"], true, "{result}");
+                return sse_text_response("NO_REPLY");
+            }
+            if let Some(result) = tool_output(body, "run-answer") {
+                assert_eq!(result["ok"], true, "{result}");
+                return sse_text_response("NO_REPLY");
+            }
+            if let Some(answer) = envelope(body, "user_decision_receipt") {
+                if !tool_available(body, "message_session") {
+                    return call("activate-operations", "activate_skill_pack", json!({"pack":"session_ops"}));
+                }
+                return call("run-answer", "message_session", json!({
+                    "sessionId":answer["sessionId"],
+                    "intent":"answer","text":"Write the verified user choice 5.",
+                    "requestId":answer["requestId"],"expectedRequestRevision":answer["revision"],
+                    "receiptId":answer["receipt"]["receiptId"],"chosenOptionId":"choice-5"
+                }));
+            }
+            if let Some(question) = envelope(body, "worker_question") {
+                if !tool_available(body, "escalate_worker_question") {
+                    return call("activate-operations", "activate_skill_pack", json!({"pack":"session_ops"}));
+                }
+                return call("run-escalate", "escalate_worker_question", json!({
+                    "requestId":question["requestId"],"expectedRevision":question["revision"],
+                    "reason":"product_ambiguity","parentRationale":"The user owns the choice of file content.",
+                    "recommendedOptionId":"choice-1"
+                }));
+            }
+            if let Some(run) = ctx["runs"].as_array().and_then(|runs| runs.first()) {
+                if run["hostStatus"] == "accepted" {
+                    if interrupt_in_model.swap(false, Ordering::SeqCst) {
+                        return String::new();
+                    }
+                    return call("close-run-matter", "update_matter", json!({
+                        "matterId":ctx["target"]["matterId"],"revision":ctx["revision"],"briefRevision":ctx["briefRevision"],
+                        "patch":{"status":"delivered","delivery":{"summary":"Verified recorded choice 5 in the isolated Run. The Worker mentioned #123 in prose.","reviewId":ctx["review"]["reviewId"]}}
+                    }));
+                }
+                if run["hostStatus"] == "result_ready" {
+                    let proof = run["evidenceCatalog"].as_array().into_iter().flatten()
+                        .find(|entry| entry["toolName"] == "write_file" && entry["evidenceRef"].as_str().is_some_and(|value| value.starts_with("tool-result://")))
+                        .expect("Run exposes its real indexed write evidence");
+                    for probe in ["rejected-epoch", "rejected-revision", "rejected-waiver"] {
+                        if let Some(result) = tool_output(body, probe) {
+                            assert_eq!(result["ok"], false, "{probe}: {result}");
+                            continue;
+                        }
+                        let mut candidate = json!({"sessionId":run["sessionId"],"followUpEpoch":run["followUpEpoch"],
+                            "resultRevision":run["resultRevision"]});
+                        let mut criterion = json!({"criterionId":"matter","status":"met",
+                            "evidenceRefs":[proof["evidenceRef"]],"summary":probe});
+                        match probe {
+                            "rejected-epoch" => candidate["followUpEpoch"] = json!(run["followUpEpoch"].as_u64().unwrap() + 1),
+                            "rejected-revision" => candidate["resultRevision"] = json!("stale-result"),
+                            _ => {
+                                criterion["status"] = json!("waived");
+                                criterion["waiverReceiptRef"] = json!("forged-user-receipt");
+                            }
+                        }
+                        return call(probe, "update_matter", json!({
+                            "matterId":ctx["target"]["matterId"],"revision":ctx["revision"],"briefRevision":ctx["briefRevision"],
+                            "patch":{"review":{"candidate":candidate,"criteria":[criterion]}}
+                        }));
+                    }
+                    return call("review-run-matter", "update_matter", json!({
+                        "matterId":ctx["target"]["matterId"],"revision":ctx["revision"],"briefRevision":ctx["briefRevision"],
+                        "patch":{"review":{"candidate":{"sessionId":run["sessionId"],"followUpEpoch":run["followUpEpoch"],"resultRevision":run["resultRevision"]},
+                            "criteria":[{"criterionId":"matter","status":"met","evidenceRefs":[proof["evidenceRef"]],"summary":"The isolated file write contains the selected fifth option."}]}}
+                    }));
+                }
+            }
+            return sse_text_response("NO_REPLY");
+        }
+        if let Some(dispatch) = tool_output(body, "dispatch-run-matter") {
+            assert_eq!(dispatch["ok"], true, "{dispatch}");
+            return sse_text_response("The isolated Worker was dispatched.");
+        }
+        if let Some(created) = tool_output(body, "open-direct-matter") {
+            assert_eq!(created["ok"], true, "{created}");
+            return call("dispatch-run-matter", "dispatch_matter_run", json!({
+                "matterId":created["matterId"], "revision":created["revision"],
+                "run":{"executionMode":"write","instruction":"Ask which of five choices to write, then write result.txt in the isolated checkout.","requiredCapabilities":["local.file.write"],"isolation":"worktree"}
+            }));
+        }
+        call("create-run-matter", "create_matter", json!({"brief":{
+            "title":"Write chosen option","goal":"Write the user's chosen option to result.txt in the isolated checkout",
+            "doneMeans":"The Worktree contains result.txt with the user's selected option."
+        }}))
+    }).await;
+
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace.path(),"name":"ADR 147 isolated","startFamiliarize":false
+            }),
+        )
+        .await;
+    let scope = bot["profile"]["workspaceId"].as_str().unwrap();
+    let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let policies = PolicyStore::new(home.path());
+    let now = peer_project_agent::now_iso();
+    policies
+        .initialize(LocalAccessLevel::FullLocal, &now, None)
+        .unwrap();
+    let policy = policies.read_or_register(scope, &now).unwrap();
+    policies
+        .update_existing(scope, policy.revision, LocalAccessLevel::FullLocal, &now)
+        .unwrap();
+    let updated = client
+        .call(
+            "project.profile.update",
+            json!({
+                "workspaceId":scope,"planApproval":"never"
+            }),
+        )
+        .await;
+    assert_eq!(updated["ok"], true, "{updated}");
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    assert_eq!(client.call("project.bot.submitInput", json!({
+        "workspaceId":scope,"inputId":"isolated-dossier","text":"Delegate a verifiable isolated file write. Ask me which of five choices to use."
+    })).await["ok"], true);
+    let waiting = wait_for_matter(&mut client, scope, "#1", |detail| {
+        detail["matter"]["needsYouDecision"]["options"]
+            .as_array()
+            .is_some_and(|items| items.len() == 5)
+    })
+    .await;
+    let id = waiting["matter"]["matterId"].as_str().unwrap();
+    let decision = &waiting["matter"]["needsYouDecision"];
+    let answer = client.call("project.matter.answer_decision", json!({
+        "workspaceId":scope,"matterId":id,"operationId":"choice-five","revision":waiting["matter"]["revision"],
+        "answer":{"requestId":decision["requestId"],"optionId":"choice-5"}
+    })).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    let accepted = wait_for_matter(&mut client, scope, id, |detail| {
+        detail["runs"][0]["acceptance"]["acceptedAt"].is_string()
+    })
+    .await;
+    let acceptance = accepted["runs"][0]["acceptance"].clone();
+    assert_eq!(acceptance["acceptedBy"], "policy");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while interrupt_accepted_wake.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the post-acceptance wake was never sent"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    client.shutdown(handle).await;
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let delivered = wait_for_matter(&mut client, scope, id, |detail| {
+        detail["matter"]["status"] == "delivered"
+    })
+    .await;
+    let matter = &delivered["matter"];
+    assert_eq!(matter["originChatId"], main);
+    assert_eq!(
+        matter["originMessageId"],
+        input_message_id("isolated-dossier").unwrap()
+    );
+    assert_eq!(matter["doneMeans"][0]["status"], "met");
+    assert_eq!(matter["delivery"]["acceptance"], acceptance);
+    let run = &delivered["runs"][0];
+    let session = client
+        .call(
+            "project.bot.getSession",
+            json!({
+                "sessionId":run["sessionId"],"detail":"report"
+            }),
+        )
+        .await;
+    let history = client.call("project.bot.listSessions", json!({
+        "workspaceId":scope,"scope":"history","query":"Write chosen option","foldMatterOwners":true,"limit":1
+    })).await;
+    assert_eq!(history["totalCount"], 1, "{history}");
+    for owner in [&session["session"], &history["sessions"][0]] {
+        assert_eq!(owner["matterId"], id, "{owner}");
+        assert_eq!(owner["matterNumber"], matter["number"]);
+        assert_eq!(owner["followUpEpoch"], run["followUpEpoch"]);
+        assert_eq!(owner["runAvailable"], true);
+    }
+    let worktree = Path::new(run["deliveryBinding"]["worktreePath"].as_str().unwrap());
+    assert_ne!(worktree, workspace.path().canonicalize().unwrap());
+    assert_eq!(
+        fs::read_to_string(worktree.join("result.txt")).unwrap(),
+        "Recorded choice 5"
+    );
+    assert_eq!(git(workspace.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(workspace.path(), &["ls-files", "--stage"]), index);
+    assert_eq!(git(workspace.path(), &["status", "--porcelain"]), dirty);
+    let items = delivered["activityPage"]["items"].as_array().unwrap();
+    let seq = |kind: &str| {
+        items.iter().find(|item| item["kind"] == kind).unwrap()["seq"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(seq("run_dispatched") < seq("decision_asked"));
+    assert!(seq("decision_asked") < seq("decision_answered"));
+    assert!(seq("run_settled") < seq("matter_reviewed"));
+    assert!(seq("matter_reviewed") < seq("run_accepted"));
+    assert!(seq("run_accepted") < seq("matter_delivered"));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["kind"] == "worker_coordination")
+    );
+    let answered = items
+        .iter()
+        .find(|item| item["kind"] == "decision_answered")
+        .unwrap();
+    assert_eq!(answered["body"], "Choice 5");
+    assert_eq!(
+        answered["payload"]["userDecisionReceipt"]["receiptId"],
+        answer["answerReceiptId"]
+    );
+    assert_eq!(answered["payload"]["options"].as_array().unwrap().len(), 5);
+    assert_eq!(answered["payload"]["backfeedState"], "observed");
+
+    let store = peer_store::ConversationStore::new(home.path());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let (cards, _) = store
+            .fold_committed(main, Vec::new, |cards, row, _| {
+                if row["card"] == "matter_delivery" && row["matterId"] == id {
+                    cards.push(row);
+                }
+                Ok(())
+            })
+            .unwrap();
+        if let Some(card) = cards.first() {
+            assert_eq!(cards.len(), 1);
+            assert!(items.iter().any(|item| item["kind"] == "matter_delivered"
+                && item["activityId"] == card["activityId"]));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "main chat delivery card was missing"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut page = client
+        .call(
+            "project.matter.get",
+            json!({
+                "workspaceId":scope,"matterId":id,"page":{"activityLimit":1}
+            }),
+        )
+        .await["activityPage"]
+        .clone();
+    let snapshot = page["snapshotSeq"].clone();
+    let watermarks = page["watermarks"].clone();
+    let comment = client.call("project.matter.comment", json!({
+        "workspaceId":scope,"matterId":id,"operationId":"late-comment","body":"After the snapshot"
+    })).await;
+    assert_eq!(comment["ok"], true, "{comment}");
+    let mut visited = Vec::new();
+    loop {
+        visited.push(page["items"][0]["seq"].as_u64().unwrap());
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        let detail = client.call("project.matter.get", json!({
+            "workspaceId":scope,"matterId":id,"page":{"activityCursor":cursor,"activityLimit":1}
+        })).await;
+        assert_eq!(detail["ok"], true, "{detail}");
+        page = detail["activityPage"].clone();
+        assert_eq!(page["snapshotSeq"], snapshot);
+        assert_eq!(page["watermarks"], watermarks);
+    }
+    assert_eq!(
+        visited,
+        (1..=snapshot.as_u64().unwrap()).rev().collect::<Vec<_>>()
+    );
+
+    let resources = matter["delivery"]["deliverables"].as_array().unwrap();
+    assert!(!resources.iter().any(|item| item["kind"] == "pr"));
+    let worktree_item = resources
+        .iter()
+        .find(|item| item["kind"] == "worktree")
+        .unwrap();
+    let branch = resources
+        .iter()
+        .find(|item| item["kind"] == "branch")
+        .unwrap();
+    let resolve = |item: &Value| json!({"workspaceId":scope,"matterId":id,"deliverableId":item["deliverableId"]});
+    let file = resources
+        .iter()
+        .find(|item| item["kind"] == "file")
+        .unwrap();
+    let diff = resources
+        .iter()
+        .find(|item| item["kind"] == "diff")
+        .unwrap();
+    let opened = client
+        .call("project.matter.resolve_deliverable", resolve(file))
+        .await;
+    assert_eq!(opened["text"], "Recorded choice 5", "{opened}");
+    let opened = client
+        .call("project.matter.resolve_deliverable", resolve(diff))
+        .await;
+    assert!(
+        opened["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("+Recorded choice 5")),
+        "{opened}"
+    );
+    let available = client
+        .call("project.matter.resolve_deliverable", resolve(worktree_item))
+        .await;
+    assert_eq!(available["path"], worktree.to_str().unwrap(), "{available}");
+    let result_file = worktree.join("result.txt");
+    let original = worktree.join("result-original.txt");
+    fs::rename(&result_file, &original).unwrap();
+    fs::write(&result_file, "Recorded choice 5").unwrap();
+    let replaced = client
+        .call("project.matter.resolve_deliverable", resolve(file))
+        .await;
+    assert_eq!(replaced["code"], "FILE_IDENTITY_CHANGED", "{replaced}");
+    fs::remove_file(&result_file).unwrap();
+    fs::rename(&original, &result_file).unwrap();
+    git(
+        worktree,
+        &[
+            "-c",
+            "user.name=Peer Test",
+            "-c",
+            "user.email=peer-test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Advance the test Worktree branch",
+        ],
+    );
+    let drift = client
+        .call("project.matter.resolve_deliverable", resolve(branch))
+        .await;
+    assert_eq!(drift["code"], "GIT_BRANCH_DRIFTED", "{drift}");
+    git(
+        workspace.path(),
+        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+    );
+    let unavailable = client
+        .call("project.matter.resolve_deliverable", resolve(worktree_item))
+        .await;
+    assert_eq!(unavailable["code"], "WORKTREE_MISSING", "{unavailable}");
+    assert_eq!(git(workspace.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(workspace.path(), &["ls-files", "--stage"]), index);
+    assert_eq!(git(workspace.path(), &["status", "--porcelain"]), dirty);
+    assert_eq!(git(remote.path(), &["show-ref"]), remote_refs);
+
+    assert!(observed.lock().await.iter().any(|body| {
+        body["messages"]
+            .to_string()
+            .contains("Recorded user decision")
+    }));
+    client.shutdown(handle).await;
+    stop.cancel();
+}
+
+/// Run first on the RC.51 baseline with PEER_ADR147_UPGRADE_STAGE=seed, then
+/// on the candidate with PEER_ADR147_UPGRADE_STAGE=recover and the same
+/// PEER_ADR147_UPGRADE_FIXTURE, an empty temp directory dedicated to this test.
+#[tokio::test]
+#[ignore = "requires the unupgraded RC.51 host and an isolated upgrade fixture"]
+async fn adr147_migrates_a_real_accepted_run_without_replacing_acceptance() {
+    let stage = std::env::var("PEER_ADR147_UPGRADE_STAGE").unwrap();
+    let seed = match stage.as_str() {
+        "seed" => true,
+        "recover" => false,
+        _ => panic!("expected seed or recover"),
+    };
+    let root = PathBuf::from(std::env::var_os("PEER_ADR147_UPGRADE_FIXTURE").unwrap());
+    let home = root.join("data-home");
+    let workspace = root.join("git");
+    let receipt_path = root.join("upgrade-observations.json");
+    if seed {
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        init_committed_task_repo(&workspace);
+    }
+    let (endpoint, _, stop) = dossier_model(move |body| {
+        if tool_available(body, "request_parent_input") {
+            if let Some(write) = tool_output(body, "worker-write") {
+                assert_ne!(write["ok"], false, "{write}");
+                return sse_text_response("I wrote the original legacy result.");
+            }
+            return call("worker-write", "write_file", json!({
+                "path":"legacy-result.txt","content":"Original accepted candidate"
+            }));
+        }
+        if let Some(ctx) = live_matter_context(body) {
+            if seed {
+                return sse_text_response("The Worker has written the legacy result.");
+            }
+            if let Some(delivery) = tool_output(body, "direct-deliver") {
+                assert_eq!(delivery["ok"], true, "{delivery}");
+                return sse_text_response("I added the missing review and closed the legacy Matter.");
+            }
+            if let Some(review) = tool_output(body, "direct-review") {
+                assert_eq!(review["ok"], true, "{review}");
+                return call("close-legacy", "update_matter", json!({
+                    "matterId":ctx["target"]["matterId"],"revision":review["revision"],"briefRevision":ctx["briefRevision"],
+                    "patch":{"status":"delivered","delivery":{"summary":"Reviewed the original accepted write.","reviewId":review["reviewId"]}}
+                }));
+            }
+            if let Some(run) = ctx["runs"].as_array().and_then(|runs| runs.first())
+                && run["hostStatus"] == "accepted"
+            {
+                let write = run["evidenceCatalog"].as_array().into_iter().flatten()
+                    .find(|evidence| evidence["toolName"] == "write_file")
+                    .expect("the original indexed write is available for an upgraded review");
+                return call("review-legacy", "update_matter", json!({
+                    "matterId":ctx["target"]["matterId"],"revision":ctx["revision"],"briefRevision":ctx["briefRevision"],
+                    "patch":{"review":{
+                        "candidate":{"sessionId":run["sessionId"],"followUpEpoch":run["followUpEpoch"],"resultRevision":run["resultRevision"]},
+                        "criteria":[{"criterionId":"matter","status":"met","evidenceRefs":[write["evidenceRef"]],
+                            "summary":"Inspected the original successful isolated file write."}]
+                    }}
+                }));
+            }
+            return sse_text_response("NO_REPLY");
+        }
+        if !seed || tool_output(body, "dispatch-run-matter").is_some() {
+            return sse_text_response("The legacy Worker was dispatched.");
+        }
+        if let Some(created) = tool_output(body, "open-direct-matter") {
+            assert_eq!(created["ok"], true, "{created}");
+            return call("dispatch-run-matter", "dispatch_matter_run", json!({
+                "matterId":created["matterId"],"revision":created["revision"],
+                "run":{"executionMode":"write","instruction":"Create legacy-result.txt in the isolated workspace.","requiredCapabilities":["local.file.write"],"isolation":"worktree"}
+            }));
+        }
+        call("create-legacy", "create_matter", json!({"brief":{
+            "title":"Original legacy work", "goal":"Write the legacy result in isolation",
+            "doneMeans":"The isolated checkout contains legacy-result.txt."
+        }}))
+    }).await;
+    let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
+    if seed {
+        let bot = client
+            .call(
+                "project.bot.create",
+                json!({
+                    "path":workspace,"name":"RC.51 accepted fixture","startFamiliarize":false
+                }),
+            )
+            .await;
+        let scope = bot["profile"]["workspaceId"].as_str().unwrap();
+        let policy = PolicyStore::new(&home);
+        let now = peer_project_agent::now_iso();
+        policy
+            .initialize(LocalAccessLevel::FullLocal, &now, None)
+            .unwrap();
+        let snapshot = policy.read_or_register(scope, &now).unwrap();
+        policy
+            .update_existing(scope, snapshot.revision, LocalAccessLevel::FullLocal, &now)
+            .unwrap();
+        assert_eq!(
+            client
+                .call(
+                    "project.profile.update",
+                    json!({
+                        "workspaceId":scope,"planApproval":"never"
+                    })
+                )
+                .await["ok"],
+            true
+        );
+        assert_eq!(
+            client
+                .call(
+                    "project.bot.hostConfigure",
+                    json!({
+                        "enabled":true,"heartbeatIntervalMs":80
+                    })
+                )
+                .await["ok"],
+            true
+        );
+        assert_eq!(client.call("project.bot.submitInput", json!({
+            "workspaceId":scope,"inputId":"legacy-run","text":"Delegate the legacy write in a Matter, and announce the result when ready."
+        })).await["ok"], true);
+        let result = wait_for_matter(&mut client, scope, "#1", |result| {
+            result["runs"][0]["hostStatus"] == "accepted"
+        })
+        .await;
+        assert_ne!(result["matter"]["status"], "delivered");
+        assert_eq!(result["matter"]["review"], Value::Null);
+        assert_eq!(
+            result["activityPage"],
+            Value::Null,
+            "seed using the unupgraded host"
+        );
+        let plan = peer_project_agent::SessionSupervisor::new(&home, None)
+            .find_plan_by_session(scope, result["runs"][0]["sessionId"].as_str().unwrap())
+            .unwrap();
+        let acceptance = &plan["resultAcceptance"];
+        assert!(acceptance["acceptedAt"].is_string(), "{acceptance}");
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&json!({
+                "workspaceId":scope,"matterId":result["matter"]["matterId"],"acceptance":acceptance
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    } else {
+        let original: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        let scope = original["workspaceId"].as_str().unwrap();
+        let id = original["matterId"].as_str().unwrap();
+        let pending = client
+            .call(
+                "project.matter.get",
+                json!({
+                    "workspaceId":scope,"matterId":id
+                }),
+            )
+            .await;
+        assert!(
+            pending["activityPage"].is_object(),
+            "recover with the upgraded host"
+        );
+        assert_eq!(
+            client
+                .call(
+                    "project.bot.hostConfigure",
+                    json!({
+                        "enabled":true,"heartbeatIntervalMs":80
+                    })
+                )
+                .await["ok"],
+            true
+        );
+        let result = wait_for_matter(&mut client, scope, id, |result| {
+            result["matter"]["status"] == "delivered"
+        })
+        .await;
+        assert_eq!(
+            result["matter"]["delivery"]["acceptance"],
+            original["acceptance"]
+        );
+        assert_eq!(result["matter"]["doneMeans"][0]["status"], "met");
+        let write = result["matter"]["delivery"]["evidenceRefs"][0]
+            .as_str()
+            .unwrap();
+        assert!(write.starts_with("tool-result://"));
+        assert_eq!(git(&workspace, &["status", "--porcelain"]), "");
+    }
+    client.shutdown(handle).await;
+    stop.cancel();
+}

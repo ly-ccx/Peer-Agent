@@ -11,7 +11,7 @@ use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
     BotDirectory, BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
     get_session_projected, is_valid_workspace_id, list_persisted_obligation_grants_enriched,
-    list_sessions_paged,
+    list_sessions_with_matter_owners,
 };
 use serde_json::{Value, json};
 
@@ -298,7 +298,7 @@ pub fn handle_bot_list_sessions(ctx: &ServerContext, params: Value) -> Result<Va
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok());
 
-    let mut paged = list_sessions_paged(
+    let paged = list_sessions_with_matter_owners(
         &ctx.config.data_home,
         &ListSessionsQuery {
             workspace_id,
@@ -311,22 +311,8 @@ pub fn handle_bot_list_sessions(ctx: &ServerContext, params: Value) -> Result<Va
             cursor,
             limit,
         },
+        params["foldMatterOwners"] == true,
     );
-    if params["includeMatterOwners"] == true
-        && let Some(workspace_id) = workspace_id.filter(|scope| is_valid_workspace_id(scope))
-        && ctx
-            .project_host
-            .host()
-            .profiles()
-            .read(workspace_id)
-            .is_some_and(|profile| profile.is_active())
-        && let Ok(owners) = peer_project_agent::matter::MatterService::new(&ctx.config.data_home)
-            .session_owners(workspace_id, &paged.sessions)
-    {
-        for (session, owner) in paged.sessions.iter_mut().zip(owners) {
-            session["matterId"] = json!(owner);
-        }
-    }
     Ok(json!({
         "ok": true,
         "sessions": paged.sessions,

@@ -1094,6 +1094,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentSubmitInput: (params: {
     workspaceId: string;
     matterId?: string;
+    runRef?: import('@peer-agent/protocol').MatterRunRef;
     inputId: string;
     text: string;
     surface?: string;
@@ -1109,7 +1110,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentReadConversation: (params: import('@peer-agent/protocol').BotConversationWindowCondition & { workspaceId: string; matterId?: string; limit?: number; before?: string | null; latest?: boolean; kinds?: readonly string[]; presentationOnly?: boolean; processFor?: string; view?: import('@peer-agent/protocol').BotConversationReadView }) => Promise<import('@peer-agent/protocol').BotConversationWindowVersion & import('@peer-agent/protocol').BotInputDeliveryRead & { ok: boolean; code?: string; cards?: readonly Record<string, unknown>[]; recovery?: import('@peer-agent/protocol').BotRecoveryStatus | null; recoveryAttention?: boolean; messages?: readonly Record<string, unknown>[]; nextCursor?: string | null; activeReplyQuestionId?: import('@peer-agent/protocol').BotDecisionSnapshot['activeReplyQuestionId']; processMessageId?: string | null; conciergeSteps?: readonly import('../../project-agent/state/globalConcierge').ConciergeStep[]; activity?: ProjectAgentActivity | null; familiarizeOffer?: { kind?: string; text?: string; action?: string } | null }>;
   readonly projectAgentReadInputImage: (params: { workspaceId: string; blobDigest: string; mimeType: string }) => Promise<{ ok: true; dataUrl: string } | { ok: false; code?: string }>;
   readonly projectAgentReadEvidence: (params: ProjectAgentEvidenceReadRequest) => Promise<ProjectAgentEvidenceReadResult>;
-  readonly projectAgentListSessions: (params?: { workspaceId?: string; includeMatterOwners?: boolean; status?: string; scope?: 'all' | 'active' | 'history'; category?: 'all' | 'settled' | 'canceled' | 'failed'; query?: string; cursor?: string; limit?: number }) => Promise<{ ok: boolean; code?: string; sessions?: readonly unknown[]; totalCount?: number; nextCursor?: string | null }>;
+  readonly projectAgentListSessions: (params?: { workspaceId?: string; includeMatterOwners?: boolean; foldMatterOwners?: boolean; status?: string; scope?: 'all' | 'active' | 'history'; category?: 'all' | 'settled' | 'canceled' | 'failed'; query?: string; cursor?: string; limit?: number }) => Promise<{ ok: boolean; code?: string; sessions?: readonly unknown[]; totalCount?: number; nextCursor?: string | null }>;
   readonly projectAgentGetSession: (params: { sessionId: string; detail?: 'report' }) => Promise<{ ok: boolean; code?: string; session?: unknown }>;
   readonly projectAgentReadCoordinationLog: (params: CoordinationLogQuery) => Promise<CoordinationLogPage | CoordinationFailure>;
   readonly projectAgentSubmitCoordinationDecision: (params: DesktopCoordinationDecision) => Promise<{ ok: true; receipt: UserDecisionReceipt } | CoordinationFailure>;

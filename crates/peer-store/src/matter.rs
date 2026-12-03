@@ -13,10 +13,12 @@ use std::{
     time::Duration,
 };
 
+mod artifact;
 mod erasure;
+pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
 pub use erasure::MatterErasureReceipt;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 pub const MATTER_DATABASE: &str = "project-runtime/matters.sqlite";
 
 #[derive(Debug)]
@@ -152,10 +154,14 @@ impl MatterStore {
                 configure_wal(&db)?;
             }
             db.pragma_update(None, "secure_delete", true)?;
-            if version == 0 {
+            if version < SCHEMA_VERSION {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if check_version(&tx)? == 0 {
+                let current = check_version(&tx)?;
+                if current == 0 {
                     tx.execute_batch(include_str!("matter/schema.sql"))?;
+                }
+                if current < 2 {
+                    tx.execute_batch(include_str!("matter/dossier.sql"))?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 }
                 tx.commit()?;
@@ -176,9 +182,13 @@ impl MatterStore {
             return query(None);
         };
         let tx = conn.transaction().map_err(MatterStoreError::from)?;
-        check_version(&tx)?;
+        let version = check_version(&tx)?;
         erasure::check_pending(&tx)?;
-        query(Some(&MatterRead { db: &tx, scope }))
+        query(Some(&MatterRead {
+            db: &tx,
+            scope,
+            version,
+        }))
     }
 
     /// Use SQLite's cross-process writer lock for sequence allocation, CAS,
@@ -224,9 +234,13 @@ impl MatterStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(MatterStoreError::from)?;
-        check_version(&tx)?;
+        let version = check_version(&tx)?;
         erasure::check_pending(&tx)?;
-        let read = MatterRead { db: &tx, scope };
+        let read = MatterRead {
+            db: &tx,
+            scope,
+            version,
+        };
         let result = command(&MatterWrite { read })?;
         tx.commit().map_err(MatterStoreError::from)?;
         Ok(result)
@@ -277,6 +291,7 @@ fn fingerprint(value: &Value) -> MatterStoreResult<Vec<u8>> {
 pub struct MatterRead<'a> {
     db: &'a Connection,
     scope: &'a str,
+    version: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +367,22 @@ impl MatterRead<'_> {
         )?)
     }
 
+    pub fn activity_targets(
+        &self,
+        after_number: u64,
+        limit: u32,
+    ) -> MatterStoreResult<Vec<(String, u64)>> {
+        let mut statement = self.db.prepare(
+            "SELECT matter_id, number FROM matters WHERE scope=?1 AND number>?2
+             AND status!='cancelled' ORDER BY number LIMIT ?3",
+        )?;
+        Ok(statement
+            .query_map(params![self.scope, after_number, limit.min(100)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
     pub fn list(
         &self,
         group: MatterGroup,
@@ -400,38 +431,125 @@ impl MatterRead<'_> {
     }
 
     pub fn activities(&self, id: &str, after: u64, limit: u32) -> MatterStoreResult<Vec<Activity>> {
-        self.activity_page(id, after, limit, false)
+        self.activity_page(id, after, i64::MAX as u64, limit, false)
     }
 
     pub fn recent_activities(&self, id: &str, limit: u32) -> MatterStoreResult<Vec<Activity>> {
-        self.activity_page(id, 0, limit, true)
+        self.activity_page(id, 0, i64::MAX as u64, limit, true)
+    }
+
+    pub fn has_activity_ref(
+        &self,
+        id: &str,
+        kind: &str,
+        field: &str,
+        value: &str,
+    ) -> MatterStoreResult<bool> {
+        if self.version < 2 {
+            return Ok(false);
+        }
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_activities a JOIN matters m USING(matter_id)
+             WHERE m.scope=?1 AND a.matter_id=?2 AND COALESCE(a.projection_kind,a.kind)=?3
+             AND json_extract(a.payload_json, ?4)=?5)",
+            params![self.scope, id, kind, format!("$.{field}"), value],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn activities_before(
+        &self,
+        id: &str,
+        through: u64,
+        limit: u32,
+    ) -> MatterStoreResult<Vec<Activity>> {
+        self.activity_page(id, 0, through, limit, true)
+    }
+
+    pub fn activity_watermark(&self, id: &str, stream: &str) -> MatterStoreResult<u64> {
+        self.activity_watermark_at(id, stream, i64::MAX as u64)
+    }
+
+    pub fn activity_watermark_at(
+        &self,
+        id: &str,
+        stream: &str,
+        through: u64,
+    ) -> MatterStoreResult<u64> {
+        if self.version < 2 {
+            return Ok(0);
+        }
+        Ok(self.db.query_row(
+            "SELECT COALESCE(MAX(s.ordinal),0) FROM matter_activity_admissions s
+             JOIN matters m USING(matter_id) JOIN matter_activities a USING(activity_id)
+             WHERE m.scope=?1 AND s.matter_id=?2 AND s.stream=?3 AND a.seq<=?4",
+            params![self.scope, id, stream, through],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn decision_question(&self, id: &str, request: &str) -> MatterStoreResult<Option<Value>> {
+        self.db
+            .query_row(
+                "SELECT a.payload_json FROM matter_activities a JOIN matters m USING(matter_id)
+             WHERE m.scope=?1 AND a.matter_id=?2 AND a.kind='decision_asked'
+             AND json_extract(a.payload_json,'$.requestId')=?3 ORDER BY a.seq DESC LIMIT 1",
+                params![self.scope, id, request],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|row| decode(&row))
+            .transpose()
+    }
+
+    pub fn decision_receipt(&self, id: &str, receipt: &str) -> MatterStoreResult<Option<Value>> {
+        self.db
+            .query_row(
+                "SELECT a.payload_json FROM matter_activities a JOIN matters m USING(matter_id)
+             WHERE m.scope=?1 AND a.matter_id=?2 AND a.kind='decision_answered'
+             AND a.actor_kind='user' AND json_extract(a.payload_json,'$.answerReceiptId')=?3",
+                params![self.scope, id, receipt],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|row| decode(&row))
+            .transpose()
     }
 
     fn activity_page(
         &self,
         id: &str,
         after: u64,
+        through: u64,
         limit: u32,
         reverse: bool,
     ) -> MatterStoreResult<Vec<Activity>> {
         let order = if reverse { "DESC" } else { "ASC" };
+        let kind = if self.version >= 2 {
+            "COALESCE(a.projection_kind,a.kind)"
+        } else {
+            "a.kind"
+        };
         let mut stmt = self.db.prepare(&format!(
-            "SELECT a.activity_id,a.seq,a.kind,a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
+            "SELECT a.activity_id,a.seq,{kind},a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
              FROM matter_activities a JOIN matters m USING(matter_id)
-             WHERE m.scope=?1 AND a.matter_id=?2 AND a.seq>?3 ORDER BY a.seq {order} LIMIT ?4"
+             WHERE m.scope=?1 AND a.matter_id=?2 AND a.seq>?3 AND a.seq<=?4 ORDER BY a.seq {order} LIMIT ?5"
         ))?;
-        let rows = stmt.query_map(params![self.scope, id, after, limit.min(101)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get::<_, String>(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![self.scope, id, after, through, limit.min(101)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )?;
         rows.map(|row| {
             let (activity_id, seq, kind, actor_kind, body, payload, operation_id, created_at) =
                 row?;
@@ -647,21 +765,72 @@ impl MatterWrite<'_> {
             "UPDATE matters SET activity_seq=activity_seq+1 WHERE scope=?1 AND matter_id=?2 RETURNING activity_seq",
             params![self.scope, id], |r| r.get(0),
         )?;
+        let projection_kind = match activity.kind.as_str() {
+            "worker_coordination"
+            | "matter_thread_message"
+            | "matter_reviewed"
+            | "run_accepted"
+            | "deliverable_linked" => Some(activity.kind.as_str()),
+            _ => None,
+        };
         self.db.execute(
-            "INSERT INTO matter_activities VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO matter_activities VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 activity.activity_id,
                 id,
                 activity.seq,
-                activity.kind,
+                projection_kind.map_or(activity.kind.as_str(), |_| "status_changed"),
                 activity.actor_kind,
                 activity.body,
                 encode(&activity.payload)?,
                 activity.operation_id,
-                activity.created_at
+                activity.created_at,
+                projection_kind,
             ],
         )?;
         Ok(())
+    }
+
+    /// Admits one source record only after its preceding source ordinal was consumed.
+    /// The caller checks domain dependencies in this same writer transaction.
+    pub fn admit_activity(
+        &self,
+        id: &str,
+        stream: &str,
+        ordinal: u64,
+        source: (&str, &str),
+        activity: &mut Activity,
+    ) -> MatterStoreResult<bool> {
+        let watermark = self.activity_watermark(id, stream)?;
+        if ordinal <= watermark {
+            let saved: (String, String) = self.db.query_row(
+                "SELECT source_id,source_revision FROM matter_activity_admissions
+                 WHERE matter_id=?1 AND stream=?2 AND ordinal=?3",
+                params![id, stream, ordinal],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            return if (saved.0.as_str(), saved.1.as_str()) == source {
+                Ok(false)
+            } else {
+                Err(MatterStoreError::OperationConflict)
+            };
+        }
+        if ordinal != watermark + 1 {
+            return Err(MatterStoreError::Invalid);
+        }
+        self.activity(id, activity)?;
+        self.db.execute(
+            "INSERT INTO matter_activity_admissions VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                id,
+                stream,
+                ordinal,
+                source.0,
+                source.1,
+                activity.activity_id
+            ],
+        )?;
+        Ok(true)
     }
 
     pub fn link_run(
@@ -697,6 +866,16 @@ impl MatterWrite<'_> {
         self.db.execute("INSERT INTO matter_outbox(matter_id,activity_id,kind,payload_json)
             SELECT matter_id,?1,?2,?3 FROM matters WHERE scope=?4 AND matter_id=?5 ON CONFLICT DO NOTHING",
             params![activity_id,kind,encode(payload)?,self.scope,id])?;
+        Ok(())
+    }
+
+    pub fn settle_matter_wakes(&self, id: &str) -> MatterStoreResult<()> {
+        self.db.execute(
+            "UPDATE matter_outbox SET state='settled'
+             WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?1 AND matter_id=?2)
+             AND kind='wake_matter_thread' AND state='pending'",
+            params![self.scope, id],
+        )?;
         Ok(())
     }
 
@@ -792,7 +971,7 @@ mod tests {
             create(&store, "future", "op-future"),
             Err(MatterStoreError::Schema {
                 found: 99,
-                supported: 1
+                supported: SCHEMA_VERSION
             })
         ));
         assert_eq!(
@@ -800,6 +979,26 @@ mod tests {
                 .unwrap(),
             99
         );
+    }
+
+    #[test]
+    fn activity_targets_continue_past_the_first_page() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(home.path());
+        for number in 1..=101 {
+            create(&store, &format!("matter-{number}"), &format!("op-{number}")).unwrap();
+        }
+        store
+            .read("scope", |read| {
+                let read = read.unwrap();
+                let first = read.activity_targets(0, 100)?;
+                assert_eq!(first.len(), 100);
+                let second = read.activity_targets(first.last().unwrap().1, 100)?;
+                assert_eq!(second, vec![("matter-101".to_owned(), 101)]);
+                assert!(read.activity_targets(second[0].1, 100)?.is_empty());
+                Ok::<_, MatterStoreError>(())
+            })
+            .unwrap();
     }
 
     #[test]

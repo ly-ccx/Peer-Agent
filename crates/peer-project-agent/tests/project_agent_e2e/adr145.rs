@@ -284,7 +284,7 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
     host.submit_user_input(
         workspace_id,
         "direct-handoff",
-        "Edit this marker, then delegate the next changes in an isolated checkout.",
+        "Edit this marker, then delegate the next changes in an isolated checkout.\nDo not create a Matter.",
         None,
     )
     .unwrap();

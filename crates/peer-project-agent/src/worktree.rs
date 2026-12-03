@@ -113,9 +113,13 @@ fn git_output(cwd: &Path, args: &[&str]) -> io::Result<Output> {
 }
 
 fn local_checkout_git(cwd: &Path, args: &[&str]) -> Result<String, ProjectError> {
+    git_result(local_checkout_output(cwd, args)?)
+}
+
+fn local_checkout_output(cwd: &Path, args: &[&str]) -> Result<Output, ProjectError> {
     let overrides = local_checkout_overrides(cwd, args)?;
     let prefix = overrides.iter().flat_map(|key| ["-c", key.as_str()]);
-    run_git(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>())
+    git_output(cwd, &prefix.chain(args.iter().copied()).collect::<Vec<_>>()).map_err(git_io_error)
 }
 
 fn local_checkout_overrides(cwd: &Path, args: &[&str]) -> Result<Vec<String>, ProjectError> {
@@ -430,6 +434,203 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
         None => git_path(target, "--git-common-dir")
             .is_some_and(|common| verify_worktree(tree, target, &common, branch, base)),
     }
+}
+
+/// Read-only identity of the authorized checkout, including staged and unstaged changes.
+pub(crate) fn candidate_worktree_revision(binding: &Value) -> Option<Value> {
+    if !verify_binding(binding) {
+        return None;
+    }
+    let path = Path::new(binding["worktreePath"].as_str()?);
+    let commit = resolve_commit(path, "HEAD")?;
+    let staged = run_git(
+        path,
+        &[
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ],
+    )
+    .ok()?;
+    let unstaged = local_checkout_git(
+        path,
+        &["diff", "--binary", "--no-ext-diff", "--no-textconv", "--"],
+    )
+    .ok()?;
+    let untracked = run_git(path, &["ls-files", "--others", "--exclude-standard", "-z"]).ok()?;
+    let mut files = Vec::new();
+    for relative in untracked.split_terminator('\0') {
+        let candidate = path.join(relative);
+        let physical = candidate.canonicalize().ok()?;
+        let metadata = std::fs::symlink_metadata(&candidate).ok()?;
+        if physical != candidate || !physical.starts_with(path) || !metadata.is_file() {
+            return None;
+        }
+        let blob = run_git(path, &["hash-object", "--no-filters", "--", relative]).ok()?;
+        if !valid_oid(&blob) {
+            return None;
+        }
+        files.push((relative, blob));
+    }
+    Some(serde_json::json!({
+        "commit":commit,"baseSha":binding["baselineCommit"],"repoKey":binding["repoKey"],
+        "worktreeIdentity":peer_store::matter::matter_directory_identity(path)? ,
+        "clean":staged.is_empty() && unstaged.is_empty() && files.is_empty(),
+        "diffDigest":crate::sha256_hex(serde_json::to_string(&(staged, unstaged, files)).ok()?.as_bytes()),
+    }))
+}
+
+pub(crate) fn matter_worktree_diff(binding: &Value, version: &Value) -> Option<String> {
+    if candidate_worktree_revision(binding).as_ref() != Some(version) {
+        return None;
+    }
+    let path = Path::new(binding["worktreePath"].as_str()?);
+    let base = binding["baselineCommit"].as_str()?;
+    if !valid_oid(base) {
+        return None;
+    }
+    let mut diff = local_checkout_git(
+        path,
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            "--",
+        ],
+    )
+    .ok()?;
+    let untracked = run_git(path, &["ls-files", "--others", "--exclude-standard", "-z"]).ok()?;
+    for relative in untracked.split_terminator('\0') {
+        let file = path.join(relative);
+        if file.canonicalize().ok()? != file || !file.starts_with(path) || !file.is_file() {
+            return None;
+        }
+        let output = local_checkout_output(
+            path,
+            &[
+                "diff",
+                "--no-index",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                "/dev/null",
+                relative,
+            ],
+        )
+        .ok()?;
+        if !output.status.success() && output.status.code() != Some(1) {
+            return None;
+        }
+        diff.push_str(std::str::from_utf8(&output.stdout).ok()?);
+        if diff.len() > 256 * 1024 {
+            return None;
+        }
+    }
+    (diff.len() <= 256 * 1024 && candidate_worktree_revision(binding).as_ref() == Some(version))
+        .then(|| crate::redact_shell_output(&diff))
+}
+
+pub(crate) fn matter_worktree_validity(
+    binding: &Value,
+    identity: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
+    let Some(path) = binding["worktreePath"].as_str().map(Path::new) else {
+        return ("unavailable", Some("WORKTREE_BINDING_UNAVAILABLE"));
+    };
+    if !path.exists() {
+        return ("unavailable", Some("WORKTREE_MISSING"));
+    }
+    if verify_binding(binding)
+        && identity.is_none_or(|original| {
+            peer_store::matter::matter_directory_identity(path).as_deref() == Some(original)
+        })
+    {
+        ("available", None)
+    } else {
+        ("changed", Some("WORKTREE_IDENTITY_CHANGED"))
+    }
+}
+
+/// Resolve a branch/commit only inside the original Git common directory.
+pub(crate) fn matter_git_validity(
+    binding: &Value,
+    commit: Option<&str>,
+    branch: bool,
+) -> (&'static str, Option<&'static str>) {
+    let Some(root) = binding["repoRoot"].as_str().map(Path::new) else {
+        return ("unavailable", Some("GIT_REPOSITORY_UNAVAILABLE"));
+    };
+    if git_path(root, "--git-common-dir").as_deref()
+        != binding["repoCommonDir"].as_str().map(Path::new)
+        || binding["repoCommonDir"].is_null()
+    {
+        return ("changed", Some("GIT_REPOSITORY_IDENTITY_CHANGED"));
+    }
+    if branch {
+        let branch = binding["taskBranch"].as_str().unwrap_or_default();
+        let reference = format!("refs/heads/{branch}");
+        let Some(tip) = resolve_commit(root, &reference) else {
+            return ("unavailable", Some("GIT_BRANCH_MISSING"));
+        };
+        if commit.is_some_and(|expected| expected != tip) {
+            return ("changed", Some("GIT_BRANCH_DRIFTED"));
+        }
+    } else if !commit.is_some_and(|commit| {
+        valid_oid(commit) && resolve_commit(root, commit).as_deref() == Some(commit)
+    }) {
+        return ("unavailable", Some("GIT_COMMIT_MISSING"));
+    }
+    ("available", None)
+}
+
+pub(crate) fn matter_github_repository(binding: &Value, repo: &str) -> bool {
+    let Some(root) = binding["repoRoot"].as_str().map(Path::new) else {
+        return false;
+    };
+    if git_path(root, "--git-common-dir").as_deref()
+        != binding["repoCommonDir"].as_str().map(Path::new)
+        || binding["repoCommonDir"].is_null()
+    {
+        return false;
+    }
+    let Ok(remotes) = run_git(
+        root,
+        &["config", "--local", "--get-regexp", "^remote\\..*\\.url$"],
+    ) else {
+        return false;
+    };
+    remotes
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, url)| url))
+        .any(|url| {
+            url.strip_prefix("https://github.com/")
+                .or_else(|| url.strip_prefix("git@github.com:"))
+                .map(|name| name.strip_suffix(".git").unwrap_or(name))
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+        })
+}
+
+pub(crate) fn matter_commit_diff(binding: &Value, base: &str, commit: &str) -> Option<String> {
+    if !valid_oid(base) || matter_git_validity(binding, Some(commit), false).0 != "available" {
+        return None;
+    }
+    let root = Path::new(binding["repoRoot"].as_str()?);
+    if resolve_commit(root, base).as_deref()? != base {
+        return None;
+    }
+    let diff = run_git(
+        root,
+        &["diff", "--no-ext-diff", "--no-textconv", base, commit, "--"],
+    )
+    .ok()?;
+    (diff.len() <= 256 * 1024).then(|| crate::redact_shell_output(&diff))
 }
 
 pub(crate) fn verify_target(home: &Path, workspace: &Path, binding: &Value) -> bool {

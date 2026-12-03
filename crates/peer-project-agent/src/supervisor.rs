@@ -1365,7 +1365,8 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        if let Ok(plan) = self.read_projection_plan(&summary.plan_id) {
+        let plan = self.read_projection_plan(&summary.plan_id).ok();
+        if let Some(plan) = plan.as_ref() {
             started_at = plan["sessionExecution"]["startedAt"]
                 .as_str()
                 .map(str::to_owned);
@@ -1374,7 +1375,7 @@ impl SessionSupervisor {
                 .map(str::to_owned);
             let (lc, human_gate) = crate::session_projection::compute_bot_list_session_lifecycle(
                 self,
-                &plan,
+                plan,
                 &summary,
                 buckets,
                 parent_anchors,
@@ -1387,16 +1388,18 @@ impl SessionSupervisor {
             } else if resolved_status == "waiting_user" {
                 if summary.phase == "queued" {
                     queue_reason =
-                        Self::dependency_queue_reason(&plan, &summary.workspace_id, all_summaries);
+                        Self::dependency_queue_reason(plan, &summary.workspace_id, all_summaries);
                 }
                 completion_review_required =
-                    self.compute_completion_review_required(&plan, &summary);
+                    self.compute_completion_review_required(plan, &summary);
             }
         } else if summary.status == "result_ready" && !summary.accepted {
             result_confirmation_required = Some(true);
         }
 
+        let matter_owner = self.project_matter_owner(&summary, plan.as_deref());
         BotListSession {
+            matter_owner,
             session_id: summary.session_id,
             title: summary.title,
             status: resolved_status,
@@ -1413,6 +1416,26 @@ impl SessionSupervisor {
             anchor_message_id,
             plan_id,
         }
+    }
+
+    pub(crate) fn project_matter_owner(
+        &self,
+        summary: &WorkSessionSummary,
+        plan: Option<&Value>,
+    ) -> Option<peer_protocol::project_matter::MatterOwner> {
+        let epoch = summary.follow_up_epoch.unwrap_or_default();
+        crate::matter::MatterService::new(&self.data_home)
+            .session_owner(&summary.workspace_id, &summary.session_id, epoch)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                Some(peer_protocol::project_matter::MatterOwner {
+                    matter_id: plan?["delegationOrigin"]["matterId"].as_str()?.to_owned(),
+                    matter_number: None,
+                    follow_up_epoch: epoch,
+                    run_available: false,
+                })
+            })
     }
 
     pub fn new(data_home: impl AsRef<Path>, concurrency: Option<usize>) -> Self {
@@ -2287,9 +2310,18 @@ impl SessionSupervisor {
         &self,
         req: SpawnSessionRequest,
         binding: crate::matter::RunBinding,
+        require_independent_verifier: bool,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None, None, Some(binding), None)
+        self.spawn_session_impl(
+            req,
+            None,
+            None,
+            None,
+            Some((binding, require_independent_verifier)),
+            handoff,
+        )
     }
 
     fn spawn_session_impl(
@@ -2298,7 +2330,7 @@ impl SessionSupervisor {
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
-        matter: Option<crate::matter::RunBinding>,
+        matter: Option<(crate::matter::RunBinding, bool)>,
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
@@ -2326,7 +2358,9 @@ impl SessionSupervisor {
                 "brief is required and must be at most 4000 characters",
             ));
         }
-        if req.success_criteria.is_empty() || req.success_criteria.len() > 8 {
+        if req.success_criteria.is_empty()
+            || req.success_criteria.len() > peer_protocol::project_matter::MAX_MATTER_CRITERIA
+        {
             return Err(ProjectError::new(
                 "invalid_input",
                 "successCriteria must contain between 1 and 8 items",
@@ -2338,7 +2372,7 @@ impl SessionSupervisor {
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
         let research_root = matter
             .as_ref()
-            .filter(|binding| binding.execution_mode == "read_only_research")
+            .filter(|(binding, _)| binding.execution_mode == "read_only_research")
             .map(|_| {
                 self.data_home
                     .join("project-runtime")
@@ -2360,7 +2394,7 @@ impl SessionSupervisor {
                 binding
             } else if let Some(commit) = matter
                 .as_ref()
-                .and_then(|binding| binding.review_commit.as_deref())
+                .and_then(|(binding, _)| binding.review_commit.as_deref())
             {
                 self.worktrees.bind(
                     &plan_id,
@@ -2528,8 +2562,11 @@ impl SessionSupervisor {
         if let Some(handoff) = handoff {
             origin["directHandoff"] = json!(handoff);
         }
-        if let Some(binding) = &matter {
+        if let Some((binding, require_verifier)) = &matter {
             binding.apply(&mut origin);
+            if *require_verifier {
+                origin["requireIndependentVerifier"] = true.into();
+            }
         }
         if let Some(dispatch) = dispatch.as_ref() {
             if !blocked {
@@ -3617,6 +3654,11 @@ impl SessionSupervisor {
             }
             if final_status == "completed" {
                 let review = self.observe_delivery_review(&updated);
+                if updated["delegationOrigin"]["matterId"].is_string() {
+                    updated["matterResultGit"] =
+                        crate::worktree::candidate_worktree_revision(&updated["deliveryBinding"])
+                            .unwrap_or(Value::Null);
+                }
                 self.evaluate_deterministic_criteria(&mut updated);
                 let mut ev_refs = self.indexed_evidence_refs_for_plan(&updated);
                 let has_model_review = updated["successCriteria"]
@@ -3908,6 +3950,13 @@ impl SessionSupervisor {
             .unwrap_or_default()
     }
 
+    pub(crate) fn transition_lock_for_matter(
+        &self,
+    ) -> crate::matter::Result<std::sync::MutexGuard<'_, ()>> {
+        self.transition_lock()
+            .map_err(|error| crate::matter::MatterError::Rejected(error.code))
+    }
+
     /// Evaluate verification verdict + acceptance decision from canonical plan & host Evidence index,
     /// persisting `resultAcceptance` when either policy auto-accepts or user explicitly confirms.
     pub fn settle_session(
@@ -4045,7 +4094,7 @@ impl SessionSupervisor {
             plan["manualConfirmations"] = Value::Array(confirmations);
         }
 
-        let decision = decide_session_acceptance(
+        let mut decision = decide_session_acceptance(
             &AcceptanceFacts {
                 plan: &plan,
                 session_id,
@@ -4072,6 +4121,18 @@ impl SessionSupervisor {
         );
 
         let already_accepted = plan["resultAcceptance"]["acceptedAt"].as_str().is_some();
+        if !already_accepted
+            && derive_session_status(&plan) == "result_ready"
+            && !crate::matter::MatterService::new(&self.data_home).permits_acceptance(
+                self,
+                workspace_id,
+                &plan,
+            )
+        {
+            decision.accepted_by = None;
+            decision.close_gate_passed = false;
+            decision.reasons.push("matter_review_required".to_owned());
+        }
         let at = now_iso();
         plan["delegationOrigin"]["independentVerifier"] = json!(verifier_state);
         if !already_accepted
@@ -4084,6 +4145,9 @@ impl SessionSupervisor {
                 "verdictRef": decision.verdict_ref,
                 "mode": decision.mode,
             });
+            if plan["delegationOrigin"]["matterId"].is_string() {
+                plan["resultAcceptance"]["resultRevision"] = plan["updatedAt"].clone();
+            }
             if plan["status"].as_str() == Some("completed") {
                 plan["delegationOrigin"]["phase"] = json!("accepted");
             }

@@ -133,7 +133,7 @@ async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_lo
     host.submit_user_input(
         &entry.workspace_id,
         input_id,
-        "Create greeting.txt containing hello peer",
+        "Create greeting.txt containing hello peer\nDo not create a Matter.",
         None,
     )
     .unwrap();
@@ -2227,8 +2227,13 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
 
-    host.submit_user_input(&entry.workspace_id, "in-repair-1", "Check demo.txt", None)
-        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "in-repair-1",
+        "Check demo.txt\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let anchor = input_message_id("in-repair-1").unwrap();
 
     let server = start_mock_server(vec![
@@ -3606,7 +3611,7 @@ async fn send_agent_message_and_coordinate_work_query_and_control_through_coordi
     host.submit_user_input(
         &entry.workspace_id,
         "in-coord-1",
-        "Inspect workspace and adjust child task scope",
+        "Inspect workspace and adjust child task scope\nDo not create a Matter.",
         None,
     )
     .unwrap();
@@ -3781,8 +3786,13 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
     let (entry, _) = host.bind_workspace(ws.path(), Some("PreemptBot")).unwrap();
 
     // Part A: tick_foreground promotes queued session without running/blocking on worker model calls.
-    host.submit_user_input(&entry.workspace_id, "in-fg-1", "Check hello.txt", None)
-        .unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "in-fg-1",
+        "Check hello.txt\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let anchor1 = input_message_id("in-fg-1").unwrap();
     let server1 = start_mock_server(vec![
         Box::new(move |_| {
@@ -6280,7 +6290,7 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     let rerun_anchor = input_message_id(rerun_id).unwrap();
     let rerun_anchor_spawn = rerun_anchor.clone();
     let rerun_anchor_reply = rerun_anchor.clone();
-    host.submit_user_input(&ws_id, rerun_id, "重跑", None)
+    host.submit_user_input(&ws_id, rerun_id, "重跑\n无需立单", None)
         .unwrap();
 
     let server = start_mock_server(vec![
@@ -6292,8 +6302,8 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
                 .filter_map(|m| m["content"].as_str())
                 .collect();
             assert!(
-                user_contents.contains(&"重跑"),
-                "4+ MiB history must preserve user input '重跑', saw {user_contents:?}"
+                user_contents.contains(&"重跑\n无需立单"),
+                "4+ MiB history must preserve the complete user input, saw {user_contents:?}"
             );
             assert!(
                 !user_contents
@@ -6602,8 +6612,13 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
     // then cite "session:<sid>" without statusClaims and >2000-char text in post_reply.
     let input_id = "in-ergo-1";
     let anchor = input_message_id(input_id).unwrap();
-    host.submit_user_input(&ws_id, input_id, "Inspect repo layout", None)
-        .unwrap();
+    host.submit_user_input(
+        &ws_id,
+        input_id,
+        "Inspect repo layout\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sid_writer = Arc::clone(&sid_slot);
@@ -7046,7 +7061,7 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
 
     let input_id = "in-wait-vis-1";
     let anchor = input_message_id(input_id).unwrap();
-    host.submit_user_input(&ws_id, input_id, "跑检查", None)
+    host.submit_user_input(&ws_id, input_id, "跑检查\n无需立单", None)
         .unwrap();
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -8025,7 +8040,7 @@ async fn model_invented_manual_criterion_promotes_to_model_review_and_auto_accep
     let ws_id = entry.workspace_id.clone();
 
     // Ordinary user input ("2") — user did NOT ask to review or manually confirm.
-    host.submit_user_input(&ws_id, "in-auto-manual-1", "2", None)
+    host.submit_user_input(&ws_id, "in-auto-manual-1", "2\n无需立单", None)
         .unwrap();
 
     let spawned_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -9530,7 +9545,7 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
     host.submit_user_input(
         &ws_id,
         "in-web-research-1",
-        "去调研主流 Agent 的 ACP 支持",
+        "去调研主流 Agent 的 ACP 支持\n无需立单",
         None,
     )
     .unwrap();
@@ -10283,8 +10298,13 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
         .unwrap();
     let ws_id = entry.workspace_id;
     let conv_id = profile.agent_conversation_id.unwrap();
-    host.submit_user_input(&ws_id, "inline-wake", "Check that the README exists", None)
-        .unwrap();
+    host.submit_user_input(
+        &ws_id,
+        "inline-wake",
+        "Check that the README exists\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let server = start_mock_server(vec![
         Box::new(|_| spawn_readme_for_natural_reply()),
         Box::new(|req| {
@@ -10513,8 +10533,13 @@ async fn bot_followup_reuses_worker_and_publishes_one_terminal_wake_per_epoch() 
     let model = mock_model(&server.endpoint);
     let cancel = CancellationToken::new();
     let selection = json!({"providerName":"openai", "modelId":"mock-e2e-model"});
-    host.submit_user_input(&ws_id, "work-first", "Check the README", None)
-        .unwrap();
+    host.submit_user_input(
+        &ws_id,
+        "work-first",
+        "Check the README\nDo not create a Matter.",
+        None,
+    )
+    .unwrap();
     let first = host
         .tick(
             &ws_id,

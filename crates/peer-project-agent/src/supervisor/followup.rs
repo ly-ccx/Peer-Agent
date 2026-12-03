@@ -145,8 +145,16 @@ impl SessionSupervisor {
         &self,
         req: MessageSessionRequest<'_>,
         matter: crate::matter::RunBinding,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message_inner(req, None, &[], &Default::default(), Some(matter), None)
+        self.deliver_session_message_inner(
+            req,
+            None,
+            &[],
+            &Default::default(),
+            Some(matter),
+            handoff,
+        )
     }
 
     fn deliver_session_message_inner(
@@ -441,6 +449,9 @@ impl SessionSupervisor {
             plan["failure"] = Value::Null;
             plan["verificationReport"] = Value::Null;
             plan["modelReviewSourceRevision"] = Value::Null;
+            plan.as_object_mut()
+                .expect("plan object")
+                .remove("matterResultGit");
             queue(&mut plan, &at);
             self.write_plan(&plan)?;
             if let Some(worker_cid) = plan["delegationOrigin"]["workerConversationId"]
@@ -520,9 +531,11 @@ impl SessionSupervisor {
             None,
             Some(attachments),
             None,
-            matter.or_else(|| {
-                crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"])
-            }),
+            matter
+                .or_else(|| {
+                    crate::matter::RunBinding::from_previous(origin, &plan["deliveryBinding"])
+                })
+                .map(|binding| (binding, origin["requireIndependentVerifier"] == true)),
             handoff,
         )?;
         self.retire_replaced_session(&mut plan, &json!(successor.session_id))?;

@@ -723,6 +723,36 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
         _ => return Ok(ok_fail("INVALID_INPUT")),
     };
+    if let Some(run) = params.get("runRef").filter(|run| !run.is_null()) {
+        let Some((id, session, epoch)) = matter_id
+            .zip(run["sessionId"].as_str())
+            .zip(run["followUpEpoch"].as_u64())
+            .map(|((id, session), epoch)| (id, session, epoch))
+            .filter(|(id, _, _)| run["matterId"] == *id)
+        else {
+            return Ok(ok_fail("INVALID_INPUT"));
+        };
+        if peer_project_agent::matter::MatterService::new(host.data_home())
+            .admits_run_context(workspace_id, id, session, epoch)
+            .is_err()
+        {
+            return Ok(ok_fail("MATTER_RUN_UNAVAILABLE"));
+        }
+        if host
+            .supervisor()
+            .find_plan_by_session(workspace_id, session)
+            .is_some_and(|plan| {
+                plan["delegationOrigin"]["followUpEpoch"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    == epoch
+            })
+            && !task_refs.iter().any(|reference| reference == session)
+        {
+            task_refs.insert(0, session.to_owned());
+            task_refs.truncate(5);
+        }
+    }
     let input_request = SubmitInputRequest {
         workspace_id,
         input_id: &input_id,

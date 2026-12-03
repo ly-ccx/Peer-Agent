@@ -4,6 +4,22 @@ use peer_store::{ConversationStore, NewProjectConversation, StoreError};
 use std::collections::HashMap;
 
 impl MatterService {
+    pub(super) fn verified_origin(&self, scope: &str, chat: &str, source: &str) -> Option<String> {
+        let conversations = ConversationStore::new(&self.home);
+        let meta = conversations.read_metadata(chat).ok()?.metadata?;
+        if meta["role"] != "project_agent" || meta["workspaceId"] != scope {
+            return None;
+        }
+        conversations
+            .read_committed_message(chat, source)
+            .ok()?
+            .history
+            .messages
+            .iter()
+            .any(|row| row["id"] == source && row["role"] == "user" && row["kind"] == "user_input")
+            .then(|| chat.to_owned())
+    }
+
     pub(crate) fn ensure_thread(
         &self,
         scope: &str,
@@ -59,7 +75,7 @@ impl MatterService {
     ) -> Result<Value> {
         self.read(scope, |read| {
             let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
-            if doc["historyWithheld"] == true {
+            if !activity::protected_history(&doc) {
                 return Err(MatterError::Rejected("MATTER_HISTORY_WITHHELD"));
             }
             let conversations = ConversationStore::new(&self.home);

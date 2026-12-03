@@ -38,6 +38,8 @@ const TERMINAL_SESSION_STATUSES: [&str; 4] = ["accepted", "cancelled", "failed",
 #[serde(rename_all = "camelCase")]
 pub struct BotListSession {
     pub session_id: String,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub matter_owner: Option<peer_protocol::project_matter::MatterOwner>,
     pub title: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,16 +766,28 @@ pub fn project_bot_list_item(
     attention: &[AttentionItem],
     read_cursor: Option<&str>,
 ) -> BotListItem {
+    let owner_key = |s: &BotListSession| {
+        (
+            s.matter_owner.is_some(),
+            s.matter_owner
+                .as_ref()
+                .map_or_else(|| s.session_id.clone(), |owner| owner.matter_id.clone()),
+        )
+    };
     let running = sessions
         .iter()
         .filter(|s| RUNNING_STATUSES.contains(&s.status.as_str()))
-        .count();
+        .map(owner_key)
+        .collect::<HashSet<_>>()
+        .len();
     let mut active_sessions: Vec<BotListSession> = Vec::new();
-    let mut history_session_total: usize = 0;
+    let mut history = HashSet::new();
     for session in sessions {
         match session_in_current_list(session) {
             Some(true) => active_sessions.push(session.clone()),
-            Some(false) => history_session_total += 1,
+            Some(false) => {
+                history.insert(owner_key(session));
+            }
             None => {}
         }
     }
@@ -786,7 +800,10 @@ pub fn project_bot_list_item(
                 tb.cmp(&ta)
             })
     });
+    let mut active_owners = HashSet::new();
+    active_sessions.retain(|session| active_owners.insert(owner_key(session)));
     let active_session_total = active_sessions.len();
+    let history_session_total = history.difference(&active_owners).count();
     active_sessions.truncate(20);
     let unread = match last_message {
         Some(msg)
@@ -2832,6 +2849,7 @@ mod tests {
             ws_id.clone(),
             vec![
                 BotListSession {
+                    matter_owner: None,
                     session_id: "sess-wait".into(),
                     title: "UniqueMigrations".into(),
                     status: "waiting_user".into(),
@@ -2848,6 +2866,7 @@ mod tests {
                     plan_id: None,
                 },
                 BotListSession {
+                    matter_owner: None,
                     session_id: "sess-dep".into(),
                     title: "BlockedDeploy".into(),
                     status: "waiting_user".into(),
@@ -2864,6 +2883,7 @@ mod tests {
                     plan_id: None,
                 },
                 BotListSession {
+                    matter_owner: None,
                     session_id: "sess-comp".into(),
                     title: "ManualReviewTask".into(),
                     status: "waiting_user".into(),
@@ -3221,6 +3241,7 @@ mod tests {
         let make_sess =
             |id: &str, status: &str, title: &str, updated: &str, fu: FollowUpProjection| {
                 BotListSession {
+                    matter_owner: None,
                     session_id: id.into(),
                     title: title.into(),
                     status: status.into(),

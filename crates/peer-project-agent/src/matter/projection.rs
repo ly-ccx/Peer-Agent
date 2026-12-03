@@ -17,8 +17,19 @@ pub struct ListPage {
 pub struct DetailPage {
     pub after_seq: Option<u64>,
     pub activity_limit: Option<u32>,
+    pub activity_cursor: Option<String>,
     pub run_offset: Option<u32>,
     pub run_limit: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivityCursor {
+    scope: String,
+    matter_id: String,
+    snapshot_seq: u64,
+    before_seq: u64,
+    read_generation: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -199,9 +210,230 @@ impl MatterService {
             } else {
                 None
             };
+            if !activity::protected_history(&doc) {
+                for item in &mut activities {
+                    if matches!(
+                        item.kind.as_str(),
+                        "decision_asked"
+                            | "decision_answered"
+                            | "worker_coordination"
+                            | "matter_thread_message"
+                            | "matter_reviewed"
+                    ) {
+                        item.body.clear();
+                        item.payload = json!({"sourceUnavailable":true});
+                    }
+                }
+            }
+            let last = read.last_activity_seq(&id)?;
+            let activity_page = self.read_activity_page(read, &doc, page, activity_limit, last)?;
+            self.project_effective_review(read, &mut doc);
+            self.project_document(&mut doc, &runs)?;
             Ok(json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
-                "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":read.last_activity_seq(&id)?,
+                "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,
+                "activityPage":activity_page,
+            }))
+        })
+    }
+
+    fn read_activity_page(
+        &self,
+        read: &MatterRead<'_>,
+        doc: &Value,
+        args: &DetailPage,
+        limit: u32,
+        last: u64,
+    ) -> Result<Value> {
+        let id = matter_id(doc)?;
+        let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
+        let generation = || {
+            let policy = peer_store::PolicyStore::new(&self.home)
+                .read_existing(scope)
+                .ok();
+            let memory = crate::bot_memory_scope(&self.home, scope)
+                .ok()
+                .and_then(|scope| {
+                    peer_store::memory_governance::MemoryGovernance::existing_revocation_epoch(
+                        &self.home, &scope,
+                    )
+                    .ok()
+                });
+            crate::sha256_hex(
+                json!([
+                    activity::protected_history(doc),
+                    policy.map(|p| p.revision),
+                    memory.flatten().unwrap_or_default(),
+                    crate::coordination_log::coordination_erasure_pending(&self.home, scope)
+                ])
+                .to_string()
+                .as_bytes(),
+            )
+        };
+        let read_generation = generation();
+        let invalid_cursor = || MatterError::Rejected("INVALID_CURSOR");
+        let cursor: Option<ActivityCursor> = args
+            .activity_cursor
+            .as_deref()
+            .map(|raw| {
+                if raw.len() > 768 || args.after_seq.is_some() {
+                    return Err(invalid_cursor());
+                }
+                let cursor: ActivityCursor =
+                    serde_json::from_str(raw).map_err(|_| invalid_cursor())?;
+                if cursor.scope != scope
+                    || cursor.matter_id != id
+                    || cursor.snapshot_seq > last
+                    || cursor.before_seq == 0
+                    || cursor.before_seq > cursor.snapshot_seq
+                    || cursor.read_generation != read_generation
+                {
+                    return Err(invalid_cursor());
+                }
+                Ok(cursor)
+            })
+            .transpose()?;
+        let snapshot_seq = cursor.as_ref().map_or(last, |cursor| cursor.snapshot_seq);
+        let mut rows = if let Some(after) = args.after_seq {
+            if after > last {
+                return Err(invalid_cursor());
+            }
+            read.activities(id, after, limit + 1)?
+        } else {
+            read.activities_before(
+                id,
+                cursor.map_or(last, |cursor| cursor.before_seq - 1),
+                limit + 1,
+            )?
+        };
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let mut next_cursor = None;
+        if args.after_seq.is_none() {
+            rows.reverse();
+            if more && let Some(first) = rows.first() {
+                next_cursor = Some(
+                    serde_json::to_string(&ActivityCursor {
+                        scope: scope.to_owned(),
+                        matter_id: id.to_owned(),
+                        snapshot_seq,
+                        before_seq: first.seq,
+                        read_generation: read_generation.clone(),
+                    })
+                    .map_err(|_| invalid())?,
+                );
+            }
+        }
+        let through = rows
+            .last()
+            .map_or(args.after_seq.unwrap_or(0), |row| row.seq);
+        let rows = self.project_activity(doc, rows, read)?;
+        if generation() != read_generation {
+            return Err(MatterError::Rejected("MATTER_READ_REVOKED"));
+        }
+        Ok(json!({
+            "snapshotSeq":snapshot_seq,"throughSeq":through,"nextCursor":next_cursor,"hasMore":more,
+            "items":rows,"watermarks":{
+                "thread":read.activity_watermark_at(id, "thread", snapshot_seq)?,
+                "coordination":read.activity_watermark_at(id, "coordination", snapshot_seq)?,
+            },
+        }))
+    }
+
+    fn project_document(&self, doc: &mut Value, runs: &[Value]) -> Result<()> {
+        let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
+        let id = matter_id(doc)?;
+        let parent = crate::BotProfileStore::new(&self.home)
+            .read(scope)
+            .and_then(|profile| profile.agent_conversation_id);
+        let chat = doc["originChatId"].as_str().or(parent.as_deref());
+        let source = doc["originMessageId"].as_str().or_else(|| {
+            (doc["origin"]["kind"] == "message")
+                .then(|| doc["origin"]["ref"].as_str())
+                .flatten()
+        });
+        let origin = chat.zip(source).filter(|(chat, source)| {
+            parent.as_deref() == Some(*chat) && self.verified_origin(scope, chat, source).is_some()
+        });
+        let origin_projection = match origin {
+            Some((chat, source)) => {
+                json!({"chatId":chat,"messageId":source,"validity":"available"})
+            }
+            None if source.is_some() => {
+                json!({"validity":"unavailable","reasonCode":"ORIGIN_MESSAGE_UNAVAILABLE"})
+            }
+            None => Value::Null,
+        };
+        let active = require_active(doc).is_ok();
+        let last = &doc["delivery"];
+        let actions = json!({
+            "send":activity::protected_history(doc), "comment":activity::protected_history(doc),
+            "answer":active && unresolved_decision(doc), "export":true,
+            "cancel":active,"reopen":doc["status"] == "delivered",
+        });
+        let catalog = if activity::protected_history(doc) {
+            let mut resources = self.project_deliverables(scope, id, last, runs);
+            resources.extend(self.pull_request_deliverables(doc, runs));
+            resources
+        } else {
+            Vec::new()
+        };
+        if origin.is_some() {
+            doc["originChatId"] = origin_projection["chatId"].clone();
+            doc["originMessageId"] = origin_projection["messageId"].clone();
+        }
+        doc["source"] = origin_projection;
+        doc["actions"] = actions;
+        doc["deliverables"] = json!(catalog);
+        if !activity::protected_history(doc) {
+            doc["needsYouDecision"] = Value::Null;
+        }
+        Ok(())
+    }
+
+    pub fn accepts_thread_input(&self, scope: &str, id: &str) -> Result<()> {
+        self.read(scope, |read| {
+            let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
+            if !activity::protected_history(&doc) {
+                return Err(MatterError::Rejected("MATTER_HISTORY_WITHHELD"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn admits_run_context(
+        &self,
+        scope: &str,
+        id: &str,
+        session: &str,
+        epoch: u64,
+    ) -> Result<()> {
+        self.accepts_thread_input(scope, id)?;
+        self.read(scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?
+                .run(id, session, epoch)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn session_owner(
+        &self,
+        scope: &str,
+        session: &str,
+        epoch: u64,
+    ) -> Result<Option<peer_protocol::project_matter::MatterOwner>> {
+        self.read(scope, |read| {
+            let Some(read) = read else { return Ok(None) };
+            let Some(id) = read.session_owner(session)? else {
+                return Ok(None);
+            };
+            let doc = read.get(&id)?;
+            Ok(Some(peer_protocol::project_matter::MatterOwner {
+                matter_id: id.clone(),
+                matter_number: Some(doc["number"].as_u64().ok_or_else(invalid)?),
+                follow_up_epoch: epoch,
+                run_available: read.run(&id, session, epoch).is_ok()
+                    && activity::protected_history(&doc),
             }))
         })
     }
@@ -255,6 +487,21 @@ impl MatterService {
                 .first()
                 .map(|a| a.seq)
                 .unwrap_or(0);
+            let mut runs = read.runs(id, 0, 8, false)?;
+            let mut references: Vec<_> = runs.iter().flat_map(|run| run["evidenceRefs"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str).map(str::to_owned).take(100).collect();
+            references.sort();
+            references.dedup();
+            let indexed = peer_store::EvidenceIndexStore::new(&self.home).find(&references, None).unwrap_or_default();
+            for run in &mut runs {
+                run["evidenceCatalog"] = json!(indexed.iter()
+                    .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
+                            || row["planId"].is_null() && run["workerConversationId"].is_string()
+                                && row["conversationId"] == run["workerConversationId"])
+                        && run["evidenceRefs"].as_array().is_some_and(|refs| refs.contains(&row["evidenceRef"])))
+                    .map(|row| json!({"evidenceRef":row["evidenceRef"],"toolName":row["toolName"]}))
+                    .collect::<Vec<_>>());
+            }
             let mut activities = read.recent_activities(id, 6)?;
             activities.reverse();
             Ok(json!({
@@ -262,6 +509,8 @@ impl MatterService {
                 "doneMeans":doc["doneMeans"], "revision":doc["revision"],
                 "briefRevision":doc["briefRevision"], "waiting":doc["waiting"],
                 "activityStartSeq":last_seq, "historyWithheld":doc["historyWithheld"],
+                "reopenedAt":doc["reopenedAt"],"review":doc["review"],
+                "runs":runs,
                 "activities": activities.iter().map(|a| json!({
                     "seq":a.seq,"kind":a.kind,"body":a.body.chars().take(500).collect::<String>(),
                 })).collect::<Vec<_>>(),
