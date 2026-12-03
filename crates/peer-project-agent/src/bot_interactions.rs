@@ -35,7 +35,10 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         hydrate_public_turn(home, workspace, &mut turn, &row["rounds"]);
         turn
     });
-    let summary = kind != "agent_activity";
+    let summary = !matches!(
+        kind,
+        "agent_activity" | peer_protocol::CONTEXT_BOUNDARY_KIND
+    );
     let card_fact = card_fact(&row);
     let visible = is_visible_bot_message(&row).then(|| {
         let mut row = row;

@@ -249,6 +249,26 @@ pub fn handle_ensure_global(ctx: &ServerContext, params: Value) -> Result<Value,
     }
 }
 
+pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let Some(workspace) = params["workspaceId"]
+        .as_str()
+        .filter(|id| is_valid_workspace_id(id))
+    else {
+        return Ok(ok_fail("INVALID_WORKSPACE"));
+    };
+    match ctx.project_host.host().new_conversation(workspace) {
+        Ok(result) => {
+            if result.created {
+                ctx.project_host.emit_conversation_changed(workspace, None);
+            }
+            let mut reply = json!(result);
+            reply["ok"] = json!(true);
+            Ok(reply)
+        }
+        Err(error) => Ok(ok_fail(error.code)),
+    }
+}
+
 pub fn handle_global_preferences(ctx: &ServerContext) -> Result<Value, RpcError> {
     let home = ctx.project_host.host().data_home();
     match peer_project_agent::global_bot_preferences(home) {

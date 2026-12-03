@@ -8,9 +8,9 @@ use peer_project_agent::{
 use peer_tui::{
     Action, BotCardRow, BotRowView, Composer, action_for_event,
     frost::{
-        DetailTarget, FROST_COMMANDS, FrostOverlay, FrostPage, FrostView, MatterActivity,
-        MatterDecision, MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow,
-        WorkTarget, WorkView, human_output,
+        DetailTarget, FrostOverlay, FrostPage, FrostView, MatterActivity, MatterDecision,
+        MatterDelivery, MatterDetail, MatterGroup, MatterRun, WorkGroup, WorkRow, WorkTarget,
+        WorkView, frost_commands, human_output,
     },
 };
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ enum Picker {
     Commands {
         selected: usize,
         actions: Vec<(String, String)>,
+        global_chat: bool,
     },
     GlobalSettings(usize),
 }
@@ -478,9 +479,14 @@ impl MatterPanel {
                 indices,
                 selected: *selected,
             },
-            Picker::Commands { selected, actions } => FrostOverlay::Commands {
+            Picker::Commands {
+                selected,
+                actions,
+                global_chat,
+            } => FrostOverlay::Commands {
                 selected: *selected,
                 project_open_actions: actions,
+                commands: frost_commands(*global_chat),
             },
             Picker::GlobalSettings(selected) => FrostOverlay::GlobalSettings {
                 selected: *selected,
@@ -904,13 +910,14 @@ impl MatterPanel {
         self.picker = Some(Picker::GlobalSettings(0));
     }
 
-    pub(super) fn command_picker(&mut self, actions: &[(String, String)]) {
+    pub(super) fn command_picker(&mut self, actions: &[(String, String)], global_chat: bool) {
         self.picker = if matches!(self.picker, Some(Picker::Commands { .. })) {
             None
         } else {
             Some(Picker::Commands {
                 selected: 0,
                 actions: actions.to_vec(),
+                global_chat,
             })
         };
     }
@@ -933,13 +940,18 @@ impl MatterPanel {
                 return Event::Handled;
             }
             return match picker {
-                Picker::Commands { selected, actions } => match key.code {
+                Picker::Commands {
+                    selected,
+                    actions,
+                    global_chat,
+                } => match key.code {
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                         Event::Handled
                     }
                     KeyCode::Down => {
-                        *selected = (*selected + 1).min(FROST_COMMANDS.len() + actions.len() - 1);
+                        *selected = (*selected + 1)
+                            .min(frost_commands(*global_chat).len() + actions.len() - 1);
                         Event::Handled
                     }
                     KeyCode::Home => {
@@ -947,14 +959,14 @@ impl MatterPanel {
                         Event::Handled
                     }
                     KeyCode::End => {
-                        *selected = FROST_COMMANDS.len() + actions.len() - 1;
+                        *selected = frost_commands(*global_chat).len() + actions.len() - 1;
                         Event::Handled
                     }
                     KeyCode::Enter => {
                         let event = if let Some((id, _)) = actions.get(*selected) {
                             Event::OpenProjectBot(id.clone())
                         } else {
-                            FROST_COMMANDS
+                            frost_commands(*global_chat)
                                 .get(*selected - actions.len())
                                 .map_or(Event::Handled, |entry| Event::Command(entry.0))
                         };

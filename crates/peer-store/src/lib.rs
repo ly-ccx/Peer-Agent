@@ -93,7 +93,8 @@ pub use presentation::{
 };
 mod usage_ledger;
 pub use conversation_write::{
-    ConversationModelSelection, MessageCommit, NewConversation, NewProjectConversation,
+    ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,
+    NewProjectConversation,
 };
 mod bound_directory;
 mod lease;

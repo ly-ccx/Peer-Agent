@@ -1640,3 +1640,20 @@
   color: var(--graphite-soft);
   font-size: var(--ui-font-meta);
 }
+
+.bot-context-boundary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-block: 16px;
+  color: var(--graphite-soft);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.bot-context-boundary::before,
+.bot-context-boundary::after {
+  content: "";
+  flex: 1;
+  border-block-start: 1px solid var(--border-hairline, var(--chrome-hairline));
+}

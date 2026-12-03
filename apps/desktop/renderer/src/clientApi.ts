@@ -123,6 +123,7 @@ const unavailableApi: ClientApi = {
   mcpGetPrompt: unavailableMethod('mcpGetPrompt'),
   mcpConnectAndRegister: unavailableMethod('mcpConnectAndRegister'),
   projectAgentListAttention: unavailableMethod('projectAgentListAttention'),
+  projectAgentNewConversation: unavailableMethod('projectAgentNewConversation'),
   projectAgentEnsureGlobal: unavailableMethod('projectAgentEnsureGlobal'),
   projectAgentGlobalPreferencesGet: unavailableMethod('projectAgentGlobalPreferencesGet'),
   projectAgentGlobalPreferencesUpdate: unavailableMethod('projectAgentGlobalPreferencesUpdate'),

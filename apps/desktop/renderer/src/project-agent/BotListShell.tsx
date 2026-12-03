@@ -160,6 +160,7 @@ export function BotListShell({
   const taskInspectorId = useId();
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
+  const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
   const [drawerLoadedFor, setDrawerLoadedFor] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -949,6 +950,7 @@ export function BotListShell({
                     }}
                     onOpenGlobalPlugins={onOpenCapabilities}
                   />
+                  {isGlobalBotProfile(opened.profile) ? <span ref={setNewConversationTarget} /> : null}
                   <button
                     ref={profileButtonRef}
                     type="button"
@@ -981,6 +983,7 @@ export function BotListShell({
                   workIndex={work.index}
                   onRefreshWork={work.reload}
                   workPanelTarget={workPanelTarget}
+                  newConversationTarget={newConversationTarget}
                   selectedMatterId={matterTarget?.matterId ?? null}
                   onOpenMatter={target => openMatterView(opened.workspaceId, target)}
                   matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}

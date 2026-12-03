@@ -68,6 +68,9 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:read-access-policy', (_event, payload) => ports.readAccessPolicy(payload));
       ipc.handle('project-agent:update-access-policy', (_event, payload) => invalidateGitAfter(payload, ports.updateAccessPolicy(payload)));
       ipc.handle('project-agent:read-avatar', (_event, payload) => ports.readAvatar(payload));
+      if (typeof projectAgent.newConversation === 'function') {
+        ipc.handle('project-agent:new-conversation', (_event, payload) => projectAgent.newConversation(payload));
+      }
       if (typeof projectAgent.ensureGlobal === 'function') {
         ipc.handle('project-agent:ensure-global', () => projectAgent.ensureGlobal());
         ipc.handle('project-agent:global-preferences-get', () => projectAgent.globalPreferencesGet());

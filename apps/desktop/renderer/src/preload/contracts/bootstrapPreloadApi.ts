@@ -1073,6 +1073,7 @@ export interface BootstrapPreloadApi {
   readonly mcpGetPrompt: (params: { mcpId?: string | number; serverId?: string | number; name: string; arguments?: Record<string, unknown> }) => Promise<unknown>;
   readonly mcpConnectAndRegister: (params: { serverUrl: string; serverName: string }) => Promise<McpConnectionProbeResult & { readonly success: boolean; readonly toolCount: number }>;
   readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;
+  readonly projectAgentNewConversation: (payload: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').NewBotConversationResult>;
   readonly projectAgentEnsureGlobal: () => Promise<import('@peer-agent/protocol').EnsureGlobalBotResult>;
   readonly projectAgentGlobalPreferencesGet: () => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
   readonly projectAgentGlobalPreferencesUpdate: (params: import('@peer-agent/protocol').GlobalBotPreferencesUpdate) => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;

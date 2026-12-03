@@ -99,6 +99,15 @@ pub struct MessageCommit {
     pub snapshot: HistorySnapshot,
     pub already_committed: bool,
 }
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBoundaryCommit {
+    pub boundary_id: Option<String>,
+    pub created: bool,
+    pub revision: u64,
+    pub timestamp: Option<String>,
+}
+
 pub(super) fn timestamp(at: &str) -> bool {
     at.len() <= 64
         && time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).is_ok()
@@ -284,6 +293,80 @@ impl ConversationStore {
         self.commit_inner(conversation_id, None, message, at, cancel, false, || Ok(()))
             .map(|(commit, _)| commit)
     }
+    /// Append one Bot context boundary after the latest public transcript row.
+    /// The Host owns turn admission. The store CAS also fences other writers
+    /// such as card publishers, which do not own a model turn.
+    pub fn append_context_boundary(
+        &self,
+        id: &str,
+        at: &str,
+        is_public: impl Fn(&Value) -> bool,
+    ) -> Result<ContextBoundaryCommit, StoreError> {
+        use peer_protocol::CONTEXT_BOUNDARY_KIND;
+        let marker = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "kind": CONTEXT_BOUNDARY_KIND,
+            "role": "assistant",
+            "content": "",
+            "createdAt": at,
+        });
+        for _ in 0..3 {
+            let (last, snapshot) = self.fold_committed(
+                id,
+                || None,
+                |last, row, _| {
+                    if is_public(&row) {
+                        *last = Some(row);
+                    }
+                    Ok(())
+                },
+            )?;
+            let revision = snapshot.history.content_revision;
+            let Some(last) = last else {
+                return Ok(ContextBoundaryCommit {
+                    boundary_id: None,
+                    created: false,
+                    revision,
+                    timestamp: None,
+                });
+            };
+            if last["kind"] == CONTEXT_BOUNDARY_KIND {
+                // A retry also completes index publication if the prior writer
+                // durably appended the boundary but did not publish its index.
+                let receipt = self.append_message_idempotent(
+                    id,
+                    &last,
+                    last["createdAt"]
+                        .as_str()
+                        .ok_or(StoreError::HistoryCorrupt)?,
+                    None,
+                )?;
+                return Ok(ContextBoundaryCommit {
+                    boundary_id: Some(message_id(&last)?.to_owned()),
+                    created: false,
+                    revision: receipt.snapshot.history.content_revision,
+                    timestamp: last["createdAt"].as_str().map(str::to_owned),
+                });
+            }
+            match self.commit_message(&snapshot, &marker, at, None) {
+                Ok(receipt) => {
+                    return Ok(ContextBoundaryCommit {
+                        boundary_id: Some(message_id(&marker)?.to_owned()),
+                        created: !receipt.already_committed,
+                        revision: receipt.snapshot.history.content_revision,
+                        timestamp: Some(at.to_owned()),
+                    });
+                }
+                Err(StoreError::VersionChanged) => continue,
+                Err(StoreError::CommitUncertain) => {
+                    self.reconcile_index(id, at, None)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StoreError::VersionChanged)
+    }
+
     /// Change the ordinary chat model before acknowledging the selection.
     /// An executing or unreconciled conversation still owns its metadata.
     pub fn update_chat_model(

@@ -1,3 +1,4 @@
+import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -204,6 +205,11 @@ export function BotMessageList({
           i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
           onReload={onReload} onOpenDetails={onOpenDetails} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
+        ) : row.message.kind === BOT_CONTEXT_BOUNDARY_KIND ? (
+          <div id={`bot-msg-${row.message.id}`} className="bot-context-boundary" role="separator"
+            aria-label={i18n.t('globalBot.conversation.boundary')}>
+            <span aria-hidden="true">{i18n.t('globalBot.conversation.boundary')}</span>
+          </div>
         ) : row.message.kind === 'user_input' ? (
           <UserBubble
             key={conversationRowKey(row)}

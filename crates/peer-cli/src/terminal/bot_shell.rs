@@ -8,7 +8,7 @@
 //!   runs `NativeProjectHost::tick` asynchronously without blocking keyboard/navigation/cancel.
 //! - Full Bot slash commands (`/bots`, `/tasks`, `/task N`, `/cards`, `/approve N`, `/deny N`,
 //!   `/answer N ...`, `/memory`, `/objectives`, `/model`, `/takeover`, `/older`, `/latest`,
-//!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Bot switch + `F3` model setup.
+//!   `/new`, `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Bot switch + `F3` model setup.
 
 mod concierge;
 mod coordination;
@@ -141,6 +141,7 @@ fn is_transient_nav_command(raw: &str) -> bool {
             | ProjectCommand::Language(_)
             | ProjectCommand::Older
             | ProjectCommand::Latest
+            | ProjectCommand::NewConversation
     )
 }
 
@@ -1205,7 +1206,11 @@ impl<'a> BotShellState<'a> {
         }
     }
 
-    fn execute_card_action(&mut self, card_idx: usize, opt_idx: usize) -> Option<ShellOutcome> {
+    async fn execute_card_action(
+        &mut self,
+        card_idx: usize,
+        opt_idx: usize,
+    ) -> Option<ShellOutcome> {
         let action = self
             .card_actions
             .get(card_idx)
@@ -1406,7 +1411,7 @@ impl<'a> BotShellState<'a> {
                     self.composer.apply(Action::Insert(cmd));
                     None
                 } else {
-                    self.handle_submit(&cmd)
+                    Box::pin(self.handle_submit(&cmd)).await
                 }
             }
         }
@@ -1848,7 +1853,7 @@ impl<'a> BotShellState<'a> {
         }
     }
 
-    fn handle_submit(&mut self, text: &str) -> Option<ShellOutcome> {
+    async fn handle_submit(&mut self, text: &str) -> Option<ShellOutcome> {
         let trimmed = text.trim();
         if trimmed == "/attach"
             || trimmed
@@ -1858,6 +1863,12 @@ impl<'a> BotShellState<'a> {
             return self.handle_attach_command(trimmed);
         }
         match parse_project_command(text) {
+            ProjectCommand::NewConversation => {
+                self.composer.accepted();
+                self.clear_persisted_draft();
+                self.start_new_conversation().await;
+                None
+            }
             ProjectCommand::Text(body) => {
                 if body.is_empty() {
                     return None;
@@ -2087,7 +2098,7 @@ impl<'a> BotShellState<'a> {
                         }
                         self.composer.accepted();
                         self.clear_persisted_draft();
-                        return self.execute_card_action(card_idx, opt_idx);
+                        return self.execute_card_action(card_idx, opt_idx).await;
                     }
                 }
                 None
@@ -2210,7 +2221,10 @@ impl<'a> BotShellState<'a> {
             ProjectCommand::Help => {
                 self.composer.accepted();
                 self.clear_persisted_draft();
-                self.matter_panel.command_picker(&self.project_open_actions);
+                self.matter_panel.command_picker(
+                    &self.project_open_actions,
+                    self.active_is_global && self.matter_panel.is_chat(),
+                );
                 self.slash_selected = 0;
                 self.screen = BotScreen::Conversation;
                 None
@@ -3343,10 +3357,13 @@ impl<'a> BotShellState<'a> {
                                                 dirty = true;
                                             }
                                             KeyCode::Enter => {
-                                                if let Some(outcome) = self.execute_card_action(
-                                                    self.selected_card,
-                                                    self.selected_card_option,
-                                                ) {
+                                                if let Some(outcome) = self
+                                                    .execute_card_action(
+                                                        self.selected_card,
+                                                        self.selected_card_option,
+                                                    )
+                                                    .await
+                                                {
                                                     self.shutdown_background_tasks().await;
                                                     self.host.close();
                                                     return Ok(outcome);
@@ -3415,10 +3432,13 @@ impl<'a> BotShellState<'a> {
                                                 dirty = true;
                                             }
                                             KeyCode::Enter => {
-                                                if let Some(outcome) = self.execute_card_action(
-                                                    self.selected_card,
-                                                    self.selected_card_option,
-                                                ) {
+                                                if let Some(outcome) = self
+                                                    .execute_card_action(
+                                                        self.selected_card,
+                                                        self.selected_card_option,
+                                                    )
+                                                    .await
+                                                {
                                                     self.shutdown_background_tasks().await;
                                                     self.host.close();
                                                     return Ok(outcome);
@@ -3489,7 +3509,7 @@ impl<'a> BotShellState<'a> {
                                                     self.composer.accepted();
                                                     self.composer.apply(Action::Insert(cmd));
                                                 } else if let Some(outcome) =
-                                                    self.handle_submit(&cmd)
+                                                    self.handle_submit(&cmd).await
                                                 {
                                                     self.shutdown_background_tasks().await;
                                                     self.host.close();
@@ -3589,7 +3609,9 @@ impl<'a> BotShellState<'a> {
                                         match action {
                                             Action::Submit => {
                                                 let text = self.composer.draft().to_owned();
-                                                if let Some(outcome) = self.handle_submit(&text) {
+                                                if let Some(outcome) =
+                                                    self.handle_submit(&text).await
+                                                {
                                                     self.shutdown_background_tasks().await;
                                                     self.host.close();
                                                     return Ok(outcome);
