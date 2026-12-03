@@ -22,6 +22,7 @@ pub enum PageError {
     Invalid,
     TooLarge,
     Unavailable,
+    CommitUncertain,
     NotFound,
     Archived,
     OperationConflict,
@@ -34,6 +35,7 @@ impl PageError {
         match self {
             Self::Invalid => "INVALID_INPUT",
             Self::TooLarge => "PAGE_SIZE_LIMIT",
+            Self::CommitUncertain => "STORE_COMMIT_UNCERTAIN",
             Self::Unavailable => "PAGE_STORAGE_UNAVAILABLE",
             Self::NotFound => "NOT_FOUND",
             Self::Archived => "PAGE_ARCHIVED",
@@ -445,7 +447,23 @@ impl<'a> DocumentPages<'a> {
             }
             return Ok((prior.receipt.clone(), false));
         }
-        let pin = pins.items.entry(request.page_id).or_default();
+        // pins.json atomically publishes the state and one pending receipt. Before
+        // replacing that snapshot, archive its receipts. Repeating an interrupted
+        // archival writes identical immutable records, including for old-format files.
+        let archive = root.child("pin-receipts", true)?;
+        let key = hash(request.operation_id.as_bytes());
+        let shard = archive.child(&key[..2], true)?;
+        if let Some(prior) = read_json::<PinOperation>(&shard, &key, METADATA_LIMIT)? {
+            if prior.fingerprint != fingerprint {
+                return Err(PageError::OperationConflict);
+            }
+            return Ok((prior.receipt, false));
+        }
+        let mut pin = pins
+            .items
+            .get(&request.page_id)
+            .cloned()
+            .unwrap_or_default();
         if pin.revision != request.expected_revision {
             return Err(PageError::RevisionConflict(pin.revision));
         }
@@ -453,8 +471,13 @@ impl<'a> DocumentPages<'a> {
         if changed {
             pin.revision = pin.revision.checked_add(1).ok_or(PageError::Unavailable)?;
             pin.pinned = request.pinned;
+            pins.items.insert(request.page_id, pin.clone());
         }
-        let receipt = pin.clone();
+        let receipt = pin;
+        for (operation, prior) in std::mem::take(&mut pins.operations) {
+            let key = hash(operation.as_bytes());
+            write_json(&archive.child(&key[..2], true)?, &key, &prior, &lock)?;
+        }
         pins.operations.insert(
             request.operation_id,
             PinOperation {
@@ -463,12 +486,13 @@ impl<'a> DocumentPages<'a> {
             },
         );
         write_json(&root, "pins.json", &pins, &lock)?;
+        lock.check_owned().map_err(|_| PageError::CommitUncertain)?;
         Ok((receipt, changed))
     }
 }
 
 fn lock(directory: &BoundDirectory) -> Result<DirectoryLock> {
-    let lock = DirectoryLock::acquire(
+    let lock = DirectoryLock::acquire_v2(
         &directory.path().join("mutation"),
         Duration::from_millis(750),
         None,
@@ -633,9 +657,105 @@ fn publish(
     )?;
     let (_, content) = read_snapshot(directory, head, revision)?;
     write_json(directory, "meta.json", head, lock)?;
-    write_raw(directory, "content", content.as_bytes(), lock)?;
-    if revision > RETAIN {
-        revisions.remove_file(&format!("{}.json", revision - RETAIN))?;
+    // HEAD and its verified revision already committed. A later get repairs the projection.
+    if let Err(error) = write_raw(directory, "content", content.as_bytes(), lock) {
+        eprintln!("{} store=pages phase=content_projection", error.code());
+    }
+    lock.check_owned().map_err(|_| PageError::CommitUncertain)?;
+    if revision > RETAIN
+        && let Err(error) = revisions.remove_file(&format!("{}.json", revision - RETAIN))
+    {
+        eprintln!("{error:?} store=pages phase=revision_prune");
     }
     Ok(receipt(head, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pin(n: u64) -> PinPage {
+        PinPage {
+            operation_id: format!("operation-{n}"),
+            page_id: "document".into(),
+            expected_revision: n,
+            group_chat_id: None,
+            pinned: n.is_multiple_of(2),
+        }
+    }
+
+    #[test]
+    fn archived_pin_receipts_survive_migration_replay_and_thousands_of_mutations() {
+        let home = tempfile::tempdir().unwrap();
+        let pages = DocumentPages::new(home.path());
+        let root = pages.root(true).unwrap();
+        let mut legacy = pin(0);
+        legacy.operation_id = "old".into();
+        let published = json!({"items":{"document":{"revision":1,"pinned":true}},"operations":{
+            "old":{"fingerprint":fingerprint(&legacy).unwrap(),"receipt":{"revision":1,"pinned":true}}}});
+        std::fs::write(root.path().join("pins.json"), published.to_string()).unwrap();
+        for n in 1..2501 {
+            let request = PinPage {
+                operation_id: format!("pin-{n}-{}", "x".repeat(140)),
+                ..pin(n)
+            };
+            let (receipt, changed) = pages.pin(request).unwrap();
+            assert!(changed);
+            assert_eq!(receipt.revision, n + 1);
+        }
+        let (old, changed) = pages.pin(legacy).unwrap();
+        assert!(!changed);
+        assert_eq!(old.revision, 1);
+        assert!(matches!(
+            pages.pin(PinPage {
+                operation_id: "old".into(),
+                pinned: false,
+                ..pin(0)
+            }),
+            Err(PageError::OperationConflict)
+        ));
+        assert_eq!(pages.pins().unwrap()["document"].revision, 2501);
+        assert!(
+            std::fs::metadata(root.path().join("pins.json"))
+                .unwrap()
+                .len()
+                < 1024
+        );
+    }
+
+    #[test]
+    fn published_head_survives_a_failed_content_projection_and_replays_its_revision() {
+        let home = tempfile::tempdir().unwrap();
+        let pages = DocumentPages::new(home.path());
+        let request =
+            json!({"operationId":"create","title":"one","format":"markdown","content":"one"});
+        let id = pages
+            .create(
+                serde_json::from_value(request).unwrap(),
+                "bot".into(),
+                "t".into(),
+            )
+            .unwrap()
+            .record
+            .id;
+        let dir = pages.open(&id).unwrap();
+        let projection = dir.path().join("content");
+        std::fs::remove_file(&projection).unwrap();
+        std::fs::create_dir(&projection).unwrap();
+        let update = json!({"operationId":"edit","pageId":id,"expectedRevision":1,"patch":{"content":"two"}});
+        let committed = pages
+            .update(serde_json::from_value(update.clone()).unwrap(), "t2".into())
+            .unwrap();
+        assert!(committed.changed);
+        assert_eq!(committed.record.revision, 2);
+        let replay = pages
+            .update(serde_json::from_value(update).unwrap(), "t3".into())
+            .unwrap();
+        assert!(!replay.changed);
+        assert_eq!(replay.record, committed.record);
+        std::fs::remove_dir(&projection).unwrap();
+        assert_eq!(pages.get(&id, None).unwrap().2, "two");
+        assert_eq!(std::fs::read_to_string(projection).unwrap(), "two");
+    }
 }

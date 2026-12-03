@@ -127,10 +127,15 @@ const legacyDaemonFixture = String.raw`
             { method: 'core.test.notification', params: { ready: true } },
             { id: 'fixture-host-ping', method: 'host.ping', params: {} },
           ];
+          if (options.cancelReverse) frames.push({ method: '$/cancelRequest', params: { id: 'fixture-host-ping' } });
           socket.write(frames.map(frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n').join(''));
         } else {
           reply({ result });
         }
+      } else if (id === 'fixture-host-ping' && options.cancelReverse) {
+        writeFileSync('late-reply', 'received');
+      } else if (method === 'core.ping' && options.cancelReverse) {
+        reply({ result: { ok: true } });
       } else if (method === 'core.shutdown') {
         if (options.hangShutdown) return;
         if (options.refuseShutdown) {
@@ -176,6 +181,7 @@ async function startLegacyFixture(t, { dir: home, cleanup }, {
   hangShutdown = false,
   refuseShutdown = false,
   startupFrames = false,
+  cancelReverse = false,
   forceNativeName = false,
 } = {}) {
   let child;
@@ -215,6 +221,7 @@ async function startLegacyFixture(t, { dir: home, cleanup }, {
         hangShutdown,
         refuseShutdown,
         startupFrames,
+        cancelReverse,
       }),
     },
   });
@@ -312,6 +319,34 @@ test('daemon upgrade replays frames received in the same read as the verified in
       ['core.test.notification', { ready: true }],
       ['host.ping', {}],
     ]);
+  } finally {
+    await client.dispose({ shutdownDaemon: true });
+  }
+});
+
+test('reverse cancellation aborts the active handler and suppresses its late result', { timeout: 10_000 }, async (t) => {
+  const home = makeTempDataHome();
+  await startLegacyFixture(t, home, {
+    descriptorVersion: releaseVersion, startupFrames: true, cancelReverse: true, shutdownRpc: true,
+  });
+  let signal;
+  const finished = Promise.withResolvers();
+  const client = upgradeClient(home.dir, {
+    hostHandlers: {
+      'host.ping': async (_params, context) => {
+        signal = context.signal;
+        await once(signal, 'abort');
+        finished.resolve();
+        return 'late';
+      },
+    },
+  });
+  try {
+    await client.start();
+    await finished.promise;
+    assert.equal(signal.aborted, true);
+    await client.ping(); // The fixture has consumed all preceding response frames.
+    assert.equal(existsSync(path.join(home.dir, 'late-reply')), false);
   } finally {
     await client.dispose({ shutdownDaemon: true });
   }
@@ -643,6 +678,8 @@ test('connects to real peer core --stdio, registers external capabilities, and l
       'classic.conversations',
       'classic.usage',
       'classic.skills',
+      'routine',
+      'group.chat',
       'classic.mcp',
       'classic.llm',
       'project.memory',

@@ -18,6 +18,7 @@ mod erasure;
 pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
 pub use erasure::MatterErasureReceipt;
 
+const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";
 const SCHEMA_VERSION: i64 = 2;
 pub const MATTER_DATABASE: &str = "project-runtime/matters.sqlite";
 
@@ -49,6 +50,28 @@ pub type MatterStoreResult<T> = Result<T, MatterStoreError>;
 
 pub struct MatterStore {
     path: PathBuf,
+    read_request: Option<ReadRequest>,
+}
+
+type DatabaseIdentity = (u64, u64);
+struct ReadRequest {
+    identity: Option<DatabaseIdentity>,
+    connection: Option<std::sync::Mutex<Connection>>,
+}
+
+fn database_identity(path: &Path) -> MatterStoreResult<Option<DatabaseIdentity>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            #[cfg(windows)]
+            let key = crate::platform::physical_file_key(path)
+                .map_err(|_| MatterStoreError::Unavailable)?;
+            #[cfg(not(windows))]
+            let key = crate::platform::metadata_dev_ino(&meta);
+            Ok(Some(key))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(MatterStoreError::Unavailable),
+    }
 }
 
 #[derive(Debug)]
@@ -90,7 +113,48 @@ impl MatterStore {
     pub fn new(data_home: &Path) -> Self {
         Self {
             path: data_home.join(MATTER_DATABASE),
+            read_request: None,
         }
+    }
+
+    /// Opt in on a service owned by one page-list request. No read transaction
+    /// remains active between scopes. Missing databases retain lazy discovery.
+    pub fn begin_read_request(&mut self) -> MatterStoreResult<()> {
+        let before = database_identity(&self.path)?;
+        let db = self.connect(false)?;
+        if database_identity(&self.path)? != before {
+            return Err(MatterStoreError::Unavailable);
+        }
+        self.read_request = Some(ReadRequest {
+            identity: before,
+            connection: db.map(std::sync::Mutex::new),
+        });
+        Ok(())
+    }
+
+    fn admitted_path(&self) -> MatterStoreResult<PathBuf> {
+        let parent = self.path.parent().ok_or(MatterStoreError::Unavailable)?;
+        if !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir())
+            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_file())
+        {
+            return Err(MatterStoreError::Unavailable);
+        }
+        let parent = parent
+            .canonicalize()
+            .map_err(|_| MatterStoreError::Unavailable)?;
+        let path = parent.join("matters.sqlite");
+        for suffix in [
+            "matters.sqlite-wal",
+            "matters.sqlite-shm",
+            "matters.sqlite-journal",
+        ] {
+            match fs::symlink_metadata(parent.join(suffix)) {
+                Ok(meta) if meta.file_type().is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(MatterStoreError::Unavailable),
+            }
+        }
+        Ok(path)
     }
 
     fn connect(&self, write: bool) -> MatterStoreResult<Option<Connection>> {
@@ -117,27 +181,7 @@ impl MatterStore {
                     .map_err(|_| MatterStoreError::Unavailable)?;
             }
         }
-        let parent = self.path.parent().ok_or(MatterStoreError::Unavailable)?;
-        if !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir())
-            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_file())
-        {
-            return Err(MatterStoreError::Unavailable);
-        }
-        let parent = parent
-            .canonicalize()
-            .map_err(|_| MatterStoreError::Unavailable)?;
-        let path = parent.join("matters.sqlite");
-        for suffix in [
-            "matters.sqlite-wal",
-            "matters.sqlite-shm",
-            "matters.sqlite-journal",
-        ] {
-            match fs::symlink_metadata(parent.join(suffix)) {
-                Ok(meta) if meta.file_type().is_file() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(MatterStoreError::Unavailable),
-            }
-        }
+        let path = self.admitted_path()?;
         let mode = if write {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         } else {
@@ -162,10 +206,13 @@ impl MatterStore {
                 }
                 if current < 2 {
                     tx.execute_batch(include_str!("matter/dossier.sql"))?;
-                    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 }
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
+            // This auxiliary index needs no new reader/writer floor. Existing
+            // v1/v2 data acquire it on writable open; read-only opens never migrate.
+            db.execute_batch(MATTER_CLOCK_INDEX)?;
         } else if version == 0 {
             return Ok(None);
         }
@@ -178,9 +225,39 @@ impl MatterStore {
         scope: &str,
         query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T, E>,
     ) -> Result<T, E> {
-        let Some(mut conn) = self.connect(false)? else {
-            return query(None);
-        };
+        if let Some(request) = &self.read_request {
+            let check_file = || {
+                if database_identity(&self.path)? != request.identity {
+                    return Err(MatterStoreError::Unavailable);
+                }
+                if request.identity.is_some() {
+                    self.admitted_path()?;
+                }
+                Ok(())
+            };
+            check_file()?;
+            let value = if let Some(connection) = &request.connection {
+                let mut conn = connection
+                    .try_lock()
+                    .map_err(|_| MatterStoreError::Unavailable)?;
+                Self::read_scope(&mut conn, scope, query)?
+            } else {
+                query(None)?
+            };
+            check_file()?;
+            return Ok(value);
+        }
+        match self.connect(false)? {
+            Some(mut conn) => Self::read_scope(&mut conn, scope, query),
+            None => query(None),
+        }
+    }
+
+    fn read_scope<T, E: From<MatterStoreError>>(
+        conn: &mut Connection,
+        scope: &str,
+        query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let tx = conn.transaction().map_err(MatterStoreError::from)?;
         let version = check_version(&tx)?;
         erasure::check_pending(&tx)?;
@@ -300,6 +377,32 @@ pub enum MatterGroup {
     Active,
     Delivered,
     Cancelled,
+}
+
+impl MatterGroup {
+    fn list_sql(self, with_cursor: bool) -> String {
+        let (filter, clock) = match self {
+            MatterGroup::NeedsYou => (
+                "needs_you=1 AND status NOT IN ('delivered','cancelled')",
+                "last_effective_change_at",
+            ),
+            MatterGroup::Active => (
+                "needs_you=0 AND status NOT IN ('delivered','cancelled')",
+                "last_effective_change_at",
+            ),
+            MatterGroup::Delivered => ("status='delivered'", "delivered_at"),
+            MatterGroup::Cancelled => ("status='cancelled'", "last_effective_change_at"),
+        };
+        let cursor_filter = if with_cursor {
+            format!(" AND ({clock},number) < (?3,?4)")
+        } else {
+            String::new()
+        };
+        format!(
+            "SELECT document FROM matters WHERE scope=?1 AND {filter}{cursor_filter}
+            ORDER BY {clock} DESC,number DESC LIMIT ?2"
+        )
+    }
 }
 
 #[derive(Default)]
@@ -450,29 +553,15 @@ impl MatterRead<'_> {
         before: Option<(&str, u64)>,
         limit: u32,
     ) -> MatterStoreResult<Vec<Value>> {
-        let (filter, clock) = match group {
-            MatterGroup::NeedsYou => (
-                "needs_you=1 AND status NOT IN ('delivered','cancelled')",
-                "last_effective_change_at",
-            ),
-            MatterGroup::Active => (
-                "needs_you=0 AND status NOT IN ('delivered','cancelled')",
-                "last_effective_change_at",
-            ),
-            MatterGroup::Delivered => ("status='delivered'", "delivered_at"),
-            MatterGroup::Cancelled => ("status='cancelled'", "last_effective_change_at"),
-        };
-        let (at, number) = before.unzip();
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT document FROM matters WHERE scope=?1 AND {filter}
-             AND (?2 IS NULL OR ({clock},number) < (?2,?3))
-             ORDER BY {clock} DESC,number DESC LIMIT ?4"
-        ))?;
-        documents(
-            stmt.query_map(params![self.scope, at, number, limit.min(101)], |r| {
-                r.get(0)
-            })?,
-        )
+        let sql = group.list_sql(before.is_some());
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let limit = limit.min(101);
+        match before {
+            Some((at, number)) => {
+                documents(stmt.query_map(params![self.scope, limit, at, number], |r| r.get(0))?)
+            }
+            None => documents(stmt.query_map(params![self.scope, limit], |r| r.get(0))?),
+        }
     }
 
     pub fn waiting_for(&self, kind: &str, reference: &str) -> MatterStoreResult<Vec<Value>> {
@@ -674,8 +763,11 @@ impl MatterRead<'_> {
 
     pub fn outbox(&self, limit: u32) -> MatterStoreResult<Vec<OutboxIntent>> {
         let mut stmt = self.db.prepare(
-            "SELECT o.id,o.matter_id,o.activity_id,o.kind,o.state,o.payload_json FROM matter_outbox o
-             JOIN matters m USING (matter_id) WHERE m.scope=?1 AND o.state<>'settled' ORDER BY o.state='unknown', o.id LIMIT ?2",
+            "SELECT id,matter_id,activity_id,kind,state,payload_json FROM (
+                SELECT o.*, row_number() OVER (PARTITION BY o.kind ORDER BY o.state='unknown',o.id) AS position
+                FROM matter_outbox o JOIN matters m USING (matter_id)
+                WHERE m.scope=?1 AND o.state<>'settled'
+             ) ORDER BY state='unknown', position, id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![self.scope, limit.min(100)], |r| {
             Ok((
@@ -981,6 +1073,132 @@ mod tests {
         store.mutate("scope", operation, &json!({"id":id}), |tx| {
             tx.create(id, document(id))
         })
+    }
+
+    #[test]
+    fn all_prior_versions_upgrade_and_paginate_scoped_tied_clocks_without_sorting() {
+        for version in 0..=2 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = MatterStore::new(dir.path());
+            fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+            let old = Connection::open(&store.path).unwrap();
+            if version > 0 {
+                old.execute_batch(include_str!("matter/schema.sql"))
+                    .unwrap();
+                old.execute_batch("DROP INDEX matter_active_clock").unwrap();
+                if version == 2 {
+                    old.execute_batch(include_str!("matter/dossier.sql"))
+                        .unwrap();
+                }
+                old.pragma_update(None, "user_version", version).unwrap();
+            }
+            drop(old);
+            let conn = store.connect(true).unwrap().unwrap();
+            let at = "2026-12-01T00:00:00Z";
+            for (scope, id, status, needs) in [
+                ("s", "a", "pending", false),
+                ("s", "b", "pending", false),
+                ("s", "c", "pending", true),
+                ("s", "d", "delivered", false),
+                ("s", "e", "cancelled", false),
+                ("s", "gone", "pending", true),
+                ("s", "moved", "pending", false),
+                ("other", "foreign", "pending", false),
+            ] {
+                let mut doc = document(id);
+                doc["needsYou"] = needs.into();
+                doc["status"] = status.into();
+                if status == "delivered" {
+                    doc["delivery"] = json!({"deliveredAt":at});
+                }
+                store.write(scope, |tx| tx.create(id, doc)).unwrap();
+            }
+            conn.execute("DELETE FROM matters WHERE matter_id='gone'", [])
+                .unwrap();
+            conn.execute("UPDATE matters SET document=json_set(document,'$.status','cancelled') WHERE matter_id='moved'",[]).unwrap();
+            for (group, expected) in [
+                (MatterGroup::Active, vec!["b", "a"]),
+                (MatterGroup::NeedsYou, vec!["c"]),
+                (MatterGroup::Delivered, vec!["d"]),
+                (MatterGroup::Cancelled, vec!["moved", "e"]),
+            ] {
+                store
+                    .read("s", |read| -> MatterStoreResult<()> {
+                        let read = read.unwrap();
+                        let mut cursor = None;
+                        let mut ids = Vec::new();
+                        loop {
+                            let rows = read.list(group, cursor, 1)?;
+                            let Some(doc) = rows.first() else {
+                                break;
+                            };
+                            ids.push(doc["matterId"].as_str().unwrap().to_owned());
+                            cursor = Some((at, doc["number"].as_u64().unwrap()));
+                        }
+                        assert_eq!(ids, expected);
+                        Ok(())
+                    })
+                    .unwrap();
+                for cursor in [false, true] {
+                    let mut stmt = conn
+                        .prepare(&format!("EXPLAIN QUERY PLAN {}", group.list_sql(cursor)))
+                        .unwrap();
+                    let mut rows = if cursor {
+                        stmt.query(params!["s", 1, at, 99]).unwrap()
+                    } else {
+                        stmt.query(params!["s", 1]).unwrap()
+                    };
+                    let mut plan = String::new();
+                    while let Some(row) = rows.next().unwrap() {
+                        plan += &row.get::<_, String>(3).unwrap();
+                    }
+                    assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
+                    if matches!(group, MatterGroup::Active | MatterGroup::NeedsYou) {
+                        assert!(plan.contains("matter_active_clock"), "{plan}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn request_read_connections_see_scope_revocation_and_reject_replaced_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MatterStore::new(dir.path());
+        create(&store, "mine", "create").unwrap();
+        store.begin_read_request().unwrap();
+        let get = |scope: &str| {
+            store.read(scope, |read| {
+                read.unwrap().list(MatterGroup::Active, None, 10)
+            })
+        };
+        assert!(get("other").unwrap().is_empty());
+        assert_eq!(get("scope").unwrap().len(), 1);
+        let writer = store.connect(true).unwrap().unwrap();
+        writer
+            .execute(
+                "INSERT INTO matter_memory_erasures VALUES(x'11','pending',0)",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            get("scope"),
+            Err(MatterStoreError::ErasurePending)
+        ));
+        // No transaction spans requests for two scopes.
+        assert_eq!(
+            writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        #[cfg(unix)]
+        {
+            fs::rename(&store.path, store.path.with_extension("old")).unwrap();
+            fs::File::create(&store.path).unwrap();
+            assert!(matches!(get("scope"), Err(MatterStoreError::Unavailable)));
+        }
     }
 
     #[test]

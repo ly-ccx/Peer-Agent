@@ -139,6 +139,54 @@ pub(crate) fn locks(
     }
     Ok(held)
 }
+// Other users of locks(), including whole-body rewrites and the usage ledger,
+// rely on the legacy crash fence. Opt in only for recoverable publications.
+struct ConversationLocks(Vec<DirectoryLock>);
+
+impl ConversationLocks {
+    fn check(&self) -> Result<(), StoreError> {
+        self.0.iter().try_for_each(DirectoryLock::check_owned)
+    }
+
+    fn publish_index(
+        &self,
+        path: &Path,
+        rows: &[Value],
+        version: &Option<files::FileIdentity>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), StoreError> {
+        use std::io::Write;
+        let mut temp = log::replacement(path)?;
+        for row in rows {
+            log::check_cancel(cancel)?;
+            temp.write_all(&log::encode_record(row)?)
+                .map_err(|_| StoreError::ReadFailed)?;
+        }
+        log::publish_replacement(path, temp, version, cancel, || self.check())?;
+        self.check().map_err(|_| StoreError::CommitUncertain)
+    }
+}
+
+fn recoverable_locks(
+    directory: &Path,
+    id: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ConversationLocks, StoreError> {
+    let mut held = vec![DirectoryLock::acquire_v2(
+        &directory.join("index.jsonl"),
+        Duration::from_secs(2),
+        cancel,
+    )?];
+    if let Some(id) = id {
+        held.push(DirectoryLock::acquire_v2(
+            &directory.join(format!("{id}.jsonl")),
+            Duration::from_millis(100),
+            cancel,
+        )?);
+    }
+    Ok(ConversationLocks(held))
+}
+
 pub(super) fn revision(meta: &Value) -> Result<u64, StoreError> {
     meta["contentRevision"]
         .as_u64()
@@ -191,8 +239,9 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, None, cancel)?;
+        let held = recoverable_locks(&directory, None, cancel)?;
         let file = directory.join("index.jsonl");
+        let version = files::identity(&file)?;
         let mut index = log::read_records(&file, cancel)?;
         let mut meta = json!({"id":uuid::Uuid::new_v4().to_string(),"title":input.title,"workspacePath":input.workspace_path,"mode":input.mode,"fastMode":false,"preferredExecutionIsolation":"none","effort":"default","modelProviderId":null,"status":"active","archivedAt":null,"lastReadAt":input.created_at,"pinnedAt":null,"pinnedOrder":null,"messageCount":0,"contentRevision":0,"contextSnapshot":null,"createdAt":input.created_at,"updatedAt":input.created_at});
         if let Some(model) = model {
@@ -200,7 +249,7 @@ impl ConversationStore {
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace_records(&file, &index, cancel)?;
+        held.publish_index(&file, &index, &version, cancel)?;
         Ok(meta)
     }
     /// Create a canonical project conversation in the shared index.
@@ -236,8 +285,9 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, None, cancel)?;
+        let held = recoverable_locks(&directory, None, cancel)?;
         let file = directory.join("index.jsonl");
+        let version = files::identity(&file)?;
         let mut index = log::read_records(&file, cancel)?;
         let id = input
             .id
@@ -276,7 +326,7 @@ impl ConversationStore {
         }
         preview(&mut meta, &[]);
         index.push(meta.clone());
-        log::replace_records(&file, &index, cancel)?;
+        held.publish_index(&file, &index, &version, cancel)?;
         Ok(meta)
     }
     /// Validate a project message before accepting it into a durable input queue.
@@ -385,7 +435,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), None)?;
+        let held = recoverable_locks(&directory, Some(id), None)?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
         let mut index = log::read_records(&file, None)?;
@@ -412,7 +462,7 @@ impl ConversationStore {
         if files::identity(&file)? != version {
             return Err(StoreError::VersionChanged);
         }
-        log::replace_records(&file, &index, None)
+        held.publish_index(&file, &index, &version, None)
     }
 
     fn mutate_ordinary_metadata(
@@ -426,7 +476,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), None)?;
+        let held = recoverable_locks(&directory, Some(id), None)?;
         let file = directory.join("index.jsonl");
         let version = files::identity(&file)?;
         let mut index = log::read_records(&file, None)?;
@@ -451,7 +501,7 @@ impl ConversationStore {
         if files::identity(&file)? != version {
             return Err(StoreError::VersionChanged);
         }
-        log::replace_records(&file, &index, None)
+        held.publish_index(&file, &index, &version, None)
     }
 
     /// Change the runtime mode (`chat` / `plan` / `goal`) of an idle ordinary conversation.
@@ -545,7 +595,7 @@ impl ConversationStore {
         let candidate =
             serde_json::from_slice::<Value>(&encoded).map_err(|_| StoreError::InvalidInput)?;
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), cancel)?;
+        let held = recoverable_locks(&directory, Some(id), cancel)?;
         let records = ConversationRecords::open(&directory, id, cancel)?;
         if classic {
             crate::conversation_crud::check_execution_available(&records.row.metadata, id)?;
@@ -616,6 +666,7 @@ impl ConversationStore {
                 next_revision(repaired)?;
             }
             let (metadata, encoded_meta) = publish_reconciled_index(
+                &held,
                 &records,
                 count,
                 repaired,
@@ -662,6 +713,7 @@ impl ConversationStore {
         );
         let (index, encoded_meta) = records.prepare_index(&metadata, cancel)?;
         records.check()?;
+        held.check()?;
         log::append_checked(
             &records.body,
             &encoded,
@@ -672,12 +724,14 @@ impl ConversationStore {
         // From this point an error does not imply the body was rolled back.
         after_body().map_err(|_| StoreError::CommitUncertain)?;
         log::publish_replacement(&records.index, index, &records.row.version, None, || {
+            held.check()?;
             if files::identity(&records.stream)? != records.stream_version {
                 return Err(StoreError::VersionChanged);
             }
             Ok(())
         })
         .map_err(|_| StoreError::CommitUncertain)?;
+        held.check().map_err(|_| StoreError::CommitUncertain)?;
         recent.push(candidate, encoded.len());
         Ok((
             MessageCommit {
@@ -702,7 +756,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         let directory = self.write_directory()?;
-        let _held = locks(&directory, Some(id), cancel)?;
+        let held = recoverable_locks(&directory, Some(id), cancel)?;
         if files::identity(&directory.join(format!("{id}.stream.json")))?.is_some() {
             return Err(StoreError::StreamStateInvalid);
         }
@@ -723,7 +777,7 @@ impl ConversationStore {
         }
         let next = next_revision(records.revision)?;
         let (_, encoded) =
-            publish_reconciled_index(&records, count, next, at, latest_preview, cancel)?;
+            publish_reconciled_index(&held, &records, count, next, at, latest_preview, cancel)?;
         records.published_snapshot(next, Some(&encoded), None, recent.into_rows())
     }
     #[cfg(feature = "test-fixtures")]
@@ -753,6 +807,7 @@ impl ConversationStore {
 }
 
 fn publish_reconciled_index(
+    held: &ConversationLocks,
     records: &ConversationRecords<'_>,
     count: u64,
     revision: u64,
@@ -772,7 +827,9 @@ fn publish_reconciled_index(
         cancel,
     )?;
     log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
+        held.check()?;
         records.check()
     })?;
+    held.check().map_err(|_| StoreError::CommitUncertain)?;
     Ok((metadata, encoded))
 }

@@ -88,7 +88,7 @@ impl<'a> PageService<'a> {
         }
     }
 
-    fn admitted_owners(&self) -> Result<HashSet<String>> {
+    fn admitted_owners(&self, requested: Option<&str>) -> Result<HashSet<String>> {
         let profiles = BotProfileStore::new(self.home);
         let projects = ProjectRegistry::new(self.home)
             .list()
@@ -97,6 +97,7 @@ impl<'a> PageService<'a> {
             .into_iter()
             .filter_map(|entry| {
                 (self.actor.is_none_or(|actor| actor == entry.workspace_id)
+                    && requested.is_none_or(|id| id == entry.workspace_id)
                     && profiles
                         .read(&entry.workspace_id)
                         .is_some_and(|profile| profile.is_active()))
@@ -201,8 +202,9 @@ impl<'a> PageService<'a> {
                         matter_id: matter_id.clone(),
                     })?;
                 }
-                let commit = self.documents.create(request, owner, now_iso())?;
-                self.render(commit, PageUpdateReason::Created)
+                self.commit_document(PageUpdateReason::Created, || {
+                    self.documents.create(request, owner, now_iso())
+                })
             }
             "update" => {
                 let request: UpdatePage = parse(params)?;
@@ -213,15 +215,15 @@ impl<'a> PageService<'a> {
                 } else {
                     PageUpdateReason::Updated
                 };
-                let commit = self.documents.update(request, now_iso())?;
-                self.render(commit, reason)
+                self.commit_document(reason, || self.documents.update(request, now_iso()))
             }
             "archive" if self.actor.is_none() => {
                 let request: ArchivePage = parse(params)?;
                 self.reject_matter_write(&request.page_id)?;
                 self.document(&request.page_id)?;
-                let commit = self.documents.archive(request, now_iso())?;
-                self.render(commit, PageUpdateReason::Archived)
+                self.commit_document(PageUpdateReason::Archived, || {
+                    self.documents.archive(request, now_iso())
+                })
             }
             "pin" if self.actor.is_none() => {
                 let request: PinPage = parse(params)?;
@@ -246,16 +248,24 @@ impl<'a> PageService<'a> {
         }
     }
 
-    fn render(
+    fn commit_document(
         &self,
-        commit: PageCommit,
         reason: PageUpdateReason,
+        publish: impl FnOnce() -> std::result::Result<PageCommit, PageError>,
     ) -> Result<(Value, Option<PageUpdated>)> {
+        // A failing personal overlay must not interrupt notification after a HEAD commit.
+        let pins = self
+            .actor
+            .is_none()
+            .then(|| self.documents.pins())
+            .transpose()?;
+        let commit = publish()?;
         let mut record = commit.record;
-        if self.actor.is_none() {
-            Self::apply_pin(&mut record, &self.documents.pins()?);
+        if let Some(pins) = &pins {
+            Self::apply_pin(&mut record, pins);
         }
-        let event = commit.changed.then(|| PageUpdated {
+        // An operation replay may be the first notification a subscriber receives.
+        let event = Some(PageUpdated {
             page_id: record.id.clone(),
             revision: record.revision,
             reason,
@@ -299,10 +309,7 @@ impl<'a> PageService<'a> {
     }
 
     fn list(&self, params: ListPages) -> Result<Value> {
-        let mut owners = self.admitted_owners()?;
-        if let Some(filter) = &params.bot_id {
-            owners.retain(|bot| bot == filter);
-        }
+        let mut owners = self.admitted_owners(params.bot_id.as_deref())?;
         if params
             .query
             .as_ref()
@@ -366,7 +373,12 @@ impl<'a> PageService<'a> {
                 }));
             }
             if params.kind != Some(PageKind::Document) {
-                let service = MatterService::new(self.home);
+                let mut service = MatterService::new(self.home);
+                if owners.len() > 1 {
+                    service
+                        .begin_page_read()
+                        .map_err(|_| PageRejection::Domain("MATTER_UNAVAILABLE"))?;
+                }
                 for owner in &owners {
                     let records = service
                         .page_dossiers(owner, None)
@@ -423,4 +435,68 @@ fn matter_ref(id: &str) -> Option<MatterRef> {
         workspace_id: workspace_id.to_owned(),
         matter_id: matter_id.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_filter_respects_actor_active_profiles_and_resends_the_original_revision() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = ProjectRegistry::new(home.path());
+        let profiles = BotProfileStore::new(home.path());
+        let mut ids = Vec::new();
+        let work = tempfile::tempdir().unwrap();
+        for name in ["one", "two", "broken", "archived"] {
+            let path = work.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let id = reg
+                .register(path.to_str().unwrap(), None)
+                .unwrap()
+                .workspace_id;
+            profiles
+                .create(&crate::profile::CreateBotProfile {
+                    workspace_id: &id,
+                    display_name: name,
+                    managed: false,
+                    agent_conversation_id: name,
+                    avatar_salt: name,
+                })
+                .unwrap();
+            ids.push(id);
+        }
+        profiles.archive(&ids[3]).unwrap();
+        std::fs::write(profiles.profile_file(&ids[2]), b"{").unwrap();
+        let service = PageService::new(home.path(), None);
+        for (id, matched) in [
+            (&ids[0], true),
+            (&ids[1], true),
+            (&ids[2], false),
+            (&ids[3], false),
+        ] {
+            assert_eq!(
+                service.admitted_owners(Some(id)).unwrap().contains(id),
+                matched
+            );
+        }
+        assert_eq!(service.admitted_owners(None).unwrap().len(), 2);
+        assert!(service.admitted_owners(Some("absent")).unwrap().is_empty());
+        assert!(
+            PageService::new(home.path(), Some(&ids[0]))
+                .admitted_owners(Some(&ids[1]))
+                .unwrap()
+                .is_empty()
+        );
+        let create = json!({"operationId":"create","ownerBotId":ids[0],"title":"Page","format":"markdown","content":"one"});
+        let (first, notice) = service.request("create", create.clone()).unwrap();
+        let id = first["record"]["id"].as_str().unwrap();
+        let update = json!({"operationId":"change","pageId":id,"expectedRevision":1,"patch":{"content":"two"}});
+        let (_, new_notice) = service.request("update", update.clone()).unwrap();
+        let (_, replay) = service.request("update", update).unwrap();
+        assert_eq!(json!(new_notice.unwrap()), json!(replay.unwrap()));
+        let (_, old_notice) = service.request("create", create).unwrap();
+        assert_eq!(json!(old_notice.unwrap()), json!(notice.unwrap()));
+        assert_eq!(service.documents.record(id).unwrap().revision, 2);
+    }
 }

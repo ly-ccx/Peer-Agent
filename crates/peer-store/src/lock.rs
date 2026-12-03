@@ -1,3 +1,4 @@
+mod v2;
 use crate::{StoreError, files, platform};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,6 +26,8 @@ struct Owner {
     host: String,
     created_at_ms: u64,
     nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_start: Option<String>,
 }
 
 impl Owner {
@@ -39,6 +42,7 @@ impl Owner {
             created_at_ms: u64::try_from(elapsed.as_millis())
                 .map_err(|_| StoreError::ReadFailed)?,
             nonce: Uuid::new_v4().to_string(),
+            process_start: None,
         };
         if owner.valid() {
             Ok(owner)
@@ -48,7 +52,7 @@ impl Owner {
     }
 
     fn valid(&self) -> bool {
-        self.version == 1
+        (self.version == 1 && self.process_start.is_none() || self.version == 2)
             && self.pid > 0
             && !self.host.is_empty()
             && self.host.len() <= 255
@@ -356,6 +360,7 @@ enum LockIdentity {
     Recoverable {
         directory: DirectoryIdentity,
         nonce: String,
+        atomic_release: bool,
     },
 }
 
@@ -383,7 +388,9 @@ impl DirectoryLock {
                     path_has_identity(&self.path, id)
                 }
             }
-            LockIdentity::Recoverable { directory, nonce } => {
+            LockIdentity::Recoverable {
+                directory, nonce, ..
+            } => {
                 path_has_identity(&self.path, directory)
                     && Owner::read(&self.path).is_some_and(|owner| owner.nonce == *nonce)
                     && path_has_identity(&self.path, directory)
@@ -444,6 +451,7 @@ impl DirectoryLock {
                         LockIdentity::Recoverable {
                             directory,
                             nonce: owner.nonce,
+                            atomic_release: false,
                         }
                     } else {
                         #[cfg(unix)]
@@ -477,6 +485,7 @@ impl DirectoryLock {
                         && let Some((owner, _)) = &recoverable
                         && let Ok(id) = directory_identity(&path)
                         && let Some(observed) = Owner::read(&path)
+                        && observed.version == 1
                         && observed.host == owner.host
                         && observed.pid != owner.pid
                         && pid_is_dead(observed.pid)
@@ -520,7 +529,15 @@ impl DirectoryLock {
         let checked = self.check_owned();
         self.owned = false;
         checked?;
-        if let LockIdentity::Recoverable { directory, nonce } = &self.identity {
+        if let LockIdentity::Recoverable {
+            directory,
+            nonce,
+            atomic_release,
+        } = &self.identity
+        {
+            if *atomic_release {
+                return v2::retire(&self.path, directory, nonce);
+            }
             return remove_owned_lock(&self.path, directory, Some(nonce));
         }
         fs::remove_dir(&self.path).map_err(|_| StoreError::LockOwnershipChanged)

@@ -154,12 +154,9 @@ impl ClassicStreamRegistry {
             entry.accumulated_text.push_str(delta);
             if let Some(last) = entry.segments.last_mut()
                 && last["type"] == "text"
-                && let Some(prev) = last["content"].as_str()
+                && let Some(Value::String(content)) = last.get_mut("content")
             {
-                let mut combined = String::with_capacity(prev.len() + delta.len());
-                combined.push_str(prev);
-                combined.push_str(delta);
-                last["content"] = json!(combined);
+                content.push_str(delta);
                 return;
             }
             entry
@@ -180,12 +177,9 @@ impl ClassicStreamRegistry {
             if let Some(last) = entry.segments.last_mut()
                 && last["type"] == "thinking"
                 && last["kind"].as_str().unwrap_or("") == kind
-                && let Some(prev) = last["content"].as_str()
+                && let Some(Value::String(content)) = last.get_mut("content")
             {
-                let mut combined = String::with_capacity(prev.len() + delta.len());
-                combined.push_str(prev);
-                combined.push_str(delta);
-                last["content"] = json!(combined);
+                content.push_str(delta);
                 return;
             }
             entry
@@ -480,5 +474,56 @@ impl ClassicStreamRegistry {
             "conversationIds": conversation_ids,
             "streams": streams,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reattach_observes_complete_unicode_segments_across_tool_and_thinking_boundaries() {
+        let streams = ClassicStreamRegistry::new();
+        let token = CancellationToken::new();
+        streams
+            .register_stream("s", "c", "m", token.clone())
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..128 {
+                    let snapshot = streams.reattach(Some("s"), None);
+                    let text = snapshot["segments"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|seg| seg["type"] == "text")
+                        .map(|seg| seg["content"].as_str().unwrap())
+                        .collect::<String>();
+                    assert_eq!(text, snapshot["accumulatedText"]);
+                }
+            });
+            for _ in 0..128 {
+                streams.append_text_delta("s", "海🌊");
+            }
+        });
+        streams.append_thinking_delta("s", "一", "analysis");
+        streams.append_thinking_delta("s", "二", "analysis");
+        streams.append_thinking_delta("s", "三", "summary");
+        streams.record_tool_prepared("s", "call", "tool", "Tool", &json!({}));
+        streams.append_text_delta("s", "尾");
+        assert!(streams.abort_stream("s").is_some());
+        assert!(token.is_cancelled());
+        streams.finish_stream("s", "aborted", true, None, None);
+        streams.append_text_delta("s", "late");
+        let snapshot = streams.reattach(Some("s"), None);
+        let segments = &snapshot["segments"];
+        assert_eq!(segments.as_array().unwrap().len(), 5);
+        assert_eq!(segments[0]["content"], "海🌊".repeat(128));
+        assert_eq!(segments[1]["content"], "一二");
+        assert_eq!(segments[2]["content"], "三");
+        assert!(segments[3]["result"].is_string());
+        assert_eq!(segments[4]["content"], "尾");
+        assert_eq!(snapshot["terminalStatus"], "aborted");
+        assert_eq!(snapshot["accumulatedThinking"], "一二三");
     }
 }

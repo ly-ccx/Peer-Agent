@@ -169,10 +169,11 @@ impl ConversationStore {
     /// boundary, retain the marker and resolve its exact selected origins.
     pub fn read_execution_history(&self, id: &str) -> Result<HistorySnapshot, StoreError> {
         use crate::conversation_records::RecentRows;
+        const WINDOW_ROWS: usize = 4096;
         const WINDOW_BYTES: usize = MAX_HISTORY_BYTES - 2;
         let (window, mut snapshot) = self.fold_committed(
             id,
-            || (RecentRows::new(4096, WINDOW_BYTES), None, 0usize),
+            || (RecentRows::new(WINDOW_ROWS, WINDOW_BYTES), None, 0usize),
             |(recent, boundary, ordinal), row, bytes| {
                 if compaction_marker(&row).is_some() {
                     *boundary = Some((*ordinal, row.clone(), bytes));
@@ -194,12 +195,23 @@ impl ConversationStore {
                         .ok_or(StoreError::ContextInvalid)
                 })
                 .transpose()?;
+            let ordered = wanted
+                .as_ref()
+                .map(|selection| selection.retained_message_ids.as_slice())
+                .unwrap_or_default();
+            let ids: std::collections::HashSet<&str> = ordered.iter().map(String::as_str).collect();
+            let tail_limit = WINDOW_ROWS
+                .checked_sub(1 + ordered.len())
+                .ok_or(StoreError::ContextInvalid)?;
+            if marker_bytes > WINDOW_BYTES {
+                return Err(StoreError::ContextInvalid);
+            }
             let ((mut retained, tail, total, reserved), observed) = self.fold_committed(
                 id,
                 || {
                     (
                         Vec::new(),
-                        RecentRows::new(4096, WINDOW_BYTES),
+                        RecentRows::new(tail_limit, WINDOW_BYTES),
                         0usize,
                         marker_bytes,
                     )
@@ -207,11 +219,7 @@ impl ConversationStore {
                 |(retained, tail, ordinal, reserved), row, bytes| {
                     let at = *ordinal;
                     *ordinal += 1;
-                    if let Some(wanted) = &wanted
-                        && row["id"].as_str().is_some_and(|id| {
-                            wanted.retained_message_ids.iter().any(|item| item == id)
-                        })
-                    {
+                    if row["id"].as_str().is_some_and(|id| ids.contains(id)) {
                         if at >= position
                             || compaction_marker(&row).is_some()
                             || !matches!(row["role"].as_str(), Some("user" | "assistant" | "tool"))
@@ -219,8 +227,7 @@ impl ConversationStore {
                                 row["kind"].as_str(),
                                 Some("agent_message" | "agent_activity")
                             )
-                            || wanted
-                                .retained_message_ids
+                            || ordered
                                 .get(retained.len())
                                 .is_none_or(|id| row["id"] != id.as_str())
                         {
@@ -240,7 +247,7 @@ impl ConversationStore {
             if observed.source_revision != snapshot.source_revision {
                 return Err(StoreError::VersionChanged);
             }
-            if wanted.is_some_and(|wanted| wanted.retained_message_ids.len() != retained.len()) {
+            if ordered.len() != retained.len() {
                 return Err(StoreError::ContextInvalid);
             }
             let remaining = WINDOW_BYTES.saturating_sub(reserved);

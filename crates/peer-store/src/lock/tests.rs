@@ -471,3 +471,69 @@ fn replacement_owner_record_fences_an_unchanged_directory() {
     ));
     assert_eq!(fs::read(path.join(OWNER_FILE)).unwrap(), newer);
 }
+
+#[test]
+#[ignore = "subprocess fixture exits without dropping locks"]
+fn abandoned_v2_owner() {
+    let file = PathBuf::from(std::env::var_os("PEER_TEST_LOCK_FILE").unwrap());
+    let _held = DirectoryLock::acquire_v2(&file, Duration::ZERO, None).unwrap();
+    std::process::exit(77);
+}
+
+#[test]
+fn v2_dead_owner_and_abandoned_reclaimer_recover_without_stealing_live_or_bare_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["index.jsonl", "mutation"] {
+        let file = dir.path().join(name);
+        let path = lock_path(&file);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lock::tests::abandoned_v2_owner", "--ignored"])
+            .env("PEER_TEST_LOCK_FILE", &file)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        let previous = Owner::read(&path).unwrap();
+        let reservation = dir
+            .path()
+            .join(format!("{name}.lock.reclaim.{}", previous.nonce));
+        fs::create_dir(&reservation).unwrap();
+        let mut contender = Owner::local().unwrap();
+        contender.version = 2;
+        write_owner(&reservation, &contender);
+        assert!(matches!(
+            DirectoryLock::acquire_v2(&file, Duration::ZERO, None),
+            Err(StoreError::LockBusy)
+        ));
+        contender.pid = dead_child_pid();
+        write_owner(&reservation, &contender);
+        let lock = DirectoryLock::acquire_v2(&file, Duration::ZERO, None).unwrap();
+        assert!(!reservation.exists());
+        assert!(matches!(
+            DirectoryLock::acquire_v2(&file, Duration::ZERO, None),
+            Err(StoreError::LockBusy)
+        ));
+        lock.release().unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            DirectoryLock::acquire_v2(&file, Duration::ZERO, None),
+            Err(StoreError::LockBusy)
+        ));
+        assert!(DirectoryLock::reclaim_empty_legacy(&file).unwrap());
+    }
+}
+
+#[test]
+fn page_root_owner_death_allows_a_fresh_document_publication() {
+    let home = tempfile::tempdir().unwrap();
+    let pages = home.path().join("pages");
+    fs::create_dir(&pages).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock::tests::abandoned_v2_owner", "--ignored"])
+        .env("PEER_TEST_LOCK_FILE", pages.join("mutation"))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(77));
+    let docs = crate::pages::DocumentPages::new(home.path());
+    let commit=docs.create(serde_json::from_value(serde_json::json!({"title":"recovered","operationId":"after-crash","content":"verified","format":"markdown"})).unwrap(),"bot".into(),"t".into()).unwrap();
+    assert_eq!(docs.get(&commit.record.id, None).unwrap().2, "verified");
+}

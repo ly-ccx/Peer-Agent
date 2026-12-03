@@ -970,3 +970,75 @@ impl MatterService {
         Ok(receipts)
     }
 }
+
+#[cfg(test)]
+mod fair_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn pump_delivers_card_after_120_failed_memory_candidates() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Delivery"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let at = "2026-12-03T00:00:00Z";
+        let conversations = ConversationStore::new(home.path());
+        let doc=service.create_user(scope,"create",parse(json!({"title":"Test","goal":"Verify delivery","doneMeans":[{"id":"done","text":"Done"}]})).unwrap()).unwrap();
+        let id = doc.receipt["matterId"].as_str().unwrap();
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                for n in 0..121 {
+                    let key = format!("activity-{n}");
+                    tx.activity(
+                        id,
+                        &mut peer_store::matter::Activity {
+                            activity_id: key.clone(),
+                            seq: 0,
+                            kind: "comment".into(),
+                            actor_kind: "host".into(),
+                            body: String::new(),
+                            payload: json!({}),
+                            operation_id: key.clone(),
+                            created_at: at.into(),
+                        },
+                    )?;
+                    tx.enqueue(
+                        id,
+                        &key,
+                        if n == 120 {
+                            "emit_delivery_light_card"
+                        } else {
+                            "memory_delivery_candidate"
+                        },
+                        &json!({"trust":"verified","deliveredAt":at}),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        // A directory in the database slot makes just the memory destination unavailable.
+        std::fs::create_dir(home.path().join("project-runtime/memory-governance.sqlite")).unwrap();
+        assert!(service.has_work(scope));
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let history = conversations.read_execution_history(main).unwrap();
+        assert_eq!(
+            history
+                .history
+                .messages
+                .iter()
+                .filter(|row| row["id"] == "matter-delivery-activity-120")
+                .count(),
+            1
+        );
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        let pending:i64=db.query_row("SELECT count(*) FROM matter_outbox WHERE kind='memory_delivery_candidate' AND state='pending'",[],|r|r.get(0)).unwrap();
+        assert_eq!(pending, 120);
+    }
+}
