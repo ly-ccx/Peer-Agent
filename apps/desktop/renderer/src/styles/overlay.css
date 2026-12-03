@@ -92,6 +92,33 @@
     z-index: 1;
   }
 
+  .pa-overlay-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    aspect-ratio: 1 / 1;
+    flex-shrink: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--ui-radius-control-compact);
+    background: transparent;
+    color: var(--graphite-soft);
+  }
+
+  .pa-overlay-close:hover:not(:disabled) {
+    background: var(--paper-hover);
+    color: var(--graphite-base);
+  }
+
+  .pa-overlay-close:focus-visible {
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
+  }
+
   /* 系统偏好关闭半透明时：回退不透明表面，去掉 blur（对齐 sidebar 降级模式）。 */
   @media (prefers-reduced-transparency: reduce) {
     .pa-overlay-backdrop {

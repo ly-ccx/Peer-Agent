@@ -39,7 +39,7 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
     </ul>
     {preview ? <Overlay ariaLabel={preview.label} panelClassName={`bot-work-material-preview${preview.preview?.kind === 'code' ? ' is-code' : ''}`} restoreFocusRef={trigger} onClose={() => setPreview(null)}>
       {({ requestClose }) => <>
-        <header><h2>{preview.label}</h2><button type="button" className="ui-button is-icon" aria-label={i18n.t('resources.close')} onClick={requestClose}><PeerIcon name="close" size={16} /></button></header>
+        <header><h2>{preview.label}</h2><button type="button" className="pa-overlay-close" aria-label={i18n.t('resources.close')} onClick={requestClose}><PeerIcon name="close" size={16} /></button></header>
         {preview.preview?.kind === 'code' ? <p>{i18n.t('projectAgent.workPanel.savedCodeChanges')}</p> : null}
         {preview.sourceLabel ? <p>{i18n.t('projectAgent.workPanel.source', { name: preview.sourceLabel })}</p> : null}
         {preview.preview?.kind === 'image' ? <img src={preview.preview.dataUrl} alt={preview.label} />
