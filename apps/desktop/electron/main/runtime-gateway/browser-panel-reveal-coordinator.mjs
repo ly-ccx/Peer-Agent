@@ -29,6 +29,7 @@ export function createBrowserPanelRevealCoordinator({
     request.waiters++;
     return new Promise((resolve, reject) => {
       const abort = () => {
+        if (!pending.has(request.requestId)) return;
         if (--request.waiters === 0 && !request.hasUncancelledCaller) {
           request.clear();
           request.reject(Error('BROWSER_CANCELLED'));
@@ -79,13 +80,19 @@ export function createBrowserPanelRevealCoordinator({
       clearTimeout(request.timeoutTimer);
       clearInterval(request.retryTimer);
       pending.delete(requestId);
-      pendingByConversation.delete(key);
-
+      if (pendingByConversation.get(key) === request) pendingByConversation.delete(key);
     };
 
     const finishIfReady = () => {
       if (requireVisible) {
-        const guest = request.accepted && visibleGuest(request.acceptedPayload, request.sender);
+        let guest;
+        try {
+          guest = request.accepted && visibleGuest(request.acceptedPayload, request.sender);
+        } catch {
+          clearRequest();
+          request.reject(Error('BROWSER_GUEST_UNREGISTERED'));
+          return true;
+        }
         if (!guest) return false;
         clearRequest(); request.resolve(guest); return true;
       }
@@ -104,13 +111,18 @@ export function createBrowserPanelRevealCoordinator({
     };
     const sendReveal = () => {
       if (finishIfReady()) return;
-      broadcast('browser:panel-reveal-request', {
-        requestId,
-        conversationId,
-        focus: request.focus,
-        sessionPolicy: 'reuse-or-create',
-        ...(requireVisible ? { requireVisible: true } : {}),
-      });
+      try {
+        broadcast('browser:panel-reveal-request', {
+          requestId,
+          conversationId,
+          focus: request.focus,
+          sessionPolicy: 'reuse-or-create',
+          ...(requireVisible ? { requireVisible: true } : {}),
+        });
+      } catch {
+        clearRequest();
+        request.reject(Error('BROWSER_HOST_UNAVAILABLE'));
+      }
     };
 
     request.timeoutTimer = setTimeout(() => {
