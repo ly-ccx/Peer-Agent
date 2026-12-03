@@ -44,6 +44,15 @@ import {
 import { fetchWithConnectionRecovery } from './provider-transports/recovering-fetch.mjs';
 
 const { safeStorage } = electron;
+const LEGACY_OAUTH_CLIENT_FIELDS = ['oauthClientId', 'oauthClientSecret', 'oauthClientSecretConfigured'];
+
+function hasLegacyWireOverride(item) {
+  if (item.wireOverride === undefined) return false;
+  return isOAuthAuthMethod(item.authMethod) || (
+    (item.channelId || inferChannelId(item)) === 'deepseek'
+    && ['openai-chat', 'openai-responses'].includes(item.wireOverride)
+  );
+}
 
 function decryptLegacySecret(stored) {
   if (!stored || !stored.data) return '';
@@ -530,13 +539,13 @@ export function createLlmConfigStore({
       item.channelId = inferChannelId(item);
       changed = true;
     }
+    if (hasLegacyWireOverride(item)) {
+      delete item.wireOverride;
+      changed = true;
+    }
     if (item.authMethod === 'oauth_chatgpt') {
       if (item.channelId !== 'openai') {
         item.channelId = 'openai';
-        changed = true;
-      }
-      if (item.wireOverride !== undefined) {
-        delete item.wireOverride;
         changed = true;
       }
     }
@@ -547,10 +556,6 @@ export function createLlmConfigStore({
       }
       if (item.channelId !== 'grok') {
         item.channelId = 'grok';
-        changed = true;
-      }
-      if (item.wireOverride !== undefined) {
-        delete item.wireOverride;
         changed = true;
       }
     }
@@ -565,10 +570,6 @@ export function createLlmConfigStore({
         || baseUrl === 'https://api.deepseek.com/v1';
       if (isLegacyDeepSeekOpenAI && baseUrl !== DEEPSEEK_ANTHROPIC_BASE_URL) {
         item.baseUrl = DEEPSEEK_ANTHROPIC_BASE_URL;
-        changed = true;
-      }
-      if (item.wireOverride === 'openai-chat' || item.wireOverride === 'openai-responses') {
-        delete item.wireOverride;
         changed = true;
       }
       if (item.provider === 'openai') {
@@ -658,8 +659,10 @@ export function createLlmConfigStore({
       try {
         validateCustomHeaders(item.customHeaders);
       } catch {
-        item.customHeadersInvalid = true;
-        changed = true;
+        if (item.customHeadersInvalid !== true) {
+          item.customHeadersInvalid = true;
+          changed = true;
+        }
       }
     }
     return changed;
@@ -670,7 +673,7 @@ export function createLlmConfigStore({
   // 语义与迁移前完全一致(一个 provider 一个模型),不动加密密钥、零风险。
   function migrateGroupId(item) {
     if (!item || typeof item !== 'object') return false;
-    if (typeof item.groupId === 'string' && item.groupId) return false;
+    if ((typeof item.groupId === 'string' && item.groupId) || !item.id) return false;
     item.groupId = item.id;
     return true;
   }
@@ -768,8 +771,11 @@ export function createLlmConfigStore({
     return snapshots;
   }
 
-  function channelFromItem(item) {
-    const channel = { ...item, id: groupKey(item) };
+  function channelFromItem(item, existing) {
+    const { spendBudget: _budget, ...fields } = item;
+    const channel = { ...existing, ...fields, id: groupKey(item) };
+    // Check the merged channel so an obsolete inherited wire cannot come back.
+    if (hasLegacyWireOverride(channel) || channel.wireOverride === undefined) delete channel.wireOverride;
     for (const field of [
       'model', 'modelLabel', 'metadataSource', 'pricingSource', 'metadataSyncedAt',
       'contextWindow', 'maxOutputTokens', 'modelOptions', 'modelOptionValues',
@@ -779,10 +785,7 @@ export function createLlmConfigStore({
       'supportsPromptCaching', 'reasoningParamStyle', 'reasoningEffortMap',
       'reasoningEffortLevels', 'reasoningEffortValues', 'enabled', 'isDefault',
     ]) delete channel[field];
-    for (const field of [
-      'spendBudget', 'apiKey', 'oauthTokens', 'oauthClientId', 'oauthClientSecret',
-      'oauthClientSecretConfigured',
-    ]) delete channel[field];
+    for (const field of ['apiKey', 'oauthTokens', ...LEGACY_OAUTH_CLIENT_FIELDS]) delete channel[field];
     channel.groupId = channel.id;
     return channel;
   }
@@ -838,7 +841,7 @@ export function createLlmConfigStore({
     const view = readNormalizedSnapshot();
     if (!view.migrated) return view;
     try {
-      const current = withModelConfigLock(configFile, readAndMigrateLocked);
+      const current = withModelConfigLock(configFile, readAndMigrateLocked, { timeoutMs: 0 });
       warnedMigrationBusy = false;
       return current;
     } catch (error) {
@@ -853,6 +856,17 @@ export function createLlmConfigStore({
 
   function readNormalizedSnapshot() {
     const state = readStoredState();
+    let legacyChannelsCleaned = false;
+    state.channels = state.channels.map(channel => {
+      if (retiredModelConfigCode(channel)) return channel;
+      const fields = LEGACY_OAUTH_CLIENT_FIELDS.filter(field => Object.hasOwn(channel, field));
+      if (hasLegacyWireOverride(channel)) fields.push('wireOverride');
+      if (fields.length === 0) return channel;
+      const clean = { ...channel };
+      for (const field of fields) delete clean[field];
+      legacyChannelsCleaned = true;
+      return clean;
+    });
     const channels = new Map(state.channels.map((channel) => [channel.id || channel.groupId, channel]));
     let legacyChannelValuesCleaned = false;
     const parsed = state.models.filter(model => !retiredRowCode(model, channels)).map((model) => {
@@ -876,23 +890,17 @@ export function createLlmConfigStore({
       }
       return merged;
     });
-    let migrated = (state.legacy && parsed.length > 0) || legacyChannelValuesCleaned;
+    let migrated = (state.legacy && parsed.length > 0) || legacyChannelsCleaned || legacyChannelValuesCleaned;
     for (const item of parsed) {
       if (migrateChannelItem(item)) migrated = true;
       if (migrateSubscriptionItem(item)) migrated = true;
       if (migrateGroupId(item)) migrated = true;
       if (item.apiKey !== undefined || item.oauthTokens !== undefined) migrated = true;
-      if (Object.hasOwn(item, 'oauthClientId')) {
-        delete item.oauthClientId;
-        migrated = true;
-      }
-      if (Object.hasOwn(item, 'oauthClientSecret')) {
-        delete item.oauthClientSecret;
-        migrated = true;
-      }
-      if (Object.hasOwn(item, 'oauthClientSecretConfigured')) {
-        delete item.oauthClientSecretConfigured;
-        migrated = true;
+      for (const field of LEGACY_OAUTH_CLIENT_FIELDS) {
+        if (Object.hasOwn(item, field)) {
+          delete item[field];
+          migrated = true;
+        }
       }
     }
     return { state, items: parsed, migrated };
@@ -917,26 +925,14 @@ export function createLlmConfigStore({
     );
     for (const item of items) {
       const groupId = groupKey(item);
-      const existing = channels.get(groupId);
-      channels.set(groupId, { ...(existing || {}), ...channelFromItem(item), id: groupId, groupId });
+      channels.set(groupId, channelFromItem(item, channels.get(groupId)));
     }
     const models = items.map((item) => {
       const model = { ...item };
       const channel = channels.get(groupKey(item));
       for (const field of Object.keys(channel || {})) {
-        if (!['id', 'groupId'].includes(field)) delete model[field];
-      }
-      // 渠道级残留清洗：模型级思考档位声明不属于渠道。磁盘上历史遗留的
-      // channel.reasoningEffortValues（writeAll 白名单修复前沾上的脏值）
-      // 会在上面把 model.reasoningEffortValues 剥掉，这里恢复模型条目值，
-      // 并顺带清掉渠道残留，防止下一次 readAll 再污染。
-      if (item.reasoningEffortValues !== undefined) {
-        model.reasoningEffortValues = item.reasoningEffortValues;
-        if (channel && channel.reasoningEffortValues !== undefined) {
-          delete channel.reasoningEffortValues;
-        }
-      } else if (channel?.reasoningEffortValues !== undefined) {
-        delete channel.reasoningEffortValues;
+        if (field === 'wireOverride' && model.wireOverride !== channel.wireOverride) continue;
+        if (field !== 'id' && field !== 'groupId') delete model[field];
       }
       delete model.spendBudget;
       model.id = item.id;
@@ -1891,13 +1887,14 @@ export function createLlmConfigStore({
   }
 
   const locked = method => (...args) => withModelConfigLock(configFile, () => method(...args));
+  const lockedCredentialRead = method => (id, options) => withModelConfigLock(configFile, () => method(id), options);
   return { resolveCredentialAsync: createPredictionCredentialResolver({ configFile, dataHome: credentialDataHome || getDataHome() }),
     listProviders, listGroups, listChatProviders,
     addProvider: locked(addProvider), addModel: locked(addModel), updateProvider: locked(updateProvider),
     duplicateProvider: locked(duplicateProvider), duplicateModel: locked(duplicateModel),
     removeProvider: locked(removeProvider), removeGroup: locked(removeGroup), setDefault: locked(setDefault),
-    getDecryptedApiKey: locked(getDecryptedApiKey), getCredential: locked(getCredential),
-    getApiKeyRequestConfig: locked(getApiKeyRequestConfig), setOAuthTokens: locked(setOAuthTokens),
+    getDecryptedApiKey: locked(getDecryptedApiKey), getCredential: lockedCredentialRead(getCredential),
+    getApiKeyRequestConfig: lockedCredentialRead(getApiKeyRequestConfig), setOAuthTokens: locked(setOAuthTokens),
     refreshOAuthTokens, testConnection, completePrompt, backfillMissingPricingFromModelsDev };
 }
 

@@ -24,6 +24,17 @@ test('conditional config replacement preserves unknowns, rejects stale snapshots
   const next = replaceModelConfigFile(file, saved.revision, { ...saved.value, later: true });
   assert.equal(next.value.later, true);
 }));
+test('a byte-identical replacement preserves file identity after checking CAS', () => fixture(file => {
+  const missing = readModelConfigFile(file);
+  const saved = replaceModelConfigFile(file, missing.revision, missing.value);
+  const before = statSync(file, { bigint: true });
+  assert.throws(() => replaceModelConfigFile(file, missing.revision, saved.value), /model_config_changed/);
+  assert.deepEqual(replaceModelConfigFile(file, saved.revision, saved.value), saved);
+  const after = statSync(file, { bigint: true });
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+  assert.equal(readModelConfigFile(file).revision, saved.revision);
+}));
 test('corruption, unknown versions, size/depth/node limits and symlinks cannot become empty configuration', () => fixture((file, root) => {
   for (const raw of ['{broken', '\uFEFF{"version":2,"channels":[],"models":[]}', '{"version":99,"channels":[],"models":[]}', '[]'.repeat(600000),
     `{"version":2,"channels":[],"models":[],${'"duplicate":0,'.repeat(16400)}"tail":0}`,
