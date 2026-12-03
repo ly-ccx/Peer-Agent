@@ -159,6 +159,11 @@ fn dispatch(
             };
             service.get(workspace, string(&params, "matterId")?, &page)
         }
+        "resolve_deliverable" => service.resolve_deliverable(
+            workspace,
+            string(&params, "matterId")?,
+            string(&params, "deliverableId")?,
+        ),
         "export_markdown" => {
             let id = string(&params, "matterId")?;
             let markdown = service.export_matter_markdown(workspace, id)?;
@@ -168,7 +173,10 @@ fn dispatch(
         }
         _ => unreachable!("read methods are dispatched explicitly"),
     };
-    if matches!(method, "list" | "get" | "export_markdown") {
+    if matches!(
+        method,
+        "list" | "get" | "export_markdown" | "resolve_deliverable"
+    ) {
         return read().unwrap_or_else(error);
     }
     if let Err(mut denied) = authorize(workspace) {

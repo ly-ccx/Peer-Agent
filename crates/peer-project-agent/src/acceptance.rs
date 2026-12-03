@@ -267,7 +267,10 @@ pub(crate) fn criterion_verified_by_independent_report(
         .any(|r| !r.is_empty() && known_refs.contains(r))
 }
 
-fn criterion_result_has_indexed_evidence(result: &Value, known_refs: &HashSet<String>) -> bool {
+pub(crate) fn criterion_result_has_indexed_evidence(
+    result: &Value,
+    known_refs: &HashSet<String>,
+) -> bool {
     let single_ok = result["evidenceRef"]
         .as_str()
         .map(str::trim)

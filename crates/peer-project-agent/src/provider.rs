@@ -172,7 +172,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "spawn_session",
                 "local.delegation.spawn_session",
-                "Delegate a new task from a current user input with title, brief, kind, readOnly and successCriteria. To rerun or supersede an existing task with its original specification, supply supersedes (on user turns, omitted fields are inherited; on wake turns, supply only supersedes). To retry a blocked isolation binding, supply its sessionId as supersedes and its isolationRevision as expectedIsolationRevision, with targetRepo or baseRef as needed.",
+                "Compatibility dispatch for explicitly authorized work without a Matter, or for an existing unbound Session. For new work, use create_matter and dispatch_matter_run. To rerun or supersede an existing task with its original specification, supply supersedes (on user turns, omitted fields are inherited; on wake turns, supply only supersedes). To retry a blocked isolation binding, supply its sessionId as supersedes and its isolationRevision as expectedIsolationRevision, with targetRepo or baseRef as needed.",
                 json!({
                     "type": "object",
                     "anyOf": [{"required": ["title", "brief", "successCriteria", "kind", "readOnly"]}, {"required": ["supersedes"]}],
@@ -2042,6 +2042,14 @@ fn spawn_from_args(
             supervisor.prepare_parent_dispatch(&state.workspace_id, &state.conversation_id, source)
         })
         .transpose()?;
+    if state.matter.origin_chat_id.is_some()
+        && state.kind == "user"
+        && !state.matter.allow_untracked_dispatch
+        && superseded_id.is_none()
+        && dispatch.is_none()
+    {
+        return Err(ProjectError::code("MATTER_REQUIRED").into());
+    }
     let mut raw_anchors: Vec<String> = match args.get("anchorMessageIds") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr
@@ -2905,11 +2913,15 @@ fn execute_project_capability(
     if !state.holds_lease {
         return Err(ProjectError::code("LEASE_REQUIRED").into());
     }
-    let handoff = state
-        .pending_handoff
-        .take()
-        .filter(|(id, _)| id == tool_call_id)
-        .map(|(_, facts)| facts);
+    let handoff = if capability == "local.matter.dispatch_matter_run" {
+        None
+    } else {
+        state
+            .pending_handoff
+            .take()
+            .filter(|(id, _)| id == tool_call_id)
+            .map(|(_, facts)| facts)
+    };
     if capability.starts_with("local.delegation.")
         && let Some(session) = args["sessionId"].as_str()
         && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, session)
@@ -2940,6 +2952,16 @@ fn execute_project_capability(
                 })
         }
         "local.delegation.spawn_session" => {
+            if state.matter.target.is_some() {
+                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+            }
+            if let Some(session) = supersedes_target(args)
+                && supervisor
+                    .find_plan_by_session(&state.workspace_id, session)
+                    .is_some_and(|plan| plan["delegationOrigin"]["matterId"].is_string())
+            {
+                return Err(ProjectError::code("USE_DISPATCH_MATTER_RUN").into());
+            }
             let related =
                 args.get("relatedNoticeId").is_some() || args.get("relatedRequestId").is_some();
             let (spawned, retry_count) = if let Some(revision) =

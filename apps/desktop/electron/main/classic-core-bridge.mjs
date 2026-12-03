@@ -1339,6 +1339,7 @@ export function createClassicCoreBridge({
     switch (method) {
       case 'list': case 'get': case 'create': case 'update': case 'comment':
       case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
+      case 'resolve_deliverable':
         return requireClient().request(`project.matter.${method}`, { version: 1, ...params });
       default:
         return { ok: false, code: 'INVALID_INPUT' };

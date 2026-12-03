@@ -72,6 +72,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.get" => (Background, |ctx, params| {
             project_matter::handle(ctx, "get", params)
         }),
+        "project.matter.resolve_deliverable" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "resolve_deliverable", params)
+        }),
         "project.matter.export_markdown" => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),

@@ -109,6 +109,7 @@ pub(super) fn record_intake(
     opts: &RunTurnOptions<'_>,
     turn: &str,
     intake_digest: &str,
+    matter_context: Option<&Value>,
 ) -> Result<(), ProjectError> {
     let at = now_iso();
     store.append_message_idempotent(
@@ -117,6 +118,8 @@ pub(super) fn record_intake(
             "id":intake_id(turn), "kind":"direct_tool_step",
             "role":"assistant","turnId":turn,"content":"",
             "directIntakeDigest":intake_digest,"createdAt":at,
+            "matterBriefRevision":matter_context.and_then(|value| value["briefRevision"].as_u64()),
+            "matterReopenedAt":matter_context.map(|value| &value["reopenedAt"]),
         }),
         &at,
         None,

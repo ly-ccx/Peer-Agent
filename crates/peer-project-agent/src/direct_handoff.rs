@@ -10,12 +10,12 @@ pub(crate) async fn prepare(
     args: &Value,
     cancel: &CancellationToken,
 ) -> Result<(DelegationHandoff, Value), &'static str> {
-    let (field, max) = if tool == "message_session" {
-        ("text", 8_000)
-    } else {
-        ("brief", 4_000)
+    let (instruction, max) = match tool {
+        "message_session" => (&args["text"], 8_000),
+        "dispatch_matter_run" => (&args["run"]["instruction"], 4_000),
+        _ => (&args["brief"], 4_000),
     };
-    let remaining = args[field]
+    let remaining = instruction
         .as_str()
         .filter(|text| !text.trim().is_empty())
         .ok_or("project_handoff_remaining_work_required")?;

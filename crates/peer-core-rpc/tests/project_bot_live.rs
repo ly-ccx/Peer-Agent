@@ -4901,3 +4901,6 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     provider.await.unwrap();
     client.shutdown(handle).await;
 }
+
+#[path = "project_bot_live/matter_dossier.rs"]
+mod matter_dossier;

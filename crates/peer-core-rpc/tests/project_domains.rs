@@ -2522,15 +2522,6 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
     assert_eq!(claim["result"]["code"], "NOT_FOUND");
     let reopen = client.call("project.matter.reopen",json!({"workspaceId":ws,"matterId":id,"operationId":"reopen","revision":4,"reason":"Follow-up"})).await;
     assert_eq!(reopen["result"]["code"], "MATTER_NOT_DELIVERED");
-    let cancel = client.call("project.matter.cancel",json!({"workspaceId":ws,"matterId":id,"operationId":"cancel","revision":4,"reason":"User cancelled"})).await;
-    assert_eq!(cancel["result"]["status"], "cancelled");
-    let scope = client
-        .call(
-            "project.matter.get",
-            json!({"workspaceId":"wrong-scope","matterId":id}),
-        )
-        .await;
-    assert_eq!(scope["result"]["code"], "NOT_FOUND");
     let input = client
         .call(
             "project.bot.submitInput",
@@ -2541,6 +2532,19 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
         input["result"]["input"]["threadTarget"]["matterId"], id,
         "{input}"
     );
+    let cancel = client.call("project.matter.cancel",json!({"workspaceId":ws,"matterId":id,"operationId":"cancel","revision":4,"reason":"User cancelled"})).await;
+    assert_eq!(cancel["result"]["status"], "cancelled");
+    let scope = client
+        .call(
+            "project.matter.get",
+            json!({"workspaceId":"wrong-scope","matterId":id}),
+        )
+        .await;
+    assert_eq!(scope["result"]["code"], "NOT_FOUND");
+    let rejected = client.call("project.bot.submitInput", json!({
+        "workspaceId":ws,"matterId":id,"inputId":"thread-closed","text":"This must not reach a cancelled thread."
+    })).await;
+    assert_eq!(rejected["result"]["ok"], false, "{rejected}");
     let shutdown = client.call("core.shutdown", json!({})).await;
     assert_eq!(shutdown["result"]["ok"], true);
     drop(client);

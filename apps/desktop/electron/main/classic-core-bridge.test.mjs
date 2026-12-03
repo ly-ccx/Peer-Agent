@@ -3844,7 +3844,7 @@ test('E2E: Rust peer-native worker publishes OpenUI interactive card via host.in
 
     const submitted = await bridge.projectBotSubmitInput({
       workspaceId,
-      text: '你给我渲染一下看看',
+      text: '你给我渲染一下看看\n无需立单',
       inputId: 'in-openui-e2e-1',
     });
     assert.equal(submitted.ok, true);

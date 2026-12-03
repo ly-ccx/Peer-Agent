@@ -16,24 +16,72 @@ pub(crate) struct TurnMatterAuthorization {
     pub(crate) source: Option<String>,
     pub(crate) target: Option<(String, u64)>,
     pub(crate) can_create: bool,
+    pub(crate) origin_chat_id: Option<String>,
+    pub(crate) allow_untracked_dispatch: bool,
     pub(crate) memory_refs: Vec<MemoryRef>,
+}
+
+/// Compatibility dispatch is tied to an explicit directive in the admitted user input.
+pub(crate) fn explicitly_without_matter(text: &str) -> bool {
+    text.lines().any(|line| {
+        matches!(
+            line.trim()
+                .trim_end_matches(['.', '。', '!', '！'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "do not create a matter"
+                | "dispatch without a matter"
+                | "no matter for this task"
+                | "不要立单"
+                | "无需立单"
+                | "不立任务书"
+                | "不要创建任务书"
+        )
+    })
 }
 
 pub(crate) fn manifests() -> Vec<(String, Value)> {
     let text = json!({"type":"string"});
     let revision = json!({"type":"integer","minimum":1});
-    let object = json!({"type":"object"});
+    let criteria = json!({"type":"array", "minItems":1, "maxItems":MAX_MATTER_CRITERIA,
+        "items":{"type":"object","additionalProperties":false,"required":["id","text"],
+            "properties":{"id":text,"text":text}}});
+    let brief = json!({"type":"object","additionalProperties":false,"required":["title","goal","doneMeans"],
+        "properties":{"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},
+            "doneMeans":{"anyOf":[text,criteria]}}});
+    let review = json!({"type":"object","additionalProperties":false,"required":["candidate","criteria"],
+    "properties":{"candidate":{"anyOf":[
+        {"type":"object","additionalProperties":false,"required":["sessionId","followUpEpoch","resultRevision"],
+          "properties":{"sessionId":text,"followUpEpoch":{"type":"integer","minimum":0},"resultRevision":text}},
+        {"type":"object","additionalProperties":false,"required":["kind","evidenceRefs"],
+          "properties":{"kind":{"const":"direct"},"evidenceRefs":{"type":"array","items":text,"minItems":1,"maxItems":100}}},
+        {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"waivers"}}}
+    ]},"criteria":{"type":"array","minItems":1,"maxItems":16,"items":{
+        "type":"object","additionalProperties":false,"required":["criterionId","status","evidenceRefs","summary"],
+        "properties":{"criterionId":text,"status":{"enum":["met","open","waived"]},"evidenceRefs":{
+            "type":"array","items":text,"maxItems":100},"summary":text,"waiverReceiptRef":text}
+    }}}});
+    let patch = json!({"type":"object","additionalProperties":false,"properties":{
+        "brief":{"type":"object","description":"Revised title, goal, constraints and doneMeans. User receipt is required for relaxed criteria."},
+        "waiting":{"type":"object"},"status":{"enum":["pending","in_progress","waiting","delivered"]},
+        "decision":{"type":"object"},"userReceiptRef":text,
+        "review":review,"linkPr":{"type":"object","additionalProperties":false,
+            "required":["reviewId","evidenceRef"],"properties":{"reviewId":text,"evidenceRef":text},
+            "description":"Associate a pull request only from same-Matter web_fetch Evidence of the canonical GitHub REST API response for its exact frozen candidate."},
+        "delivery":{"type":"object","additionalProperties":false,
+            "required":["summary","reviewId"],"properties":{"summary":text,"reviewId":text}}
+    }});
     let definitions = [
         (
             "create_matter",
-            "Create a Matter for an explicitly requested or independently verifiable deliverable. Supply brief with title, goal, constraints and doneMeans.",
-            json!({"brief":object}),
+            "Create the dossier for new work requiring verified delivery, multiple turns, or delegation. Reuse the existing Matter for the same goal. For a direct-work dossier, continue in its own thread. Ordinary short replies, lookups and short direct work stay in main chat.",
+            json!({"brief":brief}),
             &["brief"][..],
         ),
         (
             "update_matter",
-            "Update the current Matter. Supply patch with an optional brief, waiting source, status, decision, delivery, or userReceiptRef. Brief edits require briefRevision.",
-            json!({"matterId":text,"revision":revision,"briefRevision":revision,"patch":object}),
+            "Update the frozen Matter. Submit patch.review alone with the current briefRevision, exact result candidate, and evidenced criterion dispositions. Once the candidate is accepted, submit status delivered and delivery summary/reviewId.",
+            json!({"matterId":text,"revision":revision,"briefRevision":revision,"patch":patch}),
             &["matterId", "revision", "patch"],
         ),
         (
@@ -53,6 +101,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
                     "requiredCapabilities":{"type":"array","items":text,"maxItems":24},
                     "sessionId":text,"expectedEpoch":{"type":"integer","minimum":0},
                     "reviewCommit":text,
+                    "requireIndependentVerifier":{"type":"boolean"},
                     "isolation":{"type":"string","enum":["auto","none","worktree"],"default":"auto"},
                     "targetRepo":{"type":"string","description":"Host-authorized checkout key from the candidate list."},
                     "baseRef":{"type":"string","description":"Locally available named Git ref for a write run. Defaults to the selected checkout HEAD."}
@@ -68,7 +117,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "read_matter",
-            "Read the title and status of a Matter in this workspace.",
+            "Read the current Matter brief, Run identities, evidence and review progress.",
             json!({"matterId":text}),
             &["matterId"],
         ),
@@ -97,9 +146,11 @@ impl MatterService {
                 return Ok(json!({"ok":true,"items":self.safe_catalog(&state.workspace_id)?}));
             }
             "local.matter.read_matter" => {
-                return Ok(
-                    json!({"ok":true,"matter":self.safe_item(&state.workspace_id, string("matterId")?)?}),
-                );
+                let mut matter = self.turn_context(&state.workspace_id, string("matterId")?)?;
+                if let Some(target) = matter["target"].as_object().cloned() {
+                    matter.as_object_mut().ok_or_else(invalid)?.extend(target);
+                }
+                return Ok(json!({"ok":true,"matter":matter}));
             }
             _ => {}
         }
@@ -121,10 +172,18 @@ impl MatterService {
             memory_refs: &authorization.memory_refs,
         };
         let result = if capability == "local.matter.create_matter" {
+            if authorization.allow_untracked_dispatch {
+                return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
+            }
             if !authorization.can_create || authorization.target.is_some() {
                 return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
             }
-            self.create_with_operation(&op, parse(args["brief"].clone())?)?
+            let origin = authorization
+                .origin_chat_id
+                .as_deref()
+                .filter(|chat| *chat == state.conversation_id)
+                .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
+            self.create_with_origin(&op, parse(args["brief"].clone())?, origin)?
         } else {
             let id = string("matterId")?;
             let revision = args["revision"].as_u64().ok_or_else(invalid)?;
@@ -146,14 +205,15 @@ impl MatterService {
                 "local.matter.comment_matter" => {
                     self.comment(op, id, Some(versions), string("body")?)?
                 }
-                "local.matter.dispatch_matter_run" => self.dispatch_run(
-                    supervisor,
-                    state,
-                    &op,
-                    id,
-                    versions,
-                    parse(args["run"].clone())?,
-                )?,
+                "local.matter.dispatch_matter_run" => {
+                    let mut request: execution::Dispatch = parse(args["run"].clone())?;
+                    request.handoff = state
+                        .pending_handoff
+                        .take()
+                        .filter(|(id, _)| id == call_id)
+                        .map(|(_, handoff)| handoff);
+                    self.dispatch_run(supervisor, state, &op, id, versions, request)?
+                }
                 _ => return Err(invalid()),
             }
         };

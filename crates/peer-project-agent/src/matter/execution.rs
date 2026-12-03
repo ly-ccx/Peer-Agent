@@ -27,6 +27,9 @@ pub(super) fn verified_delivery(
     let plan = supervisor
         .find_plan_by_session(scope, session)
         .ok_or_else(unavailable)?;
+    if plan["delegationOrigin"]["matterId"].is_string() {
+        return Err(MatterError::Rejected("MATTER_REVIEW_REQUIRED"));
+    }
     if !report.summary.accepted
         || report.summary.follow_up_epoch.unwrap_or_default() != epoch
         || plan["updatedAt"] != report.summary.updated_at
@@ -252,6 +255,28 @@ impl MatterService {
     }
 }
 
+pub(super) fn candidate_git_version(plan: &Value) -> Result<Value> {
+    let binding = &plan["deliveryBinding"];
+    if binding["executionIsolation"] != "worktree" {
+        return Ok(Value::Null);
+    }
+    let stale = || MatterError::Rejected("DELIVERY_EVIDENCE_STALE");
+    let revision = crate::worktree::candidate_worktree_revision(binding).ok_or_else(stale)?;
+    if plan
+        .get("matterResultGit")
+        .is_some_and(|stored| stored != &revision)
+    {
+        return Err(stale());
+    }
+    if plan["deliveryReview"]["snapshot"]["taskHead"]
+        .as_str()
+        .is_some_and(|head| revision["commit"] != head)
+    {
+        return Err(stale());
+    }
+    Ok(revision)
+}
+
 /// Only persisted binding facts are candidates. Missing or unverifiable fields
 /// stay null. In particular the workspace HEAD is never a substitute for a base.
 fn git_lineage(plan: &Value) -> Value {
@@ -339,12 +364,16 @@ pub(super) struct Dispatch {
     session_id: Option<String>,
     expected_epoch: Option<u64>,
     review_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_independent_verifier: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     isolation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_ref: Option<String>,
+    #[serde(skip)]
+    pub(super) handoff: Option<peer_store::delegation_handoff::DelegationHandoff>,
 }
 
 fn ensure_concurrency(runs: &[Value], request: &Dispatch) -> Result<()> {
@@ -381,9 +410,6 @@ impl MatterService {
         request: Dispatch,
     ) -> Result<MatterCommit> {
         validate_text(&request.instruction, 3000)?;
-        if state.current_input_anchors.is_empty() {
-            return Err(MatterError::Rejected("CURRENT_USER_REQUIRED"));
-        }
         if request.session_id.is_some() != request.expected_epoch.is_some()
             || request.required_capabilities.len() > 24
             || request
@@ -408,6 +434,24 @@ impl MatterService {
             .ok_or(MatterError::Rejected("NOT_FOUND"))?;
         self.ensure_thread(op.scope, id, parent)
             .map_err(|_| MatterError::Rejected("MATTER_THREAD_UNAVAILABLE"))?;
+        let mut anchors = state.current_input_anchors.clone();
+        if anchors.is_empty()
+            && state.kind == "wake"
+            && state.conversation_id == id
+            && let Ok(Some(anchor)) = self.read(op.scope, |read| {
+                let doc = checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)?;
+                let source = doc["originMessageId"].as_str().filter(|source| {
+                    doc["originChatId"] == parent
+                        && self.verified_origin(op.scope, parent, source).is_some()
+                });
+                Ok(source.map(str::to_owned))
+            })
+        {
+            anchors.push(anchor);
+        }
+        if anchors.is_empty() {
+            return Err(MatterError::Rejected("CURRENT_USER_REQUIRED"));
+        }
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
@@ -507,11 +551,12 @@ impl MatterService {
                             text: &request.instruction,
                             intent: "followup",
                             expected_epoch: request.expected_epoch,
-                            anchor_message_ids: state.current_input_anchors.clone(),
+                            anchor_message_ids: anchors.clone(),
                             worker_model_selection: Some(state.worker_model_selection.clone()),
                             holds_lease: true,
                         },
                         binding,
+                        request.handoff,
                     )
                     .map(|sent| sent.summary)
             }
@@ -527,7 +572,7 @@ impl MatterService {
                     workspace_id: op.scope.to_owned(),
                     workspace_path: state.workspace_path.clone(),
                     parent_conversation_id: parent.to_owned(),
-                    anchor_message_ids: state.current_input_anchors.clone(),
+                    anchor_message_ids: anchors,
                     input_id: state.current_input_id.clone(),
                     surface: supervisor.surface_str().to_owned(),
                     title: doc["title"]
@@ -559,6 +604,8 @@ impl MatterService {
                     worker_model_selection: state.worker_model_selection.clone(),
                 },
                 binding,
+                request.require_independent_verifier,
+                request.handoff,
             )
         };
         let summary = match effect {
@@ -644,7 +691,7 @@ fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
             .map(|item| (item.id, item.text))
             .collect(),
     };
-    if !(1..=8).contains(&criteria.len()) {
+    if !(1..=MAX_MATTER_CRITERIA).contains(&criteria.len()) {
         return Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"));
     }
     Ok(criteria
@@ -671,7 +718,7 @@ pub(super) fn rejected_initial_dispatch(doc: &Value, payload: &Value) -> bool {
         )
 }
 
-fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
+pub(super) fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
     let Some(previous) = epoch.checked_sub(1) else {
         return plan["createdAt"].as_str();
     };
@@ -720,14 +767,33 @@ pub(super) fn run_fact(
     let epoch = summary.follow_up_epoch.unwrap_or_default();
     let mut run = json!({
         "sessionId":summary.session_id,"followUpEpoch":epoch,
+        "workspaceId":summary.workspace_id,"planId":summary.plan_id,
+        "workerConversationId":plan["delegationOrigin"]["workerConversationId"],
         "role":"worker","executionMode":mode,"state":state,"hostStatus":summary.status,
         "approvalId":summary.approval_id,
         "startedAt":run_started_at(plan, epoch),"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
-    if let Some(binding) = crate::session_projection::session_delivery_binding(plan) {
+    if let Some(mut binding) = crate::session_projection::session_delivery_binding(plan) {
+        binding["branch"] = plan["deliveryBinding"]["branch"].clone();
+        binding["baselineCommit"] = plan["deliveryBinding"]["baselineCommit"].clone();
+        run["worktreeIdentity"] = json!(
+            binding["worktreePath"]
+                .as_str()
+                .and_then(|path| peer_store::matter::matter_directory_identity(Path::new(path)))
+        );
         run["deliveryBinding"] = binding;
+    }
+    if matches!(summary.status.as_str(), "result_ready" | "accepted") {
+        run["resultRevision"] = review::result_revision(plan).clone();
+        run["resultClean"] = plan["matterResultGit"]["clean"].clone();
+        run["resultCommit"] = plan["matterResultGit"]["commit"].as_str().map_or_else(
+            || plan["deliveryReview"]["snapshot"]["taskHead"].clone(),
+            |commit| json!(commit),
+        );
+        run["evidenceRefs"] = json!(review::result_evidence(plan));
+        run["acceptance"] = plan["resultAcceptance"].clone();
     }
     if state == "blocked" {
         run["nextAction"] = json!("retry-isolation");
@@ -751,32 +817,43 @@ mod tests {
         let scope = &entry.workspace_id;
         let parent = profile.agent_conversation_id.as_deref().unwrap();
         let service = MatterService::new(home.path());
-        let opened = service
-            .create_user(
-                scope,
-                "create",
-                Brief {
-                    title: "Run a checklist".into(),
-                    goal: "Verify the result".into(),
-                    constraints: vec![],
-                    done_means: DoneMeans::Items(
-                        (0..9)
-                            .map(|i| Criterion {
-                                id: format!("check-{i}"),
-                                text: format!("Check {i}"),
-                                status: CriterionStatus::Open,
-                                waiver_receipt_ref: None,
-                            })
-                            .collect(),
-                    ),
-                },
-            )
-            .unwrap();
+        let mut old_brief = Brief {
+            title: "Run a checklist".into(),
+            goal: "Verify the result".into(),
+            constraints: vec![],
+            done_means: DoneMeans::Items(
+                (0..9)
+                    .map(|i| Criterion {
+                        id: format!("check-{i}"),
+                        text: format!("Check {i}"),
+                        status: CriterionStatus::Open,
+                        waiver_receipt_ref: None,
+                    })
+                    .collect(),
+            ),
+        };
+        assert!(matches!(
+            service.create_user(scope, "oversized", old_brief.clone()),
+            Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"))
+        ));
+        let archive = old_brief.done_means.clone();
+        old_brief.done_means = DoneMeans::Text("Check the result".into());
+        let opened = service.create_user(scope, "create", old_brief).unwrap();
         let id = matter_id(&opened.receipt).unwrap();
         let original = MatterVersions {
             revision: 1,
             brief_revision: Some(1),
         };
+        // Pre-upgrade documents can still contain the original nine criteria.
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                let mut doc = tx.get(id)?;
+                doc["doneMeans"] = json!(archive);
+                tx.replace(id, original, &doc)?;
+                Ok(())
+            })
+            .unwrap();
         let op = Operation {
             scope,
             id: "dispatch",
@@ -790,9 +867,11 @@ mod tests {
             session_id: None,
             expected_epoch: None,
             review_commit: None,
+            require_independent_verifier: false,
             isolation: None,
             target_repo: None,
             base_ref: None,
+            handoff: None,
         };
         let reject = || {
             service.dispatch_run(
@@ -1111,9 +1190,11 @@ mod tests {
             session_id: None,
             expected_epoch: None,
             review_commit: commit,
+            require_independent_verifier: false,
             isolation: None,
             target_repo: None,
             base_ref: None,
+            handoff: None,
         };
         let shared = json!({"executionMode":"write","state":"running","git":claimed});
         let review = request(

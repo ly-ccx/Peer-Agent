@@ -1830,6 +1830,11 @@ fn project_session_value(
         .unwrap_or("");
 
     let mut session = Map::new();
+    if let Some(owner) = supervisor.project_matter_owner(summary, Some(plan))
+        && let Value::Object(owner) = json!(owner)
+    {
+        session.extend(owner);
+    }
     session.insert("sessionId".into(), json!(session_id));
     session.insert("workspaceId".into(), json!(workspace_id));
     session.insert("title".into(), json!(summary.title));
@@ -2114,6 +2119,14 @@ pub(crate) fn project_card_sessions(
 
 /// Project delegated sessions with optional ADR 134 scope/category/search/cursor pagination.
 pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> PagedSessions {
+    list_sessions_with_matter_owners(data_home, query, false)
+}
+
+pub fn list_sessions_with_matter_owners(
+    data_home: &Path,
+    query: &ListSessionsQuery<'_>,
+    fold: bool,
+) -> PagedSessions {
     let max_cap = if query.scope.is_some() || query.cursor.is_some() {
         100
     } else {
@@ -2208,6 +2221,15 @@ pub fn list_sessions_paged(data_home: &Path, query: &ListSessionsQuery<'_>) -> P
         matched.push((summary, plan));
     }
 
+    if fold && query.session_ids.is_none() && query.work_id.is_none() {
+        let mut owners = HashSet::new();
+        matched.retain(|(summary, plan)| {
+            let owner = supervisor
+                .project_matter_owner(summary, Some(plan))
+                .map(|owner| owner.matter_id);
+            owner.is_none_or(|id| owners.insert((summary.workspace_id.clone(), id)))
+        });
+    }
     let total_count = matched.len();
     let start_idx = match cursor {
         Some(c) => matched
@@ -2306,6 +2328,15 @@ pub fn get_session_projected(
     }
     let generation = supervisor.coordination_trace_generation(&summary.workspace_id);
     let plan = supervisor.read_plan(&summary.plan_id).ok()?;
+    if let Some(owner) = supervisor.project_matter_owner(summary, Some(&plan))
+        && !owner.run_available
+    {
+        let mut restricted = json!(owner);
+        restricted["workspaceId"] = json!(summary.workspace_id);
+        restricted["sessionId"] = json!(summary.session_id);
+        restricted["code"] = json!("MATTER_RUN_UNAVAILABLE");
+        return Some(restricted);
+    }
 
     let bucket_list: &[&str] = if detail == Some("report") {
         &REPORT_EXTRA_BUCKETS

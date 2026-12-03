@@ -1860,7 +1860,7 @@ impl ModelRequestShape {
         let instruction = match self {
             Self::Standard => return std::borrow::Cow::Borrowed(base),
             Self::FinalToolRound => {
-                "FINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. If you need to delegate work, call `spawn_session` now. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
+                "FINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. For new delegated work, call `create_matter` if needed. If the Matter already exists and is your frozen target, call `dispatch_matter_run`. Report only confirmed receipts. Use `spawn_session` for explicit without-Matter or legacy continuations. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
             }
             Self::Synthesis | Self::ProseSynthesisRetry => {
                 "FINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response because the per-turn tool-round limit has been reached. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
@@ -2614,9 +2614,6 @@ impl ProjectAgentRunner {
             }
             None => format!("turn-{}", uuid::Uuid::new_v4()),
         };
-        if direct_reissue.is_none() && !cancel.is_cancelled() {
-            direct_recovery::record_intake(&conv_store, opts, &turn_id, &intake_digest)?;
-        }
         let conversation_metadata = conv_store
             .read_metadata(opts.conversation_id)
             .ok()
@@ -2627,6 +2624,24 @@ impl ProjectAgentRunner {
         let thread = owned_conversation
             .filter(|meta| meta["role"] == "matter_thread")
             .map(|_| opts.conversation_id.to_owned());
+        let matter = crate::matter::MatterService::new(&self.data_home);
+        let matter_context = thread
+            .as_deref()
+            .map(|id| {
+                matter
+                    .turn_context(opts.workspace_id, id)
+                    .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))
+            })
+            .transpose()?;
+        if direct_reissue.is_none() && !cancel.is_cancelled() {
+            direct_recovery::record_intake(
+                &conv_store,
+                opts,
+                &turn_id,
+                &intake_digest,
+                matter_context.as_ref(),
+            )?;
+        }
         let provider_scope = match &thread {
             Some(id) => format!("matter:{id}\0provider:{}", model.provider()),
             None => format!("provider:{}", model.provider()),
@@ -2736,15 +2751,6 @@ impl ProjectAgentRunner {
                 .write(true)
                 .open(&conv_file);
         }
-        let matter = crate::matter::MatterService::new(&self.data_home);
-        let matter_context = thread
-            .as_deref()
-            .map(|id| {
-                matter
-                    .turn_context(opts.workspace_id, id)
-                    .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))
-            })
-            .transpose()?;
         let history_allowed = matter_context
             .as_ref()
             .is_none_or(|context| context["historyWithheld"] != true);
@@ -3461,7 +3467,15 @@ impl ProjectAgentRunner {
                             .and_then(|context| context["revision"].as_u64()),
                     )
                     .map(|(id, version)| (id.clone(), version)),
+                origin_chat_id: owned_conversation
+                    .filter(|meta| meta["role"] == "project_agent")
+                    .map(|_| opts.conversation_id.to_owned()),
+                allow_untracked_dispatch: opts
+                    .user_inputs
+                    .iter()
+                    .any(|input| crate::matter::tools::explicitly_without_matter(&input.text)),
                 can_create: thread.is_none()
+                    && !global
                     && opts.kind == "user"
                     && !current_input_anchors.is_empty(),
                 memory_refs: memory_refs.clone(),
@@ -4174,7 +4188,7 @@ impl ProjectAgentRunner {
                     call.arguments = arguments;
                 }
                 let handoff_tool = !rejected_coordination
-                    && (call_name == "spawn_session"
+                    && (matches!(call_name.as_str(), "spawn_session" | "dispatch_matter_run")
                         || (call_name == "message_session"
                             && call.arguments["intent"] == "followup"));
                 let handoff_id = format!("handoff-{call_id}");
@@ -4355,7 +4369,7 @@ impl ProjectAgentRunner {
                 {
                     all_pack_activations = false;
                 }
-                let tool_output = if success {
+                let mut tool_output = if success {
                     result["output"].clone()
                 } else {
                     let error = &result["error"];
@@ -4373,6 +4387,15 @@ impl ProjectAgentRunner {
                     }
                     Value::Object(output)
                 };
+                if thread.is_some()
+                    && workspace_tool
+                    && success
+                    && !direct_result.background
+                    && !direct_result.evidence_ref.is_empty()
+                    && let Some(output) = tool_output.as_object_mut()
+                {
+                    output.insert("evidenceRef".into(), json!(direct_result.evidence_ref));
+                }
                 let is_project_observation =
                     matches!(cap_id.as_str(), global_tools::LIST | global_tools::INSPECT);
                 let completed_observation = is_project_observation
