@@ -1086,6 +1086,16 @@ mod prefix_tests {
             }
             let body = fs::read(records.join("shadow.jsonl")).unwrap();
             let index = fs::read(records.join("index.jsonl")).unwrap();
+            assert_eq!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r0","role":"assistant","content":"changed"}),
+                        at,
+                    )
+                    .unwrap_err(),
+                StoreError::VersionChanged
+            );
             assert!(
                 store
                     .commit_classic_message(

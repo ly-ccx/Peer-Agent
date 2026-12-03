@@ -106,6 +106,22 @@ fn shadow_directory_catalog_and_registry() {
     let cached_paths = t.elapsed();
     assert_eq!(expected, paths);
     eprintln!("registry N=200 full={full_paths:?} verified={cached_paths:?}");
+    let changed = conversations.join("c3.jsonl");
+    let prior = fs::read_to_string(&changed).unwrap();
+    fs::write(
+        &changed,
+        prior.replace("bot 3 reply 119", "bot 3 reply NEW"),
+    )
+    .unwrap();
+    DIRECTORY_BODY_ROWS.set(0);
+    let revised = fast();
+    assert_eq!(DIRECTORY_BODY_ROWS.get(), 120);
+    assert_eq!(revised, full());
+    assert!(
+        revised
+            .iter()
+            .any(|row| row.item.preview.contains("reply NEW"))
+    );
     let request = crate::SubmitInputRequest {
         workspace_id: &seed,
         input_id: "queued-answer",
