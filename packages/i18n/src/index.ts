@@ -891,11 +891,22 @@ export type TranslationKey =
   | 'projectAgent.drawer.settings.advancedModels'
   | 'projectAgent.drawer.settings.save'
   | 'projectAgent.drawer.settings.avatar'
+  | 'projectAgent.drawer.settings.avatarWorkshop'
+  | 'projectAgent.drawer.settings.avatarAutoSaved'
+  | 'projectAgent.drawer.settings.avatarBareCoat'
+  | 'projectAgent.drawer.settings.avatarPhoto'
+  | 'projectAgent.drawer.settings.avatarTryOn'
+  | 'projectAgent.drawer.settings.avatarRemove'
+  | 'projectAgent.drawer.settings.avatarBubbleSync'
+  | 'projectAgent.drawer.settings.avatarColorSync'
+  | 'projectAgent.drawer.settings.avatarHint.coat'
+  | 'projectAgent.drawer.settings.avatarHint.head'
+  | 'projectAgent.drawer.settings.avatarHint.neck'
+  | 'projectAgent.drawer.settings.avatarCount.coat'
+  | 'projectAgent.drawer.settings.avatarCount.head'
+  | 'projectAgent.drawer.settings.avatarCount.neck'
   | 'projectAgent.drawer.settings.avatarNew'
-  | 'projectAgent.drawer.settings.avatarSummary'
   | 'projectAgent.drawer.settings.avatarClearAccessories'
-  | 'projectAgent.drawer.settings.avatarNoHead'
-  | 'projectAgent.drawer.settings.avatarNoNeck'
   | 'projectAgent.drawer.settings.avatarTab.head'
   | 'projectAgent.drawer.settings.avatarTab.neck'
   | 'projectAgent.drawer.settings.avatarHead.none'
@@ -2822,14 +2833,25 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.advancedModels': '更多角色与模型限制',
     'projectAgent.drawer.settings.save': '保存',
     'projectAgent.drawer.settings.avatar': '头像',
-    'projectAgent.drawer.settings.avatarNew': '随机换猫（组合）',
-    'projectAgent.drawer.settings.avatarSummary': '{color}底 · {head} · {neck}',
-    'projectAgent.drawer.settings.avatarClearAccessories': '清空配饰',
-    'projectAgent.drawer.settings.avatarNoHead': '无头饰',
-    'projectAgent.drawer.settings.avatarNoNeck': '无颈饰',
+    'projectAgent.drawer.settings.avatarWorkshop': '小猫形象工坊',
+    'projectAgent.drawer.settings.avatarAutoSaved': '已自动保存',
+    'projectAgent.drawer.settings.avatarBareCoat': '素颜原色 · 点下方挑件小配饰',
+    'projectAgent.drawer.settings.avatarPhoto': '自定义头像',
+    'projectAgent.drawer.settings.avatarTryOn': '试穿 · {name}',
+    'projectAgent.drawer.settings.avatarRemove': '卸下{name}',
+    'projectAgent.drawer.settings.avatarBubbleSync': '{color} · 同步气泡',
+    'projectAgent.drawer.settings.avatarColorSync': '{color} · 同步头像底色与聊天气泡',
+    'projectAgent.drawer.settings.avatarHint.coat': '悬停实时预览毛色，背景随主题色联动',
+    'projectAgent.drawer.settings.avatarHint.head': '悬停在上方小猫试戴，再点已选可卸下',
+    'projectAgent.drawer.settings.avatarHint.neck': '悬停在上方小猫试穿，再点已选可卸下',
+    'projectAgent.drawer.settings.avatarCount.coat': '{count} 款毛色',
+    'projectAgent.drawer.settings.avatarCount.head': '{count} 款头饰',
+    'projectAgent.drawer.settings.avatarCount.neck': '{count} 款颈饰',
+    'projectAgent.drawer.settings.avatarNew': '随机搭配',
+    'projectAgent.drawer.settings.avatarClearAccessories': '全部卸下',
     'projectAgent.drawer.settings.avatarTab.head': '头饰',
     'projectAgent.drawer.settings.avatarTab.neck': '颈饰',
-    'projectAgent.drawer.settings.avatarHead.none': '无',
+    'projectAgent.drawer.settings.avatarHead.none': '无头饰',
     'projectAgent.drawer.settings.avatarHead.beret': '贝雷帽',
     'projectAgent.drawer.settings.avatarHead.glasses': '圆眼镜',
     'projectAgent.drawer.settings.avatarHead.beanie': '毛线帽',
@@ -2837,15 +2859,15 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.avatarHead.straw': '草帽',
     'projectAgent.drawer.settings.avatarHead.headphones': '耳机',
     'projectAgent.drawer.settings.avatarHead.crown': '小皇冠',
-    'projectAgent.drawer.settings.avatarNeck.none': '无',
+    'projectAgent.drawer.settings.avatarNeck.none': '无颈饰',
     'projectAgent.drawer.settings.avatarNeck.bowtie': '蝴蝶结',
     'projectAgent.drawer.settings.avatarNeck.scarf': '小围巾',
     'projectAgent.drawer.settings.avatarNeck.sweater': '针织领',
     'projectAgent.drawer.settings.avatarNeck.moon': '月亮铃铛',
     'projectAgent.drawer.settings.avatarNeck.sailor': '水手领',
     'projectAgent.drawer.settings.avatarNeck.cape': '小披风',
-    'projectAgent.drawer.settings.avatarColor': '主题颜色（同步头像背景与聊天气泡）',
-    'projectAgent.drawer.settings.avatarTab.coat': '毛色花纹',
+    'projectAgent.drawer.settings.avatarColor': '主题色',
+    'projectAgent.drawer.settings.avatarTab.coat': '毛色',
     'projectAgent.drawer.settings.avatarCoat.circle': '黑猫',
     'projectAgent.drawer.settings.avatarCoat.square': '三花猫',
     'projectAgent.drawer.settings.avatarCoat.pill': '暖橘猫',
@@ -2854,7 +2876,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.avatarCoat.diamond': '奶牛猫',
     'projectAgent.drawer.settings.avatarCoat.triangle': '奶油布偶',
     'projectAgent.drawer.settings.avatarCoat.star': '银渐层',
-    'projectAgent.drawer.settings.avatarColorImageHint': '选择主题颜色会切换回生成头像。',
+    'projectAgent.drawer.settings.avatarColorImageHint': '选毛色、主题色或随机搭配可换回小猫。',
     'projectAgent.drawer.settings.avatarColor.0': '钴蓝',
     'projectAgent.drawer.settings.avatarColor.1': '珊瑚红',
     'projectAgent.drawer.settings.avatarColor.2': '琥珀橘',
@@ -4491,14 +4513,25 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.advancedModels': 'More roles and model limits',
     'projectAgent.drawer.settings.save': 'Save',
     'projectAgent.drawer.settings.avatar': 'Avatar',
-    'projectAgent.drawer.settings.avatarNew': 'Shuffle cat (combo)',
-    'projectAgent.drawer.settings.avatarSummary': '{color} background · {head} · {neck}',
-    'projectAgent.drawer.settings.avatarClearAccessories': 'Clear accessories',
-    'projectAgent.drawer.settings.avatarNoHead': 'No headwear',
-    'projectAgent.drawer.settings.avatarNoNeck': 'No neckwear',
+    'projectAgent.drawer.settings.avatarWorkshop': 'Cat avatar workshop',
+    'projectAgent.drawer.settings.avatarAutoSaved': 'Auto-saved',
+    'projectAgent.drawer.settings.avatarBareCoat': 'Bare coat · pick an accessory below',
+    'projectAgent.drawer.settings.avatarPhoto': 'Custom avatar',
+    'projectAgent.drawer.settings.avatarTryOn': 'Try on · {name}',
+    'projectAgent.drawer.settings.avatarRemove': 'Remove {name}',
+    'projectAgent.drawer.settings.avatarBubbleSync': '{color} · chat tint',
+    'projectAgent.drawer.settings.avatarColorSync': '{color} · matches avatar and chat bubbles',
+    'projectAgent.drawer.settings.avatarHint.coat': 'Hover to preview a coat',
+    'projectAgent.drawer.settings.avatarHint.head': 'Hover to try on. Select again to remove.',
+    'projectAgent.drawer.settings.avatarHint.neck': 'Hover to try on. Select again to remove.',
+    'projectAgent.drawer.settings.avatarCount.coat': '{count} coats',
+    'projectAgent.drawer.settings.avatarCount.head': '{count} styles',
+    'projectAgent.drawer.settings.avatarCount.neck': '{count} styles',
+    'projectAgent.drawer.settings.avatarNew': 'Shuffle',
+    'projectAgent.drawer.settings.avatarClearAccessories': 'Remove all',
     'projectAgent.drawer.settings.avatarTab.head': 'Headwear',
     'projectAgent.drawer.settings.avatarTab.neck': 'Neckwear',
-    'projectAgent.drawer.settings.avatarHead.none': 'None',
+    'projectAgent.drawer.settings.avatarHead.none': 'No headwear',
     'projectAgent.drawer.settings.avatarHead.beret': 'Beret',
     'projectAgent.drawer.settings.avatarHead.glasses': 'Round glasses',
     'projectAgent.drawer.settings.avatarHead.beanie': 'Beanie',
@@ -4506,14 +4539,14 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.avatarHead.straw': 'Straw hat',
     'projectAgent.drawer.settings.avatarHead.headphones': 'Headphones',
     'projectAgent.drawer.settings.avatarHead.crown': 'Little crown',
-    'projectAgent.drawer.settings.avatarNeck.none': 'None',
+    'projectAgent.drawer.settings.avatarNeck.none': 'No neckwear',
     'projectAgent.drawer.settings.avatarNeck.bowtie': 'Bow tie',
     'projectAgent.drawer.settings.avatarNeck.scarf': 'Scarf',
     'projectAgent.drawer.settings.avatarNeck.sweater': 'Knit collar',
     'projectAgent.drawer.settings.avatarNeck.moon': 'Moon bell',
     'projectAgent.drawer.settings.avatarNeck.sailor': 'Sailor collar',
     'projectAgent.drawer.settings.avatarNeck.cape': 'Little cape',
-    'projectAgent.drawer.settings.avatarColor': 'Theme color (avatar background and chat bubbles)',
+    'projectAgent.drawer.settings.avatarColor': 'Theme color',
     'projectAgent.drawer.settings.avatarTab.coat': 'Coat',
     'projectAgent.drawer.settings.avatarCoat.circle': 'Black cat',
     'projectAgent.drawer.settings.avatarCoat.square': 'Calico',
@@ -4523,7 +4556,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.settings.avatarCoat.diamond': 'Tuxedo',
     'projectAgent.drawer.settings.avatarCoat.triangle': 'Ragdoll',
     'projectAgent.drawer.settings.avatarCoat.star': 'Silver shaded',
-    'projectAgent.drawer.settings.avatarColorImageHint': 'Choosing a theme color switches back to a generated avatar.',
+    'projectAgent.drawer.settings.avatarColorImageHint': 'Pick a coat or theme color, or shuffle to switch back to a cat.',
     'projectAgent.drawer.settings.avatarColor.0': 'Cobalt blue',
     'projectAgent.drawer.settings.avatarColor.1': 'Coral red',
     'projectAgent.drawer.settings.avatarColor.2': 'Amber orange',

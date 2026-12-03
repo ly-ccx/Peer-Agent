@@ -16,7 +16,7 @@ function loadAvatar(imageData: unknown = null) {
   const imports: Record<string, unknown> = {
     react: { useEffect() {}, useState: () => [imageData] },
     'react/jsx-runtime': jsxRuntime,
-    '../clientApi': {}, './ExecutorIcon': {},
+    '../clientApi': {}, './ExecutorIcon': {}, './CatWorkshopPortrait': {},
     './botCatParts': catParts, './state/botAvatarState': avatarState,
     './state/useAvatarMotion': { useAvatarMotion: () => ({ active: false }) },
   };

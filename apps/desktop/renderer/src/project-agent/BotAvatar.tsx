@@ -2,6 +2,7 @@ import type { BotAvatar as BotAvatarModel, BotAvatarHead, BotAvatarNeck } from '
 import { useEffect, useState, type CSSProperties } from 'react';
 import { clientApi } from '../clientApi';
 import { CAT_INK, resolveCatAvatarConfig, type CatCoat } from './botCatParts';
+import { CatWorkshopPortrait } from './CatWorkshopPortrait';
 import { ExecutorIcon, type ExecutorKind } from './ExecutorIcon';
 import { useAvatarMotion } from './state/useAvatarMotion';
 import { botAvatarExpression, botAvatarMotion, type BotAvatarMood } from './state/botAvatarState';
@@ -12,6 +13,7 @@ export interface BotAvatarProps {
   readonly workspaceId: string;
   readonly mood?: BotAvatarMood;
   readonly animate?: boolean;
+  readonly workshop?: boolean;
   readonly executorKind?: ExecutorKind;
   readonly showExecutorBadge?: boolean;
 }
@@ -22,6 +24,7 @@ export function BotAvatar({
   workspaceId,
   mood = 'idle',
   animate = false,
+  workshop = false,
   executorKind = 'peer',
   showExecutorBadge = false,
 }: BotAvatarProps) {
@@ -82,7 +85,9 @@ export function BotAvatar({
       style={style}
       ref={motion.ref}
     >
-      <CatPortrait coat={coat} mood={mood} head={head} neck={neck} accent={theme.accent} />
+      {workshop
+        ? <CatWorkshopPortrait coatId={coat.id} head={head} neck={neck} accent={theme.accent} />
+        : <CatPortrait coat={coat} mood={mood} head={head} neck={neck} accent={theme.accent} />}
       {badge}
     </span>
   );
