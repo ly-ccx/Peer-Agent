@@ -4,8 +4,10 @@ use crate::{
     ConversationStore, HistorySnapshot, MessageCommit, StoreError,
     conversation_preview::facts,
     conversation_records::{ConversationRecords, RecentRows, update_metadata, write},
-    conversation_write::{locks, next_revision, revision, timestamp},
-    durable_jsonl as log, files, valid_id,
+    conversation_write::{locks, next_revision, timestamp},
+    durable_jsonl as log, files,
+    history::ExpectedSource,
+    valid_id,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
@@ -43,13 +45,12 @@ fn merge(row: &Value, patch: &Value) -> Result<Value, StoreError> {
 
 fn check_expected(
     records: &ConversationRecords<'_>,
-    expected: &HistorySnapshot,
+    expected: ExpectedSource<'_>,
     message: &str,
 ) -> Result<(), StoreError> {
-    if revision(&records.row.metadata)? != expected.history.content_revision
-        || records.snapshot(Vec::new()).source_revision != expected.source_revision
-    {
-        return Err(StoreError::VersionChanged);
+    crate::conversation_write::revision(&records.row.metadata)?;
+    if !expected.matches(&records.snapshot(Vec::new())) {
+        return Err(StoreError::VersionChanged.log_storage_error("conversation", "terminal_source"));
     }
     if records.excluded().is_some_and(|id| id != message) {
         return Err(StoreError::StreamStateInvalid);
@@ -79,7 +80,7 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = locks(&directory, Some(id), cancel)?;
         let records = ConversationRecords::open(&directory, id, cancel)?;
-        check_expected(&records, expected, message)?;
+        check_expected(&records, ExpectedSource::Strict(expected), message)?;
         let mut recent = RecentRows::new(4096, log::MAX_BYTES);
         let mut found = false;
         let count = records.scan(cancel, |line, row, _| {
@@ -129,7 +130,34 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_terminal_inner(expected, message, patch, at, cancel, 4096, |_| Ok(()))
+        self.commit_terminal_inner(
+            ExpectedSource::Strict(expected),
+            message,
+            patch,
+            at,
+            cancel,
+            4096,
+            |_| Ok(()),
+        )
+    }
+
+    pub fn commit_execution_terminal(
+        &self,
+        expected: &HistorySnapshot,
+        message: &str,
+        patch: &Value,
+        at: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<MessageCommit, StoreError> {
+        self.commit_terminal_inner(
+            ExpectedSource::Execution(expected),
+            message,
+            patch,
+            at,
+            cancel,
+            4096,
+            |_| Ok(()),
+        )
     }
 
     /// Commit the same terminal facts with a source-only receipt for browser dispatch.
@@ -140,13 +168,21 @@ impl ConversationStore {
         patch: &Value,
         at: &str,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_terminal_inner(expected, message, patch, at, None, 0, |_| Ok(()))
+        self.commit_terminal_inner(
+            ExpectedSource::Execution(expected),
+            message,
+            patch,
+            at,
+            None,
+            0,
+            |_| Ok(()),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn commit_terminal_inner(
         &self,
-        expected: &HistorySnapshot,
+        expected: ExpectedSource<'_>,
         message: &str,
         patch: &Value,
         at: &str,
@@ -154,8 +190,8 @@ impl ConversationStore {
         receipt_rows: usize,
         mut after: impl FnMut(&str) -> Result<(), StoreError>,
     ) -> Result<MessageCommit, StoreError> {
-        check_request(expected, message, patch, at)?;
-        let id = &expected.history.conversation_id;
+        check_request(expected.snapshot(), message, patch, at)?;
+        let id = &expected.snapshot().history.conversation_id;
         let directory = self.write_directory()?;
         let _held = locks(&directory, Some(id), cancel)?;
         let records = ConversationRecords::open(&directory, id, cancel)?;
@@ -255,26 +291,34 @@ impl ConversationStore {
         cancel: Option<&AtomicBool>,
         fail_after: &str,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_terminal_inner(expected, message, patch, at, cancel, 4096, |stage| {
-            if fail_after == format!("cancel:{stage}")
-                && let Some(cancel) = cancel
-            {
-                cancel.store(true, std::sync::atomic::Ordering::Release);
-            }
-            if fail_after == format!("exit:{stage}")
-                && self
-                    .directory
-                    .parent()
-                    .is_some_and(|root| root.join(".native-cli-fixture").is_file())
-            {
-                std::process::exit(86);
-            }
-            if stage == fail_after {
-                Err(StoreError::ReadFailed)
-            } else {
-                Ok(())
-            }
-        })
+        self.commit_terminal_inner(
+            ExpectedSource::Strict(expected),
+            message,
+            patch,
+            at,
+            cancel,
+            4096,
+            |stage| {
+                if fail_after == format!("cancel:{stage}")
+                    && let Some(cancel) = cancel
+                {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if fail_after == format!("exit:{stage}")
+                    && self
+                        .directory
+                        .parent()
+                        .is_some_and(|root| root.join(".native-cli-fixture").is_file())
+                {
+                    std::process::exit(86);
+                }
+                if stage == fail_after {
+                    Err(StoreError::ReadFailed)
+                } else {
+                    Ok(())
+                }
+            },
+        )
     }
 }
 
@@ -363,14 +407,21 @@ mod tests {
             let (root, store) = seeded();
             let patch = json!({"content":PATCH});
             let initial = store.read_execution_history("turn").unwrap();
-            let result =
-                store.commit_terminal_inner(&initial, "answer", &patch, AT, None, 0, |stage| {
+            let result = store.commit_terminal_inner(
+                ExpectedSource::Strict(&initial),
+                "answer",
+                &patch,
+                AT,
+                None,
+                0,
+                |stage| {
                     if stage == interrupted {
                         Err(StoreError::ReadFailed)
                     } else {
                         Ok(())
                     }
-                });
+                },
+            );
             assert!(matches!(result, Err(StoreError::CommitUncertain)));
             drop(store);
             let reopened = ConversationStore::new(root.path());

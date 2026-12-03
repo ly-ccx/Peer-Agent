@@ -673,7 +673,7 @@ impl Host<'_> {
             let (observed, prefix) = self
                 .store
                 .browser_dispatch_history(&self.identity.conversation_id, None)?;
-            if observed.source_revision != self.expected.source_revision {
+            if !observed.same_execution_source(&self.expected) {
                 return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
             }
             Some(prefix)
@@ -917,6 +917,9 @@ impl Host<'_> {
                     .store
                     .browser_dispatch_history(&self.identity.conversation_id, Some(prefix))
                     .map_err(|_| HostError("CONTEXT_SNAPSHOT_CHANGED"))?;
+                if !current.same_authority_after_content_commit(&self.expected) {
+                    return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+                }
                 self.expected = current;
                 *prefix = advanced;
             }
@@ -925,7 +928,7 @@ impl Host<'_> {
         let fresh = self
             .store
             .read_execution_history(&self.identity.conversation_id)?;
-        if fresh.source_revision == self.expected.source_revision
+        if fresh.same_execution_source(&self.expected)
             && fresh.history.content_revision == self.expected.history.content_revision
         {
             return Ok(());
@@ -941,12 +944,13 @@ impl Host<'_> {
                         .all(|row| row["role"] == "user" && row["kind"] == "user_input")
             })
             .ok_or(HostError("CONTEXT_SNAPSHOT_CHANGED"))?;
-        if self
-            .expected
-            .history
-            .content_revision
-            .checked_add(additional.len() as u64)
-            != Some(fresh.history.content_revision)
+        if !fresh.same_authority_after_content_commit(&self.expected)
+            || self
+                .expected
+                .history
+                .content_revision
+                .checked_add(additional.len() as u64)
+                != Some(fresh.history.content_revision)
         {
             return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
         }

@@ -16,7 +16,139 @@ pub struct HistorySnapshot {
     pub history: PersistedHistory,
     pub source_revision: String,
     pub(crate) index_version: Option<files::FileIdentity>,
+    pub(crate) execution: ExecutionSource,
 }
+
+/// Private Store witness bound to the strict source from which it was sampled.
+/// A timestamp alone never witnesses a display edit.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecutionSource {
+    strict: String,
+    metadata: std::sync::Arc<Value>,
+    body_stream: String,
+}
+
+fn same_other_fields(a: &Value, b: &Value, owned: &[&str]) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    a.iter()
+        .all(|(k, v)| owned.contains(&k.as_str()) || b.get(k) == Some(v))
+        && b.keys()
+            .all(|k| owned.contains(&k.as_str()) || a.contains_key(k))
+}
+
+impl ExecutionSource {
+    pub(crate) fn new(
+        strict: &str,
+        metadata: &Value,
+        files: &[Option<files::FileIdentity>],
+    ) -> Self {
+        Self {
+            strict: strict.into(),
+            metadata: std::sync::Arc::new(metadata.clone()),
+            body_stream: files::fingerprint(files),
+        }
+    }
+
+    fn continues(&self, previous: &Self) -> bool {
+        const DISPLAY: &[&str] = &[
+            "title",
+            "titleSource",
+            "pinnedAt",
+            "pinnedOrder",
+            "updatedAt",
+            "preview",
+        ];
+        let (before, current) = (previous.metadata.as_ref(), self.metadata.as_ref());
+        let changed = |key| before.get(key) != current.get(key);
+        let renamed = changed("title") || changed("titleSource");
+        let pinned = changed("pinnedAt") || changed("pinnedOrder");
+        if (!renamed && !pinned)
+            || self.body_stream != previous.body_stream
+            || !same_other_fields(before, current, DISPLAY)
+        {
+            return false;
+        }
+        if (changed("title") && !current["title"].is_string())
+            || (changed("titleSource") && !current["titleSource"].is_string())
+            || (changed("updatedAt")
+                && !current["updatedAt"]
+                    .as_str()
+                    .is_some_and(crate::conversation_write::timestamp))
+            || (changed("pinnedAt")
+                && !current["pinnedAt"].is_null()
+                && !current["pinnedAt"]
+                    .as_str()
+                    .is_some_and(crate::conversation_write::timestamp))
+            || (changed("pinnedOrder")
+                && !current["pinnedOrder"].is_null()
+                && !current["pinnedOrder"].is_i64())
+        {
+            return false;
+        }
+        if !renamed {
+            return !changed("preview");
+        }
+        if !same_other_fields(
+            &before["preview"],
+            &current["preview"],
+            &["title", "updatedAt"],
+        ) {
+            return false;
+        }
+        // Use the actual preview writer, including its whitespace and 80-character rule.
+        let mut projection = serde_json::json!({"title": current["title"]});
+        crate::conversation_preview::set_preview(&mut projection, None);
+        let preview = &current["preview"];
+        if preview["title"] != projection["preview"]["title"] {
+            return false;
+        }
+        let instant = |value: &Value| {
+            time::OffsetDateTime::parse(
+                value.as_str()?,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .ok()
+        };
+        let Some(renamed_at) = instant(&preview["updatedAt"]) else {
+            return false;
+        };
+        if preview["updatedAt"] == current["updatedAt"] {
+            return true;
+        }
+        // Pinning can follow the rename before either is sampled. Its timestamp
+        // then owns the top-level mirror while the preview still dates the rename.
+        pinned
+            && current["pinnedAt"] == current["updatedAt"]
+            && instant(&current["pinnedAt"]).is_some_and(|at| renamed_at <= at)
+            && instant(&before["updatedAt"]).is_some_and(|at| at <= renamed_at)
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum ExpectedSource<'a> {
+    Strict(&'a HistorySnapshot),
+    Execution(&'a HistorySnapshot),
+}
+
+impl<'a> ExpectedSource<'a> {
+    pub(crate) fn snapshot(self) -> &'a HistorySnapshot {
+        match self {
+            Self::Strict(s) | Self::Execution(s) => s,
+        }
+    }
+
+    pub(crate) fn matches(self, current: &HistorySnapshot) -> bool {
+        match self {
+            Self::Strict(expected) => {
+                expected.source_revision == current.source_revision
+                    && expected.history.content_revision == current.history.content_revision
+            }
+            Self::Execution(expected) => current.same_execution_source(expected),
+        }
+    }
+}
+
 /// In-memory witness for the committed prefix observed before a browser approval.
 pub struct BrowserHistoryPrefix {
     conversation: String,
@@ -26,6 +158,107 @@ pub struct BrowserHistoryPrefix {
 }
 
 impl HistorySnapshot {
+    /// Check this later observation against a previously admitted source.
+    pub fn same_execution_source(&self, other: &Self) -> bool {
+        self.history.conversation_id == other.history.conversation_id
+            && self.history.content_revision == other.history.content_revision
+            && self.execution.strict == self.source_revision
+            && other.execution.strict == other.source_revision
+            && (self.source_revision == other.source_revision
+                || self.execution.continues(&other.execution))
+    }
+
+    /// A late observation may be recorded after other committed messages. Callers
+    /// must separately verify the specific intent or the exact appended prefix.
+    /// The conversation's authority, run, unknown fields and sidecar stay bound.
+    pub fn same_authority_after_content_commit(&self, previous: &Self) -> bool {
+        let old = previous.execution.metadata.as_ref();
+        let new = self.execution.metadata.as_ref();
+        self.execution.strict == self.source_revision
+            && previous.execution.strict == previous.source_revision
+            && self.history.conversation_id == previous.history.conversation_id
+            && self.history.content_revision > previous.history.content_revision
+            && self.history.excluded_from_message_id.is_none()
+            && previous.history.excluded_from_message_id.is_none()
+            && new["contextSnapshot"].is_null()
+            && same_other_fields(
+                old,
+                new,
+                &[
+                    "messageCount",
+                    "contentRevision",
+                    "updatedAt",
+                    "contextSnapshot",
+                    "preview",
+                ],
+            )
+            && same_other_fields(
+                &old["preview"],
+                &new["preview"],
+                &[
+                    "conversationId",
+                    "title",
+                    "excerpt",
+                    "updatedAt",
+                    "contentRevision",
+                    "availability",
+                    "messageId",
+                    "role",
+                    "kind",
+                    "at",
+                    "question",
+                    "attachmentNames",
+                    "countUnread",
+                    "surfacing",
+                ],
+            )
+    }
+
+    /// A result-only patch leaves the message count and all public preview facts
+    /// intact. Rebuild the exact metadata the terminal writer would have published.
+    pub fn same_result_publication(&self, prior: &Self) -> bool {
+        let metadata = self.execution.metadata.as_ref();
+        let Some(at) = metadata["updatedAt"]
+            .as_str()
+            .filter(|at| crate::conversation_write::timestamp(at))
+        else {
+            return false;
+        };
+        let Some(count) = prior.execution.metadata["messageCount"].as_u64() else {
+            return false;
+        };
+        if !self.same_authority_after_content_commit(prior)
+            || prior.history.content_revision.checked_add(1) != Some(self.history.content_revision)
+        {
+            return false;
+        }
+        let mut expected = prior.execution.metadata.as_ref().clone();
+        crate::conversation_records::update_metadata(
+            &mut expected,
+            count,
+            self.history.content_revision,
+            at,
+            None,
+        );
+        expected == *metadata
+    }
+
+    /// Carry an admitted source across an async operation without copying its transcript.
+    pub fn source_only(&self) -> Self {
+        Self {
+            history: peer_protocol::PersistedHistory {
+                messages: Vec::new(),
+                conversation_id: self.history.conversation_id.clone(),
+                content_revision: self.history.content_revision,
+                excluded_from_message_id: self.history.excluded_from_message_id.clone(),
+                requires_runtime_check: self.history.requires_runtime_check,
+            },
+            source_revision: self.source_revision.clone(),
+            index_version: self.index_version.clone(),
+            execution: self.execution.clone(),
+        }
+    }
+
     /// Check the whole index observed by this Store transaction before
     /// publishing a replacement of that file.
     pub(crate) fn check_index(&self, index: &Path) -> Result<(), StoreError> {
@@ -66,7 +299,7 @@ pub(crate) fn read_stable_snapshot<T>(
             result => return result,
         }
     }
-    read().map_err(|error| error.log_storage_error("conversation", "read"))
+    read()
 }
 
 fn rows(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Vec<Value>, StoreError> {
@@ -93,7 +326,15 @@ impl ConversationStore {
         if !valid_id(conversation_id, false) {
             return Err(StoreError::InvalidInput);
         }
-        read_stable_snapshot(|| self.read_metadata_snapshot(conversation_id))
+        match self.read_metadata_snapshot(conversation_id) {
+            Err(StoreError::VersionChanged) => {
+                let _held =
+                    crate::conversation_write::locks(&self.directory, Some(conversation_id), None)?;
+                self.read_metadata_snapshot(conversation_id)
+                    .map_err(|error| error.log_storage_error("conversation", "metadata"))
+            }
+            result => result,
+        }
     }
 
     fn read_metadata_snapshot(
@@ -135,9 +376,18 @@ impl ConversationStore {
         if !valid_id(conversation_id, false) || budget == 0 || budget > MAX_HISTORY_BYTES {
             return Err(StoreError::InvalidInput);
         }
-        read_stable_snapshot(|| {
-            self.read_committed_snapshot(conversation_id, expected_revision, budget)
-        })
+        let index = self.directory.join("index.jsonl");
+        let initial = identity(&index)?;
+        let read = || self.read_committed_snapshot(conversation_id, expected_revision, budget);
+        match read_stable_snapshot(read) {
+            Err(StoreError::VersionChanged) if identity(&index)? != initial => {
+                let _held =
+                    crate::conversation_write::locks(&self.directory, Some(conversation_id), None)?;
+                read()
+            }
+            result => result,
+        }
+        .map_err(|error| error.log_storage_error("conversation", "read_committed"))
     }
 
     /// Fold facts from a stable committed source with one bounded JSONL row
@@ -148,23 +398,39 @@ impl ConversationStore {
         initial: impl Fn() -> T,
         mut visit: impl FnMut(&mut T, Value, usize) -> Result<(), StoreError>,
     ) -> Result<(T, HistorySnapshot), StoreError> {
+        self.fold_history(id, false, initial, |acc, row, line| {
+            visit(acc, row, line.len())
+        })
+    }
+
+    fn fold_history<T>(
+        &self,
+        id: &str,
+        locked: bool,
+        initial: impl Fn() -> T,
+        mut visit: impl FnMut(&mut T, Value, &[u8]) -> Result<(), StoreError>,
+    ) -> Result<(T, HistorySnapshot), StoreError> {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
         read_stable_snapshot(|| {
-            let records = crate::conversation_records::ConversationRecords::open_for_read(
-                &self.directory,
-                id,
-            )?;
+            use crate::conversation_records::ConversationRecords;
+            let records = if locked {
+                ConversationRecords::open(&self.directory, id, None)?
+            } else {
+                ConversationRecords::open_execution_read(&self.directory, id)?
+            };
             let mut result = initial();
             let count = records.scan(None, |line, row, committed| {
                 if let Some(row) = row.filter(|_| committed) {
-                    visit(&mut result, row, line.len())?;
+                    visit(&mut result, row, line)?;
                 }
                 Ok(())
             })?;
-            if records.row.metadata["messageCount"].is_number() {
-                records.indexed_count(count)?;
+            if records.row.metadata["messageCount"].is_number()
+                && records.indexed_count(count)? != count
+            {
+                return Err(StoreError::CommitUncertain);
             }
             if records.revision > 0 && records.body_version.is_none() {
                 return Err(StoreError::HistoryMissing);
@@ -184,7 +450,7 @@ impl ConversationStore {
             return Err(StoreError::InvalidInput);
         }
         read_stable_snapshot(|| {
-            let records = crate::conversation_records::ConversationRecords::open_for_read(
+            let records = crate::conversation_records::ConversationRecords::open_execution_read(
                 &self.directory,
                 id,
             )?;
@@ -227,7 +493,10 @@ impl ConversationStore {
             let source = records.snapshot(Vec::new());
             if compacted && (rows > 4096 || bytes > MAX_HISTORY_BYTES - 2) {
                 // An out-of-window marker still needs the standard retained-origin validation.
-                if self.read_execution_history(id)?.source_revision != source.source_revision {
+                if !self
+                    .read_execution_history(id)?
+                    .same_execution_source(&source)
+                {
                     return Err(StoreError::VersionChanged);
                 }
             }
@@ -264,16 +533,14 @@ impl ConversationStore {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let matches = |current: &HistorySnapshot| {
-            current.source_revision == expected.source_revision
-                && current.history.content_revision == expected.history.content_revision
-        };
+        let matches = |current: &HistorySnapshot| current.same_execution_source(expected);
         if use_identity {
             let result = read_stable_snapshot(|| {
-                let records = crate::conversation_records::ConversationRecords::open_for_read(
-                    &self.directory,
-                    id,
-                )?;
+                let records =
+                    crate::conversation_records::ConversationRecords::open_execution_read(
+                        &self.directory,
+                        id,
+                    )?;
                 // Coarse timestamps or filesystems without physical file identity
                 // cannot attest that a previously parsed body is unchanged.
                 let strong = |v: &files::FileIdentity| {
@@ -299,13 +566,23 @@ impl ConversationStore {
     /// Read a bounded execution window. If the window crosses a compaction
     /// boundary, retain the marker and resolve its exact selected origins.
     pub fn read_execution_history(&self, id: &str) -> Result<HistorySnapshot, StoreError> {
+        self.execution_history(id, false)
+    }
+
+    pub(crate) fn execution_history(
+        &self,
+        id: &str,
+        locked: bool,
+    ) -> Result<HistorySnapshot, StoreError> {
         use crate::conversation_records::RecentRows;
         const WINDOW_ROWS: usize = 4096;
         const WINDOW_BYTES: usize = MAX_HISTORY_BYTES - 2;
-        let (window, mut snapshot) = self.fold_committed(
+        let (window, mut snapshot) = self.fold_history(
             id,
+            locked,
             || (RecentRows::new(WINDOW_ROWS, WINDOW_BYTES), None, 0usize),
-            |(recent, boundary, ordinal), row, bytes| {
+            |(recent, boundary, ordinal), row, line| {
+                let bytes = line.len();
                 if compaction_marker(&row).is_some() {
                     *boundary = Some((*ordinal, row.clone(), bytes));
                 }
@@ -337,8 +614,9 @@ impl ConversationStore {
             if marker_bytes > WINDOW_BYTES {
                 return Err(StoreError::ContextInvalid);
             }
-            let ((mut retained, tail, total, reserved), observed) = self.fold_committed(
+            let ((mut retained, tail, total, reserved), observed) = self.fold_history(
                 id,
+                locked,
                 || {
                     (
                         Vec::new(),
@@ -347,7 +625,8 @@ impl ConversationStore {
                         marker_bytes,
                     )
                 },
-                |(retained, tail, ordinal, reserved), row, bytes| {
+                |(retained, tail, ordinal, reserved), row, line| {
+                    let bytes = line.len();
                     let at = *ordinal;
                     *ordinal += 1;
                     if row["id"].as_str().is_some_and(|id| ids.contains(id)) {
@@ -375,7 +654,7 @@ impl ConversationStore {
                     Ok(())
                 },
             )?;
-            if observed.source_revision != snapshot.source_revision {
+            if !observed.same_execution_source(&snapshot) {
                 return Err(StoreError::VersionChanged);
             }
             if ordered.len() != retained.len() {
@@ -415,6 +694,35 @@ impl ConversationStore {
         )?;
         snapshot.history.messages.extend(message);
         Ok(snapshot)
+    }
+
+    /// Bind an observed intent to its position and every other committed record.
+    /// An identical concurrent result publication can then be recognized without
+    /// retaining the rest of the history or dispatching the operation again.
+    pub fn read_tool_intent(
+        &self,
+        id: &str,
+        message_id: &str,
+    ) -> Result<(HistorySnapshot, [u8; 32]), StoreError> {
+        let ((target, digest), mut snapshot) = self.fold_history(
+            id,
+            false,
+            || (None, Sha256::new()),
+            |(target, digest), row, line| {
+                if row["id"] == message_id {
+                    if target.replace(row).is_some() {
+                        return Err(StoreError::HistoryCorrupt);
+                    }
+                    digest.update(0u64.to_be_bytes());
+                } else {
+                    digest.update((line.len() as u64).to_be_bytes());
+                    digest.update(line);
+                }
+                Ok(())
+            },
+        )?;
+        snapshot.history.messages.extend(target);
+        Ok((snapshot, digest.finalize().into()))
     }
 
     /// Read the latest committed rows of one kind in chronological order.
@@ -543,6 +851,7 @@ impl ConversationStore {
         if before != after {
             return Err(StoreError::VersionChanged);
         }
+        let strict = source_revision(&Sha256::digest(index_line).into(), &before[1..]);
         Ok(HistorySnapshot {
             history: PersistedHistory {
                 conversation_id: conversation_id.to_owned(),
@@ -551,7 +860,8 @@ impl ConversationStore {
                 excluded_from_message_id: excluded,
                 requires_runtime_check: true,
             },
-            source_revision: source_revision(&Sha256::digest(index_line).into(), &before[1..]),
+            execution: ExecutionSource::new(&strict, &meta, &before[1..]),
+            source_revision: strict,
             index_version: before.into_iter().next().flatten(),
         })
     }

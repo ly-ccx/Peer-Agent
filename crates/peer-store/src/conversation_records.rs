@@ -10,6 +10,31 @@ use std::{
     sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
 
+#[cfg(feature = "test-fixtures")]
+type SampleHook = std::rc::Rc<dyn Fn(&str, &str)>;
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static SAMPLE_HOOK: std::cell::RefCell<Option<SampleHook>> = Default::default();
+}
+#[cfg(feature = "test-fixtures")]
+impl crate::ConversationStore {
+    pub fn fixture_sample_hook(hook: impl Fn(&str, &str) + 'static) -> impl Drop {
+        struct Reset(Option<SampleHook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SAMPLE_HOOK.with(|slot| slot.replace(self.0.take()));
+            }
+        }
+        Reset(SAMPLE_HOOK.with(|slot| slot.replace(Some(std::rc::Rc::new(hook)))))
+    }
+}
+#[cfg(feature = "test-fixtures")]
+fn sample_hook(id: &str, phase: &str) {
+    if let Some(hook) = SAMPLE_HOOK.with(|slot| slot.borrow().clone()) {
+        hook(id, phase);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct IndexRow {
     pub metadata: Value,
@@ -66,6 +91,13 @@ type CachedIndex = (PathBuf, IndexSlot);
 pub(crate) fn read_index_snapshot(
     path: &Path,
 ) -> Result<Arc<ConversationIndexSnapshot>, StoreError> {
+    read_cached_index(path, None)
+}
+
+fn read_cached_index(
+    path: &Path,
+    _sampling_id: Option<&str>,
+) -> Result<Arc<ConversationIndexSnapshot>, StoreError> {
     static CACHE: OnceLock<Mutex<VecDeque<CachedIndex>>> = OnceLock::new();
     const MAX_CACHED_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_CACHED_ROOTS: usize = 2;
@@ -92,6 +124,12 @@ pub(crate) fn read_index_snapshot(
     let mut rows = HashMap::new();
     let identity = log::scan_records(path, None, |bytes, row| {
         if let Some(metadata) = row {
+            #[cfg(feature = "test-fixtures")]
+            if rows.is_empty()
+                && let Some(id) = _sampling_id
+            {
+                sample_hook(id, "index_scan");
+            }
             let id = message_id(&metadata)?.to_owned();
             if rows.insert(id, (metadata, digest(bytes))).is_some() {
                 return Err(StoreError::HistoryCorrupt);
@@ -201,6 +239,7 @@ pub(crate) struct ConversationRecords<'a> {
     pub body_version: Option<files::FileIdentity>,
     pub stream_version: Option<files::FileIdentity>,
     pub marker: Option<Value>,
+    revalidate_target: bool,
 }
 
 impl<'a> ConversationRecords<'a> {
@@ -216,10 +255,26 @@ impl<'a> ConversationRecords<'a> {
 
     pub fn open_for_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
         let index = directory.join("index.jsonl");
-        let snapshot = read_index_snapshot(&index)?;
+        let snapshot = read_cached_index(&index, Some(id))?;
         snapshot.check(&index)?;
         let row = snapshot.rows.get(id).cloned().ok_or(StoreError::NotFound)?;
         Self::from_index_row(directory, id, index, row)
+    }
+
+    /// Optimistic execution reads can outlive an unrelated index publication.
+    /// Only sampling the target row requires the writer lock order, never folding its body.
+    pub fn open_execution_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
+        #[cfg(feature = "test-fixtures")]
+        sample_hook(id, "before_index");
+        let mut records = match Self::open_for_read(directory, id) {
+            Err(StoreError::VersionChanged) => {
+                let _held = crate::conversation_write::locks(directory, Some(id), None)?;
+                Self::open(directory, id, None)?
+            }
+            result => result?,
+        };
+        records.revalidate_target = true;
+        Ok(records)
     }
 
     fn from_index_row(
@@ -248,6 +303,7 @@ impl<'a> ConversationRecords<'a> {
             body_version,
             stream_version,
             marker,
+            revalidate_target: false,
         };
         records.check()?;
         Ok(records)
@@ -271,6 +327,10 @@ impl<'a> ConversationRecords<'a> {
         let mut count = 0;
         let observed = log::scan_records(&self.body, cancel, |bytes, row| {
             if let Some(row) = &row {
+                #[cfg(feature = "test-fixtures")]
+                if count == 0 && self.revalidate_target {
+                    sample_hook(self.id, "body_scan");
+                }
                 let id = message_id(row)?;
                 if excluded == Some(id) {
                     committed = false;
@@ -279,6 +339,10 @@ impl<'a> ConversationRecords<'a> {
             }
             visit(bytes, row, committed)
         });
+        #[cfg(feature = "test-fixtures")]
+        if self.revalidate_target {
+            sample_hook(self.id, "after_scan");
+        }
         self.check()?;
         if observed? != self.body_version {
             return Err(StoreError::VersionChanged);
@@ -290,11 +354,31 @@ impl<'a> ConversationRecords<'a> {
     }
 
     pub fn check(&self) -> Result<(), StoreError> {
-        if files::identity(&self.index)? != self.row.version
-            || files::identity(&self.body)? != self.body_version
+        if files::identity(&self.index)? != self.row.version {
+            if !self.revalidate_target {
+                return Err(StoreError::VersionChanged);
+            }
+            let directory = self.index.parent().ok_or(StoreError::InvalidInput)?;
+            let _held = crate::conversation_write::locks(directory, Some(self.id), None)?;
+            let current = find_index_row(&self.index, self.id, None)?;
+            if current
+                .as_ref()
+                .is_none_or(|row| row.digest != self.row.digest)
+            {
+                return Err(
+                    StoreError::VersionChanged.log_storage_error("conversation", "index_row")
+                );
+            }
+            return self.check_body_stream();
+        }
+        self.check_body_stream()
+    }
+
+    fn check_body_stream(&self) -> Result<(), StoreError> {
+        if files::identity(&self.body)? != self.body_version
             || files::identity(&self.stream)? != self.stream_version
         {
-            return Err(StoreError::VersionChanged);
+            return Err(StoreError::VersionChanged.log_storage_error("conversation", "body_stream"));
         }
         Ok(())
     }
@@ -337,6 +421,7 @@ impl<'a> ConversationRecords<'a> {
     pub fn snapshot(&self, messages: Vec<Value>) -> HistorySnapshot {
         self.build_snapshot(
             self.revision,
+            &self.row.metadata,
             self.row.digest,
             self.row.version.clone(),
             self.body_version.clone(),
@@ -353,8 +438,13 @@ impl<'a> ConversationRecords<'a> {
         excluded: Option<String>,
         messages: Vec<Value>,
     ) -> Result<HistorySnapshot, StoreError> {
+        let published_meta = encoded_meta
+            .map(serde_json::from_slice::<Value>)
+            .transpose()
+            .map_err(|_| StoreError::HistoryCorrupt)?;
         Ok(self.build_snapshot(
             revision,
+            published_meta.as_ref().unwrap_or(&self.row.metadata),
             encoded_meta.map_or(self.row.digest, digest),
             files::identity(&self.index)?,
             files::identity(&self.body)?,
@@ -368,6 +458,7 @@ impl<'a> ConversationRecords<'a> {
     fn build_snapshot(
         &self,
         revision: u64,
+        metadata: &Value,
         index_digest: [u8; 32],
         index_version: Option<files::FileIdentity>,
         body: Option<files::FileIdentity>,
@@ -375,6 +466,8 @@ impl<'a> ConversationRecords<'a> {
         excluded: Option<String>,
         messages: Vec<Value>,
     ) -> HistorySnapshot {
+        let files = [body, stream];
+        let strict = source_revision(&index_digest, &files);
         HistorySnapshot {
             history: PersistedHistory {
                 conversation_id: self.id.to_owned(),
@@ -383,7 +476,8 @@ impl<'a> ConversationRecords<'a> {
                 excluded_from_message_id: excluded,
                 requires_runtime_check: true,
             },
-            source_revision: source_revision(&index_digest, &[body, stream]),
+            execution: crate::history::ExecutionSource::new(&strict, metadata, &files),
+            source_revision: strict,
             index_version,
         }
     }

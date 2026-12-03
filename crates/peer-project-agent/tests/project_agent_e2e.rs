@@ -12658,3 +12658,7 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
     assert!(ledger.inspect_owned_resources(&[scope]).unwrap().is_none());
     host.close();
 }
+
+#[cfg(feature = "test-fixtures")]
+#[path = "project_agent_e2e/execution_concurrency.rs"]
+mod execution_concurrency;

@@ -113,8 +113,8 @@ impl ConversationExecutionToken {
 pub struct ConversationMetadataPublication {
     conversation: String,
     content_revision: u64,
-    before: String,
-    after: String,
+    before: HistorySnapshot,
+    after: HistorySnapshot,
 }
 impl ConversationMetadataPublication {
     pub fn advance(
@@ -125,16 +125,28 @@ impl ConversationMetadataPublication {
     ) -> Result<&str, StoreError> {
         if conversation != self.conversation
             || revision != self.content_revision
-            || source != self.before
+            || source != self.before.source_revision
         {
             return Err(StoreError::ContextConflict);
         }
-        Ok(&self.after)
+        Ok(&self.after.source_revision)
     }
+    /// Advance the exact source witnessed by the execution, preserving its local history window.
+    pub fn advance_execution(&self, expected: &mut HistorySnapshot) -> Result<(), StoreError> {
+        if !self.before.same_execution_source(expected) {
+            return Err(StoreError::ContextConflict
+                .log_storage_error("conversation", "publication_predecessor"));
+        }
+        let mut next = self.after.source_only();
+        std::mem::swap(&mut expected.history.messages, &mut next.history.messages);
+        *expected = next;
+        Ok(())
+    }
+
     pub fn chain(self, next: Self) -> Result<Self, StoreError> {
         if self.conversation != next.conversation
             || self.content_revision != next.content_revision
-            || self.after != next.before
+            || !next.before.same_execution_source(&self.after)
         {
             return Err(StoreError::ContextConflict);
         }
@@ -248,9 +260,7 @@ impl ConversationStore {
                 return Err(StoreError::CommitUncertain);
             }
             let current = records.snapshot(Vec::new());
-            if current.source_revision != expected.source_revision
-                || current.history.content_revision != expected.history.content_revision
-            {
+            if !current.same_execution_source(expected) {
                 return Err(StoreError::VersionChanged);
             }
             if records.excluded().is_some() {
@@ -404,8 +414,8 @@ impl ConversationStore {
             Ok(ConversationMetadataPublication {
                 conversation: records.id.to_owned(),
                 content_revision: records.revision,
-                before: current.source_revision,
-                after: fresh.source_revision,
+                before: current,
+                after: fresh,
             })
         })();
         finish.map_err(|error: StoreError| {
