@@ -12,7 +12,7 @@ use std::{
 };
 
 const DATABASE: &str = "routines.sqlite";
-const WRITER_FLOOR: i64 = 1;
+const WRITER_FLOOR: i64 = 2;
 type Result<T> = std::result::Result<T, StoreError>;
 
 pub struct RoutineStore {
@@ -114,11 +114,22 @@ impl RoutineStore {
                      CREATE TABLE settings (key TEXT PRIMARY KEY, data TEXT NOT NULL);",
                     )
                     .map_err(store_error)?;
-                transaction
-                    .pragma_update(None, "user_version", WRITER_FLOOR)
-                    .map_err(store_error)?;
             }
+            1 => {}
             _ => return Err(StoreError::VersionChanged.into()),
+        }
+        if floor < WRITER_FLOOR {
+            transaction
+                .execute_batch(
+                    "DROP INDEX routine_due;
+                 CREATE INDEX routine_due_id ON routine(due,id) WHERE due IS NOT NULL;
+                 CREATE INDEX run_queued ON run(json_extract(data,'$.status'))
+                     WHERE json_extract(data,'$.status')='queued';",
+                )
+                .map_err(store_error)?;
+            transaction
+                .pragma_update(None, "user_version", WRITER_FLOOR)
+                .map_err(store_error)?;
         }
         let value = action(&RoutineTransaction {
             connection: &transaction,
@@ -156,15 +167,34 @@ impl RoutineTransaction<'_> {
         Ok(())
     }
 
-    pub fn due(&self) -> Result<Vec<(String, String)>> {
+    pub fn due(&self, now: &str) -> Result<Vec<(String, String)>> {
         let mut statement = self
             .connection
-            .prepare("SELECT due,id FROM routine WHERE due IS NOT NULL ORDER BY due,id")
+            .prepare("SELECT due,id FROM routine WHERE due<=?1 ORDER BY due,id")
             .map_err(store_error)?;
         let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([now], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(store_error)?;
         rows.map(|row| row.map_err(store_error)).collect()
+    }
+
+    pub fn next_due(&self, now: &str) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT due FROM routine WHERE due>?1 ORDER BY due,id LIMIT 1",
+                [now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)
+    }
+
+    pub fn active_run(&self, routine: &str) -> Result<Option<RoutineRun>> {
+        read_one(
+            self.connection,
+            "SELECT data FROM run WHERE routine_id=?1 AND active=1",
+            [routine],
+        )
     }
 
     pub fn runs(&self, routine: &str) -> Result<Vec<RoutineRun>> {
@@ -191,12 +221,16 @@ impl RoutineTransaction<'_> {
         )
     }
 
-    pub fn queued_runs(&self) -> Result<Vec<(RoutineRun, bool)>> {
-        let mut query = self.connection.prepare(
-            "SELECT data,active FROM run WHERE json_extract(data,'$.status')='queued' ORDER BY rowid",
-        ).map_err(store_error)?;
+    pub fn queued_runs(&self, manual_only: bool) -> Result<Vec<(RoutineRun, bool)>> {
+        let mut query = self
+            .connection
+            .prepare(
+                "SELECT data,active FROM run WHERE json_extract(data,'$.status')='queued'
+             AND (?1=0 OR (active=1 AND run_key NOT GLOB 'timed:*')) ORDER BY rowid",
+            )
+            .map_err(store_error)?;
         let rows = query
-            .query_map([], |row| {
+            .query_map([manual_only], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
             })
             .map_err(store_error)?;
@@ -240,7 +274,7 @@ impl RoutineTransaction<'_> {
     }
 
     pub fn defer_latest(&self, run: &RoutineRun, key: &str, target: &str) -> Result<()> {
-        for (mut previous, active) in self.queued_runs()? {
+        for (mut previous, active) in self.queued_runs(false)? {
             if !active && previous.routine_id == run.routine_id {
                 previous.status = RoutineRunStatus::Skipped;
                 previous.reason = Some("QUEUE_REPLACED_BY_LATEST".into());
@@ -368,3 +402,6 @@ fn store_error(error: rusqlite::Error) -> StoreError {
         _ => StoreError::ReadFailed,
     }
 }
+
+#[cfg(test)]
+mod tests;

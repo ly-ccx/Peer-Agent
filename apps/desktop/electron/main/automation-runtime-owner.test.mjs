@@ -60,6 +60,7 @@ test('legacy attention and history use the Rust status while retaining original 
       name: 'Current name',
       enabled: true,
       sourceKind: 'legacy_automation',
+      activeRun: { id: 'old-run', routineId: 'legacy', status: 'waiting_permission' },
       latestRun: { id: 'old-run', routineId: 'legacy', status: 'waiting_permission', scheduledFor: '2026-10-10T08:00:00Z' },
       legacyDefinition: { notifications: { needsAttention: 'badge_only' } },
     }] }),
@@ -73,4 +74,89 @@ test('legacy attention and history use the Rust status while retaining original 
   const runtime = await owner.runtimeState();
   assert.equal(runtime.globallyPaused, true);
   assert.deepEqual(runtime.activeRunIds, ['old-run']);
+});
+
+const emptyLegacy = { getDefinition: () => null, getRun: () => null };
+const runRow = (id, status) => ({ id, routineId: 'R', status, definitionRevision: 1, scheduledFor: '2026-12-01T00:00:00Z' });
+const directoryRow = (revision) => ({
+  id: 'R', revision, sourceKind: 'legacy_automation', name: 'review', enabled: true,
+  legacyDefinition: { name: 'review', prompt: 'updated prompt' },
+});
+
+test('exact history reads use the primary key and preserve frozen or unavailable fields', async () => {
+  let run = runRow('first', 'succeeded');
+  const owner = createAutomationRuntimeOwner({
+    legacyStore: emptyLegacy,
+    request: async (method, params) => {
+      assert.equal(method, 'routine.get_run');
+      assert.deepEqual(params, { runId: 'first' });
+      return { item: run };
+    },
+  });
+  assert.deepEqual((await owner.applicationService.getRun({ runId: 'first' })).snapshot,
+    { definitionVersion: 1, unavailable: true });
+  run = { ...run, snapshot: { definitionVersion: 1, name: 'original', prompt: 'old prompt' } };
+  assert.deepEqual((await owner.applicationService.getRun({ runId: 'first' })).snapshot, run.snapshot);
+});
+
+test('old Core history lookup follows cursors through the 101st run', async () => {
+  const history = Array.from({ length: 101 }, (_, i) => runRow('r' + (101 - i), 'succeeded'));
+  const cursors = [];
+  const owner = createAutomationRuntimeOwner({
+    legacyStore: emptyLegacy,
+    request: async (method, { cursor }) => {
+      if (method === 'routine.get_run') throw Object.assign(new Error('Method not found'), { code: -32601 });
+      if (method === 'routine.list') return { items: [directoryRow(2)] };
+      assert.equal(method, 'routine.runs');
+      cursors.push(cursor);
+      return cursor ? { items: history.slice(100) } : { items: history.slice(0, 100), nextCursor: 'next' };
+    },
+  });
+  const run = await owner.applicationService.getRun({ runId: 'r1' });
+  assert.equal(run.runId, 'r1');
+  assert.equal(run.snapshot.prompt, undefined);
+  assert.deepEqual(cursors, [undefined, 'next']);
+});
+
+test('newer skipped and unreserved queued rows never determine active membership', async () => {
+  const row = directoryRow(2);
+  row.latestRun = runRow('newer', 'skipped');
+  row.activeRun = runRow('older', 'running');
+  const owner = createAutomationRuntimeOwner({ legacyStore: emptyLegacy, request: async () => ({ items: [row] }) });
+  const [item] = await owner.applicationService.list();
+  assert.equal(item.latestRun.runId, 'newer');
+  assert.equal(item.activeRun.runId, 'older');
+  assert.deepEqual((await owner.runtimeState()).activeRunIds, ['older']);
+  delete row.activeRun;
+  row.latestRun = runRow('deferred', 'queued');
+  assert.deepEqual((await owner.runtimeState()).activeRunIds, []);
+});
+
+test('late directory page cannot roll back the rows or pause flag', async () => {
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const owner = createAutomationRuntimeOwner({
+    legacyStore: emptyLegacy,
+    request: async () => ++calls === 1 ? pending.promise : { items: [directoryRow(2)], globallyPaused: true },
+  });
+  const old = owner.runtimeState();
+  assert.equal((await owner.applicationService.get({ automationId: 'R' })).version, 2);
+  pending.resolve({ items: [directoryRow(1)], globallyPaused: false });
+  assert.equal((await old).globallyPaused, true);
+  assert.equal(owner.overview.listDefinitions()[0].version, 2);
+});
+
+test('classic Core bridge admits exact Routine history reads through the desktop owner', async () => {
+  const { createClassicCoreBridge } = await import('./classic-core-bridge.mjs');
+  const client = {
+    isReady: () => true,
+    request: async (method, params) => {
+      assert.equal(method, 'routine.get_run');
+      assert.deepEqual(params, { runId: 'r1' });
+      return { ok: true, item: runRow('r1', 'succeeded') };
+    },
+  };
+  const bridge = createClassicCoreBridge({ getClient: () => client });
+  const owner = createAutomationRuntimeOwner({ legacyStore: emptyLegacy, request: bridge.persistentWorkspaceRequest });
+  assert.equal((await owner.applicationService.getRun({ runId: 'r1' })).runId, 'r1');
 });

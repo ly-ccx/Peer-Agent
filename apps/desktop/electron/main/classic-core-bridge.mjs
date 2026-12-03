@@ -1481,7 +1481,7 @@ export function createClassicCoreBridge({
     'group.chat.archive', 'group.chat.window', 'group.chat.send', 'group.chat.cancel',
     'group.chat.newConversation',
     'routine.list', 'routine.create', 'routine.update', 'routine.toggle', 'routine.run_now',
-    'routine.runs', 'routine.delete', 'routine.set_runtime_paused',
+    'routine.runs', 'routine.get_run', 'routine.delete', 'routine.set_runtime_paused',
     'routine.create_compatibility', 'routine.update_compatibility',
     'routine.cancel',
   ]);

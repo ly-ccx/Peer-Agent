@@ -197,6 +197,18 @@ async fn phase1b_daemon_routine_runs_and_legacy_cutover() {
     let history = daemon
         .rpc("routine.runs", json!({"routineId":"legacy-daily"}))
         .await;
+    let exact = daemon
+        .rpc("routine.get_run", json!({"runId":"legacy-run"}))
+        .await;
+    assert_eq!(exact["ok"], true, "{exact}");
+    assert_eq!(exact["item"], history["items"][0]);
+    assert_eq!(exact["item"]["snapshot"]["definitionVersion"], 1);
+    assert_eq!(
+        daemon
+            .rpc("routine.get_run", json!({"runId":"missing"}))
+            .await["code"],
+        "NOT_FOUND"
+    );
     assert_eq!(history["items"][0]["summary"], "Original report");
     assert_eq!(history["items"][0]["retryOf"], "predecessor");
     assert_eq!(

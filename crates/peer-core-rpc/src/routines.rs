@@ -11,7 +11,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
     if !params.is_object() {
         return Err(RpcError::invalid_params("Expected Routine parameters"));
     }
-    if !matches!(method, "list" | "runs") && !ctx.daemon_runtime() {
+    if !matches!(method, "list" | "runs" | "get_run") && !ctx.daemon_runtime() {
         return Ok(json!({"ok":false,"code":"DAEMON_REQUIRED"}));
     }
     let home = &ctx.config.data_home;
@@ -31,6 +31,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             object.remove("limit");
             service.list(&params, &page)
         }
+        "get_run" => service.get_run(&params),
         "runs" => {
             let id = params["routineId"]
                 .as_str()
@@ -93,6 +94,15 @@ fn rejection(error: &ProjectError) -> Value {
     let mut reply = json!({"ok":false, "code":error.code});
     if error.code == "REVISION_CONFLICT" {
         reply["revision"] = json!(error.detail.parse::<u64>().ok());
+    }
+    if error.code == "LEGACY_CUTOVER_SOURCE_CHANGED" {
+        reply["recovery"] = json!(
+            "Preserve both stores, restore the legacy source files from the imported snapshot, then retry cutover offline."
+        );
+    } else if error.code == "LEGACY_CUTOVER_SNAPSHOT_UNAVAILABLE" {
+        reply["recovery"] = json!(
+            "Preserve both stores and reconcile offline against a consistent pre-import backup before retrying."
+        );
     }
     reply
 }

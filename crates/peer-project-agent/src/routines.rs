@@ -59,14 +59,15 @@ impl RoutineService {
                 .filter(|entry| complete || !entry.legacy_needs_cutover)
                 .map(|entry| {
                     let latest = tx.latest_run(&entry.routine.id)?;
-                    Ok((entry, latest))
+                    let active = tx.active_run(&entry.routine.id)?;
+                    Ok((entry, latest, active))
                 })
                 .collect::<std::result::Result<Vec<_>, StoreError>>()?;
             Ok((entries, tx.setting("globally_paused")? == Some(json!(true))))
         })?;
         let mut items: Vec<_> = entries
             .into_iter()
-            .filter_map(|(entry, latest_run)| {
+            .filter_map(|(entry, latest_run, active_run)| {
                 let mut wire = json!(entry.routine);
                 if !filter(&wire, filters, "targetKind")
                     || !filter(&wire, filters, "targetId")
@@ -82,6 +83,9 @@ impl RoutineService {
                 });
                 if let Some(legacy) = entry.legacy {
                     wire["legacyDefinition"] = legacy;
+                }
+                if let Some(run) = active_run {
+                    wire["activeRun"] = json!(run);
                 }
                 if let Some(run) = latest_run {
                     wire["latestRun"] = json!(run);
@@ -116,7 +120,8 @@ impl RoutineService {
         let paused = request["paused"].as_bool().ok_or_else(invalid)?;
         self.write(&operation, |tx| {
             tx.set_setting("globally_paused", &json!(paused))?;
-            Ok(json!({"ok":true,"globallyPaused":paused,"activeRunIds":[],"updatedAt":timestamp(Utc::now())}))
+            let ids: Vec<_> = tx.active_runs()?.into_iter().map(|run| run.id).collect();
+            Ok(json!({"ok":true,"globallyPaused":paused,"activeRunIds":ids,"updatedAt":timestamp(Utc::now())}))
         })
     }
 
@@ -257,20 +262,27 @@ impl RoutineService {
                 }
                 row[key] = value.clone();
             }
-            row["version"] = json!(expected + 1);
+            row["version"] = json!(next_revision(expected)?);
             row["updatedAt"] = json!(timestamp(now));
             row["nextRunAt"] = Value::Null;
+            let status_only = patch.len() == 1 && patch.contains_key("status");
+            row["consecutiveFailures"] = json!(if status_only {
+                previous.routine.consecutive_failures
+            } else {
+                0
+            });
             let registry = crate::ProjectRegistry::new(&self.home);
             let mut entry = crate::routine_migration::legacy_entry(&registry, &row)?;
             entry.legacy_needs_cutover = previous.legacy_needs_cutover;
-            entry.backoff_until = previous.backoff_until;
             entry.routine.last_run_status = previous.routine.last_run_status;
             entry.routine.last_run_summary = previous.routine.last_run_summary;
-            entry.routine.consecutive_failures = previous.routine.consecutive_failures;
-            if let Some(until) = &entry.backoff_until {
-                entry.routine.next_run_at = schedule(&entry)?
-                    .next_after(instant(until)?.max(now))
-                    .map(timestamp);
+            if status_only {
+                entry.backoff_until = previous.backoff_until;
+                if let Some(until) = &entry.backoff_until {
+                    entry.routine.next_run_at = schedule(&entry)?
+                        .next_after(instant(until)?.max(now))
+                        .map(timestamp);
+                }
             }
             tx.put(&entry)?;
             Ok(compatibility_receipt(&entry, &row))
@@ -303,6 +315,8 @@ impl RoutineService {
                         return Err(ProjectError::code("LEGACY_ROUTINE_REVIEW_REQUIRED"));
                     }
                     entry.routine.definition = definition;
+                    entry.routine.consecutive_failures = 0;
+                    entry.backoff_until = None;
                 }
                 "toggle" => {
                     let enabled = request["enabled"].as_bool().ok_or_else(invalid)?;
@@ -320,7 +334,7 @@ impl RoutineService {
                 }
                 _ => return Err(invalid()),
             }
-            entry.routine.revision += 1;
+            entry.routine.revision = next_revision(entry.routine.revision)?;
             let schedule = schedule(&entry)?;
             let horizon = entry
                 .backoff_until
@@ -340,6 +354,14 @@ impl RoutineService {
             Ok::<_, ProjectError>(tx.runs(id)?)
         })?;
         Ok(json!(workspace_index::window(runs, &id, page)?))
+    }
+
+    pub fn get_run(&self, request: &Value) -> Result<Value> {
+        let id = string(request, "runId")?;
+        self.store.transaction(|tx| {
+            let run = tx.run(id)?.ok_or(StoreError::NotFound)?;
+            Ok(json!({"item": run}))
+        })
     }
 
     pub fn request_cancel(&self, request: &Value) -> Result<Value> {
@@ -401,7 +423,7 @@ impl RoutineService {
                 return Err(ProjectError::code("INVALID_ROUTINE_LINEAGE"));
             }
             let target = target_key(&entry.routine.definition);
-            let mut run = make_run(&entry.routine, now);
+            let mut run = make_run(&entry, now);
             run.retry_of = retry.map(str::to_owned);
             if tx.busy(id, &target)? {
                 run.status = RoutineRunStatus::Skipped;
@@ -413,7 +435,6 @@ impl RoutineService {
     }
 
     pub fn claim_due(&self, now: DateTime<Utc>) -> Result<DueRoutines> {
-        use std::{cmp::Reverse, collections::BinaryHeap};
         self.store.transaction(|tx| {
             let mut batch = DueRoutines {
                 jobs: Vec::new(),
@@ -424,13 +445,9 @@ impl RoutineService {
                 return Ok(batch);
             }
             let cutover_complete = cutover_complete(tx)?;
-            let mut due: BinaryHeap<_> = tx.due()?.into_iter().map(Reverse).collect();
-            while let Some(Reverse((at, id))) = due.pop() {
+            let boundary = timestamp(now);
+            for (at, id) in tx.due(&boundary)? {
                 let at = instant(&at)?;
-                if at > now {
-                    batch.next_check = delay(now, at);
-                    break;
-                }
                 let Some(mut entry) = tx.get(&id)? else {
                     continue;
                 };
@@ -440,6 +457,8 @@ impl RoutineService {
                 // Legacy rows requiring review are kept out of the due index.
                 if entry.diagnostic.is_some() {
                     entry.routine.definition.enabled = false;
+                    entry.routine.revision = next_revision(entry.routine.revision)?;
+                    batch.changed.push((id, entry.routine.revision));
                     tx.put(&entry)?;
                     continue;
                 }
@@ -449,7 +468,7 @@ impl RoutineService {
                     continue;
                 };
                 let target = target_key(&entry.routine.definition);
-                let mut run = make_run(&entry.routine, slot.scheduled_for);
+                let mut run = make_run(&entry, slot.scheduled_for);
                 let legacy = entry
                     .legacy
                     .as_ref()
@@ -473,7 +492,6 @@ impl RoutineService {
                 } else if let Err(error) = self.validate_execution(&entry) {
                     run.status = RoutineRunStatus::Blocked;
                     run.reason = Some(error.code.into());
-                    entry.routine.definition.enabled = false;
                 } else {
                     run.status = RoutineRunStatus::Preparing;
                     if slot.coalesced {
@@ -482,9 +500,13 @@ impl RoutineService {
                 }
                 let key = format!(
                     "timed:{id}:{}:{}",
-                    entry.routine.revision, run.scheduled_for
+                    run.definition_revision, run.scheduled_for
                 );
                 if tx.run_by_key(&key)?.is_none() {
+                    if run.status == RoutineRunStatus::Blocked {
+                        entry.routine.definition.enabled = false;
+                        entry.routine.revision = next_revision(entry.routine.revision)?;
+                    }
                     if defer {
                         tx.defer_latest(&run, &key, &target)?;
                     } else {
@@ -503,20 +525,22 @@ impl RoutineService {
                     }
                 }
                 entry.routine.next_run_at = slot.next_run_at.map(timestamp);
-                if let Some(next) = entry.routine.next_run_at.as_ref() {
-                    due.push(Reverse((next.clone(), id)));
-                }
                 tx.put(&entry)?;
+            }
+            if let Some(next) = tx.next_due(&boundary)? {
+                batch.next_check = delay(now, instant(&next)?);
             }
             Ok(batch)
         })
     }
 
-    pub fn claim_manual(&self, now: DateTime<Utc>) -> Result<Vec<ClaimedRoutine>> {
+    pub fn claim_queued(&self, now: DateTime<Utc>) -> Result<Vec<ClaimedRoutine>> {
         self.store.transaction(|tx| {
             let mut claimed = Vec::new();
             let cutover_complete = cutover_complete(tx)?;
-            for (mut run, reserved) in tx.queued_runs()? {
+            // Timed keys survive recovery from Preparing to a reserved Queued row.
+            let paused = tx.setting("globally_paused")? == Some(json!(true));
+            for (mut run, reserved) in tx.queued_runs(paused)? {
                 let item = tx.get(&run.routine_id)?;
                 if !cutover_complete
                     && item
@@ -601,6 +625,9 @@ impl RoutineService {
             }
             let mut entry = tx.get(&run.routine_id)?.ok_or(StoreError::NotFound)?;
             tx.put_run(run)?;
+            if entry.routine.revision != run.definition_revision {
+                return Ok(entry.routine);
+            }
             entry.routine.last_run_status = Some(run.status);
             entry.routine.last_run_summary = run.summary.clone().or_else(|| run.reason.clone());
             match run.status {
@@ -615,7 +642,7 @@ impl RoutineService {
                         entry.routine.definition.enabled = false;
                         entry.routine.last_run_summary =
                             Some("ROUTINE_AUTO_PAUSED_CONSECUTIVE_FAILURES".into());
-                        entry.routine.revision += 1;
+                        entry.routine.revision = next_revision(entry.routine.revision)?;
                     }
                 }
                 RoutineRunStatus::Succeeded => {
@@ -731,12 +758,37 @@ fn compatibility_receipt(entry: &RoutineEntry, raw: &Value) -> Value {
     json!({"ok":true,"routine":entry.routine,"definition":definition})
 }
 
-fn make_run(routine: &Routine, scheduled: DateTime<Utc>) -> RoutineRun {
+fn next_revision(revision: u64) -> Result<u64> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| ProjectError::code("ROUTINE_REVISION_EXHAUSTED"))
+}
+
+fn make_run(entry: &RoutineEntry, scheduled: DateTime<Utc>) -> RoutineRun {
+    let routine = &entry.routine;
+    let mut snapshot = json!({
+        "definitionVersion":routine.revision, "name":routine.definition.name,
+        "prompt":routine.definition.prompt, "schedule":routine.definition.trigger,
+    });
+    if let Some(legacy) = &entry.legacy {
+        for key in [
+            "workspacePath",
+            "modelProviderId",
+            "schedule",
+            "grant",
+            "budget",
+        ] {
+            if let Some(value) = legacy.get(key) {
+                snapshot[key] = value.clone();
+            }
+        }
+    }
     RoutineRun {
         id: Uuid::new_v4().to_string(),
         routine_id: routine.id.clone(),
         definition_revision: routine.revision,
         scheduled_for: timestamp(scheduled),
+        snapshot: Some(snapshot),
         status: RoutineRunStatus::Queued,
         reason: None,
         summary: None,
