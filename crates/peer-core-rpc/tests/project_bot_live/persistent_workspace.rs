@@ -934,11 +934,42 @@ async fn phase1a_daemon_file_directory_and_git_rules() {
     {
         let outside = TempDir::new().unwrap();
         let external = outside.path().join("external.txt");
-        fs::write(&external, "outside scoped project").unwrap();
+        let outside_marker = "VAULT-OUTSIDE-PROJECT-CONTENT";
+        fs::write(&external, outside_marker).unwrap();
         let link = repo.path().canonicalize().unwrap().join("escape.txt");
         std::os::unix::fs::symlink(&external, &link).unwrap();
         let rejected = daemon.rpc("vault.rules.upsert",json!({"operationId":"disallowed-link","rule":{"botScope":{"kind":"bot","botId":bot},"capability":"local.file.read","scopeConstraint":{"kind":"exact_path","path":link},"decision":"allow_always"}})).await;
         assert_eq!(rejected["code"], "INVALID_RULE_SCOPE");
+
+        let previously_approved = repo.path().join("proof.txt");
+        fs::remove_file(&previously_approved).unwrap();
+        std::os::unix::fs::symlink(&external, &previously_approved).unwrap();
+        model
+            .tool("swapped-read", "read_file", json!({"path":"proof.txt"}))
+            .await;
+        daemon.submit(&bot, "swapped-read").await;
+        daemon
+            .wait("presence.changed", |params| {
+                params["entityId"] == bot && params["state"] == "needs_you"
+            })
+            .await;
+        let card = daemon.approval(&bot).await;
+        assert_eq!(card["allowedDecisions"], json!(["allow_once", "deny"]));
+        let denied = daemon.rpc("project.bot.decideApproval",json!({"workspaceId":bot,"approvalId":card["refs"]["approvalId"],"decision":"deny","expectedPolicyRevision":card["policyRevision"],"operationId":"deny-swapped-read"})).await;
+        assert_eq!(denied["approval"]["state"], "denied");
+        daemon
+            .wait("presence.changed", |params| {
+                params["entityId"] == bot && params["state"] == "idle"
+            })
+            .await;
+        assert!(
+            model
+                .requests
+                .lock()
+                .await
+                .iter()
+                .all(|request| { !request.to_string().contains(outside_marker) })
+        );
     }
     model
         .tool(
