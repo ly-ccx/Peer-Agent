@@ -6486,11 +6486,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(context.contains("- memory:"));
             assert!(context.contains("- objectives:"));
             let tools = tool_names_from_request(req);
-            assert_eq!(
-                tools.len(),
-                30,
-                "unexpected progressive core tools: {tools:?}"
-            );
+            adr145::assert_direct_tool_set(&tools);
             for name in [
                 "create_matter",
                 "update_matter",

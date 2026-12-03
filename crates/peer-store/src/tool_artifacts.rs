@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+pub mod browser_image;
 mod storage;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CONVERSATION: u64 = 256 * 1024 * 1024;
@@ -54,12 +55,20 @@ type Error = ToolArtifactError;
 pub enum ToolArtifactFormat {
     Utf8,
     Json,
+    Image,
+    ImageManifest,
+    BrowserObservation,
+    BrowserDownload,
 }
 impl ToolArtifactFormat {
     fn extension(self) -> &'static str {
         match self {
             Self::Utf8 => "txt",
             Self::Json => "json",
+            Self::Image => "image",
+            Self::ImageManifest => "image-manifest",
+            Self::BrowserObservation => "browser-observation",
+            Self::BrowserDownload => "browser-download",
         }
     }
 }
@@ -122,6 +131,22 @@ impl ToolArtifactStore {
             .join("conversations")
             .join(format!("{conversation}.tool-results"))
             .join(reference.name()))
+    }
+    pub fn publish_browser_download(
+        &self,
+        conversation: &str,
+        data: &[u8],
+        cancel: &impl Fn() -> bool,
+    ) -> Result<ToolArtifactRef, Error> {
+        if data.len() > 16 * 1024 * 1024 {
+            return Err(Error::Limit);
+        }
+        self.publish(
+            conversation,
+            ToolArtifactFormat::BrowserDownload,
+            cancel,
+            |out| out.write_all(data),
+        )
     }
     pub fn publish_utf8(
         &self,
@@ -198,7 +223,7 @@ impl ToolArtifactStore {
         check(cancel)?;
         let temp = format!(".partial-{}", uuid::Uuid::new_v4());
         let file = dir.create(&temp)?;
-        let mut write = Sink::new(BufWriter::with_capacity(CHUNK, file), cancel);
+        let mut write = Sink::new(BufWriter::with_capacity(CHUNK, file), cancel, format);
         if emit(&mut write).is_err() {
             return Err(write.error.unwrap_or(Error::Unavailable));
         }
@@ -226,7 +251,7 @@ impl ToolArtifactStore {
             return Err(Error::Invalid);
         }
         check(cancel)?;
-        let mut count = Sink::new(io::sink(), cancel);
+        let mut count = Sink::new(io::sink(), cancel, format);
         if emit(&mut count).is_err() {
             return Err(count.error.unwrap_or(Error::Unavailable));
         }
@@ -287,7 +312,15 @@ impl ToolArtifactStore {
         cancel: &impl Fn() -> bool,
     ) -> Result<ToolArtifactWindow, Error> {
         reference.validate(conversation)?;
-        if length > WINDOW || offset > reference.bytes {
+        if matches!(
+            reference.format,
+            ToolArtifactFormat::Image
+                | ToolArtifactFormat::ImageManifest
+                | ToolArtifactFormat::BrowserObservation
+                | ToolArtifactFormat::BrowserDownload
+        ) || length > WINDOW
+            || offset > reference.bytes
+        {
             return Err(Error::Invalid);
         }
         let dir = storage::Directory::open(&self.home, conversation, false, cancel)?;
@@ -350,16 +383,18 @@ struct Sink<'a, W: Write, C: Fn() -> bool> {
     hash: Sha256,
     bytes: u64,
     pending: Vec<u8>,
+    format: ToolArtifactFormat,
     cancel: &'a C,
     error: Option<Error>,
 }
 impl<'a, W: Write, C: Fn() -> bool> Sink<'a, W, C> {
-    fn new(out: W, cancel: &'a C) -> Self {
+    fn new(out: W, cancel: &'a C, format: ToolArtifactFormat) -> Self {
         Self {
             out,
             hash: Sha256::new(),
             bytes: 0,
             pending: Vec::new(),
+            format,
             cancel,
             error: None,
         }
@@ -387,15 +422,20 @@ impl<W: Write, C: Fn() -> bool> Write for Sink<'_, W, C> {
             self.error = Some(error);
             return Err(io::Error::other(error.code()));
         }
-        // Only carry an incomplete UTF-8 suffix (at most three bytes).
-        let mut text = std::mem::take(&mut self.pending);
-        text.extend_from_slice(b);
-        if let Err(error) = std::str::from_utf8(&text) {
-            if error.error_len().is_some() {
-                self.error = Some(Error::Invalid);
-                return Err(io::Error::other("artifact_invalid"));
+        if !matches!(
+            self.format,
+            ToolArtifactFormat::Image | ToolArtifactFormat::BrowserDownload
+        ) {
+            // Only carry an incomplete UTF-8 suffix (at most three bytes).
+            let mut text = std::mem::take(&mut self.pending);
+            text.extend_from_slice(b);
+            if let Err(error) = std::str::from_utf8(&text) {
+                if error.error_len().is_some() {
+                    self.error = Some(Error::Invalid);
+                    return Err(io::Error::other("artifact_invalid"));
+                }
+                self.pending.extend_from_slice(&text[error.valid_up_to()..]);
             }
-            self.pending.extend_from_slice(&text[error.valid_up_to()..]);
         }
         self.out.write_all(b)?;
         self.hash.update(b);

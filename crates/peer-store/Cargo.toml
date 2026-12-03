@@ -29,6 +29,8 @@ name = "model-config-conformance"
 required-features = ["test-fixtures"]
 
 [dependencies]
+image = { version = "=0.25.8", default-features = false, features = ["png", "webp"] }
+url = "2.5"
 hmac = "=0.12.1"
 regex = "1"
 peer-protocol = { path = "../peer-protocol" }

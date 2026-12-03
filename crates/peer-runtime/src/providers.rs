@@ -13,6 +13,7 @@ use std::{
     pin::Pin,
     sync::Arc,
 };
+pub mod browser;
 mod file;
 mod git;
 pub(crate) mod goal;
@@ -95,6 +96,7 @@ pub struct ProviderCall {
     conversation: String,
     tool_call: String,
     started_at: String,
+    pub(crate) browser_owner: Option<browser::BrowserCallAuthority>,
     pub(crate) goal_runner: Option<peer_store::OrdinaryRunner>,
 }
 impl ProviderCall {
@@ -103,6 +105,7 @@ impl ProviderCall {
             conversation: conversation.into(),
             tool_call: tool_call.into(),
             started_at: started_at.into(),
+            browser_owner: None,
             goal_runner: None,
         }
     }
@@ -229,6 +232,7 @@ pub struct RuntimeProjection {
     id: String,
 }
 pub struct ProviderRegistry {
+    pub(crate) browser_targets: Option<Arc<peer_browser::managed::TargetManager>>,
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
 }
@@ -245,12 +249,29 @@ impl Default for ProviderRegistry {
     }
 }
 impl ProviderRegistry {
+    pub(crate) fn add_managed_browser(&mut self) {
+        if browser::BrowserProvider::available() {
+            let provider = browser::BrowserProvider::default();
+            self.browser_targets = Some(provider.targets.clone());
+            self.register(Box::new(provider));
+        }
+    }
+    pub(crate) async fn close_browsers(&self) -> Result<(), HostError> {
+        if let Some(manager) = &self.browser_targets {
+            manager
+                .close_all()
+                .await
+                .map_err(|_| HostError("browser_cleanup_incomplete"))?;
+        }
+        Ok(())
+    }
     pub fn for_project_agent() -> Self {
         Self::builtins(true, ShellHostMode::OneShot)
     }
 
     fn builtins(result_reader_in_all_chat_modes: bool, shell_mode: ShellHostMode) -> Self {
         Self {
+            browser_targets: None,
             write_scope: None,
             providers: vec![
                 Box::<file::FileProvider>::default(),
@@ -328,16 +349,39 @@ impl ProviderRegistry {
         self.providers.push(provider);
     }
     pub fn project(&self) -> Result<RuntimeProjection, HostError> {
-        let mut tools = Vec::new();
+        self.project_with_targets(None)
+    }
+    fn project_with_targets(
+        &self,
+        allowed: Option<&[String]>,
+    ) -> Result<RuntimeProjection, HostError> {
+        let mut tools: Vec<ProjectedTool> = Vec::new();
         for (provider, p) in self.providers.iter().enumerate() {
             for (alias, manifest) in p.manifests() {
-                if tools.iter().any(|t: &ProjectedTool| t.alias == alias) {
-                    return Err(HostError("projection_alias_conflict"));
-                }
                 let capability: String = manifest["capabilityId"]
                     .as_str()
                     .ok_or(HostError("manifest_invalid"))?
                     .into();
+                if let Some(index) = tools.iter().position(|tool| tool.alias == alias) {
+                    let prior = &tools[index].capability;
+                    let managed = |id: &str| {
+                        peer_protocol::browser::BrowserCapability::from_id(id)
+                            .is_some_and(|cap| cap.names().0 == alias)
+                    };
+                    let classic = |id: &str| id.starts_with("local.web.control.");
+                    if !(managed(prior) && classic(&capability)
+                        || classic(prior) && managed(&capability))
+                    {
+                        return Err(HostError("projection_alias_conflict"));
+                    }
+                    // A Classic host with no explicit target selection keeps its own adapter.
+                    let select_managed =
+                        allowed.is_some_and(|ids| ids.iter().any(|id| managed(id)));
+                    if managed(prior) == select_managed {
+                        continue;
+                    }
+                    tools.remove(index);
+                }
                 let mut manifest = manifest;
                 if self.write_scope.is_some() {
                     if capability.starts_with("local.mcp.") {
@@ -370,7 +414,8 @@ impl ProviderRegistry {
         mode: RuntimeMode,
         allowlist: Option<&[String]>,
     ) -> Result<RuntimeProjection, HostError> {
-        self.project()?.restrict(mode, allowlist)
+        self.project_with_targets(allowlist)?
+            .restrict(mode, allowlist)
     }
     pub fn prepare(
         &mut self,

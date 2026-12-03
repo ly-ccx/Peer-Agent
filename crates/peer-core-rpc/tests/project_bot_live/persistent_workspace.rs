@@ -1131,3 +1131,140 @@ async fn phase1a_daemon_reports_model_preparation_blocked_without_completion() {
 
 #[path = "phase1b_workspace.rs"]
 mod phase1b_workspace;
+
+#[tokio::test]
+#[ignore = "requires a host with an available managed Chromium target"]
+async fn browser_direct_approval_shows_only_the_live_reviewed_origin() {
+    const PRIVATE: &str = "fixture-private-navigation-parameter";
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let model = tokio::spawn(async move {
+        for first in [true, false] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            assert!(!request.contains(PRIVATE));
+            let reply = if first {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "browser_navigate")
+                );
+                let args = json!({"url":format!("https://primary.example.test/path?code={PRIVATE}"),
+                    "profileId":"managed-0123456789abcdef","relatedOrigins":[{"origin":"https://child.example.test"}]});
+                sse_tool_call_response("browser-review", "browser_navigate", &args.to_string())
+            } else {
+                sse_text_response("The additional origin was declined.")
+            };
+            write_sse_reply(&mut socket, &reply).await;
+        }
+    });
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({"path":checkout.path(),"name":"Browser review","startFamiliarize":false}),
+        )
+        .await;
+    let ws = created["profile"]["workspaceId"].as_str().unwrap();
+    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    let submitted = client.call("project.bot.submitInput", json!({"workspaceId":ws,"inputId":"browser-review-turn","surface":"desktop","text":"Review the browser navigation."})).await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    let first = direct_approval_card(&mut client, ws, conversation).await;
+    let review: Value = serde_json::from_str(first["approvalReview"].as_str().unwrap()).unwrap();
+    assert_eq!(review["tool"], "browser_navigate");
+    assert_eq!(
+        review["arguments"]["origin"],
+        "https://primary.example.test"
+    );
+    assert!(!first.to_string().contains("child.example.test"));
+    assert!(!first.to_string().contains(PRIVATE));
+    let decided = client.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":first["refs"]["approvalId"],"decision":"approve","duration":"once"})).await;
+    assert_eq!(decided["approval"]["state"], "approved", "{decided}");
+    let second = direct_approval_card(&mut client, ws, conversation).await;
+    let id = &second["refs"]["approvalId"];
+    assert_ne!(&first["refs"]["approvalId"], id);
+    assert_eq!(first["refs"]["toolCallId"], second["refs"]["toolCallId"]);
+    let review: Value = serde_json::from_str(second["approvalReview"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        review["arguments"]["origin"],
+        "https://child.example.test:443"
+    );
+    assert!(!second.to_string().contains("primary.example.test"));
+    let path = home
+        .path()
+        .join("project-runtime")
+        .join(ws)
+        .join("approvals.jsonl");
+    let original = fs::read_to_string(&path).unwrap();
+    for expired in [false, true] {
+        let mut rows: Vec<Value> = original
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let row = rows
+            .iter_mut()
+            .find(|row| &row["approvalId"] == id)
+            .unwrap();
+        if expired {
+            row["deadlineAt"] = json!("2001-01-01T00:00:00Z");
+        } else {
+            row["approvalScope"]["browserOrigin"]["host"] = json!("other.example.test");
+            row["argsDigest"] = json!(
+                peer_protocol::approval_args_digest(
+                    &json!({"scope":row["approvalScope"],"operation":row["operationArgsDigest"]})
+                )
+                .unwrap()
+            );
+        }
+        let modified = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        fs::write(&path, modified).unwrap();
+        let listed = client
+            .call(
+                "project.bot.listApprovals",
+                json!({"workspaceId":ws,"conversationId":conversation,"directTurn":true}),
+            )
+            .await;
+        assert!(
+            listed["directCards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|card| &card["refs"]["approvalId"] != id)
+        );
+        fs::write(&path, &original).unwrap();
+    }
+    let decided = client
+        .call(
+            "project.bot.decideApproval",
+            json!({"workspaceId":ws,"approvalId":id,"decision":"deny","duration":"denied"}),
+        )
+        .await;
+    assert_eq!(decided["approval"]["state"], "denied", "{decided}");
+    tokio::time::timeout(Duration::from_secs(12), model)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_data_home_has_no_secret(home.path(), PRIVATE.as_bytes());
+    drop(client);
+    handle.abort();
+}
+
+#[cfg(unix)]
+#[path = "browser_soak.rs"]
+mod browser_soak;

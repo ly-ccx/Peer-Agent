@@ -129,9 +129,21 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_terminal_inner(expected, message, patch, at, cancel, |_| Ok(()))
+        self.commit_terminal_inner(expected, message, patch, at, cancel, 4096, |_| Ok(()))
     }
 
+    /// Commit the same terminal facts with a source-only receipt for browser dispatch.
+    pub fn commit_browser_dispatch_terminal(
+        &self,
+        expected: &HistorySnapshot,
+        message: &str,
+        patch: &Value,
+        at: &str,
+    ) -> Result<MessageCommit, StoreError> {
+        self.commit_terminal_inner(expected, message, patch, at, None, 0, |_| Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn commit_terminal_inner(
         &self,
         expected: &HistorySnapshot,
@@ -139,6 +151,7 @@ impl ConversationStore {
         patch: &Value,
         at: &str,
         cancel: Option<&AtomicBool>,
+        receipt_rows: usize,
         mut after: impl FnMut(&str) -> Result<(), StoreError>,
     ) -> Result<MessageCommit, StoreError> {
         check_request(expected, message, patch, at)?;
@@ -148,7 +161,7 @@ impl ConversationStore {
         let records = ConversationRecords::open(&directory, id, cancel)?;
         check_expected(&records, expected, message)?;
         let mut body = log::replacement(&records.body)?;
-        let mut recent = RecentRows::new(4096, log::MAX_BYTES);
+        let mut recent = RecentRows::new(receipt_rows, log::MAX_BYTES);
         let mut latest_preview = None;
         let mut changed = None;
         let count = records.scan(cancel, |line, row, _| {
@@ -242,7 +255,7 @@ impl ConversationStore {
         cancel: Option<&AtomicBool>,
         fail_after: &str,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_terminal_inner(expected, message, patch, at, cancel, |stage| {
+        self.commit_terminal_inner(expected, message, patch, at, cancel, 4096, |stage| {
             if fail_after == format!("cancel:{stage}")
                 && let Some(cancel) = cancel
             {
@@ -262,5 +275,119 @@ impl ConversationStore {
                 Ok(())
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    const AT: &str = "2026-12-03T00:00:00Z";
+    const PATCH: &str = "terminal facts";
+
+    fn seeded() -> (tempfile::TempDir, ConversationStore) {
+        let root = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(root.path());
+        fs::create_dir_all(&store.directory).unwrap();
+        let index = json!({"id":"turn","messageCount":2,"contentRevision":2});
+        let rows = [
+            json!({"id":"first","role":"user","content":"question"}),
+            json!({"id":"answer","role":"assistant","content":"prepared","extension":{"x":1}}),
+        ];
+        fs::write(store.directory.join("index.jsonl"), format!("{index}\n")).unwrap();
+        fs::write(
+            store.directory.join("turn.jsonl"),
+            format!("{}\n{}\n", rows[0], rows[1]),
+        )
+        .unwrap();
+        (root, store)
+    }
+
+    #[test]
+    fn browser_terminal_commits_identical_files_and_rejects_stale_or_tampered_source() {
+        let (_a, normal) = seeded();
+        let (_b, browser) = seeded();
+        let patch = json!({"content":PATCH});
+        let initial = browser.read_execution_history("turn").unwrap();
+        let receipt = browser
+            .commit_browser_dispatch_terminal(&initial, "answer", &patch, AT)
+            .unwrap();
+        assert!(!receipt.already_committed);
+        assert!(receipt.snapshot.history.messages.is_empty());
+        assert!(matches!(
+            browser.commit_browser_dispatch_terminal(&initial, "answer", &patch, AT),
+            Err(StoreError::VersionChanged)
+        ));
+        let commit = normal
+            .commit_terminal_message(
+                &normal.read_execution_history("turn").unwrap(),
+                "answer",
+                &patch,
+                AT,
+                None,
+            )
+            .unwrap();
+        assert_eq!(commit.snapshot.history.messages.len(), 2);
+        for file in ["index.jsonl", "turn.jsonl"] {
+            assert_eq!(
+                fs::read(normal.directory.join(file)).unwrap(),
+                fs::read(browser.directory.join(file)).unwrap()
+            );
+        }
+        let retry = browser
+            .commit_browser_dispatch_terminal(&receipt.snapshot, "answer", &patch, AT)
+            .unwrap();
+        assert!(retry.already_committed);
+        assert!(retry.snapshot.history.messages.is_empty());
+        assert_eq!(
+            receipt.snapshot.source_revision,
+            retry.snapshot.source_revision
+        );
+        let body = browser.directory.join("turn.jsonl");
+        fs::write(
+            &body,
+            fs::read_to_string(&body)
+                .unwrap()
+                .replace("question", "tampered"),
+        )
+        .unwrap();
+        assert!(matches!(
+            browser.commit_browser_dispatch_terminal(&retry.snapshot, "answer", &patch, AT),
+            Err(StoreError::VersionChanged)
+        ));
+    }
+
+    #[test]
+    fn browser_terminal_recovers_each_uncertain_publication_with_original_facts() {
+        for interrupted in ["marker", "body", "index", "sidecar"] {
+            let (root, store) = seeded();
+            let patch = json!({"content":PATCH});
+            let initial = store.read_execution_history("turn").unwrap();
+            let result =
+                store.commit_terminal_inner(&initial, "answer", &patch, AT, None, 0, |stage| {
+                    if stage == interrupted {
+                        Err(StoreError::ReadFailed)
+                    } else {
+                        Ok(())
+                    }
+                });
+            assert!(matches!(result, Err(StoreError::CommitUncertain)));
+            drop(store);
+            let reopened = ConversationStore::new(root.path());
+            let current = reopened.read_execution_history("turn").unwrap();
+            let receipt = reopened
+                .commit_browser_dispatch_terminal(&current, "answer", &patch, AT)
+                .unwrap();
+            assert!(receipt.snapshot.history.messages.is_empty());
+            let retry = reopened
+                .commit_browser_dispatch_terminal(&receipt.snapshot, "answer", &patch, AT)
+                .unwrap();
+            assert!(retry.already_committed);
+            let history = reopened.read_execution_history("turn").unwrap().history;
+            assert_eq!(history.messages.len(), 2);
+            assert_eq!(history.messages[1]["content"], PATCH);
+            assert_eq!(history.messages[1]["extension"]["x"], 1);
+            assert!(!reopened.directory.join("turn.stream.json").exists());
+        }
     }
 }

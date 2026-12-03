@@ -70,7 +70,7 @@ impl ProviderRegistry {
         allowlist: &[String],
         mounted_aliases: Option<&[String]>,
     ) -> Result<RuntimeProjection, HostError> {
-        let mut projection = self.project()?;
+        let mut projection = self.project_with_targets(Some(allowlist))?;
         let mut selected = Vec::new();
         for tool in projection.tools.drain(..) {
             let mounted = tool.capability.starts_with(SKILL_PREFIX)
@@ -83,7 +83,9 @@ impl ProviderRegistry {
                     tool.alias.as_str(),
                     "update_plan" | "request_parent_input" | "notify_parent"
                 )
-                && !tool.alias.starts_with("browser_")
+                && (!tool.alias.starts_with("browser_")
+                    || peer_protocol::browser::BrowserCapability::from_id(&tool.capability)
+                        .is_some_and(|cap| cap.names().0 == tool.alias))
             {
                 selected.push(tool);
             }

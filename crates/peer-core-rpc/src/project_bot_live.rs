@@ -162,10 +162,9 @@ fn approval_terminal_state(state: &str) -> bool {
 
 fn find_approval(data_home: &Path, workspace_id: &str, approval_id: &str) -> Option<Value> {
     ApprovalStore::new(data_home)
-        .list(Some(workspace_id), None)
-        .ok()?
-        .into_iter()
-        .find(|row| row["approvalId"].as_str() == Some(approval_id))
+        .find_project_approval(workspace_id, approval_id)
+        .ok()
+        .flatten()
 }
 
 fn string_vec(val: Option<&Value>) -> Vec<String> {
@@ -1271,8 +1270,70 @@ pub async fn handle_request_claim_closure(
 // 11. project.bot.decideApproval
 // ---------------------------------------------------------------------------
 
-pub async fn handle_decide_approval(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    vault_approval::decide(ctx, params).await
+tokio::task_local! {
+    // Stays in this authenticated request, outside the Vault intent/receipt payload.
+    static UPLOAD_SELECTION: Option<std::path::PathBuf>;
+}
+
+fn upload_approval(row: &Value) -> bool {
+    row["capabilityId"] == "local.browser.transfer"
+        && row["approvalScope"]["arguments"]["action"] == "upload"
+}
+
+pub async fn handle_decide_approval(
+    ctx: &ServerContext,
+    mut params: Value,
+) -> Result<Value, RpcError> {
+    let field = params
+        .as_object_mut()
+        .and_then(|p| p.remove("selectedUploadPath"));
+    let allow_once = params["decision"] == "allow_once"
+        || (params["decision"] == "approve"
+            && (params["duration"].is_null() || params["duration"] == "once"));
+    let approve = allow_once
+        || matches!(
+            params["decision"].as_str(),
+            Some("allow_always" | "approve")
+        );
+    let mut path = None;
+    if approve
+        && (field.is_some()
+            || params["decision"] == "allow_once"
+                && params["approvalId"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("approval-browser-v1-")))
+    {
+        let home = &ctx.config.data_home;
+        let row = params["workspaceId"]
+            .as_str()
+            .filter(|ws| is_valid_workspace_id(ws))
+            .zip(params["approvalId"].as_str())
+            .and_then(|(ws, id)| find_approval(home, ws, id));
+        if let Some(row) = row.as_ref().filter(|r| upload_approval(r)) {
+            let selected = field
+                .and_then(|v| {
+                    serde_json::from_value::<peer_protocol::vault::BrowserUploadApprovalSelection>(
+                        json!({"selectedUploadPath":v}),
+                    )
+                    .ok()
+                })
+                .and_then(|v| v.selected_upload_path);
+            if !allow_once
+                || !selected.as_ref().is_some_and(|p| {
+                    peer_runtime::providers::browser::upload::check_selection(home, row, p, false)
+                        .is_ok()
+                })
+            {
+                return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
+            }
+            path = selected;
+        } else if field.is_some() {
+            return Ok(ok_fail("INVALID_INPUT"));
+        }
+    }
+    UPLOAD_SELECTION
+        .scope(path, vault_approval::decide(ctx, params))
+        .await
 }
 
 async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
@@ -1308,6 +1369,12 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
         None => return Ok(ok_fail("NOT_FOUND")),
     };
 
+    if decision == "approved"
+        && upload_approval(&current)
+        && !UPLOAD_SELECTION.try_with(Option::is_some).unwrap_or(false)
+    {
+        return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
+    }
     let direct = ApprovalStore::is_project_turn(&current);
     if direct
         && current["capabilityId"] == "local.project.concierge.create"
@@ -1536,6 +1603,22 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
         } else {
             None
         };
+        if decision == "approved" && upload_approval(&current) {
+            let selected = duration == "once"
+                && UPLOAD_SELECTION
+                    .try_with(|p| {
+                        p.as_deref().is_some_and(|path| {
+                            peer_runtime::providers::browser::upload::check_selection(
+                                data_home, &current, path, true,
+                            )
+                            .is_ok()
+                        })
+                    })
+                    .unwrap_or(false);
+            if !selected {
+                return Ok(ok_fail("BROWSER_UPLOAD_SELECTION_REQUIRED"));
+            }
+        }
         let perm_dec = match (decision, duration) {
             // The generic session cache cannot replace the exact image grant.
             ("approved", "task") if !image_read => LocalPermissionDecision::ApproveSession,

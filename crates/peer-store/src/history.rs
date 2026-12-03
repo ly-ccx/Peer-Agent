@@ -17,6 +17,14 @@ pub struct HistorySnapshot {
     pub source_revision: String,
     pub(crate) index_version: Option<files::FileIdentity>,
 }
+/// In-memory witness for the committed prefix observed before a browser approval.
+pub struct BrowserHistoryPrefix {
+    conversation: String,
+    revision: u64,
+    rows: u64,
+    digest: [u8; 32],
+}
+
 impl HistorySnapshot {
     /// Check the whole index observed by this Store transaction before
     /// publishing a replacement of that file.
@@ -163,6 +171,129 @@ impl ConversationStore {
             }
             Ok((result, records.snapshot(Vec::new())))
         })
+    }
+
+    /// Validate the consecutive committed rows without retaining model history.
+    /// An optional earlier witness permits only newly appended user input.
+    pub fn browser_dispatch_history(
+        &self,
+        id: &str,
+        prior: Option<&BrowserHistoryPrefix>,
+    ) -> Result<(HistorySnapshot, BrowserHistoryPrefix), StoreError> {
+        if !valid_id(id, false) || prior.is_some_and(|p| p.conversation != id) {
+            return Err(StoreError::InvalidInput);
+        }
+        read_stable_snapshot(|| {
+            let records = crate::conversation_records::ConversationRecords::open_for_read(
+                &self.directory,
+                id,
+            )?;
+            let mut rows = 0u64;
+            let mut digest = Sha256::new();
+            let mut bytes = 0;
+            let mut compacted = false;
+            let count = records.scan(None, |line, row, committed| {
+                if let Some(row) = row.filter(|_| committed) {
+                    if let Some(prior) = prior
+                        && rows >= prior.rows
+                    {
+                        if rows == prior.rows
+                            && <[u8; 32]>::from(digest.clone().finalize()) != prior.digest
+                        {
+                            return Err(StoreError::VersionChanged);
+                        }
+                        if row["role"] != "user" || row["kind"] != "user_input" {
+                            return Err(StoreError::VersionChanged);
+                        }
+                    }
+                    digest.update(line);
+                    rows += 1;
+                    bytes += line.len();
+                    compacted |= compaction_marker(&row).is_some();
+                }
+                Ok(())
+            })?;
+            if records.row.metadata["messageCount"].is_number()
+                && records.indexed_count(count)? != count
+            {
+                return Err(StoreError::CommitUncertain);
+            }
+            if records.excluded().is_some() {
+                return Err(StoreError::StreamStateInvalid);
+            }
+            if records.revision > 0 && records.body_version.is_none() {
+                return Err(StoreError::HistoryMissing);
+            }
+            let source = records.snapshot(Vec::new());
+            if compacted && (rows > 4096 || bytes > MAX_HISTORY_BYTES - 2) {
+                // An out-of-window marker still needs the standard retained-origin validation.
+                if self.read_execution_history(id)?.source_revision != source.source_revision {
+                    return Err(StoreError::VersionChanged);
+                }
+            }
+            if let Some(prior) = prior
+                && (rows <= prior.rows
+                    || prior.revision.checked_add(rows - prior.rows) != Some(records.revision))
+            {
+                return Err(StoreError::VersionChanged);
+            }
+            Ok((
+                source,
+                BrowserHistoryPrefix {
+                    conversation: id.into(),
+                    revision: records.revision,
+                    rows,
+                    digest: digest.finalize().into(),
+                },
+            ))
+        })
+    }
+
+    /// Recheck a previously admitted Core snapshot for an in-flight browser Grant.
+    /// Initial admission and recovery must obtain their snapshot from a full read.
+    pub fn browser_source_matches(&self, expected: &HistorySnapshot) -> Result<bool, StoreError> {
+        self.check_browser_source(expected, cfg!(unix))
+    }
+
+    fn check_browser_source(
+        &self,
+        expected: &HistorySnapshot,
+        use_identity: bool,
+    ) -> Result<bool, StoreError> {
+        let id = &expected.history.conversation_id;
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let matches = |current: &HistorySnapshot| {
+            current.source_revision == expected.source_revision
+                && current.history.content_revision == expected.history.content_revision
+        };
+        if use_identity {
+            let result = read_stable_snapshot(|| {
+                let records = crate::conversation_records::ConversationRecords::open_for_read(
+                    &self.directory,
+                    id,
+                )?;
+                // Coarse timestamps or filesystems without physical file identity
+                // cannot attest that a previously parsed body is unchanged.
+                let strong = |v: &files::FileIdentity| {
+                    v.dev != 0
+                        && v.ino != 0
+                        && v.changed_ns > 0
+                        && v.changed_ns % 1_000_000_000 != 0
+                };
+                let sufficient = records.row.version.as_ref().is_some_and(strong)
+                    && records.body_version.as_ref().is_some_and(strong)
+                    && records.stream_version.as_ref().is_none_or(strong);
+                let snapshot = records.snapshot(Vec::new());
+                records.check()?;
+                Ok(sufficient.then(|| matches(&snapshot)))
+            })?;
+            if let Some(same) = result {
+                return Ok(same);
+            }
+        }
+        Ok(matches(&self.read_execution_history(id)?))
     }
 
     /// Read a bounded execution window. If the window crosses a compaction
@@ -451,4 +582,131 @@ fn remove_orphaned_tool_results(rows: &mut Vec<Value>) {
         has_assistant |= row["role"] == "assistant";
         has_assistant || row["role"] != "tool"
     });
+}
+
+#[cfg(test)]
+mod browser_source_tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn streaming_browser_receipt_accepts_only_exact_prefix_and_user_followup() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path());
+        fs::create_dir_all(&store.directory).unwrap();
+        let body = store.directory.join("turn.jsonl");
+        let index = store.directory.join("index.jsonl");
+        let update_index = |rev| {
+            fs::write(
+                &index,
+                format!(
+                    "{}\n",
+                    json!({"id":"turn","messageCount":rev,"contentRevision":rev})
+                ),
+            )
+            .unwrap()
+        };
+        let intent = format!(
+            "{}\n",
+            json!({"id":"one","role":"assistant","content":"prepared"})
+        );
+        let followup = format!(
+            "{}\n",
+            json!({"id":"two","role":"user","kind":"user_input","content":"continue"})
+        );
+        fs::write(&body, &intent).unwrap();
+        update_index(1);
+        let (snapshot, proof) = store.browser_dispatch_history("turn", None).unwrap();
+        assert!(snapshot.history.messages.is_empty());
+        fs::write(&body, format!("{intent}{followup}")).unwrap();
+        assert!(matches!(
+            store.browser_dispatch_history("turn", Some(&proof)),
+            Err(StoreError::CommitUncertain)
+        ));
+        update_index(2);
+        let (advanced, next) = store
+            .browser_dispatch_history("turn", Some(&proof))
+            .unwrap();
+        assert_eq!(advanced.history.content_revision, 2);
+        update_index(3);
+        let extra = followup.replace("two", "three");
+        fs::write(
+            &body,
+            format!(
+                "{intent}{}{extra}",
+                followup.replace("continue", "replaced")
+            ),
+        )
+        .unwrap();
+        assert!(store.browser_dispatch_history("turn", Some(&next)).is_err());
+        update_index(2);
+        fs::write(
+            &body,
+            format!("{}{followup}", intent.replace("prepared", "tampered")),
+        )
+        .unwrap();
+        assert!(
+            store
+                .browser_dispatch_history("turn", Some(&proof))
+                .is_err()
+        );
+        fs::write(
+            body,
+            format!("{intent}{}", followup.replace("user_input", "model_input")),
+        )
+        .unwrap();
+        assert!(
+            store
+                .browser_dispatch_history("turn", Some(&proof))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verified_source_changes_and_full_read_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path());
+        fs::create_dir_all(&store.directory).unwrap();
+        let index = store.directory.join("index.jsonl");
+        let body = store.directory.join("turn.jsonl");
+        let row = json!({"id":"turn","messageCount":1,"contentRevision":1}).to_string();
+        fs::write(&index, format!("{row}\n")).unwrap();
+        let message = json!({"id":"one","role":"user","content":"first"}).to_string() + "\n";
+        fs::write(&body, &message).unwrap();
+        let snapshot = store.read_execution_history("turn").unwrap();
+        assert!(store.browser_source_matches(&snapshot).unwrap());
+        assert!(store.check_browser_source(&snapshot, false).unwrap());
+        let stream = store.directory.join("turn.stream.json");
+        let marker = json!({"version":1,"conversationId":"turn","messageId":"one","patch":{}});
+        fs::write(&stream, marker.to_string()).unwrap();
+        assert!(!store.browser_source_matches(&snapshot).unwrap());
+        let streaming = store.read_execution_history("turn").unwrap();
+        assert!(store.browser_source_matches(&streaming).unwrap());
+        fs::remove_file(&stream).unwrap();
+        assert!(!store.browser_source_matches(&streaming).unwrap());
+        fs::write(&body, message.replace("first", "other")).unwrap();
+        assert!(!store.browser_source_matches(&snapshot).unwrap());
+        let snapshot = store.read_execution_history("turn").unwrap();
+        fs::rename(&body, store.directory.join("old.jsonl")).unwrap();
+        fs::write(&body, &message).unwrap();
+        assert!(!store.browser_source_matches(&snapshot).unwrap());
+        let replacement = store.read_execution_history("turn").unwrap();
+        fs::write(
+            &index,
+            row.replace(r#""contentRevision":1"#, r#""contentRevision":2"#) + "\n",
+        )
+        .unwrap();
+        assert!(!store.browser_source_matches(&replacement).unwrap());
+        let before_truncation = store.read_execution_history("turn").unwrap();
+        fs::write(&body, []).unwrap();
+        assert!(!matches!(
+            store.browser_source_matches(&before_truncation),
+            Ok(true)
+        ));
+        fs::write(&body, "invalid record\n").unwrap();
+        assert!(store.check_browser_source(&replacement, false).is_err());
+        fs::remove_file(&body).unwrap();
+        assert!(store.browser_source_matches(&replacement).is_err());
+    }
 }

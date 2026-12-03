@@ -85,6 +85,7 @@ impl Gemini {
                                 .cloned()
                                 .unwrap_or_else(|| serde_json::json!({}))
                                 .to_string(),
+                            f.get("id").and_then(|id| name(id, 512).ok()),
                         )?);
                         self.remember(part)?;
                     } else if part.get("thoughtSignature").is_some()

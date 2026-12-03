@@ -1597,6 +1597,11 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
     let has_context = obj.is_some_and(|o| o.contains_key("context"));
     let context_val = obj.and_then(|o| o.get("context"));
 
+    let browser_capsule = |row: &Value| {
+        peer_project_agent::matter::MatterService::new(data_home)
+            .open_browser_evidence(row, context_val?)
+    };
+
     if let Some(raw_refs) = obj
         .and_then(|o| o.get("evidenceRefs"))
         .and_then(Value::as_array)
@@ -1634,6 +1639,12 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         let items: Vec<Value> = unique_refs
             .into_iter()
             .map(|r| match by_ref.get(r.as_str()) {
+                Some(rec) if peer_project_agent::matter::MatterService::is_browser_evidence(rec) => {
+                    match browser_capsule(rec) {
+                        Some(capsule) => json!({"evidenceRef":r,"browserCapsule":capsule}),
+                        None => json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"}),
+                    }
+                }
                 Some(rec) => evidence_source_description(rec, &r),
                 None => json!({ "evidenceRef": r }),
             })
@@ -1670,6 +1681,23 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         };
 
     if let Some(ref rec) = record_opt {
+        if peer_project_agent::matter::MatterService::is_browser_evidence(rec) {
+            return Ok(match browser_capsule(rec) {
+                Some(capsule) => {
+                    let mut response = present_evidence(
+                        &evidence_ref,
+                        Some("screenshot"),
+                        capsule["summary"].as_str().unwrap_or_default(),
+                        false,
+                        Some("available"),
+                        None,
+                    );
+                    response["browserCapsule"] = capsule;
+                    response
+                }
+                None => ok_fail("SCOPE_DENIED"),
+            });
+        }
         if has_context && record_is_interactive(rec) {
             return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
         }

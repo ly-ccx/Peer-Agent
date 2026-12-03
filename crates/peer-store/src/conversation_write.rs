@@ -344,8 +344,17 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<MessageCommit, StoreError> {
-        self.commit_inner(conversation_id, None, message, at, cancel, false, || Ok(()))
-            .map(|(commit, _)| commit)
+        self.commit_inner(
+            conversation_id,
+            None,
+            message,
+            at,
+            cancel,
+            false,
+            4096,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
     }
     /// Append one Bot context boundary after the latest public transcript row.
     /// The Host owns turn admission. The store CAS also fences other writers
@@ -558,6 +567,28 @@ impl ConversationStore {
             at,
             cancel,
             false,
+            4096,
+            || Ok(()),
+        )
+        .map(|(commit, _)| commit)
+        .map_err(|error| error.log_storage_error("conversation", "append"))
+    }
+
+    /// Keep the regular append transaction and CAS, returning only its source receipt.
+    pub fn commit_browser_dispatch_message(
+        &self,
+        expected: &HistorySnapshot,
+        message: &Value,
+        at: &str,
+    ) -> Result<MessageCommit, StoreError> {
+        self.commit_inner(
+            &expected.history.conversation_id,
+            Some(expected),
+            message,
+            at,
+            None,
+            false,
+            0,
             || Ok(()),
         )
         .map(|(commit, _)| commit)
@@ -570,7 +601,7 @@ impl ConversationStore {
         message: &Value,
         at: &str,
     ) -> Result<(Value, bool), StoreError> {
-        self.commit_inner(id, None, message, at, None, true, || Ok(()))
+        self.commit_inner(id, None, message, at, None, true, 0, || Ok(()))
             .map(|(commit, metadata)| (metadata, commit.already_committed))
             .map_err(|error| error.log_storage_error("conversation", "append"))
     }
@@ -584,6 +615,7 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
         classic: bool,
+        receipt_rows: usize,
         after_body: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(MessageCommit, Value), StoreError> {
         log::check_cancel(cancel)?;
@@ -602,7 +634,7 @@ impl ConversationStore {
         } else {
             revision(&records.row.metadata)?;
         }
-        let mut recent = RecentRows::new(if classic { 0 } else { 4096 }, log::MAX_BYTES);
+        let mut recent = RecentRows::new(receipt_rows, log::MAX_BYTES);
         let mut latest_preview = None;
         let mut matches = 0;
         let mut identical = false;
@@ -795,6 +827,7 @@ impl ConversationStore {
             at,
             None,
             false,
+            4096,
             || {
                 if crash {
                     std::process::exit(77)

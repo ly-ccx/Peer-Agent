@@ -1,0 +1,37 @@
+[package]
+name = "peer-browser"
+version = "0.1.0-rc.50"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sha2.workspace = true
+uuid = "=1.18.1"
+same-file = "1"
+fs2 = "0.4.3"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+image = { version = "=0.25.8", default-features = false, features = ["png","webp"] }
+peer-store = { path = "../peer-store" }
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+getrandom = "=0.3.4"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["server", "client", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+subtle = "2.6"
+zeroize = "1.8"
+peer-protocol = { path = "../peer-protocol" }
+async-trait = "0.1"
+futures-util = { version = "0.3", features = ["sink"] }
+process-wrap = { version = "=9.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop", "creation-flags"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3.23"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
+url = "2.5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

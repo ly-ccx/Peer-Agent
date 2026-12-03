@@ -9,7 +9,69 @@ use crate::{
 use peer_protocol::{
     NativeOwnedProcess, NativeProcessKind, NativeProcessState as Process, NativeProcessStop,
 };
+pub(super) struct PendingBrowserDialog {
+    pub write: peer_browser::DialogInputReceipt,
+    pub notice: peer_browser::supervisor::DialogNotice,
+    pub target_key: String,
+    pub profile: String,
+    pub grant: ToolGrant,
+    pub args: Value,
+    pub original: Option<tool::ToolSettlement>,
+    pub completion: tokio::task::JoinHandle<EffectOutcome>,
+}
+
 impl Host<'_> {
+    pub(super) fn validate_pending_browser_grant(&self) -> Result<(), HostError> {
+        let Some(p) = &self.browser_dialog else {
+            return Ok(());
+        };
+        self.validate_grant_binding(&p.grant, &p.args)?;
+        self.admit_tool_resources(&p.write.tool_call_id)?;
+        let owner = self
+            .access
+            .bot_principal()?
+            .ok_or(HostError("browser_owner_unavailable"))?;
+        peer_store::PolicyStore::new(&self.home)
+            .check_browser_grant(
+                &owner.workspace_id,
+                p.grant.facts["grantId"]
+                    .as_str()
+                    .ok_or(HostError("permission_grant_invalid"))?,
+            )
+            .map_err(|e| HostError(e.code()))
+    }
+    pub(super) async fn finish_browser_dialog(&mut self, confirmed: bool) -> Result<(), HostError> {
+        let mut p = self
+            .browser_dialog
+            .take()
+            .ok_or(HostError("browser_dialog_unavailable"))?;
+        if !confirmed {
+            self.owned.cancel();
+        }
+        let receipt = p.completion.await.ok();
+        let outcome = receipt
+            .filter(|o| confirmed && o.ended && o.status == "success")
+            .unwrap_or_else(|| {
+                let mut o = EffectOutcome::failed("execution_outcome_unknown");
+                o.ended = false;
+                o
+            });
+        if outcome.ended {
+            let publication =
+                self.store
+                    .end_conversation_handle(&mut self.run, &p.notice.dialog_id, &now())?;
+            self.factual_publication(publication)?;
+        }
+        let original = p
+            .original
+            .take()
+            .ok_or(HostError("execution_outcome_unknown"))?;
+        self.browser_dispatch = true;
+        let result = self.complete_tool(original, outcome, None, false).await;
+        self.browser_dispatch = false;
+        self.direct_result.take();
+        result.map(|_| ())
+    }
     pub(super) fn factual_publication(
         &mut self,
         receipt: ConversationMetadataPublication,
@@ -77,6 +139,63 @@ impl Host<'_> {
         let primary = handle.clone();
         let mut provider_call =
             ProviderCall::new(&self.identity.conversation_id, &grant.call, &now());
+        if peer_protocol::browser::BrowserCapability::from_id(&grant.capability).is_some() {
+            let id = grant.facts["grantId"]
+                .as_str()
+                .ok_or(HostError("permission_grant_invalid"))?;
+            provider_call.browser_owner = self.access.bot_principal()?.map(|bot| {
+                crate::providers::browser::BrowserCallAuthority {
+                    bot: bot.workspace_id,
+                    stream_id: self.identity.stream_id.clone(),
+                    generation: grant.revision,
+                    prompted: grant.prompted,
+                    grant: id.into(),
+                    rule: grant.browser_rule_stamp(),
+                    related_origins: grant.related_browser_origins.clone(),
+                }
+            });
+        }
+        let browser_grant = provider_call
+            .browser_owner
+            .as_ref()
+            .map(|owner| (owner.bot.clone(), owner.grant.clone()));
+        if let Some((bot, id)) = &browser_grant {
+            peer_store::PolicyStore::new(&self.home)
+                .register_browser_grant(bot, &self.identity.conversation_id, &grant.call, id)
+                .map_err(|e| HostError(e.code()))?;
+        }
+        let browser_policy = peer_store::PolicyStore::new(&self.home);
+        let check_browser = || {
+            if let Some((bot, id)) = &browser_grant {
+                browser_policy
+                    .check_browser_grant(bot, id)
+                    .map_err(|e| HostError(e.code()))?;
+            }
+            Ok::<(), HostError>(())
+        };
+        let target_key = args["targetKey"].as_str().unwrap_or("page");
+        let click_target = (grant.capability == "local.browser.interact"
+            && args["action"] == "click"
+            && self.surface == ExecutionSurface::DirectTurn)
+            .then(|| {
+                let owner = peer_browser::managed::Owner {
+                    bot: provider_call.browser_owner.as_ref()?.bot.clone(),
+                    conversation: self.identity.conversation_id.clone(),
+                    target_key: target_key.to_owned(),
+                };
+                self.providers.browser_targets.as_ref()?.target(&owner).ok()
+            })
+            .flatten();
+        let watch_call = grant.call.clone();
+        let watch_dialog = async {
+            if let Some(target) = &click_target {
+                target.supervisor.wait_for_input_dialog(&watch_call).await
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::pin!(watch_dialog);
+        let mut watching_dialog = click_target.is_some();
         provider_call.goal_runner = self.runner.as_ref().map(|runner| runner.lease.clone());
         let mut future: EffectFuture = if let Some(handle) = &primary {
             let record = handle_metadata.unwrap_or_else(|| {
@@ -142,14 +261,39 @@ impl Host<'_> {
         tick.tick().await;
         let mut outcome = loop {
             tokio::select! {biased;
+                event = &mut watch_dialog, if watching_dialog && stopped.is_none() => {
+                    watching_dialog = false;
+                    if let Some((notice,write)) = event {
+                        self.validate_grant(grant,&args)?;
+                        check_browser()?;
+                        self.admit_tool_resources(&grant.call)?;
+                        let handle = json!({"handleId":notice.dialog_id,"toolCallId":grant.call,"state":"active",
+                            "metadata":{"kind":"browser_dialog_pending","input":write,"grantId":grant.facts["grantId"],
+                                "profileId":args["profileId"],"dispatchId":dispatch}});
+                        let publication=self.store.register_conversation_handle(&mut self.run,&handle,&now())?;
+                        self.factual_publication(publication)?;
+                        // The only outstanding input is the final mouse release. Further
+                        // admission requests on this old control port must fail closed.
+                        drop(requests);
+                        self.browser_dialog=Some(PendingBrowserDialog {
+                            notice,write,profile:args["profileId"].as_str().unwrap_or_default().into(),
+                            target_key:target_key.into(),grant:grant.clone(),args:args.clone(),original:None,
+                            completion:tokio::spawn(future),
+                        });
+                        return Ok((EffectOutcome::failed("browser_dialog_pending"),None,false));
+                    }
+                }
                 _=self.external.cancelled(),if stopped.is_none()=>{self.owned.cancel();stopped=Some(HostError("CANCELLED"));},
                 _=tick.tick(),if stopped.is_none()=>{
                     self.check_background_shells();
-                    if let Err(e)=self.validate_grant(grant,&args){self.owned.cancel();stopped=Some(e);}
+                    if let Err(e)=self.validate_grant(grant,&args).and_then(|_| check_browser()){self.owned.cancel();stopped=Some(e);}
+                    // If checking a long transcript took a full interval, a second
+                    // ready tick would preempt the browser's pending admission reply.
+                    if browser_grant.is_some(){tick.reset();}
                 },
                 request=requests.recv(),if !closed=>{
                     tokio::task::yield_now().await;
-                    let valid=self.validate_grant(grant,&args).and_then(|_| self.admit_tool_resources(&grant.call));
+                    let valid=self.validate_grant(grant,&args).and_then(|_| self.validate_pending_browser_grant()).and_then(|_| check_browser()).and_then(|_| self.admit_tool_resources(&grant.call));
                     if let Err(e)=valid {if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}
                     match request {
                         None=>closed=true,

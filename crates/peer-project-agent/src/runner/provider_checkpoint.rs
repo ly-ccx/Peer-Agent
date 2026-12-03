@@ -6,6 +6,43 @@ use std::collections::HashSet;
 
 pub(super) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BrowserCallBinding {
+    core_id: String,
+    provider_id: String,
+    capability: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointAssociation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_call: Option<BrowserCallBinding>,
+}
+
+pub(super) fn checkpoint_result(
+    native_id: &str,
+    core_id: &str,
+    name: &str,
+    capability: &str,
+    content: &str,
+) -> Value {
+    let mut result = json!({"role":"tool","tool_call_id":native_id,"content":content});
+    if let Some(cap) = peer_protocol::browser::BrowserCapability::from_id(capability)
+        && cap.names().0 == name
+        // The runner substitutes the Core ID when a native ID is absent or collides.
+        && native_id != core_id
+    {
+        result["browserCall"] = json!(BrowserCallBinding {
+            core_id: core_id.to_owned(),
+            provider_id: native_id.to_owned(),
+            capability: capability.to_owned()
+        });
+    }
+    result
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProviderCheckpoint {
@@ -91,9 +128,35 @@ impl ProviderCheckpoint {
                 {
                     return None;
                 }
-                canonical_calls.push(json!({"id": id, "name": name, "arguments": args}));
-                results.push(json!({"role": "tool", "toolCallId": id, "name": name,
-                    "content": result["content"].as_str()?}));
+                let mut call = json!({"id":id,"name":name,"arguments":args});
+                let mut output = json!({"role":"tool","toolCallId":id,"name":name,"content":result["content"].as_str()?});
+                if let Some(cap) = peer_protocol::browser::BrowserCapability::ALL
+                    .iter()
+                    .find(|cap| cap.names().0 == name)
+                {
+                    let binding = serde_json::from_value::<CheckpointAssociation>(result.clone())
+                        .ok()
+                        .and_then(|association| association.browser_call)
+                        .filter(|binding| {
+                            binding.provider_id == id
+                                && binding.core_id != id
+                                && binding.capability == cap.names().1
+                                && binding
+                                    .core_id
+                                    .strip_prefix("tc-")
+                                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                        });
+                    if let Some(binding) = binding {
+                        call["id"] = json!(binding.core_id);
+                        call["browserProviderCallId"] = json!(id);
+                        output["toolCallId"] = json!(binding.core_id);
+                        output["browserProviderCallId"] = json!(id);
+                    } else {
+                        output["browserTextOnly"] = json!(true);
+                    }
+                }
+                canonical_calls.push(call);
+                results.push(output);
             }
             canonical.push(json!({"role": "assistant", "content": assistant["content"], "toolCalls": canonical_calls}));
             canonical.extend(results);
@@ -289,5 +352,49 @@ mod tests {
                 "read_file"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod browser_binding_tests {
+    use super::*;
+    #[test]
+    fn restore_distinct_core_id_and_restrict_legacy_or_mismatched_associations() {
+        let core = format!("tc-{}", uuid::Uuid::new_v4());
+        let fallback = checkpoint_result(
+            &core,
+            &core,
+            "browser_observe",
+            "local.browser.observe",
+            "summary",
+        );
+        assert!(fallback.get("browserCall").is_none());
+        let result = checkpoint_result(
+            "provider-7",
+            &core,
+            "browser_observe",
+            "local.browser.observe",
+            "small AX summary",
+        );
+        let mut checkpoint: ProviderCheckpoint = serde_json::from_value(json!({
+            "conversationId":"original","anchors":[],"provider":"test","providerId":"test","model":"test","route":"test",
+            "messages":[{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"provider-7","function":{"name":"browser_observe","arguments":"{}"}}]},result]
+        })).unwrap();
+        let restored = checkpoint.canonical_messages().unwrap();
+        assert_eq!(restored[0]["toolCalls"][0]["id"], core);
+        assert_eq!(restored[1]["toolCallId"], core);
+        assert_eq!(restored[1]["browserProviderCallId"], "provider-7");
+        checkpoint.messages[1]["browserCall"]["providerId"] = json!("another-call");
+        assert_eq!(
+            checkpoint.canonical_messages().unwrap()[1]["browserTextOnly"],
+            true
+        );
+        checkpoint.messages[1]
+            .as_object_mut()
+            .unwrap()
+            .remove("browserCall");
+        let restored = checkpoint.canonical_messages().unwrap();
+        assert_eq!(restored[1]["browserTextOnly"], true);
+        assert_eq!(restored[1]["content"], "small AX summary");
     }
 }

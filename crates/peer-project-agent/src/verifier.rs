@@ -49,7 +49,7 @@ pub const READ_ONLY_CAPABILITY_CEILING: [&str; 6] = [
     "local.tool-result.read",
 ];
 
-pub const WORKER_CAPABILITY_CEILING: [&str; 12] = [
+pub const WORKER_CAPABILITY_CEILING: [&str; 21] = [
     "local.file.read",
     "local.file.list",
     "local.file.search",
@@ -62,6 +62,15 @@ pub const WORKER_CAPABILITY_CEILING: [&str; 12] = [
     "local.shell.stop",
     "local.web.fetch",
     "local.web.search",
+    "local.browser.session",
+    "local.browser.observe",
+    "local.browser.navigate",
+    "local.browser.scroll",
+    "local.browser.hover",
+    "local.browser.wait",
+    "local.browser.interact",
+    "local.browser.dialog",
+    "local.browser.transfer",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +127,13 @@ pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
     let key = raw.trim().to_ascii_lowercase();
     if key.is_empty() || is_excluded_capability(&key) {
         return Vec::new();
+    }
+    if let Some((_, capability)) = peer_protocol::browser::BrowserCapability::ALL
+        .iter()
+        .map(|cap| cap.names())
+        .find(|(alias, id)| key == *id || key == *alias)
+    {
+        return vec![capability];
     }
     match key.as_str() {
         "local.file.read" | "read_file" | "read_files" | "file-read" | "file_read" | "read" => {
@@ -278,6 +294,10 @@ pub fn resolve_work_session_profile_with_interactive(
         });
         if !has_write_or_shell {
             for &cap in &WORKER_CAPABILITY_CEILING {
+                // Browser tools require an explicit delegated request.
+                if peer_protocol::browser::BrowserCapability::from_id(cap).is_some() {
+                    continue;
+                }
                 push_unique(cap.to_owned(), &mut allowlist, &mut seen);
             }
         }

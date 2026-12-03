@@ -6,7 +6,7 @@ use std::path::Path;
 #[derive(Clone)]
 pub(super) struct VaultBinding {
     workspace: String,
-    target: VaultScopeConstraint,
+    pub(super) target: VaultScopeConstraint,
     persistent_eligible: bool,
     pub(super) rule: Option<VaultApprovalRule>,
 }
@@ -45,7 +45,9 @@ impl Host<'_> {
         capability: &str,
         args: &Value,
     ) -> Result<Option<VaultBinding>, HostError> {
-        if !vault_rules::persistent_capability(capability) {
+        if !vault_rules::persistent_capability(capability)
+            && peer_protocol::browser::BrowserCapability::from_id(capability).is_none()
+        {
             return Ok(None);
         }
         let Some(principal) = self.access.bot_principal()? else {

@@ -96,11 +96,11 @@ impl ConversationRecovery {
             return Err(StoreError::ExecutionInvalid);
         }
         let segment = &mut segments[matches[0]];
-        if peer_protocol::approval_args_digest(&segment["args"])
-            .ok()
-            .as_deref()
-            != Some(pending.args_digest.as_str())
-        {
+        if !peer_protocol::browser::matches_recorded_arguments(
+            &pending.capability_id,
+            &segment["args"],
+            &pending.args_digest,
+        ) {
             return Err(StoreError::ExecutionChanged);
         }
         if segment.get("result").is_some() {

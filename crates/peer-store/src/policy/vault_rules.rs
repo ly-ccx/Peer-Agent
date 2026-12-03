@@ -3,6 +3,8 @@ use crate::{
     StoreError, files,
     memory_markdown::{credential_kind, legacy_memory_secret_reason},
 };
+pub mod browser;
+use peer_protocol::browser::{BrowserCapability, TargetKind};
 use peer_protocol::vault::{
     RevokeVaultRule, UpsertVaultRule, VaultApprovalRule, VaultBotScope, VaultRepoIdentity,
     VaultRuleDecision, VaultRuleDraft, VaultRuleSource, VaultScopeConstraint,
@@ -59,7 +61,8 @@ pub fn persistent_capability(capability: &str) -> bool {
     matches!(
         capability,
         "local.file.read" | "local.file.list" | "local.git.query" | "local.page.update"
-    )
+    ) || BrowserCapability::from_id(capability)
+        .is_some_and(BrowserCapability::persistent_on_managed_origin)
 }
 
 fn json_text(value: &impl Serialize) -> Result<String> {
@@ -243,6 +246,22 @@ pub fn observe_target(
     args: &Value,
     read: Option<&Path>,
 ) -> Option<ObservedRuleTarget> {
+    if let Some(cap) = BrowserCapability::from_id(capability) {
+        let profile = args["profileId"].as_str()?;
+        let origin = browser::destination(
+            args.get("url").or_else(|| args.get("origin"))?.as_str()?,
+            peer_protocol::browser::TargetKind::ManagedIsolated,
+            profile,
+        )
+        .ok()?;
+        let eligible = cap.persistent_on_managed_origin()
+            && cap != BrowserCapability::Session
+            && browser::origin_address_allowed(&origin, args["localPreview"] == true);
+        return Some(ObservedRuleTarget {
+            scope: VaultScopeConstraint::BrowserOrigin(origin),
+            persistent_eligible: eligible,
+        });
+    }
     let (scope, persistent_eligible) = match capability {
         "local.file.read" | "local.file.list" => {
             let read = read?;
@@ -336,10 +355,23 @@ pub fn normalize_draft(
     {
         return Err(RuleError::NotPersistent);
     }
-    if !persistent_capability(&draft.capability) {
+    if !persistent_capability(&draft.capability)
+        && BrowserCapability::from_id(&draft.capability).is_none()
+    {
         return Err(RuleError::Scope);
     }
     match &mut draft.scope_constraint {
+        VaultScopeConstraint::BrowserOrigin(scope) => {
+            let capability =
+                BrowserCapability::from_id(&draft.capability).ok_or(RuleError::Scope)?;
+            browser::normalize(scope)?;
+            if draft.decision == VaultRuleDecision::AllowAlways
+                && (!capability.persistent_on_managed_origin()
+                    || scope.target_kind != TargetKind::ManagedIsolated)
+            {
+                return Err(RuleError::NotPersistent);
+            }
+        }
         VaultScopeConstraint::ExactPath { path } | VaultScopeConstraint::Subtree { path } => {
             if !draft.capability.starts_with("local.file.")
                 && draft.capability != "local.image.read"

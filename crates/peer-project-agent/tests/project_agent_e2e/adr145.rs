@@ -6,6 +6,58 @@ use peer_project_agent::{
 use peer_protocol::LocalAccessLevel;
 use peer_store::PolicyStore;
 
+pub(super) fn assert_direct_tool_set(names: &[String]) {
+    let mut expected = vec![
+        "activate_skill_pack",
+        "bash",
+        "batch_search",
+        "comment_matter",
+        "create_matter",
+        "create_page",
+        "dispatch_matter_run",
+        "edit_file",
+        "get_session",
+        "git_query",
+        "list_files",
+        "list_matters",
+        "list_pages",
+        "list_sessions",
+        "memory_search",
+        "post_reply",
+        "read_file",
+        "read_matter",
+        "read_page",
+        "read_tool_result",
+        "search_conversation",
+        "search_files",
+        "shell_stop",
+        "spawn_session",
+        "update_matter",
+        "update_page",
+        "wait_for_sessions",
+        "web_fetch",
+        "web_search",
+        "write_file",
+    ];
+    if peer_runtime::providers::browser::BrowserProvider::available() {
+        expected.extend([
+            "browser_session",
+            "browser_observe",
+            "browser_navigate",
+            "browser_scroll",
+            "browser_hover",
+            "browser_wait",
+            "browser_interact",
+            "browser_dialog",
+            "browser_transfer",
+        ]);
+    }
+    let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 fn new_matter(host: &NativeProjectHost, home: &std::path::Path, workspace: &str) -> String {
     let brief: Brief = serde_json::from_value(json!({
         "title":"Direct tool parity",
@@ -125,12 +177,8 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
                 "{level:?} missing {name}"
             );
         }
-        for name in [
-            "update_plan",
-            "request_parent_input",
-            "notify_parent",
-            "browser_navigate",
-        ] {
+        assert_direct_tool_set(&names);
+        for name in ["update_plan", "request_parent_input", "notify_parent"] {
             assert!(
                 !names.iter().any(|item| item == name),
                 "invalid direct tool {name}"

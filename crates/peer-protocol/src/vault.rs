@@ -76,6 +76,7 @@ pub struct VaultRepoIdentity {
     deny_unknown_fields
 )]
 pub enum VaultScopeConstraint {
+    BrowserOrigin(crate::browser::BrowserOriginScope),
     ExactPath {
         path: String,
     },
@@ -183,4 +184,12 @@ pub enum BotApprovalDecision {
     AllowOnce,
     AllowAlways,
     Deny,
+}
+
+/// Private input for a local, one-time browser upload decision. Never persisted.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserUploadApprovalSelection {
+    #[serde(default)]
+    pub selected_upload_path: Option<std::path::PathBuf>,
 }

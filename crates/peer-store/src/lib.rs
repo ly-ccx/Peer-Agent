@@ -8,6 +8,7 @@ mod durable_jsonl;
 pub mod group_chat;
 pub mod routine;
 mod tool_artifacts;
+pub use tool_artifacts::browser_image;
 mod web_artifacts;
 pub use tool_artifacts::{
     ToolArtifactError, ToolArtifactFormat, ToolArtifactRef, ToolArtifactStore, ToolArtifactWindow,
@@ -119,7 +120,9 @@ pub mod usage_queries;
 pub(crate) use files::identity;
 pub use files::{SourceRevision, file_stat_token};
 pub use goal_source::{GoalSourceSnapshot, GoalSourceStore};
-pub use history::{ConversationMetadataSnapshot, ConversationStore, HistorySnapshot};
+pub use history::{
+    BrowserHistoryPrefix, ConversationMetadataSnapshot, ConversationStore, HistorySnapshot,
+};
 pub use lease::{
     AcquireLease, HOST_LEASE_HEARTBEAT_MS, HOST_LEASE_STALE_MS, HostIdentity, HostLeaseRecord,
     HostLeaseStore, HostSurface, LeaseToken,
