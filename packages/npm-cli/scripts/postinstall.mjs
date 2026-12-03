@@ -12,10 +12,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const version = pkg.version;
 
-// Monorepo checkout: packages/npm-cli lives next to apps/tui — developers build
-// peer locally; do not hit GitHub on every pnpm install unless forced.
-const monorepoMarker = join(root, '../../apps/tui/package.json');
-const inMonorepo = existsSync(monorepoMarker);
+const inMonorepo = ['pnpm-workspace.yaml', 'crates/peer-cli/Cargo.toml']
+  .every(marker => existsSync(join(root, '../..', marker)));
 const forceDownload = process.env.PEER_AGENT_FORCE_DOWNLOAD === '1';
 if (inMonorepo && !forceDownload) {
   console.log(

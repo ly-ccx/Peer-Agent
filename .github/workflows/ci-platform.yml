@@ -73,7 +73,7 @@ jobs:
           cargo build --locked -p peer-credential-helper --example vault-fixture --features test-fixtures
       - name: Archive the workspace build and native binaries
         run: |
-          tar -cf "$RUNNER_TEMP/ts-build.tar" apps/*/dist packages/*/dist
+          tar -cf "$RUNNER_TEMP/ts-build.tar" apps/desktop/dist packages/*/dist
           tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper} target/debug/examples/vault-fixture
       - uses: actions/upload-artifact@v7
         with:
@@ -179,11 +179,7 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] && [ -f "$file" ] || continue
             echo "::group::retry $file"
-            if [[ "$file" == apps/tui/* ]]; then
-              bun test "$file" || retry_failed=1
-            else
-              "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
-            fi
+            "${display[@]}" node --test --test-reporter=tap "$file" || retry_failed=1
             echo "::endgroup::"
           done < "$RUNNER_TEMP/retry-files.txt"
           exit "$retry_failed"

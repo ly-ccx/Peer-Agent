@@ -1,7 +1,7 @@
 //! Pure Peer Frost right-hand Bot work panel (`◆ 工作现场` / `◆ WORK PANEL`).
 //!
 //! Strictly pure Ratatui display primitives with zero filesystem or process I/O.
-//! Mirrors Desktop `apps/desktop/renderer/src/project-agent/conversation/BotWorkPanel.tsx`
+//! Mirrors the Desktop BotWorkPanel
 //! and Classic `crates/peer-tui/src/goal_panel.rs`.
 
 use crate::{

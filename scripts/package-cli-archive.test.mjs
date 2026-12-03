@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -167,18 +167,19 @@ describe('packageCliArchive', () => {
     assert.match(tar.stdout, /peer-darwin-arm64\/peer-credential-helper$/m);
     rmSync(root, { recursive: true, force: true });
   });
-  it('builds peer-linux-x64.tar.gz with the CLI, helper and maintenance launcher', () => {
+  it('builds peer-linux-x64.tar.gz with the CLI, helper and maintenance launcher', t => {
     const root = mkdtempSync(join(tmpdir(), 'peer-cli-pkg-'));
+    t.after(() => rmSync(root, {recursive:true,force:true}));
     const distDir = join(root, 'dist');
     mkdirSync(distDir, { recursive: true });
     writeFileSync(join(distDir, 'peer'), '#!/bin/sh\necho peer\n');
     writeFileSync(join(distDir, 'peer-credential-helper'), '#!/bin/sh\necho helper\n');
     chmodSync(join(distDir, 'peer'), 0o755);
     chmodSync(join(distDir, 'peer-credential-helper'), 0o755);
-    const scripts = join(root, 'apps', 'tui', 'scripts');
+    const scripts = join(root, 'scripts', 'native-cli');
     mkdirSync(scripts, { recursive: true });
-    writeFileSync(join(scripts, 'interactive-maintenance-linux.py'), '#!/usr/bin/python3 -I\n');
-
+    const launcher = readFileSync(new URL('./native-cli/interactive-maintenance-linux.py', import.meta.url));
+    writeFileSync(join(scripts, 'interactive-maintenance-linux.py'), launcher);
 
     const result = packageCliArchive({
       targetSpec: 'linux-x64',
@@ -194,8 +195,14 @@ describe('packageCliArchive', () => {
 
     const tar = spawnSync('tar', ['-tzf', result.archivePath], { encoding: 'utf8' });
     assert.equal(tar.status, 0, tar.stderr);
-    assert.match(tar.stdout, /peer-linux-x64\/peer$/m);
-    assert.match(tar.stdout, /peer-linux-x64\/peer-credential-helper$/m);
-    assert.match(tar.stdout, /peer-linux-x64\/peer-interactive-maintenance$/m);
+    const extracted = join(root, 'extracted');
+    mkdirSync(extracted);
+    const unpack = spawnSync('tar', ['-xzf', result.archivePath, '-C', extracted]);
+    assert.equal(unpack.status, 0);
+    const folder = join(extracted, result.folder);
+    assert.deepEqual(readdirSync(folder).sort(), ['peer', 'peer-credential-helper', 'peer-interactive-maintenance']);
+    const script = join(folder, 'peer-interactive-maintenance');
+    assert.deepEqual(readFileSync(script), launcher);
+    assert.equal(statSync(script).mode & 0o777, 0o755);
   });
 });

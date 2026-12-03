@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Development verification uses TS as the conformance reference. The built
-// peer-native executable does not spawn this script, Node, or Bun.
+// Development verification replays native golden contracts and exercises the shared JS stores.
 import { copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -70,8 +69,6 @@ run('bun', ['scripts/native-cli/wire-contracts.ts']);
 run('node', ['scripts/native-cli/channel-contracts.mjs']);
 run('bun', ['scripts/native-cli/model-oauth-contracts.ts']);
 run('bun', ['scripts/native-cli/model-catalog-contracts.ts']);
-run('bun', ['scripts/native-cli/shell-contracts.ts']);
-run('bun', ['scripts/native-cli/session-shell-contracts.ts']);
 run('bun', ['scripts/native-cli/network-contracts.ts']);
 run('bun', ['scripts/native-cli/count-contracts.ts']);
 run('bun', ['scripts/native-cli/context-accounting-contracts.ts']);
@@ -97,13 +94,16 @@ run('cargo', ['build', '--locked', '-p', 'peer-cli', '--bins', '--features', 'pe
 const fixtureBinary=join(output,'fixture-peer-native');
 copyFileSync(join(root,'target/debug/peer-native'),fixtureBinary);
 writeFileSync(join(output,'fixture-binary.json'),JSON.stringify({path:fixtureBinary,sha256:createHash('sha256').update(readFileSync(fixtureBinary)).digest('hex')},null,2)+'\n');
+for (const script of ['shell-contracts.ts', 'session-shell-contracts.ts']) {
+  run('bun', ['scripts/native-cli/' + script], { PEER_NATIVE_TEST_BINARY: fixtureBinary });
+}
 run('cargo', ['test', '--locked', '--workspace', '--all-targets', '--features', 'peer-cli/test-fixtures,peer-store/test-fixtures'],{PEER_NATIVE_P3_EVIDENCE_ROOT:episodes,PEER_NATIVE_TEST_BINARY:fixtureBinary,NO_PROXY:'*'});
 run('cargo', ['build', '--locked', '-p', 'peer-runtime', '--features', 'peer-runtime/test-fixtures,peer-store/test-fixtures', '--example', 'coordination-conformance']);
 run('bun', ['scripts/native-cli/mcp-runtime-contracts.ts']);
 run('bun',['scripts/native-cli/episode-conformance.ts',episodes]);
 run('cargo', ['build', '--release', '--locked', '-p', 'peer-cli', '--bins', '--examples']);
 run('cargo', ['build', '--release', '--locked', '-p', 'peer-credential-helper', '--bin', 'peer-credential-helper']);
-run('bun', ['test', 'apps/tui/src/cli-result.integration.test.ts'], {PEER_TEST_NATIVE_RESULT_BINARY:join(root,'target/release/peer-native')});
+run('bun', ['test', 'scripts/native-cli/cli-result.integration.test.ts'], {PEER_TEST_NATIVE_RESULT_BINARY:join(root,'target/release/peer-native')});
 run('cargo', ['build', '--locked', '-p', 'peer-store', '--example', 'conformance']);
 run('bun', ['scripts/native-cli/store-conformance.ts', 'target/debug/examples/conformance']);
 run('bun', ['scripts/native-cli/policy-initialization.ts', 'target/debug/examples/conformance']);

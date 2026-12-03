@@ -63,7 +63,7 @@ export function packageCliArchive(options = {}) {
   const helperName = platform === 'win32' ? 'peer-credential-helper.exe' : 'peer-credential-helper';
   let peerSrc;
   let helperSrc;
-  if (options.native) {
+  if (options.native || !options.distDir) {
     const cargoDir = options.cargoReleaseDir ?? join(repositoryRoot, 'target/release');
     const nativePeerName = platform === 'win32' ? 'peer-native.exe' : 'peer-native';
     peerSrc = join(cargoDir, nativePeerName);
@@ -75,7 +75,7 @@ export function packageCliArchive(options = {}) {
       );
     }
   } else {
-    const distDir = options.distDir ?? join(repositoryRoot, 'apps/tui/dist');
+    const distDir = options.distDir;
     peerSrc = join(distDir, peerName);
     helperSrc = join(distDir, helperName);
     if (!existsSync(peerSrc) || !existsSync(helperSrc)) {
@@ -107,7 +107,7 @@ export function packageCliArchive(options = {}) {
   copyFileSync(helperSrc, helperDest);
   if (platform === 'linux') {
     const launcher = join(stage, 'peer-interactive-maintenance');
-    copyFileSync(join(repositoryRoot, 'apps/tui/scripts/interactive-maintenance-linux.py'), launcher);
+    copyFileSync(join(repositoryRoot, 'scripts/native-cli/interactive-maintenance-linux.py'), launcher);
     chmodSync(launcher, 0o755);
   }
   if (platform !== 'win32') {

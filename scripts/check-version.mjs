@@ -9,7 +9,6 @@ const expected = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
-  'apps/tui/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.

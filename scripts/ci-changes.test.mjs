@@ -19,7 +19,8 @@ test('Rust CLI/TUI stay out of Desktop while shared crates and contracts route t
   }
   assert.deepEqual(pr(['crates/peer-core-rpc/src/lib.rs']), { ...none, rust: true, desktop: true });
   assert.deepEqual(pr(['packages/protocol/src/index.ts']), { ...none, rust: true, desktop: true, ts: true });
-  assert.deepEqual(pr(['apps/tui/src/index.tsx']), { ...none, ts: true });
+  assert.deepEqual(pr(['scripts/package-cli-archive.mjs']), { ...none, rust: true, ts: true });
+  assert.deepEqual(pr(['apps/gateway/src/main.mjs']), { ...none, ts: true });
   assert.deepEqual(pr(['apps/desktop/renderer/src/app.tsx']), { ...none, desktop: true, ts: true });
 });
 

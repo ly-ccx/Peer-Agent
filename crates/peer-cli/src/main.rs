@@ -62,10 +62,12 @@ fn run() -> io::Result<CliExit> {
         }
         Command::Version => finish_stdout(writeln!(out, "peer {}", VERSION.trim()))?,
         Command::Help => {
-            let data: serde_json::Value =
-                serde_json::from_str(SHELL_CONTRACT).expect("verified shell contract");
-            let help = stamp_help_version(data["rootHelp"].as_str().unwrap());
-            finish_stdout(writeln!(out, "{help}"))?;
+            finish_stdout(write!(
+                out,
+                "peer {}\n\n{}",
+                VERSION.trim(),
+                include_str!("root-help.txt")
+            ))?;
         }
 
         Command::Update { check_only } => {
@@ -81,10 +83,12 @@ fn run() -> io::Result<CliExit> {
             finish_stdout(write!(out, "{}", data["scripts"][&shell].as_str().unwrap()))?;
         }
         Command::CompletionsHelp => {
-            let data: serde_json::Value =
-                serde_json::from_str(SHELL_CONTRACT).expect("verified shell contract");
-            let help = stamp_help_version(data["help"].as_str().unwrap());
-            finish_stdout(writeln!(out, "{help}"))?;
+            finish_stdout(write!(
+                out,
+                "peer {}\n\n{}",
+                VERSION.trim(),
+                include_str!("completions-help.txt")
+            ))?;
         }
         Command::ShellHelp(topic) => {
             let data: serde_json::Value = serde_json::from_str(include_str!(

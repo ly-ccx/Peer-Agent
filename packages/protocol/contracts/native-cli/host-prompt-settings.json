@@ -1,0 +1,186 @@
+[
+  {
+    "settings": null,
+    "expected": {
+      "replyLanguage": "zh-CN",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {},
+    "expected": {
+      "replyLanguage": "zh-CN",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "locale": "en-US"
+    },
+    "expected": {
+      "replyLanguage": "en-US",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "locale": " EN_any ",
+      "replyLanguage": null
+    },
+    "expected": {
+      "replyLanguage": "en-US",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "auto"
+    },
+    "expected": {
+      "replyLanguage": "auto",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": ""
+    },
+    "expected": {
+      "replyLanguage": "",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "unknown"
+    },
+    "expected": {
+      "replyLanguage": "unknown",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "schemaVersion": 3,
+      "systemInstructions": " \nConfigured guidance🙂 ",
+      "replyLanguage": "ja-JP",
+      "gitBranchPrefix": " custom/ "
+    },
+    "expected": {
+      "replyLanguage": "ja-JP",
+      "systemInstructions": " \nConfigured guidance🙂 ",
+      "gitBranchPrefix": " custom/ "
+    }
+  },
+  {
+    "settings": {
+      "schemaVersion": 0,
+      "gitBranchPrefix": " "
+    },
+    "expected": {
+      "replyLanguage": "zh-CN",
+      "gitBranchPrefix": " "
+    },
+    "repeat": {
+      "input": 24001,
+      "output": 24001
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "zh-CN"
+    },
+    "expected": {
+      "replyLanguage": "zh-CN",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "zh-TW"
+    },
+    "expected": {
+      "replyLanguage": "zh-TW",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "en-US"
+    },
+    "expected": {
+      "replyLanguage": "en-US",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "ja-JP"
+    },
+    "expected": {
+      "replyLanguage": "ja-JP",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "ko-KR"
+    },
+    "expected": {
+      "replyLanguage": "ko-KR",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "fr-FR"
+    },
+    "expected": {
+      "replyLanguage": "fr-FR",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "de-DE"
+    },
+    "expected": {
+      "replyLanguage": "de-DE",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "es-ES"
+    },
+    "expected": {
+      "replyLanguage": "es-ES",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  },
+  {
+    "settings": {
+      "replyLanguage": "ru-RU"
+    },
+    "expected": {
+      "replyLanguage": "ru-RU",
+      "systemInstructions": null,
+      "gitBranchPrefix": null
+    }
+  }
+]

@@ -1,4 +1,4 @@
-//! Pure `Ctrl+X` leader-key chord state machine mirroring `apps/tui/src/leader-key.ts`.
+//! Pure `Ctrl+X` leader-key chord state machine.
 //!
 //! Strictly pure key state transitions with zero filesystem or process I/O.
 

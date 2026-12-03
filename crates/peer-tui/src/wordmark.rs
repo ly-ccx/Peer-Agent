@@ -1,4 +1,4 @@
-//! Exact B3 `peer agent` terminal wordmark (`apps/tui/src/b3-wordmark.ts` & `b3-wordmark-view.tsx`).
+//! Exact B3 `peer agent` terminal wordmark.
 //!
 //! Renders the 7x23 pixel matrix in Full (width >= 76), Half-block (width >= 42),
 //! or Narrow fallback, mapping roles onto the active Frost `TuiPalette`.
