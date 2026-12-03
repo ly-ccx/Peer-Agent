@@ -395,3 +395,6 @@ pub(crate) fn append_checked(
     sync_dir(path.parent().ok_or(StoreError::InvalidInput)?)
         .map_err(|_| StoreError::CommitUncertain)
 }
+
+#[cfg(test)]
+mod property_framing;

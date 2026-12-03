@@ -444,3 +444,5 @@ fn message_session_followup_rejects_stale_expected_epoch_and_cancelled_or_supers
     assert_eq!(err.code, "session_superseded");
     assert!(err.detail.contains("replacement"));
 }
+
+mod property_epochs;

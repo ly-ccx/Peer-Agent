@@ -430,18 +430,18 @@ fn compiled_regex(pattern: &str) -> regex::Regex {
         .expect("fixed regex pattern")
 }
 
-/// Redact secrets and truncate preview matching `packages/runtime-node/src/project-agent/output-redaction.mjs`.
+/// Apply the shared shell redaction rules to a bounded UTF-16 preview.
 pub fn redact_shell_output(raw: &str) -> String {
     use regex::Regex;
     use std::sync::OnceLock;
 
     const WS: &str = r"\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-    let truncated = utf16_slice(raw, 4_000);
-    let mut text = if truncated.len() < raw.len() {
-        format!("{truncated}\n...[preview truncated]")
-    } else {
-        truncated.to_owned()
-    };
+    const LIMIT: usize = 4_000;
+    const SUFFIX: &str = "\n...[preview truncated]";
+    let body = raw.strip_suffix(SUFFIX).unwrap_or(raw);
+    let prefix = utf16_slice(body, LIMIT);
+    let mut truncated = prefix.len() < body.len() || body.len() < raw.len();
+    let mut text = prefix.to_owned();
 
     static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     for (re, to) in RE.get_or_init(|| {
@@ -464,6 +464,31 @@ pub fn redact_shell_output(raw: &str) -> String {
         ]
     }) {
         text = re.replace_all(&text, *to).into_owned();
+    }
+    // A short matched value can expand into a longer placeholder. Keep
+    // complete placeholders so that a second pass sees the same boundary.
+    let bounded = utf16_slice(&text, LIMIT);
+    if bounded.len() < text.len() {
+        let cut = bounded
+            .rfind('[')
+            .filter(|&start| {
+                [
+                    "[REDACTED_TOKEN]",
+                    "[REDACTED]",
+                    "[REDACTED_API_KEY]",
+                    "[REDACTED_AWS_KEY]",
+                ]
+                .iter()
+                .any(|marker| {
+                    text[start..].starts_with(marker) && bounded.len() - start < marker.len()
+                })
+            })
+            .unwrap_or(bounded.len());
+        text.truncate(cut);
+        truncated = true;
+    }
+    if truncated {
+        text.push_str(SUFFIX);
     }
     text
 }

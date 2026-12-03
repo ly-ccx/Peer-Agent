@@ -807,3 +807,6 @@ pub(super) fn result_evidence(plan: &Value) -> Vec<String> {
     refs.dedup();
     refs
 }
+
+#[cfg(test)]
+mod property_criteria;

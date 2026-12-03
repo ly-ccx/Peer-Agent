@@ -128,3 +128,6 @@ mod provider_kind_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod property_preview;
