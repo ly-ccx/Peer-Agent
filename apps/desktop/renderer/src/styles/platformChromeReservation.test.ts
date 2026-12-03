@@ -127,7 +127,7 @@ test('the expanded Bot first row clears traffic lights horizontally only on darw
   assert.equal(leftOverrides.length, 1);
   assert.equal(leftOverrides[0][1].replace(/\/\*[\s\S]*?\*\//g, '').trim(), ":root[data-os='darwin'] .bot-sidebar-utilbar");
   assert.match(leftOverrides[0][2], /padding-left:\s*68px;/);
-  assert.match(botShell, /inert=\{nav\.sidebarCollapsed \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">[\s\S]*?<div className="bot-column-top">[\s\S]*?<UpgradeBanner/);
+  assert.match(botShell, /inert=\{nav\.sidebarCollapsed \|\| undefined\}\s*>\s*<div className="bot-sidebar-utilbar">[\s\S]*?className="bot-util-btn bot-new"[\s\S]*?<UpgradeBanner[\s\S]*?<BotList/);
 });
 
 test('collapsed Bot navigation keeps an outer inset without doubling the glass gap', () => {
