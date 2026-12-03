@@ -1121,6 +1121,64 @@ mod prefix_tests {
         });
     }
 
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn shadow_execution_read_cancels_before_index_publication() {
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("conversations");
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("index.jsonl"),
+            b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+        )
+        .unwrap();
+        let store = ConversationStore::new(root.path());
+        store
+            .commit_inner(
+                "shadow",
+                None,
+                &json!({"id":"one","role":"assistant","content":"committed"}),
+                "2026-12-01T00:00:00Z",
+                None,
+                true,
+                0,
+                || {
+                    std::thread::scope(|scope| {
+                        let (ahead, entered) = mpsc::channel();
+                        let (done, result) = mpsc::channel();
+                        let directory = &directory;
+                        scope.spawn(move || {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let signal = Arc::clone(&cancel);
+                            let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                                if id == "shadow" && phase == "body_ahead" {
+                                    signal.store(true, Ordering::Release);
+                                    ahead.send(()).unwrap();
+                                }
+                            });
+                            let records =
+                                ConversationRecords::open_execution_read(directory, "shadow")
+                                    .unwrap();
+                            let read = records
+                                .scan(Some(&cancel), |_, _, _| Ok(()))
+                                .and_then(|count| records.indexed_count(count));
+                            done.send(read).unwrap();
+                        });
+                        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                        // The writer still holds the index lock, whose wait budget is 2 s.
+                        assert_eq!(
+                            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+                            Err(StoreError::Cancelled)
+                        );
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
     fn compare_classic_appends(n: u64) {
         let run = |oracle: bool| {
             let dir = tempfile::tempdir().unwrap();

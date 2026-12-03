@@ -350,6 +350,19 @@ impl<'a> ConversationRecords<'a> {
         if excluded.is_some() && committed {
             return Err(StoreError::StreamTargetMissing);
         }
+        // Recheck a body-ahead execution read as part of the same cancellable scan.
+        // A writer already holds the locks and handles count mismatches itself.
+        if self.revalidate_target
+            && self.row.metadata["messageCount"]
+                .as_u64()
+                .is_some_and(|indexed| indexed < count)
+        {
+            return Err(match self.index_published_after_scan(count, cancel) {
+                Ok(true) => StoreError::VersionChanged,
+                Err(StoreError::Cancelled) => StoreError::Cancelled,
+                Ok(false) | Err(_) => StoreError::CommitUncertain,
+            });
+        }
         Ok(count)
     }
 
@@ -408,26 +421,21 @@ impl<'a> ConversationRecords<'a> {
         if indexed > count || (self.body_version.is_none() && self.revision > 0) {
             return Err(StoreError::HistoryMissing);
         }
-        if self.revalidate_target && indexed < count {
-            // Only open_execution_read enables this branch. Writers and callers
-            // already holding the index/conversation locks keep their original result.
-            return Err(if self.index_published_after_scan(count).unwrap_or(false) {
-                StoreError::VersionChanged
-            } else {
-                StoreError::CommitUncertain
-            });
-        }
         Ok(indexed)
     }
 
-    fn index_published_after_scan(&self, count: u64) -> Result<bool, StoreError> {
+    fn index_published_after_scan(
+        &self,
+        count: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, StoreError> {
         #[cfg(windows)]
         let body_key = crate::platform::physical_file_key(&self.body)?;
         #[cfg(feature = "test-fixtures")]
         sample_hook(self.id, "body_ahead");
         let directory = self.index.parent().ok_or(StoreError::InvalidInput)?;
-        let held = crate::conversation_write::locks(directory, Some(self.id), None)?;
-        let published = find_index_row(&self.index, self.id, None)?.is_some_and(|row| {
+        let held = crate::conversation_write::locks(directory, Some(self.id), cancel)?;
+        let published = find_index_row(&self.index, self.id, cancel)?.is_some_and(|row| {
             row.digest != self.row.digest
                 && row.version != self.row.version
                 && row.metadata["messageCount"].as_u64() == Some(count)
