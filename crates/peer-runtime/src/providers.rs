@@ -138,6 +138,9 @@ pub trait PreparedEffect {
     fn requires_once_approval(&self) -> bool {
         false
     }
+    fn requires_scoped_approval(&self) -> bool {
+        false
+    }
     fn requires_process_approval(&self) -> bool {
         false
     }

@@ -625,3 +625,123 @@ fn markdown_text(value: &Value) -> String {
     }
     escaped
 }
+
+impl MatterService {
+    /// Project only dossier metadata, using the same scope and memory admission
+    /// as the original Matter reader. No Page store owns Matter content.
+    pub(crate) fn page_dossiers(
+        &self,
+        scope: &str,
+        target: Option<&str>,
+    ) -> Result<Vec<peer_protocol::pages::PageRecord>> {
+        self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(Vec::new());
+            };
+            if let Some(id) = target {
+                validate_key(id)?;
+                return Ok(vec![self.page_dossier(read, scope, read.get(id)?)?]);
+            }
+            let mut records = Vec::new();
+            for group in [NeedsYou, Active, Delivered, Cancelled] {
+                let mut before: Option<Cursor> = None;
+                loop {
+                    let rows = read.list(
+                        group,
+                        before
+                            .as_ref()
+                            .map(|cursor| (cursor.at.as_str(), cursor.number)),
+                        100,
+                    )?;
+                    let group_name = if group == Delivered {
+                        "delivered"
+                    } else {
+                        "active"
+                    };
+                    before = rows
+                        .last()
+                        .and_then(|last| Cursor::from_row(scope, group_name, last))
+                        .and_then(|raw| serde_json::from_str(&raw).ok());
+                    let more = rows.len() == 100 && before.is_some();
+                    for doc in rows {
+                        records.push(self.page_dossier(read, scope, doc)?);
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+            }
+            Ok(records)
+        })
+    }
+
+    fn page_dossier(
+        &self,
+        read: &MatterRead<'_>,
+        scope: &str,
+        mut doc: Value,
+    ) -> Result<peer_protocol::pages::PageRecord> {
+        use peer_protocol::pages::{PageKind, PageOrigin, PageRecord};
+        self.project_effective_review(read, &mut doc);
+        let id = matter_id(&doc)?;
+        let criteria = doc["doneMeans"].as_array();
+        let checks = doc["review"]["criteria"]
+            .as_array()
+            .or_else(|| doc["delivery"]["review"]["criteria"].as_array());
+        let checked = |item: &Value| {
+            item["status"] == "met"
+                && checks.is_some_and(|checks| {
+                    checks.iter().any(|check| {
+                        check["criterionId"] == item["id"]
+                            && check["status"] == "met"
+                            && check["evidenceRefs"]
+                                .as_array()
+                                .is_some_and(|refs| !refs.is_empty())
+                    })
+                })
+        };
+        let count = |items: &Value| items.as_array().map_or(0, |items| items.len() as u64);
+        let delivered = &doc["delivery"];
+        Ok(PageRecord {
+            id: format!("matter:{scope}:{id}"),
+            kind: PageKind::MatterDossier,
+            title: doc["title"].as_str().unwrap_or_default().to_owned(),
+            format: None,
+            owner_bot_id: scope.to_owned(),
+            group_chat_id: None,
+            origin_ref: Some(PageOrigin::Matter {
+                workspace_id: scope.to_owned(),
+                matter_id: id.to_owned(),
+            }),
+            revision: doc["revision"].as_u64().ok_or_else(invalid)?,
+            updated_at: doc["lastEffectiveChangeAt"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .to_owned(),
+            pinned: false,
+            pin_revision: 0,
+            archived: false,
+            status: doc["status"].as_str().map(str::to_owned),
+            verified_count: Some(
+                criteria
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| checked(item))
+                    .count() as u64,
+            ),
+            check_count: Some(count(&doc["doneMeans"])),
+            waived_count: Some(
+                criteria
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["status"] == "waived")
+                    .count() as u64,
+            ),
+            deliverable_count: Some(if delivered["deliverables"].is_array() {
+                count(&delivered["deliverables"])
+            } else {
+                count(&doc["pullRequestLinks"])
+            }),
+        })
+    }
+}

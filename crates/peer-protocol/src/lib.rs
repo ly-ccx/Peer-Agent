@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 mod bot_direct_step;
+pub mod pages;
+pub mod presence;
+pub mod vault;
+pub mod workspace;
 pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};
 mod conversation_shell;
 mod local_read;

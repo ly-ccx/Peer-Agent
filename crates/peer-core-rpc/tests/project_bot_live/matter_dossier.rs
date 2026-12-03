@@ -402,6 +402,12 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(cards().len(), 1);
+    let page = client
+        .call("page.get", json!({"pageId":format!("matter:{scope}:{id}")}))
+        .await;
+    assert_eq!(page["record"]["status"], "delivered", "{page}");
+    assert_eq!(page["record"]["verifiedCount"], 1, "{page}");
+    assert_eq!(page["record"]["checkCount"], 1, "{page}");
     let card = cards().pop().unwrap();
     assert!(
         result["activityPage"]["items"]

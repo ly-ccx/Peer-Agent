@@ -513,6 +513,14 @@ impl NativeProjectHost {
 
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).
     pub fn ensure_lease(&self, workspace_id: &str) -> Result<LeaseStatus, ProjectError> {
+        let archived = || {
+            self.profiles
+                .read(workspace_id)
+                .is_some_and(|profile| !profile.is_active())
+        };
+        if archived() {
+            return Err(ProjectError::code("ARCHIVED"));
+        }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if self.coordination.heartbeat(workspace_id, now_ms)? {
             return Ok(LeaseStatus::Acquired { took_over: false });
@@ -527,6 +535,10 @@ impl NativeProjectHost {
                 // Reconstruct the on-disk generation before admitting work under this lease.
                 self.memory_policy(workspace_id);
                 self.coordination.insert_lease(workspace_id, token);
+                if archived() {
+                    self.release_lease(workspace_id)?;
+                    return Err(ProjectError::code("ARCHIVED"));
+                }
                 Ok(LeaseStatus::Acquired { took_over })
             }
             AcquireLease::Held(record) => Ok(LeaseStatus::HeldByOther(record)),

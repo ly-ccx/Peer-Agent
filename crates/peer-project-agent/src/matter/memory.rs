@@ -127,6 +127,41 @@ pub(crate) struct ManagedPromptIndex {
     pub(crate) refs: Vec<MemoryRef>,
 }
 
+impl crate::NativeProjectHost {
+    pub fn vault_memory_indexes(&self) -> Result<Vec<Value>> {
+        let now = crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+        let projects = self
+            .registry()
+            .list()
+            .map_err(|_| MatterError::Rejected("NOT_FOUND"))?;
+        let mut indexes = Vec::new();
+        for project in projects {
+            let workspace = project.workspace_id;
+            if self
+                .profiles()
+                .read(&workspace)
+                .is_none_or(|profile| profile.status != "active")
+                || !self.memory_policy(&workspace).use_memory
+            {
+                continue;
+            }
+            let global = self.is_protected_global_bot(&workspace);
+            for index in managed_prompt_indexes(
+                self.data_home(),
+                &workspace,
+                Path::new(&project.real_path),
+                now,
+            ) {
+                if index.index.0.scope_key.workspace_id().is_some() || global {
+                    indexes.push(json!({"botId": workspace, "index": index.index.0, "topics": index.refs.into_iter()
+                        .filter(|reference| *reference != index.index.0).collect::<Vec<_>>() }));
+                }
+            }
+        }
+        Ok(indexes)
+    }
+}
+
 pub(crate) fn legacy_ref(item: &crate::MemoryItem) -> Option<MemoryRef> {
     use peer_protocol::memory::MemoryRevision;
     if !peer_protocol::memory::valid_memory_id(&item.id) {

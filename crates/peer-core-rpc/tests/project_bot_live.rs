@@ -4904,3 +4904,6 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
 
 #[path = "project_bot_live/matter_dossier.rs"]
 mod matter_dossier;
+
+#[path = "project_bot_live/persistent_workspace.rs"]
+mod persistent_workspace;

@@ -5,7 +5,12 @@ use crate::{
     capability::{ProviderPermission, ShellRisk},
     read_scope::{ReadScopeObservation, ResolvedReadScope},
 };
-use peer_store::{ApprovalDecision, ApprovalState, ApprovalStore, HostApproval};
+use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
+use peer_store::{
+    ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore, ProjectTurnApproval,
+};
+mod vault;
+use vault::VaultBinding;
 #[derive(Clone, Copy)]
 pub(super) struct PermissionCall<'a> {
     pub call: &'a str,
@@ -16,6 +21,7 @@ pub(super) struct PermissionCall<'a> {
     pub write_scope: Option<&'a Value>,
     pub requires_process_approval: bool,
     pub requires_once_approval: bool,
+    pub requires_scoped_approval: bool,
 }
 #[derive(Clone)]
 pub(super) struct ToolGrant {
@@ -36,12 +42,14 @@ pub(super) struct ToolGrant {
     goal_intake: GoalIntake,
     pub goal_denial: Option<&'static str>,
     pub prompted: bool,
+    vault_binding: Option<VaultBinding>,
     pub read_path_error: Option<HostError>,
 }
 struct DecisionContext<'a> {
     risk_level: &'a str,
     reason: &'a str,
     session_key: Option<String>,
+    suggested_rule_scope: Option<VaultScopeConstraint>,
 }
 
 fn risk_label(permission: ProviderPermission, risk: Option<ShellRisk>) -> &'static str {
@@ -228,6 +236,9 @@ impl Host<'_> {
         {
             return Err(HostError("permission_policy_changed"));
         }
+        if let Some(binding) = &grant.vault_binding {
+            self.validate_vault(binding, &grant.capability, args)?;
+        }
         for scope in &grant.scopes {
             scope.validate()?;
         }
@@ -291,9 +302,12 @@ impl Host<'_> {
             .map(|s| s.value())
             .or_else(|| operation.write_scope.cloned())
             .unwrap_or_else(|| json!(capability));
+        let mut vault_binding = self.bind_vault(capability, args)?;
+        let vault_decision = vault_binding.as_ref().and_then(VaultBinding::decision);
         let project_control = permission == ProviderPermission::ProjectControl;
-        let force_approval =
-            operation.requires_process_approval || operation.requires_once_approval;
+        let force_approval = operation.requires_process_approval
+            || operation.requires_once_approval
+            || operation.requires_scoped_approval;
         let global_local_read = self.direct_global
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
@@ -350,15 +364,38 @@ impl Host<'_> {
             (false, auto_reason, None, false)
         } else if let Some(error) = read_path_error {
             (false, error.0, None, false)
+        } else if vault_decision == Some(VaultRuleDecision::Deny) {
+            self.record_vault_binding(
+                vault_binding.as_ref().expect("matched binding"),
+                capability,
+                call,
+            )?;
+            (false, "vault_rule_denied", None, false)
+        } else if vault_decision == Some(VaultRuleDecision::AllowAlways)
+            && !self.direct_remote
+            && self.direct_reissue.is_none()
+            && !operation.requires_process_approval
+            && !operation.requires_once_approval
+        {
+            self.record_vault_binding(
+                vault_binding.as_ref().expect("matched binding"),
+                capability,
+                call,
+            )?;
+            (true, "vault_rule_allowed", None, false)
         } else if let Some((true, auto_reason)) = automation
             && !force_approval
+            && vault_decision != Some(VaultRuleDecision::AskFirst)
         {
             if hook == HookDecision::Allow {
                 (true, auto_reason, None, false)
             } else {
                 (false, "hook_denied", None, false)
             }
-        } else if permitted && hook == HookDecision::Allow {
+        } else if permitted
+            && hook == HookDecision::Allow
+            && vault_decision != Some(VaultRuleDecision::AskFirst)
+        {
             (
                 true,
                 if permission == ProviderPermission::ShellStop {
@@ -383,6 +420,7 @@ impl Host<'_> {
             let session_key = (self.surface != ExecutionSurface::DirectTurn
                 && self.worker.is_none()
                 && !force_approval
+                && vault_decision != Some(VaultRuleDecision::AskFirst)
                 && hook == HookDecision::Allow)
                 .then(|| self.session_op_key(revision, capability, args))
                 .transpose()?;
@@ -391,7 +429,16 @@ impl Host<'_> {
             {
                 (true, "approved_for_tui_session", None, false)
             } else {
-                let reason_hint = if operation.requires_once_approval {
+                if vault_decision == Some(VaultRuleDecision::AskFirst) {
+                    self.record_vault_binding(
+                        vault_binding.as_ref().expect("matched binding"),
+                        capability,
+                        call,
+                    )?;
+                }
+                let reason_hint = if operation.requires_scoped_approval {
+                    "Review the target and its expected revision before applying this update."
+                } else if operation.requires_once_approval {
                     "Review the canonical folder and initial Bot settings. This request requires approval for this call only."
                 } else if operation.requires_process_approval {
                     "This task command starts a child process without an OS filesystem sandbox. Review the command and its arguments before approving this run."
@@ -412,12 +459,23 @@ impl Host<'_> {
                             risk_level: risk_label(permission, risk),
                             reason: reason_hint,
                             session_key,
+                            suggested_rule_scope: self
+                                .suggested_vault_scope(vault_binding.as_ref()),
                         },
                     )
                     .await?;
                 (decided.0, decided.1, decided.2, true)
             }
         };
+        if granted && reason == "approved_vault_rule" {
+            vault_binding = self.bind_vault(capability, args)?;
+            if vault_binding.as_ref().and_then(VaultBinding::decision)
+                != Some(VaultRuleDecision::AllowAlways)
+            {
+                granted = false;
+                reason = "permission_policy_changed";
+            }
+        }
         if granted && let Some(changed) = goal_intake.denial(&self.home) {
             goal_denial = Some(changed);
             reason = changed;
@@ -456,6 +514,7 @@ impl Host<'_> {
             goal_intake,
             goal_denial,
             prompted,
+            vault_binding,
             read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
         if let Some(admission) = &grant.admission {
@@ -463,6 +522,14 @@ impl Host<'_> {
             grant.facts["metadata"]["admission"] = json!(admission);
             grant.facts["metadata"]["argsDigest"] = json!(grant.digest);
             grant.facts["metadata"]["declaredScopes"] = json!(operation.resource_scopes);
+        }
+        if let Some(rule) = grant
+            .vault_binding
+            .as_ref()
+            .and_then(|binding| binding.rule.as_ref())
+        {
+            grant.facts["metadata"]["vaultRuleId"] = json!(rule.id);
+            grant.facts["metadata"]["vaultRuleRevision"] = json!(rule.revision);
         }
         if let Some(worker) = &self.worker {
             grant.facts["metadata"]["readonlyWorkerId"] = json!(worker.lease.id());
@@ -538,7 +605,15 @@ impl Host<'_> {
         let row = if direct {
             let operation_digest = peer_protocol::approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?;
-            store.open_project_turn(&request, call, &operation_digest, scope)?
+            store.open_project_turn(
+                &request,
+                ProjectTurnApproval {
+                    tool_call_id: call,
+                    operation_digest: &operation_digest,
+                    scope,
+                    suggested_rule_scope: ctx.suggested_rule_scope.as_ref(),
+                },
+            )?
         } else {
             store.open(&request, None)?
         };
@@ -603,14 +678,36 @@ impl Host<'_> {
         } else if direct && time::OffsetDateTime::now_utc() >= expiry {
             decision = LocalPermissionDecision::Timeout;
         }
-        if operation.requires_once_approval && decision == LocalPermissionDecision::ApproveSession {
+        if (operation.requires_once_approval || operation.requires_scoped_approval)
+            && decision == LocalPermissionDecision::ApproveSession
+        {
+            decision = LocalPermissionDecision::Deny;
+        }
+        let persistent_scope = if decision == LocalPermissionDecision::ApprovePersistent {
+            bot.as_ref()
+                .zip(ctx.suggested_rule_scope.as_ref())
+                .and_then(|(principal, suggested)| {
+                    self.bind_vault(capability, args)
+                        .ok()
+                        .flatten()
+                        .and_then(|binding| self.suggested_vault_scope(Some(&binding)))
+                        .filter(|observed| {
+                            observed == suggested && principal.workspace_id == row["workspaceId"]
+                        })
+                })
+        } else {
+            None
+        };
+        if decision == LocalPermissionDecision::ApprovePersistent && persistent_scope.is_none() {
             decision = LocalPermissionDecision::Deny;
         }
         let policy_changed =
             !cancelled && (changed || self.access.snapshot()?.1 != revision || current.is_err());
         let permitted = matches!(
             decision,
-            LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession
+            LocalPermissionDecision::Approve
+                | LocalPermissionDecision::ApproveSession
+                | LocalPermissionDecision::ApprovePersistent
         ) && !policy_changed;
         let state = if permitted {
             ApprovalState::Approved
@@ -628,13 +725,14 @@ impl Host<'_> {
         } else {
             match decision {
                 LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession => None,
+                LocalPermissionDecision::ApprovePersistent => Some("local_user_allowed_always"),
                 LocalPermissionDecision::Deny => Some("local_user_denied"),
                 LocalPermissionDecision::Unavailable => Some("permission_unavailable"),
                 LocalPermissionDecision::Cancel => Some("permission_cancelled"),
                 LocalPermissionDecision::Timeout => Some("permission_timeout"),
             }
         };
-        store.decide(
+        let decided = store.decide(
             &row,
             state,
             if policy_changed
@@ -662,6 +760,26 @@ impl Host<'_> {
             ));
         }
         Ok(match decision {
+            LocalPermissionDecision::ApprovePersistent => {
+                let observed = persistent_scope
+                    .as_ref()
+                    .expect("validated persistent approval");
+                if self.direct_approval_source_current().is_err()
+                    || self.access.snapshot()?.1 != revision
+                {
+                    return Ok((false, "permission_policy_changed", None));
+                }
+                let active = PolicyStore::new(&self.home).activate_vault_approval(
+                    &row,
+                    &decided,
+                    observed,
+                    &now(),
+                );
+                if active.is_err() {
+                    return Ok((false, "vault_approval_not_committed", None));
+                }
+                (true, "approved_vault_rule", None)
+            }
             LocalPermissionDecision::Approve => (true, "approved_once_in_tui", None),
             LocalPermissionDecision::ApproveSession => {
                 if let Some(key) = ctx.session_key
@@ -807,6 +925,7 @@ impl Host<'_> {
                         write_scope: None,
                         requires_process_approval: false,
                         requires_once_approval: false,
+                        requires_scoped_approval: false,
                         call: &grant.call,
                         capability: &grant.capability,
                         tool: "git_query",
@@ -824,6 +943,7 @@ impl Host<'_> {
                             "Outside workspace file read requires approval."
                         },
                         session_key: read_key,
+                        suggested_rule_scope: None,
                     },
                 )
                 .await?

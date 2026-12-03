@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{fs, io, path::Path, time::Duration};
 
-const SETTINGS: &str = "settings.json";
+pub(crate) const SETTINGS: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,7 +33,7 @@ fn invalid_settings() -> ProjectError {
     ProjectError::code("INVALID_SETTINGS")
 }
 
-fn settings(path: &Path) -> Result<(Map<String, Value>, String), ProjectError> {
+pub(crate) fn settings(path: &Path) -> Result<(Map<String, Value>, String), ProjectError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_SETTINGS_BYTES => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -100,19 +100,29 @@ pub fn update_global_bot_preferences(
             prefs.insert(key.to_owned(), value.into());
         }
     }
-    let mut bytes = serde_json::to_vec_pretty(&object).map_err(|_| invalid_settings())?;
+    publish_settings(&path, &lock, &object, &file_revision, "SETTINGS_CONFLICT")?;
+    snapshot(&object)
+}
+
+pub(crate) fn publish_settings(
+    path: &Path,
+    lock: &DirectoryLock,
+    object: &Map<String, Value>,
+    file_revision: &str,
+    conflict: &'static str,
+) -> Result<(), ProjectError> {
+    let mut bytes = serde_json::to_vec_pretty(object).map_err(|_| invalid_settings())?;
     bytes.push(b'\n');
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(invalid_settings());
     }
-    atomic_write_guarded(&path, &bytes, || {
+    atomic_write_guarded(path, &bytes, || {
         lock.check_owned()?;
-        if settings(&path)?.1 != file_revision {
-            return Err(ProjectError::code("SETTINGS_CONFLICT"));
+        if settings(path)?.1 != file_revision {
+            return Err(ProjectError::code(conflict));
         }
         Ok(())
-    })?;
-    snapshot(&object)
+    })
 }
 
 #[cfg(test)]

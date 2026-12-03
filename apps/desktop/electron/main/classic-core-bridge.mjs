@@ -222,6 +222,18 @@ export function createClassicCoreBridge({
     broadcast?.('project-agent:global-preferences-changed', { visible, pinned, revision });
   }
 
+  let botTeamsRevision;
+  let botTeamsRead = 0;
+  async function refreshBotTeams({ force = false } = {}) {
+    const request = ++botTeamsRead;
+    if (!isAvailable()) return;
+    const result = await botTeamsGet();
+    if (request !== botTeamsRead || !result?.ok || !force && result.revision === botTeamsRevision) return;
+    botTeamsRevision = result.revision;
+    const { revision, groups } = result;
+    broadcast?.('project-agent:bot-teams-changed', { revision, groups });
+  }
+
   function clearProjectBotHostState(reason = 'reset') {
     hostStatusGeneration++;
     pendingBotChanges.clear();
@@ -342,7 +354,18 @@ export function createClassicCoreBridge({
     record.resolve?.(outcome);
   }
 
+  const workspaceNotificationChannels = new Map([
+    ['presence.changed', 'project-agent:presence-changed'],
+    ['vault.changed', 'project-agent:vault-changed'],
+    ['page.updated', 'project-agent:page-updated'],
+  ]);
+
   function handleNotification(method, params) {
+    const workspaceChannel = workspaceNotificationChannels.get(method);
+    if (workspaceChannel) {
+      if (params && typeof params === 'object') broadcast?.(workspaceChannel, params);
+      return;
+    }
     if (method === 'project.matter.changed') {
       const { workspaceId, matterId, revision } = params ?? {};
       if (typeof workspaceId === 'string' && workspaceId && typeof matterId === 'string' && matterId
@@ -353,6 +376,10 @@ export function createClassicCoreBridge({
     }
     if (method === 'project.bot.globalPreferences.changed') {
       void refreshGlobalBotPreferences().catch(() => {});
+      return;
+    }
+    if (method === 'workspace.botTeams.changed') {
+      void refreshBotTeams().catch(() => {});
       return;
     }
 
@@ -1394,7 +1421,10 @@ export function createClassicCoreBridge({
           clearBotHostCaches();
         }
         onProjectBotHostStateChanged?.({ active: projectBotHostActive, reason: 'configure' });
-        if (res?.enabled) void refreshGlobalBotPreferences({ force: true }).catch(() => {});
+        if (res?.enabled) {
+          void refreshGlobalBotPreferences({ force: true }).catch(() => {});
+          void refreshBotTeams({ force: true }).catch(() => {});
+        }
         return res;
       } catch (err) {
         if (mySeq === botHostConfigureSeq) {
@@ -1433,6 +1463,27 @@ export function createClassicCoreBridge({
     const result = await requireClient().request('project.bot.globalPreferences.update', params);
     if (result?.ok) void refreshGlobalBotPreferences().catch(() => {});
     return result;
+  }
+
+  const workspaceMethods = new Set([
+    'presence.snapshot', 'presence.markRead',
+    'vault.summary', 'vault.global_rules.get', 'vault.global_rules.set',
+    'vault.templates.list', 'vault.templates.get', 'vault.templates.save', 'vault.templates.delete',
+    'vault.rules.list', 'vault.rules.upsert', 'vault.rules.revoke',
+    'page.list', 'page.get', 'page.create', 'page.update', 'page.revisions', 'page.pin', 'page.archive',
+  ]);
+
+  function persistentWorkspaceRequest(method, params) {
+    if (!workspaceMethods.has(method)) return { ok: false, code: 'INVALID_INPUT' };
+    return requireClient().request(method, params ?? {});
+  }
+
+  function botTeamsGet() {
+    return requireClient().request('workspace.botTeams.get', {});
+  }
+
+  function botTeamsUpdate(params) {
+    return requireClient().request('workspace.botTeams.update', params);
   }
 
   async function projectBotCreate(params = {}) {
@@ -1655,6 +1706,10 @@ export function createClassicCoreBridge({
     projectBotGlobalPreferencesGet,
     projectBotGlobalPreferencesUpdate,
     refreshGlobalBotPreferences,
+    botTeamsGet,
+    botTeamsUpdate,
+    refreshBotTeams,
+    persistentWorkspaceRequest,
     projectBotDelete,
     projectBotRebindFolder,
     projectBotSubmitInput,

@@ -16,6 +16,7 @@ mod classic_usage;
 pub mod client;
 pub mod daemon;
 mod external_provider;
+mod pages;
 mod project;
 mod project_bot;
 mod project_bot_live;
@@ -27,6 +28,8 @@ mod project_matter;
 pub mod protocol;
 pub mod server;
 mod transport;
+mod vault;
+mod workspace;
 
 pub use classic::{ModelLoader, ResolvedTurnModel};
 pub use client::{DaemonClient, HostRequestHandler, RawDaemonConnection};

@@ -58,6 +58,13 @@ pub struct HostApproval<'a> {
     pub created_at: &'a str,
     pub deadline_at: Option<&'a str>,
 }
+
+pub struct ProjectTurnApproval<'a> {
+    pub tool_call_id: &'a str,
+    pub operation_digest: &'a str,
+    pub scope: &'a Value,
+    pub suggested_rule_scope: Option<&'a peer_protocol::vault::VaultScopeConstraint>,
+}
 /// Facts from an authenticated local interaction or current policy evaluation.
 /// The Store does not infer either provenance from model text or a JSON flag.
 #[derive(Debug, Clone, Copy)]
@@ -124,9 +131,7 @@ impl ApprovalStore {
     pub fn open_project_turn(
         &self,
         request: &HostApproval<'_>,
-        tool_call_id: &str,
-        operation_digest: &str,
-        scope: &Value,
+        tool: ProjectTurnApproval<'_>,
     ) -> Result<Value, StoreError> {
         if request.workspace_id.is_none()
             || request.plan_id.is_some()
@@ -134,13 +139,13 @@ impl ApprovalStore {
         {
             return Err(StoreError::InvalidInput);
         }
-        self.open_bound(request, Some((tool_call_id, operation_digest, scope)), None)
+        self.open_bound(request, Some(tool), None)
     }
 
     fn open_bound(
         &self,
         request: &HostApproval<'_>,
-        project_tool: Option<(&str, &str, &Value)>,
+        project_tool: Option<ProjectTurnApproval<'_>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, StoreError> {
         let mut row = json!({"approvalId":request.approval_id,"workspaceId":request.workspace_id,"conversationId":request.conversation_id,"streamId":request.stream_id,"planId":request.plan_id,"capabilityId":request.capability_id,"summary":request.capability_id,"riskLevel":null,"argsDigest":request.args_digest,"createdAt":request.created_at,"state":"open","policyRevision":request.policy_revision});
@@ -150,12 +155,19 @@ impl ApprovalStore {
         if let Some(v) = request.deadline_at {
             row["deadlineAt"] = json!(v)
         }
-        if let Some((call, operation_digest, scope)) = project_tool {
+        if let Some(tool) = project_tool {
             row["sessionId"] = Value::Null;
             row["turnId"] = json!(request.stream_id);
-            row["toolCallId"] = json!(call);
-            row["operationArgsDigest"] = json!(operation_digest);
-            row["approvalScope"] = scope.clone();
+            row["toolCallId"] = json!(tool.tool_call_id);
+            row["operationArgsDigest"] = json!(tool.operation_digest);
+            row["approvalScope"] = tool.scope.clone();
+            if let Some(scope) = tool.suggested_rule_scope {
+                row["allowedDecisions"] = json!(["allow_once", "allow_always", "deny"]);
+                row["suggestedRuleScope"] = json!(scope);
+            } else {
+                row["allowedDecisions"] = json!(["allow_once", "deny"]);
+                row["persistentRuleBlockedReason"] = json!("CAPABILITY_OR_SCOPE_NOT_PERSISTABLE");
+            }
         }
         validate(&row, request.workspace_id)?;
         self.mutate(row, None, cancel)
@@ -218,6 +230,25 @@ impl ApprovalStore {
             return None;
         }
         normalize_image_scope(&row["imageReadScope"])
+    }
+
+    pub fn revoke_image_grant(
+        &self,
+        expected: &Value,
+        at: &str,
+        revision: u64,
+    ) -> Result<Value, StoreError> {
+        if expected["kind"] != "image_read_grant"
+            || expected["capabilityId"] != "local.image.read"
+            || !timestamp(at)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut revoked = expected.clone();
+        revoked["state"] = json!("expired");
+        revoked["vaultRevokedAt"] = json!(at);
+        revoked["vaultRevision"] = json!(revision);
+        self.mutate(revoked, Some(expected), None)
     }
 
     /// Finish a recovered image card without replaying a live permission.
@@ -492,6 +523,7 @@ fn decision_row(
             "permission_unavailable",
             "local_user_denied",
             "permission_policy_changed",
+            "local_user_allowed_always",
         ]
         .contains(&reason)
         {

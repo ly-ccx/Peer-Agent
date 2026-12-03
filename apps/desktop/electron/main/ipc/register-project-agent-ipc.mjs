@@ -76,6 +76,13 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
         ipc.handle('project-agent:global-preferences-get', () => projectAgent.globalPreferencesGet());
         ipc.handle('project-agent:global-preferences-update', (_event, payload) => projectAgent.globalPreferencesUpdate(payload));
       }
+      if (typeof projectAgent.persistentWorkspaceRequest === 'function') {
+        ipc.handle('project-agent:persistent-workspace', (_event, payload) => projectAgent.persistentWorkspaceRequest(payload));
+      }
+      if (typeof projectAgent.botTeamsGet === 'function') {
+        ipc.handle('project-agent:bot-teams-get', () => projectAgent.botTeamsGet());
+        ipc.handle('project-agent:bot-teams-update', (_event, payload) => projectAgent.botTeamsUpdate(payload));
+      }
       ipc.handle('project-agent:create', (event, payload) => ports.create(payload, event.sender));
       ipc.handle('project-agent:update-profile', (event, payload) => ports.updateProfile(payload, event.sender));
       ipc.handle('project-agent:rebind-folder', (event, payload) => invalidateGitAfter(payload, ports.rebindFolder(payload, event.sender)));

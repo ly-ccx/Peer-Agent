@@ -243,6 +243,7 @@ export function registerDesktopProjectAgent({
         if (directory === dataHome) modelDirectory.invalidate();
         if (directory === dataHome && filename === 'settings.json') {
           void classicCoreBridge?.refreshGlobalBotPreferences?.()?.catch(() => {});
+          void classicCoreBridge?.refreshBotTeams?.()?.catch(() => {});
         }
         const workspaceIds = recursive ? [path.dirname(filename)] : registry.list().map(row => row.workspaceId);
         if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });

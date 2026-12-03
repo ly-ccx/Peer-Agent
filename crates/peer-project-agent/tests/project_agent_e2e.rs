@@ -6478,7 +6478,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
     let anchor_clone = anchor.clone();
 
     let server = start_mock_server(vec![
-        // Round 1: the stable tool prefix includes the six Matter capabilities.
+        // Round 1: the stable prefix includes the Matter and Page capabilities.
         Box::new(move |req| {
             let context = request_text_for_role(req, "user");
             assert!(context.contains("On-Demand Capability Packs"));
@@ -6488,7 +6488,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             let tools = tool_names_from_request(req);
             assert_eq!(
                 tools.len(),
-                26,
+                30,
                 "unexpected progressive core tools: {tools:?}"
             );
             for name in [
@@ -6498,10 +6498,14 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 "dispatch_matter_run",
                 "list_matters",
                 "read_matter",
+                "create_page",
+                "update_page",
+                "read_page",
+                "list_pages",
             ] {
                 assert!(
                     tools.iter().any(|tool| tool == name),
-                    "missing projected Matter tool: {name}"
+                    "missing projected workspace tool: {name}"
                 );
             }
             assert!(tools.iter().any(|t| t == "activate_skill_pack"));

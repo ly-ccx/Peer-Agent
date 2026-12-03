@@ -1222,8 +1222,13 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
             else {
                 continue;
             };
+            let arguments = if pending.capability_id == "local.page.update" {
+                json!({"pageId":step["args"]["pageId"],"expectedRevision":step["args"]["expectedRevision"],"restoreRevision":step["args"]["restoreRevision"]})
+            } else {
+                step["args"].clone()
+            };
             let review = json!({
-                "tool":step["tool"], "arguments":step["args"],
+                "tool":step["tool"], "arguments":arguments,
                 "approvalScope":approval["approvalScope"], "writeScopes":pending.declared_scopes
             });
             let show = serde_json::to_string_pretty(&review).unwrap_or_default();
