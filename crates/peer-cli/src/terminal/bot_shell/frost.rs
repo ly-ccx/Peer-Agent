@@ -269,7 +269,25 @@ impl BotShellState<'_> {
             }
             FrostEvent::SwitchBot(index) => self.switch_bot(index),
             FrostEvent::ToggleGlobalPreference(index) => self.toggle_global_preference(index).await,
-            FrostEvent::OpenProjectBot(id) => self.open_bot_by_id(&id),
+            FrostEvent::OpenProjectBot(id) => {
+                if self
+                    .concierge
+                    .actions(&self.host)
+                    .iter()
+                    .any(|(target, _)| *target == id)
+                {
+                    self.open_bot_by_id(&id);
+                } else {
+                    self.notice = Some(
+                        if self.prefs.locale.is_zh() {
+                            "此项目 Bot 已不可用。"
+                        } else {
+                            "This project bot is no longer available."
+                        }
+                        .to_owned(),
+                    );
+                }
+            }
             FrostEvent::Command("/global-settings") => self.matter_panel.global_settings(),
             FrostEvent::Command("/bind") => {
                 self.screen = BotScreen::BindWorkspace {

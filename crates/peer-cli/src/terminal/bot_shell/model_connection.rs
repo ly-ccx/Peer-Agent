@@ -15,10 +15,10 @@ use ratatui::{
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
-use tokio::task::JoinHandle;
+use tokio::{process::Command, task::JoinHandle};
 
 const KEY_BYTES: usize = 8192;
 
@@ -415,7 +415,8 @@ async fn connect(home: &Path, authorization: Authorization, cancel: &Cancellatio
         .push(entry);
     let candidate = peer_runtime::model_config::resolve_model(&config, &selection)
         .map_err(|error| error.code)?;
-    if let Some(key) = key {
+    let credential = key.as_ref().map(|_| credential_helper(home)).transpose()?;
+    let key_saved = if let (Some(key), Some(helper)) = (key, credential.as_ref()) {
         // Reject before storing a key when the endpoint would be unusable.
         peer_runtime::model::NativeModel::new(
             peer_runtime::model::ModelConfig {
@@ -429,16 +430,43 @@ async fn connect(home: &Path, authorization: Authorization, cancel: &Cancellatio
             Duration::from_secs(300),
         )
         .map_err(|error| error.code)?;
-        credential_helper(home)?
+        helper
             .set(&candidate.credential_key, key.as_str(), cancel)
             .await
-            .map_err(|_| "model_credential_unavailable")?;
+            .is_ok()
+    } else {
+        true
+    };
+    let publication = if cancel.is_cancelled() {
+        drop(tx);
+        Err("CANCELLED")
+    } else if !key_saved {
+        drop(tx);
+        Err("model_credential_unavailable")
+    } else {
+        tx.commit(&revision, &config, None)
+            .map(|_| ())
+            .map_err(|_| "model_config_transaction_failed")
+    };
+    if let Err(code) = publication {
+        // A failed or cancelled transaction may have completed one of its writes.
+        // Remove a provisional key only while the shared Store proves its UUID is unpublished.
+        if let Some(helper) = credential
+            && let Ok(recovery) = store.begin(Duration::from_millis(750), None)
+            && recovery.snapshot().value["channels"]
+                .as_array()
+                .is_some_and(|channels| !channels.iter().any(|channel| channel["id"] == provider))
+        {
+            helper
+                .delete(&candidate.credential_key, &CancellationToken::new())
+                .await
+                .map_err(|_| "model_credential_cleanup_unconfirmed")?;
+            recovery
+                .finish()
+                .map_err(|_| "model_config_transaction_failed")?;
+        }
+        return Err(code);
     }
-    if cancel.is_cancelled() {
-        return Err("CANCELLED");
-    }
-    tx.commit(&revision, &config, None)
-        .map_err(|_| "model_config_transaction_failed")?;
     if auth == "oauth_chatgpt" {
         peer_runtime::model_auth::authorize(home, &provider, cancel, |prompt| {
             open_browser(&prompt.authorization_url)
@@ -483,7 +511,9 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    tokio::task::spawn_blocking(move || child.wait());
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
     Ok(())
 }
 
