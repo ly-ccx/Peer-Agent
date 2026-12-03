@@ -1,5 +1,5 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { BotProfile, InputDraftTaskRef } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef } from '@peer-agent/protocol';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { quoteRefsFor } from '../state/botConversationState';
 import { composerDraftKeys, composerStatusKeys } from '../state/inputRecoveryProjection';
@@ -34,6 +34,8 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   label,
   i18n,
   modelUpdating,
+  waitingForModel,
+  gitEnabled,
   taskRequest,
   onDraftPrepared,
   permissionControls,
@@ -54,6 +56,8 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   readonly label: string;
   readonly i18n: I18nRuntime;
   readonly modelUpdating: boolean;
+  readonly waitingForModel?: boolean;
+  readonly gitEnabled: boolean;
   readonly taskRequest: TaskConversationRequest | null;
   readonly onDraftPrepared: (id: number) => void;
   readonly permissionControls: (onSavingChange: (saving: boolean) => void) => ReactNode;
@@ -101,11 +105,12 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       draft={draft}
       onDraftChange={session.edit}
       ready={ready}
+      waitingForModel={waitingForModel}
       i18n={i18n}
       botName={label}
       resourceRecipientConversationId={agentConversationId}
       permissionControls={permissionControls}
-      branchPill={<BotBranchPill workspaceId={workspaceId} i18n={i18n} />}
+      branchPill={gitEnabled ? <BotBranchPill workspaceId={workspaceId} i18n={i18n} /> : undefined}
       modelUpdating={modelUpdating}
       draftRequest={draftRequest}
       onDraftPrepared={onDraftPrepared}
@@ -131,6 +136,7 @@ export function BotConversationComposer({
   workspaceId,
   conversation,
   profile,
+  waitingForModel,
   modelControls,
   label,
   i18n,
@@ -144,6 +150,7 @@ export function BotConversationComposer({
   readonly workspaceId: string;
   readonly conversation: ReturnType<typeof useBotConversation>;
   readonly profile: BotProfile;
+  readonly waitingForModel?: boolean;
   readonly modelControls: BotModelsControlState;
   readonly label: string;
   readonly i18n: I18nRuntime;
@@ -293,6 +300,8 @@ export function BotConversationComposer({
       predictionVersion={predictionVersion}
       predictionEligible={predictionEligible}
       ready={statusState.ready}
+      gitEnabled={!isGlobalBotProfile(profile)}
+      waitingForModel={waitingForModel}
       label={label}
       i18n={i18n}
       modelUpdating={modelControls.busy}

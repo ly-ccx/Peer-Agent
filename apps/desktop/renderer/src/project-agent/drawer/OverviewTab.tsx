@@ -1,3 +1,4 @@
+import { isGlobalBotProfile } from '@peer-agent/protocol';
 import type { BotProfile } from '@peer-agent/protocol';
 import { BotAvatar } from '../BotAvatar';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -54,7 +55,7 @@ export function OverviewTab({
         <BotAvatar avatar={profile.avatar} label={profile.displayName} workspaceId={profile.workspaceId} mood={running.length ? 'working' : 'idle'} />
         <div><h2>{profile.displayName}</h2><p>{brief || i18n.t('projectAgent.drawer.botDescription')}</p></div>
       </section>
-      <section className="bot-overview-section">
+      {!isGlobalBotProfile(profile) ? <section className="bot-overview-section">
         <h2>{i18n.t('projectAgent.drawer.folder')}</h2>
         <div className="bot-overview-folder" data-missing={folderMissing ? 'true' : undefined}>
           <div className="bot-overview-folder-main">
@@ -102,7 +103,7 @@ export function OverviewTab({
             </p>
           ) : null}
         </div>
-      </section>
+      </section> : null}
       <section className="bot-overview-section">
         <div className="bot-overview-heading">
           <h2>{i18n.t('projectAgent.drawer.running')}</h2>

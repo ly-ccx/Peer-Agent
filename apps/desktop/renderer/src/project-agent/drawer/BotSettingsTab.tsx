@@ -1,3 +1,4 @@
+import { GlobalBotPreferenceRows } from '../GlobalBotPreferenceRows';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
 import { FormFeedback } from '../../ui/forms/FormFeedback';
@@ -7,6 +8,7 @@ import { BotModelFeedback } from '../BotModelFeedback';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import {
   BOT_AVATAR_COLORS,
+  isGlobalBotProfile,
   BOT_AVATAR_HEADS,
   BOT_AVATAR_NECKS,
   type BotAvatar,
@@ -72,6 +74,7 @@ export function BotSettingsTab({
   readonly onProfile: (profile: BotProfile) => void;
   readonly onDeleted: () => void;
 }) {
+  const global = isGlobalBotProfile(profile);
   const nameId = useId();
   const action = useSettingsAction();
   const avatarAction = useSettingsAction();
@@ -151,6 +154,9 @@ export function BotSettingsTab({
         <CatAvatarWorkshop key={workspaceId} workspaceId={workspaceId} profile={profile} i18n={i18n}
           busy={otherBusy} action={avatarAction} onProfile={onProfile} />
       </SettingsGroup>
+      {global ? <SettingsGroup className="bot-settings-section" title={i18n.t('globalBot.settings.sidebar')}>
+        <GlobalBotPreferenceRows i18n={i18n} drawer />
+      </SettingsGroup> : null}
       <SettingsGroup className="bot-settings-section bot-settings-workflow" title={i18n.t('projectAgent.drawer.settings.workflow')}>
         <div className="bot-settings-row">
           <span>{i18n.t('projectAgent.drawer.settings.communicationStyle')}</span>
@@ -215,7 +221,7 @@ export function BotSettingsTab({
         </div>
       </MotionDetails>
       <FormFeedback i18n={i18n} saving={action.busy} saveError={action.error} committed={action.committed} onRetry={action.retry} />
-      <div className="bot-settings-danger">
+      {!global ? <div className="bot-settings-danger">
         <button type="button" className="ui-button" disabled={busy} onClick={() => { void remove(); }}>
           {confirmDelete
             ? i18n.t('projectAgent.drawer.settings.deleteConfirm')
@@ -223,7 +229,7 @@ export function BotSettingsTab({
               ? i18n.t('projectAgent.drawer.settings.deleteManaged')
               : i18n.t('projectAgent.drawer.settings.delete')}
         </button>
-      </div>
+      </div> : null}
     </div>
   );
 }

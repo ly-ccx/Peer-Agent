@@ -2067,6 +2067,10 @@ impl Drop for DirectApprovalRegistration<'_> {
 }
 
 impl PermissionInput for DirectApprovalPermissionInput {
+    fn supports_project_creation_review(&self) -> bool {
+        true
+    }
+
     fn decide<'a>(
         &'a mut self,
         prompt: Value,

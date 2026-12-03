@@ -178,3 +178,137 @@
 .bot-direct-step-label { flex: none; }
 .bot-direct-step-target { font-family: var(--font-mono); font-size: 11px; }
 .bot-direct-step-duration { margin-inline-start: auto; flex: none; color: var(--graphite-soft); font-size: 11px; }
+
+.bot-project-creation-approval .bot-direct-approval-title strong {
+  flex: initial;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.bot-project-creation-approval .bot-direct-approval-heading {
+  gap: 8px;
+}
+
+.bot-direct-creation-status {
+  color: var(--state-warning);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bot-project-creation-approval [data-status="approved"] :is(.bot-direct-creation-status, .bot-direct-approval-dot) {
+  --state-warning: var(--state-success);
+}
+
+.bot-project-creation-approval :is([data-status="denied"], [data-status="cancelled"], [data-status="expired"])
+  :is(.bot-direct-creation-status, .bot-direct-approval-dot) {
+  --state-warning: var(--state-danger);
+}
+
+.bot-direct-creation-path,
+.bot-direct-creation-preview {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-direct-creation-path {
+  flex-wrap: wrap;
+}
+
+.bot-direct-creation-path code {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 180px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  padding: 2px 7px;
+  border-radius: var(--ui-radius-chip);
+  background: var(--paper-hover);
+  color: var(--graphite-base);
+  font: 12px/1.5 var(--font-mono);
+}
+
+.bot-direct-creation-preview .bot-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+
+.bot-direct-creation-preview strong {
+  color: var(--graphite-base);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.bot-direct-creation-preview p,
+.bot-direct-creation-scope {
+  margin: 0;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-project-creation-approval .bot-card-actions {
+  flex-wrap: wrap;
+}
+
+.bot-project-creation-approval .bot-card-actions button {
+  min-height: 32px;
+  border-radius: var(--ui-radius-control-compact);
+}
+
+.bot-project-creation-approval .bot-card-actions button[data-action="allow"] {
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+}
+
+.bot-concierge-handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-top: 2px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+}
+
+.bot-concierge-jump {
+  display: inline-flex;
+  min-height: 28px;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-chip);
+  background: var(--paper-raised);
+  color: var(--graphite-base);
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.bot-concierge-jump svg {
+  flex: none;
+}
+
+.bot-concierge-jump:hover {
+  background: var(--paper-hover);
+}
+
+.bot-concierge-jump:focus-visible,
+.bot-direct-creation-path code:focus-visible {
+  outline: 2px solid var(--ui-focus-color);
+  outline-offset: 3px;
+}
+
+.bot-continuous-reply > .bot-concierge-handoff {
+  margin-top: 0;
+}

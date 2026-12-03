@@ -1668,13 +1668,13 @@ export function createLlmConfigStore({
         try {
           const resolved = resolveChannel({ ...item, apiKey });
           if (resolved.wire === 'anthropic-messages') {
-            result = await testAnthropic(resolved, item.model, start, providerFetch);
+            result = await testAnthropic(resolved, item.model, start, providerFetch, apiKey);
           } else if (resolved.wire === 'openai-responses') {
-            result = await testOpenAIResponses(resolved, item.model, start, providerFetch);
+            result = await testOpenAIResponses(resolved, item.model, start, providerFetch, apiKey);
           } else if (resolved.wire === 'gemini') {
-            result = await testGemini(resolved, item.model, start, providerFetch);
+            result = await testGemini(resolved, item.model, start, providerFetch, apiKey);
           } else {
-            result = await testOpenAI(resolved, item.model, start, providerFetch);
+            result = await testOpenAI(resolved, item.model, start, providerFetch, apiKey);
           }
           result = enrichTestResultWithDiagnostics(result, {
             ...diagnosticContext,
@@ -1684,7 +1684,7 @@ export function createLlmConfigStore({
           result = enrichTestResultWithDiagnostics(
             {
               success: false,
-              error: err?.message || 'Connection failed',
+              error: redactTestCredential(err?.message || 'Connection failed', apiKey),
               latencyMs: Date.now() - start,
             },
             {
@@ -1901,7 +1901,11 @@ export function createLlmConfigStore({
     refreshOAuthTokens, testConnection, completePrompt, backfillMissingPricingFromModelsDev };
 }
 
-async function testOpenAI(resolved, model, start, fetchImpl) {
+function redactTestCredential(text, key) {
+  return text.replaceAll(key, '[redacted]');
+}
+
+async function testOpenAI(resolved, model, start, fetchImpl, apiKey) {
   const url = resolved.endpoint;
   const res = await fetchImpl(url, {
     method: 'POST',
@@ -1916,13 +1920,13 @@ async function testOpenAI(resolved, model, start, fetchImpl) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testOpenAIResponses(resolved, model, start, fetchImpl) {
+async function testOpenAIResponses(resolved, model, start, fetchImpl, apiKey) {
   const res = await fetchImpl(resolved.endpoint, {
     method: 'POST',
     headers: resolved.headers,
@@ -1937,13 +1941,13 @@ async function testOpenAIResponses(resolved, model, start, fetchImpl) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testAnthropic(resolved, model, start, fetchImpl) {
+async function testAnthropic(resolved, model, start, fetchImpl, apiKey) {
   const url = resolved.endpoint;
   const res = await fetchImpl(url, {
     method: 'POST',
@@ -1958,13 +1962,13 @@ async function testAnthropic(resolved, model, start, fetchImpl) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testGemini(resolved, model, start, fetchImpl) {
+async function testGemini(resolved, model, start, fetchImpl, apiKey) {
   const res = await fetchImpl(resolved.testEndpoint || resolved.endpoint, {
     method: 'POST',
     headers: resolved.headers,
@@ -1981,7 +1985,7 @@ async function testGemini(resolved, model, start, fetchImpl) {
       const gemini = classifyGemini429(text);
       return { success: false, error: gemini.errorCategory, ...gemini, latencyMs };
     }
-    return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
   }
   await res.json().catch(() => ({}));
   return { success: true, model, latencyMs };

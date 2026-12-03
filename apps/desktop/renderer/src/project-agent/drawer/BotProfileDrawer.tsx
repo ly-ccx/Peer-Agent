@@ -1,3 +1,4 @@
+import { isGlobalBotProfile } from '@peer-agent/protocol';
 import { createPortal } from 'react-dom';
 import { useBotDetailWorkspace } from './useBotDetailWorkspace';
 import { BotDocumentPreview } from '../conversation/BotDocumentPreview';
@@ -480,7 +481,7 @@ export function BotProfileDrawer({
         />
       ) : null}
       {memory.tab === 'memory' ? (
-        <MemoryTab workspaceId={workspaceId} i18n={i18n} onItems={setMemories} />
+        <MemoryTab workspaceId={workspaceId} global={isGlobalBotProfile(profile)} i18n={i18n} onItems={setMemories} />
       ) : null}
       {memory.tab === 'settings' ? (
         <BotSettingsTab

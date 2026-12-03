@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import type { BotListItem } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { formatBotListTime } from './state/botListState';
@@ -9,6 +10,9 @@ import type { DrawerSession } from './state/drawerState';
 import { sidebarActiveSessionsOf } from './state/botNavigationState';
 
 interface BotListProps {
+  readonly pinnedId?: string;
+  readonly onCreate?: () => void;
+  readonly createTrigger?: React.RefObject<HTMLButtonElement | null>;
   readonly items: readonly BotListItem[];
   readonly avatarMoods?: ReadonlyMap<string, BotAvatarMood>;
   readonly highlightedId: string | null;
@@ -30,6 +34,9 @@ interface BotListProps {
 
 export function BotList({
   items,
+  pinnedId,
+  onCreate,
+  createTrigger,
   avatarMoods,
   highlightedId,
   openedId,
@@ -47,13 +54,70 @@ export function BotList({
   onOpenTask,
   now,
 }: BotListProps) {
+  const container = useRef<HTMLDivElement>(null);
+  const focusWithin = useRef(false);
+  const lastIds = useRef(items.map(item => item.workspaceId));
+  const currentHighlight = items.some(item => item.workspaceId === highlightedId) ? highlightedId : null;
+
+  useLayoutEffect(() => {
+    const prior = lastIds.current;
+    lastIds.current = items.map(item => item.workspaceId);
+    if (!highlightedId || currentHighlight || !prior.includes(highlightedId)) return;
+    const neighbor = items[Math.min(prior.indexOf(highlightedId), items.length - 1)];
+    if (neighbor) onHighlight(neighbor.workspaceId);
+    if (focusWithin.current) (neighbor ? container.current : createTrigger?.current)?.focus({ preventScroll: true });
+  }, [items, currentHighlight, highlightedId, onHighlight, createTrigger]);
+
+  const renderGroup = (item: BotListItem) => {
+    const live = item.workspaceId === openedId ? openedLiveSessions : null;
+    const active = sidebarActiveSessionsOf(item, live);
+    const hasTasks = active.items.length > 0;
+    const expanded = hasTasks && (expandedBots[item.workspaceId] ?? item.workspaceId === openedId);
+    const isBotViewSelected = item.workspaceId === openedId && !activeSessionId;
+    return (
+      <div key={item.workspaceId} className={`bot-group${expanded ? ' is-expanded' : ''}`}>
+        <BotRow
+          item={item}
+          avatarMood={avatarMoods?.get(item.workspaceId)}
+          pinned={item.workspaceId === pinnedId}
+          highlighted={item.workspaceId === highlightedId}
+          opened={isBotViewSelected}
+          hasTasks={hasTasks}
+          expanded={expanded}
+          timeLabel={formatBotListTime(item.lastActiveAt, now)}
+          i18n={i18n}
+          onOpen={onOpen}
+          onAttention={onAttention}
+          onToggleExpand={onToggleExpand}
+        />
+        {expanded && onOpenTask ? (
+          <BotSidebarTasks
+            workspaceId={item.workspaceId}
+            botName={item.profile.displayName}
+            tasks={active.items}
+            total={active.total}
+            activeSessionId={item.workspaceId === openedId ? activeSessionId : null}
+            expandedMore={expandedMoreBots[item.workspaceId] === true}
+            i18n={i18n}
+            onOpenTask={onOpenTask}
+            onToggleMore={(wsId) => onToggleMoreTasks?.(wsId)}
+          />
+        ) : null}
+      </div>
+    );
+  };
+  const pinned = items.find(item => item.workspaceId === pinnedId);
+  const projects = pinned ? items.filter(item => item !== pinned) : items;
   return (
     <div
       id="bot-list"
+      ref={container}
       className="bot-list"
+      onFocus={() => { focusWithin.current = true; }}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) focusWithin.current = false; }}
       tabIndex={0}
       onKeyDown={(event) => {
-        if (event.isDefaultPrevented() || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+        if ((event.target as HTMLElement).closest('.bot-list-project-entry') || event.isDefaultPrevented() || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
         if ((event.key === 'ArrowRight' || event.key === 'ArrowLeft') && highlightedId && onToggleExpand) {
           const isOpen = expandedBots[highlightedId] === true;
           if ((event.key === 'ArrowRight' && !isOpen) || (event.key === 'ArrowLeft' && isOpen)) {
@@ -71,47 +135,18 @@ export function BotList({
       }}
       role="listbox"
       aria-label={i18n.t('projectAgent.list.brand')}
-      aria-activedescendant={highlightedId ? `bot-row-${highlightedId}` : undefined}
+      aria-activedescendant={currentHighlight ? `bot-row-${currentHighlight}` : undefined}
     >
-      {items.length === 0 ? (
-        <p className="bot-list-empty">{emptyLabel}</p>
-      ) : items.map((item) => {
-        const live = item.workspaceId === openedId ? openedLiveSessions : null;
-        const active = sidebarActiveSessionsOf(item, live);
-        const hasTasks = active.items.length > 0;
-        const expanded = hasTasks && (expandedBots[item.workspaceId] ?? item.workspaceId === openedId);
-        const isBotViewSelected = item.workspaceId === openedId && !activeSessionId;
-        return (
-          <div key={item.workspaceId} className={`bot-group${expanded ? ' is-expanded' : ''}`}>
-            <BotRow
-              item={item}
-              avatarMood={avatarMoods?.get(item.workspaceId)}
-              highlighted={item.workspaceId === highlightedId}
-              opened={isBotViewSelected}
-              hasTasks={hasTasks}
-              expanded={expanded}
-              timeLabel={formatBotListTime(item.lastActiveAt, now)}
-              i18n={i18n}
-              onOpen={onOpen}
-              onAttention={onAttention}
-              onToggleExpand={onToggleExpand}
-            />
-            {expanded && onOpenTask ? (
-              <BotSidebarTasks
-                workspaceId={item.workspaceId}
-                botName={item.profile.displayName}
-                tasks={active.items}
-                total={active.total}
-                activeSessionId={item.workspaceId === openedId ? activeSessionId : null}
-                expandedMore={expandedMoreBots[item.workspaceId] === true}
-                i18n={i18n}
-                onOpenTask={onOpenTask}
-                onToggleMore={(wsId) => onToggleMoreTasks?.(wsId)}
-              />
-            ) : null}
-          </div>
-        );
-      })}
+      {pinned ? <div className="bot-list-pinned">
+        {renderGroup(pinned)}
+        <div className="bot-list-pinned-divider" aria-hidden="true" />
+      </div> : null}
+      <div className="bot-list-scroll">
+        {projects.map(renderGroup)}
+        {onCreate ? <button className="bot-list-project-entry ui-button" type="button" onClick={onCreate}>
+          {i18n.t('globalBot.createProject')}
+        </button> : items.length === 0 ? <p className="bot-list-empty">{emptyLabel}</p> : null}
+      </div>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import type { BotListItem } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type BotListItem } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { BotAvatar } from './BotAvatar';
 import { PeerIcon } from '../ui/icons';
@@ -10,6 +10,7 @@ interface BotRowProps {
   readonly avatarMood?: BotAvatarMood;
   readonly highlighted: boolean;
   readonly opened: boolean;
+  readonly pinned?: boolean;
   readonly hasTasks?: boolean;
   readonly expanded?: boolean;
   readonly timeLabel: string;
@@ -24,6 +25,7 @@ export const BotRow = memo(function BotRow({
   avatarMood,
   highlighted,
   opened,
+  pinned,
   hasTasks = false,
   expanded = false,
   timeLabel,
@@ -32,19 +34,21 @@ export const BotRow = memo(function BotRow({
   onAttention,
   onToggleExpand,
 }: BotRowProps) {
+  const global = isGlobalBotProfile(item.profile);
   const name = item.profile.displayName;
   const activeCount = item.state.running;
   const isZh = i18n.locale.startsWith('zh');
   const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
-    : item.preview.trim() || i18n.t('projectAgent.list.noPreview');
+    : item.preview.trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
   const needsYou = item.state.needsYou;
   return (
     <div
       id={`bot-row-${item.workspaceId}`}
-      className={`bot-row${highlighted ? ' is-highlighted' : ''}${opened ? ' is-open' : ''}`}
+      className={`bot-row${highlighted ? ' is-highlighted' : ''}${opened ? ' is-open' : ''}${global ? ' bot-row-global' : ''}`}
       role="option"
       aria-selected={highlighted}
+      aria-label={global ? i18n.t(pinned ? 'globalBot.row.pinned' : 'globalBot.row', { name }) : undefined}
       aria-expanded={hasTasks ? expanded : undefined}
       tabIndex={-1}
       onClick={() => onOpen(item.workspaceId)}
@@ -58,7 +62,7 @@ export const BotRow = memo(function BotRow({
       </span>
       <span className="bot-row-side">
         {timeLabel ? <span className="bot-row-time">{timeLabel}</span> : <span className="bot-row-time" />}
-        {needsYou > 0 ? (
+        {global ? <PeerIcon className="bot-row-globe" name="globe" size={14} aria-hidden="true" /> : needsYou > 0 ? (
           <button type="button" className="bot-badge" aria-label={i18n.t('projectAgent.list.needsYouBadge', { count: needsYou })}
             onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); }}
             onClick={event => { event.stopPropagation(); onAttention?.(item.workspaceId); }}>

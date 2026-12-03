@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { InputDraftTaskRef, MatterRun } from '@peer-agent/protocol';
+import { isGlobalBotProfile, type InputDraftTaskRef, type MatterRun } from '@peer-agent/protocol';
+import { readBotDetails } from './state/botDetails';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
 import { useOptionalAppearance } from '../appearance/AppearanceProvider';
@@ -97,6 +98,7 @@ export interface BotListShellProps {
   readonly onOpenProviders?: () => void;
   readonly onOpenSearch?: () => void;
   readonly hasModel?: boolean;
+  readonly onModelConnected?: () => Promise<void>;
   readonly onOpenAutomations: () => void;
   readonly onOpenCapabilities: () => void;
   readonly onOpenConversation: (conversationId: string | number) => void;
@@ -131,17 +133,21 @@ export function BotListShell({
   onOpenProviders,
   onOpenSearch,
   hasModel = false,
+  onModelConnected,
   onOpenAutomations,
   onOpenCapabilities,
   onOpenConversation,
   onClosePage,
   notificationFocus = null,
 }: BotListShellProps) {
-  const list = useBotList(activePage !== 'settings');
+  const list = useBotList(activePage !== 'settings', activePage === 'chat');
   const appearance = useOptionalAppearance();
   const resources = useResourceWorkspace();
   const revealPrimary = resources?.revealPrimary;
   const resizeGesture = usePointerResize();
+  const createTrigger = useRef<HTMLButtonElement>(null);
+  const jumpReturn = useRef<{ from: string; to: string; toolCallId: string } | null>(null);
+  const [jumpFocus, setJumpFocus] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const searchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const focusSearchPending = useRef(false);
@@ -251,7 +257,14 @@ export function BotListShell({
       if (!canGoBack(current)) return current;
       const next = navigateBack(current);
       const target = currentNavigationView(next);
-      if (target) list.openBot(target.workspaceId);
+      if (target) {
+        const returnTarget = jumpReturn.current;
+        if (returnTarget?.from === target.workspaceId && returnTarget.to === list.openedId) {
+          setJumpFocus(returnTarget.toolCallId);
+          jumpReturn.current = null;
+        }
+        list.openBot(target.workspaceId);
+      }
       closeInspector();
       return next;
     });
@@ -277,6 +290,21 @@ export function BotListShell({
       return navigateTo(current, { kind: 'bot', workspaceId: list.openedId! });
     });
   }, [list.openedId]);
+
+  useEffect(() => {
+    if (!jumpFocus) return;
+    const focus = () => {
+      const chip = document.querySelector<HTMLButtonElement>(`.bot-concierge-jump[data-concierge-call="${CSS.escape(jumpFocus)}"]`);
+      if (!chip) return;
+      chip.focus({ preventScroll: true });
+      setJumpFocus(null);
+    };
+    const observer = new MutationObserver(focus);
+    observer.observe(document.querySelector('.bot-main') ?? document.body, { subtree: true, childList: true });
+    focus();
+    const timeout = window.setTimeout(() => setJumpFocus(null), 1000);
+    return () => { observer.disconnect(); window.clearTimeout(timeout); };
+  }, [jumpFocus, list.openedId]);
 
   const avatarMoods = useMemo(() => new Map(list.catalog.map(item => {
     const mood = botAvatarMood(item.state, replyFlash === item.workspaceId);
@@ -691,6 +719,7 @@ export function BotListShell({
           <VersionBadge i18n={i18n} variant="bot-upgrade" />
           <button
             type="button"
+            ref={createTrigger}
             className="bot-new"
             aria-label={i18n.t('projectAgent.list.newBot')}
             onClick={() => {
@@ -721,6 +750,13 @@ export function BotListShell({
         </div> : null}
         <BotList
           items={list.visible}
+          pinnedId={list.pinnedId}
+          createTrigger={createTrigger}
+          onCreate={list.globalReady && list.projectCount === 0 && !list.searching && !list.needsYouOnly ? () => {
+            setErrorCode('');
+            list.setMenuOpen(false);
+            list.setSheetOpen(true);
+          } : undefined}
           avatarMoods={avatarMoods}
           highlightedId={list.highlightedId}
           openedId={list.openedId}
@@ -966,6 +1002,17 @@ export function BotListShell({
                   onTaskConversation={openTaskConversation}
                   onOpenAutomations={onOpenAutomations}
                   onOpenProviders={onOpenProviders}
+                  hasModel={hasModel}
+                  onModelConnected={onModelConnected}
+                  onOpenProjectBot={async (workspaceId, toolCallId) => {
+                    const result = await readBotDetails(workspaceId, true);
+                    if (!result.ok || !result.item || isGlobalBotProfile(result.item.profile)) return false;
+                    await list.reload();
+                    if (openedIdRef.current !== opened.workspaceId) return false;
+                    jumpReturn.current = { from: opened.workspaceId, to: workspaceId, toolCallId };
+                    openBotView(workspaceId);
+                    return true;
+                  }}
                   onOpenManagement={(objectiveId) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement) drawerTriggerRef.current = trigger;
@@ -1023,7 +1070,7 @@ export function BotListShell({
               </div>
             </BotDocumentPreview>
           </div>
-        ) : onboarding ? (
+        ) : onboarding && list.globalUnavailable ? (
           <BotOnboarding
             step={onboarding}
             i18n={i18n}
@@ -1046,7 +1093,7 @@ export function BotListShell({
                 <h1>{i18n.t('projectAgent.list.mainEmptyTitle')}</h1>
                 <p>{i18n.t('projectAgent.list.mainEmptyBody')}</p>
               </div>
-              {list.catalog.length > 0 ? (
+              {list.visible.length > 0 ? (
                 <div className="bot-main-picks">
                   <div className="bot-main-picks-head">
                     <span className="bot-main-picks-label">{i18n.t('projectAgent.list.recentBots')}</span>
@@ -1063,8 +1110,8 @@ export function BotListShell({
                       <span>{isZh ? '新建项目' : 'New project'}</span>
                     </button>
                   </div>
-                  <div className={`bot-main-picks-grid${list.catalog.length === 1 ? ' is-single' : ''}`}>
-                    {list.catalog.slice(0, 4).map((item) => {
+                  <div className={`bot-main-picks-grid${list.visible.length === 1 ? ' is-single' : ''}`}>
+                    {list.visible.slice(0, 4).map((item) => {
                       const timeLabel = formatBotListTime(item.lastActiveAt);
                       const cardMood = botAvatarMood(item.state);
                       const previewText = item.preview.trim()
