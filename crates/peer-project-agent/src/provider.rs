@@ -31,6 +31,7 @@ use peer_runtime::{
     providers::{CapabilityProvider, EffectFuture, EffectOutcome, PreparedEffect, ProviderCall},
 };
 use peer_store::ConversationStore;
+use peer_store::delegation_handoff::DelegationHandoff;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -74,6 +75,7 @@ pub struct TurnExecutionState {
     pub holds_lease: bool,
     pub(crate) matter: crate::matter::tools::TurnMatterAuthorization,
     pub(crate) matter_changes: Vec<Value>,
+    pub(crate) pending_handoff: Option<(String, DelegationHandoff)>,
 }
 
 #[derive(Clone, Debug)]
@@ -2015,6 +2017,7 @@ fn spawn_from_args(
     state: &mut TurnExecutionState,
     supervisor: &SessionSupervisor,
     coordination: &CoordinationHub,
+    handoff: Option<DelegationHandoff>,
 ) -> Result<crate::WorkSessionSummary, CapFailure> {
     let superseded_id = supersedes_target(args);
     if let Some(sid) = superseded_id {
@@ -2238,10 +2241,19 @@ fn spawn_from_args(
         .or_else(|| superseded_plan.as_ref().and_then(|p| p["title"].as_str()))
         .unwrap_or("")
         .to_owned();
-    let brief = args["brief"]
+    let explicit_brief = args["brief"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| superseded_plan.as_ref().and_then(|p| p["goal"].as_str()))
+        .map(|text| crate::direct_handoff::reissued_text(text, handoff.as_ref()));
+    let inherited = explicit_brief
+        .is_none()
+        .then_some(superseded_plan.as_ref())
+        .flatten();
+    let handoff = handoff.or_else(|| inherited.and_then(crate::direct_handoff::task_handoff));
+    let brief = explicit_brief
+        .or_else(|| {
+            inherited.and_then(|plan| plan["goal"].as_str().map(crate::direct_handoff::task_text))
+        })
         .unwrap_or("")
         .to_owned();
     let kind = args["kind"]
@@ -2318,8 +2330,8 @@ fn spawn_from_args(
         worker_model_selection: state.worker_model_selection.clone(),
     };
     let spawned = match dispatch {
-        Some(dispatch) => supervisor.spawn_parent_dispatch(request, dispatch.source)?,
-        None => supervisor.spawn_session(request, state.holds_lease)?,
+        Some(dispatch) => supervisor.spawn_parent_dispatch(request, dispatch.source, handoff)?,
+        None => supervisor.spawn_session_with_handoff(request, state.holds_lease, handoff)?,
     };
     state.spawned_session_ids.push(spawned.session_id.clone());
     if !state.work_id.is_empty() && coordination.holds(&state.workspace_id) {
@@ -2814,7 +2826,8 @@ fn execute_coordinate_work(
                 )?;
             }
             if args["task"].is_object() {
-                let spawned = spawn_from_args(&args["task"], state, supervisor, coordination)?;
+                let spawned =
+                    spawn_from_args(&args["task"], state, supervisor, coordination, None)?;
                 extra_session = json!(spawned);
             }
         }
@@ -2892,6 +2905,11 @@ fn execute_project_capability(
     if !state.holds_lease {
         return Err(ProjectError::code("LEASE_REQUIRED").into());
     }
+    let handoff = state
+        .pending_handoff
+        .take()
+        .filter(|(id, _)| id == tool_call_id)
+        .map(|(_, facts)| facts);
     if capability.starts_with("local.delegation.")
         && let Some(session) = args["sessionId"].as_str()
         && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, session)
@@ -2967,7 +2985,7 @@ fn execute_project_capability(
                 (spawned, Some(count))
             } else {
                 (
-                    spawn_from_args(args, &mut state, supervisor, coordination)?,
+                    spawn_from_args(args, &mut state, supervisor, coordination, handoff)?,
                     None,
                 )
             };
@@ -3219,6 +3237,7 @@ fn execute_project_capability(
             let text = args["text"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
+            let text = crate::direct_handoff::reissued_text(text, handoff.as_ref());
             let intent = args["intent"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
@@ -3291,6 +3310,7 @@ fn execute_project_capability(
                 Some((&state.conversation_id, autonomous)),
                 &attachments,
                 &answer,
+                handoff,
             )?;
             state.messaged_session_ids.push(updated.session_id.clone());
             let mut result = json!(updated);
@@ -3585,7 +3605,7 @@ fn execute_project_capability(
             let (action, replayed) =
                 actions.prepare(&obj, task.clone(), event_ids, force_proposal)?;
             if action.mode == "auto" && action.session_id.is_none() {
-                let spawned = spawn_from_args(&task, &mut state, supervisor, coordination)?;
+                let spawned = spawn_from_args(&task, &mut state, supervisor, coordination, None)?;
                 let _ = actions.link_session(
                     &state.workspace_id,
                     &action.action_id,

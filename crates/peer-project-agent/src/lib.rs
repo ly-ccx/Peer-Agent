@@ -19,6 +19,7 @@ pub use coordination_log::coordination_log;
 mod bot_interactions;
 pub mod coordination_recovery;
 pub mod digest;
+mod direct_handoff;
 mod direct_steps;
 pub mod directory;
 pub mod drafts;

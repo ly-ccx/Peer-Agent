@@ -8,7 +8,6 @@
 //! `agent_turn` / `agent_unavailable` records, and logs canonical usage to
 //! `usage/requests.jsonl`.
 
-mod direct_handoff;
 mod direct_projection;
 mod direct_recovery;
 mod global_tools;
@@ -3470,6 +3469,7 @@ impl ProjectAgentRunner {
             matter_changes: Vec::new(),
             mounted_tools: Vec::new(),
             requested_mounted_tools: Vec::new(),
+            pending_handoff: None,
         }));
 
         let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(
@@ -4173,18 +4173,40 @@ impl ProjectAgentRunner {
                 if let Some(arguments) = rejected_arguments {
                     call.arguments = arguments;
                 }
-                let handoff = !rejected_coordination
-                    && !settled_local_calls.is_empty()
+                let handoff_tool = !rejected_coordination
                     && (call_name == "spawn_session"
                         || (call_name == "message_session"
                             && call.arguments["intent"] == "followup"));
-                let handoff_receipt = if handoff {
+                let handoff_id = format!("handoff-{call_id}");
+                // An approval reissue keeps its original Call ID and arguments.
+                // Recover the already journaled facts without probing a newer
+                // checkout or changing the prepared tool argument fingerprint.
+                let recovered_handoff = if handoff_tool && is_reissued {
+                    conv_store
+                        .read_committed_message(opts.conversation_id, &handoff_id)?
+                        .history
+                        .messages
+                        .into_iter()
+                        .find(|row| {
+                            row["kind"] == "direct_tool_step" && row["directHandoff"].is_object()
+                        })
+                        .and_then(|row| serde_json::from_value(row["directHandoff"].clone()).ok())
+                } else {
+                    None
+                };
+                let handoff_receipt = if recovered_handoff.is_some() {
+                    direct
+                        .close_writes_for_handoff()
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| error.0)
+                } else if handoff_tool && !settled_local_calls.is_empty() {
                     match direct.close_writes_for_handoff().await {
-                        Ok(()) => direct_handoff::prepare(
+                        Ok(()) => crate::direct_handoff::prepare(
                             opts.workspace_path,
                             &settled_local_calls,
                             &call_name,
-                            &mut call.arguments,
+                            &call.arguments,
                             cancel,
                         )
                         .await
@@ -4227,11 +4249,11 @@ impl ProjectAgentRunner {
                 }
                 let direct_result = match handoff_receipt {
                     Ok(receipt) => {
-                        if let Some(receipt) = receipt {
+                        let handoff = if let Some((facts, receipt)) = receipt {
                             conv_store.append_message_idempotent(
                                 opts.conversation_id,
                                 &json!({
-                                    "id":format!("handoff-{call_id}"),
+                                    "id":handoff_id,
                                     "kind":"direct_tool_step", "role":"assistant", "content":"",
                                     "turnId":turn_id, "createdAt":started_at,
                                     "directHandoff":receipt,
@@ -4239,6 +4261,15 @@ impl ProjectAgentRunner {
                                 &started_at,
                                 None,
                             )?;
+                            Some(facts)
+                        } else {
+                            recovered_handoff
+                        };
+                        if let Some(facts) = handoff {
+                            turn_state
+                                .lock()
+                                .map_err(|_| ProjectError::code("turn_state_unavailable"))?
+                                .pending_handoff = Some((call_id.clone(), facts));
                         }
                         direct.execute_with_id(call_id.clone(), call).await
                     }

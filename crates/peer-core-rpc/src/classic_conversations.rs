@@ -258,7 +258,7 @@ pub fn handle_get(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcEr
     let params: GetParams = serde_json::from_value(params_val)
         .map_err(|err| RpcError::invalid_params(format!("Invalid get params: {err}")))?;
     let page = ConversationStore::new(&ctx.config.data_home)
-        .read_conversation_window(
+        .read_public_conversation_window(
             &params.id,
             params.limit,
             params.before.as_deref(),

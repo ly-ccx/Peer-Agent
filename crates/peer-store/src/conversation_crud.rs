@@ -1051,6 +1051,39 @@ impl ConversationStore {
         })))
     }
 
+    pub fn read_public_conversation_window(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+        before: Option<&str>,
+        full: bool,
+    ) -> Result<Option<Value>, StoreError> {
+        let Some(mut page) = self.read_conversation_window(id, limit, before, full)? else {
+            return Ok(None);
+        };
+        let Some(data_home) = self.directory.parent() else {
+            return Ok(Some(page));
+        };
+        let mut projection = crate::delegation_handoff::PublicHandoffProjection::new(id, data_home);
+        for row in page["window"].as_array_mut().into_iter().flatten() {
+            projection.project(row);
+        }
+        let meta = &mut page["meta"];
+        if let Some(preview_id) = crate::delegation_handoff::legacy_preview_id(id, &meta["preview"])
+        {
+            let mut history = self.read_full_window_messages(id)?.messages;
+            if let Some(row) = history.iter_mut().find(|row| row["id"] == preview_id)
+                && projection.project(row)
+            {
+                crate::conversation_preview::set_preview(
+                    meta,
+                    crate::conversation_preview::facts(row),
+                );
+            }
+        }
+        Ok(Some(page))
+    }
+
     pub fn update_title(
         &self,
         id: &str,

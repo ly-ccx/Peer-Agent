@@ -333,9 +333,9 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
             &CancellationToken::new(),
         )
         .await
-        .unwrap()
-        .last_turn
         .unwrap();
+    let promoted = outcome.promoted_session_ids;
+    let outcome = outcome.last_turn.unwrap();
     assert!(
         matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
         "{outcome:?}"
@@ -350,10 +350,19 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         .supervisor()
         .find_plan_by_session(workspace_id, &outcome.spawned_session_ids[0])
         .unwrap();
-    let brief = plan["goal"].as_str().unwrap();
-    assert!(brief.contains(&head));
-    assert!(brief.contains("marker.txt"));
-    assert!(brief.contains("Uncommitted changes in the direct checkout are absent"));
+    let brief = "Create remaining.txt containing next. The first edit is settled.";
+    assert_eq!(plan["goal"], brief);
+    let session = &outcome.spawned_session_ids[0];
+    let window = host
+        .conversations()
+        .read_public_conversation_window(session, None, None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(window["window"][0]["content"], brief);
+    let projected =
+        peer_project_agent::get_session_projected(home.path(), session, Some("report")).unwrap();
+    assert_eq!(projected["report"]["taskBrief"], brief);
+    assert!(projected["origin"].get("directHandoff").is_none());
     let rows = host
         .conversations()
         .read_recent_committed_by_kind(&conversation, "direct_tool_step", 30, 512 * 1024)
@@ -368,6 +377,52 @@ async fn adr145_handoff_freezes_direct_writes_and_persists_checkout_facts() {
         json!(["marker.txt"])
     );
     assert!(receipt["directHandoff"]["settled"][0]["evidenceRef"].is_string());
+    assert_eq!(
+        plan["delegationOrigin"]["directHandoff"]["git"],
+        receipt["directHandoff"]["git"]
+    );
+    assert_eq!(
+        plan["delegationOrigin"]["directHandoff"]["settled"],
+        receipt["directHandoff"]["settled"]
+    );
+    let parent = host
+        .conversations()
+        .read_public_conversation_window(&conversation, None, None, true)
+        .unwrap()
+        .unwrap();
+    assert!(!parent.to_string().contains("directHandoff"));
+
+    // A fresh host loads the promoted Worker from disk before making its first
+    // model request. The settled parent write must still be in system context.
+    host.release_lease(workspace_id).unwrap();
+    let resumed = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    resumed.ensure_lease(workspace_id).unwrap();
+    assert_eq!(promoted.as_slice(), std::slice::from_ref(session));
+    let model = start_mock_server(vec![Box::new(|_| {
+        sse_text("Checked the handoff, remaining file is pending.")
+    })]);
+    let mut permission = AutoAllowPermission;
+    let result = resumed
+        .run_promoted_session(
+            workspace_id,
+            session,
+            &mock_model(&model.endpoint),
+            None,
+            &mut permission,
+            3,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{}", result.status);
+    let system = request_text_for_role(&requests[0], "system");
+    assert!(system.contains("uses an isolated Git worktree"), "{system}");
+    assert!(system.contains("Uncommitted changes in the direct checkout were not transferred"));
+    assert!(system.contains(&head));
+    assert!(system.contains("\"settled\":["));
+    assert!(system.contains("tool-result://"));
+    assert!(!request_text_for_role(&requests[0], "user").contains("\"settled\":"));
 }
 
 #[tokio::test]

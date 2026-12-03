@@ -123,7 +123,16 @@ impl TranscriptReader {
         if files::identity(&path)?.as_ref() != Some(&identity) {
             return Err(StoreError::VersionChanged.into());
         }
-        let (rows, oldest, scanned_bytes) = result?;
+        let (mut rows, oldest, scanned_bytes) = result?;
+        if let Some(data_home) = self.directory.parent() {
+            let mut projection =
+                crate::delegation_handoff::PublicHandoffProjection::new(conversation_id, data_home);
+            for row in &mut rows {
+                if let TranscriptRow::Message { raw, .. } = row {
+                    projection.project(raw);
+                }
+            }
+        }
         Ok(TranscriptPage {
             conversation_id: conversation_id.to_owned(),
             source_revision: revision.clone(),

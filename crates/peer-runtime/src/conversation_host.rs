@@ -444,7 +444,13 @@ struct DelegatedMaterials {
 
 type DelegatedActionGate = Arc<dyn Fn() -> Result<(), HostError> + Send + Sync>;
 
-type DelegatedInputReader = Arc<dyn Fn(u64) -> Result<Vec<Value>, HostError> + Send + Sync>;
+type DelegatedInputReader =
+    Arc<dyn Fn(u64) -> Result<Vec<DelegatedInput>, HostError> + Send + Sync>;
+
+pub struct DelegatedInput {
+    pub message: Value,
+    pub model_context: Option<Value>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegatedCriterionFact {
@@ -574,7 +580,7 @@ impl NativeConversationRuntime {
     /// active conversation owner validates and commits messages to its own history.
     pub fn with_delegated_inputs(
         mut self,
-        read: impl Fn(u64) -> Result<Vec<Value>, HostError> + Send + Sync + 'static,
+        read: impl Fn(u64) -> Result<Vec<DelegatedInput>, HostError> + Send + Sync + 'static,
     ) -> Self {
         self.delegated_inputs = Some(Arc::new(read));
         self
@@ -3161,7 +3167,11 @@ impl crate::turn_loop::TurnHost for Host<'_> {
             return Ok(false);
         };
         let mut added = false;
-        for message in read(self.delegated_input_seq)? {
+        for DelegatedInput {
+            message,
+            model_context,
+        } in read(self.delegated_input_seq)?
+        {
             let seq = message["steerSeq"]
                 .as_u64()
                 .ok_or(HostError("invalid_delegated_input"))?;
@@ -3175,6 +3185,7 @@ impl crate::turn_loop::TurnHost for Host<'_> {
                 return Err(HostError("invalid_delegated_input"));
             }
             self.append(&message)?;
+            self.context_extensions.extend(model_context);
             self.delegated_input_seq = seq;
             added = true;
         }
