@@ -12,13 +12,14 @@ use peer_protocol::group_chat::{
 };
 use peer_store::{
     StoreError,
-    group_chat::{GroupChatStore, GroupEventDraft, GroupJournal},
+    group_chat::{GroupChatStore, GroupCheckpoint, GroupEventDraft, GroupJournal},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 use uuid::Uuid;
 
@@ -50,7 +51,7 @@ pub struct GroupMember {
     pub workspace_id: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Activity {
     turn_id: Option<String>,
     queued_input_id: Option<String>,
@@ -58,6 +59,7 @@ struct Activity {
     input_seq: u64,
     generation: Option<String>,
     state: Option<String>,
+    pending_approval: Option<String>,
     question_id: Option<String>,
     answer_seq: Option<u64>,
 }
@@ -230,7 +232,7 @@ impl GroupChatOrchestrator {
                 .iter()
                 .filter_map(|id| self.profile(id))
                 .collect();
-            let (activity, _) = observe(journal, None, None)?;
+            let (activity, _) = observe_read(journal, None, None)?;
             Ok(GroupView {
                 meta: snapshot.meta.clone(),
                 effective_members: roster(&members),
@@ -603,6 +605,56 @@ impl GroupChatOrchestrator {
     }
 }
 
+#[derive(Default)]
+struct Observation {
+    activity: Activity,
+    operations: HashMap<String, (u64, Value, Value)>,
+    inputs: HashMap<String, u64>,
+    approvals: HashMap<String, Value>,
+}
+
+impl Observation {
+    fn apply(&mut self, row: GroupEvent) {
+        self.activity.observe(&row);
+        if let Some(key) = row.payload["operation"]["key"].as_str() {
+            self.operations.entry(key.into()).or_insert_with(|| {
+                (
+                    row.seq,
+                    row.payload["operation"]["fingerprint"].clone(),
+                    row.payload["receipt"].clone(),
+                )
+            });
+        }
+        if row.kind == GroupEventKind::UserInput
+            && let Some(key) = row.payload["inputId"].as_str()
+        {
+            self.inputs.entry(key.into()).or_insert(row.seq);
+        }
+        if row.kind == GroupEventKind::ApprovalRef
+            && let Some(turn) = row.turn_id
+        {
+            self.approvals
+                .insert(turn, row.payload["approvalId"].clone());
+        }
+    }
+    fn replay(&self, operation: Option<&Operation>, input: Option<&str>) -> Result<Option<Value>> {
+        let found = operation.and_then(|op| self.operations.get(&op.key));
+        if input
+            .and_then(|key| self.inputs.get(key))
+            .is_some_and(|seq| found.is_none_or(|(first, _, _)| seq < first))
+        {
+            return Err(ProjectError::code("OPERATION_ID_CONFLICT"));
+        }
+        match (operation, found) {
+            (Some(op), Some((_, fingerprint, receipt))) if fingerprint == &op.fingerprint => {
+                Ok(Some(receipt.clone()))
+            }
+            (_, Some(_)) => Err(ProjectError::code("OPERATION_ID_CONFLICT")),
+            _ => Ok(None),
+        }
+    }
+}
+
 fn observe(
     journal: &GroupJournal,
     operation: Option<&Operation>,
@@ -626,6 +678,66 @@ fn observe(
         Ok(())
     })?;
     Ok((activity, replay?))
+}
+
+fn observe_full(
+    journal: &GroupJournal,
+    operation: Option<&Operation>,
+    input: Option<&str>,
+) -> Result<(Activity, Option<Value>)> {
+    let (mut activity, replay) = observe(journal, operation, input)?;
+    if let Some(turn) = &activity.turn_id {
+        journal.visit(|row| {
+            if row.kind == GroupEventKind::ApprovalRef && row.turn_id.as_ref() == Some(turn) {
+                activity.pending_approval = row.payload["approvalId"].as_str().map(str::to_owned);
+            }
+            Ok(())
+        })?;
+    }
+    Ok((activity, replay))
+}
+
+fn observe_read(
+    journal: &GroupJournal,
+    operation: Option<&Operation>,
+    input: Option<&str>,
+) -> Result<(Activity, Option<Value>)> {
+    type Cached = (String, (GroupCheckpoint, Observation));
+    static CACHE: OnceLock<Mutex<VecDeque<Cached>>> = OnceLock::new();
+    let snapshot = journal.snapshot().ok_or(StoreError::NotFound)?;
+    if snapshot.latest_seq > 32_768 || journal.committed_bytes()? > 8 * 1024 * 1024 {
+        return observe_full(journal, operation, input);
+    }
+    let id = &snapshot.meta.id;
+    let mut cache = CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prior = cache
+        .iter()
+        .position(|(key, _)| key == id)
+        .and_then(|i| cache.remove(i))
+        .map(|(_, v)| v);
+    drop(cache);
+    let (stamp, observation) = journal.fold_observation(prior, Observation::apply)?;
+    let mut activity = observation.activity.clone();
+    activity.pending_approval = activity
+        .turn_id
+        .as_deref()
+        .and_then(|id| observation.approvals.get(id))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let result = observation.replay(operation, input);
+    if let Some(stamp) = stamp {
+        let mut cache = CACHE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.push_front((id.clone(), (stamp, observation)));
+        cache.truncate(8);
+    }
+    Ok((activity, result?))
 }
 
 fn validate_title(title: &str, description: &str) -> Result<()> {
@@ -741,3 +853,126 @@ pub use execution::GroupTurn;
 
 #[cfg(test)]
 mod property_mentions;
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use std::{fs, io::Write, time::Instant};
+
+    #[test]
+    fn shadow_group_observation_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let service = GroupChatOrchestrator::new(root.path());
+        let id = Uuid::new_v4().to_string();
+        let dir = root.path().join("group-chats").join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let mut log = fs::File::create(&path).unwrap();
+        let at = "2026-12-03T00:00:00Z";
+        let meta = json!({"id":id,"title":"shadow","description":"","memberBotIds":["a","b"],"coordinatorBotId":"a","pinnedPageIds":[],"createdAt":at,"updatedAt":at,"archived":false,"revision":1});
+        for seq in 1..=2000 {
+            let (kind, payload) = match seq {
+                1 => (GroupEventKind::MemberChanged, json!({"meta":meta})),
+                2 => (
+                    GroupEventKind::UserInput,
+                    json!({"operation":{"key":"send","fingerprint":"v1"},"inputId":"i","state":"accepted","receipt":{"seq":2}}),
+                ),
+                3 => (
+                    GroupEventKind::TurnState,
+                    json!({"state":"waiting_approval"}),
+                ),
+                _ => (
+                    GroupEventKind::ApprovalRef,
+                    json!({"approvalId":format!("a{seq}")}),
+                ),
+            };
+            writeln!(log,"{}",json!({"groupId":id,"seq":seq,"eventId":seq.to_string(),"turnId":"t","authorKind":"system","at":at,"type":kind,"payload":payload})).unwrap();
+        }
+        drop(log);
+        let check = |journal: &GroupJournal| -> Result<()> {
+            for (key, fingerprint, input) in [
+                ("send", "v1", Some("i")),
+                ("send", "v2", None),
+                ("other", "v1", Some("i")),
+                ("other", "v1", None),
+            ] {
+                let op = Operation {
+                    key: key.into(),
+                    fingerprint: fingerprint.into(),
+                };
+                assert_eq!(
+                    observe_full(journal, Some(&op), input).map_err(|e| e.code),
+                    observe_read(journal, Some(&op), input).map_err(|e| e.code)
+                );
+            }
+            Ok(())
+        };
+        service
+            .store
+            .transact(&id, false, |journal| -> Result<()> {
+                let t = Instant::now();
+                let _ = observe(journal, None, None)?;
+                let full = t.elapsed();
+                let original = observe_full(journal, None, None)?;
+                let t = Instant::now();
+                assert_eq!(observe_read(journal, None, None)?, original);
+                let cold = t.elapsed();
+                let t = Instant::now();
+                for _ in 0..30 {
+                    assert_eq!(observe_read(journal, None, None)?, original);
+                }
+                let warm = t.elapsed() / 30;
+                eprintln!("group N=2000 full={full:?} cold={cold:?} warm={warm:?}");
+                check(journal)?;
+                journal.append(GroupEventDraft::system(
+                    at.into(),
+                    GroupEventKind::TurnState,
+                    json!({"state":"completed"}),
+                ))?;
+                check(journal)
+            })
+            .unwrap();
+        for member in ["a", "b"] {
+            service
+                .profiles
+                .create(&crate::CreateBotProfile {
+                    workspace_id: member,
+                    display_name: member,
+                    managed: false,
+                    agent_conversation_id: member,
+                    avatar_salt: "",
+                })
+                .unwrap();
+        }
+        assert_eq!(service.get(&id).unwrap().effective_members.len(), 2);
+        service.profiles.archive("a").unwrap();
+        assert_eq!(service.get(&id).unwrap().effective_members.len(), 1);
+        let log = fs::read_to_string(&path).unwrap().replace("a2000", "x2000");
+        fs::write(&path, &log).unwrap();
+        service.store.transact(&id, false, |j| check(j)).unwrap();
+        fs::remove_file(dir.join("offsets.bin")).unwrap();
+        fs::write(&path, format!("{log}{{")).unwrap();
+        service.store.transact(&id, false, |j| check(j)).unwrap();
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, log.replace("x2000", "z2000")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        service
+            .store
+            .transact(&id, false, |journal| -> Result<()> {
+                check(journal)?;
+                let mut meta = journal.snapshot().unwrap().meta.clone();
+                meta.archived = true;
+                meta.revision += 1;
+                journal.append(GroupEventDraft::system(
+                    at.into(),
+                    GroupEventKind::MemberChanged,
+                    json!({"meta":meta}),
+                ))?;
+                check(journal)
+            })
+            .unwrap();
+        assert!(service.get(&id).unwrap().meta.archived);
+        fs::write(&path, format!("!{}", &log[1..])).unwrap();
+        assert!(service.get(&id).is_err());
+    }
+}

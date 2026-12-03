@@ -19,9 +19,11 @@ pub(crate) use search::MemorySearch;
 pub mod snapshot;
 
 use crate::{ProjectError, is_valid_workspace_id, now_iso, parse_iso_ms};
-use peer_store::DirectoryLock;
+use peer_protocol::memory::MemoryScopeKey;
+use peer_store::{DirectoryLock, SourceRevision, memory_governance::MemoryGovernance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::sync::{Mutex, OnceLock};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -311,6 +313,71 @@ pub fn bot_memory_scope(
 
 pub struct MemoryStore {
     data_home: PathBuf,
+}
+
+#[derive(PartialEq)]
+struct CorpusGeneration {
+    home: PathBuf,
+    workspace: String,
+    policy: (u64, String, String),
+    epochs: Vec<Option<u64>>,
+    sources: Vec<Option<SourceRevision>>,
+}
+
+type CachedCorpus = Option<(CorpusGeneration, AdmittedIndex)>;
+static ADMITTED_FTS: OnceLock<Mutex<CachedCorpus>> = OnceLock::new();
+
+struct AdmittedIndex {
+    index: MemoryIndex,
+    rows: BTreeMap<String, MemoryItem>,
+    evaluated: i64,
+    expires: Option<i64>,
+}
+
+impl AdmittedIndex {
+    fn build(items: Vec<MemoryItem>, now: i64) -> Result<Self, ProjectError> {
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|row| is_effective_memory(row, now))
+            .collect();
+        let expires = items
+            .iter()
+            .filter(|row| !row.pinned && row.kind != "responsibility")
+            .filter_map(|row| {
+                let inferred = (row.kind == "preference" && row.trust == "inferred")
+                    .then(|| parse_iso_ms(row.last_used_at.as_deref().unwrap_or(&row.created_at)))
+                    .flatten()
+                    .and_then(|at| at.checked_add(INFERRED_STALE_MS));
+                row.expires_at
+                    .as_deref()
+                    .and_then(parse_iso_ms)
+                    .into_iter()
+                    .chain(inferred)
+                    .min()
+            })
+            .min();
+        let index = MemoryIndex::in_memory()?;
+        index.rebuild(&items)?;
+        Ok(Self {
+            index,
+            rows: items.into_iter().map(|row| (row.id.clone(), row)).collect(),
+            evaluated: now,
+            expires,
+        })
+    }
+
+    fn valid_at(&self, now: i64) -> bool {
+        now >= self.evaluated && self.expires.is_none_or(|at| now < at)
+    }
+
+    fn query(&self, query: &str, limit: usize) -> Result<Vec<MemoryItem>, ProjectError> {
+        Ok(self
+            .index
+            .search(query, limit)?
+            .into_iter()
+            .filter_map(|hit| self.rows.get(&hit.id).cloned())
+            .collect())
+    }
 }
 
 impl MemoryStore {
@@ -715,7 +782,7 @@ impl MemoryStore {
             .collect()
     }
 
-    /// Rebuild and query the disposable FTS5 trigram index for a workspace (+ user preferences).
+    /// Search effective memory in the requested workspace and its admitted user preferences.
     pub fn search(
         &self,
         workspace_id: Option<&str>,
@@ -725,32 +792,164 @@ impl MemoryStore {
         let Some(workspace) = workspace_id else {
             return self.search_items(None, query, limit, self.visible_search_items(None));
         };
-        let Ok((_gate, policy)) = policy::PolicyGate::open(&self.data_home, workspace) else {
+        let Ok(admission) = policy::PolicyGate::open(&self.data_home, workspace) else {
             return Ok(Vec::new());
         };
-        if !policy.allows_legacy_read() {
-            return Ok(Vec::new());
-        }
-        self.search_admitted(workspace, query, limit)
+        self.search_admitted(&admission, query, limit)
     }
 
     pub(crate) fn search_admitted(
         &self,
-        workspace: &str,
+        admission: &(policy::PolicyGate, policy::EffectiveMemoryPolicy),
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, ProjectError> {
-        self.search_items(
-            Some(workspace),
-            query,
-            limit,
-            self.list(&MemoryFilter {
-                scope: None,
-                workspace_id: Some(workspace),
-                kind: None,
-                status: Some("active"),
-            }),
-        )
+        self.search_admitted_at(admission, query, limit, || {
+            parse_iso_ms(&now_iso()).unwrap_or(0)
+        })
+    }
+
+    fn search_admitted_at(
+        &self,
+        admission: &(policy::PolicyGate, policy::EffectiveMemoryPolicy),
+        query: &str,
+        limit: usize,
+        now: impl Fn() -> i64,
+    ) -> Result<Vec<MemoryItem>, ProjectError> {
+        // One private SQLite connection. Other processes cannot change its FTS tables.
+        let mut slot = ADMITTED_FTS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (gate, policy) = admission;
+        let workspace = policy.workspace_id.as_str();
+        if !policy.allows_legacy_read() || !migration::legacy_read_allowed(&self.data_home) {
+            *slot = None;
+            return Ok(vec![]);
+        }
+        let mut files = vec![(self.user_file(), MemoryScopeKey::global())];
+        if let Ok(path) = self.project_file(workspace) {
+            let scope = MemoryScopeKey::project(workspace)
+                .map_err(|_| ProjectError::code("INVALID_WORKSPACE"))?;
+            files.push((path, scope));
+        }
+        let epochs = || {
+            files
+                .iter()
+                .map(|(_, scope)| {
+                    MemoryGovernance::existing_revocation_epoch(&self.data_home, scope)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let Ok(before) = epochs() else {
+            *slot = None;
+            return Ok(vec![]);
+        };
+        let governance = self.data_home.join("project-runtime");
+        // A surviving purge key witnesses a provisioned governance store. Losing the
+        // database cannot turn previously revoked records into readable legacy data.
+        if before.iter().all(Option::is_none)
+            && !fs::symlink_metadata(governance.join("memory-purge.key"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            *slot = None;
+            return Ok(vec![]);
+        }
+        let stamp = || {
+            let fences = [
+                "memory-governance.sqlite",
+                "memory-governance.sqlite-wal",
+                "memory-format.json",
+                "memory-purge.key",
+            ]
+            .map(|name| governance.join(name));
+            CorpusGeneration {
+                home: self.data_home.clone(),
+                workspace: workspace.into(),
+                policy: (
+                    policy.policy_epoch,
+                    policy.settings_revision.clone(),
+                    policy.profile_revision.clone(),
+                ),
+                epochs: before.clone(),
+                sources: files
+                    .iter()
+                    .map(|(file, _)| file)
+                    .chain(&fences)
+                    .map(|path| SourceRevision::read(path).ok())
+                    .collect(),
+            }
+        };
+        let generation = stamp();
+        let stable = || {
+            migration::legacy_read_allowed(&self.data_home)
+                && epochs().ok().as_ref() == Some(&before)
+                && stamp() == generation
+                && gate.evaluate(workspace).is_ok_and(|live| {
+                    live.admits_epoch(policy.policy_epoch)
+                        && live.settings_revision == policy.settings_revision
+                        && live.profile_revision == policy.profile_revision
+                })
+        };
+        if let Some((cached, index)) = slot.as_ref()
+            && cached == &generation
+            && index.valid_at(now())
+            && let Ok(rows) = index.query(query, limit)
+            && stable()
+            && index.valid_at(now())
+        {
+            return Ok(rows);
+        }
+        *slot = None;
+        let mut items = Vec::new();
+        let mut complete = true;
+        for ((path, scope), epoch) in files.iter().zip(&before) {
+            let Some(mut rows) = self.read_folded(path, true) else {
+                complete &= fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                continue;
+            };
+            rows.retain(|row| match scope.workspace_id() {
+                None => row.scope == "user",
+                Some(ws) => row.scope == "project" && row.workspace_id.as_deref() == Some(ws),
+            });
+            if let Some(epoch) = epoch.filter(|e| *e != 0) {
+                let Ok(key) = migration::read_purge_key(&self.data_home) else {
+                    return Ok(vec![]);
+                };
+                let Ok(allowed) = MemoryGovernance::filter_legacy_search(
+                    &self.data_home,
+                    scope,
+                    epoch,
+                    &key,
+                    rows,
+                    |row| &row.id,
+                ) else {
+                    return Ok(vec![]);
+                };
+                rows = allowed;
+            }
+            items.extend(rows);
+        }
+        let index = AdmittedIndex::build(items, now())?;
+        let rows = index.query(query, limit)?;
+        if !stable() || !index.valid_at(now()) {
+            return Ok(vec![]);
+        }
+        if complete
+            && generation.sources.iter().all(Option::is_some)
+            && generation
+                .sources
+                .iter()
+                .take(files.len())
+                .flatten()
+                .map(SourceRevision::size)
+                .sum::<u64>()
+                <= 32 * 1024 * 1024
+        {
+            *slot = Some((generation, index));
+        }
+        Ok(rows)
     }
 
     /// Fresh corpus admission for the CLI and Desktop search indexes.
@@ -1056,6 +1255,214 @@ impl MemoryStore {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn shadow_memory_governed_fts_generation() {
+        use peer_protocol::memory::{MemoryErrorCode, MemoryRef, MemoryRevision};
+        use serde_json::json;
+        use std::time::Instant;
+        let dir = tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let ws = "ws-1";
+        let at = "2026-10-01T00:00:00Z";
+        let file = store.project_file(ws).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let make = |i: usize| json!({"id":format!("m{i}"), "workspaceId": ws, "scope":"project", "kind":"fact", "text": format!("测试 memory {i}"), "trust":"verified", "sourceRefs":["source"], "status":"active","createdAt":at,"updatedAt":at});
+        let mut bytes = Vec::new();
+        for i in 0..2000 {
+            let mut row = make(i);
+            if i == 0 {
+                row["needsReverify"] = json!(true);
+            }
+            if i == 1 {
+                row["expiresAt"] = json!(at);
+            }
+            writeln!(&mut bytes, "{row}").unwrap();
+        }
+        fs::write(&file, &bytes).unwrap();
+        let mut user = make(123);
+        user["scope"] = json!("user");
+        user["kind"] = json!("preference");
+        user.as_object_mut().unwrap().remove("workspaceId");
+        user["text"] = json!("user-only trigger");
+        fs::create_dir_all(store.user_file().parent().unwrap()).unwrap();
+        fs::write(store.user_file(), user.to_string()).unwrap();
+        let admission = policy::PolicyGate::open(dir.path(), ws).unwrap();
+        let scope = MemoryScopeKey::project(ws).unwrap();
+        let oracle = |q: &str| {
+            let mut corpus = store.fold_file(&store.user_file());
+            let mut project = store.read_folded(&file, true).unwrap();
+            if let Some(epoch) = MemoryGovernance::existing_revocation_epoch(dir.path(), &scope)
+                .unwrap()
+                .filter(|e| *e != 0)
+            {
+                project = MemoryGovernance::filter_legacy_search(
+                    dir.path(),
+                    &scope,
+                    epoch,
+                    &migration::read_purge_key(dir.path()).unwrap(),
+                    project,
+                    |row| &row.id,
+                )
+                .unwrap();
+            }
+            corpus.extend(project);
+            store.search_items(Some(ws), q, 5, corpus).unwrap()
+        };
+        let fast = |q: &str| store.search_admitted(&admission, q, 5).unwrap();
+        let query = "1999";
+        let t = Instant::now();
+        let expected = oracle(query);
+        let full = t.elapsed();
+        assert_eq!(expected.len(), 1);
+        let t = Instant::now();
+        assert_eq!(fast(query), expected);
+        let cold = t.elapsed();
+        let t = Instant::now();
+        for _ in 0..30 {
+            assert_eq!(fast(query), expected);
+        }
+        let warm = t.elapsed() / 30;
+        eprintln!("memory N=2000+1 full={full:?} cold={cold:?} warm={warm:?}");
+        let mut corpus = store.fold_file(&store.user_file());
+        corpus.extend(store.fold_file(&file));
+        let query_time = parse_iso_ms(&now_iso()).unwrap();
+        corpus.retain(|row| is_effective_memory(row, query_time));
+        let built = AdmittedIndex::build(corpus.clone(), query_time).unwrap();
+        let t = Instant::now();
+        for _ in 0..5 {
+            built.index.rebuild(&corpus).unwrap();
+            assert_eq!(built.query(query, 5).unwrap(), expected);
+        }
+        let sql_full = t.elapsed() / 5;
+        let t = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(built.query(query, 5).unwrap(), expected);
+        }
+        let sql_warm = t.elapsed() / 100;
+        eprintln!(
+            "memory SQL N={} rebuild+query={sql_full:?} query={sql_warm:?}",
+            corpus.len()
+        );
+        for q in ["测试", "测试 1999", "user-only", "nonexistent"] {
+            assert_eq!(fast(q), oracle(q));
+        }
+        assert_eq!(fast("user-only")[0].workspace_id.as_deref(), Some(ws));
+        // A damaged disposable index retries the full admitted build.
+        if let Some((_, built)) = ADMITTED_FTS.get().unwrap().lock().unwrap().as_ref() {
+            built.index.damage_fixture();
+        }
+        assert_eq!(fast(query), expected);
+        let db = migration::open_memory_governance(dir.path()).unwrap();
+        db.revoke(
+            &MemoryRef {
+                scope_key: scope.clone(),
+                id: "m1999".into(),
+                revision: MemoryRevision::from_bytes(b"r1"),
+            },
+            MemoryErrorCode::Revoked,
+            "test",
+            &|| false,
+        )
+        .unwrap();
+        for q in ["1999", "1998"] {
+            assert_eq!(fast(q), oracle(q));
+        }
+        assert!(fast("1999").is_empty());
+        db.mark_purged(&scope, "m1998", &|| false).unwrap();
+        assert!(oracle("1998").is_empty());
+        assert_eq!(fast("1998"), oracle("1998"));
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        // A different physical database can have the same numeric epoch.
+        let replacement = tempdir().unwrap();
+        let key = migration::read_purge_key(dir.path()).unwrap();
+        let other = MemoryGovernance::open(replacement.path(), key).unwrap();
+        other.mark_purged(&scope, "m1996", &|| false).unwrap();
+        other.mark_purged(&scope, "m1995", &|| false).unwrap();
+        assert_eq!(
+            db.revocation_epoch(&scope).unwrap(),
+            other.revocation_epoch(&scope).unwrap()
+        );
+        assert_eq!(fast("1996").len(), 1);
+        let db_name = "project-runtime/memory-governance.sqlite";
+        drop(other);
+        drop(db);
+        fs::rename(replacement.path().join(db_name), dir.path().join(db_name)).unwrap();
+        assert_eq!(fast("1996"), oracle("1996"));
+        assert!(fast("1996").is_empty());
+        let mut changed = make(1997);
+        changed["needsReverify"] = json!(true);
+        writeln!(
+            OpenOptions::new().append(true).open(&file).unwrap(),
+            "{changed}"
+        )
+        .unwrap();
+        assert_eq!(fast("1997"), oracle("1997"));
+        assert!(fast("1997").is_empty());
+        assert_eq!(fast("1994").len(), 1);
+        writeln!(
+            OpenOptions::new().append(true).open(&file).unwrap(),
+            "{}",
+            json!({"id":"m1994","status":"deleted"})
+        )
+        .unwrap();
+        assert!(oracle("1994").is_empty());
+        assert_eq!(fast("1994"), oracle("1994"));
+        fs::remove_file(dir.path().join(db_name)).unwrap();
+        assert!(fast("1996").is_empty());
+    }
+
+    #[test]
+    fn shadow_memory_expiry_and_disabled_policy() {
+        let dir = tempdir().unwrap();
+        let store = MemoryStore::new(dir.path());
+        let file = store.project_file("ws-1").unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let at = "2026-12-01T00:00:00Z";
+        let row = serde_json::json!({"id":"expires","workspaceId":"ws-1","scope":"project","kind":"fact","text":"boundary","trust":"verified","sourceRefs":["src"],"status":"active","createdAt":at,"updatedAt":at,"expiresAt":at});
+        fs::write(&file, row.to_string()).unwrap();
+        let admission = policy::PolicyGate::open(dir.path(), "ws-1").unwrap();
+        let t = parse_iso_ms(at).unwrap();
+        for time in [t - 1, t - 1, t, t + 1, t - 1] {
+            let actual = store
+                .search_admitted_at(&admission, "boundary", 1, || time)
+                .unwrap();
+            let expected: Vec<_> = store
+                .fold_file(&file)
+                .into_iter()
+                .filter(|r| is_effective_memory(r, time))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        let mut active = row;
+        active.as_object_mut().unwrap().remove("expiresAt");
+        fs::write(&file, active.to_string()).unwrap();
+        assert_eq!(
+            store
+                .search_admitted(&admission, "boundary", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(
+            dir.path().join("settings.json"),
+            br#"{"memory":{"enabled":false}}"#,
+        )
+        .unwrap();
+        assert!(
+            store
+                .search_admitted(&admission, "boundary", 1)
+                .unwrap()
+                .is_empty()
+        );
+        drop(admission);
+        assert!(
+            store
+                .search(Some("ws-1"), "boundary", 1)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn memory_secret_rejection_fts_trigram_chinese_search_and_forget_work() {

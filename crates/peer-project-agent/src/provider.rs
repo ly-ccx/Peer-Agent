@@ -1059,6 +1059,7 @@ impl PreparedEffect for PreparedProjectEffect {
                     &self.coordination,
                     &self.state,
                     call.tool_call_id(),
+                    None,
                 )
             };
             match res {
@@ -1114,7 +1115,7 @@ impl PreparedProjectEffect {
             err: ProjectError::code("memory_disabled"),
             extra: Some(policy.rejection()),
         };
-        let (_gate, policy) = PolicyGate::open(&self.data_home, &workspace)
+        let admission = PolicyGate::open(&self.data_home, &workspace)
             .map_err(|_| rejection(effective_memory_policy(&self.data_home, &workspace)))?;
         if self
             .lease_epoch
@@ -1123,8 +1124,11 @@ impl PreparedProjectEffect {
         {
             return Err(ProjectError::code("LEASE_REQUIRED").into());
         }
-        if !policy.admits_epoch(self.memory_epoch.unwrap_or(policy.policy_epoch)) {
-            return Err(rejection(policy));
+        if !admission
+            .1
+            .admits_epoch(self.memory_epoch.unwrap_or(admission.1.policy_epoch))
+        {
+            return Err(rejection(admission.1));
         }
         // The same gate protects the tool entry and all synchronous store commits.
         execute_project_capability(
@@ -1135,6 +1139,7 @@ impl PreparedProjectEffect {
             &self.coordination,
             &self.state,
             call_id,
+            Some(&admission),
         )
     }
 
@@ -2897,6 +2902,7 @@ fn project_isolation_receipt(out: &mut Value, plan: &Value) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_project_capability(
     capability: &str,
     args: &Value,
@@ -2905,6 +2911,10 @@ fn execute_project_capability(
     coordination: &CoordinationHub,
     state_lock: &Mutex<TurnExecutionState>,
     tool_call_id: &str,
+    memory_policy: Option<&(
+        crate::memory::policy::PolicyGate,
+        crate::memory::policy::EffectiveMemoryPolicy,
+    )>,
 ) -> Result<Value, CapFailure> {
     let mut state = state_lock
         .lock()
@@ -3446,8 +3456,13 @@ fn execute_project_capability(
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
             let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
-            let hits =
-                MemoryStore::new(data_home).search_admitted(&state.workspace_id, query, limit)?;
+            let hits = MemoryStore::new(data_home).search_admitted(
+                memory_policy
+                    .filter(|(_, p)| p.workspace_id == state.workspace_id)
+                    .ok_or_else(|| ProjectError::code("memory_disabled"))?,
+                query,
+                limit,
+            )?;
             for h in &hits {
                 if !state.memory_used.contains(&h.id) {
                     state.memory_used.push(h.id.clone());
@@ -3910,6 +3925,7 @@ mod isolation_tool_tests {
                 host.coordination(),
                 &state,
                 "spawn",
+                None,
             )
             .unwrap_or_else(|failure| panic!("{}", failure.err.code))
         };

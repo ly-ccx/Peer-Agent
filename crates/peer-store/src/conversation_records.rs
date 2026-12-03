@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    io::Write,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
@@ -353,6 +353,24 @@ impl<'a> ConversationRecords<'a> {
         Ok(count)
     }
 
+    /// Read an ID collision at its previously validated canonical byte offset.
+    pub(crate) fn cached_record(&self, offset: u64) -> Option<Value> {
+        let (mut file, version) = files::open(&self.body, u64::MAX).ok()??;
+        if Some(&version) != self.body_version.as_ref() {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = Vec::new();
+        BufReader::new(file)
+            .take(log::MAX_BYTES as u64 + 2)
+            .read_until(b'\n', &mut bytes)
+            .ok()?;
+        let payload = bytes.strip_suffix(b"\n")?;
+        let row = decode_json_bounded(payload, log::RECORD_LIMITS).ok()?.value;
+        self.check().ok()?;
+        Some(row)
+    }
+
     pub fn check(&self) -> Result<(), StoreError> {
         if files::identity(&self.index)? != self.row.version {
             if !self.revalidate_target {
@@ -499,6 +517,7 @@ pub(crate) fn update_metadata(
 
 /// Recent compatible messages returned in a receipt or explicitly selected
 /// for context. The budget caps the retained window, never the scanned file.
+#[derive(Clone)]
 pub(crate) struct RecentRows {
     rows: VecDeque<(usize, Value)>,
     bytes: usize,

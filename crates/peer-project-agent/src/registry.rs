@@ -9,9 +9,10 @@ use crate::{
 use peer_store::DirectoryLock;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -137,6 +138,40 @@ impl ProjectRegistry {
         let valid =
             validate_document(parsed).ok_or_else(|| ProjectError::code("CORRUPT_REGISTRY"))?;
         Ok(valid.projects)
+    }
+
+    /// Reuse the validated paths across detail requests for the same registry revision.
+    pub(crate) fn paths(&self) -> Result<Arc<HashMap<String, String>>, ProjectError> {
+        type Cached = (
+            PathBuf,
+            peer_store::SourceRevision,
+            Arc<HashMap<String, String>>,
+        );
+        static PATHS: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
+        let mut slot = PATHS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let revision = peer_store::SourceRevision::read(&self.file_path).ok();
+        if let Some((path, stamp, paths)) = &*slot
+            && path == &self.file_path
+            && Some(stamp) == revision.as_ref()
+        {
+            return Ok(Arc::clone(paths));
+        }
+        *slot = None;
+        let paths = Arc::new(
+            self.diagnostic_snapshot()?
+                .into_iter()
+                .map(|entry| (entry.workspace_id, entry.path))
+                .collect(),
+        );
+        if let Some(stamp) = revision
+            && peer_store::SourceRevision::read(&self.file_path).as_ref() == Ok(&stamp)
+        {
+            *slot = Some((self.file_path.clone(), stamp, Arc::clone(&paths)));
+        }
+        Ok(paths)
     }
 
     /// Read-only remote aliases for `workspace_id`. Never writes or repairs disk.

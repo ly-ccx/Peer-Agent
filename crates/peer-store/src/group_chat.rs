@@ -6,6 +6,7 @@ use peer_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     io,
     io::{BufRead, Read, Seek, SeekFrom, Write},
@@ -140,6 +141,15 @@ impl GroupChatStore {
         }
         action(&mut journal)
     }
+}
+
+/// Verified bytes consumed by a process-local observer. Never persisted.
+pub struct GroupCheckpoint {
+    file: files::FileIdentity,
+    physical: (u64, u64),
+    path: PathBuf,
+    head: [u8; 32],
+    prefix: Sha256,
 }
 
 pub struct GroupJournal {
@@ -304,6 +314,94 @@ impl GroupJournal {
             .and_then(|()| self.write_snapshot(snapshot))
             .map_err(|_| StoreError::CommitUncertain)?;
         Ok(row)
+    }
+
+    pub fn committed_bytes(&self) -> Result<u64, StoreError> {
+        Ok(files::identity(&self.dir.path().join(EVENTS))?.map_or(0, |v| v.size))
+    }
+
+    /// Reuse an observation only for the same bound journal. On growth, check
+    /// the entire old prefix: sampled head bytes alone cannot prove continuity.
+    pub fn fold_observation<T: Default>(
+        &self,
+        prior: Option<(GroupCheckpoint, T)>,
+        mut apply: impl FnMut(&mut T, GroupEvent),
+    ) -> Result<(Option<GroupCheckpoint>, T), StoreError> {
+        let path = self.dir.path().join(EVENTS);
+        let Some((mut file, current)) = files::open(&path, u64::MAX)? else {
+            return Ok((None, T::default()));
+        };
+        #[cfg(windows)]
+        let physical = crate::platform::physical_file_key(&path)?;
+        #[cfg(unix)]
+        let physical = (current.dev, current.ino);
+        let mut head_bytes = [0; 256];
+        let head_len = current.size.min(256) as usize;
+        file.read_exact(&mut head_bytes[..head_len])
+            .map_err(|_| StoreError::ReadFailed)?;
+        let head = Sha256::digest(&head_bytes[..head_len]).into();
+        let mut state = T::default();
+        let mut offset = 0;
+        let mut prefix = Sha256::new();
+        if let Some((cached, old)) = prior
+            && cached.path == path
+            && cached.physical == physical
+            && current.size >= cached.file.size
+        {
+            // Coarse clocks and the portable Windows metadata token require a byte proof.
+            let exact = cfg!(unix)
+                && cached.file == current
+                && cached.head == head
+                && current.changed_ns % 1_000_000_000 != 0;
+            let matches = if exact {
+                true
+            } else if current.size > cached.file.size || cached.file == current {
+                file.rewind().map_err(|_| StoreError::ReadFailed)?;
+                let mut check = Sha256::new();
+                io::copy(&mut file.take(cached.file.size), &mut check)
+                    .map_err(|_| StoreError::ReadFailed)?
+                    == cached.file.size
+                    && check.finalize() == cached.prefix.clone().finalize()
+            } else {
+                false
+            };
+            if matches {
+                state = old;
+                offset = cached.file.size;
+                prefix = cached.prefix;
+            }
+        }
+        if offset < current.size {
+            let observed = log::scan_framed_records(
+                &path,
+                offset,
+                MAX_EVENT_BYTES,
+                false,
+                None,
+                |bytes, row| {
+                    prefix.update(bytes);
+                    apply(&mut state, decode_event(row)?);
+                    Ok(())
+                },
+            )?;
+            if observed.as_ref() != Some(&current) {
+                return Err(StoreError::VersionChanged);
+            }
+        }
+        self.check_owned()?;
+        if files::identity(&path)?.as_ref() != Some(&current) {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok((
+            Some(GroupCheckpoint {
+                file: current,
+                physical,
+                path,
+                head,
+                prefix,
+            }),
+            state,
+        ))
     }
 
     pub fn visit(

@@ -6,6 +6,7 @@
 //! `verification-completion.mjs`, `session-observation-revision.mjs`,
 //! `verification-detail.mjs`, and `supervision-recovery.mjs`.
 
+use crate::supervisor::SessionDependencies;
 use crate::{
     acceptance::{HostAuthorityFacts, compute_verification_verdict, verdict_ref_for},
     parse_iso_ms, sha256_json,
@@ -1780,7 +1781,7 @@ fn project_session_value(
     plan: &Value,
     summary: &WorkSessionSummary,
     buckets: Option<&HashMap<String, HashMap<String, Value>>>,
-    all_summaries: &[WorkSessionSummary],
+    dependencies: &SessionDependencies<'_>,
     material: SessionMaterialization<'_>,
     parent_anchors: &mut HashMap<String, HashMap<String, String>>,
 ) -> Value {
@@ -1938,8 +1939,7 @@ fn project_session_value(
         session.insert("phase".into(), json!("paused"));
     }
     if origin["phase"].as_str() == Some("queued")
-        && let Some(reason) =
-            SessionSupervisor::dependency_queue_reason(plan, workspace_id, all_summaries)
+        && let Some(reason) = dependencies.queue_reason(plan, workspace_id)
     {
         session.insert("queueReason".into(), json!(reason));
     }
@@ -2090,6 +2090,7 @@ pub(crate) fn project_card_sessions(
     plans: &[(WorkSessionSummary, std::sync::Arc<Value>)],
     buckets: Option<&crate::obligation::CoordinationBuckets>,
 ) -> Vec<Value> {
+    let dependencies = SessionDependencies::new(all);
     let mut anchors = HashMap::new();
     plans
         .iter()
@@ -2103,9 +2104,7 @@ pub(crate) fn project_card_sessions(
                 &mut anchors,
             );
             let queue = (plan["delegationOrigin"]["phase"] == "queued")
-                .then(|| {
-                    SessionSupervisor::dependency_queue_reason(plan, &summary.workspace_id, all)
-                })
+                .then(|| dependencies.queue_reason(plan, &summary.workspace_id))
                 .flatten();
             json!({
                 "sessionId": summary.session_id, "title": summary.title,
@@ -2138,6 +2137,7 @@ pub fn list_sessions_with_matter_owners(
         .map_or(50, |n| n.min(max_cap));
     let supervisor = SessionSupervisor::new(data_home, None);
     let all_summaries = supervisor.projected_delegated_summaries();
+    let dependencies = SessionDependencies::new(&all_summaries);
     let pairs = supervisor.list_delegated_plans(&all_summaries, query.workspace_id);
     let index = supervisor.conversation_index();
     let mut coord_cache: HashMap<String, Option<crate::obligation::CoordinationBuckets>> =
@@ -2256,7 +2256,7 @@ pub fn list_sessions_with_matter_owners(
                 plan,
                 summary,
                 buckets,
-                &all_summaries,
+                &dependencies,
                 SessionMaterialization {
                     messages: &child,
                     index: index.as_deref(),
@@ -2351,7 +2351,7 @@ pub fn get_session_projected(
         &plan,
         summary,
         buckets.as_ref(),
-        &all_summaries,
+        &SessionDependencies::new(&all_summaries),
         SessionMaterialization {
             messages: &child_msgs,
             index: supervisor.conversation_index().as_deref(),

@@ -392,3 +392,32 @@ fn marker_and_retained_origin_share_the_4096_row_execution_budget() {
         assert_eq!(rows[i]["id"], id);
     }
 }
+
+#[test]
+fn oversized_prefix_falls_back_and_keeps_oldest_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let directory = root.path().join("conversations");
+    fs::create_dir_all(&directory).unwrap();
+    write_rows(&directory, CONVERSATION, 8193, &json!("old"));
+    let appended = store
+        .append_message_idempotent(
+            CONVERSATION,
+            &json!({"id":"after-limit","role":"assistant","content":"ok"}),
+            AT,
+            None,
+        )
+        .unwrap();
+    assert_eq!(appended.snapshot.history.content_revision, 8194);
+    assert_eq!(
+        store
+            .append_message_idempotent(
+                CONVERSATION,
+                &json!({"id":"old-0","role":"assistant","content":"collision"}),
+                AT,
+                None
+            )
+            .unwrap_err(),
+        StoreError::VersionChanged
+    );
+}

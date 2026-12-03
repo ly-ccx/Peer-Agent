@@ -663,3 +663,54 @@ fn unrelated_index_swaps_during_open_scan_and_recheck_preserve_both_histories() 
         19
     );
 }
+
+#[test]
+fn verified_prefix_reopens_same_size_interior_edits_and_external_replacements() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let id = create(&store);
+    let path = root
+        .path()
+        .join("conversations")
+        .join(format!("{id}.jsonl"));
+    let append = |id_value: &str, text: &str| {
+        store.append_message_idempotent(
+            &id,
+            &json!({"id":id_value,"role":"assistant","content":text}),
+            AT,
+            None,
+        )
+    };
+    append("first", "one").unwrap();
+    append("large", &"p".repeat(5000)).unwrap();
+    let bytes = fs::read_to_string(&path).unwrap();
+    fs::write(&path, bytes.replace("first", "other")).unwrap();
+    assert_eq!(
+        append("other", "BAD").unwrap_err(),
+        StoreError::VersionChanged
+    );
+    let committed = append("first", "two").unwrap();
+    assert_eq!(committed.snapshot.history.messages.len(), 3);
+    assert_eq!(committed.snapshot.history.messages[0]["id"], "other");
+    let replacement = path.with_extension("replacement");
+    fs::write(
+        &replacement,
+        fs::read_to_string(&path).unwrap().replace("other", "third"),
+    )
+    .unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(append("third", "one").unwrap().already_committed);
+    assert_eq!(
+        append("third", "new").unwrap_err(),
+        StoreError::VersionChanged
+    );
+    assert_eq!(
+        append("next", "ok")
+            .unwrap()
+            .snapshot
+            .history
+            .messages
+            .len(),
+        4
+    );
+}
