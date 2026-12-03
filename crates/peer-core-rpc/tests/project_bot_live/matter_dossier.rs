@@ -664,11 +664,34 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
     .await;
     let id = waiting["matter"]["matterId"].as_str().unwrap();
     let decision = &waiting["matter"]["needsYouDecision"];
-    let answer = client.call("project.matter.answer_decision", json!({
-        "workspaceId":scope,"matterId":id,"operationId":"choice-five","revision":waiting["matter"]["revision"],
-        "answer":{"requestId":decision["requestId"],"optionId":"choice-5"}
-    })).await;
+    let request = json!({
+        "workspaceId":scope,"matterId":id,"inputId":"choice-five",
+        "answer":{"requestId":decision["requestId"],"decisionRevision":decision["coordinationRevision"],"optionId":"choice-5"}
+    });
+    let mut stale = request.clone();
+    stale["answer"]["decisionRevision"] = json!(0);
+    assert_eq!(
+        client.call("project.matter.answer_decision", stale).await["code"],
+        "INVALID_INPUT"
+    );
+    let answer = client
+        .call("project.matter.answer_decision", request.clone())
+        .await;
     assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        client
+            .call("project.matter.answer_decision", request.clone())
+            .await,
+        answer
+    );
+    let mut conflict = request;
+    conflict["answer"]["optionId"] = json!("choice-4");
+    assert_eq!(
+        client
+            .call("project.matter.answer_decision", conflict)
+            .await["code"],
+        "OPERATION_CONFLICT"
+    );
     let accepted = wait_for_matter(&mut client, scope, id, |detail| {
         detail["runs"][0]["acceptance"]["acceptedAt"].is_string()
     })

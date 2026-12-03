@@ -15,19 +15,17 @@
 
 <a id="-任务流流转继承追问"></a>
 
-## 用任务书组织工作
+## 持久化同事工作台
 
-一份 **Matter（任务书）** 对应一个交付目标，有自己的编号。在工作现场打开任务书，可以查看三段内容。
+内置全局 Peer Bot 默认常驻置顶，可跨项目查看进展。AskBeforeLocal 策略在执行本地操作前请求授权。单个项目可以交给项目 Bot，也可让 2 至 6 位 Bot 在群聊中协作。成员条标出协调者，消息展示实际发言者。猫头像标记在线态，图形客户端支持悬停探视。
 
-| 区域 | 可以看到什么 |
-| --- | --- |
-| 约定与产物 | 目标、完成标准，以及可用时显示的真实 Git 血统 `仓库 · 基线分支@提交 → 执行分支`。 |
-| 执行与依据 | 执行过这份任务书的 Run、成果所依据的证据，以及等待的具体原因。 |
-| 协作与决定 | 任务书独立的评论、追问和决策线程。 |
+从统一导航进入 **Chats（聊天）**、**Pages（页面）**、**Routines（例行任务）** 或 **Vault（规则库）**。Pages 汇集任务手册、Markdown 文档和沙箱 HTML Canvas。Daemon 负责例行调度，并展示只读 Watch。Vault 保存全局规则、模板和按范围生效的审批规则。
 
-桌面和原生终端的工作现场把任务书和委派任务汇在同一个紧凑单行清单里。有待确认的事项时，顶部会出现 **需要你**。**进行中** 包括推进、排队和等待中的事项，**已关闭** 包括交付、成功、失败和取消的事项。打开条目可查看详情。在 Desktop 工作现场打开 **历史** 可检索当前 Bot 的归档。
+### 从立单到有据交付
 
-子 Agent 遇到常规问题会先找主 Bot。在约定范围内能判断的事，主 Bot 会直接推进。涉及产品取舍、破坏性操作或需要你的偏好时，会出现 **Needs You 快捷决策**。在桌面点选，或在终端按卡上标出的数字。Peer 会保存决定并回传给执行中的工作。打开 Run 中默认折叠的 **协同记录** 可以复盘沟通经过。工具权限有独立的审批入口。
+新的交付目标默认立单。Matter 2.0 统一任务手册按编号保存约定、逐条完成标准与豁免、Run、核验证据和类型化交付物。从因果活动轨道跟进约定、执行、验收与交付。进入 Run 可按会话与跟进轮次核对产生证据的具体执行。
+
+在手册内发送消息可唤醒主 Bot。需要拍板时，选择编号选项或提交自由回答。静默备注只保存上下文。工具审批单独标明授权范围与修订。
 
 委派的 Git 写入默认在独立 worktree 中执行，保护主工作目录中的未提交改动。一个目录含有多个仓库时，可明确选择要改动的仓库。Peer 会记录基线，隔离准备失败时会显示原因并可重试。同一份任务书同时允许一个写入 Run，只读调研及绑定固定提交的复核可以与隔离写入并行。合回前可查看核验证据和 Git 血统。
 
@@ -64,26 +62,34 @@ peer
 
 运行 `peer` 可打开当前目录绑定的 Bot。从未绑定的目录运行时，会进入全局 Peer。如果已隐藏全局 Bot，则打开 Bot 列表。即使已隐藏，也可从任意目录运行 `peer --global` 打开 Peer。按 `F3` 连接模型。**Peer Frost v2 Terminal Edition** 与桌面端共享本机项目状态。
 
+Tier 1 聚焦聊天，Tier 2 在宽终端并排打开工作现场，Tier 3 将阅读区交给选中的任务手册或 Run。
+
 | 按键 | 操作 |
 | --- | --- |
-| `F4` / `F6` | 显隐 / 聚焦同一个工作现场。 |
-| `F5` / `Shift+F5` | 在对话或任务书线程中展开或收起当前选中或最新的工具步骤 / 展开更早的步骤。 |
-| `Enter` | 打开选中的任务书或 Run。Run 面包屑标明返回路径。 |
-| `1` / `2` | 浏览任务书、焦点离开输入框时，按卡上标出的数字选择。 |
-| `Tab` | 在任务书详情内切入或切出独立评论框。 |
-| `Ctrl+B` 或 `F2` | 切换 Bot。全局 Bot 带有 `[Global]` 标识。 |
-| `Ctrl+P` | 设置全局 Bot 的显隐和置顶。在项目 Bot 创建后，可选择「打开」切换过去。 |
-| `Ctrl+T` | 请求从当前宿主接管执行。 |
+| `Ctrl+B / F2` | 打开四锚点、Bot 团队和群聊导航。 |
+| `Ctrl+P / F3` | 打开命令面板／模型连接。 |
+| `F4 / F6` | 显隐工作区／聚焦工作区。打开手册可进入全宽视图。 |
+| `F5 / Shift+F5` | 查看主 Bot 当前过程或更早的步骤。Run 焦点内 F5 打开协同记录。 |
+| `Enter / Esc` | 从输入框发给主 Bot，或打开选中的 Run。Esc 返回。 |
+| `1–5 / Ctrl+R` | 选择当前决策卡的编号选项／进入自由回答。 |
+| `Ctrl+N` | 写入任务书静默备注。 |
+| `1 / 2 / 3` | 在工具审批卡上分别允许本次、按显示范围持久允许（如可用）或拒绝。全局代建卡的 2 表示取消。 |
 
-用 `/theme` 切换 Obsidian 和 Paper。布局适配窄、中、宽三档终端。使用 `peer --classic` 打开普通任务会话。脚本可以读取相同的任务书并发表评论。
+原生 CLI 连接同一本地 Daemon。`peer bots matter` 与 `peer matter` 共用参数和回执。
 
 ```sh
-peer bots matter list --json
-peer bots matter show '#12'
-peer bots matter comment '#12' --text "保持公共 API 不变。"
+peer matter list --json
+peer matter show '#12' --limit 20 --json
+peer matter send '#12' --text "Please review the latest evidence."
+peer matter comment '#12' --text "Keep the public API unchanged."
+peer group list --json
+peer page list --kind canvas --json
+peer routine list --json
+peer vault summary --json
+peer skills save-from-prompt --help
 ```
 
-将 `#12` 换为列表中的任务书编号。命令默认使用当前目录绑定的 Bot，也可通过 `--workspace <id>` 指定。GitHub Releases 同时提供 Apple 芯片 macOS 和 Linux x64 的原生 CLI 压缩包。[CLI 指南](docs/docs.html#cli)
+将 `#12` 换为列表中的任务书编号。Matter 命令默认使用当前目录绑定的 Bot，可通过 `--workspace <id|path>` 选择另一个已注册的工作区。群聊、Pages、Routines 和 Vault 列表由本机 Daemon 提供。GitHub Releases 同时提供 Apple 芯片 macOS 和 Linux x64 的原生 CLI 压缩包。[CLI 指南](docs/docs.html#cli)
 
 <a id="-架构一览"></a>
 

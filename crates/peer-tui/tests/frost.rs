@@ -40,6 +40,7 @@ fn render(
     let session = "ac03e57c-b2aa-45f3-9527-be6b9146fea0";
     let matter_id = "matter-27";
     let run = MatterRun {
+        epoch:0,
         session_id: session.into(), role: "R3 实现".into(), status: "waiting".into(),
         model: "gpt-6.2-sol".into(), effort: "high".into(),
         git: "Peer-Agent · dev/0.1.0@d1448431 → fix/settings (worktree)".into(),
@@ -49,6 +50,9 @@ fn render(
         isolation_en: vec!["Requested isolation auto · Effective isolation worktree".into()],
     };
     let mut detail = MatterDetail {
+        history_anchor: None,
+        source: None,
+        deliverables: vec![],
         thread: Vec::new(),
         number: 27,
         title: "修复设置重启后丢失".into(),
@@ -71,6 +75,9 @@ fn render(
             ],
         }),
         activities: vec![MatterActivity {
+            id: String::new(),
+            message_id: None,
+            decision_record: vec![],
             seq: 1,
             actor: "user".into(),
             kind: "created".into(),
@@ -81,6 +88,9 @@ fn render(
         detail.decision = None;
         detail.status = "pending".into();
         detail.activities.push(MatterActivity {
+            id: String::new(),
+            message_id: None,
+            decision_record: vec![],
             seq: 3,
             actor: "user".into(),
             kind: "decision_answered".into(),
@@ -97,6 +107,7 @@ fn render(
     let target = WorkTarget::Matter(matter_id.into());
     let needs = !matches!(page, Page::Settled);
     let work = WorkView {
+        full_width: false,
         groups: vec![
             WorkGroup {
                 kind: MatterGroup::NeedsYou,
@@ -226,6 +237,7 @@ fn render(
         })
         .collect::<Vec<_>>();
     let frost = FrostView {
+        compose_label: None,
         host_notice: matches!(page, Page::PendingReceipt)
             .then_some("投递暂受阻（MODEL_UNAVAILABLE） · /retry"),
         page: match page {

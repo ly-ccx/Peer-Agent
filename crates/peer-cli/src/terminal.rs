@@ -55,6 +55,21 @@ pub struct TerminalGuard {
     hyperlink_overlay: hyperlinks::HyperlinkOverlayState,
 }
 
+fn apply_color_preference(frame: &mut ratatui::Frame<'_>) {
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        use ratatui::style::{Color, Modifier};
+        let background = frame.buffer_mut().content.first().map(|cell| cell.bg);
+        for cell in &mut frame.buffer_mut().content {
+            if cell.bg != Color::Reset && Some(cell.bg) != background && cell.symbol().trim() != ""
+            {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+            cell.fg = Color::Reset;
+            cell.bg = Color::Reset;
+        }
+    }
+}
+
 fn restore() {
     if OSC8_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut stdout = io::stdout();
@@ -152,7 +167,10 @@ impl TerminalGuard {
 
     fn draw_frame(&mut self, render: impl FnOnce(&mut ratatui::Frame<'_>)) -> io::Result<()> {
         check_size()?;
-        let completed = self.terminal.draw(render)?;
+        let completed = self.terminal.draw(|frame| {
+            render(frame);
+            apply_color_preference(frame);
+        })?;
         self.hyperlink_overlay
             .clear_active(completed.buffer, completed.area, &mut io::stdout())?;
         Ok(())
@@ -165,7 +183,10 @@ impl TerminalGuard {
     ) -> io::Result<()> {
         check_size()?;
         let mut links = Vec::new();
-        let completed = self.terminal.draw(|frame| render(frame, &mut links))?;
+        let completed = self.terminal.draw(|frame| {
+            render(frame, &mut links);
+            apply_color_preference(frame);
+        })?;
         let active = self.hyperlink_overlay.apply(
             completed.buffer,
             completed.area,
@@ -192,6 +213,14 @@ pub fn run() -> io::Result<()> {
 }
 
 pub fn run_mode(initial_mode: InteractiveMode) -> io::Result<CliExit> {
+    run_at(initial_mode, None)
+}
+
+pub(crate) fn open_matter(workspace: &str, id: &str) -> io::Result<CliExit> {
+    run_at(InteractiveMode::Bots, Some((workspace, id)))
+}
+
+fn run_at(initial_mode: InteractiveMode, mut matter: Option<(&str, &str)>) -> io::Result<CliExit> {
     let Some(home) = peer_protocol::data_home() else {
         return Err(io::Error::other("data home unavailable"));
     };
@@ -222,6 +251,7 @@ pub fn run_mode(initial_mode: InteractiveMode) -> io::Result<CliExit> {
                         home.clone(),
                         workspace.clone(),
                         current,
+                        matter.take(),
                         &mut prefs,
                         &mut terminal,
                         &shutdown,

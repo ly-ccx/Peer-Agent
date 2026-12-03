@@ -10,6 +10,7 @@
 //!   `/answer N ...`, `/memory`, `/objectives`, `/model`, `/takeover`, `/older`, `/latest`,
 //!   `/new`, `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Bot switch + `F3` model setup.
 
+mod approval;
 mod concierge;
 mod coordination;
 mod foreground;
@@ -17,6 +18,7 @@ mod frost;
 mod global;
 mod matter;
 mod model_connection;
+mod workspace;
 
 use self::{
     coordination::TaskCoordination,
@@ -75,6 +77,7 @@ struct ActiveTick {
 }
 
 struct ActiveWorker {
+    epoch: u64,
     workspace_id: String,
     display: watch::Receiver<Display>,
     cancel: CancellationToken,
@@ -216,6 +219,7 @@ struct BotShellState<'a> {
     active_task_results: Vec<(String, String)>,
     coordination: TaskCoordination,
     matter_panel: matter::MatterPanel,
+    directory: workspace::WorkspaceView,
     truecolor: bool,
     bot_drafts: HashMap<String, (Composer, ReadingAnchor)>,
     terminal_cols: u16,
@@ -357,6 +361,7 @@ impl<'a> BotShellState<'a> {
             interaction_limit: 40,
             active_task_results: Vec::new(),
             coordination: TaskCoordination::default(),
+            directory: workspace::WorkspaceView::default(),
             matter_panel: matter::MatterPanel::default(),
             truecolor: terminal_supports_truecolor(std::env::var("COLORTERM").ok().as_deref()),
             bot_drafts: HashMap::new(),
@@ -1679,6 +1684,9 @@ impl<'a> BotShellState<'a> {
         self.active_workers.insert(
             session_id,
             ActiveWorker {
+                epoch: plan["delegationOrigin"]["followUpEpoch"]
+                    .as_u64()
+                    .unwrap_or_default(),
                 workspace_id,
                 display,
                 cancel,
@@ -2470,12 +2478,8 @@ impl<'a> BotShellState<'a> {
         let current_approval = self.approval.as_ref().filter(|approval| {
             approval.workspace_id.is_none() || approval.workspace_id == self.active_workspace_id
         });
-        let review = current_approval
-            .filter(|approval| approval.card.once_only && !self.direct_approval_hidden);
-        let pending_review = self
-            .current_approval()
-            .is_some_and(|approval| approval.card.once_only)
-            && self.direct_approval_hidden;
+        let review = current_approval.filter(|_| !self.direct_approval_hidden);
+        let pending_review = self.current_approval().is_some() && self.direct_approval_hidden;
         let approval_view = current_approval
             .filter(|approval| !approval.card.once_only)
             .map(|approval| (&approval.card, approval.selected));
@@ -2483,7 +2487,7 @@ impl<'a> BotShellState<'a> {
         let worker = self
             .matter_panel
             .run_id()
-            .and_then(|id| self.active_workers.get_mut(id));
+            .and_then(|(id, epoch)| self.active_workers.get_mut(id).filter(|w| w.epoch == epoch));
         let can_stop_run = worker.is_some();
         let live = worker.map(|worker| worker.display.borrow_and_update());
         let live = live
@@ -2546,10 +2550,30 @@ impl<'a> BotShellState<'a> {
         let mut shown_size = None;
         let mut displayed_scroll = None;
         #[cfg(unix)]
-        terminal.review_keys(review.is_some_and(|approval| approval.project_review.is_some()))?;
+        terminal.review_keys(review.is_some() || self.directory.review_focused())?;
         terminal.draw_frame_with_links(&self.workspace, |frame, links| {
+            if self.directory.active() && review.is_none() && !self.matter_panel.is_picking() {
+                self.directory.render(frame, palette, locale);
+                if !self.truecolor {
+                    frost_ansi(frame.buffer_mut(), self.prefs.scheme);
+                }
+                return;
+            }
             if let Some(approval) = review {
                 let size = (frame.area().width, frame.area().height);
+                if size.0 < 30 || size.1 < 10 {
+                    let prompt = if locale.is_zh() {
+                        "扩大终端后审阅范围\n3 拒绝 · Esc 收起\nCtrl+C 取消"
+                    } else {
+                        "Enlarge terminal to review scope\n3 Deny · Esc Hide\nCtrl+C Cancel"
+                    };
+                    frame.render_widget(
+                        ratatui::widgets::Paragraph::new(prompt)
+                            .wrap(ratatui::widgets::Wrap { trim: false }),
+                        frame.area(),
+                    );
+                    return;
+                }
                 if let Some(project) = &approval.project_review {
                     displayed_scroll = Some(peer_tui::frost::render_project_review(
                         frame,
@@ -2564,33 +2588,24 @@ impl<'a> BotShellState<'a> {
                     }
                     return;
                 }
-                let can_review = size.0 >= 30 && size.1 >= 12;
-                let status = if locale.is_zh() {
-                    "↑/↓ 查看详情 · y 允许本次 · n 拒绝 · 2 取消 · Esc 隐藏"
-                } else {
-                    "↑/↓ Review · y Allow once · n Deny · 2 Cancel · Esc Hide"
-                };
-                peer_tui::render_resume(
+                let reason = (!approval.allows_persistent()).then(|| {
+                    approval.row["persistentRuleBlockedReason"]
+                        .as_str()
+                        .unwrap_or("ONCE_ONLY_SCOPE")
+                });
+                let mut text = approval.text.clone();
+                if let Some(notice) = self.notice.as_deref() {
+                    text = format!("{notice}\n{text}");
+                }
+                displayed_scroll = Some(peer_tui::frost::render_tool_review(
                     frame,
-                    peer_tui::ResumeView {
-                        title: if locale.is_zh() {
-                            "本机工具授权"
-                        } else {
-                            "Local tool approval"
-                        },
-                        lines: &[],
-                        live: "",
-                        back: 0,
-                        composer,
-                        status,
-                        approval: Some((
-                            if can_review { &approval.text } else { "" },
-                            approval.scroll,
-                        )),
-                        palette,
-                    },
-                );
-                shown_size = can_review.then_some(size);
+                    &text,
+                    reason,
+                    approval.scroll,
+                    locale,
+                    palette,
+                ));
+                shown_size = Some(size);
                 if !self.truecolor {
                     frost_ansi(frame.buffer_mut(), self.prefs.scheme);
                 }
@@ -2607,7 +2622,17 @@ impl<'a> BotShellState<'a> {
                     locale,
                     is_host,
                     bots: &self.bots,
-                    selected_bot: self.selected_bot,
+                    selected_bot: if matches!(self.screen, BotScreen::BotList) {
+                        self.selected_bot
+                    } else {
+                        self.bots
+                            .iter()
+                            .position(|bot| {
+                                Some(bot.workspace_id.as_str())
+                                    == self.active_workspace_id.as_deref()
+                            })
+                            .unwrap_or(self.bots.len())
+                    },
                     ascii: std::env::var("TERM").is_ok_and(|term| term == "dumb"),
                     connect_model: self.active_is_global && self.selected_model.is_none(),
 
@@ -2688,104 +2713,81 @@ impl<'a> BotShellState<'a> {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        let no_ctrl_alt = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let check_viewport = |state: &mut Self| -> bool {
-            if terminal_size.0 < 30 || terminal_size.1 < 10 {
-                state.notice = Some(
-                    "终端视口过小，无法完整核验授权详情，请调大窗口或按 n / 3 / Esc 拒绝。"
-                        .to_owned(),
-                );
-                false
-            } else {
-                true
-            }
-        };
-        let once_only = approval.card.once_only;
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        if self.direct_approval_hidden
+            && !(key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
+        {
+            return false;
+        }
+        let concierge = approval.project_review.is_some();
         match key.code {
-            KeyCode::Esc if once_only => {
+            KeyCode::Esc => {
                 self.direct_approval_hidden = true;
                 approval.shown_at = None;
                 self.matter_panel.focus_composer();
                 true
             }
-            KeyCode::Up if once_only => {
-                approval.scroll = approval.scroll.saturating_sub(1);
+            KeyCode::PageUp | KeyCode::Up => {
+                approval.scroll =
+                    approval
+                        .scroll
+                        .saturating_sub(if key.code == KeyCode::Up { 1 } else { 8 });
                 true
             }
-            KeyCode::Down if once_only => {
-                approval.scroll = approval.scroll.saturating_add(1).min(8192);
+            KeyCode::PageDown | KeyCode::Down => {
+                approval.scroll = approval
+                    .scroll
+                    .saturating_add(if key.code == KeyCode::Down { 1 } else { 8 })
+                    .min(8192);
                 true
             }
-            KeyCode::PageUp if once_only => {
-                approval.scroll = approval.scroll.saturating_sub(8);
-                true
-            }
-            KeyCode::PageDown if once_only => {
-                approval.scroll = approval.scroll.saturating_add(8).min(8192);
-                true
-            }
-            KeyCode::Up | KeyCode::Left => {
-                approval.selected = (approval.selected + 2) % 3;
-                true
-            }
-            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
-                approval.selected = (approval.selected + 1) % 3;
-                true
-            }
-            KeyCode::Char('1' | 'y' | 'Y') if no_ctrl_alt => {
-                if once_only
-                    && (key.kind != KeyEventKind::Press
-                        || self.direct_approval_hidden
-                        || approval.expired()
-                        || approval.shown_at != Some(terminal_size)
-                        || !peer_tui::frost::project_review_fits(terminal_size))
+            KeyCode::Char(c @ ('1' | '2' | '3' | 'y' | 'Y' | 'n' | 'N'))
+                if key.modifiers.is_empty() =>
+            {
+                if !concierge && !c.is_ascii_digit() {
+                    return true;
+                }
+                let decision = match c {
+                    '3' | 'n' | 'N' => LocalPermissionDecision::Deny,
+                    '2' if concierge => LocalPermissionDecision::Cancel,
+                    '2' => LocalPermissionDecision::ApprovePersistent,
+                    _ => LocalPermissionDecision::Approve,
+                };
+                if c != '3'
+                    && !(concierge && matches!(c, 'n' | 'N'))
+                    && (terminal_size.0 < 30
+                        || terminal_size.1 < 10
+                        || approval.shown_at != Some(terminal_size))
                 {
                     return true;
                 }
-                if !check_viewport(self) {
+                if approval.expired() {
+                    self.notice = Some("APPROVAL_NOT_LIVE".into());
                     return true;
                 }
-                if let Some(a) = self.approval.take() {
-                    let _ = a.reply.send(LocalPermissionDecision::Approve);
-                }
-                true
-            }
-            KeyCode::Char('2') if no_ctrl_alt => {
-                if !once_only && !check_viewport(self) {
-                    return true;
-                }
-                if let Some(a) = self.approval.take() {
-                    let decision = if once_only {
-                        LocalPermissionDecision::Cancel
-                    } else {
-                        LocalPermissionDecision::ApproveSession
-                    };
-                    let _ = a.reply.send(decision);
-                }
-                true
-            }
-            KeyCode::Char('3') | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc
-                if no_ctrl_alt =>
-            {
-                if let Some(a) = self.approval.take() {
-                    let _ = a.reply.send(LocalPermissionDecision::Deny);
-                }
-                true
-            }
-            KeyCode::Enter if !once_only && key.modifiers.is_empty() => {
-                let decision = match approval.selected.min(2) {
-                    0 => LocalPermissionDecision::Approve,
-                    1 => LocalPermissionDecision::ApproveSession,
-                    _ => LocalPermissionDecision::Deny,
-                };
                 if matches!(
                     decision,
-                    LocalPermissionDecision::Approve | LocalPermissionDecision::ApproveSession
-                ) && !check_viewport(self)
+                    LocalPermissionDecision::Approve | LocalPermissionDecision::ApprovePersistent
+                ) && !concierge
                 {
-                    return true;
+                    let persistent = decision == LocalPermissionDecision::ApprovePersistent;
+                    if persistent && !approval.allows_persistent() {
+                        self.notice = Some("PERSISTENT_RULE_NOT_ALLOWED".into());
+                        return true;
+                    }
+                    if approval.row["policyRevision"].is_string()
+                        && peer_store::ApprovalStore::is_project_turn(&approval.row)
+                    {
+                        let current = self.approval.as_ref().expect("pending approval");
+                        if let Err(reason) = self.validate_review(current, persistent) {
+                            self.notice = Some(reason);
+                            return true;
+                        }
+                    } else if persistent {
+                        return true;
+                    }
                 }
                 if let Some(a) = self.approval.take() {
                     let _ = a.reply.send(decision);
@@ -2847,10 +2849,11 @@ impl<'a> BotShellState<'a> {
             }
             let mut dirty = self.coordination.receive(&self.home).await;
             dirty |= self.poll_model_connection().await;
+            dirty |= self.directory.refresh_group(&self.home, &self.bots).await;
             if self
                 .matter_panel
                 .run_id()
-                .and_then(|id| self.active_workers.get(id))
+                .and_then(|(id, epoch)| self.active_workers.get(id).filter(|w| w.epoch == epoch))
                 .is_some_and(|worker| worker.display.has_changed().unwrap_or(false))
             {
                 dirty = true;
@@ -2865,11 +2868,11 @@ impl<'a> BotShellState<'a> {
             if self.approval.is_none()
                 && let Ok(req) = self.worker_prompt_rx.try_recv()
             {
-                self.direct_approval_hidden = req.card.once_only
-                    && (req.workspace_id.is_some() && req.workspace_id != self.active_workspace_id
-                        || self.model_connection.is_open()
-                        || self.model_picker.open
-                        || self.overlay.is_open());
+                self.direct_approval_hidden = req.workspace_id.is_some()
+                    && req.workspace_id != self.active_workspace_id
+                    || self.model_connection.is_open()
+                    || self.model_picker.open
+                    || self.overlay.is_open();
                 self.approval = Some(req);
                 self.card_focus = false;
                 dirty = true;
@@ -3104,6 +3107,7 @@ impl<'a> BotShellState<'a> {
             if event::poll(Duration::from_millis(poll_ms))? {
                 match event::read()? {
                     Event::Resize(cols, _) => {
+                        self.directory.resized();
                         if let Some(approval) = self.approval.as_mut() {
                             approval.shown_at = None;
                             approval.scroll = 0;
@@ -3113,7 +3117,13 @@ impl<'a> BotShellState<'a> {
                         dirty = true;
                     }
                     Event::Paste(pasted) => {
-                        if self.model_connection.is_open() {
+                        if self.directory.active()
+                            && self.current_approval().is_none()
+                            && !self.matter_panel.is_picking()
+                        {
+                            self.directory.paste(pasted);
+                            dirty = true;
+                        } else if self.model_connection.is_open() {
                             self.model_connection.paste(pasted);
                             dirty = true;
                         } else if (self.current_approval().is_none() || self.direct_approval_hidden)
@@ -3136,6 +3146,21 @@ impl<'a> BotShellState<'a> {
                         }
                     }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let reviewing = (self.current_approval().is_some()
+                            && !self.direct_approval_hidden)
+                            || self.directory.review_focused();
+                        if reviewing
+                            && !peer_tui::frost::project_review_fits(
+                                crossterm::terminal::size().unwrap_or_default(),
+                            )
+                            && !matches!(
+                                (key.code, key.modifiers),
+                                (KeyCode::Esc | KeyCode::Char('3'), KeyModifiers::NONE)
+                                    | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                            )
+                        {
+                            continue;
+                        }
                         if self.model_connection.is_open() {
                             self.model_connection.key(key, &self.home);
                             dirty = true;
@@ -3178,11 +3203,7 @@ impl<'a> BotShellState<'a> {
                                 }
                             }
                             dirty = true;
-                        } else if key.code == KeyCode::F(4)
-                            && self
-                                .current_approval()
-                                .is_some_and(|approval| approval.card.once_only)
-                        {
+                        } else if key.code == KeyCode::F(4) && self.current_approval().is_some() {
                             self.direct_approval_hidden = !self.direct_approval_hidden;
                             if self.direct_approval_hidden {
                                 self.matter_panel.focus_composer();
@@ -3660,11 +3681,22 @@ pub(super) async fn run_bot_shell(
     home: PathBuf,
     workspace: PathBuf,
     mode: InteractiveMode,
+    matter: Option<(&str, &str)>,
     prefs: &mut TerminalPreferences,
     terminal: &mut TerminalGuard,
     shutdown: &CancellationToken,
 ) -> io::Result<ShellOutcome> {
-    let state = BotShellState::open(home, workspace, mode, prefs).await?;
+    let mut state = BotShellState::open(home, workspace, mode, prefs).await?;
+    if let Some((workspace, id)) = matter {
+        state.open_bot_by_id(workspace);
+        if state.active_workspace_id.as_deref() != Some(workspace) {
+            return Err(io::Error::other("Matter workspace unavailable"));
+        }
+        state
+            .matter_panel
+            .open(&state.host, workspace, id)
+            .map_err(io::Error::other)?;
+    }
     LocalSet::new()
         .run_until(state.run(terminal, shutdown))
         .await
@@ -3868,7 +3900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_permission_card_cancel_answers_the_current_call() {
+    async fn hidden_generic_card_cannot_approve_or_grant_persistence() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use peer_runtime::session_host::{LocalPermissionDecision, PermissionInput};
         use serde_json::json;
@@ -3906,13 +3938,18 @@ mod tests {
                     (100, 30)
                 ));
                 assert!(shell.direct_approval_hidden && shell.approval.is_some());
-                assert!(shell.handle_approval_key(
+                assert!(!shell.handle_approval_key(
                     KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
                     (100, 30)
                 ));
+                shell.direct_approval_hidden = false;
+                assert!(shell.handle_approval_key(
+                    KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+                    (29, 9)
+                ));
             };
         let (decision, ()) = tokio::join!(result, decide);
-        assert_eq!(decision, LocalPermissionDecision::Cancel);
+        assert_eq!(decision, LocalPermissionDecision::Deny);
     }
 
     #[tokio::test]

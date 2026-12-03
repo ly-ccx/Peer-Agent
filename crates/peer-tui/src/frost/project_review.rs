@@ -44,7 +44,7 @@ fn escaped(value: &str) -> String {
         .collect()
 }
 
-fn wrap(line: &str, width: usize, out: &mut Vec<String>) {
+pub(super) fn wrap_cells(line: &str, width: usize, out: &mut Vec<String>) {
     let mut current = String::new();
     let mut used = 0;
     for grapheme in line.graphemes(true) {
@@ -106,7 +106,7 @@ fn review_lines(review: &ProjectCreationReview, columns: usize, zh: bool) -> Vec
         },
         escaped(&review.path),
     ] {
-        wrap(&line, columns, &mut lines);
+        wrap_cells(&line, columns, &mut lines);
     }
     lines
 }
@@ -178,6 +178,84 @@ pub fn render_project_review(
     };
     frame.render_widget(
         Paragraph::new(format!("{scroll_hint}\n{controls}")).style(base.fg(palette.text_soft)),
+        Rect {
+            y: area.bottom() - 3,
+            height: 3,
+            ..area
+        },
+    );
+    offset
+}
+
+/// Shows every cell of the host's review on a scrollable page.
+pub fn render_tool_review(
+    frame: &mut Frame<'_>,
+    text: &str,
+    blocked_reason: Option<&str>,
+    scroll: usize,
+    locale: TuiLocale,
+    palette: &TuiPalette,
+) -> usize {
+    let area = frame.area();
+    let zh = locale.is_zh();
+    let base = Style::new().fg(palette.text).bg(palette.background);
+    frame.render_widget(Paragraph::new("").style(base), area);
+    if !project_review_fits((area.width, area.height)) {
+        let message = if zh {
+            "扩大终端后审阅范围\n3 拒绝 · Esc 收起\nCtrl+C 取消"
+        } else {
+            "Enlarge terminal to review scope\n3 Deny · Esc Hide\nCtrl+C Cancel"
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .wrap(Wrap { trim: false })
+                .style(base),
+            area,
+        );
+        return 0;
+    }
+    let title = if zh {
+        "待审批 · PgUp/PgDn"
+    } else {
+        "Pending approval · PgUp/PgDn"
+    };
+    frame.render_widget(
+        Paragraph::new(title).style(base.add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        wrap_cells(&terminal_text(line), usize::from(area.width), &mut lines);
+    }
+    if let Some(reason) = blocked_reason {
+        wrap_cells(&terminal_text(reason), usize::from(area.width), &mut lines);
+    }
+    let controls = match (zh, blocked_reason.is_some()) {
+        (true, false) => "1 允许本次\n2 同类总是允许\n3 拒绝 · Esc 收起",
+        (true, true) => "1 允许本次\n2 禁用（查看范围说明）\n3 拒绝 · Esc 收起",
+        (false, false) => "1 Allow once\n2 Always allow matching\n3 Deny · Esc Hide",
+        (false, true) => "1 Allow once\n2 Disabled (see scope)\n3 Deny · Esc Hide",
+    };
+    let height = area.height - 4;
+    let offset = scroll.min(lines.len().saturating_sub(usize::from(height)));
+    frame.render_widget(
+        Paragraph::new(
+            lines
+                .iter()
+                .skip(offset)
+                .take(usize::from(height))
+                .map(|line| Line::raw(line.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .style(base),
+        Rect {
+            y: area.y + 1,
+            height,
+            ..area
+        },
+    );
+    frame.render_widget(
+        Paragraph::new(controls).style(base.fg(palette.text_soft)),
         Rect {
             y: area.bottom() - 3,
             height: 3,

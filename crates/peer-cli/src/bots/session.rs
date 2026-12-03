@@ -193,13 +193,14 @@ pub(crate) fn read_log(
     session: &str,
     cursor: Option<String>,
     limit: Option<u8>,
+    epoch: Option<u64>,
 ) -> Result<CoordinationLogPage, String> {
     coordination_log(
         home,
         &CoordinationLogQuery {
             workspace_id: workspace.to_owned(),
             session_id: Some(session.to_owned()),
-            follow_up_epoch: None,
+            follow_up_epoch: epoch,
             matter_id: None,
             before_cursor: cursor,
             limit,

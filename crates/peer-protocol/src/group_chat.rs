@@ -118,6 +118,14 @@ pub struct ReviseGroupChat {
     pub expected_revision: u64,
 }
 
+/// Appends one boundary against the journal head and replays its original receipt.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppendGroupBoundary {
+    pub group_chat_id: String,
+    pub operation_id: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupBusyPolicy {

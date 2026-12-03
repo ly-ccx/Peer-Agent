@@ -2297,7 +2297,9 @@ pub fn render_bot_shell_with_links(
     let show_composer = !is_list;
 
     let mut top_constraints = vec![Constraint::Length(1)];
-    if has_header_divider {
+    let status_line =
+        frost.is_some() && (full_area.width >= 80 || full_area.height >= 12) && !has_lease_banner;
+    if has_header_divider || status_line {
         top_constraints.push(Constraint::Length(1));
     }
     if has_lease_banner {
@@ -2344,6 +2346,40 @@ pub fn render_bot_shell_with_links(
         render_bot_topbar(frame, header_area, header_divider_area, &view);
     }
 
+    if status_line {
+        let text = match view.bots.get(view.selected_bot) {
+            Some(bot) if bot.needs_you > 0 => {
+                format!(
+                    "{} · {} {}",
+                    bot.display_name,
+                    bot.needs_you,
+                    if view.locale.is_zh() {
+                        "项需要你"
+                    } else {
+                        "needs you"
+                    }
+                )
+            }
+            Some(bot) if bot.running > 0 => {
+                format!(
+                    "{} · {} {}",
+                    bot.display_name,
+                    bot.running,
+                    if view.locale.is_zh() {
+                        "项进行中"
+                    } else {
+                        "active"
+                    }
+                )
+            }
+            _ => view.active_bot_name.unwrap_or("Peer").to_owned(),
+        };
+        frame.render_widget(
+            Paragraph::new(terminal_text(&text)).style(Style::new().fg(palette.text_soft)),
+            top_areas[tslot],
+        );
+        tslot += 1;
+    }
     if let Some(banner) = host_notice.or(view.lease_banner)
         && has_lease_banner
     {
@@ -2368,11 +2404,11 @@ pub fn render_bot_shell_with_links(
         } else {
             0
         };
-        let dock_w = if frost.work.visible && full_area.width >= 104 {
-            if full_area.width >= 144 {
-                38
-            } else {
-                main_area.width.saturating_sub(66).clamp(34, 38)
+        let dock_w = if frost.work.visible && !frost.work.full_width && frost.page.is_chat() {
+            match full_area.width {
+                120.. => 30,
+                80..=119 => 26,
+                _ => 0,
             }
         } else {
             0
@@ -2388,7 +2424,15 @@ pub fn render_bot_shell_with_links(
             ..cols[2]
         };
         (
-            cols[1],
+            {
+                let pad = if full_area.width >= 80 { 2 } else { 1 };
+                let reading_width = cols[1].width.saturating_sub(pad * 2).min(104);
+                Rect {
+                    x: cols[1].x + (cols[1].width - reading_width) / 2,
+                    width: reading_width,
+                    ..cols[1]
+                }
+            },
             (sidebar_w > 0).then_some(cols[0]),
             (dock_w > 0).then_some(dock),
         )
@@ -3163,7 +3207,7 @@ pub fn render_bot_shell_with_links(
                 height: main_area.height.saturating_sub(1),
                 ..main_area
             };
-            let panel = frost::panel_rect(bounds);
+            let panel = bounds;
             out_links.retain(|link| {
                 !(link.row >= panel.y && link.row < panel.bottom() && link.col_end >= panel.x)
             });

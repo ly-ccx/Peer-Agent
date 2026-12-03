@@ -2,6 +2,7 @@
 mod project_review;
 pub use project_review::{
     ProjectCreationAvatar, ProjectCreationReview, project_review_fits, render_project_review,
+    render_tool_review,
 };
 mod render;
 mod theme;
@@ -51,6 +52,7 @@ pub struct WorkGroup {
 
 #[derive(Default)]
 pub struct WorkView {
+    pub full_width: bool,
     pub groups: Vec<WorkGroup>,
     pub collapsed: Vec<MatterGroup>,
     pub expanded: Vec<MatterGroup>,
@@ -102,6 +104,9 @@ impl WorkView {
 
 #[derive(Clone, Debug, Default)]
 pub struct MatterDetail {
+    pub history_anchor: Option<String>,
+    pub source: Option<String>,
+    pub deliverables: Vec<String>,
     pub thread: Vec<crate::BotMessageView>,
     pub number: u64,
     pub title: String,
@@ -117,6 +122,7 @@ pub struct MatterDetail {
 
 #[derive(Clone, Debug, Default)]
 pub struct MatterRun {
+    pub epoch: u64,
     pub session_id: String,
     pub role: String,
     pub status: String,
@@ -138,6 +144,9 @@ pub struct MatterDecision {
 
 #[derive(Clone, Debug)]
 pub struct MatterActivity {
+    pub id: String,
+    pub message_id: Option<String>,
+    pub decision_record: Vec<String>,
     pub seq: u64,
     pub actor: String,
     pub kind: String,
@@ -193,7 +202,7 @@ pub enum FrostOverlay<'a> {
     },
 }
 
-const FROST_COMMANDS: [(&str, &str, &str); 12] = [
+const FROST_COMMANDS: [(&str, &str, &str); 18] = [
     ("/global-settings", "全局 Bot 设置", "Global bot settings"),
     (
         "/bind",
@@ -217,18 +226,21 @@ const FROST_COMMANDS: [(&str, &str, &str); 12] = [
     ("/bots", "机器人列表 · Ctrl+B / F2", "Bots · Ctrl+B / F2"),
     ("/panel", "工作现场 · F4 / F6", "Work panel · F4 / F6"),
     ("/export", "导出 Markdown", "Export Markdown"),
+    ("/pages", "Pages · 页面目录", "Pages"),
+    ("/routines", "Routines · 例程", "Routines"),
+    ("/vault", "Vault · 规则与模板", "Vault"),
+    ("/expand", "展开 / 回到分栏", "Expand / return to split"),
+    ("/members", "管理群成员", "Manage group members"),
+    ("/rules", "查看规则", "View rules"),
     ("/new", "新开对话", "New conversation"),
 ];
 
-pub fn frost_commands(global_chat: bool) -> &'static [(&'static str, &'static str, &'static str)] {
-    if global_chat {
-        &FROST_COMMANDS
-    } else {
-        &FROST_COMMANDS[..FROST_COMMANDS.len() - 1]
-    }
+pub fn frost_commands(_global_chat: bool) -> &'static [(&'static str, &'static str, &'static str)] {
+    &FROST_COMMANDS
 }
 
 pub struct FrostView<'a> {
+    pub compose_label: Option<(&'static str, &'static str)>,
     pub page: FrostPage<'a>,
     pub host_notice: Option<&'a str>,
     pub work: &'a WorkView,

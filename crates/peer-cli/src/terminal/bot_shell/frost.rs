@@ -1,6 +1,7 @@
 //! Shell actions for the Frost views. Host mutation and navigation are kept
 //! here, while Matter projection and keyboard focus live in the Matter panel.
 
+use super::workspace::Location;
 use super::{BotShellState, ShellOutcome, matter::Event as FrostEvent};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use peer_tui::{BotScreen, frost::WorkTarget};
@@ -125,6 +126,10 @@ impl BotShellState<'_> {
         }
         let workspace = self.active_workspace_id.clone();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.directory.review_focused() {
+            self.directory.key(key, &self.home, &self.bots).await;
+            return (true, None);
+        }
         if (ctrl && key.code == KeyCode::Char('b')) || key.code == KeyCode::F(2) {
             if !self.matter_panel.is_picking() {
                 if workspace.is_some()
@@ -139,13 +144,13 @@ impl BotShellState<'_> {
                 }
                 self.refresh_bots();
             }
-            let cols = if self.screen == BotScreen::BotList {
-                self.terminal_cols.min(143)
+            if self.directory.location() == Some(&Location::Navigation) {
+                self.directory.close();
             } else {
-                self.terminal_cols
-            };
-            self.matter_panel
-                .toggle_bots(cols, &self.bots, workspace.as_deref());
+                self.directory
+                    .open(Location::Navigation, &self.home, &self.bots)
+                    .await;
+            }
             return (true, None);
         }
         if (ctrl && key.code == KeyCode::Char('p'))
@@ -162,6 +167,25 @@ impl BotShellState<'_> {
                 &self.project_open_actions,
                 self.active_is_global && self.matter_panel.is_chat(),
             );
+            return (true, None);
+        }
+        if self.directory.active() && !self.matter_panel.is_picking() {
+            if key.code == KeyCode::Char('c') && ctrl {
+                self.directory.close();
+                return (true, None);
+            }
+            match self.directory.key(key, &self.home, &self.bots).await {
+                Some(Location::Bot(id)) => self.open_bot_by_id(&id),
+                Some(Location::Matter(ws, id)) => {
+                    self.open_bot_by_id(&ws);
+                    if self.active_workspace_id.as_deref() == Some(&ws)
+                        && let Err(error) = self.matter_panel.open(&self.host, &ws, &id)
+                    {
+                        self.notice = Some(error);
+                    }
+                }
+                _ => (),
+            }
             return (true, None);
         }
         if ctrl && key.code == KeyCode::Char('t') && workspace.is_some() {
@@ -255,15 +279,29 @@ impl BotShellState<'_> {
             }
             FrostEvent::Open(WorkTarget::Card(id)) => self.focus_work_card(&id),
             FrostEvent::Open(WorkTarget::Group(_) | WorkTarget::More(_)) => {}
-            FrostEvent::Run(id) => {
-                self.coordination.select_run(&self.home, workspace, &id);
+            FrostEvent::Run(id, epoch) => {
+                self.coordination
+                    .select_run(&self.home, workspace, &id, epoch);
                 self.matter_panel.refresh_detail(&self.host, workspace);
             }
+            FrostEvent::Origin(id) => {
+                self.directory
+                    .open(
+                        Location::Origin(workspace.into(), id),
+                        &self.home,
+                        &self.bots,
+                    )
+                    .await
+            }
+            FrostEvent::LeaveDetail => self.directory.resume(&self.home, &self.bots).await,
+            FrostEvent::OlderActivity => self.matter_panel.older_activity(&self.host, workspace),
             FrostEvent::LeaveRun => self.coordination.leave(),
-            FrostEvent::Answer(index) => self.submit_matter(workspace, Some(index)),
-            FrostEvent::Comment => self.submit_matter(workspace, None),
+            FrostEvent::Answer(index) => self.submit_matter(workspace, Some(index)).await,
+            FrostEvent::SubmitDraft => self.submit_matter(workspace, None).await,
             FrostEvent::StopRun(id) => {
-                if let Some(worker) = self.active_workers.get(&id) {
+                if let Some(worker) = self.active_workers.get(&id)
+                    && self.matter_panel.run_id() == Some((&id, worker.epoch))
+                {
                     worker.cancel.cancel();
                     self.notice = Some("正在停止当前 Run…".to_owned());
                 } else {
@@ -291,6 +329,25 @@ impl BotShellState<'_> {
                     );
                 }
             }
+            FrostEvent::Command("/pages" | "/routines" | "/vault" | "/rules") => {
+                let location = match event {
+                    FrostEvent::Command("/pages") => Location::Pages,
+                    FrostEvent::Command("/routines") => Location::Routines,
+                    FrostEvent::Command("/rules") => Location::Rules,
+                    _ => Location::Vault,
+                };
+                self.directory.open(location, &self.home, &self.bots).await;
+            }
+            FrostEvent::Command("/members") => {
+                if let Some(Location::Group(id)) = self.directory.location().cloned() {
+                    self.directory
+                        .open(Location::Members(id), &self.home, &self.bots)
+                        .await;
+                } else {
+                    self.notice = Some("Open a group chat to manage its members.".into());
+                }
+            }
+            FrostEvent::Command("/expand") => self.matter_panel.expand_work(self.terminal_cols),
             FrostEvent::Command("/new") => self.start_new_conversation().await,
             FrostEvent::Command("/global-settings") => self.matter_panel.global_settings(),
             FrostEvent::Command("/bind") => {
@@ -330,8 +387,8 @@ impl BotShellState<'_> {
         );
     }
 
-    fn submit_matter(&mut self, workspace: &str, option: Option<usize>) {
-        match self.matter_panel.write(&self.host, workspace, option) {
+    async fn submit_matter(&mut self, workspace: &str, option: Option<usize>) {
+        match self.matter_panel.write(&self.host, workspace, option).await {
             Ok(()) => {
                 self.notice = None;
                 self.refresh_snapshot(false);

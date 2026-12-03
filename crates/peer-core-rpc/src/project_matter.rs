@@ -184,7 +184,18 @@ fn dispatch(
         return denied;
     }
     let mutate = || -> Result<MatterCommit, MatterError> {
-        let operation = string(&params, "operationId")?;
+        let by_decision_revision = method == "answer_decision" && params.get("inputId").is_some();
+        let operation = if by_decision_revision {
+            if ["operationId", "revision", "briefRevision"]
+                .iter()
+                .any(|key| params.get(key).is_some())
+            {
+                return Err(MatterError::Rejected("INVALID_INPUT"));
+            }
+            string(&params, "inputId")?
+        } else {
+            string(&params, "operationId")?
+        };
         let id = || string(&params, "matterId");
         match method {
             "create" => {
@@ -206,7 +217,11 @@ fn dispatch(
                 workspace,
                 operation,
                 id()?,
-                versions(&params)?,
+                if by_decision_revision {
+                    None
+                } else {
+                    Some(versions(&params)?)
+                },
                 parse::<Answer>(&params["answer"])?,
             ),
             "reopen" => service.reopen(

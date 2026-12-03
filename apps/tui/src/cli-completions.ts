@@ -1,3 +1,4 @@
+import { NATIVE_WORKSPACE_COMMANDS } from './cli-argv.ts';
 import { CLI_EXIT } from './cli-exit.ts';
 
 export type CompletionShell = 'bash' | 'zsh' | 'fish';
@@ -15,6 +16,7 @@ const COMMANDS = [
   ['sessions', 'List, resume, or delete sessions'],
   ['update', 'Install the newest release on this channel'],
   ['version', 'Print the version'],
+  ...NATIVE_WORKSPACE_COMMANDS,
 ] as const;
 
 export function completionScript(shell: CompletionShell): string {

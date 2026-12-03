@@ -396,6 +396,16 @@ impl GroupChatOrchestrator {
         )
     }
 
+    pub fn append_boundary(
+        &self,
+        request: peer_protocol::group_chat::AppendGroupBoundary,
+    ) -> Result<Value> {
+        let operation = Operation::new("newConversation", &request.operation_id, &request)?;
+        self.mutate(&request.group_chat_id, None, operation, |_| {
+            Ok((GroupEventKind::ContextBoundary, json!({})))
+        })
+    }
+
     pub fn pin_page(&self, request: peer_protocol::pages::PinPage) -> Result<Value> {
         let group_id = request
             .group_chat_id
@@ -447,10 +457,11 @@ impl GroupChatOrchestrator {
     fn mutate(
         &self,
         id: &str,
-        expected: u64,
+        expected: impl Into<Option<u64>>,
         operation: Operation,
         transform: impl FnOnce(&mut GroupChatMeta) -> Result<(GroupEventKind, Value)>,
     ) -> Result<Value> {
+        let expected = expected.into();
         self.store.transact(id, false, |journal| {
             let (activity, replay) = observe(journal, Some(&operation), None)?;
             if let Some(replay) = replay {
@@ -464,7 +475,7 @@ impl GroupChatOrchestrator {
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?
                 .meta
                 .clone();
-            if meta.revision != expected {
+            if expected.is_some_and(|r| meta.revision != r) {
                 return Err(ProjectError::new(
                     "REVISION_CONFLICT",
                     meta.revision.to_string(),

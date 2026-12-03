@@ -1,6 +1,6 @@
 export const copy = {
   'site.title': ["Peer — an AI colleague for each project", "Peer · 每个项目都有自己的 AI 同事"],
-  'site.description': ["Give your Project Bot an outcome. Follow work in Matters, see what the Bot remembers, and keep local execution and decisions under your control.", "交代目标，用任务书跟进工作，查看 Bot 的项目记忆，在本机掌握执行与决策。"],
+  'site.description': ["Work with the pinned Peer Bot across projects, bring colleagues into group chats, and follow evidence and decisions in each Matter.", "通过置顶的 Peer Bot 跨项目协作，在群聊中邀请同事，在任务手册中跟进证据与决定。"],
   'brand.preview': ['0.1 preview', '0.1 预览版'],
   'skip': ['Skip to content', '跳到正文'],
   'nav.product': ['Product', '产品'],
@@ -92,7 +92,7 @@ export const copy = {
   'bento.wt.body': ["Delegated Git writes use a separate worktree by default, protecting uncommitted changes in your main folder. For multi-repository work, choose which repositories may change. Review the recorded base commit and evidence before integrating the result.", "委派的 Git 写入默认使用独立 worktree，保护主目录中尚未提交的改动。涉及多个仓库时，可选择允许改动的仓库。合回前可查看已记录的基线提交和证据。"],
   'bento.route.kicker': ["From the terminal", "从终端开始"],
   'bento.route.title': ["The same work, in a native terminal.", "在原生终端跟进同一份工作。"],
-  'bento.route.body': ["Open Peer Frost v2 Terminal Edition with peer. Read a Matter, open a Run, resolve Needs You or comment in the Matter thread. Use F5 to toggle saved tool steps and Shift+F5 to open earlier ones.", "运行 peer 进入 Peer Frost v2 Terminal Edition。可以读任务书、打开 Run、处理「需要你」，也可在任务书线程里发评论。用 F5 展开或收起工具步骤，用 Shift+F5 打开更早的步骤。"],
+  'bento.route.body': ["Open peer for the Native coworker workspace. Ctrl+B switches Chats, Pages, Routines and Vault. Open a Matter to inspect a Run, answer a decision or send a message to its primary Bot. Ctrl+N adds a silent note.", "运行 peer 打开 Native 同事工作台。Ctrl+B 切换聊天、Pages、Routines 和 Vault。打开任务手册可下钻 Run、拍板或给主 Bot 发消息，Ctrl+N 可写静默备注。"],
   'bento.route.r1': ["Open or focus the Work Panel", "显隐或聚焦工作现场"],
   'bento.route.r2': ["Choose the shown decision option", "选择卡片上的决策选项"],
   'bento.route.r3': ["Switch Bots", "切换 Bot"],

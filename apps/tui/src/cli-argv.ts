@@ -1,6 +1,15 @@
 import { formatPeerVersionLine } from './cli-version.ts';
 import { CLI_EXIT } from './cli-exit.ts';
 
+export const NATIVE_WORKSPACE_COMMANDS = [
+  ['matter', 'Read a Matter, send to its Bot, or answer a decision / 查阅任务手册、给主 Bot 发消息或拍板'],
+  ['group', 'Manage group chats and talk to teammates / 管理群聊并向同事发言'],
+  ['page', 'Browse Pages and manage versioned documents / 浏览 Pages 与管理文档修订'],
+  ['routine', 'Manage device schedules and inspect runs / 管理本机例行任务与运行记录'],
+  ['vault', 'Review rules, templates and approvals / 查阅规则、模板与审批账本'],
+  ['skills', 'Save a reviewed prompt from a conversation / 从受准对话消息保存 Skill'],
+] as const;
+
 export type ExecAccess = 'ask' | 'session' | 'full';
 export type ExecOutputFormat = 'text' | 'json';
 export type ExecMode = 'chat' | 'plan' | 'goal';
@@ -550,6 +559,10 @@ export function formatPeerHelp(
     "  peer result-cleanup-receipt < request.json",
     "  peer recover --session <conversation-id> | --plan <goal-id>",
     "  peer mcp <auth|refresh> <server-id>",
+    "",
+    "Native workspace commands / 原生工作台命令 (device daemon):",
+    ...NATIVE_WORKSPACE_COMMANDS.map(([name, description]) => `  peer ${name.padEnd(20)}${description}`),
+    "  peer bots matter          Alias for peer matter in the native CLI",
     "",
     "Use `peer exec --help`, `peer update --help`, `peer sessions --help`, `peer doctor --help`,",
     "`peer completions --help`, or `peer export --help` for subcommand details.",

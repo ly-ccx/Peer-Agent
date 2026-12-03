@@ -19,6 +19,8 @@ mod shell_args;
 pub mod terminal;
 mod text;
 pub mod update;
+pub mod workspace;
+mod workspace_rpc;
 pub use text::finish_stdout;
 
 use std::path::PathBuf;
@@ -49,6 +51,9 @@ pub enum Command {
     },
     BotsMatter(bots::matter::MatterCommand),
     BotsMatterHelp,
+    Workspace(workspace::WorkspaceCommand),
+    WorkspaceHelp(String),
+    WorkspaceInvalidJson(String),
     BotsMatterInvalidJson,
     BotsMemoryPolicy(bots::MemoryPolicyCommand),
     BotsSession(bots::session::SessionCommand),
@@ -106,6 +111,33 @@ pub fn command(argv: &[String]) -> Command {
     }
     if argv.first().is_some_and(|arg| arg == "core") {
         return parse_core_command(&argv[1..]);
+    }
+    if argv.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "group" | "page" | "routine" | "vault" | "skills" | "skill"
+        )
+    }) {
+        return workspace::parse(argv);
+    }
+    let matter_args = match argv {
+        [family, rest @ ..] if family == "matter" => Some(rest),
+        [family, name, rest @ ..] if family == "bots" && name == "matter" => Some(rest),
+        _ => None,
+    };
+    if let Some(args) = matter_args {
+        if args.is_empty()
+            || matches!(args, [help] if matches!(help.as_str(), "-h" | "--help"))
+            || matches!(args, [action, help] if matches!(help.as_str(), "-h" | "--help")
+                && matches!(action.as_str(), "list" | "show" | "comment" | "send" | "answer" | "open"))
+        {
+            return Command::BotsMatterHelp;
+        }
+        return match bots::matter::MatterCommand::parse(args) {
+            Some(command) => Command::BotsMatter(command),
+            None if args.iter().any(|arg| arg == "--json") => Command::BotsMatterInvalidJson,
+            None => Command::Usage(bots::matter::USAGE.into()),
+        };
     }
     if argv
         .iter()
@@ -204,20 +236,6 @@ pub fn command(argv: &[String]) -> Command {
                 _ => Command::Unavailable("exec: invalid max turns".into()),
             }
         }
-        Some("bots") if argv.get(1).is_some_and(|name| name == "matter") => {
-            match argv.get(2).map(String::as_str) {
-                None | Some("--help" | "-h") => Command::BotsMatterHelp,
-                _ => bots::matter::MatterCommand::parse(&argv[2..])
-                    .map_or_else(
-                        || if argv[2..].iter().any(|arg| arg == "--json") {
-                            Command::BotsMatterInvalidJson
-                        } else {
-                            Command::Usage(bots::matter::USAGE.into())
-                        },
-                        Command::BotsMatter,
-                    ),
-            }
-        }
         Some("bots") if argv.get(1).is_some_and(|name| name == "memory-policy") => {
             bots::MemoryPolicyCommand::parse(&argv[2..]).map_or_else(
                 || Command::Unavailable("bots memory-policy: expected --workspace ID [--set KEY true|false] [--json] [--standalone]".into()),
@@ -300,6 +318,22 @@ fn parse_core_command(args: &[String]) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matter_alias_shares_parser_and_help_with_bots() {
+        for args in [
+            vec!["--help"],
+            vec!["show", "#12", "--json"],
+            vec!["comment", "#12", "--text", "--help"],
+            vec!["unknown", "--json"],
+        ] {
+            let mut direct = vec!["matter".to_owned()];
+            direct.extend(args.into_iter().map(str::to_owned));
+            let mut nested = vec!["bots".to_owned()];
+            nested.extend_from_slice(&direct);
+            assert_eq!(command(&direct), command(&nested));
+        }
+    }
 
     #[test]
     fn version_and_help_never_need_terminal_runtime_or_credentials() {

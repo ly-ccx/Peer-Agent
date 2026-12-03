@@ -252,6 +252,26 @@ pub struct Answer {
     pub text: Option<String>,
 }
 
+impl Answer {
+    fn fingerprint(&self, id: &str, versions: Option<MatterVersions>) -> Result<Value> {
+        match versions {
+            Some(cas) => Ok(json!([
+                "answer",
+                id,
+                cas.revision,
+                cas.brief_revision,
+                self
+            ])),
+            None if self.decision_revision.is_some_and(|revision| revision > 0)
+                && self.option_id.is_some() != self.text.is_some() =>
+            {
+                Ok(json!(["answer_by_decision_revision", id, self]))
+            }
+            None => Err(invalid()),
+        }
+    }
+}
+
 pub struct MatterService {
     store: MatterStore,
     home: std::path::PathBuf,
@@ -864,83 +884,77 @@ impl MatterService {
         scope: &str,
         operation_id: &str,
         id: &str,
-        versions: MatterVersions,
+        versions: impl Into<Option<MatterVersions>>,
         answer: Answer,
     ) -> Result<MatterCommit> {
+        let versions = versions.into();
         let op = Operation {
             scope,
             id: operation_id,
             actor: Actor::User,
             memory_refs: &[],
         };
-        self.mutate(
-            &op,
-            &json!([
-                "answer",
+        self.mutate(&op, &answer.fingerprint(id, versions)?, |tx| {
+            let mut doc = tx.get(id)?;
+            let versions = versions.unwrap_or(MatterVersions {
+                revision: doc["revision"].as_u64().ok_or_else(invalid)?,
+                brief_revision: None,
+            });
+            MatterWrite::verify(&doc, versions)?;
+            require_active(&doc)?;
+            if !unresolved_decision(&doc)
+                || doc["needsYouDecision"]["requestId"] != answer.request_id
+                || answer.decision_revision.is_some_and(|revision| {
+                    doc["needsYouDecision"]["revision"].as_u64().unwrap_or(1) != revision
+                })
+            {
+                return Err(MatterError::Rejected("DECISION_CLOSED"));
+            }
+            let decision = &mut doc["needsYouDecision"];
+            if !decision["linkedCoordinationRequestId"].is_null() {
+                return Err(MatterError::Rejected("COORDINATION_RECEIPT_REQUIRED"));
+            }
+            let body = match (&answer.option_id, &answer.text) {
+                (Some(option), None) => decision["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|item| item["id"] == *option)
+                    .and_then(|item| item["label"].as_str())
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+                (None, Some(text)) => {
+                    validate_text(text, 2000)?;
+                    text.to_owned()
+                }
+                _ => return Err(invalid()),
+            };
+            let answer_id = uuid::Uuid::new_v4().to_string();
+            decision["settledAt"] = json!(now());
+            decision["answerOptionId"] = json!(answer.option_id);
+            decision["answerText"] = json!(answer.text);
+            decision["answerReceiptId"] = json!(answer_id);
+            let payload = decision.clone();
+            doc["lastDecisionReceipt"] = payload.clone();
+            doc["needsYou"] = Value::Bool(doc["otherHumanGate"] == true);
+            if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == answer.request_id {
+                set_state(&mut doc, Status::Pending, None)?;
+            }
+            let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
+            tx.enqueue(
                 id,
-                versions.revision,
-                versions.brief_revision,
-                answer
-            ]),
-            |tx| {
-                let mut doc = checked(tx, id, versions)?;
-                require_active(&doc)?;
-                if !unresolved_decision(&doc)
-                    || doc["needsYouDecision"]["requestId"] != answer.request_id
-                    || answer.decision_revision.is_some_and(|revision| {
-                        doc["needsYouDecision"]["revision"].as_u64().unwrap_or(1) != revision
-                    })
-                {
-                    return Err(MatterError::Rejected("DECISION_CLOSED"));
-                }
-                let decision = &mut doc["needsYouDecision"];
-                if !decision["linkedCoordinationRequestId"].is_null() {
-                    return Err(MatterError::Rejected("COORDINATION_RECEIPT_REQUIRED"));
-                }
-                let body = match (&answer.option_id, &answer.text) {
-                    (Some(option), None) => decision["options"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|item| item["id"] == *option)
-                        .and_then(|item| item["label"].as_str())
-                        .ok_or_else(invalid)?
-                        .to_owned(),
-                    (None, Some(text)) => {
-                        validate_text(text, 2000)?;
-                        text.to_owned()
-                    }
-                    _ => return Err(invalid()),
-                };
-                let answer_id = uuid::Uuid::new_v4().to_string();
-                decision["settledAt"] = json!(now());
-                decision["answerOptionId"] = json!(answer.option_id);
-                decision["answerText"] = json!(answer.text);
-                decision["answerReceiptId"] = json!(answer_id);
-                let payload = decision.clone();
-                doc["lastDecisionReceipt"] = payload.clone();
-                doc["needsYou"] = Value::Bool(doc["otherHumanGate"] == true);
-                if doc["status"] == "waiting"
-                    && doc["waiting"]["source"]["ref"] == answer.request_id
-                {
-                    set_state(&mut doc, Status::Pending, None)?;
-                }
-                let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
-                tx.enqueue(
-                    id,
-                    &activity.activity_id,
-                    "wake_matter_thread",
-                    &json!({
-                        "requestId":answer.request_id, "receiptId":answer_id, "summary":body,
-                    }),
-                )?;
-                bump(&mut doc, true);
-                tx.replace(id, versions, &doc)?;
-                let mut result = receipt(&doc, &activity);
-                result["answerReceiptId"] = json!(answer_id);
-                Ok(result)
-            },
-        )
+                &activity.activity_id,
+                "wake_matter_thread",
+                &json!({
+                    "requestId":answer.request_id, "receiptId":answer_id, "summary":body,
+                }),
+            )?;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            let mut result = receipt(&doc, &activity);
+            result["answerReceiptId"] = json!(answer_id);
+            Ok(result)
+        })
     }
 
     pub fn reopen(
