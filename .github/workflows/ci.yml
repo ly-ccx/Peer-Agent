@@ -3,12 +3,20 @@ name: CI
 on:
   workflow_call:
     inputs:
+      nightly_properties:
+        description: Run daily-seeded Rust and desktop properties on the checked-out development SHA
+        type: boolean
+        default: false
       enforce_catalog_performance:
         description: Fail L2 when the Bot catalog misses its latency budgets
         type: boolean
         default: false
   workflow_dispatch:
     inputs:
+      nightly_properties:
+        description: Run daily-seeded properties on the selected ref
+        type: boolean
+        default: false
       mode:
         description: Validation level
         type: choice
@@ -97,6 +105,7 @@ jobs:
     uses: ./.github/workflows/ci-platform.yml
     with:
       os: ubuntu-latest
+      nightly_properties: ${{ inputs.nightly_properties == true }}
       sha: ${{ needs.changes.outputs.sha }}
       ts: ${{ needs.changes.outputs.ts == 'true' || needs.changes.outputs.desktop == 'true' }}
       rust: ${{ needs.changes.outputs.rust == 'true' }}
@@ -170,6 +179,25 @@ jobs:
           node scripts/native-cli/model-config-store.mjs --locks-only
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p peer-store --lib lock::tests -- --nocapture
+
+      - name: Run Rust L0 properties on MSVC
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: '4'
+          PROPTEST_RNG_SEED: '5147'
+          PROPTEST_CASES: '64'
+        run: |
+          python .github/workflows/run-properties.py fixed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: msvc-proptest-regressions
+          path: |
+            crates/**/*.proptest-regressions
+            crates/**/proptest-regressions/**
+          if-no-files-found: ignore
 
       - name: Check native shell command contracts
         run: cargo test --locked -p peer-cli --test completions

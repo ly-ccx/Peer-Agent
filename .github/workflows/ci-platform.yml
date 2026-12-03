@@ -3,6 +3,9 @@ name: Platform CI
 on:
   workflow_call:
     inputs:
+      nightly_properties:
+        type: boolean
+        default: false
       os:
         type: string
         required: true
@@ -90,6 +93,69 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  nightly-rust-properties:
+    if: inputs.nightly_properties
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [logic, storage]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-ubuntu-latest-native-verify
+      - name: Install Linux build dependencies
+        run: bash scripts/ci-install-linux-deps.sh
+      - name: Run daily Rust properties
+        shell: bash
+        env:
+          PROPERTY_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/run-properties.py "$PROPERTY_TIER" 2>&1 | tee "$RUNNER_TEMP/property.log"
+      - name: Check group handoffs, RPC framing and grant deadlines through their hosts
+        if: matrix.tier == 'logic'
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '4'
+          PEER_AGENT_HOME: ${{ runner.temp }}/property-cross-layer
+        run: |
+          set -euo pipefail
+          cargo test --locked -p peer-core-rpc --test project_bot_live -- --test-threads=1 \
+            phase1b_daemon_group_capacity_default_coordinator_and_hop_ceiling \
+            phase1b_daemon_group_loop_guard_and_queued_cancel \
+            phase1b_daemon_group_committed_page_progress_allows_next_handoff | tee "$RUNNER_TEMP/groups.log"
+          grep -F '3 passed; 0 failed' "$RUNNER_TEMP/groups.log"
+          cargo test --locked -p peer-core-rpc --lib -- --test-threads=1 \
+            oversized_frame_and_invalid_json_handled_safely \
+            serve_connection_exits_when_writer_fails_while_reader_open \
+            multi_megabyte_request_accepted_and_limit_error_preserves_caller_id | tee "$RUNNER_TEMP/rpc.log"
+          grep -F '3 passed; 0 failed' "$RUNNER_TEMP/rpc.log"
+          cargo test --locked -p peer-runtime --features test-fixtures --test host_stop -- --test-threads=1 \
+            pending_permission_has_a_five_minute_deadline_and_late_approval_cannot_grant \
+            pending_wall_expiry_does_not_expire_an_already_issued_once_grant | tee "$RUNNER_TEMP/grants.log"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/grants.log"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: proptest-regressions-${{ matrix.tier }}
+          path: |
+            crates/**/*.proptest-regressions
+            crates/**/proptest-regressions/**
+            ${{ runner.temp }}/property.log
+            ${{ runner.temp }}/groups.log
+            ${{ runner.temp }}/rpc.log
+            ${{ runner.temp }}/grants.log
+          if-no-files-found: warn
+
   native-verify:
     if: inputs.rust || inputs.l2
     runs-on: ${{ inputs.os }}
@@ -117,6 +183,17 @@ jobs:
         run: bash scripts/ci-install-linux-deps.sh
       - name: Build JavaScript reference packages
         run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+      - name: Run Rust L0 properties
+        run: python3 .github/workflows/run-properties.py fixed
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: proptest-regressions-${{ inputs.os }}
+          path: |
+            crates/**/*.proptest-regressions
+            crates/**/proptest-regressions/**
+            ${{ runner.temp }}/property-*.log
+          if-no-files-found: ignore
       - name: Native CLI scoped validation
         run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
       - name: Run ADR 140 G08 against the RC.46 release
@@ -149,6 +226,23 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.17
+      - name: Run fixed-seed Desktop properties
+        env:
+          FC_SEED: '5147'
+          FC_RUNS: '64'
+        run: pnpm --filter @peer-agent/desktop test:property
+      - name: Run daily Desktop properties
+        if: inputs.nightly_properties
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/run-properties.py desktop 2>&1 | tee "$RUNNER_TEMP/desktop-property.log"
+      - uses: actions/upload-artifact@v7
+        if: failure() && inputs.nightly_properties
+        with:
+          name: desktop-fast-check-replay
+          path: ${{ runner.temp }}/desktop-property.log
+          if-no-files-found: ignore
       - name: Test
         timeout-minutes: 15
         shell: bash
