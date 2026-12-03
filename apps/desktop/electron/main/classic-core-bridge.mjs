@@ -212,11 +212,11 @@ export function createClassicCoreBridge({
 
   let globalPreferencesRevision;
   let globalPreferencesRead = 0;
-  async function refreshGlobalBotPreferences() {
+  async function refreshGlobalBotPreferences({ force = false } = {}) {
     const request = ++globalPreferencesRead;
     if (!isAvailable()) return;
     const result = await projectBotGlobalPreferencesGet();
-    if (request !== globalPreferencesRead || !result?.ok || result.revision === globalPreferencesRevision) return;
+    if (request !== globalPreferencesRead || !result?.ok || !force && result.revision === globalPreferencesRevision) return;
     globalPreferencesRevision = result.revision;
     const { visible, pinned, revision } = result;
     broadcast?.('project-agent:global-preferences-changed', { visible, pinned, revision });
@@ -1393,6 +1393,7 @@ export function createClassicCoreBridge({
           clearBotHostCaches();
         }
         onProjectBotHostStateChanged?.({ active: projectBotHostActive, reason: 'configure' });
+        if (res?.enabled) void refreshGlobalBotPreferences({ force: true }).catch(() => {});
         return res;
       } catch (err) {
         if (mySeq === botHostConfigureSeq) {
@@ -1423,7 +1424,10 @@ export function createClassicCoreBridge({
   }
 
   async function projectBotGlobalPreferencesUpdate(params) {
-    return requireClient().request('project.bot.globalPreferences.update', params);
+    globalPreferencesRead++;
+    const result = await requireClient().request('project.bot.globalPreferences.update', params);
+    if (result?.ok) void refreshGlobalBotPreferences().catch(() => {});
+    return result;
   }
 
   async function projectBotCreate(params = {}) {

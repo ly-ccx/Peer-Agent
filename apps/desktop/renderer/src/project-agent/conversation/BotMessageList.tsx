@@ -64,6 +64,7 @@ export function BotMessageList({
   onReload = () => {},
   focusTaskRequest = null,
   trailing = null,
+  emptyContent,
 }: {
   readonly workspaceId: string;
   readonly readingIdentity?: string;
@@ -99,6 +100,7 @@ export function BotMessageList({
   readonly onOpenDetails?: (replyId: string) => void;
   readonly focusTaskRequest?: TaskConversationRequest | null;
   /** Sits with the latest line. Kept inside the thread so the unused scroll area cannot open a gap above it. */
+  readonly emptyContent?: ReactNode;
   readonly trailing?: ReactNode;
 }) {
   const activeReplyActivity = rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null));
@@ -181,6 +183,7 @@ export function BotMessageList({
         </button>
       ) : null}
       <div className="bot-thread-origin" ref={scroll.originRef} />
+      {rows.length === 0 ? emptyContent : null}
       {rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood} />

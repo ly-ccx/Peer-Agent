@@ -70,7 +70,7 @@ function familiarizeMessage(offer: FamiliarizeOffer, createdAt: string): BotChat
   };
 }
 
-export function useBotConversation(workspaceId: string, viewing = true) {
+export function useBotConversation(workspaceId: string, viewing = true, global = false) {
   const slot = useBotSwitchSlot(workspaceId);
   const generation = slot?.generation();
   const viewingRef = useRef(viewing);
@@ -364,9 +364,9 @@ export function useBotConversation(workspaceId: string, viewing = true) {
 
   useEffect(() => { if (!isActivityRunning(activity)) setStopping(false); }, [activity]);
 
-  const offered = useMemo(() => familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
+  const offered = useMemo(() => !global && familiarizeOffer && pending.length === 0 && !decorated.some(message => ['user_input', 'agent_reply'].includes(message.kind))
     ? [...decorated, familiarizeMessage(familiarizeOffer, decorated[decorated.length - 1]?.createdAt || '')]
-    : decorated, [familiarizeOffer, decorated, pending.length]);
+    : decorated, [global, familiarizeOffer, decorated, pending.length]);
   const shown = useMemo(() => hideAcknowledgedQuestions(applyOptimistic(offered, pending)), [offered, pending]);
   const historyRows = useMemo(() => {
     const projected = projectConversationRows(shown, projectionRef.current);

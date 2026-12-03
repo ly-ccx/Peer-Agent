@@ -1551,3 +1551,87 @@
 .bot-resource-feedback-card blockquote { margin: var(--space-1) 0 0; padding: 0; border: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: calc(var(--ui-control-height) * 2); overflow: auto; font-size: var(--ui-font-caption); }
 
 .resource-feedback-source { color: inherit; text-align: start; background: transparent; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 0.15em; }
+
+.bot-global-connect {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(440px, var(--bot-column-width));
+  max-width: 100%;
+  margin: 12px auto 0;
+  padding: 20px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-panel);
+  background: var(--paper-raised);
+}
+
+.bot-thread:has(> .bot-global-connect) > .bot-thread-empty {
+  display: none;
+}
+
+.bot-global-connect h2 {
+  margin: 0;
+  color: var(--graphite-base);
+  font-size: var(--ui-font-heading-sm);
+  font-weight: 600;
+  line-height: 22px;
+}
+
+.bot-global-connect p {
+  margin: 0;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-body);
+  line-height: 1.5;
+}
+
+.bot-global-connect .bot-global-connect-cta {
+  align-self: flex-start;
+  min-height: 36px;
+  padding-inline: 14px;
+  border-radius: var(--ui-radius-control);
+  background: var(--chrome-keycap-bg);
+  color: var(--chrome-keycap-fg);
+}
+
+.bot-global-connect > .bot-global-connect-cta {
+  margin-top: 8px;
+}
+
+.bot-global-connect-form,
+.bot-global-connect-form fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.bot-global-connect-form fieldset label {
+  display: grid;
+  gap: 4px;
+}
+
+.bot-global-connect-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bot-global-connect .bot-global-connect-error {
+  color: var(--state-danger);
+}
+
+@container (max-width: 420px) {
+  .bot-global-connect {
+    padding: 16px;
+  }
+}
+
+.bot-model-wait {
+  min-width: 0;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+}

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { isGlobalBotProfile } from '@peer-agent/protocol';
 import { createI18n } from '@peer-agent/i18n';
 
 const exports: Record<string, any> = {};
@@ -12,6 +13,7 @@ const jsx = {
 };
 const modules: Record<string, unknown> = {
   'react/jsx-runtime': jsx,
+  '@peer-agent/protocol': { isGlobalBotProfile },
   '../BotAvatar': { BotAvatar: 'bot-avatar' },
   '../../ui/icons': { PeerIcon: 'peer-icon' },
   '../state/drawerState': {},
@@ -118,4 +120,11 @@ test('inline rebind feedback renders alert on error and status on success', () =
   const okFeedback = find(okTree, (n) => String(n.props?.className || '').includes('bot-overview-folder-feedback'));
   assert.equal(okFeedback.props.role, 'status');
   assert.equal(textContent(okFeedback), '已绑定到新文件夹');
+});
+
+
+test('the global Bot overview keeps its identity and omits the folder controls', () => {
+  const tree = render({ profile: { kind: 'global', workspaceId: 'global-id', displayName: 'Peer' } });
+  assert.ok(find(tree, node => node.props?.className === 'bot-overview-identity'));
+  assert.equal(find(tree, node => node.props?.className === 'bot-overview-folder'), undefined);
 });

@@ -1,3 +1,4 @@
+import { GlobalConciergeTurn } from './GlobalConciergeTurn';
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { referencesForReplyParagraph } from '../state/botResourceReference';
 import { useRef } from 'react';
@@ -72,6 +73,8 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     {!running ? reply.messages.filter(entry => entry.directSteps?.length).map(entry =>
       <DirectProcess key={entry.id} identity={JSON.stringify([workspaceId, entry.turnId, entry.id])}
         steps={entry.directSteps ?? []} i18n={i18n} beforeToggle={beforeProcessToggle} />) : null}
+    <GlobalConciergeTurn reply={reply} workspaceId={workspaceId} i18n={i18n}
+      beforeToggle={beforeProcessToggle} />
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
     <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
     <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />

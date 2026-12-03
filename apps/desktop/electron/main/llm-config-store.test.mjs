@@ -1867,3 +1867,15 @@ test('provider and model writes preserve the Core budget and explicit manual pri
   assert.equal(row.cacheReadPrice, 3);
   assert.equal(row.modelLabel, 'Manual label');
 }));
+
+test('connection diagnostics redact an echoed credential before truncating the response', () => withStore(async ({ configFile }) => {
+  const apiKey = 'fixture-credential-only-with-an-uncommon-format';
+  const store = createLlmConfigStore({ configFile,
+    providerFetch: async () => new Response(' '.repeat(185) + apiKey, { status: 401 }),
+  });
+  const provider = store.addProvider({ provider: 'openai', model: 'fixture', apiKey });
+  const result = await store.testConnection(provider.id);
+  assert.equal(result.success, false);
+  assert.equal(result.error.includes(apiKey.slice(0, 15)), false);
+  assert.equal(readFileSync(configFile, 'utf8').includes(apiKey.slice(0, 15)), false);
+}));

@@ -1,3 +1,4 @@
+import { globalConciergeSteps, globalCreationCards } from './global-concierge-presentation.mjs';
 import { createAttentionExpiry } from './attention-expiry.mjs';
 import { createBotAccessPolicyService } from './bot-access-policy-service.mjs';
 /**
@@ -806,7 +807,9 @@ export function createProjectAgentApplicationService({
         ? (classicCoreBridge.needsProjectBotRecoveryAttention?.(payload.workspaceId) === true
           || recoveryControl?.needsAttention?.(payload.workspaceId) === true)
         : (recoveryControl?.needsAttention?.(payload.workspaceId) === true);
-      page = { ...page, recoveryAttention,
+      const conciergeSteps = page.ok && payload.processFor && profileStore?.read?.(payload.workspaceId)?.kind === 'global'
+        ? globalConciergeSteps(page.messages, payload.processFor) : undefined;
+      page = { ...page, recoveryAttention, ...(conciergeSteps ? { conciergeSteps } : {}),
         ...(payload.view === 'interactions' && !payload.before && !classicCoreBridge?.isAvailable?.()
           ? { pendingInputsErrorCode: 'INPUT_QUEUE_UNAVAILABLE' } : {}),
       };
@@ -1179,7 +1182,12 @@ export function createProjectAgentApplicationService({
   function listApprovals(payload = {}) {
     if (!open()) return disabled();
     if (classicCoreBridge?.isAvailable?.()) {
-      return classicCoreBridge.projectBotListApprovals(payload || {});
+      const read = classicCoreBridge.projectBotListApprovals(payload);
+      if (payload.directTurn !== true) return read;
+      const profile = profileStore?.read?.(payload.workspaceId);
+      if (profile?.kind !== 'global' || profile.agentConversationId !== payload.conversationId) return read;
+      return read.then(result => result?.ok ? { ...result, directCards: globalCreationCards(result.directCards,
+        approvals?.list?.({ workspaceId: payload.workspaceId }) ?? [], payload.workspaceId, payload.conversationId) } : result);
     }
     if (payload.directTurn === true) return { ok: false, code: 'HOST_OFFLINE' };
     return { ok: true, approvals: approvals.list(payload).filter(row => !isDirectTurnApproval(row)) };

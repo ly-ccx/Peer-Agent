@@ -1,3 +1,4 @@
+import { GlobalBotPreferenceRows } from '../../project-agent/GlobalBotPreferenceRows';
 import { InputPredictionPanel } from './settings/InputPredictionPanel';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
 import { useSettingsAction } from '../../ui/forms/useSettingsAction';
@@ -182,6 +183,7 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
           </div>
       </SettingsGroup>
       <SettingsGroup title={i18n.t('settings.bots.title')} description={i18n.t('settings.bots.description')} className="general-section">
+          <GlobalBotPreferenceRows i18n={i18n} />
           <div className="general-setting-row">
             <div className="general-setting-copy">
               <h3>{i18n.t('settings.bots.proactivity')}</h3>

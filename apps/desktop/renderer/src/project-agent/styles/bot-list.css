@@ -394,9 +394,32 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-height: 0;
+}
+
+.bot-list-scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   gap: 2px;
   min-height: 0;
   overflow-y: auto;
+}
+
+.bot-list-pinned {
+  flex: none;
+}
+
+.bot-list-pinned-divider {
+  height: 1px;
+  margin: 8px 0;
+  background: var(--chrome-hairline);
+}
+
+.bot-column .bot-list-project-entry {
+  align-self: flex-start;
+  margin: 4px 8px;
+  color: var(--graphite-soft);
 }
 
 .bot-list-empty {
@@ -540,6 +563,19 @@
 [data-theme="dark"] .bot-row.is-open {
   /* Keep the selected row legible even over bright desktop vibrancy. */
   background: color-mix(in srgb, var(--chrome-glass-row-active) 12%, var(--paper-active));
+}
+
+.bot-row.bot-row-global {
+  min-height: 56px;
+  padding: 9px 8px;
+}
+
+.bot-row-global .bot-row-preview {
+  font-weight: 400;
+}
+
+.bot-row-globe {
+  color: var(--graphite-soft);
 }
 
 .bot-row-copy {

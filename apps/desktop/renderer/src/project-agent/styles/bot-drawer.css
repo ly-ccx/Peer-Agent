@@ -1480,3 +1480,22 @@ html[data-vibrancy='true'] .bot-drawer-dock.is-open {
 .bot-task-row-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: 0 11px var(--space-3); }
 .bot-task-row-actions > .bot-task-list-conversation { display: inline-flex; align-items: center; gap: 6px; font-size: var(--ui-font-control); }
 .bot-task-row-actions > .bot-task-resume { margin-right: 0; }
+
+.global-bot-preferences .bot-settings-row,
+.global-bot-preferences .general-setting-row {
+  min-height: 38px;
+  gap: 12px;
+}
+
+.global-bot-preferences .bot-settings-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 4px 15px;
+}
+
+.global-bot-preferences .bot-settings-row + .bot-settings-row {
+  border-top: 1px solid var(--chrome-hairline);
+}
+
+.bot-settings-preference-copy {
+  min-width: 0;
+}

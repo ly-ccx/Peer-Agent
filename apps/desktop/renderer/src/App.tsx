@@ -1019,7 +1019,9 @@ function MainApp() {
                   automationRunTarget={automationRunTarget}
                   onOpenSettings={() => openSettings('general')}
                   onOpenProviders={() => openSettings('providers')}
-                  hasModel={providers.some((provider) => provider.apiKeyConfigured)}
+                  hasModel={providers.some(provider => provider.enabled !== false && provider.apiKeyConfigured
+                    && !['draft', 'needs_attention', 'unavailable', 'disabled'].includes(provider.connectionState ?? ''))}
+                  onModelConnected={refreshProviders}
                   onOpenAutomations={() => {
                     setCollectionDrawer(null);
                     setActivePage('automations');

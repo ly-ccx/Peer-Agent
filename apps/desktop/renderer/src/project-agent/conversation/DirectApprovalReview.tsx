@@ -1,3 +1,5 @@
+import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
+import { BotAvatar } from '../BotAvatar';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useId, useState } from 'react';
 import { PeerIcon } from '../../ui/icons';
@@ -71,5 +73,55 @@ export function DirectApprovalReview({ capability, raw, i18n }: {
       {i18n.t(open ? 'projectAgent.direct.hideRaw' : 'projectAgent.direct.showRaw')}
     </button>
     <pre id={id} className="bot-card-approval-review" hidden={!open} tabIndex={0}>{open ? raw : null}</pre>
+  </>;
+}
+
+export function projectCreationReview(raw: string | undefined) {
+  if (!raw) return null;
+  try {
+    const scope = JSON.parse(raw)?.approvalScope;
+    if (scope?.kind !== 'project_bot_creation' || !['bind', 'managed'].includes(scope.mode)
+      || typeof scope.path !== 'string' || !scope.path || typeof scope.displayName !== 'string'
+      || !scope.displayName || scope.localAccessLevel !== 'ask_before_local') return null;
+    const avatar = scope.avatar;
+    if (avatar?.kind !== 'generated' || typeof avatar.shape !== 'string' || typeof avatar.color !== 'string') return null;
+    return { mode: scope.mode as 'bind' | 'managed', path: scope.path as string, displayName: scope.displayName as string,
+      avatar: avatar as BotAvatarModel };
+  } catch {
+    return null;
+  }
+}
+
+export function ProjectCreationReview({ review, status, workspaceId, i18n }: {
+  readonly review: ReturnType<typeof projectCreationReview>;
+  readonly workspaceId: string;
+  readonly status: 'awaiting' | 'submitting' | 'creating' | 'approved' | 'denied' | 'cancelled' | 'expired';
+  readonly i18n: I18nRuntime;
+}) {
+  const pathLabel = useId();
+  return <>
+    <div className="bot-direct-approval-heading" data-status={status}>
+      <div className="bot-direct-approval-title">
+        <span className="bot-direct-approval-dot" aria-hidden="true" />
+        <strong>{i18n.t(review?.mode === 'managed' ? 'globalBot.create.managed' : 'globalBot.create.bind')}</strong>
+      </div>
+      <span className="bot-direct-creation-status" role="status">
+        {i18n.t(status === 'awaiting' ? 'projectAgent.direct.awaitingApproval' : `globalBot.create.${status}`)}
+      </span>
+    </div>
+    {review ? <>
+      <div className="bot-direct-creation-path">
+        <span id={pathLabel}>{i18n.t('globalBot.create.path')}</span>
+        <code tabIndex={0} role="region" aria-labelledby={pathLabel}>{review.path}</code>
+      </div>
+      <div className="bot-direct-creation-preview">
+        <BotAvatar avatar={review.avatar} label={review.displayName} workspaceId={workspaceId} />
+        <div>
+          <strong>{review.displayName}</strong>
+          <p>{i18n.t('globalBot.create.access')}</p>
+        </div>
+      </div>
+      <p className="bot-direct-creation-scope">{i18n.t('globalBot.create.scope')}</p>
+    </> : <p>{i18n.t('globalBot.create.previewUnavailable')}</p>}
   </>;
 }

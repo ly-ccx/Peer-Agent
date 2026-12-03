@@ -70,18 +70,15 @@ function memoryLabel(i18n: I18nRuntime, value: string, options: readonly { value
 
 export function MemoryTab(props: MemoryTabProps) { return <MemoryScope key={props.workspaceId} {...props} />; }
 interface MemoryTabProps {
-  readonly workspaceId: string; readonly i18n: I18nRuntime; readonly onItems?: (items: readonly DrawerMemoryItem[]) => void;
+  readonly workspaceId: string; readonly global?: boolean; readonly i18n: I18nRuntime; readonly onItems?: (items: readonly DrawerMemoryItem[]) => void;
 }
 
 function MemoryScope({
   workspaceId,
+  global = false,
   i18n,
   onItems,
-}: {
-  readonly workspaceId: string;
-  readonly i18n: I18nRuntime;
-  readonly onItems?: (items: readonly DrawerMemoryItem[]) => void;
-}) {
+}: MemoryTabProps) {
   const resource = useResourceRead(workspaceId, async () => {
     const result = await clientApi.projectMemoryList({ workspaceId });
     if (!result.ok || !result.items || !result.policy) throw Error(result.code || 'READ_FAILED');
@@ -165,9 +162,15 @@ function MemoryScope({
   return (
     <div ref={memoryRoot} tabIndex={-1} className="bot-drawer-tab bot-memory-tab">
       <ResourceFeedback i18n={i18n} loading={resource.loading && !resource.loaded} error={resource.error} onReload={reload} />
+      {global ? <section className="bot-memory-section">
+        <h2>{i18n.t('globalBot.memory.title')}</h2>
+        <p className="bot-drawer-note">{i18n.t('globalBot.memory.scope')}</p>
+        {policy?.globalEnabled === false ? <p role="status">{i18n.t('globalBot.memory.globalDisabled')}</p>
+          : policy?.projectEnabled === false ? <p role="status">{i18n.t('globalBot.memory.botDisabled')}</p> : null}
+      </section> : null}
       {canUse ? <section className="bot-memory-section">
         <h2>{i18n.t('projectAgent.drawer.memory.saved')}</h2>
-        <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p>
+        {!global ? <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p> : null}
         {resource.loaded && !resource.error && items.length === 0 ? (
           <div className="bot-memory-empty" role="status">
             <svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
@@ -180,7 +183,7 @@ function MemoryScope({
         ) : resource.loaded ? (
           <>
             <div className="bot-memory-filters">
-              <div className="bot-memory-filter">
+              {!global ? <div className="bot-memory-filter">
                 <span>{i18n.t('projectAgent.drawer.memory.filter.kind')}</span>
                 <Dropdown
                   value={kind}
@@ -189,7 +192,7 @@ function MemoryScope({
                   options={KINDS.map((item) => ({ value: item.value, label: i18n.t(item.key) }))}
                   onChange={setKind}
                 />
-              </div>
+              </div> : null}
               <div className="bot-memory-filter">
                 <span>{i18n.t('projectAgent.drawer.memory.filter.trust')}</span>
                 <Dropdown
@@ -323,14 +326,18 @@ function MemoryScope({
           {policy && !resource.error ? <>
             <div className="bot-memory-settings-card" aria-busy={policyBusy}>
               {POLICY_CONTROLS.map(control => {
-                const label = i18n.t(`projectAgent.drawer.memory.${control.label}`);
+                const botSwitch = global && control.key === 'projectEnabled';
+                const label = i18n.t(botSwitch ? 'globalBot.memory.botSwitch' : `projectAgent.drawer.memory.${control.label}`);
+
                 const flag = policy[control.raw];
+                const state = effectiveLabel(policy, control);
                 const descriptionId = `memory-policy-${control.key}`;
                 return <div className="bot-memory-setting-row" key={control.key}>
                   <div>
                     <span>{label}</span>
                     <p className="bot-drawer-note" id={descriptionId}>
-                      {i18n.t(`projectAgent.drawer.memory.${flag == null ? 'unknown' : effectiveLabel(policy, control)}`)}
+                      {i18n.t(flag == null ? 'projectAgent.drawer.memory.unknown' : global && state === 'coveredProject'
+                        ? 'globalBot.memory.botDisabled' : `projectAgent.drawer.memory.${state}`)}
                     </p>
                   </div>
                   {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy}

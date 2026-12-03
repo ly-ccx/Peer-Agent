@@ -36,9 +36,10 @@ interface BoardActions {
 }
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
-export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, onOpenMatter,
+export function BotWorkPanel({ workspaceId, gitEnabled = true, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, onOpenMatter,
   onOpenAutomations, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
   readonly workspaceId: string;
+  readonly gitEnabled?: boolean;
   readonly workIndex: BotWorkIndex;
   readonly rows: readonly ConversationDisplayRow[];
   readonly messages: readonly BotChatMessage[];
@@ -152,7 +153,7 @@ export function BotWorkPanel({ workspaceId, workIndex, rows, messages, recoverin
   const references = activity?.resourceReferences;
   const workRevision = JSON.stringify([recovering, Boolean(activity), [...workIndex.byId.values()]
     .map(session => [session.sessionId, session.status]).sort(([a], [b]) => a!.localeCompare(b!))]);
-  const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open, workRevision, switchSlot);
+  const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open && gitEnabled, workRevision, switchSlot);
   const materials = useMemo(() => workPanelMaterialSections(workPanelMaterials(workspaceId, workIndex, data.items, messages,
     { resourceReferences: references })), [workspaceId, workIndex, data.items, messages, references]);
   const cards = useMemo(() => workPanelCards(messages), [messages]);

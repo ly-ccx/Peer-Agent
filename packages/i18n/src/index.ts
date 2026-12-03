@@ -1,3 +1,4 @@
+import { globalBotZh, globalBotEn, type GlobalBotTranslationKey } from './global-bot.ts';
 import { recoveryZh, recoveryEn, type RecoveryTranslationKey } from './recovery.ts';
 import { resourcesZh, resourcesEn, type ResourcesTranslationKey } from './resources.ts';
 import { formsZh, formsEn, type FormsTranslationKey } from './forms.ts';
@@ -12,6 +13,7 @@ export const DEFAULT_LOCALE: LocaleCode = 'zh-CN';
 export const AVAILABLE_LOCALES = ['zh-CN', 'en-US'] as const satisfies readonly LocaleCode[];
 
 export type TranslationKey =
+  | GlobalBotTranslationKey
   | WorkPanelTranslationKey
   | RecoveryTranslationKey
   | RemoteAccessTranslationKey
@@ -1703,6 +1705,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     ...remoteAccessZh,
     ...resourcesZh,
     ...workPanelZh,
+    ...globalBotZh,
     ...formsZh,
     ...recoveryZh,
     'app.newTask': '新任务',
@@ -3371,6 +3374,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     ...remoteAccessEn,
     ...resourcesEn,
     ...workPanelEn,
+    ...globalBotEn,
     ...formsEn,
     ...recoveryEn,
     'app.newTask': 'New task',
