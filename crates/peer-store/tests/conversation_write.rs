@@ -138,6 +138,12 @@ fn body_before_index_failure_preserves_and_reconciles_without_duplicate() {
     );
     let body = r.path().join(format!("conversations/{id}.jsonl"));
     let preserved = fs::read(&body).unwrap();
+    // This fault returns normally and releases both locks, unlike process exit.
+    // A read that can acquire them still cannot admit the unindexed row.
+    assert_eq!(
+        s.fold_committed(&id, || (), |_, _, _| Ok(())).unwrap_err(),
+        StoreError::CommitUncertain
+    );
     assert_eq!(snapshot(&s, &id).history.messages.len(), 1);
     assert_eq!(
         s.commit_message(&old, &row, AT, None).unwrap_err(),
@@ -662,4 +668,103 @@ fn unrelated_index_swaps_during_open_scan_and_recheck_preserve_both_histories() 
             .len(),
         19
     );
+}
+
+#[test]
+fn verified_prefix_reopens_same_size_interior_edits_and_external_replacements() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let id = create(&store);
+    let path = root
+        .path()
+        .join("conversations")
+        .join(format!("{id}.jsonl"));
+    let append = |id_value: &str, text: &str| {
+        store.append_message_idempotent(
+            &id,
+            &json!({"id":id_value,"role":"assistant","content":text}),
+            AT,
+            None,
+        )
+    };
+    append("first", "one").unwrap();
+    append("large", &"p".repeat(5000)).unwrap();
+    let bytes = fs::read_to_string(&path).unwrap();
+    fs::write(&path, bytes.replace("first", "other")).unwrap();
+    assert_eq!(
+        append("other", "BAD").unwrap_err(),
+        StoreError::VersionChanged
+    );
+    let committed = append("first", "two").unwrap();
+    assert_eq!(committed.snapshot.history.messages.len(), 3);
+    assert_eq!(committed.snapshot.history.messages[0]["id"], "other");
+    let replacement = path.with_extension("replacement");
+    fs::write(
+        &replacement,
+        fs::read_to_string(&path).unwrap().replace("other", "third"),
+    )
+    .unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(append("third", "one").unwrap().already_committed);
+    assert_eq!(
+        append("third", "new").unwrap_err(),
+        StoreError::VersionChanged
+    );
+    assert_eq!(
+        append("next", "ok")
+            .unwrap()
+            .snapshot
+            .history
+            .messages
+            .len(),
+        4
+    );
+}
+
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn shadow_execution_read_preserves_crashed_body_before_index() {
+    const FIXTURE: &str = "PEER_TEST_CRASHED_CONVERSATION_FIXTURE";
+    let row = json!({"id":"after-sync","role":"assistant","content":"survives crash"});
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let root = std::path::Path::new(&root);
+        let id = fs::read_to_string(root.join("crash-target")).unwrap();
+        let store = ConversationStore::new(root);
+        let prior = snapshot(&store, &id);
+        store
+            .commit_message_fixture(&prior, &row, AT, true)
+            .unwrap();
+        panic!("writer returned past its crash point");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(root.path());
+    let id = create(&store);
+    fs::write(root.path().join("crash-target"), &id).unwrap();
+    let records = root.path().join("conversations");
+    let index_before = fs::read(records.join("index.jsonl")).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "shadow_execution_read_preserves_crashed_body_before_index",
+            "--test-threads=1",
+        ])
+        .env(FIXTURE, root.path())
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(77));
+    let body_path = records.join(format!("{id}.jsonl"));
+    let body_before_read = fs::read(&body_path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body_before_read).unwrap()["id"],
+        "after-sync"
+    );
+    assert_eq!(
+        store
+            .fold_committed(&id, || (), |_, _, _| Ok(()))
+            .unwrap_err(),
+        StoreError::CommitUncertain
+    );
+    assert_eq!(fs::read(records.join("index.jsonl")).unwrap(), index_before);
+    assert_eq!(fs::read(&body_path).unwrap(), body_before_read);
 }

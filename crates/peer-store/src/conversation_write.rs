@@ -9,10 +9,73 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, VecDeque},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROWS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+const PREFIX_SLOTS: usize = 8;
+const PREFIX_ROWS: usize = 8192; // Each canonical ID is limited to 200 bytes.
+const PREFIX_RECEIPT_BYTES: usize = 256 * 1024;
+const PREFIX_PREVIEW_BYTES: usize = 16 * 1024;
+
+struct AppendPrefix {
+    source: String,
+    body: files::FileIdentity,
+    index_version: Option<files::FileIdentity>,
+    tail: [u8; 32],
+    offsets: HashMap<Box<str>, u64>,
+    preview: Option<Value>,
+    recent: RecentRows,
+    receipt_rows: usize,
+}
+
+type PrefixCache = Mutex<VecDeque<(PathBuf, AppendPrefix)>>;
+fn prefixes() -> &'static PrefixCache {
+    static CACHE: OnceLock<PrefixCache> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn tail_stamp(path: &Path, appended: &[u8]) -> Option<(files::FileIdentity, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let (mut file, version) = files::open(path, u64::MAX).ok()??;
+    // On coarse/non-Unix clocks an equal-size interior overwrite can be
+    // indistinguishable from the old generation. Keep the streaming oracle.
+    if !cfg!(unix) || version.ino == 0 || version.changed_ns % 1_000_000_000 == 0 {
+        return None;
+    }
+    let len = version.size.min(4096) as usize;
+    let mut bytes = [0; 4096];
+    file.seek(SeekFrom::Start(version.size - len as u64)).ok()?;
+    file.read_exact(&mut bytes[..len]).ok()?;
+    let suffix = &appended[appended.len().saturating_sub(len)..];
+    (bytes[..len].ends_with(suffix) && files::identity(path).ok()?.as_ref() == Some(&version))
+        .then(|| (version, Sha256::digest(&bytes[..len]).into()))
+}
+
+fn take_prefix(records: &ConversationRecords<'_>) -> Option<AppendPrefix> {
+    let mut cache = prefixes().lock().unwrap_or_else(|e| e.into_inner());
+    let i = cache.iter().position(|(p, _)| p == &records.body)?;
+    cache.remove(i).map(|(_, prefix)| prefix)
+}
+
+fn same_message(row: &Value, candidate: &Value) -> bool {
+    row == candidate
+        || peer_protocol::javascript_json_string(row)
+            .ok()
+            .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
+            .as_ref()
+            == Some(candidate)
+}
 
 fn encode_message<'a>(
     message: &'a Value,
@@ -655,27 +718,84 @@ impl ConversationStore {
         } else {
             revision(&records.row.metadata)?;
         }
-        let mut recent = RecentRows::new(receipt_rows, log::MAX_BYTES);
-        let mut latest_preview = None;
-        let mut matches = 0;
-        let mut identical = false;
-        let count = records.scan(cancel, |line, row, _| {
-            if let Some(row) = row {
-                if row["id"] == candidate_id {
-                    matches += 1;
-                    identical = row == candidate
-                        || peer_protocol::javascript_json_string(&row)
-                            .ok()
-                            .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
-                            .is_some_and(|existing| existing == candidate);
+        let previous = take_prefix(&records);
+        let eligible = records.stream_version.is_none()
+            && cfg!(unix)
+            && expected.is_none_or(|expected| {
+                matches!(expected, ExpectedSource::Strict(_))
+                    && expected.matches(&records.snapshot(Vec::new()))
+            });
+        #[cfg(test)]
+        let eligible = eligible && !FORCE_SCAN.get();
+        let hit = previous.filter(|p| {
+            eligible
+                && p.receipt_rows == receipt_rows
+                && records.row.metadata["messageCount"].as_u64() == Some(p.offsets.len() as u64)
+                && p.index_version == records.row.version
+                && records.body_version.as_ref() == Some(&p.body)
+                && p.offsets.len() < PREFIX_ROWS
+                && records.snapshot(Vec::new()).source_revision == p.source
+                && tail_stamp(&records.body, &[])
+                    .is_some_and(|(v, hash)| v == p.body && hash == p.tail)
+        });
+        let hit = hit.and_then(|prefix| {
+            let existing = match prefix.offsets.get(candidate_id) {
+                None => None,
+                Some(offset) => {
+                    let row = records.cached_record(*offset)?;
+                    if row["id"] != candidate_id {
+                        return None;
+                    }
+                    Some(same_message(&row, &candidate))
                 }
-                if let Some(preview) = facts(&row) {
-                    latest_preview = Some(preview);
-                }
-                recent.push(row, line.len());
-            }
-            Ok(())
-        })?;
+            };
+            Some((prefix, existing))
+        });
+        let (mut recent, latest_preview, matches, identical, count, mut offsets) =
+            if let Some((prefix, existing)) = hit {
+                records.check()?;
+                (
+                    prefix.recent,
+                    prefix.preview,
+                    usize::from(existing.is_some()),
+                    existing.unwrap_or(false),
+                    prefix.offsets.len() as u64,
+                    Some(prefix.offsets),
+                )
+            } else {
+                let mut offsets = (eligible
+                    && records.row.metadata["messageCount"].as_u64().unwrap_or(0)
+                        < PREFIX_ROWS as u64)
+                    .then(HashMap::new);
+                let mut recent = RecentRows::new(receipt_rows, log::MAX_BYTES);
+                let mut latest_preview = None;
+                let mut matches = 0;
+                let mut identical = false;
+                let mut offset = 0;
+                let count = records.scan(cancel, |line, row, _| {
+                    if let Some(row) = row {
+                        #[cfg(test)]
+                        ROWS_SCANNED.set(ROWS_SCANNED.get() + 1);
+                        if let Some(ids) = offsets.as_mut()
+                            && (ids.len() >= PREFIX_ROWS
+                                || ids.insert(message_id(&row)?.into(), offset).is_some())
+                        {
+                            offsets = None;
+                        }
+                        if row["id"] == candidate_id {
+                            matches += 1;
+                            identical = same_message(&row, &candidate);
+                        }
+                        if let Some(preview) = facts(&row) {
+                            latest_preview = Some(preview);
+                        }
+                        recent.push(row, line.len());
+                    }
+                    offset += line.len() as u64;
+                    Ok(())
+                })?;
+                (recent, latest_preview, matches, identical, count, offsets)
+            };
         if records.excluded().is_some() {
             return Err(StoreError::StreamStateInvalid);
         }
@@ -711,6 +831,7 @@ impl ConversationStore {
 
         let mut records = records;
         if indexed < count {
+            offsets = None;
             // Prove both revision increments are available before making any
             // change when reconciliation is followed by a new append.
             let repaired = next_revision(records.revision)?;
@@ -756,13 +877,8 @@ impl ConversationStore {
             metadata["title"] = json!(draft);
             metadata["titleSource"] = json!(source);
         }
-        update_metadata(
-            &mut metadata,
-            count + 1,
-            next,
-            at,
-            facts(&candidate).or(latest_preview),
-        );
+        let preview = facts(&candidate).or(latest_preview);
+        update_metadata(&mut metadata, count + 1, next, at, preview.clone());
         let (index, encoded_meta) = records.prepare_index(&metadata, cancel)?;
         records.check()?;
         held.check()?;
@@ -774,6 +890,9 @@ impl ConversationStore {
             cancel,
         )?;
         // From this point an error does not imply the body was rolled back.
+        let appended_version = offsets
+            .as_ref()
+            .and_then(|_| files::identity(&records.body).ok().flatten());
         after_body().map_err(|_| StoreError::CommitUncertain)?;
         log::publish_replacement(&records.index, index, &records.row.version, None, || {
             held.check()?;
@@ -785,11 +904,43 @@ impl ConversationStore {
         .map_err(|_| StoreError::CommitUncertain)?;
         held.check().map_err(|_| StoreError::CommitUncertain)?;
         recent.push(candidate, encoded.len());
+        let mut snapshot = records
+            .published_snapshot(next, Some(&encoded_meta), None, Vec::new())
+            .map_err(|_| StoreError::CommitUncertain)?;
+        if let (Some(mut offsets), Some(body)) = (offsets, appended_version)
+            && offsets.len() < PREFIX_ROWS
+            && recent.bytes() <= PREFIX_RECEIPT_BYTES
+            && preview
+                .as_ref()
+                .is_none_or(|p| p.to_string().len() <= PREFIX_PREVIEW_BYTES)
+            && body.size
+                == records.body_version.as_ref().map_or(0, |v| v.size) + encoded.len() as u64
+            && records
+                .body_version
+                .as_ref()
+                .is_none_or(|v| v.dev == body.dev && v.ino == body.ino)
+            && let Some((published, tail)) = tail_stamp(&records.body, &encoded)
+            && published == body
+        {
+            offsets.insert(candidate_id.into(), body.size - encoded.len() as u64);
+            let prefix = AppendPrefix {
+                source: snapshot.source_revision.clone(),
+                body,
+                index_version: snapshot.index_version.clone(),
+                tail,
+                offsets,
+                preview,
+                recent: recent.clone(),
+                receipt_rows,
+            };
+            let mut cache = prefixes().lock().unwrap_or_else(|e| e.into_inner());
+            cache.push_front((records.body.clone(), prefix));
+            cache.truncate(PREFIX_SLOTS);
+        }
+        snapshot.history.messages = recent.into_rows();
         Ok((
             MessageCommit {
-                snapshot: records
-                    .published_snapshot(next, Some(&encoded_meta), None, recent.into_rows())
-                    .map_err(|_| StoreError::CommitUncertain)?,
+                snapshot,
                 already_committed: false,
             },
             metadata,
@@ -885,4 +1036,218 @@ fn publish_reconciled_index(
     })?;
     held.check().map_err(|_| StoreError::CommitUncertain)?;
     Ok((metadata, encoded))
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use std::{fs, time::Instant};
+
+    #[test]
+    fn shadow_classic_append_prefix() {
+        compare_classic_appends(12);
+    }
+
+    #[test]
+    #[ignore = "explicit 2000 durable commits on the caller's filesystem"]
+    fn shadow_classic_append_benchmark() {
+        compare_classic_appends(1000);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn shadow_execution_read_waits_for_index_publication() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("conversations");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("index.jsonl"),
+            b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+        )
+        .unwrap();
+        let store = ConversationStore::new(root.path());
+        let row = json!({"id":"one","role":"assistant","content":"committed"});
+        let (synced, paused) = mpsc::channel();
+        let (publish, resume) = mpsc::channel();
+        let (ahead, waiting) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let store = &store;
+            let row = &row;
+            let writer = scope.spawn(move || {
+                store
+                    .commit_inner(
+                        "shadow",
+                        None,
+                        row,
+                        "2026-12-01T00:00:00Z",
+                        None,
+                        true,
+                        0,
+                        || {
+                            synced.send(()).unwrap();
+                            resume.recv_timeout(timeout).unwrap();
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            });
+            paused.recv_timeout(timeout).unwrap();
+            let reader = scope.spawn(move || {
+                let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                    if id == "shadow" && phase == "body_ahead" {
+                        ahead.send(()).unwrap();
+                    }
+                });
+                store
+                    .fold_committed("shadow", Vec::new, |rows, value, _| {
+                        rows.push(value);
+                        Ok(())
+                    })
+                    .unwrap()
+            });
+            waiting.recv_timeout(timeout).unwrap();
+            assert!(!reader.is_finished());
+            publish.send(()).unwrap();
+            let (rows, snapshot) = reader.join().unwrap();
+            let (commit, _) = writer.join().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "one");
+            assert_eq!(rows[0]["content"], "committed");
+            assert_eq!(snapshot.source_revision, commit.snapshot.source_revision);
+        });
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn shadow_execution_read_cancels_before_index_publication() {
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("conversations");
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("index.jsonl"),
+            b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+        )
+        .unwrap();
+        let store = ConversationStore::new(root.path());
+        store
+            .commit_inner(
+                "shadow",
+                None,
+                &json!({"id":"one","role":"assistant","content":"committed"}),
+                "2026-12-01T00:00:00Z",
+                None,
+                true,
+                0,
+                || {
+                    std::thread::scope(|scope| {
+                        let (ahead, entered) = mpsc::channel();
+                        let (done, result) = mpsc::channel();
+                        let directory = &directory;
+                        scope.spawn(move || {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let signal = Arc::clone(&cancel);
+                            let _hook = ConversationStore::fixture_sample_hook(move |id, phase| {
+                                if id == "shadow" && phase == "body_ahead" {
+                                    signal.store(true, Ordering::Release);
+                                    ahead.send(()).unwrap();
+                                }
+                            });
+                            let records =
+                                ConversationRecords::open_execution_read(directory, "shadow")
+                                    .unwrap();
+                            let read = records
+                                .scan(Some(&cancel), |_, _, _| Ok(()))
+                                .and_then(|count| records.indexed_count(count));
+                            done.send(read).unwrap();
+                        });
+                        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                        // The writer still holds the index lock, whose wait budget is 2 s.
+                        assert_eq!(
+                            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+                            Err(StoreError::Cancelled)
+                        );
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    fn compare_classic_appends(n: u64) {
+        let run = |oracle: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ConversationStore::new(dir.path());
+            let records = dir.path().join("conversations");
+            fs::create_dir_all(&records).unwrap();
+            fs::write(
+                records.join("index.jsonl"),
+                b"{\"id\":\"shadow\",\"messageCount\":0,\"contentRevision\":0}\n",
+            )
+            .unwrap();
+            let at = "2026-12-01T00:00:00Z";
+            let t = Instant::now();
+            ROWS_SCANNED.set(0);
+            let mut receipts = Vec::new();
+            for i in 0..n {
+                if oracle {
+                    FORCE_SCAN.set(true);
+                }
+                let row =
+                    json!({"id":format!("r{i}"),"role":"assistant","content":format!("text {i}")});
+                let result = store.commit_classic_message("shadow", &row, at);
+                FORCE_SCAN.set(false);
+                receipts.push(result.unwrap());
+            }
+            let elapsed = t.elapsed();
+            eprintln!("classic oracle={oracle} old_rows={}", ROWS_SCANNED.get());
+            if oracle {
+                assert_eq!(ROWS_SCANNED.get(), n * (n - 1) / 2);
+            }
+            let body = fs::read(records.join("shadow.jsonl")).unwrap();
+            let index = fs::read(records.join("index.jsonl")).unwrap();
+            assert_eq!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r0","role":"assistant","content":"changed"}),
+                        at,
+                    )
+                    .unwrap_err(),
+                StoreError::VersionChanged
+            );
+            assert!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r3","role":"assistant","content":"text 3"}),
+                        at
+                    )
+                    .unwrap()
+                    .1
+            );
+            assert_eq!(
+                store
+                    .commit_classic_message(
+                        "shadow",
+                        &json!({"id":"r3","role":"assistant","content":"changed"}),
+                        at
+                    )
+                    .unwrap_err(),
+                StoreError::VersionChanged
+            );
+            (receipts, body, index, elapsed)
+        };
+        let (receipts, body, index, full) = run(true);
+        let (candidate, fast_body, fast_index, warm) = run(false);
+        assert_eq!(candidate, receipts);
+        assert_eq!(fast_body, body);
+        assert_eq!(fast_index, index);
+        eprintln!("classic N={n} full={full:?} consecutive={warm:?}");
+    }
 }

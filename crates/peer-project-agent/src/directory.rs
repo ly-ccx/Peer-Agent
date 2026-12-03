@@ -19,6 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const PREVIEW_MAX: usize = 80;
@@ -882,7 +883,7 @@ pub fn filter_bot_list(items: Vec<BotListItem>, filter: &BotListFilter) -> Vec<B
         .collect()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BotRowProjection {
     pub item: BotListItem,
     pub attention: Vec<AttentionItem>,
@@ -905,6 +906,69 @@ fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
                 && !matches!(message_kind(m), "agent_activity" | CONTEXT_BOUNDARY_KIND)
         })
         .map(project_bot_list_message)
+}
+
+#[cfg(test)]
+thread_local! { static DIRECTORY_BODY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// This state belongs to one verified history generation. Live approval, queue,
+// resolution, child-session and time projections are compared on every read.
+struct CachedBotRow {
+    sessions: Vec<BotListSession>,
+    cursor: Option<String>,
+    row: BotRowProjection,
+}
+
+const ROW_INPUT_BUDGET: usize = 8 * 1024;
+
+struct DirectoryFacts {
+    row: Mutex<Option<CachedBotRow>>,
+    head: Option<BotListMessage>,
+    cards: Vec<Value>,
+}
+
+impl DirectoryFacts {
+    // Evaluate expiry, queued answers and sessions on every call. Only the
+    // canonical message inputs and the last visible preview are reusable.
+    fn from_history(home: &Path, workspace: &str, messages: Vec<Value>) -> Self {
+        #[cfg(test)]
+        DIRECTORY_BODY_ROWS.set(DIRECTORY_BODY_ROWS.get() + messages.len());
+        let head = last_summary_message(&messages);
+        let has_cards = messages
+            .iter()
+            .any(|row| row["question"].is_object() || row["answerTo"].is_string());
+        let cards = if has_cards {
+            messages
+                .into_iter()
+                .map(|row| {
+                    // Full-history attention additionally uses the legacy
+                    // questionContext fallback, absent from a detail card.
+                    if row["question"].is_object() {
+                        return row;
+                    }
+                    // Preserve input identities even on legacy non-card rows.
+                    let input = json!({
+                        "id": row["id"],
+                        "inputId": row["inputId"],
+                        "answerTo": row["answerTo"],
+                    });
+                    if !matches!(message_kind(&row), "" | "agent_reply" | "user_input") {
+                        return input;
+                    }
+                    crate::bot_interactions::project(home, workspace, row)
+                        .card_fact
+                        .unwrap_or(input)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            head,
+            cards,
+            row: Mutex::default(),
+        }
+    }
 }
 
 pub struct BotDirectory {
@@ -1089,10 +1153,9 @@ impl BotDirectory {
 
     fn workspace_path(&self, workspace_id: &str) -> String {
         self.registry
-            .diagnostic_snapshot()
+            .paths()
             .ok()
-            .and_then(|rows| rows.into_iter().find(|e| e.workspace_id == workspace_id))
-            .map(|e| e.path)
+            .and_then(|paths| paths.get(workspace_id).cloned())
             .unwrap_or_default()
     }
 
@@ -1120,6 +1183,25 @@ impl BotDirectory {
         last_msg: Option<&BotListMessage>,
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
         now_ms: i64,
+    ) -> BotRowProjection {
+        self.project_row_inputs(
+            profile,
+            messages,
+            last_msg,
+            sessions_by_workspace,
+            now_ms,
+            None,
+        )
+    }
+
+    fn project_row_inputs(
+        &self,
+        profile: BotProfile,
+        messages: &[Value],
+        last_msg: Option<&BotListMessage>,
+        sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
+        now_ms: i64,
+        row_cache: Option<&Mutex<Option<CachedBotRow>>>,
     ) -> BotRowProjection {
         let workspace_id = profile.workspace_id.clone();
         let sessions = sessions_by_workspace
@@ -1165,6 +1247,15 @@ impl BotDirectory {
             now_ms,
         );
         let cursor = self.read_cursor(&workspace_id);
+        let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(previous) = cache.as_deref().and_then(Option::as_ref)
+            && previous.row.item.profile == profile
+            && previous.sessions == sessions
+            && previous.cursor == cursor
+            && previous.row.attention == attention
+        {
+            return previous.row.clone();
+        }
         let item =
             project_bot_list_item(profile, last_msg, sessions, &attention, cursor.as_deref());
         let titles = sessions
@@ -1172,11 +1263,24 @@ impl BotDirectory {
             .filter(|s| !s.title.is_empty())
             .map(|s| s.title.clone())
             .collect();
-        BotRowProjection {
+        let row = BotRowProjection {
             item,
             attention,
             titles,
+        };
+        if let Some(slot) = cache.as_deref_mut() {
+            *slot = None;
+            if serde_json::to_vec(&(&row.item.profile, sessions, &row.attention, &cursor))
+                .is_ok_and(|bytes| bytes.len() <= ROW_INPUT_BUDGET)
+            {
+                *slot = Some(CachedBotRow {
+                    sessions: sessions.to_vec(),
+                    cursor,
+                    row: row.clone(),
+                });
+            }
         }
+        row
     }
 
     /// Parity `markRead` for Bot conversations: tracks `{ at, messageId }` idempotently
@@ -2040,7 +2144,77 @@ impl BotDirectory {
         &self,
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
     ) -> Vec<BotRowProjection> {
-        self.project_rows_with_history(sessions_by_workspace, |_, _| {})
+        type Histories = crate::search_cache::SearchSourceCache<
+            (PathBuf, String, String),
+            [SourceRevision; 2],
+            DirectoryFacts,
+        >;
+        static HISTORIES: OnceLock<Mutex<Histories>> = OnceLock::new();
+        let histories = HISTORIES.get_or_init(|| Mutex::new(Histories::new(32 * 1024 * 1024)));
+        let cache = || histories.lock().unwrap_or_else(|e| e.into_inner());
+        let index = self.conversations.full_history_index().ok();
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let mut rows = Vec::new();
+        for workspace in self.profiles.list_workspace_ids() {
+            let Some(profile) = self.profiles.read(&workspace).filter(BotProfile::is_active) else {
+                continue;
+            };
+            if crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace) {
+                continue;
+            }
+            let id = profile.agent_conversation_id.as_deref().unwrap_or("");
+            let key = (self.data_home.clone(), workspace.clone(), id.to_owned());
+            let stamp = index
+                .as_ref()
+                .filter(|i| i.contains(id))
+                .and_then(|_| self.conversations.history_body_revision(id).ok());
+            let cached = stamp.as_ref().and_then(|s| cache().get(&key, s, |_| true));
+            let facts = cached.unwrap_or_else(|| {
+                let indexed = index
+                    .as_ref()
+                    .and_then(|i| i.read(&self.conversations, id).ok().flatten());
+                let complete = indexed.as_ref().is_some_and(|h| h.read_complete);
+                let messages = indexed
+                    .map(|h| h.messages)
+                    .unwrap_or_else(|| self.summary_messages(&profile, |_| Ok(None)));
+                let facts = Arc::new(DirectoryFacts::from_history(
+                    &self.data_home,
+                    &workspace,
+                    messages,
+                ));
+                if complete
+                    && let Some(stamp) = stamp
+                    && self.conversations.history_body_revision(id).as_ref() == Ok(&stamp)
+                {
+                    let bytes = if facts.cards.is_empty() {
+                        512
+                    } else {
+                        stamp
+                            .iter()
+                            .map(|f| f.size() as usize)
+                            .sum::<usize>()
+                            .saturating_mul(16)
+                    };
+                    cache().insert(
+                        key,
+                        stamp,
+                        Arc::clone(&facts),
+                        bytes.saturating_add(ROW_INPUT_BUDGET * 8),
+                    );
+                }
+                facts
+            });
+            rows.push(self.project_row_inputs(
+                profile,
+                &facts.cards,
+                facts.head.as_ref(),
+                sessions_by_workspace,
+                now_ms,
+                Some(&facts.row),
+            ));
+        }
+        cache().finish_pass();
+        rows
     }
 
     /// Let search reuse the same authorized history that was read for each row.
@@ -3487,3 +3661,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod shadow_catalog;

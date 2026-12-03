@@ -589,6 +589,49 @@ enum SessionControlOrigin {
     HistoryRecovery,
 }
 
+pub(crate) struct SessionDependencies<'a> {
+    summaries: &'a [WorkSessionSummary],
+    statuses: std::cell::OnceCell<HashMap<(&'a str, &'a str), &'a str>>,
+}
+
+impl<'a> SessionDependencies<'a> {
+    pub(crate) fn new(summaries: &'a [WorkSessionSummary]) -> Self {
+        Self {
+            summaries,
+            statuses: Default::default(),
+        }
+    }
+
+    pub(crate) fn queue_reason(&self, plan: &Value, workspace: &str) -> Option<String> {
+        let deps = plan["delegationOrigin"]["dependsOn"].as_array()?;
+        let mut failed = false;
+        for id in deps
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            let statuses = self.statuses.get_or_init(|| {
+                self.summaries
+                    .iter()
+                    .filter(|s| !s.session_id.is_empty())
+                    .map(|s| {
+                        (
+                            (s.workspace_id.as_str(), s.session_id.as_str()),
+                            s.status.as_str(),
+                        )
+                    })
+                    .collect()
+            });
+            match statuses.get(&(workspace, id)) {
+                None => return Some("dependency_missing".into()),
+                Some(&("failed" | "cancelled")) => failed = true,
+                _ => {}
+            }
+        }
+        failed.then(|| "dependency_failed".into())
+    }
+}
+
 pub struct SessionSupervisor {
     data_home: PathBuf,
     surface: HostSurface,
@@ -1310,37 +1353,10 @@ impl SessionSupervisor {
         !(all_criteria_approved && token_confirmed)
     }
 
-    pub(crate) fn dependency_queue_reason(
-        plan: &Value,
-        workspace_id: &str,
-        summaries: &[WorkSessionSummary],
-    ) -> Option<String> {
-        let deps = plan["delegationOrigin"]["dependsOn"].as_array()?;
-        let mut by_session: HashMap<&str, &WorkSessionSummary> = HashMap::new();
-        for s in summaries {
-            if s.workspace_id == workspace_id && !s.session_id.is_empty() {
-                by_session.insert(s.session_id.as_str(), s);
-            }
-        }
-        let mut has_failed = false;
-        for dep in deps {
-            let Some(dep_id) = dep.as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(found) = by_session.get(dep_id) else {
-                return Some("dependency_missing".to_owned());
-            };
-            if matches!(found.status.as_str(), "failed" | "cancelled") {
-                has_failed = true;
-            }
-        }
-        has_failed.then(|| "dependency_failed".to_owned())
-    }
-
     fn to_bot_list_session(
         &self,
         summary: WorkSessionSummary,
-        all_summaries: &[WorkSessionSummary],
+        dependencies: &SessionDependencies<'_>,
         parent_anchors: &mut HashMap<String, HashMap<String, String>>,
         coord_cache: &mut HashMap<String, Option<crate::obligation::CoordinationBuckets>>,
     ) -> BotListSession {
@@ -1387,8 +1403,7 @@ impl SessionSupervisor {
                 result_confirmation_required = Some(human_gate);
             } else if resolved_status == "waiting_user" {
                 if summary.phase == "queued" {
-                    queue_reason =
-                        Self::dependency_queue_reason(plan, &summary.workspace_id, all_summaries);
+                    queue_reason = dependencies.queue_reason(plan, &summary.workspace_id);
                 }
                 completion_review_required =
                     self.compute_completion_review_required(plan, &summary);
@@ -1968,6 +1983,7 @@ impl SessionSupervisor {
         let summaries = self.all_delegated_summaries();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
+        let dependencies = SessionDependencies::new(&summaries);
         let mut grouped: HashMap<String, Vec<BotListSession>> = HashMap::new();
         for s in &summaries {
             if s.workspace_id.is_empty() {
@@ -1979,7 +1995,7 @@ impl SessionSupervisor {
                 .or_default()
                 .push(self.to_bot_list_session(
                     s.clone(),
-                    &summaries,
+                    &dependencies,
                     &mut parent_anchors,
                     &mut coord_cache,
                 ));
@@ -2084,12 +2100,13 @@ impl SessionSupervisor {
         let all_summaries = self.projected_delegated_summaries();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
+        let dependencies = SessionDependencies::new(&all_summaries);
         let mut items: Vec<BotListSession> = all_summaries
             .iter()
             .filter(|s| s.workspace_id == workspace_id)
             .cloned()
             .map(|s| {
-                self.to_bot_list_session(s, &all_summaries, &mut parent_anchors, &mut coord_cache)
+                self.to_bot_list_session(s, &dependencies, &mut parent_anchors, &mut coord_cache)
             })
             .collect();
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -4903,6 +4920,63 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn shadow_session_dependencies_batch() {
+        fn oracle(
+            plan: &Value,
+            workspace_id: &str,
+            summaries: &[WorkSessionSummary],
+        ) -> Option<String> {
+            let deps = plan["delegationOrigin"]["dependsOn"].as_array()?;
+            let mut by_session: HashMap<&str, &WorkSessionSummary> = HashMap::new();
+            for s in summaries {
+                if s.workspace_id == workspace_id && !s.session_id.is_empty() {
+                    by_session.insert(s.session_id.as_str(), s);
+                }
+            }
+            let mut has_failed = false;
+            for dep in deps {
+                let Some(dep_id) = dep.as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(found) = by_session.get(dep_id) else {
+                    return Some("dependency_missing".to_owned());
+                };
+                if matches!(found.status.as_str(), "failed" | "cancelled") {
+                    has_failed = true;
+                }
+            }
+            has_failed.then(|| "dependency_failed".to_owned())
+        }
+
+        let sup = SessionSupervisor::new(std::path::Path::new("."), None);
+        let template = sup.summarize(&json!({}));
+        let rows: Vec<_> = (0..2000)
+            .map(|i| {
+                let mut row = template.clone();
+                row.session_id = format!("s{}", i % 401);
+                row.workspace_id = format!("ws{}", i % 4);
+                row.status = ["running", "failed", "cancelled"][i % 3].into();
+                row
+            })
+            .collect();
+        let plans: Vec<_> = (0..200).map(|i| json!({"delegationOrigin":{"dependsOn":[format!("s{i}"), if i % 7 == 0 { "absent" } else { "s12" }]}})).collect();
+        let t = std::time::Instant::now();
+        let full: Vec<_> = plans.iter().map(|p| oracle(p, "ws0", &rows)).collect();
+        let baseline = t.elapsed();
+        let t = std::time::Instant::now();
+        let index = SessionDependencies::new(&rows);
+        assert_eq!(
+            index.queue_reason(&json!({"delegationOrigin":{"dependsOn":[null, ""]}}), "ws0"),
+            None
+        );
+        assert!(index.statuses.get().is_none());
+        let actual: Vec<_> = plans.iter().map(|p| index.queue_reason(p, "ws0")).collect();
+        let elapsed = t.elapsed();
+        assert_eq!(actual, full);
+        eprintln!("session S=2000 Q=200 full={baseline:?} lazy={elapsed:?}");
+    }
+
+    #[test]
     fn browser_review_is_reconstructed_from_committed_worker_results() {
         let home = tempdir().unwrap();
         let at = now_iso();
@@ -5070,7 +5144,7 @@ mod tests {
         assert_eq!(project()["startedAt"], started_at);
         let active = sup.to_bot_list_session(
             sup.all_delegated_summaries().into_iter().next().unwrap(),
-            &[],
+            &SessionDependencies::new(&[]),
             &mut HashMap::new(),
             &mut HashMap::new(),
         );
