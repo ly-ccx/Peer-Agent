@@ -28,7 +28,7 @@ export async function until(read, description, timeout = 18_000) {
 }
 
 // Only the model stream is scripted. Production main, preload, daemon, storage and renderer handle every action.
-async function modelFixture() {
+async function modelFixture(respondToStream) {
   const responses = [], errors = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -43,7 +43,7 @@ async function modelFixture() {
       await wait(4000);
       if (res.destroyed) return;
     }
-    const next = responses.shift() ?? '已核对。';
+    const next = respondToStream ?? responses.shift() ?? '已核对。';
     let response;
     try {
       response = typeof next === 'function' ? await next(request) : next;
@@ -90,13 +90,13 @@ async function modelFixture() {
   };
 }
 
-export async function desktopFixture(t, args = []) {
+export async function desktopFixture(t, args = [], respondToStream) {
   const root = await mkdtemp(path.join(tmpdir(), 'peer-workspace-'));
   const home = path.join(root, 'data');
   const chromium = path.join(root, 'chromium');
   await mkdir(home);
   await mkdir(chromium);
-  const model = await modelFixture();
+  const model = await modelFixture(respondToStream);
   let app, page, capture;
   const env = {
     ...process.env,
