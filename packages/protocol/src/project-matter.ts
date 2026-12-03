@@ -4,7 +4,10 @@ export type MatterGroup = 'needsYou' | 'active' | 'delivered' | 'cancelled';
 export type MatterCriterion = { id: string; text: string; status?: 'open' | 'met' | 'waived'; waiverReceiptRef?: string };
 export type MatterBrief = { title: string; goal: string; constraints?: readonly string[]; doneMeans: string | readonly MatterCriterion[] };
 export type MatterSource = { kind: string; ref?: string };
-export type MatterOrigin = { chatId?: string; messageId?: string; validity: 'available' | 'unavailable'; reasonCode?: string };
+export type MatterOrigin =
+  | { originKind?: 'bot_chat'; chatId?: string; messageId?: string; validity: 'available' | 'unavailable'; reasonCode?: string }
+  | { originKind: 'group_chat'; originGroupChatId: string; originMessageId: string; workspaceId: string; validity: 'available' }
+  | { originKind: 'group_chat'; validity: 'unavailable'; reasonCode: string };
 export type MatterRunRef = { matterId: string; sessionId: string; followUpEpoch: number };
 export type MatterOwner = { matterId: string; matterNumber?: number; followUpEpoch: number; runAvailable: boolean };
 export type MatterResultVersion = Omit<MatterRunRef, 'matterId'> & { resultRevision: string };

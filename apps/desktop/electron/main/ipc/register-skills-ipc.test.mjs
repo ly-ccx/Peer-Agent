@@ -15,6 +15,7 @@ function createHarness() {
       getDetail: port('get-detail'),
       refresh: port('refresh'),
       upload: port('upload'),
+      saveFromPrompt: port('save-from-prompt'),
       enable: port('enable'),
       disable: port('disable'),
       listAvailable: port('list-available'),
@@ -67,6 +68,7 @@ test('skills IPC has one owner for the exact canonical channel set', () => {
     'skills:qoder:list-taxonomies',
     'skills:qoder:query',
     'skills:refresh',
+    'skills:save-from-prompt',
     'skills:skillhub:get-detail',
     'skills:skillhub:get-status',
     'skills:skillhub:install',
@@ -88,6 +90,7 @@ test('skills IPC preserves payload and result projection', async () => {
   assert.equal(await handlers.get('skills:get-detail')(null), 'get-detail');
   assert.equal(await handlers.get('skills:refresh')(null, { workspacePaths: ['/workspace/a'] }), 'refresh');
   assert.equal(await handlers.get('skills:upload')(null, { zipBase64: 'emlw' }), 'upload');
+  assert.equal(await handlers.get('skills:save-from-prompt')(null, { operationId: 'op' }), 'save-from-prompt');
   assert.equal(await handlers.get('skills:enable')(null, { skillId: 'skill-1', workspacePath: '/workspace/a' }), 'enable');
   assert.equal(await handlers.get('skills:disable')(null, { skillId: 'skill-1', workspacePath: '/workspace/b' }), 'disable');
   assert.equal(await handlers.get('skills:list-available')(), 'list-available');
@@ -116,6 +119,7 @@ test('skills IPC preserves payload and result projection', async () => {
     ['get-detail', undefined, undefined],
     ['refresh', ['/workspace/a']],
     ['upload', 'emlw'],
+    ['save-from-prompt', { operationId: 'op' }],
     ['enable', 'skill-1', '/workspace/a'],
     ['disable', 'skill-1', '/workspace/b'],
     ['list-available'],

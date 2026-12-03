@@ -7,7 +7,9 @@
 //! periodic maintenance, and graceful shutdown draining.
 
 mod foreground_slice;
+mod groups;
 pub(crate) mod presence;
+mod routines;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
 use crate::{
@@ -39,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -279,6 +281,9 @@ pub struct ProjectHostRuntime {
     model_loader: Option<ModelLoader>,
     enabled: AtomicBool,
     settings: Mutex<HostRuntimeSettings>,
+    groups: groups::ActiveGroups,
+    routine_clock: OnceLock<crate::server::RoutineClock>,
+    active_routines: Mutex<HashMap<String, CancellationToken>>,
     active_turns: Mutex<HashMap<String, ActiveTurnEntry>>,
     parked_turns: ParkedTurns,
     active_workers: Mutex<HashMap<String, ActiveWorkerEntry>>,
@@ -322,6 +327,8 @@ impl ProjectHostRuntime {
             let peer = peer.clone();
             let spawner = spawner.clone();
             move |update| {
+                groups::observe_page(&update);
+                routines::observe_page(&update);
                 let peer = peer.clone();
                 spawner.spawn_send(async move {
                     let _ = peer.notify("page.updated", json!(update)).await;
@@ -331,8 +338,10 @@ impl ProjectHostRuntime {
         host.runner().set_direct_permission_factory(Arc::new({
             let approvals = Arc::clone(&live_approvals);
             let peer = peer.clone();
+            let home = data_home.clone();
             move |workspace_id| {
                 Box::new(DirectApprovalPermissionInput {
+                    data_home: home.clone(),
                     workspace_id: workspace_id.to_owned(),
                     approvals: Arc::clone(&approvals),
                     peer: peer.clone(),
@@ -347,6 +356,9 @@ impl ProjectHostRuntime {
             model_loader,
             enabled: AtomicBool::new(false),
             settings: Mutex::new(HostRuntimeSettings::default()),
+            groups: groups::ActiveGroups::default(),
+            routine_clock: OnceLock::new(),
+            active_routines: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             parked_turns: ParkedTurns::default(),
             active_workers: Mutex::new(HashMap::new()),
@@ -2090,6 +2102,7 @@ impl ProjectHostRuntime {
 }
 
 struct DirectApprovalPermissionInput {
+    data_home: PathBuf,
     workspace_id: String,
     approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     peer: RpcPeer,
@@ -2131,6 +2144,17 @@ impl PermissionInput for DirectApprovalPermissionInput {
             {
                 return Unavailable;
             }
+            if !groups::observe_approval(&self.data_home, approval, false)
+                || !routines::observe_approval(&self.data_home, approval, None)
+            {
+                return Unavailable;
+            }
+            if let Some(event) = groups::notification(&self.data_home) {
+                let _ = self.peer.notify("group.chat.changed", event).await;
+            }
+            if let Some(event) = routines::notification() {
+                let _ = self.peer.notify("routine.changed", event).await;
+            }
             let (tx, rx) = oneshot::channel();
             if let Ok(mut approvals) = self.approvals.lock() {
                 if approvals.contains_key(id) {
@@ -2163,11 +2187,23 @@ impl PermissionInput for DirectApprovalPermissionInput {
                 return Unavailable;
             }
             let _ = FOREGROUND_SLICE.try_with(|slice| slice.park(approval));
-            tokio::select! {
+            let decision = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Cancel,
                 decision = rx => decision.unwrap_or(Cancel),
+            };
+            if !groups::observe_approval(&self.data_home, approval, true)
+                || !routines::observe_approval(&self.data_home, approval, Some(decision))
+            {
+                return Unavailable;
             }
+            if let Some(event) = groups::notification(&self.data_home) {
+                let _ = self.peer.notify("group.chat.changed", event).await;
+            }
+            if let Some(event) = routines::notification() {
+                let _ = self.peer.notify("routine.changed", event).await;
+            }
+            decision
         })
     }
 

@@ -46,6 +46,7 @@ pub struct TurnExecutionState {
     pub conversation_id: String,
     pub turn_id: String,
     pub kind: String,
+    pub(crate) allow_quiet: bool,
     pub current_input_anchors: Vec<String>,
     pub current_input_id: String,
     pub(crate) quote_scope: QuoteScope,

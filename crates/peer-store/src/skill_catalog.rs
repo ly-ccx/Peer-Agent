@@ -221,6 +221,9 @@ fn observe_root(
         }
         let name = entry.file_name();
         let name = name.to_str().ok_or(StoreError::InvalidInput)?;
+        if name.starts_with(crate::skill_manage::PROMPT_SKILL_STAGE_PREFIX) {
+            continue;
+        }
         let directory = match fs::canonicalize(entry.path()) {
             Ok(path) if path.is_dir() => path,
             Ok(_) => continue,

@@ -14,6 +14,7 @@ export function createSkillsIpcRegistrations({ skills } = {}) {
     getDetail: assertFunction(skills?.getDetail, 'skills.getDetail'),
     refresh: assertFunction(skills?.refresh, 'skills.refresh'),
     upload: assertFunction(skills?.upload, 'skills.upload'),
+    saveFromPrompt: assertFunction(skills?.saveFromPrompt, 'skills.saveFromPrompt'),
     enable: assertFunction(skills?.enable, 'skills.enable'),
     disable: assertFunction(skills?.disable, 'skills.disable'),
     listAvailable: assertFunction(skills?.listAvailable, 'skills.listAvailable'),
@@ -42,6 +43,7 @@ export function createSkillsIpcRegistrations({ skills } = {}) {
       ipc.handle('skills:get-detail', (_event, { skillId, workspacePath } = {}) => ports.getDetail(skillId, workspacePath));
       ipc.handle('skills:refresh', (_event, { workspacePaths } = {}) => ports.refresh(workspacePaths));
       ipc.handle('skills:upload', (_event, { zipBase64 }) => ports.upload(zipBase64));
+      ipc.handle('skills:save-from-prompt', (_event, request) => ports.saveFromPrompt(request));
       ipc.handle('skills:enable', (_event, { skillId, workspacePath } = {}) => ports.enable(skillId, workspacePath));
       ipc.handle('skills:disable', (_event, { skillId, workspacePath } = {}) => ports.disable(skillId, workspacePath));
       ipc.handle('skills:list-available', () => ports.listAvailable());

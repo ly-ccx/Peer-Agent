@@ -27,6 +27,7 @@ mod review;
 mod thread;
 pub(crate) mod tools;
 pub use projection::{DetailPage, ListPage};
+pub use tools::GroupMatterOrigin;
 
 pub const VERSION: u32 = 1;
 const MAX_TEXT: usize = 4096;
@@ -494,7 +495,7 @@ impl MatterService {
     }
 
     fn create_with_operation(&self, op: &Operation<'_>, brief: Brief) -> Result<MatterCommit> {
-        self.create_with_origin(op, brief, None)
+        self.create_with_origin(op, brief, None, None)
     }
 
     fn create_with_origin(
@@ -502,6 +503,7 @@ impl MatterService {
         op: &Operation<'_>,
         brief: Brief,
         origin_chat: Option<String>,
+        group_origin: Option<&GroupMatterOrigin>,
     ) -> Result<MatterCommit> {
         let origin = match op.actor {
             Actor::MainBot(source) => {
@@ -510,7 +512,12 @@ impl MatterService {
             }
             _ => json!({"kind":"explicit_user","ref":op.id}),
         };
-        self.mutate(op, &json!(["create", brief, origin]), |tx| {
+        let fingerprint = if let Some(group) = group_origin {
+            json!(["create", brief, origin, group])
+        } else {
+            json!(["create", brief, origin])
+        };
+        self.mutate(op, &fingerprint, |tx| {
             let (mut doc, activity) = op.create(tx, &brief, origin)?;
             if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor) {
                 doc["originChatId"] = json!(chat);
@@ -524,6 +531,12 @@ impl MatterService {
                     "wake_matter_thread",
                     &json!({"wakeKind":"matter_created", "sourceMessageId":doc["originMessageId"]}),
                 )?;
+            }
+            if let Some(group) = group_origin {
+                doc["originKind"] = json!("group_chat");
+                doc["originGroupChatId"] = json!(group.group_id);
+                doc["originMessageId"] = json!(group.message_id);
+                tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
             Ok(receipt(&doc, &activity))
         })

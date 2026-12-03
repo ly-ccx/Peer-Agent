@@ -241,6 +241,21 @@ impl<'a> DocumentPages<'a> {
         Ok((current, versions))
     }
 
+    pub fn revision_changes_document(&self, id: &str, revision: u64) -> Result<bool> {
+        let directory = self.open(id)?;
+        if revision == 0 || revision > head(&directory, id)?.version.revision {
+            return Err(PageError::NotFound);
+        }
+        let current = audit(&directory, revision)?.version;
+        if revision == 1 {
+            return Ok(true);
+        }
+        let previous = audit(&directory, revision - 1)?.version;
+        Ok(current.title != previous.title
+            || current.format != previous.format
+            || current.sha256 != previous.sha256)
+    }
+
     pub fn create(&self, request: CreatePage, owner: String, at: String) -> Result<PageCommit> {
         check_operation(&request.operation_id)?;
         validate_content(&request.title, &request.content)?;

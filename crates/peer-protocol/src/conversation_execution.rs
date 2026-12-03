@@ -172,7 +172,7 @@ impl ConversationExecution {
         }
         match self.attribution["role"].as_str() {
             None | Some("chat") => (),
-            Some("project_agent" | "matter_thread")
+            Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
                 if self.engine == "peer-native" && self.attribution["workspaceId"].is_string() => {}
             _ => return false,
         }
@@ -241,7 +241,9 @@ impl ConversationExecution {
                         .any(|field| !text(field, 8192))
                         || matches!(
                             self.attribution["role"].as_str(),
-                            Some("project_agent" | "matter_thread")
+                            Some(
+                                "project_agent" | "matter_thread" | "group_speaker" | "routine_run"
+                            )
                         ) && self.attribution["workspaceId"] != a.workspace_id
                 })
                 || p.args_digest.len() != 64

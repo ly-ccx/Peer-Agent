@@ -305,6 +305,7 @@ pub enum MatterGroup {
 #[derive(Default)]
 pub struct MatterPresenceFacts {
     pub active: u64,
+    pub active_runs: u64,
     pub blocked: bool,
     pub decisions: Vec<String>,
     pub completion: Option<(String, String)>,
@@ -312,13 +313,22 @@ pub struct MatterPresenceFacts {
 
 impl MatterRead<'_> {
     pub fn presence_facts(&self) -> MatterStoreResult<MatterPresenceFacts> {
+        self.scoped_presence_facts(None)
+    }
+
+    pub fn group_presence_facts(&self, group_id: &str) -> MatterStoreResult<MatterPresenceFacts> {
+        self.scoped_presence_facts(Some(group_id))
+    }
+
+    fn scoped_presence_facts(&self, group: Option<&str>) -> MatterStoreResult<MatterPresenceFacts> {
         let mut statement = self.db.prepare(
             "SELECT matter_id, status, needs_you,
                     json_extract(document, '$.needsYouDecision.requestId'),
                     json_extract(document, '$.waiting.reason')
-               FROM matters WHERE scope=?1 AND status NOT IN ('delivered','cancelled')",
+               FROM matters WHERE scope=?1 AND status NOT IN ('delivered','cancelled')
+                 AND (?2 IS NULL OR json_extract(document, '$.originGroupChatId') = ?2)",
         )?;
-        let mut rows = statement.query([self.scope])?;
+        let mut rows = statement.query(params![self.scope, group])?;
         let mut facts = MatterPresenceFacts::default();
         while let Some(row) = rows.next()? {
             facts.active += 1;
@@ -335,9 +345,22 @@ impl MatterRead<'_> {
         }
         facts.completion = self.db.query_row(
             "SELECT matter_id, delivered_at FROM matters WHERE scope=?1 AND status='delivered' AND delivered_at IS NOT NULL
+             AND (?2 IS NULL OR json_extract(document, '$.originGroupChatId') = ?2)
              ORDER BY delivered_at DESC, number DESC LIMIT 1",
-            [self.scope], |row| Ok((row.get(0)?,row.get(1)?)),
+            params![self.scope, group], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()?;
+        if let Some(group_id) = group {
+            let (active_runs, blocked_runs) = self.db.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(r.state IN ('unknown','blocked')), 0)
+                   FROM matter_runs r JOIN matters m ON r.matter_id=m.matter_id AND r.scope=m.scope
+                  WHERE m.scope=?1 AND json_extract(m.document, '$.originGroupChatId')=?2
+                    AND r.state IN ('queued','running','waiting','stopping','unknown','blocked')",
+                params![self.scope, group_id],
+                |row| Ok((row.get(0)?, row.get::<_, u64>(1)?)),
+            )?;
+            facts.active_runs = active_runs;
+            facts.blocked |= blocked_runs > 0;
+        }
         Ok(facts)
     }
 

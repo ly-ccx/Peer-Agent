@@ -5,6 +5,8 @@ mod coordination;
 mod coordination_fence;
 pub use coordination::{CoordinationError, CoordinationSnapshot, CoordinationStore};
 mod durable_jsonl;
+pub mod group_chat;
+pub mod routine;
 mod tool_artifacts;
 mod web_artifacts;
 pub use tool_artifacts::{

@@ -360,6 +360,7 @@ export function createSkillStore({ userDataPath, sourceRoots = [], workspacePath
       return [];
     }
     return entries
+      .filter((entry) => !entry.startsWith('.peer-prompt-skill-'))
       .map((entry) => {
         const skillDir = path.join(root, entry);
         try {

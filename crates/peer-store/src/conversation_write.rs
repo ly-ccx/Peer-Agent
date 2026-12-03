@@ -219,7 +219,11 @@ impl ConversationStore {
             || !valid_id(input.workspace_id, true)
             || !matches!(
                 input.role,
-                "project_agent" | "work_session" | "matter_thread"
+                "project_agent"
+                    | "work_session"
+                    | "matter_thread"
+                    | "group_speaker"
+                    | "routine_run"
             )
             || !matches!(input.mode, "chat" | "plan" | "goal" | "project_agent")
             || !timestamp(input.created_at)

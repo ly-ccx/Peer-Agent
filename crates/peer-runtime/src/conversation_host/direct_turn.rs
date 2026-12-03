@@ -166,6 +166,15 @@ impl NativeConversationRuntime {
         for provider in extra_providers {
             providers.register(provider);
         }
+        let interactive_user_input =
+            matches!(meta["role"].as_str(), Some("group_speaker" | "routine_run"))
+                && options
+                    .allowlist
+                    .iter()
+                    .any(|id| id == "local.interaction.request_user_input");
+        if interactive_user_input {
+            providers.add_ordinary_tools(RuntimeMode::Chat, true);
+        }
         let projection = providers.project_direct_turn(options.allowlist, None)?;
         if recovery.as_ref().is_some_and(|proof| {
             proof.stopped.identity != identity || proof.stopped.owner.host_id == options.host_epoch
@@ -264,7 +273,7 @@ impl NativeConversationRuntime {
                 completed_shells: BTreeMap::new(),
                 foreground_authority: None,
                 cognition_source: None,
-                interactive_user_input: false,
+                interactive_user_input,
                 surface: ExecutionSurface::DirectTurn,
                 delegated_contract: None,
                 working_plan_prefix: None,
@@ -292,6 +301,7 @@ impl NativeConversationRuntime {
                 direct_reissue: recovery.take(),
                 direct_remote: false,
                 direct_global: false,
+                direct_background: false,
             },
         })
     }
@@ -304,6 +314,10 @@ impl DirectTurnToolExecutor<'_> {
 
     pub fn require_global_local_approval(&mut self) {
         self.host.direct_global = true;
+    }
+
+    pub fn require_background_approval(&mut self) {
+        self.host.direct_background = true;
     }
 
     pub fn restrict_remote(&mut self) {
@@ -392,6 +406,14 @@ impl DirectTurnToolExecutor<'_> {
         self.host.direct_admitted_at = None;
         let call = match self.host.tool(call).await {
             Ok(ToolStep::Continue(call) | ToolStep::RejectedInput(call, _)) => call,
+            Ok(ToolStep::RequestedUserInput) => {
+                return self
+                    .host
+                    .direct_result
+                    .take()
+                    .filter(|result| result.result["output"]["control"]["terminal"] == true)
+                    .ok_or(HostError("evidence_invalid"));
+            }
             // A trusted project effect can commit the terminal reply within the
             // conversation. If the host closes admission on that history change,
             // return the already settled receipt without opening admission again.

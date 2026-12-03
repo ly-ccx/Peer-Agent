@@ -252,6 +252,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   addShellPermissionRule: (rule) => ipcRenderer.invoke('shell:permissions:add', rule),
   listSkillInstallTargets: () => ipcRenderer.invoke('skills:list-install-targets'),
   listSkills: (workspacePaths) => ipcRenderer.invoke('skills:list', { workspacePaths }),
+  saveSkillFromPrompt: (request) => ipcRenderer.invoke('skills:save-from-prompt', request),
   getSkillDetail: (skillId, workspacePath) => ipcRenderer.invoke('skills:get-detail', { skillId, workspacePath }),
   refreshSkills: (workspacePaths) => ipcRenderer.invoke('skills:refresh', { workspacePaths }),
   uploadSkill: (zipBase64) => ipcRenderer.invoke('skills:upload', { zipBase64 }),
@@ -286,6 +287,16 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGlobalPreferencesGet: () => ipcRenderer.invoke('project-agent:global-preferences-get'),
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
   projectAgentWorkspaceRequest: (method, params) => ipcRenderer.invoke('project-agent:persistent-workspace', { method, params }),
+  onProjectAgentGroupChatChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:group-chat-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:group-chat-changed', listener);
+  },
+  onProjectAgentRoutineChanged: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('project-agent:routine-changed', listener);
+    return () => ipcRenderer.removeListener('project-agent:routine-changed', listener);
+  },
   onProjectAgentPresenceChanged: (callback) => {
     const listener = (_event, update) => callback(update);
     ipcRenderer.on('project-agent:presence-changed', listener);

@@ -1159,7 +1159,7 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
         && run.attribution["workspaceId"] == workspace
         && matches!(
             run.attribution["role"].as_str(),
-            Some("project_agent" | "matter_thread")
+            Some("project_agent" | "matter_thread" | "group_speaker" | "routine_run")
         )
         && let Ok(approvals) = ApprovalStore::new(home).list(Some(workspace), None)
     {

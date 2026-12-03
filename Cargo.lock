@@ -2036,6 +2036,7 @@ dependencies = [
 name = "peer-core-rpc"
 version = "0.1.0-rc.50"
 dependencies = [
+ "chrono",
  "fs2",
  "peer-project-agent",
  "peer-protocol",
@@ -2071,6 +2072,8 @@ name = "peer-project-agent"
 version = "0.1.0-rc.50"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
  "flate2",
  "fs2",
  "peer-protocol",

@@ -10,6 +10,11 @@ impl WorkspaceDaemon {
     async fn start(home: &Path, model_loader: Option<ModelLoader>) -> Self {
         let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
         config.model_loader = model_loader;
+        Self::start_config(config).await
+    }
+
+    async fn start_config(config: CoreServerConfig) -> Self {
+        let home = config.data_home.clone();
         let (ready, wait) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(serve_daemon(
             config,
@@ -24,7 +29,7 @@ impl WorkspaceDaemon {
             .unwrap()
             .unwrap();
         let client =
-            DaemonClient::connect_data_home(home, "workspace-test", "0.1.0-test", Vec::new())
+            DaemonClient::connect_data_home(&home, "workspace-test", "0.1.0-test", Vec::new())
                 .await
                 .unwrap();
         Self { client, handle }
@@ -155,6 +160,7 @@ struct WorkspaceModel {
     endpoint: String,
     responses: Arc<Mutex<VecDeque<String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
+    hold_reply: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     cancel: CancellationToken,
 }
 
@@ -167,10 +173,12 @@ impl WorkspaceModel {
         );
         let responses = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let hold_reply = Arc::new(Mutex::new(None::<Arc<tokio::sync::Notify>>));
         let cancel = CancellationToken::new();
         let cancelled = cancel.clone();
         let recorded = Arc::clone(&requests);
         let queued = Arc::clone(&responses);
+        let held = Arc::clone(&hold_reply);
         tokio::spawn(async move {
             while let Some((mut socket, _)) = tokio::select! {
                 _ = cancelled.cancelled() => None,
@@ -178,18 +186,29 @@ impl WorkspaceModel {
             } {
                 let queued = Arc::clone(&queued);
                 let recorded = Arc::clone(&recorded);
+                let held = Arc::clone(&held);
                 tokio::spawn(async move {
                     let request = read_http_request(&mut socket).await;
                     let body: Value =
                         serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    let gate = held.lock().await.take();
                     recorded.lock().await.push(body);
                     let reply = queued
                         .lock()
                         .await
                         .pop_front()
                         .unwrap_or_else(|| sse_text_response("Finished the requested work."));
-                    tokio::time::sleep(Duration::from_millis(280)).await;
-                    write_sse_reply(&mut socket, &reply).await;
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(280)).await;
+                    }
+                    if reply.starts_with("HTTP/1.1 ") {
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    } else {
+                        write_sse_reply(&mut socket, &reply).await;
+                    }
                 });
             }
         });
@@ -197,6 +216,7 @@ impl WorkspaceModel {
             endpoint,
             responses,
             requests,
+            hold_reply,
             cancel,
         }
     }
@@ -1108,3 +1128,6 @@ async fn phase1a_daemon_reports_model_preparation_blocked_without_completion() {
     assert_eq!(snapshot["snapshots"][0]["pendingApprovalCount"], 0);
     daemon.shutdown().await;
 }
+
+#[path = "phase1b_workspace.rs"]
+mod phase1b_workspace;

@@ -81,6 +81,8 @@ import type {
   RuntimeProjection,
   SkillDetail,
   SkillSummary,
+  SavePromptSkill,
+  SavePromptSkillResult,
   AvailableSkillSummary,
   SkillLinkResult,
   SkillMarketplaceCatalog,
@@ -1024,6 +1026,7 @@ export interface BootstrapPreloadApi {
   readonly addShellPermissionRule: (rule: Record<string, unknown>) => Promise<readonly Record<string, unknown>[]>;
   readonly listSkillInstallTargets: () => Promise<readonly import('@peer-agent/protocol').SkillInstallTarget[]>;
   readonly listSkills: (workspacePaths?: readonly string[]) => Promise<readonly SkillSummary[]>;
+  readonly saveSkillFromPrompt: (request: SavePromptSkill) => Promise<SavePromptSkillResult>;
   readonly getSkillDetail: (skillId: string, workspacePath?: string | null) => Promise<SkillDetail | null>;
   readonly refreshSkills: (workspacePaths?: readonly string[]) => Promise<readonly SkillSummary[]>;
   readonly uploadSkill: (zipBase64: string) => Promise<SkillSummary | null>;
@@ -1081,6 +1084,8 @@ export interface BootstrapPreloadApi {
   readonly onProjectAgentPresenceChanged: (callback: (update: import('@peer-agent/protocol').PresenceChanged) => void) => () => void;
   readonly onProjectAgentVaultChanged: (callback: (update: import('@peer-agent/protocol').VaultChanged) => void) => () => void;
   readonly onProjectAgentPageUpdated: (callback: (update: import('@peer-agent/protocol').PageUpdated) => void) => () => void;
+  readonly onProjectAgentGroupChatChanged: (callback: (update: import('@peer-agent/protocol').GroupChatChanged) => void) => () => void;
+  readonly onProjectAgentRoutineChanged: (callback: (update: import('@peer-agent/protocol').RoutineChanged) => void) => () => void;
   readonly projectAgentBotTeamsGet: () => Promise<import('@peer-agent/protocol').BotTeamsResult>;
   readonly projectAgentBotTeamsUpdate: (params: import('@peer-agent/protocol').UpdateBotTeams) => Promise<import('@peer-agent/protocol').BotTeamsResult>;
   readonly onProjectAgentBotTeamsChanged: (callback: (teams: import('@peer-agent/protocol').BotTeams) => void) => () => void;

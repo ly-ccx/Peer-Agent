@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 mod bot_direct_step;
+pub mod group_chat;
 pub mod pages;
 pub mod presence;
+pub mod prompt_skill;
+pub mod routine;
 pub mod vault;
 pub mod workspace;
 pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};

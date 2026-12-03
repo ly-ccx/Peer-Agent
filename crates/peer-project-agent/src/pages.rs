@@ -149,13 +149,18 @@ impl<'a> PageService<'a> {
         }
     }
 
-    pub fn check_update_scope(&self, id: &str, expected: u64) -> Result<()> {
+    pub(crate) fn document_revision(&self, id: &str) -> Result<u64> {
         let doc = self.document(id)?;
         if doc.archived {
             return Err(PageError::Archived.into());
         }
-        if doc.revision != expected {
-            return Err(PageError::RevisionConflict(doc.revision).into());
+        Ok(doc.revision)
+    }
+
+    pub fn check_update_scope(&self, id: &str, expected: u64) -> Result<()> {
+        let revision = self.document_revision(id)?;
+        if revision != expected {
+            return Err(PageError::RevisionConflict(revision).into());
         }
         Ok(())
     }
@@ -317,6 +322,43 @@ impl<'a> PageService<'a> {
             Default::default()
         };
         let mut items = Vec::new();
+        let group = params
+            .group_chat_id
+            .as_ref()
+            .map(|id| {
+                crate::group_chat::GroupChatOrchestrator::new(self.home)
+                    .get(id)
+                    .map_err(|_| PageRejection::Domain("NOT_FOUND"))
+            })
+            .transpose()?;
+        if let Some(group) = &group {
+            owners.retain(|owner| {
+                group
+                    .effective_members
+                    .iter()
+                    .any(|member| &member.bot_id == owner)
+            });
+            for id in &group.meta.pinned_page_ids {
+                let Ok(page) = self.get(GetPage {
+                    page_id: id.clone(),
+                    revision: None,
+                }) else {
+                    continue;
+                };
+                let Ok(mut record) = serde_json::from_value::<PageRecord>(page["record"].clone())
+                else {
+                    continue;
+                };
+                if owners.contains(&record.owner_bot_id)
+                    && params.kind.is_none_or(|kind| kind == record.kind)
+                {
+                    record.group_chat_id = Some(group.meta.id.clone());
+                    record.pinned = true;
+                    record.pin_revision = group.meta.revision;
+                    items.push(record);
+                }
+            }
+        }
         if params.group_chat_id.is_none() {
             if params.kind != Some(PageKind::MatterDossier) {
                 items.extend(self.documents.records()?.into_iter().filter(|record| {
@@ -334,7 +376,9 @@ impl<'a> PageService<'a> {
             }
         }
         items.retain_mut(|record| {
-            Self::apply_pin(record, &pins);
+            if group.is_none() {
+                Self::apply_pin(record, &pins);
+            }
             params.pinned.is_none_or(|pinned| record.pinned == pinned)
                 && record.title.to_lowercase().contains(&query)
         });

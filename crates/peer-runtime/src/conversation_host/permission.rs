@@ -315,6 +315,14 @@ impl Host<'_> {
         let permitted = self.direct_reissue.is_none()
             && !force_approval
             && !global_local_read
+            && !(self.direct_background
+                && matches!(
+                    permission,
+                    ProviderPermission::FileWrite
+                        | ProviderPermission::Shell
+                        | ProviderPermission::Mcp
+                        | ProviderPermission::External
+                ))
             && (project_control || automatic(level, permission, risk, inside));
         let automation = self
             .automation_policy

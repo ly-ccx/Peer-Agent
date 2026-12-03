@@ -1,3 +1,5 @@
+export type * from './group-chat.ts';
+export type * from './routine.ts';
 export type * from './persistent-workspace.ts';
 export { isGlobalBotProfile } from './project.ts';
 export { BOT_CONTEXT_BOUNDARY_KIND } from './project.ts';
@@ -1186,6 +1188,7 @@ export * from './appshot.ts';
 export * from './automation.ts';
 export * from './task-overview.ts';
 export * from './skill-marketplace.ts';
+export * from './prompt-skill.ts';
 export * from './delegation.ts';
 export * from './bot-git.ts';
 export * from './model-routing.ts';
