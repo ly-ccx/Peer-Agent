@@ -20,6 +20,7 @@ function ComposerInputSuggestionOverlay({ prediction, candidate, text, i18n }: {
     let frame = 0;
     let previousGeometry: string | undefined;
     let styleDirty = true;
+    let fontMetricsDirty = false;
     let mirrorStyle: Record<string, string> = {};
     let appliedStyles: Record<string, string> = {};
     const range = document.createRange();
@@ -32,7 +33,6 @@ function ComposerInputSuggestionOverlay({ prediction, candidate, text, i18n }: {
       const { scrollTop, scrollLeft } = node;
       const geometry = [left, top, field.width, field.height, scrollTop, scrollLeft].join(':');
       if (!styleDirty && geometry === previousGeometry) return;
-      previousGeometry = geometry;
       if (styleDirty) {
         const style = getComputedStyle(node);
         mirrorStyle = {
@@ -46,9 +46,11 @@ function ComposerInputSuggestionOverlay({ prediction, candidate, text, i18n }: {
         styleDirty = false;
       }
       const styles = { ...mirrorStyle, left: `${left}px`, top: `${top}px`, width: `${field.width}px`, height: `${field.height}px` };
-      for (const [name, value] of Object.entries(styles)) {
-        if (appliedStyles[name] !== value) Object.assign(overlay.style, { [name]: value });
-      }
+      const changedStyles = Object.entries(styles).filter(([name, value]) => appliedStyles[name] !== value);
+      if (geometry === previousGeometry && !fontMetricsDirty && !changedStyles.length) return;
+      previousGeometry = geometry;
+      fontMetricsDirty = false;
+      if (changedStyles.length) Object.assign(overlay.style, Object.fromEntries(changedStyles));
       appliedStyles = styles;
       if (overlay.scrollTop !== scrollTop) overlay.scrollTop = scrollTop;
       if (overlay.scrollLeft !== scrollLeft) overlay.scrollLeft = scrollLeft;
@@ -96,15 +98,16 @@ function ComposerInputSuggestionOverlay({ prediction, candidate, text, i18n }: {
       frame = requestAnimationFrame(() => { frame = 0; measure(); });
     };
     const refreshStyle = () => { styleDirty = true; schedule(); };
+    const refreshFonts = () => { fontMetricsDirty = true; refreshStyle(); };
     const observer = new ResizeObserver(refreshStyle); observer.observe(node);
     const appearance = typeof MutationObserver === 'function' ? new MutationObserver(refreshStyle) : null;
     appearance?.observe(document.documentElement, { attributes: true });
     appearance?.observe(document.body, { attributes: true });
     node.addEventListener('scroll', schedule); window.addEventListener('resize', refreshStyle);
-    document.fonts?.addEventListener('loadingdone', refreshStyle);
+    document.fonts?.addEventListener('loadingdone', refreshFonts);
     measure();
     return () => { observer.disconnect(); appearance?.disconnect(); cancelAnimationFrame(frame); node.removeEventListener('scroll', schedule);
-      window.removeEventListener('resize', refreshStyle); document.fonts?.removeEventListener('loadingdone', refreshStyle); prediction.markPresented(false); };
+      window.removeEventListener('resize', refreshStyle); document.fonts?.removeEventListener('loadingdone', refreshFonts); prediction.markPresented(false); };
   }, [candidate, text, prediction.textareaRef]);
   return <>
     <div ref={mirror} className="input-prediction-mirror" aria-hidden="true">
