@@ -35,6 +35,36 @@ fn by_id(params: &Value) -> Result<&str, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("Expected templateId"))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeBrowserGrant {
+    workspace_id: String,
+    conversation_id: String,
+    tool_call_id: String,
+    operation_id: String,
+}
+
+pub(crate) fn revoke_browser_grant(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let request: RevokeBrowserGrant = parameters(params)?;
+    let host = ctx.project_host.host();
+    if !host
+        .profiles()
+        .read(&request.workspace_id)
+        .is_some_and(|p| p.is_active())
+    {
+        return Ok(json!({"ok":false,"code":"SCOPE_DENIED"}));
+    }
+    let store = peer_store::PolicyStore::new(host.data_home());
+    Ok(store
+        .revoke_browser_call(
+            &request.workspace_id,
+            &request.conversation_id,
+            &request.tool_call_id,
+            &request.operation_id,
+        )
+        .unwrap_or_else(|e| json!({"ok":false,"code":e.code()})))
+}
+
 pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result<Value, RpcError> {
     if matches!(
         method,

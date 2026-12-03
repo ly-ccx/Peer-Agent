@@ -7,6 +7,7 @@ impl NativeModel {
         let fingerprint = format!("{:x}", Sha256::digest(&bytes));
         Ok(PreparedRequest {
             owner: self,
+            browser_images: None,
             body,
             bytes: bytes.into(),
             fingerprint,

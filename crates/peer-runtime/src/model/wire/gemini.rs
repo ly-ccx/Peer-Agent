@@ -47,7 +47,11 @@ pub(super) fn encode(i: &WireInput<'_>) -> Result<Value, ModelError> {
             let mut p = parts(&m["content"])?;
             for c in m["tool_calls"].as_array().unwrap() {
                 if let Some(name) = c["function"]["name"].as_str().filter(|s| !s.is_empty()) {
-                    p.push(json!({"functionCall":{"name":name,"args":arguments(&c["function"]["arguments"])}}));
+                    let mut part = json!({"functionCall":{"name":name,"args":arguments(&c["function"]["arguments"])}});
+                    if let Some(id) = c["browserNativeId"].as_str() {
+                        part["functionCall"]["id"] = json!(id);
+                    }
+                    p.push(part);
                 }
             }
             if !p.is_empty() {

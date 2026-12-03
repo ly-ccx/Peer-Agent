@@ -5,6 +5,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 mod authentication;
+mod browser_images;
+pub use browser_images::{ADMISSION_CHANGED as BROWSER_IMAGE_ADMISSION_CHANGED, BrowserHistory};
 mod observation;
 pub(crate) use observation::ModelObservation;
 mod continuation;
@@ -54,6 +56,7 @@ pub struct NativeModel {
 /// Preflight counting and all physical sends use its original immutable wire bytes.
 pub struct PreparedRequest<'a> {
     owner: &'a NativeModel,
+    browser_images: Option<browser_images::SendBinding>,
     body: Value,
     bytes: bytes::Bytes,
     fingerprint: String,
@@ -73,7 +76,7 @@ pub struct ModelConfig {
 pub struct ModelToolCall {
     pub name: String,
     pub arguments: Value,
-    /// Original Chat tool-call identity and argument text, when supplied by the provider.
+    /// Original provider identity and arguments for Chat calls and associated browser results.
     pub native_chat: Option<(String, String)>,
 }
 pub struct ModelTurn {
@@ -319,6 +322,31 @@ impl NativeModel {
         live: &LiveHistory,
         cancel: &CancellationToken,
     ) -> Result<PreparedRequest<'a>, ModelError> {
+        self.prepare_browser_history(
+            home,
+            conversation_id,
+            context,
+            history,
+            tools,
+            live,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_browser_history<'a>(
+        &'a self,
+        home: &std::path::Path,
+        conversation_id: &str,
+        context: &str,
+        history: &Value,
+        tools: &Value,
+        live: &LiveHistory,
+        cancel: &CancellationToken,
+        browser: Option<BrowserHistory<'_>>,
+    ) -> Result<PreparedRequest<'a>, ModelError> {
         let sources = ToolResultEncoding::collect(history)?;
         let home_buf = home.to_path_buf();
         let conv = conversation_id.to_owned();
@@ -327,7 +355,21 @@ impl NativeModel {
             tokio::task::spawn_blocking(move || sources.materialize(&home_buf, &conv, &mat_cancel))
                 .await
                 .map_err(|_| ModelError::new("model_tool_result_encoding_unavailable"))??;
-        self.prepare_request_with_tool_results(context, history, tools, live, &encoding)
+        let source = browser.map(|policy| browser_images::Source {
+            home,
+            conversation: conversation_id,
+            policy,
+            history,
+        });
+        self.prepare_with_browser(
+            context,
+            history,
+            tools,
+            live,
+            &encoding,
+            source.as_ref(),
+            &|| cancel.is_cancelled(),
+        )
     }
     /// Run a model turn that materializes oversized tool results (> 6000 UTF-16 chars)
     /// into `<home>/conversations/<conversation_id>.tool-results/` before wire encoding,
@@ -373,25 +415,44 @@ impl NativeModel {
         live: &LiveHistory,
         encoding: &ToolResultEncoding,
     ) -> Result<PreparedRequest<'a>, ModelError> {
+        self.prepare_with_browser(context, history, tools, live, encoding, None, &|| false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_with_browser<'a>(
+        &'a self,
+        context: &str,
+        history: &Value,
+        tools: &Value,
+        live: &LiveHistory,
+        encoding: &ToolResultEncoding,
+        source: Option<&browser_images::Source<'_>>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<PreparedRequest<'a>, ModelError> {
         media::admit(history, self.wire)?;
         let mut messages = continuation::lower(history)?;
+        live.ensure_browser_replay_allowed()?;
         live.apply(&self.binding, &mut messages);
         encoding.apply_lowered(&mut messages)?;
-        let body = wire::encode_runtime(
-            self.wire,
-            &wire::WireInput {
-                model: &self.model,
-                system: context,
-                stable_system: None,
-                messages: &messages,
-                tools: tools
-                    .as_array()
-                    .filter(|t| self.wire != wire::Wire::Chat || !t.is_empty())
-                    .map(Vec::as_slice),
-                options: &self.generation,
-            },
-        )?;
-        self.freeze(body)
+        let input = wire::WireInput {
+            model: &self.model,
+            system: context,
+            stable_system: None,
+            messages: &messages,
+            tools: tools
+                .as_array()
+                .filter(|t| self.wire != wire::Wire::Chat || !t.is_empty())
+                .map(Vec::as_slice),
+            options: &self.generation,
+        };
+        if let Some(source) = source {
+            let (body, binding) = source.encode(self.wire, &input, cancel)?;
+            let mut prepared = self.freeze(body)?;
+            prepared.browser_images = binding;
+            Ok(prepared)
+        } else {
+            self.freeze(wire::encode_runtime(self.wire, &input)?)
+        }
     }
     async fn request_builder(
         &self,
@@ -467,6 +528,15 @@ impl PreparedRequest<'_> {
     ) -> Result<ModelTurn, ModelError> {
         use ModelFailurePhase::{Connect, FirstByte, Headers, MidStream, Terminal};
 
+        let admit = || {
+            let host = admit()?;
+            let images = self
+                .browser_images
+                .as_ref()
+                .map(|bound| bound.admit())
+                .transpose()?;
+            Ok((host, images))
+        };
         let model = self.owner;
         let mut stream = Some(stream::Stream::new(model.wire));
         let mut final_observation = None;

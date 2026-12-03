@@ -137,6 +137,9 @@ impl CandidateFacts {
     }
 }
 
+#[path = "browser_evidence.rs"]
+mod browser_evidence;
+
 impl MatterService {
     pub(super) fn save_review(
         &self,
@@ -381,6 +384,9 @@ impl MatterService {
         rows: &mut Vec<Value>,
     ) -> Result<()> {
         let origin = &plan["delegationOrigin"];
+        let scope = json!({"workspaceId":origin["workspaceId"],"matterId":origin["matterId"],
+            "task":{"sessionId":version.session_id,"planId":plan["planId"],"followUpEpoch":version.follow_up_epoch}});
+        rows.retain_mut(|row| self.project_browser_row(row, &scope));
         let worker = origin["workerConversationId"].as_str();
         let mut host_refs = HashSet::new();
         if plan["verificationReport"]["passed"] == true && origin["independentVerifier"] == "passed"
@@ -473,7 +479,12 @@ impl MatterService {
         let active = store
             .read_conversation_execution(id)
             .map_err(|_| unknown_evidence())?;
-        let rows = self.index_rows(refs)?;
+        let mut rows = self.index_rows(refs)?;
+        rows.retain_mut(|row| {
+            let scope =
+                json!({"workspaceId":doc["workspaceId"],"matterId":id,"turnId":row["streamId"]});
+            self.project_browser_row(row, &scope)
+        });
         if rows.len() != refs.len()
             || rows.iter().any(|row| {
                 row["conversationId"] != id

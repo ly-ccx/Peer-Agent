@@ -268,6 +268,12 @@ pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelEr
         return Err(ModelError::new("model_generation_invalid"));
     }
     let generation = GenerationOptions {
+        supports_vision: flat
+            .get("supportsVision")
+            .or_else(|| oauth.and_then(|o| o.get("supportsVision")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        privacy_mode: flat["privacyMode"] == true,
         effort: effort.into(),
         supports_reasoning: reasoning["supported"] == true,
         reasoning_param_style: text(&reasoning, "paramStyle").map(str::to_owned),

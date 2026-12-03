@@ -510,3 +510,93 @@ async fn adr145_direct_approval_currentness_matrix() {
     check_direct_interruption(WaitInterruption::AlterArguments, "stale").await;
     check_direct_interruption(WaitInterruption::LoseLease, "open").await;
 }
+
+#[tokio::test]
+#[ignore = "requires an installed Chromium executable"]
+async fn browser_outcomes_keep_raw_arguments_out_of_durable_core_records() {
+    for (decision, expected, turn) in [
+        (LocalPermissionDecision::Deny, "denied", "browser-denied"),
+        (
+            LocalPermissionDecision::Cancel,
+            "cancelled",
+            "browser-cancelled",
+        ),
+        (
+            LocalPermissionDecision::Approve,
+            "success",
+            "browser-approved",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        fixture(home.path(), cwd.path());
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            ConversationAccess::for_bot(home.path(), WS).unwrap(),
+        );
+        let mut allow = Decision {
+            next: decision,
+            prompts: vec![],
+        };
+        let ids = ["local.browser.session".to_owned()];
+        let options = DirectTurnOptions {
+            workspace_id: WS,
+            workspace: cwd.path(),
+            conversation_id: BOT,
+            turn_id: turn,
+            host_epoch: "browser-test-host",
+            holds_lease: &|| true,
+            allowlist: &ids,
+        };
+        let cancel = CancellationToken::new();
+        let mut direct = runtime
+            .begin_direct_turn(options, &mut allow, None, &cancel)
+            .await
+            .unwrap();
+        let canary = "ONLY-SYNTHETIC-PRIVATE-OWNER-CANARY";
+        let args = json!({"action":"open","targetKey":canary});
+        let digest = peer_protocol::approval_args_digest(&args).unwrap();
+        let call = |args| ModelToolCall {
+            name: "browser_session".into(),
+            arguments: args,
+            native_chat: None,
+        };
+        let outcome = direct.execute(call(args)).await.unwrap().result;
+        assert_eq!(outcome["status"], expected, "{outcome}");
+        if expected == "success" {
+            assert!(outcome["output"]["profileId"].as_str().is_some());
+            let close = direct
+                .execute(call(json!({"action":"close","targetKey":canary})))
+                .await
+                .unwrap();
+            assert_eq!(close.result["status"], "success");
+        }
+        direct.finish().await.unwrap();
+        assert_eq!(allow.prompts[0]["approval"]["argsDigest"], digest);
+        assert!(
+            !serde_json::to_string(&allow.prompts)
+                .unwrap()
+                .contains(canary)
+        );
+        assert_secret_absent(home.path(), canary.as_bytes());
+    }
+}
+
+fn assert_secret_absent(path: &Path, needle: &[u8]) {
+    for entry in fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_secret_absent(&path, needle);
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[path = "direct_turn/browser_canvas.rs"]
+mod browser_canvas;

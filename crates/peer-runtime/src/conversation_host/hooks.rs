@@ -88,7 +88,7 @@ impl Host<'_> {
             "event":phase.name(),"sessionId":self.identity.stream_id,"projectionId":self.projection.id(),
             "conversationId":self.identity.conversation_id,
             "call":{"toolCallId":call.call,"capabilityId":call.capability,"name":call.tool,
-                "arguments":call.args,"mode":self.mode.as_str()}
+                "arguments":crate::providers::browser::argument_record(call.capability,call.args).as_ref().unwrap_or(call.args),"mode":self.mode.as_str()}
         });
         if let Some(result) = result {
             payload["result"] = result.clone();

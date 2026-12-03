@@ -9,6 +9,9 @@ publish = false
 test-fixtures = ["peer-store/test-fixtures"]
 
 [dependencies]
+same-file = "1"
+peer-browser = { path = "../peer-browser" }
+async-trait = "0.1"
 peer-store = { path = "../peer-store" }
 peer-protocol = { path = "../peer-protocol" }
 serde.workspace = true
@@ -55,6 +58,9 @@ nix = { version = "=0.29.0", default-features = false, features = ["fs"] }
 tempfile = "3.23.0"
 
 [dev-dependencies]
+futures-util = "0.3"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+image = { version = "=0.25.8", default-features = false, features = ["png"] }
 tempfile = "3.23.0"
 tokio = { version = "=1.48.0", features = ["test-util"] }
 

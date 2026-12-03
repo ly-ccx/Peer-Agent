@@ -74,7 +74,7 @@ export type VaultChanged = { readonly scope: VaultBotScope } & (
   | { readonly type: 'rule'; readonly revision: number }
 );
 export type BotApprovalDecision = 'allow_once' | 'allow_always' | 'deny';
-export type DecideBotApproval = { readonly workspaceId: string; readonly approvalId: string } & (
+export type DecideBotApproval = { readonly workspaceId: string; readonly approvalId: string; readonly selectedUploadPath?: string } & (
   | { readonly decision: 'approve' | 'reject' | 'deny' | 'cancel'; readonly duration?: 'once' | 'task' | 'denied' }
   | { readonly decision: BotApprovalDecision; readonly operationId: string; readonly expectedPolicyRevision: number | string; readonly ruleScopeOverride?: VaultScopeConstraint }
 );
@@ -144,6 +144,7 @@ export interface PersistentWorkspaceRpc {
   readonly 'vault.templates.delete': Wire<{ readonly templateId: string; readonly expectedRevision: string; readonly operationId: string }, { readonly template: VaultTemplateSummary }>;
   readonly 'vault.rules.list': Wire<IndexQuery & { readonly botScope?: VaultBotScope; readonly decision?: VaultRuleDecision; readonly includeRevoked?: boolean }, IndexWindow<VaultApprovalRule>>;
   readonly 'vault.rules.upsert': Wire<{ readonly rule: Pick<VaultApprovalRule, 'botScope' | 'capability' | 'scopeConstraint' | 'decision'> & { readonly id?: string }; readonly expectedRevision?: number; readonly operationId: string }, { readonly rule: VaultApprovalRule }>;
+  readonly 'vault.browserGrants.revoke': Wire<{ readonly workspaceId: string; readonly conversationId: string; readonly toolCallId: string; readonly operationId: string }, { readonly revoked: true; readonly toolCallId: string }>;
   readonly 'vault.rules.revoke': Wire<{ readonly ruleId: string; readonly expectedRevision: number; readonly operationId: string }, { readonly rule: VaultApprovalRule }>;
   readonly 'page.list': Wire<IndexQuery & { readonly kind?: PageKind; readonly botId?: string; readonly groupChatId?: string; readonly pinned?: boolean; readonly query?: string }, IndexWindow<PageRecord>>;
   readonly 'page.get': Wire<{ readonly pageId: string; readonly revision?: number }, { readonly record: PageRecord } & ({ readonly version: PageVersion; readonly content: string } | { readonly matterRef: PageMatterRef })>;

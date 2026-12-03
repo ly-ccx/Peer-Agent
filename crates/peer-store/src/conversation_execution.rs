@@ -583,6 +583,58 @@ impl ConversationStore {
         let snapshot = snapshot.ok_or(StoreError::ExecutionBusy)?;
         prepare(&mut references, Some((&rows, &snapshot)))
     }
+    /// Admit only the one-time dialog decision for an already dispatched input.
+    /// Both the live Host and these durable facts must identify the same blocked call.
+    pub fn prepare_browser_dialog_decision(
+        &self,
+        token: &mut ConversationExecutionToken,
+        call: &ConversationPendingTool,
+        dialog_id: &str,
+        grant: &str,
+        input: &Value,
+        at: &str,
+    ) -> Result<ConversationMetadataPublication, StoreError> {
+        self.mutate_execution(token, at, None, |run, history| {
+            let [parent] = run.pending_tools.as_slice() else {
+                return Err(StoreError::ExecutionBusy);
+            };
+            if run.phase != Phase::Active
+                || parent.capability_id != "local.browser.interact"
+                || parent.phase != DispatchPhase::Dispatching
+                || call.capability_id != "local.browser.dialog"
+                || call.phase != DispatchPhase::Prepared
+                || call.native_process.is_some()
+                || call.admission.is_none()
+                || call.admission != parent.admission
+                || parent.tool_call_id == call.tool_call_id
+                || parent.message_id == call.message_id
+                || input["toolCallId"] != parent.tool_call_id
+                || !run.handles.iter().any(|h| {
+                    h["handleId"] == dialog_id
+                        && h["toolCallId"] == parent.tool_call_id
+                        && h["state"] == "active"
+                        && h["metadata"]["kind"] == "browser_dialog_pending"
+                        && h["metadata"]["dispatchId"] == parent.dispatch_id
+                        && h["metadata"]["input"] == *input
+                        && h["metadata"]["grantId"] == grant
+                })
+                || !history.history.messages.iter().any(|m| {
+                    m["id"] == parent.message_id
+                        && m["permissionGrants"].as_array().is_some_and(|gs| {
+                            gs.iter().any(|g| {
+                                g["grantId"] == grant
+                                    && g["toolCallId"] == parent.tool_call_id
+                                    && g["granted"] == true
+                            })
+                        })
+                })
+            {
+                return Err(StoreError::ExecutionBusy);
+            }
+            run.pending_tools.push(call.clone());
+            Ok(())
+        })
+    }
     pub fn dispatch_conversation_tool(
         &self,
         token: &mut ConversationExecutionToken,
@@ -852,10 +904,11 @@ impl ConversationStore {
                             Some("stdio" | "streamable_http" | "sse")
                         ))
                 })
-                || peer_protocol::approval_args_digest(&segment["args"])
-                    .ok()
-                    .as_deref()
-                    != Some(pending.args_digest.as_str())
+                || !peer_protocol::browser::matches_recorded_arguments(
+                    &pending.capability_id,
+                    &segment["args"],
+                    &pending.args_digest,
+                )
                 || pending
                     .native_process
                     .as_ref()

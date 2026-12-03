@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>Shipping controls</title>
+<style>
+  button { width: 100px; height: 30px }
+  #scroll { height: 70px; overflow: auto; width: 160px }
+  iframe { width: 250px; height: 78px; border: 0 }
+  #flow { display: flex; gap: 5px }
+</style>
+<button id="guard">Guarded item</button><button id="lazy" hidden>Delayed item</button>
+<div id="scroll" role="listbox" aria-label="Route list" tabindex="0"><div style="height:240px">Routes</div></div>
+<div id="flow"><button id="source">Start move</button><button id="destination">End move</button></div>
+<iframe id="nested" src="/nest" title="Local frame"></iframe>
+<script>
+window.counts = {guard:0, down:0, up:0}
+guard.onpointerdown = () => counts.guard++
+source.onmousedown = () => counts.down++
+destination.onmouseup = () => counts.up++
+window.animateControl = () => {
+  function step(t) { guard.style.transform = 'translateX('+t/100+'px)'; window.stepId = requestAnimationFrame(step) }
+  window.stepId = requestAnimationFrame(step)
+}
+</script>

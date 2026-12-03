@@ -56,6 +56,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "vault.rules.upsert" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.rules.upsert", params)
         }),
+        "vault.browserGrants.revoke" => (Write, crate::vault::revoke_browser_grant),
         "vault.rules.revoke" => (Write, |ctx, params| {
             crate::vault::handle(ctx, "vault.rules.revoke", params)
         }),

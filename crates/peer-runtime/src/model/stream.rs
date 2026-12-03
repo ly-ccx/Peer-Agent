@@ -184,15 +184,27 @@ fn name(value: &Value, limit: usize) -> Result<String, ModelError> {
         .map(str::to_owned)
         .ok_or(ModelError::new("model_call_id_invalid"))
 }
-fn call(name: String, args: &str) -> Result<ModelToolCall, ModelError> {
+fn call(
+    name: String,
+    args: &str,
+    provider_id: Option<String>,
+) -> Result<ModelToolCall, ModelError> {
     let arguments = decode(args.as_bytes(), super::TOOL_ARGUMENT_BYTES)?;
     if !arguments.is_object() {
         return Err(ModelError::new("model_arguments_invalid"));
     }
+    // Only browser checkpoints need a durable link to this wire's original tool call.
+    let native_chat = provider_id
+        .filter(|_| {
+            peer_protocol::browser::BrowserCapability::ALL
+                .iter()
+                .any(|cap| cap.names().0 == name)
+        })
+        .map(|id| (id, args.to_owned()));
     Ok(ModelToolCall {
         name,
         arguments,
-        native_chat: None,
+        native_chat,
     })
 }
 fn finish(
@@ -507,8 +519,8 @@ mod argument_budget_tests {
     fn argument_limit_is_explicit_and_does_not_accept_a_partial_object() {
         let args = serde_json::json!({"content":"a".repeat(super::super::TOOL_ARGUMENT_BYTES)})
             .to_string();
-        assert!(call("write_file".into(), &args).is_err());
-        assert!(call("write_file".into(), "{\"content\":").is_err());
+        assert!(call("write_file".into(), &args, None).is_err());
+        assert!(call("write_file".into(), "{\"content\":", None).is_err());
     }
 
     #[test]

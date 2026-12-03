@@ -99,16 +99,16 @@ fn encode_with_limit(wire: Wire, input: &WireInput<'_>, limit: usize) -> Result<
         }
     }
     if wire == Wire::Gemini {
-        apply_gemini_runtime_dialect(&mut body, input);
+        apply_gemini_runtime_dialect(&mut body, input)?;
     }
     check_limit_with(&body, limit)?;
     Ok(body)
 }
 
-fn apply_gemini_runtime_dialect(body: &mut Value, input: &WireInput<'_>) {
+fn apply_gemini_runtime_dialect(body: &mut Value, input: &WireInput<'_>) -> Result<(), ModelError> {
     if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
         if gemini_requires_function_call_thought_signature(input.model) {
-            lower_gemini_unsigned_function_calls(contents);
+            lower_gemini_unsigned_function_calls(contents)?;
         }
         merge_gemini_consecutive_roles(contents);
         ensure_gemini_ends_with_user_turn(contents);
@@ -134,6 +134,7 @@ fn apply_gemini_runtime_dialect(body: &mut Value, input: &WireInput<'_>) {
             "includeThoughts": true,
         });
     }
+    Ok(())
 }
 
 fn gemini_requires_function_call_thought_signature(model: &str) -> bool {
@@ -149,7 +150,7 @@ fn gemini_requires_function_call_thought_signature(model: &str) -> bool {
 /// checkpoint recovery, or switching models mid-conversation). Rather than forging signatures,
 /// lower unsigned historical tool rounds into factual text observations (mirroring DeepSeek's
 /// historical lowering in `wire/mod.rs`). Authentic signature-bearing turns remain untouched.
-fn lower_gemini_unsigned_function_calls(contents: &mut Vec<Value>) {
+fn lower_gemini_unsigned_function_calls(contents: &mut Vec<Value>) -> Result<(), ModelError> {
     let mut out = Vec::with_capacity(contents.len());
     let mut it = std::mem::take(contents).into_iter().peekable();
     while let Some(entry) = it.next() {
@@ -167,6 +168,16 @@ fn lower_gemini_unsigned_function_calls(contents: &mut Vec<Value>) {
         if !is_unsigned_model_call {
             out.push(entry);
             continue;
+        }
+        if entry["parts"].as_array().into_iter().flatten().any(|p| {
+            p["functionCall"]["name"].as_str().is_some_and(|name| {
+                peer_protocol::browser::BrowserCapability::ALL
+                    .iter()
+                    .any(|cap| cap.names().0 == name)
+            })
+        }) {
+            // Browser evidence cannot be recast as a new user message.
+            return Err(ModelError::new("browser_provider_continuation_unavailable"));
         }
         let mut history = vec![entry];
         while it.peek().is_some_and(|next| {
@@ -192,6 +203,7 @@ fn lower_gemini_unsigned_function_calls(contents: &mut Vec<Value>) {
         }));
     }
     *contents = out;
+    Ok(())
 }
 
 fn merge_gemini_consecutive_roles(contents: &mut Vec<Value>) {

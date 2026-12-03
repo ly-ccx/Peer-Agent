@@ -3,6 +3,7 @@ use super::ModelError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 mod anthropic;
+pub mod browser;
 mod content;
 mod environment;
 mod gemini;
@@ -45,6 +46,10 @@ pub enum ChatDialect {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOptions {
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub privacy_mode: bool,
     #[serde(default)]
     pub chat_dialect: ChatDialect,
     #[serde(default = "default_effort")]
@@ -190,7 +195,16 @@ fn chat(input: &WireInput<'_>) -> Result<Value, ModelError> {
         let mut out = Vec::new();
         let mut it = messages.into_iter().peekable();
         while let Some(m) = it.next() {
-            if m["role"] != "assistant" || m["reasoning_content"].is_string() {
+            if m["role"] != "assistant"
+                || m["reasoning_content"].is_string()
+                || m["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        peer_protocol::browser::BrowserCapability::ALL
+                            .iter()
+                            .any(|cap| call["function"]["name"] == cap.names().0)
+                    })
+                })
+            {
                 out.push(m);
                 continue;
             }

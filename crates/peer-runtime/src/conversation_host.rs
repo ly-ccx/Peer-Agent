@@ -512,6 +512,13 @@ fn read_working_plan_prefix(
 
 impl NativeConversationRuntime {
     pub fn new(home: impl AsRef<Path>, access: ConversationAccess) -> Self {
+        // The Core session host starts before the first Bot turn. A managed open
+        // repeats the check if a previous process tree has not finished exiting.
+        if !access.follows_bot()
+            && peer_browser::managed::TargetManager::recover_after_restart(home.as_ref()).is_err()
+        {
+            eprintln!("browser_profile_cleanup_incomplete");
+        }
         Self {
             home: home.as_ref().into(),
             live: ExecutionRegistry::default(),
@@ -755,7 +762,7 @@ impl NativeConversationRuntime {
             &inventory.source_revision,
         )
         .map_err(HostError)?;
-        let providers = ProviderRegistry::with_extensions(
+        let mut providers = ProviderRegistry::with_extensions(
             &inventory,
             &json!({"recorder":owner}),
             &self.home,
@@ -763,6 +770,9 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if self.access.follows_bot() {
+            providers.add_managed_browser();
+        }
         let projection = providers.project_for_mode(mode, None)?;
         let pipeline = if meta["modelProviderId"].is_string() && meta["model"].is_string() {
             ContextPipeline::open_bound(&self.home, conversation_id, provider_id, model)?
@@ -880,7 +890,9 @@ impl NativeConversationRuntime {
             context_extensions: Vec::new(),
             automation_policy: None,
             claims: Default::default(),
+            browser_dialog: None,
             direct_result: None,
+            browser_dispatch: false,
             project_lease: None,
             direct_call_id: None,
             direct_admitted_at: None,
@@ -1309,6 +1321,9 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if self.access.follows_bot() {
+            providers.add_managed_browser();
+        }
         if let Some(scope) = scope {
             providers.confine_writes(scope.clone());
         }
@@ -1506,7 +1521,9 @@ impl NativeConversationRuntime {
             context_extensions,
             automation_policy: None,
             claims: Default::default(),
+            browser_dialog: None,
             direct_result: None,
+            browser_dispatch: false,
             project_lease,
             direct_call_id: None,
             direct_admitted_at: None,
@@ -1776,6 +1793,9 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if self.access.follows_bot() {
+            providers.add_managed_browser();
+        }
         providers.add_ordinary_tools(options.mode, true);
         if matches!(options.mode, RuntimeMode::Chat | RuntimeMode::Goal) {
             providers.add_working_plan_tool(0);
@@ -1982,7 +2002,9 @@ impl NativeConversationRuntime {
             context_extensions: options.context_extensions.to_vec(),
             automation_policy: options.automation_policy.cloned(),
             claims: Default::default(),
+            browser_dialog: None,
             direct_result: None,
+            browser_dispatch: false,
             project_lease: None,
             direct_call_id: None,
             direct_admitted_at: None,
@@ -2192,6 +2214,9 @@ impl NativeConversationRuntime {
             skills.clone(),
             crate::providers::ShellHostMode::Conversation,
         )?;
+        if self.access.follows_bot() {
+            providers.add_managed_browser();
+        }
         providers.add_ordinary_tools(RuntimeMode::Goal, true);
         for extra in options.extra_providers.drain(..) {
             providers.register(extra);
@@ -2305,7 +2330,9 @@ impl NativeConversationRuntime {
             context_extensions: Vec::new(),
             automation_policy: None,
             claims: Default::default(),
+            browser_dialog: None,
             direct_result: None,
+            browser_dispatch: false,
             project_lease: None,
             direct_call_id: None,
             direct_admitted_at: None,
@@ -2508,7 +2535,9 @@ struct Host<'a> {
     context_extensions: Vec<Value>,
     automation_policy: Option<AutomationPermissionPolicy>,
     claims: resource_claims::Claims,
+    browser_dialog: Option<effect::PendingBrowserDialog>,
     direct_result: Option<DirectToolResult>,
+    browser_dispatch: bool,
     project_lease: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     direct_call_id: Option<String>,
     direct_admitted_at: Option<std::time::Instant>,
@@ -2699,6 +2728,13 @@ impl Host<'_> {
         self.validate_foreground_authority()
     }
     fn source_current(&self) -> Result<(), HostError> {
+        if self.browser_dispatch {
+            self.authority()?;
+            if !self.store.browser_source_matches(&self.expected)? {
+                return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+            }
+            return Ok(());
+        }
         self.source_matches(
             &self.expected.source_revision,
             self.expected.history.content_revision,
@@ -2738,15 +2774,15 @@ impl Host<'_> {
             direct["kind"] = json!("direct_tool_step");
             direct["turnId"] = json!(self.identity.stream_id);
         }
-        self.expected = self
-            .store
-            .commit_message(
-                &self.expected,
-                tagged.as_ref().unwrap_or(message),
-                &now(),
-                None,
-            )?
-            .snapshot;
+        let message = tagged.as_ref().unwrap_or(message);
+        self.expected = if self.browser_dispatch {
+            self.store
+                .commit_browser_dispatch_message(&self.expected, message, &now())?
+        } else {
+            self.store
+                .commit_message(&self.expected, message, &now(), None)?
+        }
+        .snapshot;
         Ok(())
     }
     async fn wait_owned<F: std::future::Future>(
@@ -2769,6 +2805,7 @@ impl Host<'_> {
         }
     }
     async fn finish(&mut self) -> Result<Option<Value>, HostError> {
+        self.providers.close_browsers().await?;
         // The shared loop and all model-observation callbacks have returned.
         // Closing admission cannot replace their actual completion.
         let closing = self
@@ -3369,7 +3406,11 @@ impl crate::turn_loop::TurnHost for Host<'_> {
             .as_mut()
             .ok_or(HostError("native_pipeline_unavailable"))?
             .live
-            .remember(&projected, ids, continuation)
+            .remember_projected(&projected, ids, continuation, |name| {
+                self.projection
+                    .capability(name)
+                    .and_then(peer_protocol::browser::BrowserCapability::from_id)
+            })
             .map_err(|e| HostError(e.code))
     }
 }

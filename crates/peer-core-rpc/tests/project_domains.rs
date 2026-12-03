@@ -57,6 +57,15 @@ async fn spawn_server(
     ProjectTestClient,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
+    spawn_project_connection(data_home, None).await
+}
+async fn spawn_project_connection(
+    data_home: &Path,
+    token: Option<&str>,
+) -> (
+    ProjectTestClient,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
     let (server_read, server_write) = tokio::io::split(server_stream);
     let (client_read, client_write) = tokio::io::split(client_stream);
@@ -65,18 +74,45 @@ async fn spawn_server(
         reverse_request_timeout: Duration::from_secs(5),
         ..CoreServerConfig::new("0.1.0-test", data_home.to_path_buf())
     };
-    let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
+    let handle = if let Some(auth_token) = token {
+        let engine = peer_core_rpc::CoreEngine::new(
+            config,
+            shutdown,
+            Some(peer_core_rpc::DaemonRuntimeMeta {
+                transport: "local-test".into(),
+                endpoint: "isolated-test".into(),
+                auth_token: auth_token.into(),
+            }),
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            let result =
+                peer_core_rpc::serve_connection(engine.clone(), server_read, server_write).await;
+            engine.shutdown_and_drain().await;
+            result
+        })
+    } else {
+        tokio::spawn(serve_io(server_read, server_write, config, shutdown))
+    };
     let mut client = ProjectTestClient {
         reader: BufReader::new(client_read),
         writer: client_write,
         next_id: 1,
         notifications: Vec::new(),
     };
+    if token.is_some() {
+        let rejected = client.call("core.initialize",json!({"protocolVersion":PROTOCOL_VERSION,
+            "client":{"name":"project-domain-test","version":"0.1.0"},"authToken":"incorrect-test-token"})).await;
+        assert!(rejected["error"].is_object(), "{rejected}");
+        let denied = client.call("vault.browserGrants.revoke", json!({})).await;
+        assert!(denied["error"].is_object(), "{denied}");
+    }
     let init = client
         .call(
             "core.initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
+                "authToken": token,
                 "client": { "name": "project-domain-test", "version": "0.1.0" },
             }),
         )
@@ -2628,4 +2664,394 @@ async fn global_bot_rpc_bootstrap_prefs_and_lifecycle() {
     }
     drop(client);
     server.await.unwrap().unwrap();
+}
+
+#[path = "../../peer-browser/tests/fixture/mod.rs"]
+mod browser_fixture;
+
+#[tokio::test]
+#[ignore = "requires an installed Chromium executable"]
+async fn browser_capsules_recheck_identity_hashes_and_grants_on_single_and_batch_reads() {
+    use peer_protocol::LocalAccessLevel;
+    use peer_runtime::{
+        conversation_host::{ConversationAccess, DirectTurnOptions, NativeConversationRuntime},
+        model::ModelToolCall,
+        session_host::{LocalPermissionDecision, PermissionInput},
+    };
+    use peer_store::{PolicyStore, ToolArtifactStore};
+
+    struct Allow;
+    impl PermissionInput for Allow {
+        fn decide<'a>(
+            &'a mut self,
+            _: Value,
+            _: &'a CancellationToken,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalPermissionDecision> + 'a>>
+        {
+            Box::pin(async { LocalPermissionDecision::Approve })
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let checkout = temp.path().join("checkout");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&checkout).unwrap();
+    let origin = browser_fixture::Fixture::start("127.0.0.1", None)
+        .await
+        .unwrap();
+    let at = now_iso();
+    let ws = "evidence-workspace";
+    let conv = "evidence-bot";
+    let turn = "capture-turn";
+    let call_id = "observation-call";
+    ConversationStore::new(&home)
+        .create_project_conversation(
+            &NewProjectConversation {
+                id: Some(conv),
+                title: "Browser evidence",
+                workspace_id: ws,
+                workspace_path: checkout.to_str(),
+                role: "project_agent",
+                parent_conversation_id: None,
+                mode: "project_agent",
+                created_at: &at,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    BotProfileStore::new(&home)
+        .create(&CreateBotProfile {
+            workspace_id: ws,
+            display_name: "Browser evidence",
+            managed: false,
+            agent_conversation_id: conv,
+            avatar_salt: "",
+        })
+        .unwrap();
+    let policy = PolicyStore::new(&home);
+    policy
+        .initialize(LocalAccessLevel::AskBeforeLocal, &at, None)
+        .unwrap();
+    policy.read_or_register(ws, &at).unwrap();
+    let runtime =
+        NativeConversationRuntime::new(&home, ConversationAccess::for_bot(&home, ws).unwrap());
+    let cancel = CancellationToken::new();
+    let caps = [
+        "local.browser.session".into(),
+        "local.browser.navigate".into(),
+        "local.browser.observe".into(),
+        "local.browser.transfer".into(),
+    ];
+    let mut allow = Allow;
+    let mut direct = runtime
+        .begin_direct_turn(
+            DirectTurnOptions {
+                workspace_id: ws,
+                workspace: &checkout,
+                conversation_id: conv,
+                turn_id: turn,
+                host_epoch: "browser-rpc",
+                holds_lease: &|| true,
+                allowlist: &caps,
+            },
+            &mut allow,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let call = |name: &str, arguments| ModelToolCall {
+        name: name.into(),
+        arguments,
+        native_chat: None,
+    };
+    let opened = direct
+        .execute(call("browser_session", json!({"action":"open"})))
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(opened["status"], "success", "{opened}");
+    let profile = &opened["output"]["profileId"];
+    let nav = direct.execute(call("browser_navigate",json!({"url":format!("{}/canvas?token=EVIDENCE-PRIVATE-CANARY",origin.origin),"profileId":profile,"localPreview":true}))).await.unwrap().result;
+    assert_eq!(nav["status"], "success", "{nav}");
+    let captured = direct.execute_with_id(call_id.into(),call("browser_observe",json!({"origin":origin.origin,"profileId":profile,"localPreview":true,"screenshot":true}))).await.unwrap().result;
+    assert_eq!(captured["status"], "success", "{captured}");
+    let sensitive_page = direct
+        .execute(call(
+            "browser_navigate",
+            json!({"url":origin.origin,"profileId":profile,"localPreview":true}),
+        ))
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(sensitive_page["status"], "success");
+    let secret_call = "private-observation";
+    let sensitive = direct.execute_with_id(secret_call.into(),call("browser_observe",json!({"origin":origin.origin,"profileId":profile,"localPreview":true,"screenshot":true}))).await.unwrap().result;
+    assert_eq!(sensitive["status"], "success", "{sensitive}");
+    let token = uuid::Uuid::new_v4().to_string();
+    let (mut client, process) = spawn_project_connection(&home, Some(&token)).await;
+    let revoke = "vault.browserGrants.revoke";
+    let transfer = direct
+        .execute(call(
+            "browser_transfer",
+            json!({"action":"download","origin":origin.origin,
+        "url":format!("{}/transfer-file",origin.origin),"profileId":profile,"localPreview":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(transfer.result["status"], "success", "{}", transfer.result);
+    let raw_header = &transfer.result["output"];
+    assert_eq!(raw_header["sensitivityClass"], "D3");
+    let withdrawn = client.call(revoke,json!({"workspaceId":ws,"conversationId":conv,"toolCallId":transfer.tool_call_id,"operationId":"revoke-d3-transfer"})).await;
+    assert_eq!(withdrawn["result"]["revoked"], true, "{withdrawn}");
+    let attempted = direct.execute(call("browser_transfer",json!({"action":"publish_download","origin":origin.origin,
+        "profileId":profile,"localPreview":true,"transferRef":raw_header["transferRef"],"sha256":raw_header["sha256"],
+        "captureCallId":transfer.tool_call_id,"confirmExecutable":true}))).await.unwrap();
+    assert_ne!(
+        attempted.result["status"], "success",
+        "{}",
+        attempted.result
+    );
+    assert!(attempted.result["output"]["artifactRef"].is_null());
+    direct.finish().await.unwrap();
+    assert!(
+        origin
+            .paths()
+            .iter()
+            .any(|p| p.ends_with("EVIDENCE-PRIVATE-CANARY"))
+    );
+    assert!(origin.port > 0);
+    origin.close().await;
+
+    let reference = format!("tool-result://{call_id}");
+    let ctx = json!({"workspaceId":ws,"turnId":turn});
+    let read = "project.bot.readEvidence";
+    let secret_ref = format!("tool-result://{secret_call}");
+    let secret_open = client
+        .call(read, json!({"evidenceRef":secret_ref,"context":ctx}))
+        .await;
+    let restricted = &secret_open["result"]["browserCapsule"];
+    assert_eq!(restricted["sensitivityClass"], "D3", "{secret_open}");
+    for field in ["origin", "summary", "modelSha256"] {
+        assert!(restricted[field].is_null(), "{field}");
+    }
+    assert!(!secret_open.to_string().contains("fixture-password-2435"));
+    let binding = policy
+        .browser_image_gate(ws)
+        .unwrap()
+        .resolve(ws, conv, secret_call)
+        .unwrap();
+    let store = ToolArtifactStore::new(&home);
+    let access = peer_store::browser_image::ImageAccess {
+        owner_bot_id: ws,
+        conversation_id: conv,
+        tool_call_id: secret_call,
+        grant_active: &|id| id == binding.grant_id,
+    };
+    let header = store
+        .browser_image_header(&binding.artifact, &access, &|| false)
+        .unwrap();
+    assert!(header.raw_digest_only && header.model.is_none());
+    assert!(!store.path(conv, &header.raw).unwrap().exists());
+    assert!(
+        store
+            .read_browser_pixels(&binding.artifact, &access, &|| false)
+            .is_err()
+    );
+    for wrong in [
+        Value::Null,
+        json!({"workspaceId":ws}),
+        json!({"workspaceId":ws,"turnId":"old"}),
+        json!({"workspaceId":"other","turnId":turn}),
+    ] {
+        let one = client
+            .call(read, json!({"evidenceRef":reference,"context":wrong}))
+            .await;
+        assert_eq!(one["result"]["code"], "SCOPE_DENIED", "{one}");
+        let batch = client
+            .call(read, json!({"evidenceRefs":[reference],"context":wrong}))
+            .await;
+        assert_eq!(
+            batch["result"]["items"][0]["code"], "SCOPE_DENIED",
+            "{batch}"
+        );
+    }
+    let single = client
+        .call(read, json!({"evidenceRef":reference,"context":ctx}))
+        .await;
+    let first = &single["result"]["browserCapsule"];
+    assert_eq!(single["result"]["ok"], true, "{single}");
+    assert_eq!(first["identity"]["workspaceId"], ws);
+    assert_eq!(first["toolCallId"], call_id);
+    assert_eq!(first["sensitivityClass"], "D2");
+    assert_eq!(first["modelSha256"].as_str().unwrap().len(), 64);
+    let batch = client
+        .call(read, json!({"evidenceRefs":[reference],"context":ctx}))
+        .await;
+    assert_eq!(&batch["result"]["items"][0]["browserCapsule"], first);
+    assert!(!batch.to_string().contains("EVIDENCE-PRIVATE-CANARY"));
+    let binding = policy
+        .browser_image_gate(ws)
+        .unwrap()
+        .resolve(ws, conv, call_id)
+        .unwrap();
+    let store = ToolArtifactStore::new(&home);
+    let access = peer_store::browser_image::ImageAccess {
+        owner_bot_id: ws,
+        conversation_id: conv,
+        tool_call_id: call_id,
+        grant_active: &|id| id == binding.grant_id,
+    };
+    let header = store
+        .browser_image_header(&binding.artifact, &access, &|| false)
+        .unwrap();
+    let raw = store.path(conv, &header.raw).unwrap();
+    let bytes = fs::read(&raw).unwrap();
+    fs::write(&raw, vec![0u8; bytes.len()]).unwrap();
+    let altered = client
+        .call(read, json!({"evidenceRef":reference,"context":ctx}))
+        .await;
+    assert_eq!(altered["result"]["code"], "SCOPE_DENIED", "{altered}");
+    fs::write(raw, bytes).unwrap();
+    // A transport failure permits retry. Revocation between attempts must prevent
+    // the already prepared body from reaching the HTTP receiver a second time.
+    use peer_runtime::model::{
+        BrowserHistory, LiveHistory, ModelConfig, NativeModel,
+        wire::{GenerationOptions, Wire},
+    };
+    use tokio::io::AsyncReadExt;
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/model", http.local_addr().unwrap());
+    let model = NativeModel::new(
+        ModelConfig {
+            model: "fixture".into(),
+            provider: "fixture".into(),
+            endpoint,
+            wire: Wire::Responses,
+            generation: GenerationOptions {
+                supports_vision: true,
+                ..Default::default()
+            },
+        },
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let history = json!({"messages":[{"role":"assistant","toolCalls":[{"id":call_id,"name":"browser_observe","arguments":"{}","browserProviderCallId":"provider-call"}]},
+        {"role":"tool","toolCallId":call_id,"browserProviderCallId":"provider-call","name":"browser_observe","content":captured["output"].to_string()}]});
+    let live = LiveHistory::default();
+    let tools = json!([]);
+    let make_request = |text_only| {
+        model.prepare_browser_history(
+            &home,
+            conv,
+            "",
+            &history,
+            &tools,
+            &live,
+            &cancel,
+            Some(BrowserHistory {
+                workspace: ws,
+                text_only,
+            }),
+        )
+    };
+    let prepared = make_request(false).await.unwrap();
+    let receive = async |status: &str| {
+        let (mut socket, _) = http.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+            assert!(headers.len() < 32768);
+        }
+        let len = std::str::from_utf8(&headers)
+            .unwrap()
+            .lines()
+            .filter_map(|s| s.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .unwrap()
+            .1
+            .trim()
+            .parse::<usize>()
+            .unwrap();
+        let mut body = vec![0; len];
+        socket.read_exact(&mut body).await.unwrap();
+        socket
+            .write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        String::from_utf8(body).unwrap()
+    };
+    let (failed, first) = tokio::join!(prepared.send(&cancel), receive("503 Unavailable"));
+    assert!(failed.is_err() && first.contains("input_image"));
+    let method = "vault.browserGrants.revoke";
+    let request = json!({"workspaceId":ws,"conversationId":conv,"toolCallId":call_id,"operationId":"revoke-capture"});
+    let other = client.call("project.bot.ensureGlobal", json!({})).await;
+    let other_workspace = other["result"]["workspaceId"].as_str().unwrap();
+    for (field, value) in [
+        ("workspaceId", other_workspace),
+        ("conversationId", "other-conversation"),
+        ("toolCallId", "other-call"),
+    ] {
+        let mut forged = request.clone();
+        forged[field] = json!(value);
+        assert_eq!(client.call(method, forged).await["result"]["ok"], false);
+        assert!(
+            policy
+                .browser_image_gate(ws)
+                .unwrap()
+                .resolve(ws, conv, call_id)
+                .is_ok()
+        );
+    }
+    let revoked = client.call(method, request.clone()).await;
+    assert_eq!(
+        revoked["result"],
+        json!({"ok":true,"revoked":true,"toolCallId":call_id})
+    );
+    assert_eq!(
+        client.call(method, request.clone()).await["result"],
+        revoked["result"]
+    );
+    assert_eq!(
+        prepared.send(&cancel).await.err().unwrap().code,
+        "browser_image_admission_changed"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), http.accept())
+            .await
+            .is_err()
+    );
+    let plain = make_request(true).await.unwrap();
+    let (_, second) = tokio::join!(plain.send(&cancel), receive("400 Fixture"));
+    assert!(second.contains("VISION_UNSUPPORTED_TEXT_ONLY") && second.contains("provider-call"));
+    assert!(!second.contains("input_image") && !second.contains("base64"));
+    let mut changed = request;
+    changed["toolCallId"] = json!(secret_call);
+    let conflict = client.call(method, changed).await;
+    assert_eq!(
+        conflict["result"]["code"],
+        peer_store::vault_rules::RuleError::OperationConflict.code()
+    );
+    assert!(
+        policy
+            .browser_image_gate(ws)
+            .unwrap()
+            .resolve(ws, conv, secret_call)
+            .is_ok()
+    );
+    let one = client
+        .call(read, json!({"evidenceRef":reference,"context":ctx}))
+        .await;
+    let batch = client
+        .call(read, json!({"evidenceRefs":[reference],"context":ctx}))
+        .await;
+    assert_eq!(one["result"]["code"], "SCOPE_DENIED");
+    assert_eq!(batch["result"]["items"][0]["code"], "SCOPE_DENIED");
+    drop(client);
+    process.await.unwrap().unwrap();
 }

@@ -3591,6 +3591,9 @@ impl SessionSupervisor {
                 .saturating_add(outcome.tool_calls as u64);
             updated["delegationOrigin"]["workerTurnsUsed"] = json!(turns_used);
             updated["delegationOrigin"]["workerTurnLimit"] = json!(max_turns.max(1));
+            if let Some(conversation) = worker_conv_id.as_deref() {
+                self.bind_browser_review(&mut updated, conversation)?;
+            }
             if outcome.status == "waiting_agent" {
                 if let Some(ref wcid) = worker_conv_id {
                     updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
@@ -3670,7 +3673,11 @@ impl SessionSupervisor {
                 // verifier; these sessions are delivered on the gate (ADR 137 D1).
                 let verifier_not_required =
                     crate::acceptance::independent_verifier_not_required(&updated);
-                if !verifier_not_required && (verifier_model.is_some() || has_model_review) {
+                if !verifier_not_required
+                    && (verifier_model.is_some()
+                        || has_model_review
+                        || crate::acceptance::browser_review_required(&updated))
+                {
                     // Keep plan status non-terminal while verifying so watchdog/UI
                     // never project premature `result_ready` or wake before verification ends.
                     updated["status"] = json!("executing");
@@ -3926,6 +3933,30 @@ impl SessionSupervisor {
         }
     }
 
+    fn bind_browser_review(
+        &self,
+        plan: &mut Value,
+        conversation: &str,
+    ) -> Result<(), ProjectError> {
+        if crate::acceptance::browser_review_required(plan) {
+            return Ok(());
+        }
+        let (call, _) = self.conversations.fold_committed(
+            conversation,
+            || None,
+            |found, row, _| {
+                if found.is_none() {
+                    *found = crate::acceptance::browser_interaction_call(&row).map(str::to_owned);
+                }
+                Ok(())
+            },
+        )?;
+        if let Some(call) = call {
+            plan["delegationOrigin"]["browserInteractionCallId"] = json!(call);
+        }
+        Ok(())
+    }
+
     pub fn indexed_evidence_refs(&self, plan_id: &str) -> HashSet<String> {
         EvidenceIndexStore::new(&self.data_home)
             .refs_for_plan_and_conversations(Some(plan_id), &[], None)
@@ -4027,6 +4058,12 @@ impl SessionSupervisor {
             return Err(ProjectError::code("session_superseded"));
         }
         let plan_id = plan["planId"].as_str().unwrap_or("").to_owned();
+        if let Some(worker) = plan["delegationOrigin"]["workerConversationId"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            self.bind_browser_review(&mut plan, &worker)?;
+        }
         let evidence = self.indexed_evidence_refs_for_plan(&plan);
         let profile = self.profiles.read(workspace_id);
         let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
@@ -4823,6 +4860,61 @@ mod tests {
     use super::*;
     use crate::CreateBotProfile;
     use tempfile::tempdir;
+
+    #[test]
+    fn browser_review_is_reconstructed_from_committed_worker_results() {
+        let home = tempdir().unwrap();
+        let at = now_iso();
+        let store = ConversationStore::new(home.path());
+        let worker = store
+            .create(
+                &NewConversation {
+                    title: "Worker",
+                    workspace_path: None,
+                    mode: "chat",
+                    created_at: &at,
+                },
+                None,
+            )
+            .unwrap();
+        let id = worker["id"].as_str().unwrap();
+        let append = |call: &str, capability: &str, status: &str, dispatch: &str, allowed: bool| {
+            let grant = format!("grant-{call}");
+            store.append_message_idempotent(id, &json!({
+                "id":call, "role":"assistant", "content":"local.browser.interact",
+                "createdAt":at, "segments":[{"type":"tool-call","toolCallId":call,
+                    "result":{"toolCallId":call,"capabilityId":capability,"status":status,
+                        "evidence":{"toolCallId":call,"permissionGrantId":grant,"dispatchOutcome":dispatch}}}],
+                "permissionGrants":[{"toolCallId":call,"grantId":grant,"granted":allowed}]
+            }), &at, None).unwrap();
+        };
+        let mut plan = json!({"delegationOrigin":{"workerConversationId":id}});
+        append("read", "local.web.fetch", "success", "dispatched", true);
+        append(
+            "denied",
+            "local.browser.interact",
+            "denied",
+            "not_dispatched",
+            false,
+        );
+        append(
+            "stale",
+            "local.browser.interact",
+            "failed",
+            "not_dispatched",
+            true,
+        );
+        let reopened = || SessionSupervisor::new(home.path(), None);
+        reopened().bind_browser_review(&mut plan, id).unwrap();
+        assert!(crate::acceptance::independent_verifier_not_required(&plan));
+        append("click", "local.browser.interact", "failed", "unknown", true);
+        reopened().bind_browser_review(&mut plan, id).unwrap();
+        assert!(!crate::acceptance::independent_verifier_not_required(&plan));
+        assert_eq!(
+            plan["delegationOrigin"]["browserInteractionCallId"],
+            "click"
+        );
+    }
 
     #[test]
     fn supervisor_spawns_approves_promotes_and_controls_sessions() {

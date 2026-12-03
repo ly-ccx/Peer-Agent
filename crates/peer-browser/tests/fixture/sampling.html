@@ -1,0 +1,24 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Local receipt sheet</title>
+<style>body{font:16px sans-serif} button,input{display:block;margin:8px} canvas{display:block}</style>
+<h1>Local receipt sheet</h1>
+<button>Collect receipt</button>
+<label>Notes <input></label>
+<canvas width="84" height="36"></canvas>
+<p id="baseline"></p>
+<!-- shipping-frame -->
+<div id="shipments"></div>
+<script>
+const receipts = document.querySelector('button');
+receipts.onclick = () => receipts.dataset.collected = '1';
+const ctx = document.querySelector('canvas').getContext('2d');
+ctx.fillStyle = 'rgb(13,77,141)'; ctx.fillRect(0,0,84,36);
+for (let i=0; i<220; i++) {
+  const p = document.createElement('p');
+  p.textContent = 'Offline shipment '+ i +' from warehouse '+(i%4);
+  shipments.append(p);
+}
+addEventListener('load', () => {
+  // Report a stable denominator through the document under measurement.
+  for (let i=0;i<4;i++) baseline.textContent = 'Baseline bytes '+new TextEncoder().encode(document.documentElement.outerHTML).length;
+});
+</script></html>

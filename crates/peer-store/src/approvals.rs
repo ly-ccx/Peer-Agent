@@ -80,6 +80,126 @@ impl ApprovalDecision {
         }
     }
 }
+/// A one-time browser decision needs only the latest fact for this approval ID.
+/// Read every other fact under the same cumulative budgets as the bulk log.
+struct BrowserApprovalScan {
+    latest: Option<Value>,
+    count: usize,
+    encoded_bytes: usize,
+    encoded_budget: peer_protocol::JsonLimits,
+    version: Option<crate::files::FileIdentity>,
+}
+
+fn charge_approval(
+    bytes: &[u8],
+    budget: &mut peer_protocol::JsonLimits,
+) -> Result<peer_protocol::DecodedJson, StoreError> {
+    let decoded =
+        peer_protocol::decode_json_bounded(bytes, *budget).map_err(|error| match error {
+            peer_protocol::JsonDecodeError::LimitExceeded => StoreError::HistoryLimit,
+            peer_protocol::JsonDecodeError::InvalidJson => StoreError::HistoryCorrupt,
+        })?;
+    budget.nodes -= decoded.nodes;
+    budget.string_bytes -= decoded.string_bytes;
+    Ok(decoded)
+}
+
+impl BrowserApprovalScan {
+    fn read(
+        path: &Path,
+        workspace: Option<&str>,
+        id: &Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, StoreError> {
+        use std::io::{BufRead, BufReader, Read};
+        let mut scan = Self {
+            latest: None,
+            count: 0,
+            encoded_bytes: 0,
+            encoded_budget: log::RECORD_LIMITS,
+            version: None,
+        };
+        let Some((file, version)) = crate::files::open(path, log::MAX_BYTES as u64)? else {
+            return Ok(scan);
+        };
+        let mut reader = BufReader::new(file.take(version.size));
+        let mut wire_budget = log::RECORD_LIMITS;
+        let mut line = Vec::new();
+        let mut read = 0;
+        loop {
+            log::check_cancel(cancel)?;
+            line.clear();
+            let n = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|_| StoreError::ReadFailed)?;
+            if n == 0 {
+                break;
+            }
+            read += n as u64;
+            let raw = line.strip_suffix(b"\n").ok_or(StoreError::HistoryCorrupt)?;
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            scan.count += 1;
+            if scan.count > 4096 {
+                return Err(StoreError::HistoryLimit);
+            }
+            let decoded = charge_approval(raw, &mut wire_budget)?;
+            validate(&decoded.value, workspace)?;
+            let canonical = peer_protocol::javascript_json_string(&decoded.value)
+                .map_err(|_| StoreError::HistoryLimit)?;
+            scan.encoded_bytes += canonical.len() + 1;
+            if canonical.as_bytes() == raw {
+                scan.encoded_budget.nodes = scan
+                    .encoded_budget
+                    .nodes
+                    .checked_sub(decoded.nodes)
+                    .ok_or(StoreError::HistoryLimit)?;
+                scan.encoded_budget.string_bytes = scan
+                    .encoded_budget
+                    .string_bytes
+                    .checked_sub(decoded.string_bytes)
+                    .ok_or(StoreError::HistoryLimit)?;
+            } else {
+                charge_approval(canonical.as_bytes(), &mut scan.encoded_budget)?;
+            }
+            if decoded.value["approvalId"] == *id {
+                scan.latest = Some(decoded.value);
+            }
+        }
+        if read != version.size || crate::files::identity(path)?.as_ref() != Some(&version) {
+            return Err(StoreError::VersionChanged);
+        }
+        scan.version = Some(version);
+        Ok(scan)
+    }
+
+    fn append(
+        mut self,
+        path: &Path,
+        row: Value,
+        expected: Option<&Value>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, StoreError> {
+        if self.count >= 4096 {
+            return Err(StoreError::HistoryLimit);
+        }
+        if self.latest.as_ref() == Some(&row) {
+            return Ok(row);
+        }
+        if self.latest.as_ref() != expected {
+            return Err(StoreError::ApprovalConflict);
+        }
+        let encoded = log::encode_record(&row)?;
+        charge_approval(&encoded[..encoded.len() - 1], &mut self.encoded_budget)?;
+        if self.encoded_bytes + encoded.len() > log::MAX_BYTES {
+            return Err(StoreError::HistoryLimit);
+        }
+        log::append_checked(path, &encoded, log::MAX_BYTES as u64, self.version, cancel)?;
+        Ok(row)
+    }
+}
+
 pub struct ApprovalStore {
     root: PathBuf,
 }
@@ -113,6 +233,28 @@ impl ApprovalStore {
         }
         Ok(folded.into_values().collect())
     }
+    /// The ID format selects a lookup strategy, never authority. Both strategies
+    /// validate every stored fact for the requested workspace before returning.
+    pub fn find_project_approval(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        if id.starts_with("approval-browser-v1-") {
+            let found = BrowserApprovalScan::read(
+                &self.path(Some(workspace))?,
+                Some(workspace),
+                &json!(id),
+                None,
+            )?;
+            return Ok(found.latest);
+        }
+        Ok(self
+            .list(Some(workspace), None)?
+            .into_iter()
+            .find(|row| row["approvalId"] == id))
+    }
+
     pub fn open(
         &self,
         request: &HostApproval<'_>,
@@ -194,6 +336,16 @@ impl ApprovalStore {
         let parent = log::directory(path.parent().unwrap())?;
         let path = parent.join("approvals.jsonl");
         let _lock = DirectoryLock::acquire(&path, Duration::from_millis(100), cancel)?;
+        if grant_row.is_none()
+            && Self::is_project_turn(&row)
+            && row["capabilityId"]
+                .as_str()
+                .and_then(peer_protocol::browser::BrowserCapability::from_id)
+                .is_some()
+        {
+            return BrowserApprovalScan::read(&path, workspace, &row["approvalId"], cancel)?
+                .append(&path, row, expected, cancel);
+        }
         let mut history = log::read(&path, cancel)?;
         if history.len() >= 4096 {
             return Err(StoreError::HistoryLimit);
@@ -618,4 +770,85 @@ fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
         return Err(bad);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod browser_approval_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn browser_approval_stream_checks_complete_log_budget_and_exact_cas() {
+        const AT: &str = "2026-11-14T04:00:00.000Z";
+        let home = tempfile::tempdir().unwrap();
+        let store = ApprovalStore::new(home.path());
+        let digest = "0".repeat(64);
+        let open = |id| {
+            store
+                .open_project_turn(
+                    &HostApproval {
+                        approval_id: id,
+                        workspace_id: Some("workspace"),
+                        conversation_id: "conv",
+                        stream_id: "turn",
+                        plan_id: None,
+                        session_id: None,
+                        capability_id: "local.browser.navigate",
+                        args_digest: &digest,
+                        policy_revision: "3",
+                        created_at: AT,
+                        deadline_at: None,
+                    },
+                    ProjectTurnApproval {
+                        tool_call_id: "call",
+                        operation_digest: &digest,
+                        scope: &json!("exact origin"),
+                        suggested_rule_scope: None,
+                    },
+                )
+                .unwrap()
+        };
+        open("unrelated");
+        let row = open("target");
+        let path = store.path(Some("workspace")).unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        let decide = |record| {
+            store.decide(
+                record,
+                ApprovalState::Approved,
+                ApprovalDecision::LocalUser,
+                AT,
+                None,
+                None,
+            )
+        };
+        let mut wrong = row.clone();
+        wrong["policyRevision"] = json!("different");
+        assert!(matches!(decide(&wrong), Err(StoreError::ApprovalConflict)));
+        let mut unrelated: Value = serde_json::from_str(original.lines().next().unwrap()).unwrap();
+        unrelated["future"] = json!(vec![0u8; 33000]);
+        let over = format!("{unrelated}\n{unrelated}\n{row}\n");
+        for bad in [
+            original.trim_end().to_string(),
+            original.replace(
+                "unrelated\",\"workspaceId\":\"workspace",
+                "unrelated\",\"workspaceId\":\"wrong",
+            ),
+            over,
+        ] {
+            assert_ne!(bad, original);
+            fs::write(&path, &bad).unwrap();
+            assert!(decide(&row).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::write(&path, original).unwrap();
+        let approved = decide(&row).unwrap();
+        assert_eq!(decide(&row).unwrap(), approved);
+        assert!(
+            store
+                .list(Some("workspace"), None)
+                .unwrap()
+                .contains(&approved)
+        );
+    }
 }

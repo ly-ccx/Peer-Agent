@@ -160,6 +160,7 @@ fn root(host: &NativeProjectHost, request: &UpsertVaultRule) -> Result<Option<Pa
                 return Err(RuleError::NotPersistent);
             }
             let path = match &request.rule.scope_constraint {
+                VaultScopeConstraint::BrowserOrigin(_) => return Ok(None),
                 VaultScopeConstraint::ExactPath { path }
                 | VaultScopeConstraint::Subtree { path } => path,
                 VaultScopeConstraint::RepoIdentity { repository }
