@@ -44,7 +44,7 @@ function verifySignedHelper(path, run) {
 export function prepareMacosCliHelper({
   expectedVersion,
   artifactDir = join(repositoryRoot, 'signed-desktop'),
-  distDir = join(repositoryRoot, 'apps/tui/dist'),
+  distDir = join(repositoryRoot, 'cli-native-dist'),
   platform = process.platform,
   temporaryRoot = tmpdir(),
   runCommand: run = runCommand,

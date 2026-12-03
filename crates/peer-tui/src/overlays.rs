@@ -1,8 +1,7 @@
 //! Pure Frost overlays for Classic & Bot interactive shells.
 //!
 //! Renders docked pickers (`Resume`, `Mode`, `Permissions`, `Theme`, `Language`, `Goals`, `Help`)
-//! and centered modal managers (`Skills`, `MCP`) matching `apps/tui/src/app.tsx` and
-//! `apps/tui/src/goal-status-view.tsx` with zero filesystem or process I/O.
+//! and centered modal managers (`Skills`, `MCP`) with zero filesystem or process I/O.
 
 use crate::{
     commands::{clip_bot_line, format_bot_when},

@@ -1,4 +1,4 @@
-//! Public shell entry vs actual TS scripts/parser, without HOME, JS or a TTY.
+//! Public shell entry against the golden scripts and parser vectors, without HOME, JS or a TTY.
 use serde_json::Value;
 use std::{
     io::Write,
@@ -18,7 +18,7 @@ fn binary() -> std::path::PathBuf {
     path
 }
 #[test]
-fn completion_scripts_help_and_usage_match_actual_ts_and_never_create_data() {
+fn completion_scripts_help_and_usage_match_contract_and_never_create_data() {
     let data = contract();
     let root = tempfile::tempdir().unwrap();
     for case in data["cases"].as_array().unwrap() {
@@ -112,6 +112,23 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
             b"COMP_WORDS=(peer --g); COMP_CWORD=1; _peer; printf '%s\\n' \"${COMPREPLY[@]}\"\n",
         )
         .unwrap();
+    for words in [
+        "skill save-f",
+        "skills save-f",
+        "group new-con",
+        "routine run-n",
+        "page revi",
+        "vault rules rev",
+        "matter ans",
+        "bots matter com",
+        "result --js",
+        "core --daemon --sock",
+        "sessions delete --y",
+        "skills save-from-prompt --dest",
+    ] {
+        let index = words.split_whitespace().count();
+        writeln!(input, "COMP_WORDS=(peer {words}); COMP_CWORD={index}; _peer; printf '%s\\n' \"${{COMPREPLY[@]}}\"").unwrap();
+    }
     drop(input);
     let result = child.wait_with_output().unwrap();
     assert!(
@@ -121,7 +138,7 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        "models\nresume\n--global\n"
+        "models\nresume\n--global\nsave-from-prompt\nsave-from-prompt\nnew-conversation\nrun-now\nrevisions\nrevoke\nanswer\ncomment\n--json\n--socket\n--yes\n--destination\n"
     );
     assert!(result.stderr.is_empty());
 }

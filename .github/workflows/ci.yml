@@ -171,6 +171,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p peer-store --lib lock::tests -- --nocapture
 
+      - name: Check native shell command contracts
+        run: cargo test --locked -p peer-cli --test completions
+
       - name: Build Windows release binaries (peer-native + peer-credential-helper)
         run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
 

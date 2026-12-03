@@ -11,7 +11,7 @@ import { createLlmConfigStore } from '../../apps/desktop/electron/main/llm-confi
 import { resolveProviderCredential } from '../../apps/desktop/electron/main/provider-credential-resolver.mjs';
 import { ensureFreshTokens } from '../../apps/desktop/electron/main/llm-oauth/openai-oauth.mjs';
 import { DEFAULT_SUBSCRIPTION_MODEL } from '../../apps/desktop/electron/main/provider-adapters/openai-model-catalog.mjs';
-import { createTuiSharedModelCredentialStore } from '../../apps/tui/src/model-credential-store.ts';
+import { modelOauthCredentialKey, readModelOAuthTokens, refreshModelOAuthTokens } from '../../packages/credential-helper/src/index.ts';
 import { loadSharedModelSelection } from '../../packages/runtime-node/dist/models-public.js';
 
 function gate() {
@@ -41,7 +41,7 @@ try {
   const client = new CredentialHelperClient(createSubprocessCredentialTransport({
     explicitPath: resolve('target/debug/examples/vault-fixture'), dataHome: home,
   }));
-  // Assert actual production Desktop/TUI writes own the same configuration
+  // Assert actual production Desktop/shared model selection writes own the same configuration
   // directory lock as Rust. Direct fixture setup still uses the raw client.
   let guardedCas = 0;
   const guardedClient = new Proxy(client, { get(target, property) {
@@ -130,39 +130,44 @@ try {
     assert.equal((await renew(credential())).refreshed, false);
   }
 
-  // Public production resolver with real Google refresh form and encrypted Vault.
-
-  const tuiCredentials = createTuiSharedModelCredentialStore({ dataHome: home, client: guardedClient });
-  const tuiSelection = () => {
-    const value = loadSharedModelSelection({ userDataPath: home, credentialId: 'fixture', credentialStore: tuiCredentials });
+  const selectionCredentials = {
+    getOAuthTokens(id: string) {
+      return readModelOAuthTokens(guardedClient, modelOauthCredentialKey(id), ({access, refresh, expires, accountId}) => ({access, refresh, expires, accountId}));
+    },
+    refreshOAuthTokens(id, tokens, authMethod, refresh, validate, force, withConfiguration) {
+      return refreshModelOAuthTokens({ client: guardedClient, key: modelOauthCredentialKey(id), authMethod, tokens, refresh, validate, force, withConfiguration });
+    },
+  };
+  const sharedSelection = () => {
+    const value = loadSharedModelSelection({ userDataPath: home, credentialId: 'fixture', credentialStore: selectionCredentials });
     assert.ok(value?.oauthTokens); return value;
   };
-  reset(); const tui = tuiSelection();
+  reset(); const selection = sharedSelection();
   // Narrow public token views retain their original Vault generation, while
   // unknown encrypted fields survive renewal and are not exposed in that view.
-  assert.equal(Object.hasOwn(tui.oauthTokens!, 'unknown'), false);
-  const tuiPending = tui.refreshOAuthTokens(tui.oauthTokens!, callback); await waitStarted();
+  assert.equal(Object.hasOwn(selection.oauthTokens!, 'unknown'), false);
+  const selectionPending = selection.refreshOAuthTokens(selection.oauthTokens!, callback); await waitStarted();
   assert.throws(credential, /credential_oauth_refresh_pending/);
-  finish.open(); const tuiResult = await tuiPending;
-  assert.equal(tuiResult.tokens.access, 'refreshed-access');
-  assert.equal(Object.hasOwn(tuiResult.tokens, 'unknown'), false);
+  finish.open(); const selectionResult = await selectionPending;
+  assert.equal(selectionResult.tokens.access, 'refreshed-access');
+  assert.equal(Object.hasOwn(selectionResult.tokens, 'unknown'), false);
   assert.deepEqual(JSON.parse(client.getSecret(key)!).unknown, old.unknown);
-  assert.equal((await tui.refreshOAuthTokens(tuiResult.tokens, callback)).refreshed, false);
-  reset(); const staleTui = tuiSelection(); client.setSecret(key, JSON.stringify(old));
-  await assert.rejects(staleTui.refreshOAuthTokens(staleTui.oauthTokens!, callback), /credential_oauth_changed/);
-  reset(); const staleConfig = tuiSelection(); store.updateProvider(model.id, { enabled: false });
+  assert.equal((await selection.refreshOAuthTokens(selectionResult.tokens, callback)).refreshed, false);
+  reset(); const staleSelection = sharedSelection(); client.setSecret(key, JSON.stringify(old));
+  await assert.rejects(staleSelection.refreshOAuthTokens(staleSelection.oauthTokens!, callback), /credential_oauth_changed/);
+  reset(); const staleConfig = sharedSelection(); store.updateProvider(model.id, { enabled: false });
   await assert.rejects(staleConfig.refreshOAuthTokens(staleConfig.oauthTokens!, callback), /credential_oauth_configuration_changed/);
   store.updateProvider(model.id, { enabled: true });
 
-  // Actual Desktop and TUI hosts admit hint-only changes during HTTP, while
+  // Actual Desktop and shared model selection hosts admit hint-only changes during HTTP, while
   // endpoint/auth/header changes still reject the late credential commit.
   const configurationFile=join(home,'llm-providers.json');
   const baseConfiguration=readFileSync(configurationFile,'utf8');
   let bindingCases=0;
-  for(const host of ['desktop','tui']) for(const change of ['hints','endpoint','auth','headers']) {
+  for(const host of ['desktop','shared']) for(const change of ['hints','endpoint','auth','headers']) {
     withModelConfigLock(configurationFile,()=>writeFileSync(configurationFile,baseConfiguration));
     reset();
-    const selection=host==='tui'?tuiSelection():null;
+    const selection=host==='shared'?sharedSelection():null;
     const pending=selection?selection.refreshOAuthTokens(selection.oauthTokens!,callback):renew(credential());
     const settled=pending.then(value=>({value,error:null}),error=>({value:null,error}));
     await waitStarted();
@@ -183,9 +188,9 @@ try {
   withModelConfigLock(configurationFile,()=>writeFileSync(configurationFile,baseConfiguration));
   console.log(JSON.stringify({operationalBindingHostCases:bindingCases}));
   assert.ok(readFileSync(join(home, 'credentials.vault.json')).length);
-  assert.ok(guardedCas >= 10, 'actual Desktop and TUI refresh CAS calls must use the guarded client');
+  assert.ok(guardedCas >= 10, 'actual Desktop and shared model selection refresh CAS calls must use the guarded client');
   console.log(JSON.stringify({configurationGuardedVaultCas:guardedCas,httpWaitReleasedConfigLock:true}));
-  console.log('Actual Desktop/TUI/SharedSelection -> encrypted Rust Vault pre-dispatch refresh, HTTP, late login/logout, unknown outcome, recovery, narrow-view generation and Google resolver passed.');
+  console.log('Actual Desktop/shared model selection/SharedSelection -> encrypted Rust Vault pre-dispatch refresh, HTTP, late login/logout, unknown outcome, recovery, narrow-view generation and Google resolver passed.');
 } finally {
   finish.open(); server.closeAllConnections();
   await new Promise<void>(done => server.close(() => done()));

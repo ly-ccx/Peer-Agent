@@ -1,7 +1,6 @@
 //! Pure Peer Frost Goal status side panel, narrow compact bar, and Plan approval dock.
 //!
 //! Strictly pure Ratatui display primitives with zero filesystem or process I/O.
-//! Mirrors `apps/tui/src/{goal-status-view.tsx, goal-status-model.ts, plan-mode.ts}`.
 
 use crate::{
     classic_view::wrap_plain_lines,

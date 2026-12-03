@@ -1,4 +1,4 @@
-//! Pure Peer Frost 2.0 visual system and semantic chrome tokens (mirrors `apps/tui/src/tui-theme.ts`).
+//! Pure Peer Frost 2.0 visual system and semantic chrome tokens.
 //!
 //! Strictly pure display constants and helpers with zero filesystem or process I/O.
 
@@ -211,7 +211,7 @@ pub static LIGHT_PALETTE: TuiPalette = TuiPalette {
     diff_meta: Color::Rgb(0x61, 0x6A, 0x79),
 };
 
-// Shared picker & chrome glyphs (`apps/tui/src/tui-theme.ts`)
+// Shared picker & chrome glyphs
 pub const CARET_SELECTED: &str = "› ";
 pub const CARET_IDLE: &str = "  ";
 pub const CHECK_CURRENT: &str = " ✓";
@@ -244,7 +244,7 @@ pub fn palette_for(scheme: ThemeScheme) -> &'static TuiPalette {
     }
 }
 
-/// Context usage accent for the status-bar meter (`apps/tui/src/tui-theme.ts`).
+/// Context usage accent for the status-bar meter.
 pub fn context_usage_color(percent: Option<u8>, palette: &TuiPalette) -> Color {
     match percent {
         Some(p) if p >= 90 => palette.danger,
@@ -253,7 +253,7 @@ pub fn context_usage_color(percent: Option<u8>, palette: &TuiPalette) -> Color {
     }
 }
 
-/// Topbar subscription quota color (`apps/tui/src/tui-subscription-quota.ts`).
+/// Topbar subscription quota color.
 pub fn subscription_quota_color(remaining: Option<u8>, palette: &TuiPalette) -> Color {
     match remaining {
         Some(r) if r <= 10 => palette.danger,
@@ -279,7 +279,7 @@ pub fn format_topbar_quota(remaining: u8, plan_label: Option<&str>, locale: TuiL
     }
 }
 
-/// Visual block meter (`███░░░`) matching `apps/tui/src/composer-status-view.tsx`.
+/// Visual block meter (`███░░░`)
 pub fn context_meter_parts(percent: Option<u8>, width: usize) -> (String, String) {
     if width == 0 {
         return (String::new(), String::new());

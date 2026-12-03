@@ -22,7 +22,7 @@ export function classifyChanges({ event, ref, headRef, mode, files }) {
   return {
     l2_full: l2,
     docs_only: docsOnly,
-    rust: affected(/^(crates\/|Cargo\.(toml|lock)$|\.cargo\/|scripts\/native-cli\/|packages\/protocol\/)/),
+    rust: affected(/^(crates\/|Cargo\.(toml|lock)$|\.cargo\/|scripts\/native-cli\/|packages\/(?:protocol|npm-cli)\/|scripts\/(?:package-cli-archive|prepare-macos-cli-helper)(?:\.test)?\.mjs$)/),
     desktop: affected(
       /^(apps\/desktop\/|packages\/|crates\/peer-(core-rpc|project-agent|protocol|runtime|store|credential-helper)\/|capabilities\/|Cargo\.(toml|lock)$|\.cargo\/)/,
       // Desktop launches this binary with "core --stdio". Its argument

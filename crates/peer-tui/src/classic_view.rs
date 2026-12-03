@@ -1,6 +1,6 @@
 //! Full Classic interactive chat shell view (`peer --classic` & `peer sessions resume <id>`).
 //!
-//! Styled with Peer Frost tokens (`apps/tui/src/app.tsx`, `b3-wordmark.ts`, `composer-status-view.tsx`)
+//! Styled with Peer Frost tokens
 //! over bounded display items, byte-LRU Markdown/code/diff cache, reading-anchor virtualization,
 //! two-column Crush role rails (`YOU`/`PEER`), centered B3 welcome composer dock, inline
 //! `ModelPicker` dock, topbar subscription quota, and `ComposerStatusBar` visual meter.
@@ -134,7 +134,7 @@ pub struct ClassicView<'a> {
     pub wrap_cache: &'a mut ByteBudgetLru<WrapCacheKey, RenderedBlock>,
 }
 
-/// Outer Frost breathing margins (`apps/tui/src/responsive-layout.ts`).
+/// Outer Frost breathing margins.
 pub fn responsive_outer_padding(width: u16, height: u16) -> (u16, u16) {
     let hpad = if width >= 120 {
         3

@@ -1,8 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLI_EXIT } from '../../apps/tui/src/cli-exit.ts';
-import { resolvePeerDataHome } from '../../apps/tui/src/cli-data-home.ts';
 import { digestApprovalArgs } from '../../packages/runtime-node/src/project-agent/permission-operation.mjs';
 import { normalizeSessionExecutionIdentity, normalizeExecutionResourceScope } from '../../packages/protocol/src/session-control.ts';
 import { collectToolEvidenceRefs } from '../../packages/runtime-core/src/evidence.ts';
@@ -23,14 +21,10 @@ const dataHomeCases = [
   { env: { PEER_AGENT_HOME: '\ufeff/fixture/custom\ufeff' }, expected: '/fixture/custom' },
   { env: { PEER_AGENT_HOME: '/fixture/nel\u0085' }, expected: '/fixture/nel\u0085' },
 ].map(input => ({ ...input, home: '/fixture/home' }));
-for (const input of dataHomeCases) {
-  const actual = resolvePeerDataHome(input.env);
-  if (actual !== input.expected) throw Error(`TS data home disagrees: ${actual}`);
-}
 const contract = {
   version: 1,
   governance: 'ADR 129–131 (review drafts 116–118)',
-  exitCodes: CLI_EXIT,
+  exitCodes: { ok: 0, runtime: 1, usage: 2, auth: 3, cancelled: 4, maxTurns: 5, waitingUser: 6, goalFailed: 7, botReplyPending: 8 },
   dataHomeCases,
   approvalDigestCases: inputs.map(([name, input]) => ({ name, input, expected: digestApprovalArgs(input) })),
   admission: { maxDigestBytes: 1048576, maxJsonDepth: 64, maxSafeInteger: 9007199254740991 },

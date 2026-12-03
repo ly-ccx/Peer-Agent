@@ -1,6 +1,5 @@
 //! Pure command parser, monotonic card numbering, and ADR 122 text formatters.
 //!
-//! Mirrors `apps/tui/src/project-agent/commands.ts` and `bot-list-format.ts`.
 
 use crate::terminal_text;
 use std::collections::HashMap;

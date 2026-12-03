@@ -1452,7 +1452,7 @@ pub fn render_markdown_themed(
             continue;
         }
 
-        // Headings (`apps/tui/src/tui-theme.ts` MARKDOWN_CHROME)
+        // Headings
         if let Some(h3) = trimmed.strip_prefix("### ") {
             let mut segs = vec![InlineSegment::plain(
                 HEADING_H3.to_owned(),
