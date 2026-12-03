@@ -190,8 +190,10 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
 }
 
 async function checkMatterDelivery(page, matterId, completion) {
+  const row = page.locator(`[data-matter-row="${matterId}"]`);
+  await row.waitFor({ state: 'attached' });
   await openWorkPanel(page);
-  await page.locator(`[data-matter-row="${matterId}"]`).click();
+  await row.click();
   const dossier = page.locator('.ws-matter');
   await dossier.getByText(completion, { exact: true }).waitFor();
   await dossier.getByRole('button', { name: '关闭手册', exact: true }).click();
@@ -277,8 +279,9 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const [child] = children;
   const matterId = child.matterId;
   assert.ok(matterId);
+  const dossier = await until(() => history(home, { conversationId: matterId }),
+    rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
   await checkMatterDelivery(page, matterId, completion);
-  const dossier = history(home, { conversationId: matterId });
   const terminalEvents = jsonLines(path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl'))
     .filter(event => event.kind === 'session_ended' && event.sessionId === child.sessionId);
   assert.equal(terminalEvents.length, 1);
