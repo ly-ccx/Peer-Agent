@@ -282,14 +282,14 @@ impl InputQueue {
     fn with_lock<T>(
         &self,
         workspace_id: &str,
-        f: impl FnOnce() -> Result<T, ProjectError>,
+        f: impl FnOnce(&DirectoryLock) -> Result<T, ProjectError>,
     ) -> Result<T, ProjectError> {
         let qfile = self.queue_file(workspace_id)?;
         if let Some(parent) = qfile.parent() {
             fs::create_dir_all(parent).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         }
-        let _lock = DirectoryLock::acquire(&qfile, LOCK_TIMEOUT, None)?;
-        f()
+        let lock = DirectoryLock::acquire_recoverable(&qfile, LOCK_TIMEOUT, None)?;
+        f(&lock)
     }
 
     fn read_inputs_unlocked(&self, workspace_id: &str) -> Result<Vec<ProjectInput>, ProjectError> {
@@ -387,7 +387,7 @@ impl InputQueue {
             return Err(ProjectError::code("INVALID_SURFACE"));
         }
         let text = request.text.trim();
-        self.with_lock(ws, || {
+        self.with_lock(ws, |lock| {
             let existing = self.read_inputs_unlocked(ws)?;
             if let Some(found) = existing.into_iter().find(|r| r.input_id == input_id) {
                 if found.thread_target != target {
@@ -398,6 +398,7 @@ impl InputQueue {
             let normalized_attachments = if request.attachments.is_empty() {
                 None
             } else {
+                lock.check_owned()?;
                 Some(crate::attachments::persist_input_attachments(
                     &self.runtime_root.join(ws),
                     &request.attachments,
@@ -445,6 +446,7 @@ impl InputQueue {
             let mut line = serde_json::to_string(&row)
                 .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
             line.push('\n');
+            lock.check_owned()?;
             let mut handle = OpenOptions::new()
                 .read(true)
                 .create(true)
@@ -642,7 +644,7 @@ impl InputQueue {
         workspace_id: &str,
         run: impl FnOnce() -> Result<T, ProjectError>,
     ) -> Result<T, ProjectError> {
-        self.with_lock(workspace_id, || {
+        self.with_lock(workspace_id, |lock| {
             let (inputs, cursor, _, executed) = self.delivery_snapshot(workspace_id)?;
             if inputs[executed..].iter().any(|input| {
                 input.thread_target.is_main()
@@ -650,6 +652,7 @@ impl InputQueue {
             }) {
                 return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
             }
+            lock.check_owned()?;
             run()
         })
     }
@@ -705,11 +708,25 @@ impl InputQueue {
         if !is_valid_workspace_id(ws) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
-        self.with_lock(ws, || {
+        // An already-delivered queue requires no cursor write. A legacy ownerless
+        // input lock must not block unrelated durable wakes on this read path.
+        if let Ok((inputs, cursor, delivered, executed)) = self.delivery_snapshot(ws)
+            && executed == delivered
+            && delivered == inputs.len()
+            && cursor.completed_input_ids.is_empty()
+            && cursor.explicit_retries.is_empty()
+        {
+            return Ok(ConsumeOutcome {
+                consumed: Vec::new(),
+                pending_execution: Vec::new(),
+            });
+        }
+        self.with_lock(ws, |lock| {
             let (inputs, mut cursor, start, _) = self.delivery_snapshot(ws)?;
             let mut consumed = Vec::new();
             for item in &inputs[start..] {
                 let msg = item.conversation_message()?;
+                lock.check_owned()?;
                 conversations
                     .append_message_idempotent(&route(item)?, &msg, &item.created_at, None)
                     .map_err(|error| match error.code() {
@@ -720,9 +737,11 @@ impl InputQueue {
                     })?;
                 cursor.input_id = Some(item.input_id.clone());
                 cursor.consumed_at = Some(now_iso());
+                lock.check_owned()?;
                 self.write_cursor_state(ws, &cursor)?;
                 consumed.push(item.clone());
             }
+            lock.check_owned()?;
             let pending_execution =
                 self.compute_pending_execution(ws, &inputs, &mut cursor, &[], &[])?;
             Ok(ConsumeOutcome {
@@ -744,10 +763,11 @@ impl InputQueue {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let ws = workspace_id.trim();
-        self.with_lock(ws, || {
+        self.with_lock(ws, |lock| {
             let inputs = self.read_inputs_unlocked(ws)?;
             let mut cursor = self.read_checked_cursor(ws)?;
             Self::cursor_offsets(&inputs, &cursor)?;
+            lock.check_owned()?;
             self.compute_pending_execution(
                 ws,
                 &inputs,
@@ -861,7 +881,7 @@ impl InputQueue {
         if target_id.is_empty() {
             return Ok(false);
         }
-        self.with_lock(ws, || {
+        self.with_lock(ws, |lock| {
             let inputs = self.read_inputs_unlocked(ws)?;
             let mut cursor = self.read_checked_cursor(ws)?;
             Self::cursor_offsets(&inputs, &cursor)?;
@@ -907,6 +927,7 @@ impl InputQueue {
             let mut next_completed: Vec<String> = acked.into_iter().collect();
             next_completed.sort();
             cursor.completed_input_ids = next_completed;
+            lock.check_owned()?;
             self.write_cursor_state(ws, &cursor)?;
             Ok(true)
         })
@@ -986,6 +1007,27 @@ mod tests {
     use super::*;
     use peer_store::NewProjectConversation;
     use tempfile::tempdir;
+
+    #[test]
+    fn idle_delivery_proceeds_with_a_legacy_ownerless_input_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let queue = InputQueue::new(home.path());
+        let workspace = "test-workspace";
+        let path = queue.queue_file(workspace).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = DirectoryLock::acquire(&path, Duration::ZERO, None).unwrap();
+        let outcome = queue
+            .consume(
+                workspace,
+                "main",
+                &ConversationStore::new(home.path()),
+                true,
+            )
+            .unwrap();
+        assert!(outcome.consumed.is_empty());
+        assert!(outcome.pending_execution.is_empty());
+        assert!(legacy.check_owned().is_ok());
+    }
 
     #[test]
     fn submit_consume_idempotency_and_execution_cursor_work() {
