@@ -3634,9 +3634,21 @@ test('E2E: upgraded Automation owner attests a real Daemon and observes one migr
   git('init');
   git('-c', 'user.name=Phase 1B fixture', '-c', 'user.email=phase1b@example.invalid', 'commit', '--allow-empty', '-m', 'Temporary automation baseline');
   const requests = [];
+  let modelBehavior = 'complete';
+  let activeResponse;
   const endpoint = await startMockSseServer(({ body, res }) => {
     requests.push(body);
+    if (modelBehavior === 'reject') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Fixture rejected this run', type: 'invalid_request_error' } }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (modelBehavior === 'hold') {
+      activeResponse = res;
+      res.flushHeaders();
+      return;
+    }
     res.end(sseText('', 'Migrated Routine completed.'));
   });
   let client;
@@ -3682,6 +3694,8 @@ test('E2E: upgraded Automation owner attests a real Daemon and observes one migr
     legacyStore,
   });
   try {
+    await assert.rejects(owner.applicationService.runNow({ automationId: legacy.automationId }), /peer_core_not_ready/);
+    assert.deepEqual(legacyStore.listRuns({ automationId: legacy.automationId }), []);
     await client.start();
     const created = await bridge.projectBotCreate({ workspacePath: workspace, name: 'Migration Bot', startFamiliarize: false });
     assert.equal(created.ok, true, JSON.stringify(created));
@@ -3707,7 +3721,32 @@ test('E2E: upgraded Automation owner attests a real Daemon and observes one migr
     assert.deepEqual(await owner.start({ ownsPackagedInstance: true }), cutover);
     assert.equal(requests.length, 1);
     assert.match(JSON.stringify(requests[0]), /MIGRATED-ONCE-THROUGH-DESKTOP/);
+
+    async function waitForRun(runId, predicate) {
+      const deadline = Date.now() + 15_000;
+      let run;
+      do {
+        run = await owner.applicationService.getRun({ runId });
+        if (run && predicate(run)) return run;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      } while (Date.now() < deadline);
+      assert.fail('Routine did not reach the expected state: ' + JSON.stringify(run));
+    }
+
+    // Cancel after the model request actually starts; the daemon owns settlement.
+    modelBehavior = 'hold';
+    const manual = await owner.applicationService.runNow({ automationId: legacy.automationId });
+    await waitForRun(manual.runId, run => run.status === 'running' && activeResponse);
+    await owner.applicationService.cancelRun({ runId: manual.runId });
+    await waitForRun(manual.runId, run => run.status === 'cancelled' && activeResponse.destroyed);
+
+    modelBehavior = 'reject';
+    const next = await owner.applicationService.runNow({ automationId: legacy.automationId });
+    const failed = await waitForRun(next.runId, run => run.status === 'failed');
+    assert.ok(failed.failureReason, 'the persisted run must explain the failure after admission');
+    assert.equal((await owner.applicationService.getRun({ runId: manual.runId })).status, 'cancelled');
   } finally {
+    activeResponse?.destroy();
     owner.dispose();
     await client.dispose();
     await endpoint.close();

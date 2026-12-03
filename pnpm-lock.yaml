@@ -26,15 +26,9 @@ importers:
 
   apps/desktop:
     dependencies:
-      '@modelcontextprotocol/sdk':
-        specifier: ^1.29.0
-        version: 1.29.0(zod@4.4.3)
       '@openuidev/react-lang':
         specifier: 1.0.0
         version: 1.0.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(zod@4.4.3)
-      '@peer-agent/chat-kernel':
-        specifier: workspace:*
-        version: link:../../packages/chat-kernel
       '@peer-agent/conversation-store':
         specifier: workspace:*
         version: link:../../packages/conversation-store
@@ -62,9 +56,6 @@ importers:
       '@peer-agent/system-context':
         specifier: workspace:*
         version: link:../../packages/system-context
-      '@peer-agent/task-thread':
-        specifier: workspace:*
-        version: link:../../packages/task-thread
       '@peer-agent/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -101,9 +92,6 @@ importers:
       yaml:
         specifier: ^2.9.0
         version: 2.9.0
-      zod:
-        specifier: 4.4.3
-        version: 4.4.3
     devDependencies:
       '@electron/asar':
         specifier: 3.4.1
@@ -129,6 +117,9 @@ importers:
       electron-builder:
         specifier: ^26.0.12
         version: 26.15.2(electron-builder-squirrel-windows@26.15.2)
+      fast-check:
+        specifier: 4.3.0
+        version: 4.3.0
       tailwindcss:
         specifier: ^4.3.0
         version: 4.3.0
@@ -208,16 +199,6 @@ importers:
       '@types/react':
         specifier: 19.2.17
         version: 19.2.17
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-
-  packages/chat-kernel:
-    dependencies:
-      '@peer-agent/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-    devDependencies:
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
@@ -335,19 +316,6 @@ importers:
       '@peer-agent/runtime-core':
         specifier: workspace:*
         version: link:../runtime-core
-
-  packages/task-thread:
-    dependencies:
-      '@peer-agent/i18n':
-        specifier: workspace:*
-        version: link:../i18n
-      '@peer-agent/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-    devDependencies:
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
 
   packages/ui:
     dependencies:
@@ -1584,6 +1552,10 @@ packages:
     engines: {node: '>= 10.17.0'}
     hasBin: true
 
+  fast-check@4.3.0:
+    resolution: {integrity: sha512-JVw/DJSxVKl8uhCb7GrwanT9VWsCIdBkK3WpP37B/Au4pyaspriSjtrY2ApbSFwTg3ViPfniT13n75PhzE7VEQ==}
+    engines: {node: '>=12.17.0'}
+
   fast-deep-equal@3.1.3:
     resolution: {integrity: sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==}
 
@@ -2205,6 +2177,9 @@ packages:
 
   pump@3.0.4:
     resolution: {integrity: sha512-VS7sjc6KR7e1ukRFhQSY5LM2uBWAUPiOPa/A3mkKmiMwSmRFUITt0xuj+/lesgnCv+dPIEYlkzrcyXgquIHMcA==}
+
+  pure-rand@7.0.1:
+    resolution: {integrity: sha512-oTUZM/NAZS8p7ANR3SHh30kXB+zK2r2BPcEn/awJIbOvq82WoMN4p62AWWp3Hhw50G0xMsw1mhIBLqHw64EcNQ==}
 
   pvtsutils@1.3.6:
     resolution: {integrity: sha512-PLgQXQ6H2FWCaeRak8vvk1GW462lMxB5s3Jm673N82zI4vqtVUPuZdffdZbPDFRoU8kAhItWFtPCWiPpp4/EDg==}
@@ -4007,6 +3982,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  fast-check@4.3.0:
+    dependencies:
+      pure-rand: 7.0.1
+
   fast-deep-equal@3.1.3: {}
 
   fast-uri@3.1.2: {}
@@ -4577,6 +4556,8 @@ snapshots:
     dependencies:
       end-of-stream: 1.4.5
       once: 1.4.0
+
+  pure-rand@7.0.1: {}
 
   pvtsutils@1.3.6:
     dependencies:

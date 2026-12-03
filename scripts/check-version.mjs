@@ -10,7 +10,6 @@ const packageJsonFiles = [
   'package.json',
   'apps/desktop/package.json',
   'apps/tui/package.json',
-  'packages/chat-kernel/package.json',
   'packages/i18n/package.json',
   'packages/npm-cli/package.json',
   // Open Runtime libraries — public packages and private host adapter share product VERSION.
@@ -19,7 +18,6 @@ const packageJsonFiles = [
   'packages/runtime-sdk/package.json',
   'packages/runtime-node/package.json',
   'packages/interactive-content/package.json',
-  'packages/task-thread/package.json',
   'packages/ui/package.json',
 ];
 
