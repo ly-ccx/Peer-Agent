@@ -113,6 +113,7 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
         )
         .unwrap();
     for words in [
+        "skill save-f",
         "skills save-f",
         "group new-con",
         "routine run-n",
@@ -120,6 +121,9 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
         "vault rules rev",
         "matter ans",
         "bots matter com",
+        "result --js",
+        "core --daemon --sock",
+        "sessions delete --y",
         "skills save-from-prompt --dest",
     ] {
         let index = words.split_whitespace().count();
@@ -134,7 +138,7 @@ fn printed_bash_completion_actually_completes_models_and_session_actions() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        "models\nresume\n--global\nsave-from-prompt\nnew-conversation\nrun-now\nrevisions\nrevoke\nanswer\ncomment\n--destination\n"
+        "models\nresume\n--global\nsave-from-prompt\nsave-from-prompt\nnew-conversation\nrun-now\nrevisions\nrevoke\nanswer\ncomment\n--json\n--socket\n--yes\n--destination\n"
     );
     assert!(result.stderr.is_empty());
 }

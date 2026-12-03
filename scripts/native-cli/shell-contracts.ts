@@ -29,14 +29,18 @@ try {
           .at(-1) || match[1],
       );
   }
+  commands.set('skill', 'Alias for skills');
   commands.set('help', 'Show help');
   commands.set('version', 'Print the version');
   const children = new Map<string, string[]>();
   const add = (path: string, values: string[]) => children.set(path, [...new Set(values)]);
   add('sessions', ['list', 'resume', 'delete', '--help']);
+  add('sessions delete', ['--yes']);
   add('models', ['auth', 'logout', 'status', 'reconcile']);
   add('mcp', ['auth', 'refresh']);
   add('core', ['--stdio', '--daemon', 'status', 'stop']);
+  add('core --daemon', ['--socket', '--quiet']);
+  add('core status', ['--json']);
   add('recover', ['--plan', '--session']);
   add('completions', ['bash', 'zsh', 'fish']);
   add('update', ['--check', '--help']);
@@ -54,7 +58,7 @@ try {
   add('matter', matter);
   add('bots matter', matter);
   const workspaceActions = new Map<string, string[]>();
-  for (const family of ['group', 'page', 'routine', 'vault', 'skills']) {
+  for (const family of ['group', 'page', 'routine', 'vault', 'skills', 'skill']) {
     assert.ok(commands.has(family));
     const actions = help(family)
       .match(/<([^>]+)>/)![1]
@@ -71,7 +75,8 @@ try {
     }
   }
   const optionNames = (usage: string) => [...new Set(usage.match(/--[a-z][a-z0-9-]*/g) ?? [])];
-  add('exec', optionNames(help('exec')));
+  add('exec', [...optionNames(help('exec')), '--plan']);
+  add('result', optionNames(help('result')));
   add('bots memory-policy', ['--workspace', '--set', '--json', '--standalone']);
   for (const action of children.get('bots session')!)
     add('bots session ' + action, optionNames(help('bots', 'session', action)));
@@ -142,7 +147,7 @@ try {
     ...[...children].flatMap(([path, items]) =>
       items.map(
         (item) =>
-          `complete -c peer -n 'test (string join " " (commandline -opc)[2..-1]) = "${path}"' ${item === '--output' ? '-l output -r -F' : item.startsWith('--') ? '-l ' + item.slice(2) : '-a ' + item}`,
+          `complete -c peer -n 'contains -- "${path}" (string join " " (commandline -opc)[2..-1])' ${item === '--output' ? '-l output -r -F' : item.startsWith('--') ? '-l ' + item.slice(2) : '-a ' + item}`,
       ),
     ),
     '',
