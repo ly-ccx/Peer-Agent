@@ -197,7 +197,7 @@ export function BotConversation({
         return;
       }
       if (conversation.detached) conversation.resumeLatest();
-      else if (result.created) void conversation.reload();
+      else if (result.boundaryId) void conversation.reload();
       thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus({ preventScroll: true });
     } catch {
       setNewConversationError('failed');
