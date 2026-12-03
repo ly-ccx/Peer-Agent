@@ -20,7 +20,7 @@ export function createTuiProjectClient(options: {
   function recovery(workspaceId = host.workspaceId()) {
     let session = recoverySessions.get(workspaceId);
     if (!session) {
-      session = createProjectInputRecovery({ workspaceId, surface: 'tui', createId: randomUUID, port: {
+      session = createProjectInputRecovery({ workspaceId, surface: 'tui', createId: randomUUID, debounceMs: 0, port: {
         read: async request => host.directory.get(request.workspaceId)?.ok ? drafts.read(request) : { ok: false, code: 'NOT_FOUND' },
         write: async request => host.directory.get(request.workspaceId)?.ok ? drafts.write(request) : { ok: false, code: 'NOT_FOUND' },
         submit: async request => {

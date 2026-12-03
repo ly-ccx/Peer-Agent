@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import {
   bindDesktopAppLifecycle,
+  closeMainWindowForQuit,
   createDesktopCompositionRoot,
 } from './desktop-composition-root.mjs';
 
@@ -276,6 +277,39 @@ test('allows a caller to resume a specialized quit action after cleanup', async 
   assert.deepEqual(events, ['dispose', 'install-update']);
   assert.equal(app.quitCalls, 0);
   assert.equal(app.listenerCount('before-quit'), 0);
+});
+
+test('a renderer unload veto keeps draft IPC alive and allows another attempt at app quit', async () => {
+  const app = new FakeElectronApp();
+  const window = new EventEmitter();
+  window.webContents = new EventEmitter();
+  window.isDestroyed = () => false;
+  const events = [];
+  let dirty = true;
+  window.close = () => {
+    events.push('close requested');
+    if (dirty) window.webContents.emit('will-prevent-unload', {});
+    else window.emit('closed');
+  };
+  const binding = bindDesktopAppLifecycle({
+    app,
+    root: { async start() {}, async dispose() { events.push('IPC disposed'); } },
+    prepareQuit: () => closeMainWindowForQuit(window),
+  });
+  await binding.ready;
+  app.emit('before-quit', { preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['close requested']);
+  assert.equal(app.quitCalls, 0);
+  assert.equal(window.listenerCount('closed'), 0);
+  assert.equal(window.webContents.listenerCount('will-prevent-unload'), 0);
+
+  dirty = false;
+  app.emit('before-quit', { preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  await binding.getShutdownPromise();
+  assert.deepEqual(events, ['close requested', 'close requested', 'IPC disposed']);
+  assert.equal(app.quitCalls, 1);
 });
 
 test('quits after all windows close outside macOS', async () => {

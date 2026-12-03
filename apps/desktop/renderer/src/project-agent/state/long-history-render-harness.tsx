@@ -37,6 +37,8 @@ export interface LongHistoryRenderResult {
   readonly closedStable: boolean;
   readonly writes: number;
   readonly submits: number;
+  readonly composition: { readonly draftDuring: string; readonly writesDuring: number; readonly committed: string;
+    readonly writesAfter: number; readonly commits: number; readonly afterCancel: string };
 }
 
 let historyRenders = 0;
@@ -199,6 +201,48 @@ export async function runLongHistoryScenario(): Promise<LongHistoryRenderResult>
   const stream = readStream();
   const windowCount = Number(document.querySelector('[data-window-count]')?.getAttribute('data-window-count'));
   const historyCount = Number(document.querySelector('[data-history-count]')?.getAttribute('data-history-count'));
+  const draftBeforeComposition = session.getSnapshot().draft;
+  const writesBeforeComposition = writes.length;
+  let commits = 0, previousDraft = draftBeforeComposition;
+  const unsubscribe = session.subscribe(() => {
+    const next = session.getSnapshot().draft;
+    if (next !== previousDraft) { commits++; previousDraft = next; }
+  });
+  const compositionEvent = (type: string, data = '') => {
+    textarea.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { data }));
+  };
+  const input = (value: string, isComposing: boolean) => {
+    textarea.value = value;
+    textarea.setSelectionRange(value.length, value.length);
+    textarea.dispatchEvent(Object.assign(new Event('input', { bubbles: true }), {
+      inputType: isComposing ? 'insertCompositionText' : 'insertText', isComposing,
+    }));
+  };
+  textarea.setSelectionRange(text.length, text.length);
+  await act(async () => { compositionEvent('compositionstart'); });
+  for (let index = 1; index <= 8; index++) {
+    await act(async () => { input(text + 'x'.repeat(index), true); });
+  }
+  const draftDuring = session.getSnapshot().draft.text;
+  const writesDuring = writes.length - writesBeforeComposition;
+  const enter = (isComposing: boolean) => {
+    textarea.dispatchEvent(Object.assign(new Event('keydown', { bubbles: true }), { key: 'Enter', code: 'Enter', isComposing }));
+  };
+  await act(async () => {
+    enter(true);
+    compositionEvent('compositionend', '中文');
+    input(text + '中文', false);
+    enter(false); // The same physical Enter is still held.
+    textarea.dispatchEvent(Object.assign(new Event('keyup', { bubbles: true }), { key: 'Enter', code: 'Enter' }));
+    await session.flush();
+  });
+  const committed = session.getSnapshot().draft.text;
+  await act(async () => {
+    compositionEvent('compositionstart');
+    input(committed + 'cancel', true);
+    compositionEvent('compositionend');
+  });
+  unsubscribe();
   const result: LongHistoryRenderResult = {
     history: historyCount,
     window: windowCount,
@@ -211,11 +255,13 @@ export async function runLongHistoryScenario(): Promise<LongHistoryRenderResult>
     markdownAfterChunks: markdownRenders,
     keyMs,
     chunkMs,
-    draft: session.getSnapshot().draft.text,
+    draft: draftBeforeComposition.text,
     tail: stream.tail,
     closedStable: stream.slot.closed === initialClosed,
     writes: writes.length,
     submits,
+    composition: { draftDuring, writesDuring, committed, writesAfter: writes.length - writesBeforeComposition, commits,
+      afterCancel: textarea.value },
   };
   await act(async () => { root.unmount(); });
   if (fullScans < 1) throw new Error('history was not projected');

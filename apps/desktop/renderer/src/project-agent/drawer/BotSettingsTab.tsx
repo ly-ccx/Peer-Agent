@@ -11,7 +11,7 @@ import {
   type BotProfile,
   type BotProfileCommunicationStyle,
 } from '@peer-agent/protocol';
-import { useEffect, useId, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import { Dropdown } from '../../app/components/Dropdown';
 import { Switch } from '../../ui/boolean-controls/Switch';
@@ -38,7 +38,7 @@ function isCommunicationStyle(value: string): value is BotProfileCommunicationSt
  * 名字、头像和删除只走项目代理 IPC。
  * 策略与模型覆盖同样由宿主校验并保存。
  */
-export function BotSettingsTab({
+export const BotSettingsTab = memo(function BotSettingsTab({
   workspaceId,
   profile,
   modelControls,
@@ -211,4 +211,4 @@ export function BotSettingsTab({
       </div> : null}
     </div>
   );
-}
+});

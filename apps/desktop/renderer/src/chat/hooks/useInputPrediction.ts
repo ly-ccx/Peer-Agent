@@ -24,6 +24,8 @@ export function useInputPrediction(options: Options) {
   const controller = useRef<ReturnType<typeof createInputPredictionController> | null>(null);
   const history = useRef(createComposerEditTransactions());
   const before = useRef<ComposerEditValue | null>(null), composition = useRef<ComposerEditValue | null>(null);
+  const finishingComposition = useRef<((trailingInput?: ComposerEditValue) => void) | null>(null);
+  const [preedit, setPreedit] = useState<string | null>(null);
   const preferences = useSyncExternalStore(inputPredictionPreferences.subscribe, inputPredictionPreferences.getSnapshot);
   const preferenceRef = useRef(preferences); preferenceRef.current = preferences;
   const presented = useRef(false), pendingSelection = useRef<ComposerEditValue | null>(null);
@@ -33,7 +35,7 @@ export function useInputPrediction(options: Options) {
   const read = (node: HTMLTextAreaElement): ComposerEditValue => ({ text: node.value, start: node.selectionStart, end: node.selectionEnd });
   function sync() {
     const value = current.current, node = value.textareaRef.current, settings = preferenceRef.current;
-    if (!node) return;
+    if (!node || composition.current || finishingComposition.current) return;
     const active = document.hasFocus() && document.visibilityState === 'visible'
       && (document.activeElement === node || !!document.activeElement?.closest('[data-prediction-accept]')
         && document.activeElement.closest('[data-prediction-accept]')?.getAttribute('data-prediction-instance') === controller.current?.composerInstanceId);
@@ -41,7 +43,7 @@ export function useInputPrediction(options: Options) {
       text: node.value, selectionStart: node.selectionStart, selectionEnd: node.selectionEnd,
       contextVersion: value.contextVersion, quoteMessageId: value.quoteMessageId,
       eligible: value.eligible && settings.enabled && !settings.disabledWorkspaceIds.includes(value.workspaceId)
-        && (!node.value || settings.continuationEnabled), active, composing: !!composition.current });
+        && (!node.value || settings.continuationEnabled), active, composing: false });
   }
   function apply(value: ComposerEditValue) {
     pendingSelection.current = value;
@@ -52,7 +54,15 @@ export function useInputPrediction(options: Options) {
   useLayoutEffect(() => {
     const pending = pendingSelection.current, node = options.textareaRef.current;
     if (pending && node && node.value === pending.text) { node.setSelectionRange(pending.start, pending.end); pendingSelection.current = null; }
-    if (node && options.text !== knownText.current) { history.current.reset(read(node)); knownText.current = options.text; }
+    if (node && options.text !== knownText.current) {
+      composition.current = null;
+      finishingComposition.current = null;
+      setPreedit(null);
+      const selection = read(node);
+      history.current.reset(selection.text === options.text ? selection
+        : { text: options.text, start: options.text.length, end: options.text.length });
+      knownText.current = options.text;
+    }
   }, [options.text, options.textareaRef]);
   useEffect(() => {
     const node = options.textareaRef.current;
@@ -64,7 +74,7 @@ export function useInputPrediction(options: Options) {
       createId: () => crypto.randomUUID(),
       apply(text, input: PredictionInput) {
         const editor = current.current.textareaRef.current;
-        if (!editor || editor.value !== input.text || composition.current) return;
+        if (!editor || editor.value !== input.text || composition.current || finishingComposition.current) return;
         const next = { text, start: text.length, end: text.length };
         history.current.record(read(editor), next, 'prediction');
         const restoreFocus = acceptanceFocus.current;
@@ -87,6 +97,7 @@ export function useInputPrediction(options: Options) {
       });
     });
     const beforeInput = (event: Event) => {
+      if (composition.current || finishingComposition.current) return;
       const input = event as InputEvent;
       if (input.inputType === 'historyUndo' || input.inputType === 'historyRedo') {
         const value = input.inputType === 'historyUndo' ? history.current.undo(node.value) : history.current.redo(node.value);
@@ -94,10 +105,49 @@ export function useInputPrediction(options: Options) {
         if (value) { controller.current?.suppressDraft(value.text); apply(value); }
       } else before.current = read(node);
     };
-    const start = () => { composition.current = read(node); sync(); };
-    const end = () => {
-      if (composition.current) history.current.record(composition.current, read(node), 'composition');
-      composition.current = null; before.current = read(node); sync();
+    const start = () => {
+      finishingComposition.current?.();
+      composition.current = read(node);
+      instance.invalidate();
+    };
+    const end = (event: CompositionEvent) => {
+      const original = composition.current;
+      if (!original) return;
+      composition.current = null;
+      if (options.surface !== 'desktop_bot') {
+        history.current.record(original, read(node), 'composition');
+        before.current = read(node); sync();
+        return;
+      }
+      const finish = (trailingInput?: ComposerEditValue) => {
+        if (finishingComposition.current !== finish) return;
+        finishingComposition.current = null;
+        before.current = null;
+        const value = trailingInput ?? read(node);
+        setPreedit(null);
+        if (!event.data) {
+          if (node.value !== original.text) {
+            node.value = original.text;
+            node.setSelectionRange(original.start, original.end);
+          }
+          sync();
+          return;
+        }
+        // Some input methods emit the final input event after compositionend.
+        const text = original.text.slice(0, original.start) + event.data + original.text.slice(original.end);
+        const caret = original.start + event.data.length;
+        const confirmed = trailingInput || value.text.slice(value.end - event.data.length, value.end) === event.data
+          ? value : { text, start: caret, end: caret };
+        history.current.record(original, confirmed, 'composition');
+        if (node.value !== confirmed.text) apply(confirmed);
+        else {
+          knownText.current = confirmed.text;
+          if (confirmed.text !== original.text) current.current.setText(confirmed.text);
+          sync();
+        }
+      };
+      finishingComposition.current = finish;
+      queueMicrotask(finish);
     };
     const focus = () => { void inputPredictionPreferences.refresh(); sync(); };
     const blur = () => { queueMicrotask(sync); };
@@ -109,6 +159,8 @@ export function useInputPrediction(options: Options) {
     window.addEventListener('focus', focus); window.addEventListener('blur', sync);
     void inputPredictionPreferences.refresh(); sync();
     return () => {
+      composition.current = null;
+      finishingComposition.current = null;
       unsubscribe(); instance.dispose(); if (controller.current === instance) controller.current = null;
       node.removeEventListener('beforeinput', beforeInput); node.removeEventListener('compositionstart', start);
       node.removeEventListener('compositionend', end); node.removeEventListener('select', sync);
@@ -120,7 +172,8 @@ export function useInputPrediction(options: Options) {
   }, [options.workspaceId, options.conversationId, options.surface]);
   useEffect(sync, [options.text, options.contextVersion, options.eligible, options.quoteMessageId, preferences]);
   return {
-    view, isPresented, textareaRef: options.textareaRef,
+    view, isPresented, textareaRef: options.textareaRef, editorText: preedit ?? options.text,
+    isEditingComposition: () => Boolean(composition.current || finishingComposition.current),
     markPresented(value: boolean) {
       if (presented.current === value) return;
       presented.current = value;
@@ -128,6 +181,11 @@ export function useInputPrediction(options: Options) {
     },
     onChange(event: ChangeEvent<HTMLTextAreaElement>) {
       const node = event.currentTarget;
+      if (current.current.surface === 'desktop_bot') {
+        if (finishingComposition.current) { finishingComposition.current(read(node)); return; }
+        if (composition.current) { setPreedit(node.value); return; }
+        if (knownText.current === node.value) { before.current = null; return; }
+      }
       knownText.current = node.value;
       if (!composition.current) history.current.record(before.current ?? { text: current.current.text,
         start: current.current.text.length, end: current.current.text.length }, read(node),

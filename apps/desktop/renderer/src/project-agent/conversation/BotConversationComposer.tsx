@@ -101,6 +101,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
 
   return (
     <BotComposer
+      key={JSON.stringify([workspaceId, agentConversationId])}
       predictionContext={predictionContext}
       draft={draft}
       onDraftChange={session.edit}
