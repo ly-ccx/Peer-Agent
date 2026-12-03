@@ -296,6 +296,8 @@ fn conversation_role(meta: &Value) -> &str {
         Some("project_agent") => "project_agent",
         Some("work_session") => "work_session",
         Some("matter_thread") => "matter_thread",
+        Some("group_speaker") => "group_speaker",
+        Some("routine_run") => "routine_run",
         _ => "default",
     }
 }

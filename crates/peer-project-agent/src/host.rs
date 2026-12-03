@@ -20,7 +20,10 @@ use crate::{
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
     input_queue::ConsumeOutcome,
     is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
-    runner::{FailureHoldSignal, ProjectAgentRunner, RunTurnOptions, TurnAdmission, TurnEndKind},
+    runner::{
+        FailureHoldSignal, IsolatedBotContext, ProjectAgentRunner, RunTurnOptions, TurnAdmission,
+        TurnEndKind,
+    },
     task_result_references,
 };
 use peer_protocol::interactive_result::{
@@ -57,6 +60,15 @@ pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
     "local.search.aggregate",
 ];
 pub const RESPONSIBILITY_QUESTION: &str = "这个机器人主要负责什么";
+
+pub struct IsolatedBotTurn<'a> {
+    pub workspace_id: &'a str,
+    pub conversation_id: &'a str,
+    pub input_id: &'a str,
+    pub text: &'a str,
+    pub attachments: Vec<Value>,
+    pub context: IsolatedBotContext,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamiliarizeKind {
@@ -241,6 +253,98 @@ pub struct NativeProjectHost {
 }
 
 impl NativeProjectHost {
+    pub async fn run_isolated_bot_turn(
+        &self,
+        turn: IsolatedBotTurn<'_>,
+        model: &NativeModel,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        let workspace = turn.workspace_id;
+        let conversation = turn.conversation_id;
+        let profile = self
+            .profiles
+            .read(workspace)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        if profile.is_global() && !crate::global_bot_preferences(&self.data_home)?.visible {
+            return Err(ProjectError::code("BOT_NOT_BOUND"));
+        }
+        if self.workspace_busy(workspace) || self.inputs.has_pending(workspace) {
+            return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
+        }
+        if matches!(self.ensure_lease(workspace)?, LeaseStatus::HeldByOther(_)) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        if !self
+            .recovery
+            .is_ready(workspace, self.holds_lease(workspace))
+        {
+            Box::pin(self.recover_workspace_barrier(workspace, cancel)).await?;
+        }
+        let _admitted = self
+            .admit_conversation(workspace, conversation, profile.is_global())?
+            .ok_or_else(|| ProjectError::code("BOT_TURN_IN_FLIGHT"))?;
+        let registered = self
+            .registry
+            .get(workspace)?
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let at = now_iso();
+        let role = if turn.context.background {
+            "routine_run"
+        } else {
+            "group_speaker"
+        };
+        self.conversations.create_project_conversation(
+            &NewProjectConversation {
+                id: Some(conversation),
+                title: &profile.display_name,
+                workspace_id: workspace,
+                workspace_path: Some(&registered.path),
+                role,
+                parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                mode: "project_agent",
+                created_at: &at,
+            },
+            None,
+            None,
+        )?;
+        let input: ProjectInput = serde_json::from_value(json!({
+            "inputId":turn.input_id,"workspaceId":workspace,"surface":role,
+            "text":turn.text,"createdAt":at,"attachments":turn.attachments,
+        }))
+        .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
+        self.conversations.append_message_idempotent(
+            conversation,
+            &json!({
+                "id": crate::input_message_id(turn.input_id)?, "role":"user","kind":"user_input",
+                "content":turn.text,"createdAt":at,"attachments":input.attachments,
+            }),
+            &at,
+            None,
+        )?;
+        let path = Path::new(&registered.path);
+        Box::pin(self.runner.run_turn_with_verifier(
+            &RunTurnOptions {
+                workspace_id: workspace,
+                workspace_path: path,
+                conversation_id: conversation,
+                kind: "user",
+                user_inputs: std::slice::from_ref(&input),
+                wake_events: &[],
+                worker_model_selection: Value::Null,
+                holds_lease: true,
+                manual_trial: !turn.context.background,
+            },
+            model,
+            None,
+            TurnAdmission {
+                isolated: Some(&turn.context),
+                ..Default::default()
+            },
+            cancel,
+        ))
+        .await
+    }
     pub fn new(
         data_home: impl AsRef<Path>,
         app_version: &str,

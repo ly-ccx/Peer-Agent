@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+chrono = "0.4.45"
 fs2 = "0.4.3"
 peer-protocol = { path = "../peer-protocol" }
 peer-store = { path = "../peer-store" }

@@ -16,6 +16,7 @@ mod classic_usage;
 pub mod client;
 pub mod daemon;
 mod external_provider;
+mod group_chat;
 mod pages;
 mod project;
 mod project_bot;
@@ -26,6 +27,7 @@ mod project_host;
 mod project_io;
 mod project_matter;
 pub mod protocol;
+mod routines;
 pub mod server;
 mod transport;
 mod vault;
@@ -184,6 +186,8 @@ mod tests {
                 "classic.conversations",
                 "classic.usage",
                 "classic.skills",
+                "routine",
+                "group.chat",
                 "classic.mcp",
                 "classic.llm",
                 "project.memory",

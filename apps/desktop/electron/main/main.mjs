@@ -11,7 +11,7 @@ import { createResourceFeedbackPreparation } from './resource-feedback-preparati
 import { createResourceFeedbackIpcRegistrations } from './ipc/register-resource-feedback-ipc.mjs';
 import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
-import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
+import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
@@ -168,9 +168,6 @@ import { bindExternalGoalPlanChanges } from './goal-plan-change-bridge.mjs';
 import { createTaskNotificationBroker } from './task-notification-broker.mjs';
 import { createProjectAgentNotifier } from './project-agent/project-agent-notifier.mjs';
 import { createAutomationRuntimeOwner } from './automation-runtime-owner.mjs';
-import { createAutomationRunner } from './automation-runner.mjs';
-import { createAutomationOutcomeController } from './automation-outcome-controller.mjs';
-import { createAutomationWorktreeAdapter } from './automation-worktree-adapter.mjs';
 import { createGoalWorktreeAdapter, resolveGoalSitePath } from './goal-worktree-adapter.mjs';
 import { buildPlanEvidenceExport, serializeEvidenceExportDocument } from './goal-evidence-export.mjs';
 import { resolveNewTaskWorkspacePath } from './chat-start-workspace.mjs';
@@ -220,7 +217,6 @@ import { createGoalIpcRegistrations } from './ipc/register-goal-ipc.mjs';
 import { createAutomationIpcRegistrations } from './ipc/register-automation-ipc.mjs';
 import { createTaskOverviewIpcRegistrations } from './ipc/register-task-overview-ipc.mjs';
 import { createTaskOverviewAggregator } from './task-overview-aggregator.mjs';
-import { createAutomationApplicationService } from './automation-application-service.mjs';
 import { createAutomationChatProposalService } from './automation-chat-proposal-service.mjs';
 import { createHostIpcRegistrations } from './ipc/register-host-ipc.mjs';
 import { createMcpIpcRegistrations } from './ipc/register-mcp-ipc.mjs';
@@ -452,7 +448,6 @@ const automationStore = createAutomationStore({
     taskOverviewBroadcast.request({ reason: 'automations:changed' });
   },
 });
-let automationRuntimeOwner = null;
 let peerCoreClient = null;
 let installingAppUpdate = false;
 function buildProjectBotHostConfig({ includeWorkspaces = false } = {}) {
@@ -522,12 +517,13 @@ const classicCoreBridge = createClassicCoreBridge({
   },
   logger: console,
 });
-let automationRunner = null;
-const automationApplicationService = createAutomationApplicationService({
-  store: automationStore,
-  getRunner: () => automationRunner,
-  getScheduler: () => automationRuntimeOwner?.scheduler ?? null,
+const automationRuntimeOwner = createAutomationRuntimeOwner({
+  request: (method, params) => method === 'routine.cutover_legacy'
+    ? classicCoreBridge.attestAutomationCutover(params)
+    : classicCoreBridge.persistentWorkspaceRequest(method, params),
+  legacyStore: automationStore,
 });
+const automationApplicationService = automationRuntimeOwner.applicationService;
 const automationProposalService = createAutomationChatProposalService({
   getContext: (conversationId) => (
     conversationStore.getConversation(conversationId)?.automationCreateContext ?? null
@@ -639,7 +635,7 @@ let remoteAccess = null;
 // 供 taskOverview:list IPC 使用（阶段 1，见 peer-2-0-gap-analysis §11）。
 const taskOverviewAggregator = createTaskOverviewAggregator({
   goalPlanStore,
-  automationStore,
+  automationStore: automationRuntimeOwner.overview,
   listConversations: (params) => conversationStore.listConversations(params),
   markTaskRead: (conversationId) => conversationStore.markRead(conversationId),
   // localToolHost 在 startLocalRuntime 后才赋值；list 时惰性读取，避免启动环依赖。
@@ -905,7 +901,7 @@ function createAppTrayController() {
     workspaceRoot: workspaceRoot || path.join(__dirname, '../../..'),
     resourcesRoot: process.resourcesPath,
     listRecentConversations: listTrayRecentConversations,
-    listRecentAutomationRuns: async ({ limit = 3 } = {}) => automationStore.listRuns({ limit })
+    listRecentAutomationRuns: async ({ limit = 3 } = {}) => automationRuntimeOwner.overview.listRuns({ limit })
       .filter((run) => run.receipt?.summary || run.failureReason || run.blockedReason)
       .map((run) => ({
         automationId: run.automationId,
@@ -915,8 +911,8 @@ function createAppTrayController() {
         summary: run.receipt?.summary || run.failureReason || run.blockedReason,
       })),
     getAutomationRuntime: async () => ({
-      globallyPaused: automationStore.getRuntimeState().globallyPaused,
-      activeCount: automationStore.listDefinitions({ statuses: ['active'] }).length,
+      ...(await automationRuntimeOwner.runtimeState()),
+      activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
     }),
     handlers: {
       onOpenConversation: (payload) => {
@@ -934,9 +930,9 @@ function createAppTrayController() {
       onOpenAutomations: () => openAutomationRunFromNotification({}),
       onOpenAutomationRun: (target) => openAutomationRunFromNotification(target),
       onToggleAutomations: (paused) => {
-        const scheduler = automationRuntimeOwner?.scheduler;
-        if (scheduler) scheduler.setGloballyPaused(paused);
-        else automationStore.setRuntimeState({ globallyPaused: paused });
+        void automationApplicationService.setRuntimePaused({ paused }).catch((error) => {
+          console.warn('[automation-runtime] pause failed:', error.message);
+        });
       },
       onOpenBot: (payload) => openBotFromSurfacing(payload),
       onQuit: () => {
@@ -2476,6 +2472,14 @@ function registerDesktopIpcHost() {
         upload: (zipBase64) => {
           if (!skillStore) throw new Error('skill_store_not_available');
           return skillStore.installSkillFromZip(Buffer.from(zipBase64, 'base64'));
+        },
+        saveFromPrompt: async (request) => {
+          if (disableLocalSkill || !classicCoreBridge.isAvailable()) {
+            throw new Error('skill_store_not_available');
+          }
+          const result = await classicCoreBridge.saveSkillFromPrompt(request);
+          if (result.ok) skillStore?.refresh();
+          return result;
         },
         enable: async (skillId, workspacePath) => {
           if (!skillStore) throw new Error('skill_store_not_available');
@@ -4053,43 +4057,10 @@ function startBackgroundWork() {
   }
 }
 
-function startAutomationRuntime() {
-  const worktreeAdapter = createAutomationWorktreeAdapter();
-  const outcomeController = createAutomationOutcomeController({
-    store: automationStore,
-    createNotification: (options) => new Notification(options),
-    openRun: openAutomationRunFromNotification,
-    logger: console,
-  });
-  automationRunner = createAutomationRunner({
-    store: automationStore,
-    conversationStore,
-    classicCoreBridge,
-    worktreeAdapter,
-    onBackgroundEvent: ({ channel, payload }) => broadcastToAllWindows(channel, payload),
-    onRunUpdated: (run) => outcomeController.handleRunUpdated(run),
-    logger: console,
-  });
-  automationRuntimeOwner = createAutomationRuntimeOwner({
-    store: automationStore,
-    powerMonitor,
-    onRunReady: (run) => {
-      void automationRunner.run(run).catch((error) => {
-        console.error('[automation-runtime] runner failed:', error);
-      });
-    },
-    scheduleTimer: (callback, delay) => setTimeout(callback, delay),
-    cancelTimer: (timer) => clearTimeout(timer),
-    logger: console,
-  });
-  automationRuntimeOwner.start();
-  return {
-    dispose: () => {
-      automationRuntimeOwner?.dispose();
-      automationRuntimeOwner = null;
-      automationRunner = null;
-    },
-  };
+async function startAutomationRuntime() {
+  await automationRuntimeOwner.start({ ownsPackagedInstance: isPackaged && hasSingleInstanceLock });
+  await automationRuntimeOwner.refresh();
+  return { dispose: () => automationRuntimeOwner.dispose() };
 }
 
 async function startPeerCoreBridge() {
@@ -4108,7 +4079,16 @@ async function startPeerCoreBridge() {
     expectedServerVersion: isPackaged ? app.getVersion() : null,
     clientInfo: { name: 'peer-desktop', version: app.getVersion() },
     externalCapabilities,
-    onNotification: classicCoreBridge.handleNotification,
+    onNotification: (method, params) => {
+      classicCoreBridge.handleNotification(method, params);
+      if (method === 'routine.changed') {
+        void automationRuntimeOwner.refresh().then(() => {
+          broadcastToAllWindows('automations:changed', { type: 'definition_changed', automationId: params.routineId });
+          taskOverviewBroadcast.request({ reason: 'automations:changed' });
+          trayController?.scheduleRefresh?.();
+        }).catch((error) => console.warn('[automation-runtime] projection refresh failed:', error.message));
+      }
+    },
     hostHandlers: classicCoreBridge.createHostHandlers(),
     onUnexpectedExit: classicCoreBridge.handleUnexpectedExit,
     logger: console,

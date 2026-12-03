@@ -1,3 +1,5 @@
+import type { GroupChatChanged, GroupChatMeta, GroupChatSend, GroupChatSendReceipt, GroupChatView, GroupChatWindow } from './group-chat.ts';
+import type { Routine, RoutineChanged, RoutineDefinition, RoutineListItem, RoutineRun, RoutineRunStatus, RoutineTargetKind } from './routine.ts';
 import type { MemoryRef } from './memory.ts';
 
 export interface WorkspaceFailure {
@@ -106,7 +108,31 @@ export type PageContent = { readonly title: string; readonly format: PageFormat;
 export type PageVersion = { readonly revision: number; readonly updatedAt: string; readonly title: string; readonly format: PageFormat; readonly sha256: string; readonly archived: boolean; readonly restoredFrom: number | null };
 export type PageUpdated = { readonly pageId: string; readonly revision: number; readonly reason: 'created' | 'updated' | 'restored' | 'archived' | 'pinned' };
 
+type GroupTarget = { readonly groupChatId: string };
+type GroupWrite = GroupTarget & { readonly operationId: string; readonly expectedRevision: number };
+type GroupDetails = Pick<GroupChatMeta, 'title' | 'memberBotIds'> & Partial<Pick<GroupChatMeta, 'description' | 'coordinatorBotId'>>;
+type RoutineWrite = { readonly routineId: string; readonly operationId: string; readonly expectedRevision: number };
+
 export interface PersistentWorkspaceRpc {
+  readonly 'group.chat.list': Wire<IndexQuery & { readonly archived?: boolean }, IndexWindow<GroupChatView>>;
+  readonly 'group.chat.get': Wire<GroupTarget, GroupChatView>;
+  readonly 'group.chat.create': Wire<GroupDetails & { readonly operationId: string }, { readonly meta: GroupChatMeta }>;
+  readonly 'group.chat.update': Wire<GroupWrite & { readonly patch: Partial<GroupDetails> }, { readonly meta: GroupChatMeta }>;
+  readonly 'group.chat.archive': Wire<GroupWrite, { readonly meta: GroupChatMeta }>;
+  readonly 'group.chat.window': Wire<GroupTarget & { readonly limit?: number } & (
+    { readonly beforeCursor?: string; readonly afterSeq?: never } | { readonly beforeCursor?: never; readonly afterSeq: number }
+  ), GroupChatWindow>;
+  readonly 'group.chat.send': Wire<GroupChatSend, GroupChatSendReceipt>;
+  readonly 'group.chat.cancel': Wire<GroupTarget & { readonly turnId: string; readonly scope: 'current_speaker' | 'turn' }, { readonly turnId: string; readonly status: 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'unknown' }>;
+  readonly 'group.chat.newConversation': Wire<GroupWrite, { readonly boundaryId: string; readonly seq: number; readonly revision: number }>;
+  readonly 'routine.list': Wire<IndexQuery & { readonly targetKind?: RoutineTargetKind; readonly targetId?: string; readonly enabled?: boolean; readonly archived?: boolean }, IndexWindow<RoutineListItem> & { readonly globallyPaused: boolean }>;
+  readonly 'routine.create': Wire<{ readonly definition: RoutineDefinition; readonly operationId: string }, { readonly routine: Routine }>;
+  readonly 'routine.update': Wire<RoutineWrite & { readonly patch: Partial<RoutineDefinition> }, { readonly routine: Routine }>;
+  readonly 'routine.toggle': Wire<RoutineWrite & { readonly enabled: boolean }, { readonly routine: Routine }>;
+  readonly 'routine.run_now': Wire<RoutineWrite & { readonly retryOf?: string }, { readonly runId: string; readonly status: RoutineRunStatus }>;
+  readonly 'routine.runs': Wire<IndexQuery & { readonly routineId: string }, IndexWindow<RoutineRun>>;
+  readonly 'routine.delete': Wire<RoutineWrite & { readonly confirmed: true }, { readonly routine: Routine }>;
+
   readonly 'presence.snapshot': Wire<{ readonly entityIds?: readonly string[]; readonly entityKind?: PresenceEntityKind }, { readonly serverGeneration: string; readonly snapshots: readonly PresenceSnapshot[] }>;
   readonly 'presence.markRead': Wire<{ readonly entityId: string; readonly entityKind?: PresenceEntityKind; readonly completionId: string; readonly operationId: string }, { readonly completionId: string }>;
   readonly 'vault.summary': Wire<Empty, VaultSummary>;
@@ -129,6 +155,8 @@ export interface PersistentWorkspaceRpc {
 }
 
 export interface PersistentWorkspaceNotifications {
+  readonly 'group.chat.changed': GroupChatChanged;
+  readonly 'routine.changed': RoutineChanged;
   readonly 'presence.changed': PresenceChanged;
   readonly 'vault.changed': VaultChanged;
   readonly 'page.updated': PageUpdated;

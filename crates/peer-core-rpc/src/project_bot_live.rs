@@ -292,6 +292,19 @@ pub async fn handle_update_global_preferences(
     let home = ctx.project_host.host().data_home();
     match peer_project_agent::update_global_bot_preferences(home, patch) {
         Ok(pref) => {
+            if !pref.visible {
+                for workspace in ctx.project_host.host().profiles().list_workspace_ids() {
+                    if ctx
+                        .project_host
+                        .host()
+                        .profiles()
+                        .read(&workspace)
+                        .is_some_and(|profile| profile.is_global())
+                    {
+                        ctx.project_host.revoke_group_member(&workspace).await;
+                    }
+                }
+            }
             let _ = ctx
                 .peer
                 .notify("project.bot.globalPreferences.changed", json!(pref))
@@ -503,6 +516,7 @@ pub async fn handle_delete(ctx: &ServerContext, params: Value) -> Result<Value, 
         let _ = host.release_lease(workspace_id);
     }
     if prep["archived"] == true || prep["ok"] == true {
+        ctx.project_host.revoke_group_member(workspace_id).await;
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
     }
     Ok(prep)

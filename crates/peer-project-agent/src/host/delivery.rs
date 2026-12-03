@@ -360,6 +360,8 @@ mod tests {
             coordination_event_ids: Vec::new(),
             matter_changes: Vec::new(),
             tool_calls: 16,
+            evidenced_results: Vec::new(),
+            question: None,
             failure_hold: None,
             delivery_commit_failed: false,
         };

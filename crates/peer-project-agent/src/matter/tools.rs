@@ -17,8 +17,16 @@ pub(crate) struct TurnMatterAuthorization {
     pub(crate) target: Option<(String, u64)>,
     pub(crate) can_create: bool,
     pub(crate) origin_chat_id: Option<String>,
+    pub(crate) group_origin: Option<GroupMatterOrigin>,
     pub(crate) allow_untracked_dispatch: bool,
     pub(crate) memory_refs: Vec<MemoryRef>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMatterOrigin {
+    pub group_id: String,
+    pub message_id: String,
 }
 
 /// Compatibility dispatch is tied to an explicit directive in the admitted user input.
@@ -171,52 +179,60 @@ impl MatterService {
             actor: Actor::MainBot(source),
             memory_refs: &authorization.memory_refs,
         };
-        let result = if capability == "local.matter.create_matter" {
-            if authorization.allow_untracked_dispatch {
-                return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
-            }
-            if !authorization.can_create || authorization.target.is_some() {
-                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
-            }
-            let origin = authorization
-                .origin_chat_id
-                .as_deref()
-                .filter(|chat| *chat == state.conversation_id)
-                .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
-            self.create_with_origin(&op, parse(args["brief"].clone())?, origin)?
-        } else {
-            let id = string("matterId")?;
-            let revision = args["revision"].as_u64().ok_or_else(invalid)?;
-            if !authorization
-                .target
-                .as_ref()
-                .is_some_and(|(target, frozen)| target == id && *frozen == revision)
-            {
-                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
-            }
-            let versions = MatterVersions {
-                revision,
-                brief_revision: args["briefRevision"].as_u64(),
+        let result =
+            if capability == "local.matter.create_matter" {
+                if authorization.allow_untracked_dispatch {
+                    return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
+                }
+                if !authorization.can_create || authorization.target.is_some() {
+                    return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+                }
+                let origin = authorization
+                    .origin_chat_id
+                    .as_deref()
+                    .filter(|chat| *chat == state.conversation_id)
+                    .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
+                let group_origin = authorization.group_origin.as_ref();
+                if let Some(group) = group_origin
+                    && !crate::group_chat::GroupChatOrchestrator::new(&self.home)
+                        .admits_matter_source(&group.group_id, &group.message_id, &workspace)
+                {
+                    return Err(MatterError::Rejected("GROUP_ORIGIN_UNAVAILABLE"));
+                }
+                self.create_with_origin(&op, parse(args["brief"].clone())?, origin, group_origin)?
+            } else {
+                let id = string("matterId")?;
+                let revision = args["revision"].as_u64().ok_or_else(invalid)?;
+                if !authorization
+                    .target
+                    .as_ref()
+                    .is_some_and(|(target, frozen)| target == id && *frozen == revision)
+                {
+                    return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+                }
+                let versions = MatterVersions {
+                    revision,
+                    brief_revision: args["briefRevision"].as_u64(),
+                };
+                match capability {
+                    "local.matter.update_matter" => {
+                        self.update(supervisor, op, id, versions, parse(args["patch"].clone())?)?
+                    }
+                    "local.matter.comment_matter" => {
+                        self.comment(op, id, Some(versions), string("body")?)?
+                    }
+                    "local.matter.dispatch_matter_run" => {
+                        let mut request: execution::Dispatch = parse(args["run"].clone())?;
+                        request.handoff = state
+                            .pending_handoff
+                            .take()
+                            .filter(|(id, _)| id == call_id)
+                            .map(|(_, handoff)| handoff);
+                        self.dispatch_run(supervisor, state, &op, id, versions, request)?
+                    }
+                    _ => return Err(invalid()),
+                }
             };
-            match capability {
-                "local.matter.update_matter" => {
-                    self.update(supervisor, op, id, versions, parse(args["patch"].clone())?)?
-                }
-                "local.matter.comment_matter" => {
-                    self.comment(op, id, Some(versions), string("body")?)?
-                }
-                "local.matter.dispatch_matter_run" => {
-                    let mut request: execution::Dispatch = parse(args["run"].clone())?;
-                    request.handoff = state
-                        .pending_handoff
-                        .take()
-                        .filter(|(id, _)| id == call_id)
-                        .map(|(_, handoff)| handoff);
-                    self.dispatch_run(supervisor, state, &op, id, versions, request)?
-                }
-                _ => return Err(invalid()),
-            }
-        };
         let id = result.receipt["matterId"]
             .as_str()
             .ok_or_else(invalid)?

@@ -358,6 +358,8 @@ export function createClassicCoreBridge({
     ['presence.changed', 'project-agent:presence-changed'],
     ['vault.changed', 'project-agent:vault-changed'],
     ['page.updated', 'project-agent:page-updated'],
+    ['group.chat.changed', 'project-agent:group-chat-changed'],
+    ['routine.changed', 'project-agent:routine-changed'],
   ]);
 
   function handleNotification(method, params) {
@@ -1149,6 +1151,10 @@ export function createClassicCoreBridge({
     });
   }
 
+  async function saveSkillFromPrompt(request) {
+    return requireClient().request('classic.skills.saveFromPrompt', request);
+  }
+
   async function enableSkill(skillId, workspacePath, { activeWorkspace = null } = {}) {
     return requireClient().request('classic.skills.enable', {
       skillId,
@@ -1471,11 +1477,22 @@ export function createClassicCoreBridge({
     'vault.templates.list', 'vault.templates.get', 'vault.templates.save', 'vault.templates.delete',
     'vault.rules.list', 'vault.rules.upsert', 'vault.rules.revoke',
     'page.list', 'page.get', 'page.create', 'page.update', 'page.revisions', 'page.pin', 'page.archive',
+    'group.chat.list', 'group.chat.get', 'group.chat.create', 'group.chat.update',
+    'group.chat.archive', 'group.chat.window', 'group.chat.send', 'group.chat.cancel',
+    'group.chat.newConversation',
+    'routine.list', 'routine.create', 'routine.update', 'routine.toggle', 'routine.run_now',
+    'routine.runs', 'routine.delete', 'routine.set_runtime_paused',
+    'routine.create_compatibility', 'routine.update_compatibility',
+    'routine.cancel',
   ]);
 
   function persistentWorkspaceRequest(method, params) {
     if (!workspaceMethods.has(method)) return { ok: false, code: 'INVALID_INPUT' };
     return requireClient().request(method, params ?? {});
+  }
+
+  function attestAutomationCutover(params) {
+    return requireClient().request('routine.cutover_legacy', params);
   }
 
   function botTeamsGet() {
@@ -1643,6 +1660,7 @@ export function createClassicCoreBridge({
     getChannelBudget,
     saveChannelBudget,
     listSkills,
+    saveSkillFromPrompt,
     getSkillDetail,
     enableSkill,
     disableSkill,
@@ -1710,6 +1728,7 @@ export function createClassicCoreBridge({
     botTeamsUpdate,
     refreshBotTeams,
     persistentWorkspaceRequest,
+    attestAutomationCutover,
     projectBotDelete,
     projectBotRebindFolder,
     projectBotSubmitInput,

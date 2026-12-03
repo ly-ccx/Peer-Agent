@@ -52,6 +52,8 @@ fn classic_domains() -> Vec<String> {
         "classic.conversations".into(),
         "classic.usage".into(),
         "classic.skills".into(),
+        "routine".into(),
+        "group.chat".into(),
         "classic.mcp".into(),
         "classic.llm".into(),
         "project.memory".into(),
@@ -63,12 +65,15 @@ fn classic_domains() -> Vec<String> {
     ]
 }
 
+pub type RoutineClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct CoreServerConfig {
     pub version: String,
     pub data_home: PathBuf,
     pub reverse_request_timeout: Duration,
     pub model_loader: Option<ModelLoader>,
+    pub routine_clock: Option<RoutineClock>,
 }
 
 impl fmt::Debug for CoreServerConfig {
@@ -89,6 +94,7 @@ impl CoreServerConfig {
             data_home,
             reverse_request_timeout: DEFAULT_REVERSE_TIMEOUT,
             model_loader: None,
+            routine_clock: None,
         }
     }
 }
@@ -448,6 +454,7 @@ impl RpcPeer {
                 | "project.bot.conversationChanged"
                 | "project.bot.activity"
                 | "project.matter.changed"
+                | "group.chat.changed"
                 | "project.bot.globalPreferences.changed"
         ) && let Some(runtime) = self
             .hub
@@ -670,6 +677,7 @@ pub struct CoreEngine {
     pub streams: ClassicStreamRegistry,
     pub goals: ClassicGoalRegistry,
     pub project_host: Arc<ProjectHostRuntime>,
+    routine_wake: Arc<Notify>,
     project_io: Arc<ProjectIo>,
     local_tx: mpsc::UnboundedSender<LocalJob>,
     local_stop: CancellationToken,
@@ -745,6 +753,14 @@ impl CoreEngine {
             *runtime = Arc::downgrade(&project_host);
         }
         project_host.start_presence();
+        let routine_wake = Arc::new(Notify::new());
+        if let Some(clock) = config.routine_clock.clone() {
+            project_host.set_routine_clock(clock);
+        }
+        if daemon_meta.is_some() {
+            project_host.start_groups();
+            project_host.start_routines(Arc::clone(&routine_wake));
+        }
 
         Ok(Arc::new(Self {
             config,
@@ -759,6 +775,7 @@ impl CoreEngine {
             streams: ClassicStreamRegistry::new(),
             goals: ClassicGoalRegistry::new(),
             project_host,
+            routine_wake,
             project_io: Arc::new(ProjectIo::default()),
             local_tx,
             local_stop,
@@ -846,6 +863,9 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
+    pub(crate) fn daemon_runtime(&self) -> bool {
+        self.engine.daemon_meta.is_some()
+    }
     pub(crate) async fn project_write_guard(
         &self,
         params: &Value,
@@ -1037,16 +1057,51 @@ impl ServerContext {
             && peer_store::ConversationStore::new(&self.config.data_home)
                 .read_metadata(id)
                 .is_ok_and(|snapshot| {
-                    snapshot
-                        .metadata
-                        .is_some_and(|meta| meta["role"] == "matter_thread")
+                    snapshot.metadata.is_some_and(|meta| {
+                        matches!(
+                            meta["role"].as_str(),
+                            Some("matter_thread" | "group_speaker" | "routine_run")
+                        )
+                    })
                 })
         {
             return Err(RpcError::unauthorized(
-                "Use the scoped project Matter thread",
+                "Use the scoped project conversation",
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if let Some(method) = method.strip_prefix("routine.") {
+            let ctx = Arc::clone(self);
+            let method = method.to_owned();
+            let reply =
+                tokio::task::spawn_blocking(move || crate::routines::handle(&ctx, &method, params))
+                    .await
+                    .map_err(|_| RpcError::internal_error("ROUTINE_UNAVAILABLE"))?;
+            if let Ok(value) = &reply
+                && value["ok"] == true
+            {
+                let id = value["routine"]["id"]
+                    .as_str()
+                    .or_else(|| value["run"]["routineId"].as_str());
+                let revision = value["routine"]["revision"]
+                    .as_u64()
+                    .or_else(|| value["run"]["definitionRevision"].as_u64());
+                if let Some((id, revision)) = id.zip(revision) {
+                    let _ = self
+                        .peer
+                        .notify(
+                            "routine.changed",
+                            json!({"routineId":id,"revision":revision}),
+                        )
+                        .await;
+                }
+            }
+            self.engine.routine_wake.notify_one();
+            return reply;
+        }
+        if let Some(method) = method.strip_prefix("group.chat.") {
+            return crate::group_chat::handle(self, method, params).await;
+        }
         if let Some((lane, handle)) = project_io::operation(method, &params) {
             return self
                 .engine
@@ -1159,6 +1214,9 @@ impl ServerContext {
             "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self),
             "classic.skills.list" => classic_skills::handle_list(self, params),
             "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),
+            "classic.skills.saveFromPrompt" => {
+                classic_skills::handle_save_from_prompt(self, params)
+            }
             "classic.skills.enable" => classic_skills::handle_set_enabled(self, params, true),
             "classic.skills.disable" => classic_skills::handle_set_enabled(self, params, false),
             "classic.skills.listAvailable" => classic_skills::handle_list_available(self, params),

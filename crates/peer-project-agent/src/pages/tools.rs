@@ -31,6 +31,7 @@ pub(crate) struct PageTools {
     pub coordination: Arc<CoordinationHub>,
     pub listener: Option<PageChangedListener>,
     pub remote: bool,
+    pub update_target: Option<(String, u64)>,
 }
 
 impl CapabilityProvider for PageTools {
@@ -92,6 +93,11 @@ impl CapabilityProvider for PageTools {
             let revision = args["expectedRevision"]
                 .as_u64()
                 .ok_or(CapabilityError("INVALID_INPUT"))?;
+            if let Some((target, expected_revision)) = &self.update_target
+                && (target != id || *expected_revision != revision)
+            {
+                return Err(CapabilityError("ROUTINE_PAGE_SCOPE_CHANGED"));
+            }
             PageService::new(&self.home, Some(&self.workspace))
                 .check_update_scope(id, revision)
                 .map_err(|error| match error {

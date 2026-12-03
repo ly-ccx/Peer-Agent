@@ -355,14 +355,31 @@ impl MatterService {
         let origin = chat.zip(source).filter(|(chat, source)| {
             parent.as_deref() == Some(*chat) && self.verified_origin(scope, chat, source).is_some()
         });
-        let origin_projection = match origin {
-            Some((chat, source)) => {
-                json!({"chatId":chat,"messageId":source,"validity":"available"})
+        let origin_projection = if doc["originKind"] == "group_chat" {
+            match doc["originGroupChatId"].as_str().zip(source) {
+                Some((group, message))
+                    if crate::group_chat::GroupChatOrchestrator::new(&self.home)
+                        .admits_matter_source(group, message, scope) =>
+                {
+                    json!({
+                        "originKind":"group_chat","originGroupChatId":group,"originMessageId":message,
+                        "workspaceId":scope,"validity":"available",
+                    })
+                }
+                _ => {
+                    json!({"originKind":"group_chat","validity":"unavailable","reasonCode":"ORIGIN_MESSAGE_UNAVAILABLE"})
+                }
             }
-            None if source.is_some() => {
-                json!({"validity":"unavailable","reasonCode":"ORIGIN_MESSAGE_UNAVAILABLE"})
+        } else {
+            match origin {
+                Some((chat, source)) => {
+                    json!({"chatId":chat,"messageId":source,"validity":"available"})
+                }
+                None if source.is_some() => {
+                    json!({"validity":"unavailable","reasonCode":"ORIGIN_MESSAGE_UNAVAILABLE"})
+                }
+                None => Value::Null,
             }
-            None => Value::Null,
         };
         let active = require_active(doc).is_ok();
         let last = &doc["delivery"];
@@ -378,7 +395,7 @@ impl MatterService {
         } else {
             Vec::new()
         };
-        if origin.is_some() {
+        if doc["originKind"] != "group_chat" && origin.is_some() {
             doc["originChatId"] = origin_projection["chatId"].clone();
             doc["originMessageId"] = origin_projection["messageId"].clone();
         }

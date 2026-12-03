@@ -888,6 +888,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            direct_background: false,
         };
         let result = async {
             host.source_current()?;
@@ -1513,6 +1514,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            direct_background: false,
         };
         let mut runner_stop = None;
         let result = async {
@@ -1988,6 +1990,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            direct_background: false,
         };
 
         let mut explorer_error = None;
@@ -2310,6 +2313,7 @@ impl NativeConversationRuntime {
             direct_reissue: None,
             direct_remote: false,
             direct_global: false,
+            direct_background: false,
         };
 
         let admission = goal_store.begin_ordinary_runner_with_resume(
@@ -2512,6 +2516,7 @@ struct Host<'a> {
     direct_reissue: Option<DirectTurnRecovery>,
     direct_remote: bool,
     direct_global: bool,
+    direct_background: bool,
 }
 struct PreparedAssistant {
     message_id: String,

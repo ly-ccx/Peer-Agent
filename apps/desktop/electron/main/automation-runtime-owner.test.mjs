@@ -1,73 +1,76 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { afterEach, beforeEach, test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { createAutomationStore } from './automation-store.mjs';
+import test from 'node:test';
 import { createAutomationRuntimeOwner } from './automation-runtime-owner.mjs';
 
-let root;
-let store;
-
-beforeEach(() => {
-  root = mkdtempSync(path.join(os.tmpdir(), 'peer-automation-runtime-owner-'));
-  store = createAutomationStore({ storeDir: root });
-});
-afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-function createDefinition() {
-  return store.createDefinition({
-    name: 'Daily', prompt: 'Inspect CI', workspacePath: '/tmp/workspace',
-    schedule: { kind: 'daily', timezone: 'UTC', hour: 9, minute: 0 },
-    grant: {
-      preset: 'observe', workspacePath: '/tmp/workspace',
-      allowedCapabilityIds: [], askCapabilityIds: [], blockedCapabilityIds: [],
-      confirmedAt: '2026-08-04T00:00:00.000Z', version: 1,
+function harness() {
+  const requests = [];
+  const owner = createAutomationRuntimeOwner({
+    legacyStore: {
+      getDefinition: () => null,
+      listRuns: () => [],
+      getRun: () => null,
     },
-    notifications: { needsAttention: 'system_and_badge', failed: true, succeeded: false },
-    budget: { timeoutMs: 60_000 }, missedRunPolicy: 'run_latest', overlapPolicy: 'skip', status: 'active',
-  }, { automationId: 'automation-1', now: '2026-08-04T00:00:00.000Z' });
+    request: async (method, params) => {
+      requests.push([method, params]);
+      if (method === 'routine.list') return { items: [
+        { id: 'legacy', revision: 1, name: 'Legacy task', enabled: false, sourceKind: 'legacy_automation',
+          diagnostic: 'LEGACY_WRITER_CUTOVER_REQUIRED' },
+        { id: 'watch', sourceKind: 'project_watch' },
+      ] };
+      if (method === 'routine.run_now') return { ok: true, runId: 'run', status: 'queued' };
+      return { ok: true };
+    },
+  });
+  return { owner, requests };
 }
 
-test('binds resume/activity and removes listeners on dispose', () => {
-  createDefinition();
-  const powerMonitor = new EventEmitter();
-  const timers = [];
-  const cancelled = [];
-  let now = Date.parse('2026-08-04T02:00:00.000Z');
-  const owner = createAutomationRuntimeOwner({
-    store, powerMonitor, clock: () => now,
-    scheduleTimer: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; },
-    cancelTimer: (timer) => cancelled.push(timer),
-    logger: { warn() {}, error() {} },
-  });
-  owner.start();
-  assert.equal(powerMonitor.listenerCount('resume'), 1);
-  assert.equal(powerMonitor.listenerCount('user-did-become-active'), 1);
-  powerMonitor.emit('resume');
-  powerMonitor.emit('user-did-become-active');
+test('development startup leaves legacy cutover pending and reads the daemon projection', async () => {
+  const { owner, requests } = harness();
+  await owner.start();
+  const rows = await owner.applicationService.list();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].definition.status, 'paused');
+  assert.equal(rows[0].definition.diagnostic, 'LEGACY_WRITER_CUTOVER_REQUIRED');
   owner.dispose();
-  assert.equal(powerMonitor.listenerCount('resume'), 0);
-  assert.equal(powerMonitor.listenerCount('user-did-become-active'), 0);
-  assert.ok(cancelled.length >= 1);
+  assert.deepEqual(requests, [['routine.list', { cursor: undefined }]]);
 });
 
-test('detects wall-clock drift through the same scheduler seam', () => {
-  createDefinition();
-  const timers = [];
-  let now = Date.parse('2026-08-04T02:00:00.000Z');
+test('packaged startup attests cutover and manual commands go to the daemon', async () => {
+  const { owner, requests } = harness();
+  await owner.start({ ownsPackagedInstance: true });
+  assert.deepEqual(requests[0], ['routine.cutover_legacy', { confirmed: true, mode: 'desktop_single_instance' }]);
+  const receipt = await owner.applicationService.runNow({ automationId: 'legacy' });
+  assert.equal(receipt.runId, 'run');
+  assert.equal(requests[2][0], 'routine.run_now');
+  assert.equal(requests[2][1].routineId, 'legacy');
+  assert.match(requests[2][1].operationId, /^[a-f0-9-]{36}$/);
+});
+
+test('legacy attention and history use the Rust status while retaining original facts', async () => {
+  const previous = {
+    runId: 'old-run',
+    snapshot: { name: 'Original name', schedule: { kind: 'manual' } },
+    receipt: { summary: 'Original summary', evidenceRefs: ['local-evidence'] },
+  };
   const owner = createAutomationRuntimeOwner({
-    store, powerMonitor: new EventEmitter(), clock: () => now,
-    scheduleTimer: (callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; },
-    cancelTimer: () => {}, timeCheckIntervalMs: 60_000, driftToleranceMs: 5_000,
-    logger: { warn() {}, error() {} },
+    legacyStore: { getDefinition: () => null, getRun: () => previous, listRuns: () => [] },
+    request: async () => ({ globallyPaused: true, items: [{
+      id: 'legacy',
+      revision: 2,
+      name: 'Current name',
+      enabled: true,
+      sourceKind: 'legacy_automation',
+      latestRun: { id: 'old-run', routineId: 'legacy', status: 'waiting_permission', scheduledFor: '2026-10-10T08:00:00Z' },
+      legacyDefinition: { notifications: { needsAttention: 'badge_only' } },
+    }] }),
   });
-  owner.start();
-  const driftCheck = timers.find((timer) => timer.delay === 60_000);
-  assert.ok(driftCheck);
-  now += 10 * 60_000;
-  driftCheck.callback();
-  assert.ok(timers.filter((timer) => timer.delay === 60_000).length >= 2);
-  owner.dispose();
+  const [item] = await owner.applicationService.list();
+  assert.equal(item.activeRun.runId, 'old-run');
+  assert.equal(item.needsAttention, true);
+  assert.deepEqual(item.latestRun.receipt, previous.receipt);
+  assert.deepEqual(item.latestRun.snapshot, previous.snapshot);
+  assert.equal(item.definition.notifications.needsAttention, 'badge_only');
+  const runtime = await owner.runtimeState();
+  assert.equal(runtime.globallyPaused, true);
+  assert.deepEqual(runtime.activeRunIds, ['old-run']);
 });

@@ -1,5 +1,6 @@
 use super::ProjectHostRuntime;
 use crate::{protocol::RpcError, server::ServerContext};
+use peer_project_agent::group_chat::GroupChatOrchestrator;
 use peer_project_agent::{BotProfile, now_iso, parse_iso_ms};
 use peer_protocol::presence::{
     MarkPresenceRead, PresenceChanged, PresenceEntityKind, PresenceSnapshot, PresenceState,
@@ -211,6 +212,9 @@ impl ProjectHostRuntime {
 
     pub(crate) fn invalidate_presence(&self, method: &str, params: &Value) {
         match method {
+            "group.chat.changed" => self
+                .presence
+                .invalidate(params["groupChatId"].as_str().map(str::to_owned)),
             "project.bot.changed" | "project.bot.conversationChanged" => {
                 self.presence.invalidate(
                     params["workspaceIds"]
@@ -221,9 +225,28 @@ impl ProjectHostRuntime {
                         .map(str::to_owned),
                 );
             }
-            "project.bot.activity" | "project.matter.changed" => {
+            "project.bot.activity" => {
                 self.presence
                     .invalidate(params["workspaceId"].as_str().map(str::to_owned));
+            }
+            "project.matter.changed" => {
+                if let Some(workspace) = params["workspaceId"].as_str() {
+                    let mut ids = vec![workspace.to_owned()];
+                    if let Some(matter) = params["matterId"].as_str()
+                        && let Ok(Some(group)) = MatterStore::new(&self.data_home)
+                            .read::<_, MatterStoreError>(workspace, |read| {
+                                Ok(read
+                                    .map(|row| row.get(matter))
+                                    .transpose()?
+                                    .and_then(|doc| {
+                                        doc["originGroupChatId"].as_str().map(str::to_owned)
+                                    }))
+                            })
+                    {
+                        ids.push(group);
+                    }
+                    self.presence.invalidate(ids);
+                }
             }
             "project.bot.globalPreferences.changed" => self.presence.invalidate(
                 self.active_profiles()
@@ -259,8 +282,92 @@ impl ProjectHostRuntime {
         };
         let projection = self
             .visible_bot(workspace)
-            .map(|profile| self.project_presence(profile));
+            .map(|profile| self.project_presence(profile))
+            .or_else(|| self.project_group_presence(workspace));
         self.presence.apply(workspace, projection);
+    }
+
+    fn project_group_presence(&self, id: &str) -> Option<Projection> {
+        let groups = GroupChatOrchestrator::new(&self.data_home);
+        let group = groups.get(id).ok()?;
+        let events = groups.window(id, None, None, 100).ok()?.events;
+        let last_terminal = events.iter().rev().find(|event| {
+            event.kind == peer_protocol::group_chat::GroupEventKind::TurnState
+                && matches!(
+                    event.payload["state"].as_str(),
+                    Some("completed" | "cancelled" | "failed" | "unknown")
+                )
+        });
+        let at = now_iso();
+        let now = parse_iso_ms(&at).unwrap_or_default();
+        let mut active_matters = 0u64;
+        let mut matter_runs = 0u64;
+        let mut matter_decisions = HashSet::new();
+        let mut matter_blocked = false;
+        let store = MatterStore::new(&self.data_home);
+        for member in &group.effective_members {
+            if let Ok(Some(facts)) = store.read::<_, MatterStoreError>(&member.bot_id, |read| {
+                read.map(|read| read.group_presence_facts(id)).transpose()
+            }) {
+                active_matters += facts.active;
+                matter_runs += facts.active_runs;
+                matter_decisions.extend(facts.decisions);
+                matter_blocked |= facts.blocked;
+            }
+        }
+        let needs_human = matches!(
+            group.turn_state.as_deref(),
+            Some("waiting_approval" | "waiting_input")
+        ) || !matter_decisions.is_empty();
+        let completion = last_terminal
+            .filter(|event| event.payload["state"] == "completed" && group.turn_id.is_none())
+            .and_then(|event| {
+                let id = format!("group:{}", event.event_id);
+                let ttl = parse_iso_ms(&event.at)?
+                    .saturating_add(TTL_MS)
+                    .saturating_sub(now);
+                (ttl > 0).then_some((id, ttl as u64))
+            })
+            .filter(|(completion, _)| {
+                !PresenceReads::new(&self.data_home)
+                    .is_read(id, completion)
+                    .unwrap_or(false)
+            });
+        let (state, summary) = if needs_human {
+            (PresenceState::NeedsYou, "Group needs your decision")
+        } else if group.turn_id.is_some() || matter_runs > 0 && !matter_blocked {
+            (PresenceState::Working, "Group turn in progress")
+        } else if matter_blocked
+            || last_terminal.is_some_and(|event| event.payload["state"] == "unknown")
+        {
+            (
+                PresenceState::Blocked,
+                "Interrupted group run requires reconciliation",
+            )
+        } else if completion.is_some() {
+            (PresenceState::DoneRecent, "Group turn completed")
+        } else {
+            (PresenceState::Idle, "Group is idle")
+        };
+        Some(Projection {
+            expires_at: completion
+                .as_ref()
+                .map(|(_, ttl)| Instant::now() + Duration::from_millis(*ttl)),
+            snapshot: PresenceSnapshot {
+                entity_id: id.into(),
+                entity_kind: PresenceEntityKind::Group,
+                state,
+                activity_summary: summary.into(),
+                active_matter_count: active_matters,
+                pending_approval_count: matter_decisions.len() as u64
+                    + u64::from(group.turn_state.as_deref() == Some("waiting_approval")),
+                active_run_count: u64::from(group.turn_id.is_some()) + matter_runs,
+                source_label: None,
+                completion_id: completion.map(|(id, _)| id),
+                updated_at: at,
+                revision: 0,
+            },
+        })
     }
 
     fn project_presence(&self, profile: BotProfile) -> Projection {
@@ -440,21 +547,35 @@ pub(crate) fn snapshot(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
     };
     let runtime = &ctx.project_host;
     let mut snapshots = Vec::new();
-    if query.entity_kind != Some(PresenceEntityKind::Group) {
-        let mut ids = query.entity_ids.unwrap_or_else(|| {
-            runtime
-                .active_profiles()
-                .into_iter()
-                .map(|profile| profile.workspace_id)
-                .collect()
-        });
-        ids.sort();
-        ids.dedup();
-        for id in ids {
-            runtime.sync_presence(&id);
-            if let Some(snapshot) = runtime.presence.snapshot_for(&id) {
-                snapshots.push(snapshot);
-            }
+    let mut ids = query.entity_ids.unwrap_or_else(|| {
+        let mut ids = Vec::new();
+        if query.entity_kind != Some(PresenceEntityKind::Group) {
+            ids.extend(
+                runtime
+                    .active_profiles()
+                    .into_iter()
+                    .map(|profile| profile.workspace_id),
+            );
+        }
+        if query.entity_kind != Some(PresenceEntityKind::Bot) {
+            ids.extend(
+                peer_store::group_chat::GroupChatStore::new(&runtime.data_home)
+                    .ids()
+                    .unwrap_or_default(),
+            );
+        }
+        ids
+    });
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        runtime.sync_presence(&id);
+        if let Some(snapshot) = runtime.presence.snapshot_for(&id)
+            && query
+                .entity_kind
+                .is_none_or(|kind| kind == snapshot.entity_kind)
+        {
+            snapshots.push(snapshot);
         }
     }
     runtime.presence.wake.notify_one();
@@ -465,23 +586,26 @@ pub(crate) fn mark_read(ctx: &ServerContext, params: Value) -> Result<Value, Rpc
     let mark: MarkPresenceRead = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("Invalid Presence read marker"))?;
     let runtime = &ctx.project_host;
-    let Some(profile) = runtime
-        .visible_bot(&mark.entity_id)
-        .filter(|_| mark.entity_kind != Some(PresenceEntityKind::Group))
-    else {
-        return Ok(json!({"ok":false,"code":"NOT_FOUND"}));
+    let project = || {
+        if mark.entity_kind == Some(PresenceEntityKind::Group) {
+            runtime.project_group_presence(&mark.entity_id)
+        } else {
+            runtime
+                .visible_bot(&mark.entity_id)
+                .map(|profile| runtime.project_presence(profile))
+        }
     };
+    if project().is_none() {
+        return Ok(json!({"ok":false,"code":"NOT_FOUND"}));
+    }
     let outcome = PresenceReads::new(&runtime.data_home).mark(
         &mark.entity_id,
         &mark.completion_id,
         &mark.operation_id,
         || {
-            runtime
-                .project_presence(profile)
-                .snapshot
-                .completion_id
-                .as_deref()
-                == Some(mark.completion_id.as_str())
+            project().is_some_and(|projection| {
+                projection.snapshot.completion_id.as_deref() == Some(mark.completion_id.as_str())
+            })
         },
     );
     Ok(match outcome {

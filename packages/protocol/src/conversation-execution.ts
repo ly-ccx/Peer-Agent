@@ -174,7 +174,7 @@ export function normalizeConversationExecution(raw: unknown): ConversationExecut
       ? typeof v !== 'number' || !Number.isFinite(v) || v < 0 : !text(v, 200)))
     || Object.hasOwn(at, 'streamId') && at.streamId !== raw.identity.streamId
     || at.role != null && at.role !== 'chat' && !(raw.engine === 'peer-native'
-      && (at.role === 'project_agent' || at.role === 'matter_thread') && typeof at.workspaceId === 'string')) return invalid();
+      && (at.role === 'project_agent' || at.role === 'matter_thread' || at.role === 'group_speaker' || at.role === 'routine_run') && typeof at.workspaceId === 'string')) return invalid();
   if (raw.usage !== null) {
     const u = raw.usage;
     if (!object(u) || Object.keys(u).length !== 7 + Number(Object.hasOwn(u, 'requestBreakdown')) || !keys(u, ['usageScope', 'providerRequestCount', ...amountKeys, 'totalTokens', 'requestBreakdown'])
@@ -202,7 +202,7 @@ export function normalizeConversationExecution(raw: unknown): ConversationExecut
       const fields = ['workspaceId', 'botConversationId', 'hostEpoch', 'policyRevision', 'projectionId', 'credentialRevision'];
       if (!object(a) || !keys(a, fields) || !fields.every(k => text(a[k], 8192))
         || a.hostEpoch !== raw.owner.hostId
-        || (at.role === 'project_agent' || at.role === 'matter_thread') && a.workspaceId !== at.workspaceId) return invalid();
+        || (at.role === 'project_agent' || at.role === 'matter_thread' || at.role === 'group_speaker' || at.role === 'routine_run') && a.workspaceId !== at.workspaceId) return invalid();
     }
     for (const [i,k] of ['toolCallId', 'dispatchId', 'messageId'].entries()) {
       const v = p[k] as string; if (seen[i]!.has(v)) return invalid(); seen[i]!.add(v);
