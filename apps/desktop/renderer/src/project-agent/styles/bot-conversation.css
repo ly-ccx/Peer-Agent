@@ -1,3 +1,11 @@
+.bot-convo,
+.bot-cat-studio {
+  --bot-reply-tint: 16%;
+  --bot-reply-background: color-mix(in srgb, var(--bot-message-accent, var(--paper-hover)) var(--bot-reply-tint), var(--paper-hover));
+}
+
+[data-theme="dark"] :is(.bot-convo, .bot-cat-studio) { --bot-reply-tint: 22%; }
+
 .bot-convo {
   position: relative;
   --bot-font-body: var(--ui-font-body-lg, 0.9375rem);
@@ -5,8 +13,6 @@
   --bot-column-max: 800px;
   --bot-column-gutter: 28px;
   --bot-column-width: min(var(--bot-column-max), calc(100cqw - 2 * var(--bot-column-gutter)));
-  --bot-reply-tint: 16%;
-  --bot-reply-background: color-mix(in srgb, var(--bot-message-accent, var(--paper-hover)) var(--bot-reply-tint), var(--paper-hover));
   --bot-reply-secondary: color-mix(in srgb, var(--graphite-soft) 25%, var(--graphite-base));
   container-type: inline-size;
   display: flex;
@@ -22,7 +28,6 @@
 }
 
 [data-theme="dark"] .bot-convo {
-  --bot-reply-tint: 22%;
   --bot-reply-secondary: color-mix(in srgb, var(--graphite-soft) 40%, var(--graphite-base));
 }
 

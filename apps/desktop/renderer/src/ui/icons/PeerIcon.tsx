@@ -32,6 +32,7 @@ export type PeerIconName =
   | 'listPanel'
   | 'gitBranch'
   | 'search'
+  | 'shuffle'
   | 'repeat'
   | 'refresh'
   | 'pencil'
@@ -95,6 +96,7 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   history: <><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2" /></>,
   historyLog: <path d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10" />,
   search: <><circle cx="10.5" cy="10.5" r="7.5" /><path d="m16 16 5 5" /></>,
+  shuffle: <path d="M3 7.5h3.6c1.95 0 3.3 1.2 4.8 3.6l1.2 1.8c1.5 2.4 2.85 3.6 4.8 3.6H21m-3.3-3.3 3.3 3.3-3.3 3.3M3 16.5h3.6c1.95 0 3.3-1.2 4.8-3.6m6.3-8.7L21 7.5l-3.3 3.3m-3.3-2.4c1.05-.6 1.95-.9 3-.9H21" />,
   repeat: <><path d="m17 2 4 4-4 4M3 11V8a2 2 0 0 1 2-2h16M7 22l-4-4 4-4m14-1v3a2 2 0 0 1-2 2H3" /></>,
   refresh: <path d="M20 10a8 8 0 1 0-.8 6M20 4v6h-6" />,
   pencil: <path d="m14.5 5.5 4 4M4 20l1-5L16 4a2.8 2.8 0 0 1 4 4L9 19Z" />,

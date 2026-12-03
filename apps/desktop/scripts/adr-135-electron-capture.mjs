@@ -212,9 +212,10 @@ try {
     await drawer.locator('.bot-overview-details').waitFor();
     await shot('drawer-overview', scheme);
     await settings.click();
-    const avatar = drawer.locator('.bot-avatar-settings .bot-avatar');
+    const avatar = drawer.locator('.bot-cat-hero-portrait .bot-avatar');
     await avatar.waitFor();
-    assert.equal(await avatar.evaluate(node => node.getBoundingClientRect().width), 56);
+    const hero = drawer.locator('.bot-cat-hero-portrait');
+    assert.ok([74, 84].includes(await hero.evaluate(node => node.getBoundingClientRect().width)));
     const headers = drawer.locator('.bot-model-settings-head:visible');
     assert.equal(await headers.count(), 3);
     for (const header of await headers.all()) {
@@ -224,14 +225,14 @@ try {
     }
     await shot('drawer', scheme);
   }
-  const preview = drawer.locator('.bot-avatar-settings .bot-avatar');
+  const preview = drawer.locator('.bot-cat-hero-portrait .bot-avatar');
   const initialBreed = await preview.getAttribute('data-avatar-breed');
   const swatch = drawer.locator('.bot-avatar-color').nth(1);
   await swatch.click();
   await page.waitForFunction(() => document.querySelectorAll('.bot-avatar-color')[1]?.ariaPressed === 'true');
   assert.equal(await preview.getAttribute('data-avatar-breed'), initialBreed);
-  await drawer.getByRole('button', { name: '重新生成', exact: true }).click();
-  await page.waitForFunction(breed => document.querySelector('.bot-avatar-settings .bot-avatar')?.dataset.avatarBreed !== breed, initialBreed);
+  await drawer.getByRole('button', { name: '随机搭配', exact: true }).click();
+  await page.waitForFunction(breed => document.querySelector('.bot-cat-hero-portrait .bot-avatar')?.dataset.avatarBreed !== breed, initialBreed);
   assert.deepEqual(errors, []);
   console.log('ADR 135 screenshots and isolated Electron checks passed.');
 } catch (error) {
