@@ -59,15 +59,29 @@ fn dead(peer: &Owner, local: &Owner) -> bool {
     if peer.version != 2 || peer.host != local.host {
         return false;
     }
-    pid_is_dead(peer.pid)
-        || peer.process_start.as_ref().is_some_and(|start| {
+    if pid_is_dead(peer.pid) {
+        return true;
+    }
+    // A displayed start date has no stable kernel identity. On macOS use
+    // positive evidence of process exit and preserve a potentially reused PID.
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(recorded) = &peer.process_start {
+        #[cfg(target_os = "linux")]
+        let recognized = recorded.split_once(':').is_some_and(|(boot, ticks)| {
+            Uuid::parse_str(boot).is_ok() && ticks.parse::<u64>().is_ok()
+        });
+        #[cfg(windows)]
+        let recognized = recorded.parse::<u64>().is_ok_and(|start| start > 0);
+        if recognized {
             let observed = if peer.pid == local.pid {
                 local.process_start.clone()
             } else {
                 process_start(peer.pid)
             };
-            observed.is_some_and(|current| &current != start)
-        })
+            return observed.is_some_and(|current| &current != recorded);
+        }
+    }
+    false
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
