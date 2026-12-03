@@ -9,22 +9,22 @@ const BATCH: usize = 100;
 
 impl MatterService {
     pub(super) fn reconcile_active_activity(&self, scope: &str) -> Result<()> {
-        for group in [
-            MatterGroup::Active,
-            MatterGroup::NeedsYou,
-            MatterGroup::Delivered,
-        ] {
+        let mut after_number = 0;
+        loop {
             let rows = self.read(scope, |read| {
-                read.map(|reader| reader.list(group, None, 100))
+                read.map(|reader| reader.activity_targets(after_number, BATCH as u32))
                     .transpose()
                     .map(|rows| rows.unwrap_or_default())
                     .map_err(Into::into)
             })?;
-            for doc in rows {
-                self.reconcile_activity(scope, matter_id(&doc)?)?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for (id, number) in rows {
+                self.reconcile_activity(scope, &id)?;
+                after_number = number;
             }
         }
-        Ok(())
     }
 
     pub(super) fn reconcile_activity(&self, scope: &str, id: &str) -> Result<()> {

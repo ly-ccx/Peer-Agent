@@ -367,6 +367,22 @@ impl MatterRead<'_> {
         )?)
     }
 
+    pub fn activity_targets(
+        &self,
+        after_number: u64,
+        limit: u32,
+    ) -> MatterStoreResult<Vec<(String, u64)>> {
+        let mut statement = self.db.prepare(
+            "SELECT matter_id, number FROM matters WHERE scope=?1 AND number>?2
+             AND status!='cancelled' ORDER BY number LIMIT ?3",
+        )?;
+        Ok(statement
+            .query_map(params![self.scope, after_number, limit.min(100)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
     pub fn list(
         &self,
         group: MatterGroup,
@@ -963,6 +979,26 @@ mod tests {
                 .unwrap(),
             99
         );
+    }
+
+    #[test]
+    fn activity_targets_continue_past_the_first_page() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(home.path());
+        for number in 1..=101 {
+            create(&store, &format!("matter-{number}"), &format!("op-{number}")).unwrap();
+        }
+        store
+            .read("scope", |read| {
+                let read = read.unwrap();
+                let first = read.activity_targets(0, 100)?;
+                assert_eq!(first.len(), 100);
+                let second = read.activity_targets(first.last().unwrap().1, 100)?;
+                assert_eq!(second, vec![("matter-101".to_owned(), 101)]);
+                assert!(read.activity_targets(second[0].1, 100)?.is_empty());
+                Ok::<_, MatterStoreError>(())
+            })
+            .unwrap();
     }
 
     #[test]
