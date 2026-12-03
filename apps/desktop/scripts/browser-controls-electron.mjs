@@ -87,21 +87,49 @@ try {
   for (const [mode, name] of [['light', 'paper'], ['dark', 'obsidian']]) {
     if (await page.locator('html').getAttribute('data-theme') !== mode) await page.locator('.bot-dock-theme').click();
     await page.waitForFunction(m => document.documentElement.dataset.theme === m, mode);
-    await panel.evaluate(el => el.scrollTo(0, 0));
     const geometry = await panel.evaluate(el => {
       const measured = node => {
         const s = getComputedStyle(node);
         return { text: node.textContent.slice(0, 75), rect: node.getBoundingClientRect().toJSON(), color: s.color, background: s.backgroundColor };
       };
-      return { theme: document.documentElement.dataset.theme, viewport: [innerWidth, innerHeight], panel: measured(el), scrollWidth: el.scrollWidth,
-        clientWidth: el.clientWidth, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
-        sections: Array.from(el.children).filter(n => n.tagName !== 'LEGEND').map(measured), controls: Array.from(el.querySelectorAll('button,input,select'), measured) };
+      const section = el.parentElement;
+      const vault = el.closest('.ws-paper');
+      const headings = Array.from(el.querySelectorAll('legend,h4'), node => ({
+        ...measured(node), fontWeight: getComputedStyle(node).fontWeight,
+      }));
+      const danger = getComputedStyle(el).getPropertyValue('--state-danger').trim();
+      const dangerColor = document.createElement('span');
+      dangerColor.style.color = danger;
+      el.append(dangerColor);
+      const expectedDanger = getComputedStyle(dangerColor).color;
+      dangerColor.remove();
+      return { theme: document.documentElement.dataset.theme, viewport: [innerWidth, innerHeight], panel: measured(el),
+        toggle: measured(section.querySelector('button')), headings, expectedDanger, vault: measured(vault),
+        vaultHorizontalOverflow: vault.scrollWidth - vault.clientWidth,
+        scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+        sections: Array.from(el.children, measured), controls: Array.from(el.querySelectorAll('button,input,select'), measured) };
     });
     assert.deepEqual(geometry.viewport, [1440, 960]);
-    assert.ok(geometry.scrollWidth <= geometry.clientWidth + 1);
+    assert.ok(geometry.scrollWidth <= geometry.clientWidth && geometry.vaultHorizontalOverflow === 0, 'Vault overflows horizontally');
+    assert.ok(geometry.scrollHeight <= geometry.clientHeight, 'Inline panel clips its contents');
+    const card = geometry.panel.rect;
+    assert.ok(card.top - geometry.toggle.rect.bottom >= 8, 'Toggle needs space before the card');
+    assert.deepEqual(geometry.headings.map(h => h.text), ['Current session', 'Named profiles', 'Connect a Chrome tab']);
+    assert.ok(geometry.headings[0].rect.top - card.top >= 12, 'Current session must sit inside the border');
+    assert.equal(new Set(geometry.headings.map(h => h.fontWeight)).size, 1);
     for (const [index, section] of geometry.sections.entries()) {
-      if (index > 0) assert.ok(section.rect.top >= geometry.sections[index - 1].rect.bottom - 1,
+      if (index > 0) assert.ok(section.rect.top >= geometry.sections[index - 1].rect.bottom,
         'Browser controls overlap: ' + section.text);
+    }
+    for (const control of geometry.controls) {
+      const r = control.rect;
+      assert.ok(r.left >= card.left && r.right <= card.right && r.top >= card.top && r.bottom < card.bottom,
+        'Control crosses the card border: ' + control.text);
+      assert.ok(r.top >= Math.max(0, geometry.vault.rect.top) && r.bottom <= Math.min(960, geometry.vault.rect.bottom),
+        'Control clipped in capture: ' + control.text);
+    }
+    for (const action of ['Delete', 'Revoke and disconnect']) {
+      assert.equal(geometry.controls.find(c => c.text === action)?.color, geometry.expectedDanger, action);
     }
     metrics.push(geometry);
     await page.screenshot({ path: path.join(output, name + '.png'), scale: 'css' });

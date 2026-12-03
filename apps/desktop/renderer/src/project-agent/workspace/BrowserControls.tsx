@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { BrowserControlAction, BrowserSelectionView, BrowserTabChoice } from '@peer-agent/protocol';
 import './browser-controls.css';
 import { clientApi } from '../../clientApi';
@@ -17,6 +17,7 @@ export function BrowserControls(props: Props) {
 }
 
 function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
+  const titleId = useId();
   const [name, setName] = useState('');
   const [endpoint, setEndpoint] = useState('');
   const [tab, setTab] = useState('');
@@ -87,11 +88,11 @@ function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
         <small>{row.details.profileCategory === 'external' ? (zh ? '外部 Chrome 配置' : 'External Chrome profile') : (zh ? '命名持久配置' : 'Named persistent profile')} · {zh ? '目标' : 'Target'} {row.details.targetId ?? row.details.profile?.profileId}</small>
         <small>{zh ? '到期时间' : 'Expires at'} <time dateTime={expires.toISOString()}>{expires.toLocaleTimeString(zh ? 'zh-CN' : 'en-US')}</time></small>
       </span>
-      {row.details.targetKind === 'explicit_attach' && <button onClick={() => void run({ action: 'revoke', selectionId: row.selectionId })}>{zh ? '撤销并断开' : 'Revoke and disconnect'}</button>}
+      {row.details.targetKind === 'explicit_attach' && <button className="ws-browser-danger" onClick={() => void run({ action: 'revoke', selectionId: row.selectionId })}>{zh ? '撤销并断开' : 'Revoke and disconnect'}</button>}
     </div>;
   }
-  return <fieldset className="ws-browser-fields" disabled={busy}>
-    <legend>{zh ? '当前会话' : 'Current session'}</legend>
+  return <fieldset className="ws-browser-fields" aria-labelledby={titleId} disabled={busy}>
+    <h4 id={titleId}>{zh ? '当前会话' : 'Current session'}</h4>
     <div className="ws-browser-form"><p role="status">{read.data ? read.data.session?.targetKind ?? (zh ? '未连接' : 'Disconnected') : (zh ? '读取中…' : 'Loading…')}</p>
     <button onClick={read.refresh}>{zh ? '刷新' : 'Refresh'}</button></div>
     {read.data?.selections.length ? <p>{zh ? '在当前 Bot 对话中提供本次选择 ID，然后核对审批范围。' : 'Give the selection ID to this Bot in the current conversation, then review its approval request.'}</p> : null}
@@ -101,9 +102,9 @@ function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
       <span>{p.name}</span>
       <button onClick={() => void run({ action: 'select_profile', profileId: p.profileId })}>{zh ? '选择' : 'Select'}</button>
       {deleting === p.profileId ? <>
-        <button onClick={() => void run({ action: 'delete_profile', profileId: p.profileId })}>{zh ? '删除登录态并撤销授权' : 'Delete sign-in data and revoke grants'}</button>
+        <button className="ws-browser-danger" onClick={() => void run({ action: 'delete_profile', profileId: p.profileId })}>{zh ? '删除登录态并撤销授权' : 'Delete sign-in data and revoke grants'}</button>
         <button onClick={() => setDeleting('')}>{zh ? '取消' : 'Cancel'}</button>
-      </> : <button onClick={() => setDeleting(p.profileId)}>{zh ? '删除' : 'Delete'}</button>}
+      </> : <button className="ws-browser-danger" onClick={() => setDeleting(p.profileId)}>{zh ? '删除' : 'Delete'}</button>}
     </div>)}
     <div className="ws-browser-form"><label>{zh ? '新配置名称' : 'New profile name'} <input value={name} maxLength={100} onChange={e => setName(e.target.value)} /></label>
     <button disabled={!name.trim()} onClick={() => void run({ action: 'create_profile', name })}>{zh ? '创建' : 'Create'}</button></div>

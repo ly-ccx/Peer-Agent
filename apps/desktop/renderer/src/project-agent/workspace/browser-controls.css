@@ -9,12 +9,15 @@
   min-width: 0;
   grid-auto-rows: max-content;
   align-content: start;
-  max-height: 58vh;
-  overflow: auto;
+  margin: var(--space-3) 0 0;
   overflow-wrap: anywhere;
   padding: var(--space-3);
   border: 1px solid var(--graphite-hairline);
   border-radius: var(--ui-radius-inset);
+}
+.browser-view .ws-browser-fields {
+  max-height: 58vh;
+  overflow: auto;
 }
 .ws-browser-fields > h4,
 .ws-browser-fields > p {
@@ -50,6 +53,12 @@
 .ws-browser-fields > button {
   justify-self: start;
 }
-.ws-browser-fields h4 {
+.ws-browser-fields > h4 {
+  font-weight: 600;
+}
+.ws-browser-fields > h4:not(:first-child) {
   margin-block-start: var(--space-2);
+}
+.ws-browser-fields .ws-browser-danger {
+  color: var(--state-danger);
 }
