@@ -1080,6 +1080,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentEnsureGlobal: () => Promise<import('@peer-agent/protocol').EnsureGlobalBotResult>;
   readonly projectAgentGlobalPreferencesGet: () => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
   readonly projectAgentGlobalPreferencesUpdate: (params: import('@peer-agent/protocol').GlobalBotPreferencesUpdate) => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
+  readonly preparePageCanvas: (params: {pageId: string; revision: number}) => Promise<{ok: true; partition: string} | {ok: false; code: string}>;
   readonly projectAgentWorkspaceRequest: <M extends keyof import('@peer-agent/protocol').PersistentWorkspaceRpc>(method: M, params: import('@peer-agent/protocol').PersistentWorkspaceRpc[M]['params']) => Promise<import('@peer-agent/protocol').PersistentWorkspaceRpc[M]['result']>;
   readonly onProjectAgentPresenceChanged: (callback: (update: import('@peer-agent/protocol').PresenceChanged) => void) => () => void;
   readonly onProjectAgentVaultChanged: (callback: (update: import('@peer-agent/protocol').VaultChanged) => void) => () => void;

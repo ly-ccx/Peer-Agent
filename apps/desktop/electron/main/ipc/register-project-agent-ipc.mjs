@@ -1,3 +1,5 @@
+import { preparePageCanvas } from '../page-canvas-host.mjs';
+
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
   return value;
@@ -77,6 +79,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
         ipc.handle('project-agent:global-preferences-update', (_event, payload) => projectAgent.globalPreferencesUpdate(payload));
       }
       if (typeof projectAgent.persistentWorkspaceRequest === 'function') {
+        ipc.handle('project-agent:prepare-page-canvas', (event, payload) => preparePageCanvas(event, payload, request => projectAgent.persistentWorkspaceRequest(request)));
         ipc.handle('project-agent:persistent-workspace', (_event, payload) => projectAgent.persistentWorkspaceRequest(payload));
       }
       if (typeof projectAgent.botTeamsGet === 'function') {

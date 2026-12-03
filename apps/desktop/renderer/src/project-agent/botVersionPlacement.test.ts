@@ -6,9 +6,9 @@ const shell = readFileSync(new URL('./BotListShell.tsx', import.meta.url), 'utf8
 const badge = readFileSync(new URL('../app/components/VersionBadge.tsx', import.meta.url), 'utf8');
 const css = readFileSync(new URL('./styles/bot-list.css', import.meta.url), 'utf8');
 
-test('the bot list puts the version under Peer and the upgrade control left of new', () => {
+test('the new button is in the window toolbar and update status is in the sidebar footer', () => {
   assert.match(shell, /className="bot-brand-copy"[\s\S]*className="bot-brand-name"[\s\S]*variant="bot-subtitle"/);
-  assert.match(shell, /variant="bot-upgrade"[\s\S]*className="bot-new"/);
+  assert.match(shell, /className="bot-util-btn bot-new"[\s\S]*className="ws-footer-version"[\s\S]*variant="bot-upgrade"/);
   assert.doesNotMatch(shell, /metadata=\{<VersionBadge/);
   assert.doesNotMatch(shell, /variant="bot-footer"/);
   assert.match(badge, /variant === 'bot-subtitle'/);

@@ -18,6 +18,9 @@ type MatterDetailRead = ReturnType<typeof useMatterDetail>;
 type DecisionAnswer = { optionId: string; text?: never } | { optionId?: never; text: string };
 const actorLabels: Record<string, string> = { user: '你', main_bot: '主 Bot', host: '宿主', worker: '子 Agent' };
 const activityLabels: Record<string, string> = {
+  matter_created: '建立任务书', matter_delivered: '验收结项', matter_reopened: '重开任务书', matter_cancelled: '取消任务书',
+  matter_comment: '静默备注', matter_thread_message: '会话消息', worker_coordination: '协同记录',
+  matter_reviewed: '验收记录', deliverable_linked: '关联交付物',
   created: '建立任务书', updated: '更新任务书', brief_updated: '更新约定', status_changed: '更新状态',
   run_dispatched: '派发执行', run_dispatch_rejected: '派发被拒绝', run_settled: '执行已结算',
   decision_asked: '请求决定', decision_answered: '已决定', comment: '评论',
@@ -61,20 +64,26 @@ export function MatterEvidence({ refs, onOpen }: { refs: readonly string[]; onOp
     : <span key={ref} className="matter-chip" title={ref}>Evidence {index + 1}</span>)}</div> : null;
 }
 
-function ActivityRow({ activity, isZh, onEvidence, onQuote }: {
+function ActivityRow({ activity, isZh, onEvidence, onQuote, onRun, steps }: {
+  onRun?: () => void; steps?: import('react').ReactNode;
   activity: MatterActivity; isZh: boolean; onEvidence: (ref: string) => void; onQuote: (activity: MatterActivity) => void;
 }) {
   const kind = activity.kind === 'run_dispatched' && activity.payload.state === 'rejected' ? 'run_dispatch_rejected' : activity.kind;
   const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
-  return <li data-matter-seq={activity.seq}>
+  const content = <>
     <code>#{activity.seq}</code>
     <div><strong>{isZh ? actorLabels[activity.actorKind] ?? activity.actorKind : activity.actorKind}</strong>
       {' · '}{label}{activity.body ? <p>{activity.body}</p> : null}
+      {steps}
+      {onRun && <button type="button" className="matter-text-button" onClick={onRun}>{isZh ? '进入执行现场' : 'Open run'} ›</button>}
       <MatterEvidence refs={references(activity)} onOpen={onEvidence} />
     </div>
     <div><MatterTime value={activity.createdAt} isZh={isZh} />
       {activity.body ? <button type="button" className="matter-text-button" onClick={() => onQuote(activity)}>{isZh ? '引用' : 'Quote'}</button> : null}</div>
-  </li>;
+  </>;
+  return <li data-matter-seq={activity.seq}>{kind === 'worker_coordination'
+    ? <details><summary><PeerIcon name="chevronDown" size={12}/>{label} · {String(activity.payload.exchangeKind ?? '')}</summary>{content}</details>
+    : content}</li>;
 }
 
 export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, onRun, onEvidence }: {
@@ -89,6 +98,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   const composition = useCompositionGuard();
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState('');
+  const [mode, setMode] = useState<'message' | 'comment' | 'decision'>('decision');
   const [quote, setQuote] = useState<MatterActivity | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -127,19 +137,20 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
     if (!answer && !text) return;
     submitLock.current = true;
     setBusy(true); setError('');
-    const request = decision
-      ? { requestId: decision.requestId, ...(answer ?? { text }) }
+    const request = decision && (answer || mode === 'decision')
+      ? { requestId: decision.requestId, decisionRevision: decision.coordinationRevision, ...(answer ?? { text }) }
       : null;
     const submitted = request ? { answer: request, revision: matter.revision }
-      : { text, quote: quote?.seq };
+      : { text, mode, quote: quote?.seq };
     const operationId = operation.current.for(submitted);
     try {
       const result = request
         ? await clientApi.projectMatter({ method: 'answer_decision', workspaceId, matterId, operationId,
           revision: matter.revision, briefRevision: matter.briefRevision, answer: request })
+        : mode === 'comment' ? await clientApi.projectMatter({ method: 'comment', workspaceId, matterId, operationId, body: text })
         : await clientApi.projectAgentSubmitInput({ workspaceId, matterId, inputId: operationId, text: quote
           ? `> #${quote.seq} ${quote.body.replaceAll('\n', '\n> ')}\n\n${text}` : text, surface: 'desktop' });
-      const received = request ? result.ok : projectInputWasReceived(result, workspaceId, operationId);
+      const received = request || mode === 'comment' ? result.ok : projectInputWasReceived(result, workspaceId, operationId);
       if (!received) {
         setError('code' in result && result.code ? result.code : 'MATTER_UNAVAILABLE');
         return;
@@ -170,6 +181,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   }
 
   const target = matter ? matterDisplayTitle(matter) : null;
+  const indexedMessages = new Set(detail?.activities.map(row => row.payload.messageId));
+  const remainingMessages = read.messages.filter(message => !indexedMessages.has(message.id));
   const refresh = () => { setError(''); void read.reload(); };
   const copy = error || read.error;
   return <main className="matter-detail" hidden={hidden} aria-label={target ?? (isZh ? '任务书' : 'Matter')}>
@@ -197,7 +210,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
                   <span className="matter-run-head"><strong className="matter-role"><ExecutorIcon size={14} /><span>{matterRunRole(run, session, isZh)}</span></strong>
                     {runStatus(run, isZh)}<span className="matter-chip">{matterRunModel(session, isZh)}</span>
                     <span className="matter-run-enter">{isZh ? '进入现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span></span>
-                  <MatterLineage git={run.liveIsolationLost ? null : run.git} isZh={isZh} />
+                  {!run.liveIsolationLost && (run.git?.repo || run.git?.taskBranch || run.git?.baseSha) && <MatterLineage git={run.git} isZh={isZh} />}
                   <code className="matter-run-meta" title={run.sessionId}>{run.sessionId.slice(0, 8)} · epoch {run.followUpEpoch}</code>
                 </button>
                 {session && canCancelTask(session.status, session.cancelable) ? <TaskCancelButton task={session} i18n={i18n} /> : null}
@@ -216,11 +229,19 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
               <strong>{decision.question}</strong>
               <div className="matter-actions">{decision.options.map(option => <button type="button" key={option.id}
                 className={`matter-ghost${option.recommended ? ' matter-keycap' : ''}`} disabled={busy}
-                onClick={() => void send({ optionId: option.id })}>{option.label}</button>)}</div>
+                onClick={() => void send({ optionId: option.id })}>{option.label}{option.recommended && (isZh?' · 推荐':' · Recommended')}</button>)}</div>
             </div> : null}
             <ol className="matter-timeline">
-              {detail.activities.map(activity => <ActivityRow key={activity.activityId} activity={activity} isZh={isZh}
-                onEvidence={onEvidence} onQuote={item => { setQuote(item); textarea.current?.focus({ preventScroll: true }); }} />)}
+              {detail.activities.map(activity => {
+                const payload = activity.payload;
+                const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
+                const run = detail.runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
+                const message = !payload.sourceUnavailable && read.messages.find(item => item.id === payload.messageId);
+                return <ActivityRow key={activity.activityId} activity={activity} isZh={isZh}
+                  steps={message && message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])} steps={message.directSteps} i18n={i18n}/> : undefined}
+                  onRun={run ? () => onRun(run) : undefined} onEvidence={onEvidence}
+                  onQuote={item => { setQuote(item); textarea.current?.focus({ preventScroll: true }); }} />;
+              })}
             </ol>
             {detail.nextActivitySeq !== null ? <button className="matter-text-button" type="button" onClick={() => void read.loadActivities()}>
               {isZh ? '加载更多活动' : 'Load more activity'}</button> : null}
@@ -229,8 +250,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
               i18n={i18n} reload={() => void read.reload()} />
             {read.pendingInputsErrorCode ? <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p> : null}
             {read.threadError ? <p>{isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({read.threadError})</p> : null}
-            {read.messages.length ? <ol className="matter-timeline">
-              {read.messages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
+            {remainingMessages.length ? <ol className="matter-timeline">
+              {remainingMessages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
                 <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
                   {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])}
                     steps={message.directSteps} i18n={i18n} /> : null}
@@ -242,7 +263,11 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
       </div>
     </div>
     {matter ? <form className="matter-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-      <label htmlFor={`matter-input-${matterId}`}>{isZh ? '发到' : 'Send to'} #{matter.number} · {matter.title}</label>
+      <div className="ws-actions" role="group" aria-label={isZh?'输入用途':'Compose as'}>
+        {decision && <button type="button" aria-pressed={mode==='decision'} onClick={()=>setMode('decision')}>{isZh?'回答决定':'Answer decision'}</button>}
+        <button type="button" aria-pressed={mode==='message' || (!decision && mode==='decision')} onClick={()=>setMode('message')}>{isZh?'向主 Bot 发消息':'Message Bot'}</button>
+        <button type="button" aria-pressed={mode==='comment'} onClick={()=>setMode('comment')}>{isZh?'静默备注':'Silent comment'}</button>
+      </div><label htmlFor={`matter-input-${matterId}`}>{isZh ? '发到' : 'Send to'} #{matter.number} · {matter.title}</label>
       {quote ? <p>#{quote.seq} {quote.body}<button type="button" className="matter-text-button"
         onClick={() => setQuote(null)} aria-label={isZh ? '移除引用' : 'Remove quote'}><PeerIcon name="close" size={12} /></button></p> : null}
       <div className="matter-composer-input">
@@ -252,7 +277,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
           onKeyDown={event => {
             if (event.key !== 'Enter' || event.shiftKey || composition.keyDown(event.nativeEvent)) return;
             event.preventDefault(); void send();
-          }} placeholder={decision ? (isZh ? '输入你的决定…' : 'Type your decision…') : (isZh ? '输入内容…' : 'Write a message…')} />
+          }} placeholder={mode==='comment' ? (isZh?'添加备注，不唤醒 Bot…':'Add a note without waking the Bot…') : decision && mode==='decision' ? (isZh ? '输入你的决定…' : 'Type your decision…') : (isZh ? '输入内容…' : 'Write a message…')} />
         <button className="matter-ghost matter-keycap" type="submit" disabled={busy || !draft.trim()}>
           {isZh ? '发送' : 'Send'}
         </button>
@@ -271,9 +296,11 @@ function MatterAgreement({ matter, git, isZh, busy, change, reason, onChange, on
   const actionLabel = action === 'reopen' ? (isZh ? '重开' : 'Reopen') : (isZh ? '取消' : 'Cancel');
   const criteria = typeof matter.doneMeans === 'string' ? [{ id: 'done', text: matter.doneMeans, status: 'open' }] : matter.doneMeans;
   const deliveries = [...(matter.delivery ? [matter.delivery] : []), ...(matter.deliveryHistory ?? []).slice().reverse()];
+  const deliverables=matter.deliverables ?? [];
+  const evidence=deliverables.filter(item=>item.kind==='evidence' && item.validity==='available');
   return <section className="matter-section">
     <div className="matter-caption"><span>{isZh ? '① 约定与产物' : '① Agreement and deliverables'}</span>
-      <code>briefRevision v{matter.briefRevision} · {matter.origin.kind}</code></div>
+      <code>briefRevision v{matter.briefRevision} · {matter.source?.originKind ?? matter.origin.kind}</code></div>
     <div className="matter-heading">
       <h2>{matterDisplayTitle(matter)}</h2>
       <div className="matter-actions"><MatterBadge status={matter.status} isZh={isZh} />
@@ -293,7 +320,9 @@ function MatterAgreement({ matter, git, isZh, busy, change, reason, onChange, on
       <span className="matter-badge" data-status={item.status === 'met' ? 'delivered' : item.status === 'waived' ? 'cancelled' : 'pending'}>{item.status || 'open'}</span>
       {item.text}
     </li>)}</ul>
-    <MatterLineage git={git} isZh={isZh} />
+    <div className="matter-actions">{evidence.length>0 && <span className="matter-chip">{isZh?'证据':'Evidence'} · {evidence.length}</span>}
+      {deliverables.filter(item=>item.validity==='available').map(item => <span key={item.deliverableId} className="matter-chip" title={item.validity}>{item.kind} · {item.label}</span>)}</div>
+    {git && (git.repo || git.taskBranch || git.baseSha) && <MatterLineage git={git} isZh={isZh} />}
     {deliveries.map((delivery, index) => <div key={`${delivery.deliveredAt}:${index}`}>
       <p>{delivery.summary}</p>
       <MatterEvidence refs={delivery.evidenceRefs ?? []} onOpen={onEvidence} />

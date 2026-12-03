@@ -1,3 +1,4 @@
+import { persistentWorkspaceZh, persistentWorkspaceEn, type PersistentWorkspaceKey } from './persistent-workspace.ts';
 import { globalBotZh, globalBotEn, type GlobalBotTranslationKey } from './global-bot.ts';
 import { recoveryZh, recoveryEn, type RecoveryTranslationKey } from './recovery.ts';
 import { resourcesZh, resourcesEn, type ResourcesTranslationKey } from './resources.ts';
@@ -13,6 +14,7 @@ export const DEFAULT_LOCALE: LocaleCode = 'zh-CN';
 export const AVAILABLE_LOCALES = ['zh-CN', 'en-US'] as const satisfies readonly LocaleCode[];
 
 export type TranslationKey =
+  | PersistentWorkspaceKey
   | GlobalBotTranslationKey
   | WorkPanelTranslationKey
   | RecoveryTranslationKey
@@ -1721,6 +1723,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     ...remoteAccessZh,
     ...resourcesZh,
     ...workPanelZh,
+    ...persistentWorkspaceZh,
     ...globalBotZh,
     ...formsZh,
     ...recoveryZh,
@@ -3406,6 +3409,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     ...remoteAccessEn,
     ...resourcesEn,
     ...workPanelEn,
+    ...persistentWorkspaceEn,
     ...globalBotEn,
     ...formsEn,
     ...recoveryEn,

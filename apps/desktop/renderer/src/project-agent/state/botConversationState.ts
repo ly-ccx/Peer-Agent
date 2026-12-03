@@ -51,6 +51,10 @@ export interface BotChatCard {
   readonly kind: string;
   readonly content: string;
   readonly approvalReview?: string;
+  readonly policyRevision?: number | string;
+  readonly allowedDecisions?: readonly import('@peer-agent/protocol').BotApprovalDecision[];
+  readonly ruleScope?: string;
+  readonly ruleBlockedReason?: string;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
@@ -770,6 +774,10 @@ export function readBotCards(value: unknown): BotChatCard[] {
     cards.push({
       cardId,
       kind: readString(record.kind) || 'card',
+      ...(typeof record.policyRevision === 'string' || typeof record.policyRevision === 'number' ? { policyRevision: record.policyRevision } : {}),
+      ...(Array.isArray(record.allowedDecisions) ? { allowedDecisions: record.allowedDecisions.filter((d): d is import('@peer-agent/protocol').BotApprovalDecision => d === 'allow_once' || d === 'allow_always' || d === 'deny') } : {}),
+      ...(record.suggestedRuleScope ? { ruleScope: JSON.stringify(record.suggestedRuleScope) } : {}),
+      ...(typeof record.persistentRuleBlockedReason === 'string' ? { ruleBlockedReason: record.persistentRuleBlockedReason } : {}),
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)

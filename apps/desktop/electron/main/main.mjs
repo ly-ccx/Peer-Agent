@@ -11,6 +11,7 @@ import { createResourceFeedbackPreparation } from './resource-feedback-preparati
 import { createResourceFeedbackIpcRegistrations } from './ipc/register-resource-feedback-ipc.mjs';
 import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
+import { installPageCanvasHost } from './page-canvas-host.mjs';
 import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
@@ -2725,6 +2726,7 @@ function createWindow() {
       webviewTag: true,
     },
   });
+  installPageCanvasHost(mainWindow.webContents, session);
   mainWindow.__peerAgentMainWindow = true;
   trustedWindowRegistry.registerWindow({
     window: mainWindow,

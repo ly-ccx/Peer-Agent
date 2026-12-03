@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MatterSummary, ProjectObjectiveView } from '@peer-agent/protocol';
+import { MatterBadge } from '../matter/MatterPrimitives';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
 import { useMatterList } from '../matter/matterState';
 import { MotionDetails } from '../../app/components/MotionDetails';
@@ -36,9 +37,10 @@ interface BoardActions {
 }
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
-export function BotWorkPanel({ workspaceId, gitEnabled = true, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, onOpenMatter,
+export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = false, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, onOpenMatter,
   onOpenAutomations, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
   readonly workspaceId: string;
+  readonly suppressed?: boolean;
   readonly gitEnabled?: boolean;
   readonly workIndex: BotWorkIndex;
   readonly rows: readonly ConversationDisplayRow[];
@@ -100,8 +102,17 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, workIndex, rows, 
     return Boolean(geometry && typeof window !== 'undefined' && geometry.windowWidth === window.innerWidth && geometry.wide);
   });
   const [choices, setChoices] = useState<{ wide?: boolean; compact?: boolean }>({});
-  const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(() => wide ? 'wide' : null);
-  const open = choices[wide ? 'wide' : 'compact'] ?? wide;
+  const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(null);
+  const cards = useMemo(() => workPanelCards(messages), [messages]);
+  const groups = useMemo(() => workPanelGroups(matters.value, workIndex, cards, obligationGrants),
+    [matters.value, workIndex, cards, obligationGrants]);
+  const active = groups.needsYou.length > 0 || groups.doing.length > 0;
+  const previousActive = useRef(active);
+  useEffect(() => {
+    if (active && !previousActive.current) setChoices({});
+    previousActive.current = active;
+  }, [active]);
+  const open = !suppressed && (choices[wide ? 'wide' : 'compact'] ?? active);
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
     trigger.current?.focus({ preventScroll: true });
@@ -156,9 +167,6 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, workIndex, rows, 
   const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open && gitEnabled, workRevision, switchSlot);
   const materials = useMemo(() => workPanelMaterialSections(workPanelMaterials(workspaceId, workIndex, data.items, messages,
     { resourceReferences: references })), [workspaceId, workIndex, data.items, messages, references]);
-  const cards = useMemo(() => workPanelCards(messages), [messages]);
-  const groups = useMemo(() => workPanelGroups(matters.value, workIndex, cards, obligationGrants),
-    [matters.value, workIndex, cards, obligationGrants]);
   const interactiveRefs = useMemo(() => workPanelInteractiveRefs(messages), [messages]);
   const needsYou = groups.needsYou.length > 0;
   const counts = [
@@ -298,8 +306,12 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, workIndex, rows, 
       </div>
     </aside>;
   return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
-    {headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>}
-    <div className="bot-work-primary">{children}</div>
+    {!suppressed && (headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>)}
+    <div className="bot-work-primary">
+      {!selectedMatterId && !selectedSessionId && !suppressed && (matters.value?.needsYou.length || matters.value?.active.length) ? <div className="ws-matter-capsules">
+        {[...matters.value!.needsYou,...matters.value!.active].map(matter => <button key={matter.matterId} className="matter-chip" onClick={() => onOpenMatter(matter)}>
+          <PeerIcon name="fileText" className="inline-icon" size={14} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> ›</button>)}
+      </div> : null}{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}
     {historyOpen ? <WorkHistory i18n={i18n} rows={groups.closed} loading={archiveLoading || waiting} restoreFocusRef={historyButton}

@@ -44,9 +44,8 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
 
   if (props.kind === 'bot') {
     const summary = summarizeActiveSessions(props.activeTasks, props.i18n);
-    const isIdle = summary.total === 0;
-    const summaryText = isIdle ? (isZh ? '无进行中任务' : 'No active tasks')
-      : [isZh ? `${summary.total} 个任务` : `${summary.total} ${summary.total === 1 ? 'task' : 'tasks'}`, ...summary.segments].join(' · ');
+    if (summary.total === 0) return null;
+    const summaryText = [isZh ? `${summary.total} 个任务` : `${summary.total} ${summary.total === 1 ? 'task' : 'tasks'}`, ...summary.segments].join(' · ');
 
     return (
       <div className="bot-touchbar-strip bot-touchbar-summary" role="toolbar" aria-label={isZh ? 'Bot 快捷栏' : 'Bot Touch Bar'}>
@@ -54,21 +53,16 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
           <button
             ref={props.activeTriggerRef}
             type="button"
-            className={`bot-tb-status${isIdle ? ' is-idle' : ''}${props.trayMode === 'active' ? ' is-open' : ''}`}
-            title={!isIdle ? summaryText : undefined}
-            disabled={isIdle}
+            className={`bot-tb-status${props.trayMode === 'active' ? ' is-open' : ''}`}
+            title={summaryText}
             aria-expanded={props.trayMode === 'active'}
-            onClick={() => !isIdle && props.onToggleTray('active')}
+            onClick={() => props.onToggleTray('active')}
           >
-            {!isIdle ? (
-              <span className="bot-tb-glyph" data-tone={summary.leadTone}>
+            <span className="bot-tb-glyph" data-tone={summary.leadTone}>
                 <ExecutorIcon size={13} title={executorDisplayName('peer', isZh)} />
-              </span>
-            ) : null}
+            </span>
             <span className="bot-tb-status-text">{summaryText}</span>
-            {!isIdle ? (
-              <PeerIcon name={props.trayMode === 'active' ? 'chevronDown' : 'chevronUp'} size={12} />
-            ) : null}
+            <PeerIcon name={props.trayMode === 'active' ? 'chevronDown' : 'chevronUp'} size={12} />
           </button>
         </div>
         <div className="bot-tb-right">

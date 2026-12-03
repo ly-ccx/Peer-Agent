@@ -277,6 +277,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:new-conversation',
   'project-agent:global-preferences-get',
   'project-agent:global-preferences-update',
+  'project-agent:prepare-page-canvas',
   'project-agent:persistent-workspace',
   'project-agent:bot-teams-get',
   'project-agent:bot-teams-update',

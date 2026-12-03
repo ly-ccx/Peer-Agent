@@ -344,6 +344,7 @@ export function useBotList(active = true, startupFocus = true) {
     visible,
     pinnedId,
     projectCount,
+    available: catalog.filter(row => preferences?.visible || !isGlobalBotProfile(row.profile)),
     globalReady,
     globalUnavailable: globalStatus === 'unavailable',
     query,

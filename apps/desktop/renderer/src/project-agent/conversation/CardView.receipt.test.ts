@@ -30,6 +30,7 @@ const modules: Record<string, unknown> = {
   './CompletionReview': { CompletionReview: 'review' }, './BotInputContext': { BotInputContext: {} },
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
+  '../workspace/VaultApproval': { ApprovalRuleLink: 'rule-link', VaultApproval: 'vault-approval' },
   './ApprovalReceipt': { ApprovalReceipt: 'receipt' },
   './DirectApprovalReview': { DirectApprovalReview: 'direct-review', ProjectCreationReview: 'creation-review',
     projectCreationReview: (review: string | undefined) => review ? { path: '/tmp/project' } : null },
