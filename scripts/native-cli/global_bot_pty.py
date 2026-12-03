@@ -168,7 +168,7 @@ def accept(binary, output):
             tui.drain(0.3)
 
             tui.send(b'Bind the long path' + ENTER)
-            tui.wait_screen('Reviewedproject')
+            tui.wait_screen('Reviewedproject', timeout=20)
             tui.wait_screen('Silvercat·Indigo·Moon')
             tui.resize(9, 29)
             tui.wait_screen('Terminaltoosmall')
@@ -204,7 +204,8 @@ def accept(binary, output):
             tui.wait_screen('draftremainshere')
             tui.send(F5)
             tui.wait_screen('Evidence')
-            capture(tui, output, '80x24-settled-evidence')
+            shown_evidence = capture(tui, output, '80x24-settled-evidence')
+            assert re.search(r'Evidence tool-result://tc-[0-9a-f-]{36}', shown_evidence), shown_evidence
             assert 'Peer·Peer' in ''.join(capture(tui, output, '80x24-remains-in-peer').split())
             creation_trace = list((home / 'projects').rglob('*.json'))
             assert creation_trace, 'No project metadata'

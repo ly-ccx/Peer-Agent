@@ -67,6 +67,7 @@ pub struct BotMessageView {
     pub card_number: Option<usize>,
     pub card_summary: Option<String>,
     pub direct_steps: Vec<peer_protocol::BotDirectStep>,
+    pub direct_evidence: Vec<(String, String)>,
     pub open_projects: Vec<(String, String)>,
 }
 
@@ -83,6 +84,7 @@ impl BotMessageView {
             marks: Vec::new(),
             card_number: None,
             card_summary: None,
+            direct_evidence: Vec::new(),
             open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }
@@ -3312,6 +3314,7 @@ mod tests {
             marks: vec!["验证通过".into()],
             card_number: None,
             card_summary: None,
+            direct_evidence: Vec::new(),
             open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }];
@@ -3867,6 +3870,7 @@ mod tests {
             marks: vec![],
             card_number: None,
             card_summary: None,
+            direct_evidence: Vec::new(),
             open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }];
@@ -4117,6 +4121,7 @@ mod tests {
             reply_to_echo: None,
             card_number: None,
             card_summary: None,
+            direct_evidence: Vec::new(),
             open_projects: Vec::new(),
             direct_steps: Vec::new(),
             marks: Vec::new(),
@@ -4360,6 +4365,7 @@ mod tests {
             marks: vec![],
             card_number: None,
             card_summary: None,
+            direct_evidence: Vec::new(),
             open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }];

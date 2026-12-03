@@ -15,6 +15,7 @@ pub(super) struct ConciergeHistory {
 struct Receipt {
     step: BotDirectStep,
     open_target: Option<String>,
+    evidence: Option<String>,
 }
 
 fn receipt(record: &Value, decisions: &HashMap<String, String>) -> Option<Receipt> {
@@ -61,10 +62,6 @@ fn receipt(record: &Value, decisions: &HashMap<String, String>) -> Option<Receip
             .or_else(|| record["effectStatus"].as_str())
             .unwrap_or("failed")
     };
-    let result_summary = match evidence {
-        Some(evidence) => format!("{summary} · Evidence {evidence}"),
-        None => summary.to_owned(),
-    };
     Some(Receipt {
         step: BotDirectStep {
             tool_call_id: call_id,
@@ -76,9 +73,10 @@ fn receipt(record: &Value, decisions: &HashMap<String, String>) -> Option<Receip
                 .as_u64()
                 .zip(record["startedAtMs"].as_u64())
                 .and_then(|(end, start)| end.checked_sub(start)),
-            result_summary: Some(result_summary),
+            result_summary: Some(summary.to_owned()),
         },
         open_target,
+        evidence: evidence.map(str::to_owned),
     })
 }
 
@@ -159,6 +157,15 @@ impl ConciergeHistory {
             reply
                 .direct_steps
                 .extend(receipts.iter().map(|receipt| receipt.step.clone()));
+            reply
+                .direct_evidence
+                .extend(receipts.iter().filter_map(|receipt| {
+                    Some((
+                        receipt.step.tool_call_id.clone(),
+                        receipt.evidence.as_ref()?.clone(),
+                    ))
+                }));
+
             for id in receipts
                 .iter()
                 .filter_map(|receipt| receipt.open_target.as_ref())

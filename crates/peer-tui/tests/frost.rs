@@ -159,6 +159,7 @@ fn render(
         marks: vec![],
         card_number: None,
         card_summary: None,
+        direct_evidence: Vec::new(),
         open_projects: Vec::new(),
         direct_steps: Vec::new(),
     };

@@ -3651,6 +3651,7 @@ pub(super) async fn run_bot_shell(
 fn bot_message(row: &serde_json::Value) -> BotMessageView {
     let kind = row["kind"].as_str().unwrap_or("agent_reply");
     BotMessageView {
+        direct_evidence: Vec::new(),
         open_projects: Vec::new(),
         id: row["id"].as_str().unwrap_or_default().to_owned(),
         revision: 1,
