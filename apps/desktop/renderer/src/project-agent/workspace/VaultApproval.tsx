@@ -1,0 +1,159 @@
+import { createContext, useCallback, useContext, useRef, useState } from 'react';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import type { BotApprovalDecision } from '@peer-agent/protocol';
+import { collectPages, useWorkspaceRead } from './workspaceRead';
+import { clientApi } from '../../clientApi';
+import type { BotChatCard } from '../state/botConversationState';
+import { DirectApprovalReview } from '../conversation/DirectApprovalReview';
+import { approvalCardReceipt } from '../state/cardDecisionReceipt';
+import { readBotCards } from '../state/botConversationState';
+
+export const OpenVault = createContext<(id: string) => void>(() => {});
+export function VaultApproval({
+  card,
+  workspaceId,
+  i18n,
+  ready,
+}: {
+  card: BotChatCard;
+  workspaceId: string;
+  i18n: I18nRuntime;
+  ready: boolean;
+}) {
+  const zh = i18n.locale.startsWith('zh');
+  const [receipt, setReceipt] = useState<{ state: string; ruleId?: string }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const pending = useRef<{ choice: BotApprovalDecision; operationId: string } | null>(null);
+  const locked = useRef(false);
+  const vault = useContext(OpenVault);
+  const { approvalId, conversationId } = card.refs ?? {};
+  async function decide(choice: BotApprovalDecision) {
+    if (
+      !approvalId ||
+      !conversationId ||
+      !card.allowedDecisions?.includes(choice) ||
+      card.policyRevision == null ||
+      locked.current
+    )
+      return;
+    if (pending.current && pending.current.choice !== choice) return;
+    locked.current = true;
+    setBusy(true);
+    setError('');
+    pending.current ??= { choice, operationId: crypto.randomUUID() };
+    try {
+      const observed = await clientApi.projectAgentListApprovals({
+        workspaceId,
+        conversationId,
+        directTurn: true,
+      });
+      const live =
+        observed.ok &&
+        readBotCards(observed.directCards).find(
+          (c) => c.refs?.approvalId === approvalId && c.refs?.conversationId === conversationId,
+        );
+      if (
+        !live ||
+        live.policyRevision !== card.policyRevision ||
+        live.approvalReview !== card.approvalReview ||
+        live.ruleScope !== card.ruleScope ||
+        !live.allowedDecisions?.includes(choice)
+      )
+        throw new Error('APPROVAL_CHANGED');
+      const result = await clientApi.projectAgentDecideApproval({
+        workspaceId,
+        approvalId,
+        decision: choice,
+        operationId: pending.current.operationId,
+        expectedPolicyRevision: card.policyRevision,
+      });
+      if (!result.ok) {
+        pending.current = null;
+        throw new Error(result.code);
+      }
+      const actual = approvalCardReceipt(workspaceId, card, result);
+      if (result.ruleId || actual?.resolution)
+        setReceipt({ state: actual?.resolution?.state ?? 'approved', ruleId: result.ruleId });
+      else throw new Error('AWAITING_DECISION_RECEIPT');
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
+  }
+  if (receipt || card.resolvedState === 'resolved')
+    return (
+      <div className="ws-line" role="status">
+        {receipt?.state ?? card.resolution?.state}
+        {receipt?.ruleId && (
+          <button onClick={() => vault(receipt.ruleId!)}>{i18n.t('workspace.approval.openRule')}</button>
+        )}
+      </div>
+    );
+  return (
+    <section className="bot-card bot-direct-approval" aria-busy={busy} data-card-id={card.cardId}>
+      <DirectApprovalReview
+        raw={card.approvalReview ?? ''}
+        capability={card.refs?.capabilityId ?? card.content}
+        i18n={i18n}
+      />
+      {card.ruleScope && <code>{card.ruleScope}</code>}
+      <div className="ws-actions">
+        {(['allow_once', 'allow_always', 'deny'] as const).map((choice) => (
+          <button
+            key={choice}
+            className={choice === 'allow_once' ? 'matter-keycap' : ''}
+            disabled={
+              !ready ||
+              busy ||
+              !card.allowedDecisions?.includes(choice) ||
+              (!!pending.current && pending.current.choice !== choice)
+            }
+            title={choice === 'allow_always' ? card.ruleBlockedReason : undefined}
+            onClick={() => void decide(choice)}
+          >
+            {i18n.t(`workspace.approval.${choice}`)}
+          </button>
+        ))}
+      </div>
+      {busy && <small role="status">{zh ? '正在提交' : 'Submitting'}</small>}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
+export function ApprovalRuleLink({
+  workspaceId,
+  approvalId,
+  zh,
+}: {
+  workspaceId: string;
+  approvalId: string;
+  zh: boolean;
+}) {
+  const vault = useContext(OpenVault);
+  const read = useCallback(async () => {
+    const rules = await collectPages((cursor) =>
+      clientApi.projectAgentWorkspaceRequest('vault.rules.list', {
+        botScope: { kind: 'bot', botId: workspaceId },
+        includeRevoked: true,
+        cursor,
+      }),
+    );
+    return rules.find((rule) => rule.source.kind === 'approval' && rule.source.approvalId === approvalId);
+  }, [workspaceId, approvalId]);
+  const state = useWorkspaceRead(workspaceId + ':' + approvalId, read, clientApi.onProjectAgentVaultChanged);
+  return state.data ? (
+    <button className="matter-text-button" onClick={() => vault(state.data!.id)}>
+      {state.data.revokedAt
+        ? zh
+          ? '已撤销 · 查看规则'
+          : 'Revoked · View rule'
+        : zh
+          ? '去 Vault 撤销 →'
+          : 'Review in Vault →'}
+    </button>
+  ) : null;
+}

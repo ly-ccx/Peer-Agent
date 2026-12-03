@@ -1,3 +1,4 @@
+import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -139,9 +140,15 @@ function CardItem({
   const dismissal = useQuestionDismissal(question && resolved, onClosed, node =>
     node.closest('.bot-convo')?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)') ?? null);
   if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
+  if (!projectCreation && card.kind === 'approval' && sourceCard.allowedDecisions && sourceCard.policyRevision != null) {
+    return <VaultApproval key={JSON.stringify([workspaceId,card.cardId,card.policyRevision,card.ruleScope])} card={card} workspaceId={workspaceId} ready={actionsReady} i18n={i18n} />;
+  }
   if (!projectCreation && (card.kind === 'approval' || planApproval) && resolved) {
-    return <ApprovalReceipt card={card} i18n={i18n} notice={imageApproval ? imageNotice : undefined}
+    const receipt = <ApprovalReceipt card={card} i18n={i18n} notice={imageApproval ? imageNotice : undefined}
       planTitle={planApproval ? planTitle : undefined} />;
+    return card.resolution?.state === 'approved' && card.refs?.approvalId && card.refs.toolCallId
+      ? <>{receipt}<ApprovalRuleLink workspaceId={workspaceId} approvalId={card.refs.approvalId} zh={i18n.locale.startsWith('zh')} /></>
+      : receipt;
   }
   const decisionState = card.resolution?.state;
   const creationStatus = decisionState === 'approved' ? (creating ? 'creating' : 'approved')

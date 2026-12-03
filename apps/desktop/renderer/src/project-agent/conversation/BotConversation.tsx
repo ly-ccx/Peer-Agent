@@ -63,6 +63,7 @@ export function BotConversation({
   expandedReplyId,
   onCloseReplyDetails,
   workPanelTarget = null,
+  suppressWorkPanel,
   newConversationTarget = null,
   taskWorkspace,
   matterPane,
@@ -102,6 +103,7 @@ export function BotConversation({
   readonly replyDetailsTarget?: HTMLElement | null;
   readonly expandedReplyId?: string | null;
   readonly onCloseReplyDetails?: () => void;
+  readonly suppressWorkPanel?: boolean;
   readonly workPanelTarget?: HTMLElement | null;
   readonly newConversationTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
@@ -218,7 +220,7 @@ export function BotConversation({
   return (
     <BotInputContext.Provider value={conversation.answer}>
     <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
-    <BotWorkPanel workspaceId={workspaceId} gitEnabled={!global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
+    <BotWorkPanel suppressed={suppressWorkPanel} workspaceId={workspaceId} gitEnabled={!global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       obligationGrants={obligations.grants} onOpenAutomations={onOpenAutomations}

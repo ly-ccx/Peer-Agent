@@ -67,6 +67,6 @@ test('档案抽屉与页签共用单行关闭栏，顶栏按钮跨页签直接�
   assert.match(drawer, /<div className="bot-drawer-bar">[\s\S]*<BotDrawerSegments[\s\S]*className="ui-button bot-drawer-close"/);
   const shell = source('project-agent/BotListShell.tsx');
   assert.match(shell, /aria-expanded=\{currentDrawerMemory\.open && !inspect\}/);
-  assert.match(shell, /current\.open && !inspect && detailsVisible\s*\?\s*closeDrawer\(current\) : openDrawer\(current, 'settings'\)/);
+  assert.match(shell, /current\.open && !inspect && detailsVisible\s*\?\s*closeDrawer\(current\) : openDrawer\(current, 'tasks'\)/);
   assert.equal(/current\.tab === 'settings'/.test(shell), false);
 });

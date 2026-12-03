@@ -126,6 +126,7 @@ const unavailableApi: ClientApi = {
   projectAgentListAttention: unavailableMethod('projectAgentListAttention'),
   projectAgentNewConversation: unavailableMethod('projectAgentNewConversation'),
   projectAgentEnsureGlobal: unavailableMethod('projectAgentEnsureGlobal'),
+  preparePageCanvas: unavailableMethod('preparePageCanvas'),
   projectAgentWorkspaceRequest: unavailableMethod('projectAgentWorkspaceRequest'),
   onProjectAgentPresenceChanged: () => () => {},
   onProjectAgentVaultChanged: () => () => {},

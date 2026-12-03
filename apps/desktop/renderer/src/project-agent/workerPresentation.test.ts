@@ -346,12 +346,14 @@ test('Bot Touch Bar keeps the compact history log and a separate disclosure glyp
       trayMode = trayMode === 'history' ? null : 'history';
     },
   } satisfies Omit<import('./conversation/ComposerTouchBar').BotChatTouchBarProps, 'trayMode'>;
+  assert.equal(render({ ...props, trayMode }), null, 'the idle composer leaves history to the header');
+  const activeTasks = [{ sessionId: 'run', title: 'Review', status: 'running', updatedAt: '2026-01-01' }];
   const markupFor = (props: Parameters<typeof historyIcons.PeerIcon>[0]) => renderToStaticMarkup(createElement(historyIcons.PeerIcon, props));
   const log = markupFor({ name: 'historyLog', size: 13, strokeWidth: 1.85 });
   assert.ok(log.includes('d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10"'));
   assert.notEqual(log, markupFor({ name: 'history', size: 13, strokeWidth: 1.85 }));
   for (const [expanded, chevron] of [[false, 'chevronUp'], [true, 'chevronDown']] as const) {
-    const [, right] = react.Children.toArray(render({ ...props, trayMode }).props.children);
+    const [, right] = react.Children.toArray(render({ ...props, activeTasks, trayMode }).props.children);
     assert.ok(react.isValidElement<{ children: react.ReactNode }>(right));
     const button = right.props.children;
     assert.ok(react.isValidElement<{ onClick: () => void }>(button));

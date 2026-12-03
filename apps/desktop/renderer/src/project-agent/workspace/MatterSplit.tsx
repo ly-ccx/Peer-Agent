@@ -1,0 +1,109 @@
+import { MatterBreadcrumb } from '../matter/MatterBreadcrumb';
+import { useCallback, useId, useState } from 'react';
+import { clientApi } from '../../clientApi';
+import { EvidenceView } from '../drawer/EvidenceView';
+import { readDrawerSession } from '../state/drawerState';
+import { indexBotWork } from '../state/botWorkState';
+import { useWorkspaceRead } from './workspaceRead';
+import { PeerIcon } from '../../ui/icons';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import type { MatterRun, PageMatterRef } from '@peer-agent/protocol';
+import { MatterDetailView } from '../matter/MatterDetailView';
+import { useMatterDetail } from '../matter/matterState';
+import type { BotWorkIndex } from '../state/botWorkState';
+import type { MatterTarget } from '../state/botNavigationState';
+
+export function MatterSplit({
+  target,
+  full,
+  onFull,
+  onBot,
+  onClose,
+  onRun,
+  onOrigin,
+  work,
+  i18n,
+  botName,
+}: {
+  target: PageMatterRef;
+  full: boolean;
+  onBot: () => void;
+  onFull: () => void;
+  onClose: () => void;
+  onRun: (matter: MatterTarget, run: MatterRun) => void;
+  onOrigin: (id: string, message: string) => void;
+  work?: BotWorkIndex;
+  i18n: I18nRuntime;
+  botName: string;
+}) {
+  const titleId = useId();
+  const read = useMatterDetail(target.workspaceId, target.matterId);
+  const [evidence, setEvidence] = useState('');
+  const sessions = useWorkspaceRead(
+    target.workspaceId,
+    useCallback(async () => {
+      if (work) return work;
+      const result = await clientApi.projectAgentListSessions({
+        workspaceId: target.workspaceId,
+        includeMatterOwners: true,
+      });
+      return indexBotWork(
+        (result.sessions ?? []).map(readDrawerSession).filter((session) => !!session),
+        result.ok,
+      );
+    }, [target.workspaceId, work, read.value?.matter.revision]),
+  );
+  const matter = read.value?.matter;
+  const zh = i18n.locale.startsWith('zh');
+  const source = matter?.source;
+  return (
+    <aside className="ws-matter" data-full={full}>
+      <header className="ws-actions">
+        {full && matter ? (
+          <MatterBreadcrumb
+            workspaceId={target.workspaceId}
+            matter={matter}
+            botName={botName}
+            isZh={zh}
+            titleId={titleId}
+            onBot={onBot}
+            onMatter={() => setEvidence('')}
+          />
+        ) : (
+          <b>🐱 {matter ? '#' + matter.number + ' ' + matter.title : zh ? '任务手册' : 'Matter'}</b>
+        )}
+        <button onClick={onFull}>
+          {full ? (zh ? '← 缩回右侧抽屉' : '← Return to split') : zh ? '全宽 ⤢' : 'Expand ⤢'}
+        </button>
+        <button onClick={onClose} aria-label={zh ? '关闭手册' : 'Close dossier'}>
+          <PeerIcon name="close" size={14} />
+        </button>
+      </header>
+      {source?.originKind === 'group_chat' && source.validity === 'available' && (
+        <button className="ws-origin" onClick={() => onOrigin(source.originGroupChatId, source.originMessageId)}>
+          {zh ? '返回群聊消息' : 'Return to group message'} →
+        </button>
+      )}
+      {evidence && (
+        <section>
+          <button className="matter-text-button" onClick={() => setEvidence('')}>
+            {zh ? '返回任务手册' : 'Back to dossier'}
+          </button>
+          <EvidenceView evidence={{ evidenceRef: evidence }} workspaceId={target.workspaceId} i18n={i18n} />
+        </section>
+      )}
+      <MatterDetailView
+        {...target}
+        read={read}
+        hidden={!!evidence}
+        workIndex={work ?? sessions.data ?? indexBotWork([], false)}
+        i18n={i18n}
+        isZh={zh}
+        onEvidence={setEvidence}
+        onRun={(run) => {
+          if (matter) onRun(matter, run);
+        }}
+      />
+    </aside>
+  );
+}
