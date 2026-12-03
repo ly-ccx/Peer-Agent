@@ -128,8 +128,8 @@ async fn phase1b_daemon_routine_runs_and_legacy_cutover() {
         .to_string(),
     )
     .unwrap();
-    fs::write(legacy.join("runs/legacy-run.json"), json!({
-        "schemaVersion":1,"run":{"runId":"legacy-run","automationId":"legacy-daily","idempotencyKey":"legacy:first",
+    fs::write(legacy.join("runs/_legacy-run.json"), json!({
+        "schemaVersion":1,"run":{"runId":"_legacy-run","automationId":"legacy-daily","idempotencyKey":"legacy:first",
             "status":"succeeded","scheduledAt":now,"createdAt":now,"snapshot":{"definitionVersion":1},"sourceRunId":"predecessor",
             "receipt":{"summary":"Original report"}},
     }).to_string()).unwrap();
@@ -198,7 +198,7 @@ async fn phase1b_daemon_routine_runs_and_legacy_cutover() {
         .rpc("routine.runs", json!({"routineId":"legacy-daily"}))
         .await;
     let exact = daemon
-        .rpc("routine.get_run", json!({"runId":"legacy-run"}))
+        .rpc("routine.get_run", json!({"runId":"_legacy-run"}))
         .await;
     assert_eq!(exact["ok"], true, "{exact}");
     assert_eq!(exact["item"], history["items"][0]);

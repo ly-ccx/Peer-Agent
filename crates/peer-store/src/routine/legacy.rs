@@ -14,6 +14,15 @@ const FILE_LIMIT: usize = 32 * 1024 * 1024;
 const RUN_LIMIT: usize = 2 * 1024 * 1024;
 pub const LEGACY_WRITER_FLOOR: u64 = 2;
 
+/// Legacy run IDs are the ASCII basename before the .json extension.
+pub fn valid_legacy_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
 pub struct LegacyAutomations {
     directory: BoundDirectory,
 }
@@ -84,11 +93,7 @@ impl LegacyCutover<'_> {
             let Some(id) = file.strip_suffix(".json") else {
                 continue;
             };
-            if id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-            {
+            if !valid_legacy_run_id(id) {
                 return Err(StoreError::HistoryCorrupt);
             }
             let mut run =

@@ -357,7 +357,12 @@ impl RoutineService {
     }
 
     pub fn get_run(&self, request: &Value) -> Result<Value> {
-        let id = string(request, "runId")?;
+        let id = request["runId"]
+            .as_str()
+            .filter(|id| {
+                is_valid_input_id(id) || peer_store::routine::legacy::valid_legacy_run_id(id)
+            })
+            .ok_or_else(invalid)?;
         self.store.transaction(|tx| {
             let run = tx.run(id)?.ok_or(StoreError::NotFound)?;
             Ok(json!({"item": run}))
