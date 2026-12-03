@@ -376,31 +376,40 @@ proptest! {
     }
 }
 
-proptest! {
-    // G1. Five creates followed by either a replay under the original identity
-    // or a sixth independent create. Check both the total and the five-row read.
-    #[test]
-    fn property_io_five_plus_one_counts_unique_matter(
-        alias in 0usize..5,
-        distinct in any::<bool>(),
-        prefix in "[a-z]{1,4}",
-    ) {
-        use peer_store::matter::{MatterGroup, MatterStore, MatterStoreError};
+// G1. Snapshot five published identities once, then issue a sixth request
+// through the store against an independent copy for each generated case.
+#[test]
+fn property_io_five_plus_one_counts_unique_matter() {
+    use peer_store::matter::{MATTER_DATABASE, MatterGroup, MatterStore, MatterStoreError};
+    let initial = tempfile::tempdir().unwrap();
+    let create = |home: &std::path::Path, id: &str| {
+        MatterStore::new(home).mutate("scope",id,&json!({"title":id}),|tx| {
+            tx.create(id,json!({"revision":1,"briefRevision":1,"status":"pending","title":id,
+                "goal":"goal","doneMeans":"done","origin":{"kind":"explicit_user","ref":"request"},"cancelSettling":false,"deliveryHistory":[],
+                "needsYou":false,"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT}))
+        }).unwrap()
+    };
+    let ids = ["id-0", "id-1", "id-2", "id-3", "id-4"];
+    for id in ids {
+        assert!(!create(initial.path(), id).replay);
+    }
+    // The store uses NO_CKPT_ON_CLOSE. A quiescent snapshot includes its WAL.
+    let source = initial.path().join(MATTER_DATABASE);
+    let wal = source.with_extension("sqlite-wal");
+    proptest!(|(alias in 0usize..5, distinct in any::<bool>(), suffix in "[a-z]{1,8}")| {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
-        let mut ids = std::collections::BTreeSet::new();
-        for index in (0..5).chain([if distinct { 5 } else { alias }]) {
-            let id = format!("{prefix}-{index}");
-            let fresh = ids.insert(id.clone());
-            let request = json!({"title":id});
-            let receipt = store.mutate("scope", &id, &request, |tx| {
-                tx.create(&id, json!({"revision":1,"briefRevision":1,"status":"pending","title":id,
-                    "goal":"goal","doneMeans":"done","origin":{"kind":"explicit_user","ref":"request"},"cancelSettling":false,"deliveryHistory":[],
-                    "needsYou":false,"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT}))
-            }).unwrap();
-            prop_assert_eq!(receipt.replay, !fresh);
+        let db = home.path().join(MATTER_DATABASE);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        fs::copy(&source, &db).unwrap();
+        if wal.exists() {
+            fs::copy(&wal, db.with_extension("sqlite-wal")).unwrap();
         }
-        let (counts, preview, full) = store
+        let fresh = format!("id-5-{suffix}");
+        let sixth = if distinct { fresh.as_str() } else { ids[alias] };
+        let mut unique: std::collections::BTreeSet<_> = ids.into_iter().collect();
+        let existed = !unique.insert(sixth);
+        prop_assert_eq!(create(home.path(), sixth).replay, existed);
+        let (counts, preview, full) = MatterStore::new(home.path())
             .read("scope", |read| {
                 let read = read.unwrap();
                 Ok::<_, MatterStoreError>((
@@ -410,16 +419,16 @@ proptest! {
                 ))
             })
             .unwrap();
-        let expected: Vec<_> = ids.iter().rev().map(String::as_str).collect();
+        let expected: Vec<_> = unique.iter().rev().copied().collect();
         let observed: Vec<_> = full
             .iter()
             .map(|row| row["matterId"].as_str().unwrap())
             .collect();
         prop_assert_eq!(observed, expected);
-        prop_assert_eq!(counts.0 as usize, ids.len());
+        prop_assert_eq!(counts.0 as usize, unique.len());
         prop_assert_eq!(preview.as_slice(), &full[..5]);
         prop_assert_eq!(counts.0 as usize - preview.len(), usize::from(distinct));
-    }
+    });
 }
 
 // G1. Seed real accounting receipts and assert the independently computed sum

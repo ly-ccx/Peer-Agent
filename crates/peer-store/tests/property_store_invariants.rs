@@ -280,7 +280,8 @@ proptest! {
     // D1. Each row carries its independently known relation to the target:
     // parent, direct parent, exact leaf, or neighboring component.
     #[test]
-    fn property_io_vault_rule_precedence(
+    #[ignore = "Nightly permutes and updates complete rule sets"]
+    fn property_nightly_vault_rule_precedence(
         ranks in prop::collection::vec((0usize..3,0usize..4,any::<bool>(),any::<u16>()),3..7),
     ) {
         use peer_protocol::{LocalAccessLevel, vault::*};
@@ -381,4 +382,118 @@ proptest! {
             .unwrap();
         prop_assert_eq!(reversed.map(|r| r.id), expected);
     }
+}
+
+// Each generated path chooses its matching subset from the same real rule
+// database. Nightly separately mutates whole rule sets and their update order.
+#[test]
+fn property_io_vault_component_match_and_precedence() {
+    use peer_protocol::{LocalAccessLevel, vault::*};
+    use peer_store::PolicyStore;
+    use std::cmp::Reverse;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let project = home.path().join("projects/bot");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("profile.json"),
+        json!({"workspaceId":"bot","displayName":"Bot","avatar":{},"agentConversationId":"chat"})
+            .to_string(),
+    )
+    .unwrap();
+    let store = PolicyStore::new(home.path());
+    store
+        .initialize(LocalAccessLevel::AskBeforeLocal, AT, None)
+        .unwrap();
+    let mut rules = Vec::new();
+    for (index, (relative, exact, priority, bot)) in [
+        ("doc", false, 0, true),
+        ("doc/child", false, 1, false),
+        ("doc/child", false, 1, true),
+        ("doc/child", false, 1, true),
+        ("doc/child/leaf", true, 1, false),
+        ("deny", false, 2, false),
+        ("deny/child", false, 0, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = root.join(relative);
+        if exact {
+            fs::write(&path, "sample").unwrap();
+        } else {
+            fs::create_dir_all(&path).unwrap();
+        }
+        let location = path.to_str().unwrap().to_owned();
+        let scope = if exact {
+            VaultScopeConstraint::ExactPath { path: location }
+        } else {
+            VaultScopeConstraint::Subtree { path: location }
+        };
+        let (saved, _) = store
+            .upsert_vault_rule(
+                UpsertVaultRule {
+                    operation_id: format!("install-{index}"),
+                    expected_revision: None,
+                    rule: VaultRuleDraft {
+                        id: None,
+                        bot_scope: if bot {
+                            VaultBotScope::Bot {
+                                bot_id: "bot".into(),
+                            }
+                        } else {
+                            VaultBotScope::Global
+                        },
+                        capability: "local.file.read".into(),
+                        scope_constraint: scope,
+                        decision: [
+                            VaultRuleDecision::AllowAlways,
+                            VaultRuleDecision::AskFirst,
+                            VaultRuleDecision::Deny,
+                        ][priority],
+                    },
+                },
+                Some(&root),
+                AT,
+            )
+            .unwrap();
+        rules.push((path, exact, priority, bot, saved.id));
+    }
+    proptest!(|(parent in 0usize..4, depth in 0usize..4, bot in any::<bool>(), tail in "[a-z]{1,8}")| {
+        let mut path = root.join(["doc", "docs", "deny", "denying"][parent]);
+        if depth >= 1 {
+            path.push("child");
+        }
+        if depth >= 2 {
+            path.push("leaf");
+        }
+        if depth == 3 {
+            path.push(tail);
+        }
+        let expected = rules
+            .iter()
+            .filter(|(r, exact, _, for_bot, _)| {
+                (!for_bot || bot)
+                    && if *exact {
+                        r == &path
+                    } else {
+                        path.starts_with(r)
+                    }
+            })
+            .max_by_key(|(r, exact, rank, for_bot, id)| {
+                (*rank, *exact, r.components().count(), *for_bot, Reverse(id))
+            })
+            .map(|row| row.4.as_str());
+        let actual = store
+            .match_vault_rule(
+                if bot { "bot" } else { "other" },
+                "local.file.read",
+                &VaultScopeConstraint::ExactPath {
+                    path: path.to_str().unwrap().into(),
+                },
+            )
+            .unwrap();
+        prop_assert_eq!(actual.as_ref().map(|r| r.id.as_str()), expected);
+    });
 }
