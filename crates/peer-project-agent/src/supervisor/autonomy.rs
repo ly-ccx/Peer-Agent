@@ -224,7 +224,8 @@ impl SessionSupervisor {
             input_id: origin["inputId"].as_str().unwrap_or_default().to_owned(),
             surface: origin["surface"].as_str().unwrap_or("tui").to_owned(),
             title: old["title"].as_str().unwrap_or_default().to_owned(),
-            brief: old["goal"].as_str().unwrap_or_default().to_owned(),
+            brief: crate::direct_handoff::task_text(old["goal"].as_str().unwrap_or_default())
+                .to_owned(),
             kind: origin["kind"].as_str().unwrap_or("other").to_owned(),
             read_only,
             required_capabilities: serde_json::from_value(origin["requiredCapabilities"].clone())
@@ -244,7 +245,14 @@ impl SessionSupervisor {
                 .map(str::to_owned),
             worker_model_selection: origin["modelSelection"]["worker"].clone(),
         };
-        let summary = self.spawn_session_impl(req, Some((count, &old)), None, None, None)?;
+        let summary = self.spawn_session_impl(
+            req,
+            Some((count, &old)),
+            None,
+            None,
+            None,
+            crate::direct_handoff::task_handoff(&old),
+        )?;
         Ok((summary, count))
     }
 

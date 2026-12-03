@@ -251,6 +251,7 @@ impl SessionSupervisor {
         &self,
         mut req: SpawnSessionRequest,
         source: DispatchSource,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
         let dispatch =
@@ -273,7 +274,7 @@ impl SessionSupervisor {
         }
         req.anchor_message_ids = dispatch.anchors.clone();
         req.input_id = dispatch.input_id.clone();
-        self.spawn_session_impl(req, None, None, Some(dispatch), None)
+        self.spawn_session_impl(req, None, None, Some(dispatch), None, handoff)
     }
 
     pub(super) fn finish_parent_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {

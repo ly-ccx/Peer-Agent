@@ -56,6 +56,7 @@ mod conversation_crud;
 mod conversation_execution;
 mod conversation_preview;
 mod conversation_records;
+pub mod delegation_handoff;
 pub use conversation_records::ConversationIndexSnapshot;
 mod conversation_terminal;
 mod conversation_write;

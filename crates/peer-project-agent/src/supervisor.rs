@@ -32,7 +32,7 @@ use peer_protocol::{
 use peer_runtime::{
     CancellationToken,
     conversation_host::{
-        ConversationOptions, DelegatedCriterionFact, DelegatedTaskContract,
+        ConversationOptions, DelegatedCriterionFact, DelegatedInput, DelegatedTaskContract,
         NativeConversationRuntime,
     },
     model::NativeModel,
@@ -40,6 +40,7 @@ use peer_runtime::{
     providers::{CapabilityProvider, RuntimeMode},
     session_host::{EpisodeOutcome, PermissionInput},
 };
+use peer_store::delegation_handoff::{DelegationHandoff, split_legacy_handoff};
 use peer_store::{
     ApprovalDecision, ApprovalState, ApprovalStore, ConversationStore, DirectoryLock,
     EvidenceIndexStore, HostApproval, HostToolEvidence, NewConversation, NewProjectConversation,
@@ -2266,11 +2267,20 @@ impl SessionSupervisor {
         req: SpawnSessionRequest,
         holds_lease: bool,
     ) -> Result<WorkSessionSummary, ProjectError> {
+        self.spawn_session_with_handoff(req, holds_lease, None)
+    }
+
+    pub(crate) fn spawn_session_with_handoff(
+        &self,
+        req: SpawnSessionRequest,
+        holds_lease: bool,
+        handoff: Option<DelegationHandoff>,
+    ) -> Result<WorkSessionSummary, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None, None, None)
+        self.spawn_session_impl(req, None, None, None, None, handoff)
     }
 
     pub(crate) fn spawn_matter_session(
@@ -2279,7 +2289,7 @@ impl SessionSupervisor {
         binding: crate::matter::RunBinding,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
-        self.spawn_session_impl(req, None, None, None, Some(binding))
+        self.spawn_session_impl(req, None, None, None, Some(binding), None)
     }
 
     fn spawn_session_impl(
@@ -2289,6 +2299,7 @@ impl SessionSupervisor {
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
         matter: Option<crate::matter::RunBinding>,
+        handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
             return Err(ProjectError::new(
@@ -2514,6 +2525,9 @@ impl SessionSupervisor {
             "parentCoordinationMaxRounds": self.parent_question_round_limit(&req.workspace_id),
             "modelSelection": model_selection,
         });
+        if let Some(handoff) = handoff {
+            origin["directHandoff"] = json!(handoff);
+        }
         if let Some(binding) = &matter {
             binding.apply(&mut origin);
         }
@@ -2997,10 +3011,11 @@ impl SessionSupervisor {
                     disabled_mcp_ids: p.disabled_mcp_ids.clone(),
                 })
                 .unwrap_or_default();
+            let goal = crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or(""));
             let mut prompt = format!(
                 "Delegated Task: {}\n\nObjective:\n{}\n",
                 plan["title"].as_str().unwrap_or(""),
-                plan["goal"].as_str().unwrap_or("")
+                goal
             );
             if let Some(criteria) = plan["successCriteria"].as_array()
                 && !criteria.is_empty()
@@ -3095,6 +3110,24 @@ impl SessionSupervisor {
                 )));
             }
             let mut context_extensions: Vec<Value> = Vec::new();
+            let origin = &plan["delegationOrigin"];
+            let follow_up = origin["followUpPrompt"].as_str();
+            let follow_up_handoff = serde_json::from_value(origin["followUpDirectHandoff"].clone())
+                .ok()
+                .or_else(|| split_legacy_handoff(follow_up?).map(|(_, facts)| facts));
+            let binding = &plan["deliveryBinding"];
+            for (id, facts) in [
+                (
+                    "delegation-opening-handoff",
+                    crate::direct_handoff::task_handoff(&plan),
+                ),
+                ("delegation-follow-up-handoff", follow_up_handoff),
+            ] {
+                if let Some(facts) = facts {
+                    context_extensions
+                        .push(crate::direct_handoff::model_context(id, facts, binding));
+                }
+            }
             if let Some(bridge) = interactive_bridge
                 && (can_publish_interactive || can_inspect_interactive)
                 && let (Some(parent_cid), Some(plan_cid)) = (
@@ -3178,6 +3211,29 @@ impl SessionSupervisor {
             let epoch = plan["delegationOrigin"]["followUpEpoch"]
                 .as_u64()
                 .unwrap_or(0);
+            if let Some(checkpoint) = &continuation
+                && plan["delegationOrigin"]["pendingSteerEpoch"] == epoch
+            {
+                // A committed steer stays in the Worker's history, but the
+                // host context attached to it must be rebuilt from the mailbox.
+                let (through, _) = mailbox.fold_committed(
+                    &checkpoint.identity.conversation_id,
+                    || 0,
+                    |through, row, _| {
+                        *through = (*through).max(row["steerSeq"].as_u64().unwrap_or(0));
+                        Ok(())
+                    },
+                )?;
+                let inputs = crate::read_full_conversation_messages(&mailbox, &mailbox_id)?;
+                context_extensions.extend(inputs.into_iter().filter_map(|mut message| {
+                    (message["followUpEpoch"] == epoch
+                        && message["steerSeq"]
+                            .as_u64()
+                            .is_some_and(|seq| seq <= through))
+                    .then(|| crate::direct_handoff::steer_context(&mut message, binding))
+                    .flatten()
+                }));
+            }
             let success_criteria = plan["successCriteria"]
                 .as_array()
                 .into_iter()
@@ -3196,12 +3252,12 @@ impl SessionSupervisor {
             let contract = DelegatedTaskContract {
                 session_id: session_id.to_owned(),
                 title: plan["title"].as_str().unwrap_or("").to_owned(),
-                goal: plan["goal"].as_str().unwrap_or("").to_owned(),
+                goal: goal.to_owned(),
                 success_criteria,
                 read_only: session_profile.read_only,
                 follow_up_epoch: epoch,
-                follow_up_prompt: plan["delegationOrigin"]["followUpPrompt"]
-                    .as_str()
+                follow_up_prompt: follow_up
+                    .map(crate::direct_handoff::task_text)
                     .map(str::to_owned),
                 turn_budget: Some(effective_max_turns),
             };
@@ -3242,7 +3298,19 @@ impl SessionSupervisor {
                         })
                         .collect();
                     pending.sort_by_key(|message| message["steerSeq"].as_u64());
-                    Ok(pending)
+                    Ok(pending
+                        .into_iter()
+                        .map(|mut message| {
+                            let model_context = crate::direct_handoff::steer_context(
+                                &mut message,
+                                &plan["deliveryBinding"],
+                            );
+                            DelegatedInput {
+                                message,
+                                model_context,
+                            }
+                        })
+                        .collect())
                 });
             if let Some(worker) = self.parent_coordination_worker(
                 &plan,
@@ -4064,7 +4132,8 @@ impl SessionSupervisor {
             .unwrap_or(session_id);
         Ok(WorkSessionReport {
             summary: self.summarize(&plan),
-            task_brief: plan["goal"].as_str().unwrap_or("").to_owned(),
+            task_brief: crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or(""))
+                .to_owned(),
             delivery_binding: crate::session_projection::session_delivery_binding(&plan),
             working_plan: WorkingPlanStore::new(&self.data_home)
                 .read(worker_cid)

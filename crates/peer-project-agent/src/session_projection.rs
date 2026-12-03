@@ -877,7 +877,7 @@ pub fn build_session_report(
     out.insert("summary".into(), json!(summary));
     out.insert(
         "taskBrief".into(),
-        json!(plan["goal"].as_str().map(str::trim).unwrap_or("")),
+        json!(crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or("")).trim()),
     );
     out.insert("keyFindings".into(), json!(findings));
     out.insert("changedFiles".into(), json!(changed_files));
@@ -1883,7 +1883,18 @@ fn project_session_value(
     if !summary.conversation_id.is_empty() {
         session.insert("conversationId".into(), json!(summary.conversation_id));
     }
-    session.insert("origin".into(), origin.clone());
+    let mut public_origin = origin.clone();
+    if let Some(fields) = public_origin.as_object_mut() {
+        fields.remove("directHandoff");
+        fields.remove("followUpDirectHandoff");
+        if let Some(prompt) = fields.get_mut("followUpPrompt")
+            && let Some(text) = prompt.as_str()
+            && let Some((brief, _)) = peer_store::delegation_handoff::split_legacy_handoff(text)
+        {
+            *prompt = json!(brief);
+        }
+    }
+    session.insert("origin".into(), public_origin);
     if let Some(binding) = session_delivery_binding(plan) {
         session.insert("deliveryBinding".into(), binding);
     }

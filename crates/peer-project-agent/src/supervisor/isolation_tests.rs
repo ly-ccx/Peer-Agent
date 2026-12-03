@@ -342,6 +342,48 @@ fn adr144_aggregate_requires_target_and_retry_keeps_session_identity() {
 }
 
 #[test]
+fn adr144_aggregate_read_only_and_bound_write_return_the_actual_execution_environment() {
+    let f = Fixture::new();
+    let selected = f.workspace.path().join("repo-a");
+    let sha = init(&selected);
+    init(&f.workspace.path().join("repo-b"));
+    assert!(!f.workspace.path().join(".git").exists());
+
+    let supervisor = f.host.supervisor();
+    let mut read_request = f.request("auto", None, None);
+    read_request.read_only = true;
+    read_request.required_capabilities = vec!["local.file.read".into()];
+    let read = supervisor.spawn_session(read_request, true).unwrap();
+    let read_plan = supervisor.read_plan(&read.plan_id).unwrap();
+    assert_eq!(
+        read_plan["deliveryBinding"]["executionRoot"],
+        json!(f.workspace.path())
+    );
+    let read_public =
+        crate::get_session_projected(f._home.path(), &read.session_id, Some("report")).unwrap();
+    assert_eq!(read_public["deliveryBinding"]["effectiveIsolation"], "none");
+    assert!(read_public["deliveryBinding"]["worktreePath"].is_null());
+    assert!(read_public["deliveryBinding"]["taskBranch"].is_null());
+
+    let (write, plan) = f.spawn("auto", Some("repo-a"), None);
+    let binding = &plan["deliveryBinding"];
+    assert_eq!(binding["repoRoot"], json!(selected.canonicalize().unwrap()));
+    assert_eq!(binding["baseSha"], sha);
+    assert_eq!(git(tree(binding), &["rev-parse", "HEAD"]), sha);
+    let task_branch = git(tree(binding), &["branch", "--show-current"]);
+    assert!(task_branch.starts_with("PeerAgent/task/"));
+    let write_public =
+        crate::get_session_projected(f._home.path(), &write.session_id, Some("report")).unwrap();
+    let public = &write_public["deliveryBinding"];
+    assert_eq!(public["effectiveIsolation"], "worktree");
+    assert_eq!(public["worktreePath"], json!(tree(binding)));
+    assert_eq!(public["taskBranch"], task_branch);
+    assert_eq!(public["baseSha"], sha);
+    assert_eq!(public["repoKey"], "repo-a");
+    assert_eq!(public["repoRoot"], binding["repoRoot"]);
+}
+
+#[test]
 fn adr144_linked_candidates_keep_checkout_identity_in_the_same_common_dir() {
     let f = Fixture::new();
     let primary = f.workspace.path().join("primary");
