@@ -6,6 +6,7 @@ import { clientApi } from '../../clientApi';
 import type { BotChatCard } from '../state/botConversationState';
 import { DirectApprovalReview } from '../conversation/DirectApprovalReview';
 import { approvalCardReceipt } from '../state/cardDecisionReceipt';
+import { vaultScopeLabel } from './vaultScopeLabel';
 import { readBotCards } from '../state/botConversationState';
 
 export const OpenVault = createContext<(id: string) => void>(() => {});
@@ -21,6 +22,7 @@ export function VaultApproval({
   ready: boolean;
 }) {
   const zh = i18n.locale.startsWith('zh');
+  const scope = vaultScopeLabel(card.ruleScope, zh);
   const [receipt, setReceipt] = useState<{ state: string; ruleId?: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -99,12 +101,12 @@ export function VaultApproval({
         capability={card.refs?.capabilityId ?? card.content}
         i18n={i18n}
       />
-      {card.ruleScope && <code>{card.ruleScope}</code>}
+      {scope && <small className="ws-approval-scope">{i18n.t('workspace.approval.scope', { scope })}</small>}
       <div className="ws-actions">
         {(['allow_once', 'allow_always', 'deny'] as const).map((choice) => (
           <button
             key={choice}
-            className={choice === 'allow_once' ? 'matter-keycap' : ''}
+            data-decision={choice}
             disabled={
               !ready ||
               busy ||

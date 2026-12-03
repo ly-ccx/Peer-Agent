@@ -1,6 +1,7 @@
-import type { BotListItem, VaultScopeConstraint } from '@peer-agent/protocol';
+import type { BotListItem } from '@peer-agent/protocol';
 import { useCallback, useEffect, useState } from 'react';
 import { clientApi } from '../../clientApi';
+import { vaultScopeLabel } from './vaultScopeLabel';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
 
 const globalRules = async () => {
@@ -10,20 +11,6 @@ const globalRules = async () => {
 };
 const templates = () =>
   collectPages((cursor) => clientApi.projectAgentWorkspaceRequest('vault.templates.list', { cursor }));
-function scopeLabel(scope: VaultScopeConstraint, zh: boolean) {
-  switch (scope.kind) {
-    case 'page_id':
-      return (zh ? '页面' : 'Page') + ' · ' + scope.pageId;
-    case 'exact_path':
-      return (zh ? '路径' : 'Path') + ' · ' + scope.path;
-    case 'subtree':
-      return (zh ? '子目录' : 'Subtree') + ' · ' + scope.path;
-    case 'repo_identity':
-      return (zh ? '仓库' : 'Repository') + ' · ' + scope.repository.path;
-    case 'structured_command':
-      return [scope.repository.path, scope.command, ...scope.argumentPrefix].join(' · ');
-  }
-}
 export function WorkspaceVault({
   zh,
   ruleId,
@@ -127,7 +114,7 @@ export function WorkspaceVault({
                   : (names.get(rule.botScope.botId) ?? rule.botScope.botId)}
               </b>{' '}
               · {rule.capability}
-              <code>{scopeLabel(rule.scopeConstraint, zh)}</code>
+              <code>{vaultScopeLabel(rule.scopeConstraint, zh)}</code>
             </span>
             <span>{decisions[rule.decision]}</span>
             {rule.revokedAt ? (

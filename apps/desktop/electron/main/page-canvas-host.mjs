@@ -85,12 +85,13 @@ export function installPageCanvasHost(sender, sessions) {
       void guest
         .executeJavaScript(
           `(() => {
-        document.body.style.cssText = 'margin:0;overflow:hidden';
+        document.documentElement.style.height = '100%';
+        document.body.style.cssText = 'height:100%;margin:0;overflow:hidden';
         const frame = document.createElement('iframe');
         frame.title = 'Page Canvas';
         frame.setAttribute('sandbox', 'allow-scripts');
         frame.setAttribute('referrerpolicy', 'no-referrer');
-        frame.style.cssText = 'width:100vw;height:100vh;border:0';
+        frame.style.cssText = 'display:block;width:100%;height:100%;border:0';
         frame.srcdoc = ${JSON.stringify(source)};
         document.body.replaceChildren(frame);
       })()`,

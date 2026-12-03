@@ -70,7 +70,10 @@ export function MatterSplit({
             onMatter={() => setEvidence('')}
           />
         ) : (
-          <b>🐱 {matter ? '#' + matter.number + ' ' + matter.title : zh ? '任务手册' : 'Matter'}</b>
+          <b>
+            <PeerIcon name="fileText" className="inline-icon" size={14} />
+            {matter ? '#' + matter.number + ' ' + matter.title : zh ? '任务手册' : 'Matter'}
+          </b>
         )}
         <button onClick={onFull}>
           {full ? (zh ? '← 缩回右侧抽屉' : '← Return to split') : zh ? '全宽 ⤢' : 'Expand ⤢'}

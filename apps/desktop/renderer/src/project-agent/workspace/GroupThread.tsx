@@ -68,7 +68,8 @@ function MatterLink({
   return (
     <div className="ws-line">
       <span>
-        🐱 {zh ? '任务书' : 'Matter'} {state.data && '#' + state.data.number + ' · ' + state.data.title}
+        <PeerIcon name="fileText" className="inline-icon" size={14} />
+        {zh ? '任务书' : 'Matter'} {state.data && '#' + state.data.number + ' · ' + state.data.title}
         {origin && <small>originKind: {origin}</small>}
       </span>
       <button disabled={!state.data} onClick={() => onOpen(target)}>

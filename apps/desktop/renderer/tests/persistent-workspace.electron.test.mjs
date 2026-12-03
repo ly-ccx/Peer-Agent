@@ -91,7 +91,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await mkdir(home);
   await mkdir(chromium);
   const model = await modelFixture();
-  let app, page;
+  let app, page, capture;
   const env = {
     ...process.env,
     TMPDIR: root,
@@ -177,10 +177,12 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     page.on('pageerror', (error) => errors.push(error.message));
     const window = await app.browserWindow(page);
     await window.evaluate((win) => win.setContentSize(1440, 960));
-    await page.setViewportSize({ width: 1440, height: 960 });
+    // Size only the main surface. Device emulation also overrides the independently sized webview guest.
+    capture = await page.context().newCDPSession(page);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     page.setDefaultTimeout(12000);
     await page.locator('.ws-pin').first().waitFor();
+    await capture.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
   }
   const api = (name, params) => page.evaluate(([name, params]) => window.peerAgent[name](params), [name, params]);
   const rpc = async (method, params = {}) => {
@@ -201,6 +203,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   };
   const geometry = {};
   async function shot(name, targets = [], hover = false) {
+    await capture.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
     if (!hover) await page.mouse.move(1000, 54);
     await wait(240);
     const metrics = await page.evaluate((selectors) => {
@@ -260,10 +263,54 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     );
     t.diagnostic(name);
     geometry[name] = metrics;
-    if (output) {
-      await mkdir(output, { recursive: true });
-      await page.screenshot({ path: path.join(output, name + '.png'), animations: 'disabled' });
-      await writeFile(path.join(output, 'geometry.json'), JSON.stringify(geometry, null, 2));
+    const canvas = metrics.targets.find((target) => target.selector === '.ws-canvas')?.rect;
+    if (output || canvas) {
+      // Capture the composited surface at native scale before resizing the finished image for review.
+      const { data } = await capture.send('Page.captureScreenshot', {
+        format: 'png',
+        captureBeyondViewport: false,
+      });
+      const result = await app.evaluate(
+        ({ nativeImage }, { data, canvas, size, save }) => {
+          const native = nativeImage.createFromBuffer(Buffer.from(data, 'base64'));
+          const image = native.resize({ width: size[0], quality: 'best' });
+          let canvasFilled;
+          if (canvas) {
+            // The fixture has a solid background below its diagram. Skip the resampled hairline on either edge.
+            const row = image
+              .crop({
+                x: Math.ceil(canvas.x) + 5,
+                y: Math.floor(canvas.y + canvas.height) - 20,
+                width: Math.floor(canvas.width) - 10,
+                height: 1,
+              })
+              .toBitmap();
+            const outside = image
+              .crop({
+                x: Math.floor(canvas.x) - 2,
+                y: Math.floor(canvas.y + canvas.height) - 20,
+                width: 1,
+                height: 1,
+              })
+              .toBitmap();
+            canvasFilled =
+              !row.subarray(0, 4).equals(outside) && row.every((byte, index) => byte === row[index % 4]);
+          }
+          return {
+            size: image.getSize(),
+            canvasFilled,
+            png: save ? image.toPNG().toString('base64') : undefined,
+          };
+        },
+        { data, canvas, size: metrics.size, save: !!output },
+      );
+      assert.deepEqual(result.size, { width: 1440, height: 960 });
+      if (output) {
+        await mkdir(output, { recursive: true });
+        await writeFile(path.join(output, name + '.png'), Buffer.from(result.png, 'base64'));
+        await writeFile(path.join(output, 'geometry.json'), JSON.stringify(geometry, null, 2));
+      }
+      if (canvas) assert.equal(result.canvasFilled, true, 'Canvas paints across the full preview width');
     }
     return metrics;
   }
@@ -450,6 +497,12 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await requestApproval();
   const owner = page.locator('.ws-owner').last();
   assert.match(await owner.innerText(), /审批归属原发言 Bot · peer-dev/);
+  assert.equal(await owner.locator('.ws-approval-scope').innerText(), '作用范围：页面 · ' + doc.record.id);
+  assert.equal(await page.locator('.ws-matter>header>b svg, .ws-events .ws-line .inline-icon').count(), 2);
+  assert.equal(
+    await page.locator('.ws-composer textarea').evaluate((el) => getComputedStyle(el).resize),
+    'none',
+  );
   const approval = (await groupWindow()).events.find((e) => e.type === 'approval_ref');
   assert.equal(approval.authorBotId, bots[0]);
   const other = await api('projectAgentListApprovals', {
@@ -459,20 +512,29 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   });
   assert.ok(!JSON.stringify(other.directCards ?? []).includes(approval.payload.approvalId));
   await button('始终允许（写入 Vault）').scrollIntoViewIfNeeded();
-  await theme('dark');
-  await shot('05-group-chat-split-matter-obsidian', [
-    '.ws-member-strip',
-    '.ws-handoff',
-    '.ws-owner .ws-actions button',
-    '.ws-matter>header',
-  ]);
-  await theme('light');
-  await shot('06-group-chat-split-matter-paper', [
-    '.ws-member-strip',
-    '.ws-handoff',
-    '.ws-owner .ws-actions button',
-    '.ws-matter>header',
-  ]);
+  for (const [mode, name] of [
+    ['dark', '05-group-chat-split-matter-obsidian'],
+    ['light', '06-group-chat-split-matter-paper'],
+  ]) {
+    await theme(mode);
+    const styled = await owner.evaluate((el) => {
+      const probe = document.createElement('span');
+      probe.style.cssText =
+        'color:var(--chrome-keycap-fg);background:var(--chrome-keycap-bg);border-color:var(--state-danger)';
+      el.append(probe);
+      const tokens = getComputedStyle(probe);
+      const allow = getComputedStyle(el.querySelector('[data-decision="allow_once"]'));
+      const deny = getComputedStyle(el.querySelector('[data-decision="deny"]'));
+      const matches =
+        allow.backgroundColor === tokens.backgroundColor &&
+        allow.color === tokens.color &&
+        deny.color === tokens.borderTopColor;
+      probe.remove();
+      return matches;
+    });
+    assert.ok(styled, mode + ' approval actions use the Frost keycap and danger tokens');
+    await shot(name, ['.ws-member-strip', '.ws-handoff', '.ws-owner .ws-actions button', '.ws-matter>header']);
+  }
   await button('始终允许（写入 Vault）').click();
   const rule = await until(
     async () =>
@@ -482,6 +544,10 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   assert.equal(rule.botScope.botId, bots[0]);
   await button('去 Vault 撤销 →').click();
   await theme('dark');
+  assert.equal(
+    await page.getByRole('textbox', { name: 'GLOBAL_RULES.md' }).evaluate((el) => getComputedStyle(el).resize),
+    'none',
+  );
   await shot('08b-vault-rule-before-revoke-obsidian', ['.ws-paper button[id], .ws-line button']);
   await button('撤销').click();
   await until(
@@ -611,6 +677,31 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
       ),
     'sandbox attached',
   );
+  async function canvasSize(accept = () => true) {
+    return until(async () => {
+      const container = await page.locator('.ws-canvas').evaluate((el) => el.clientWidth);
+      const sizes = await app.evaluate(async ({ webContents }) => {
+        const guest = webContents.getAllWebContents().find((w) => w.getType() === 'webview');
+        const [frame] = guest.mainFrame.frames;
+        return {
+          guest: await guest.executeJavaScript('innerWidth'),
+          iframe: await guest.executeJavaScript("document.querySelector('iframe').clientWidth"),
+          document: await frame.executeJavaScript('document.documentElement.scrollWidth'),
+        };
+      });
+      return (
+        accept(container) &&
+        Object.values(sizes).every((width) => width === container) && { container, ...sizes }
+      );
+    }, 'Canvas container, guest, iframe and document widths agree');
+  }
+  const initial = await canvasSize();
+  await button('收起侧栏').click();
+  const expanded = await canvasSize((width) => width > initial.container);
+  assert.ok(expanded.container > initial.container);
+  await button('展开侧栏').click();
+  assert.deepEqual(await canvasSize((width) => width === initial.container), initial);
+  t.diagnostic('Canvas widths ' + JSON.stringify({ initial, expanded }));
   await shot('08-pages-canvas-and-vault-obsidian', ['.ws-canvas']);
   await button('源码').click();
   assert.match(await page.locator('.ws-document pre').innerText(), /联调流程/);
