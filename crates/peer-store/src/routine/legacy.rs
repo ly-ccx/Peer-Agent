@@ -1,10 +1,11 @@
-//! The legacy Automation writer never participated in a cross-process lock.
+//! Pre-floor Automation binaries require an explicit drain. Updated writers share the cutover lock.
 //! Callers may inspect it at startup. Only the explicit, already-drained
 //! cutover path can install the new writer floor.
 use super::Result;
 use crate::{BoundDirectory, DirectoryLock, StoreError};
 use peer_protocol::memory::MemoryErrorCode;
-use serde_json::{Value, json};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 
 const DEFINITIONS: &str = "definitions.json";
@@ -12,6 +13,15 @@ const RUNTIME: &str = "runtime.json";
 const FILE_LIMIT: usize = 32 * 1024 * 1024;
 const RUN_LIMIT: usize = 2 * 1024 * 1024;
 pub const LEGACY_WRITER_FLOOR: u64 = 2;
+
+/// Legacy run IDs are the ASCII basename before the .json extension.
+pub fn valid_legacy_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
 
 pub struct LegacyAutomations {
     directory: BoundDirectory,
@@ -37,20 +47,22 @@ impl LegacyAutomations {
             && (!matches!(
                 document["schemaVersion"].as_u64(),
                 Some(1 | LEGACY_WRITER_FLOOR)
-            ) || !document["definitions"].is_array())
+            ) || document
+                .get("minimumWriterVersion")
+                .is_some_and(|v| v.as_u64().is_none_or(|n| n > LEGACY_WRITER_FLOOR))
+                || !document["definitions"].is_array())
         {
             return Err(StoreError::HistoryCorrupt);
         }
         Ok(document)
     }
 
-    pub fn runtime(&self) -> Result<Value> {
-        let document = read_document(&self.directory, RUNTIME, FILE_LIMIT)?.unwrap_or_else(|| {
-            json!({
-                "schemaVersion":1,"runtime":{"globallyPaused":false,"activeRunIds":[]},
-            })
-        });
-        if document["schemaVersion"] != 1 || !document["runtime"].is_object() {
+    pub fn runtime(&self) -> Result<Option<Value>> {
+        let document = read_document(&self.directory, RUNTIME, FILE_LIMIT)?;
+        if document
+            .as_ref()
+            .is_some_and(|v| v["schemaVersion"] != 1 || !v["runtime"].is_object())
+        {
             return Err(StoreError::HistoryCorrupt);
         }
         Ok(document)
@@ -69,24 +81,27 @@ impl LegacyAutomations {
 }
 
 impl LegacyCutover<'_> {
-    pub fn visit_runs(&self, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    /// Hash each complete source record in filename order, including orphan runs.
+    pub fn visit_runs(&self, mut visit: impl FnMut(Value) -> Result<()>) -> Result<String> {
+        let mut manifest = Sha256::new();
         let runs = match self.store.directory.child("runs", false) {
             Ok(runs) => runs,
-            Err(MemoryErrorCode::NotFound) => return Ok(()),
+            Err(MemoryErrorCode::NotFound) => return Ok(format!("{:x}", manifest.finalize())),
             Err(error) => return Err(map_error(error)),
         };
         for file in runs.names().map_err(map_error)? {
             let Some(id) = file.strip_suffix(".json") else {
                 continue;
             };
-            if id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-            {
+            if !valid_legacy_run_id(id) {
                 return Err(StoreError::HistoryCorrupt);
             }
-            let run = read_document(&runs, &file, RUN_LIMIT)?.ok_or(StoreError::VersionChanged)?;
+            let mut run =
+                read_document(&runs, &file, RUN_LIMIT)?.ok_or(StoreError::VersionChanged)?;
+            run.sort_all_objects();
+            let digest =
+                Sha256::digest(serde_json::to_vec(&run).map_err(|_| StoreError::HistoryCorrupt)?);
+            manifest.update(digest);
             // The legacy store also tolerates the original flat record.
             let run = match run.get("run") {
                 Some(inner) => inner.clone(),
@@ -97,16 +112,13 @@ impl LegacyCutover<'_> {
             }
             visit(run)?;
         }
-        Ok(())
+        Ok(format!("{:x}", manifest.finalize()))
     }
 
-    pub fn fence(&self, mut definitions: Value, mut runtime: Value) -> Result<()> {
+    pub fn fence(&self, definitions: &Value, runtime: &Value) -> Result<()> {
         self.lock.check_owned()?;
-        definitions["schemaVersion"] = json!(LEGACY_WRITER_FLOOR);
-        definitions["minimumWriterVersion"] = json!(LEGACY_WRITER_FLOOR);
-        runtime["runtime"]["globallyPaused"] = json!(true);
-        self.write(RUNTIME, &runtime)?;
-        self.write(DEFINITIONS, &definitions)
+        self.write(RUNTIME, runtime)?;
+        self.write(DEFINITIONS, definitions)
     }
 
     fn write(&self, name: &str, data: &Value) -> Result<()> {

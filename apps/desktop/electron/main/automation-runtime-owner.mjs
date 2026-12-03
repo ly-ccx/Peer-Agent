@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 
-const activeStatuses = new Set(['scheduled', 'queued', 'preparing', 'running', 'waiting_permission', 'waiting_user']);
 const attentionStatuses = new Set(['waiting_permission', 'waiting_user', 'failed', 'blocked', 'timed_out']);
 
 /** Compatibility reads and commands for the former Automation surface. */
@@ -10,15 +9,17 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
   }
   let projection = null;
   let refreshPending = null;
-  let globallyPaused = false;
+  let directoryTicket = 0;
 
   async function call(method, params) {
     const result = await request(method, params);
-    if (result?.ok === false) throw new Error(result.code);
+    if (result?.ok === false) throw Object.assign(new Error(result.code), { code: result.code, recovery: result.recovery });
     return result;
   }
 
   async function directory() {
+    const ticket = ++directoryTicket;
+    let globallyPaused = false;
     const rows = [];
     let cursor;
     do {
@@ -27,8 +28,9 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
       rows.push(...(page.items ?? []).filter((row) => row.sourceKind !== 'project_watch'));
       cursor = page.nextCursor;
     } while (cursor);
-    projection = rows;
-    return rows;
+    const snapshot = { rows, globallyPaused };
+    if (ticket === directoryTicket) projection = snapshot;
+    return projection ?? snapshot;
   }
 
   function refresh() {
@@ -37,10 +39,10 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
   }
 
   const overview = Object.freeze({
-    listDefinitions: () => projection ? projection.map(definition) : legacyStore.listDefinitions(),
+    listDefinitions: () => projection ? projection.rows.map(definition) : legacyStore.listDefinitions(),
     listRuns: ({ limit } = {}) => {
       if (!projection) return legacyStore.listRuns({ limit });
-      return projection.filter((row) => row.latestRun).map((row) => automationRun(row.latestRun, definition(row)))
+      return projection.rows.filter((row) => row.latestRun).map((row) => automationRun(row.latestRun))
         .sort((a, b) => b.scheduledAt.localeCompare(a.scheduledAt)).slice(0, limit);
     },
   });
@@ -60,7 +62,7 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
     };
   }
 
-  function automationRun(row, routine) {
+  function automationRun(row) {
     const legacy = legacyStore.getRun(row.id);
     return {
       ...legacy,
@@ -69,14 +71,9 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
       automationId: row.routineId,
       scheduledAt: row.scheduledFor,
       createdAt: row.scheduledFor,
-      snapshot: legacy?.snapshot ?? {
-        name: routine?.name,
+      snapshot: row.snapshot ?? legacy?.snapshot ?? {
         definitionVersion: row.definitionRevision,
-        prompt: routine?.prompt,
-        workspacePath: routine?.workspacePath,
-        schedule: routine?.schedule,
-        grant: routine?.grant,
-        budget: routine?.budget,
+        unavailable: true,
       },
       receipt: { ...legacy?.receipt, summary: row.summary ?? legacy?.receipt?.summary },
       failureReason: row.reason,
@@ -86,14 +83,14 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
 
   async function list(input = {}) {
     const query = input.query?.toLowerCase() ?? '';
-    return (await refresh()).map((row) => {
+    return (await refresh()).rows.map((row) => {
       const current = definition(row);
-      const latestRun = row.latestRun && automationRun(row.latestRun, current);
+      const latestRun = row.latestRun && automationRun(row.latestRun);
       return {
         definition: current,
         ...(latestRun ? { latestRun } : {}),
-        ...(activeStatuses.has(latestRun?.status) ? { activeRun: latestRun } : {}),
-        needsAttention: Boolean(row.diagnostic || attentionStatuses.has(latestRun?.status)),
+        ...(row.activeRun ? { activeRun: automationRun(row.activeRun) } : {}),
+        needsAttention: Boolean(row.diagnostic || attentionStatuses.has(latestRun?.status) || attentionStatuses.has(row.activeRun?.status)),
       };
     })
       .filter(({ definition: row }) => (!query || row.name.toLowerCase().includes(query))
@@ -102,19 +99,17 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
   }
 
   async function get({ automationId }) {
-    const row = (await directory()).find((item) => item.id === automationId);
+    const row = (await directory()).rows.find((item) => item.id === automationId);
     return row ? definition(row) : null;
   }
 
   async function listRuns({ automationId, limit, before, statuses }) {
     try {
-      const source = (await refresh()).find((item) => item.id === automationId);
-      const current = source && definition(source);
       const rows = [];
       let cursor;
       do {
         const page = await call('routine.runs', { routineId: automationId, cursor, limit });
-        rows.push(...(page.items ?? []).map((run) => automationRun(run, current))
+        rows.push(...(page.items ?? []).map(automationRun)
           .filter((row) => (!before || row.scheduledAt < before) && (!statuses || statuses.includes(row.status))));
         cursor = page.nextCursor;
       } while (cursor && (limit == null || rows.length < limit));
@@ -126,9 +121,27 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
   }
 
   async function getRun({ runId }) {
-    for (const row of await directory()) {
-      const run = (await listRuns({ automationId: row.id, limit: 100 })).find((item) => item.runId === runId);
-      if (run) return run;
+    try {
+      const { item } = await call('routine.get_run', { runId });
+      return automationRun(item);
+    } catch (error) {
+      if (error.message === 'NOT_FOUND') return legacyStore.getRun(runId);
+      if (error.code !== -32601 && error.code !== 'METHOD_NOT_FOUND' && error.code !== 'DAEMON_REQUIRED') throw error;
+    }
+    for (const row of (await directory()).rows) {
+      let cursor;
+      do {
+        let page;
+        try {
+          page = await call('routine.runs', { routineId: row.id, cursor, limit: 100 });
+        } catch (error) {
+          if (error.message === 'NOT_FOUND') break;
+          throw error;
+        }
+        const run = page.items.find((item) => item.id === runId);
+        if (run) return automationRun(run);
+        cursor = page.nextCursor;
+      } while (cursor);
     }
     return legacyStore.getRun(runId);
   }
@@ -140,7 +153,7 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
       routineId: automationId, expectedRevision: definition.version,
       operationId: randomUUID(), retryOf,
     });
-    return automationRun(receipt.run ?? { id: receipt.runId, routineId: automationId, status: receipt.status }, definition);
+    return automationRun(receipt.run ?? { id: receipt.runId, routineId: automationId, status: receipt.status });
   }
 
   const applicationService = Object.freeze({
@@ -170,15 +183,15 @@ export function createAutomationRuntimeOwner({ request, legacyStore } = {}) {
   });
 
   async function runtimeState() {
-    const rows = await refresh();
-    const activeRunIds = rows.filter((row) => activeStatuses.has(row.latestRun?.status)).map((row) => row.latestRun.id);
+    const { rows, globallyPaused } = await refresh();
+    const activeRunIds = rows.filter((row) => row.activeRun).map((row) => row.activeRun.id);
     return { globallyPaused, activeRunIds, updatedAt: new Date().toISOString() };
   }
 
   return Object.freeze({
     applicationService,
     overview,
-    refresh,
+    refresh: async () => (await refresh()).rows,
     runtimeState,
     start: ({ ownsPackagedInstance } = {}) => ownsPackagedInstance
       ? call('routine.cutover_legacy', { confirmed: true, mode: 'desktop_single_instance' })

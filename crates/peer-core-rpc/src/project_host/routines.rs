@@ -147,14 +147,14 @@ impl ProjectHostRuntime {
                         Duration::from_secs(5)
                     }
                 };
-                match service.claim_manual(now) {
+                match service.claim_queued(now) {
                     Ok(jobs) => {
                         for job in jobs {
                             runtime.dispatch_routine(job);
                         }
                     }
                     Err(error) => {
-                        super::stderr_line(format_args!("routine manual admission: {}", error.code))
+                        super::stderr_line(format_args!("routine queue admission: {}", error.code))
                     }
                 }
                 tokio::select! {

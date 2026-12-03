@@ -114,20 +114,67 @@ pub fn pending_legacy(home: &Path) -> Result<Vec<Value>, ProjectError> {
 }
 
 pub fn cutover_legacy(home: &Path, source: &str) -> Result<Value, ProjectError> {
+    let store = RoutineStore::new(home);
+    let empty = || {
+        store.transaction(|tx| match tx.setting(CUTOVER)? {
+            Some(marker) if marker["state"] == "complete" => Ok(cutover_receipt(&marker)),
+            Some(_) => Err(ProjectError::code("LEGACY_CUTOVER_SOURCE_CHANGED")),
+            None => Ok(json!({"ok":true,"state":"empty"})),
+        })
+    };
     let Some(legacy) = LegacyAutomations::open(home)? else {
-        return Ok(json!({"ok":true,"state":"empty"}));
+        return empty();
     };
     let fence = legacy.cutover()?;
     let Some(definitions) = legacy.definitions()? else {
-        return Ok(json!({"ok":true,"state":"empty"}));
+        return empty();
     };
-    let runtime = legacy.runtime()?;
-    let store = RoutineStore::new(home);
+    let runtime_file = legacy.runtime()?;
+    let runtime = runtime_file.clone().unwrap_or_else(|| {
+        json!({
+            "schemaVersion":1,"runtime":{"globallyPaused":false,"activeRunIds":[]}
+        })
+    });
+    let mut fenced_definitions = definitions.clone();
+    fenced_definitions["schemaVersion"] = json!(LEGACY_WRITER_FLOOR);
+    fenced_definitions["minimumWriterVersion"] = json!(LEGACY_WRITER_FLOOR);
+    let fence_id = uuid::Uuid::new_v4().to_string();
+    let paused_runtime = |original: &Value, id: &Value| {
+        let mut fenced = original.clone();
+        fenced["runtime"]["globallyPaused"] = json!(true);
+        fenced["routineCutoverId"] = id.clone();
+        fenced
+    };
+    let digest = |document: &Value| {
+        let mut canonical = document.clone();
+        canonical.sort_all_objects();
+        crate::sha256_hex(canonical.to_string().as_bytes())
+    };
+    let original_defs = digest(&definitions);
+    let original_runtime = digest(&json!(runtime_file));
     let marker = store.transaction(|tx| {
         if let Some(marker) = tx.setting(CUTOVER)? {
-            return Ok::<_, ProjectError>(marker);
+            if marker["state"] == "complete" {
+                return Ok(marker);
+            }
+            let snapshot = &marker["snapshot"];
+            if snapshot["fenceId"].as_str().is_none() {
+                return Err(ProjectError::code("LEGACY_CUTOVER_SNAPSHOT_UNAVAILABLE"));
+            }
+            // A crash may occur after either atomic file replacement. Accept only
+            // the three source pairs reachable in this specific write order.
+            let original = snapshot["definitions"] == original_defs;
+            let paused = snapshot["pausedRuntime"] == original_runtime;
+            let untouched = original && snapshot["runtime"] == original_runtime;
+            let fencing = paused && (original || snapshot["fencedDefinitions"] == original_defs);
+            if marker["state"] != "imported" || !(untouched || fencing)
+                || snapshot["runs"] != fence.visit_runs(|_| Ok(()))?
+            {
+                return Err(ProjectError::code("LEGACY_CUTOVER_SOURCE_CHANGED"));
+            }
+            return Ok(marker);
         }
-        if definitions["schemaVersion"] != 1 {
+        if definitions["schemaVersion"] != 1 || definitions["minimumWriterVersion"].as_u64().is_some_and(|n| n > 1) {
             return Err(ProjectError::code("LEGACY_CUTOVER_MARKER_MISSING"));
         }
         let registry = ProjectRegistry::new(home);
@@ -142,7 +189,7 @@ pub fn cutover_legacy(home: &Path, source: &str) -> Result<Value, ProjectError> 
             tx.put(&entry)?;
         }
         let mut imported_runs = 0usize;
-        fence.visit_runs(|row| {
+        let runs_digest = fence.visit_runs(|row| {
             let run = legacy_run(&row)?;
             // Keep orphaned legacy files in their original location. They do
             // not authorize inventing a new executable definition.
@@ -155,7 +202,11 @@ pub fn cutover_legacy(home: &Path, source: &str) -> Result<Value, ProjectError> 
         let marker = json!({
             "ok": true, "state": "imported", "source": source, "minimumWriterVersion": LEGACY_WRITER_FLOOR,
             "attestedAt": now_iso(), "definitions": definitions.len(), "runs": imported_runs,
-            "legacyRuntime": runtime,
+            "legacyRuntime": runtime, "snapshot": {
+                "definitions":original_defs, "runtime":original_runtime, "runs":runs_digest,
+                "fenceId":fence_id,"fencedDefinitions":digest(&fenced_definitions),
+                "pausedRuntime":digest(&paused_runtime(&runtime, &json!(fence_id))),
+            },
         });
         tx.set_setting(CUTOVER, &marker)?;
         Ok(marker)
@@ -163,7 +214,8 @@ pub fn cutover_legacy(home: &Path, source: &str) -> Result<Value, ProjectError> 
     if marker["state"] == "complete" {
         return Ok(cutover_receipt(&marker));
     }
-    fence.fence(definitions, runtime)?;
+    let paused = paused_runtime(&marker["legacyRuntime"], &marker["snapshot"]["fenceId"]);
+    fence.fence(&fenced_definitions, &paused)?;
     store.transaction(|tx| {
         let mut marker = marker;
         marker["state"] = json!("complete");
@@ -351,6 +403,7 @@ fn legacy_run(row: &Value) -> Result<RoutineRun, StoreError> {
         definition_revision: row["snapshot"]["definitionVersion"]
             .as_u64()
             .ok_or(StoreError::HistoryCorrupt)?,
+        snapshot: row.get("snapshot").cloned(),
         scheduled_for: nonempty(row, "scheduledAt")?.into(),
         status,
         reason,

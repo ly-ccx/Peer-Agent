@@ -1,7 +1,7 @@
 export type RoutineTrigger =
   | { readonly kind: 'manual' }
   | { readonly kind: 'cron'; readonly expression: string; readonly timezone: string }
-  | { readonly kind: 'interval_secs'; readonly seconds: number; readonly anchorAt?: string }
+  | { readonly kind: 'interval_secs'; readonly seconds: number; readonly anchorAt?: string | null }
   | { readonly kind: 'event' };
 export type RoutineTargetKind = 'bot' | 'group_chat';
 export type RoutineRunStatus = 'queued' | 'preparing' | 'running' | 'waiting_permission'
@@ -31,6 +31,8 @@ export interface Routine extends RoutineDefinition {
 
 export type RoutineListItem = (Routine & {
   readonly sourceKind: 'routine' | 'legacy_automation';
+  readonly latestRun?: RoutineRun;
+  readonly activeRun?: RoutineRun;
   readonly diagnostic?: string;
 }) | {
   readonly id: string;
@@ -55,6 +57,7 @@ export interface RoutineRun {
   readonly id: string;
   readonly routineId: string;
   readonly definitionRevision: number;
+  readonly snapshot?: Readonly<Record<string, unknown>>;
   readonly scheduledFor: string;
   readonly status: RoutineRunStatus;
   readonly reason: string | null;
