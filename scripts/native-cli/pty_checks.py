@@ -158,7 +158,7 @@ def check_hangup(binary, output):
         os.read(ready_read, 1)
         os.close(ready_read)
         os.chdir(home)
-        os.execve(str(binary), [str(binary)], {
+        os.execve(str(binary), [str(binary), 'bots'], {
             'PATH': '/nonexistent', 'HOME': str(home),
             'PEER_AGENT_HOME': str(home / 'data'),
             'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8',
@@ -218,10 +218,10 @@ if __name__ == '__main__':
     args.output.mkdir(parents=True)
     results = []
     for name, action, extra_args in [
-        ('normal', 'exit', ()),
+        ('normal', 'exit', ('bots',)),
         ('unicode-paste-resize-draft', 'edit', ('--classic',)),
-        ('sigterm', 'sigterm', ()),
-        ('ctrl-d', 'eof', ()),
+        ('sigterm', 'sigterm', ('bots',)),
+        ('ctrl-d', 'eof', ('bots',)),
     ]:
         results.append(check(args.binary.resolve(), args.output, name, args=extra_args, action=action))
     for name, code in [('normal', 0), ('error', 1), ('panic', 101)]:

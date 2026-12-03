@@ -240,6 +240,13 @@ pub fn command(argv: &[String]) -> Command {
         Some("--classic") if argv.len() == 1 => {
             Command::Interactive(terminal::InteractiveMode::Classic)
         }
+        Some("--global") if argv.len() == 1 => {
+            Command::Interactive(terminal::InteractiveMode::Global)
+        }
+        Some("--global") => Command::Usage("Usage: peer --global".into()),
+        Some("--classic") if argv.iter().any(|arg| arg == "--global") => {
+            Command::Usage("Usage: peer --global".into())
+        }
         None => Command::Interactive(terminal::InteractiveMode::Auto),
         Some(name) => Command::Unavailable(name.to_owned()),
     }

@@ -30,7 +30,11 @@ enum Picker {
         indices: Vec<usize>,
         selected: usize,
     },
-    Commands(usize),
+    Commands {
+        selected: usize,
+        actions: Vec<(String, String)>,
+    },
+    GlobalSettings(usize),
 }
 
 #[derive(Default)]
@@ -65,9 +69,20 @@ pub(super) enum Event {
     Comment,
     StopRun(String),
     SwitchBot(usize),
+    ToggleGlobalPreference(usize),
+    OpenProjectBot(String),
     Command(&'static str),
     Handled,
     Ignored,
+}
+
+fn matching_bots(bots: &[BotRowView], query: &str) -> Vec<usize> {
+    let needle = query.to_lowercase();
+    bots.iter()
+        .enumerate()
+        .filter(|(_, bot)| fuzzy(&bot.display_name.to_lowercase(), &needle))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn text(value: &Value) -> &str {
@@ -423,6 +438,7 @@ impl MatterPanel {
 
     pub(super) fn reset_scope(&mut self) {
         self.page = Page::Chat;
+        self.branch.clear();
         self.work.focused = false;
         self.work.groups.clear();
         self.work.selected = None;
@@ -437,6 +453,8 @@ impl MatterPanel {
         &'a self,
         live_run: Option<&'a str>,
         can_stop_run: bool,
+        preferences: Option<&'a peer_project_agent::GlobalBotPreferences>,
+        notice: Option<&'a str>,
     ) -> FrostView<'a> {
         let page = match &self.page {
             Page::Chat => FrostPage::Chat,
@@ -460,8 +478,14 @@ impl MatterPanel {
                 indices,
                 selected: *selected,
             },
-            Picker::Commands(selected) => FrostOverlay::Commands {
+            Picker::Commands { selected, actions } => FrostOverlay::Commands {
                 selected: *selected,
+                project_open_actions: actions,
+            },
+            Picker::GlobalSettings(selected) => FrostOverlay::GlobalSettings {
+                selected: *selected,
+                preferences: preferences.map(|pref| (pref.visible, pref.pinned)),
+                notice,
             },
         });
         FrostView {
@@ -825,6 +849,13 @@ impl MatterPanel {
         Ok(destination)
     }
 
+    pub(super) fn focus_composer(&mut self) {
+        self.work.focused = false;
+        self.sidebar_selected = None;
+        self.picker = None;
+        self.input = true;
+    }
+
     pub(super) fn toggle_bots(&mut self, cols: u16, bots: &[BotRowView], current: Option<&str>) {
         let index = current
             .and_then(|id| bots.iter().position(|bot| bot.workspace_id == id))
@@ -844,11 +875,43 @@ impl MatterPanel {
         }
     }
 
-    pub(super) fn command_picker(&mut self) {
-        self.picker = if matches!(self.picker, Some(Picker::Commands(_))) {
+    pub(super) fn refresh_bot_selection(&mut self, old: &[BotRowView], new: &[BotRowView]) {
+        let keep = |old_index: usize| {
+            old.get(old_index).and_then(|row| {
+                new.iter()
+                    .position(|bot| bot.workspace_id == row.workspace_id)
+            })
+        };
+        if let Some(index) = self.sidebar_selected {
+            self.sidebar_selected =
+                Some(keep(index).unwrap_or(index.min(new.len().saturating_sub(1))));
+        }
+        if let Some(Picker::Bots {
+            query,
+            indices,
+            selected,
+        }) = &mut self.picker
+        {
+            let preserved = indices.get(*selected).copied().and_then(keep);
+            *indices = matching_bots(new, query);
+            *selected = preserved
+                .and_then(|row| indices.iter().position(|index| *index == row))
+                .unwrap_or((*selected).min(indices.len().saturating_sub(1)));
+        }
+    }
+
+    pub(super) fn global_settings(&mut self) {
+        self.picker = Some(Picker::GlobalSettings(0));
+    }
+
+    pub(super) fn command_picker(&mut self, actions: &[(String, String)]) {
+        self.picker = if matches!(self.picker, Some(Picker::Commands { .. })) {
             None
         } else {
-            Some(Picker::Commands(0))
+            Some(Picker::Commands {
+                selected: 0,
+                actions: actions.to_vec(),
+            })
         };
     }
 
@@ -870,19 +933,50 @@ impl MatterPanel {
                 return Event::Handled;
             }
             return match picker {
-                Picker::Commands(selected) => match key.code {
+                Picker::Commands { selected, actions } => match key.code {
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                         Event::Handled
                     }
                     KeyCode::Down => {
-                        *selected = (*selected + 1).min(FROST_COMMANDS.len() - 1);
+                        *selected = (*selected + 1).min(FROST_COMMANDS.len() + actions.len() - 1);
+                        Event::Handled
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                        Event::Handled
+                    }
+                    KeyCode::End => {
+                        *selected = FROST_COMMANDS.len() + actions.len() - 1;
                         Event::Handled
                     }
                     KeyCode::Enter => {
-                        let command = FROST_COMMANDS[*selected].0;
+                        let event = if let Some((id, _)) = actions.get(*selected) {
+                            Event::OpenProjectBot(id.clone())
+                        } else {
+                            FROST_COMMANDS
+                                .get(*selected - actions.len())
+                                .map_or(Event::Handled, |entry| Event::Command(entry.0))
+                        };
                         self.picker = None;
-                        Event::Command(command)
+                        event
+                    }
+                    _ => Event::Handled,
+                },
+                Picker::GlobalSettings(selected) => match key.code {
+                    KeyCode::Up | KeyCode::Home => {
+                        *selected = 0;
+                        Event::Handled
+                    }
+                    KeyCode::Down | KeyCode::End => {
+                        *selected = 1;
+                        Event::Handled
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ')
+                        if key.kind == crossterm::event::KeyEventKind::Press
+                            && key.modifiers.is_empty() =>
+                    {
+                        Event::ToggleGlobalPreference(*selected)
                     }
                     _ => Event::Handled,
                 },
@@ -896,6 +990,8 @@ impl MatterPanel {
                         KeyCode::Down => {
                             *selected = (*selected + 1).min(indices.len().saturating_sub(1))
                         }
+                        KeyCode::Home => *selected = 0,
+                        KeyCode::End => *selected = indices.len().saturating_sub(1),
                         KeyCode::Enter => {
                             if let Some(index) = indices.get(*selected).copied() {
                                 self.picker = None;
@@ -917,13 +1013,7 @@ impl MatterPanel {
                                 }
                                 _ => return Event::Handled,
                             }
-                            let needle = query.to_lowercase();
-                            *indices = bots
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, bot)| fuzzy(&bot.display_name.to_lowercase(), &needle))
-                                .map(|(i, _)| i)
-                                .collect();
+                            *indices = matching_bots(bots, query);
                             *selected = 0;
                         }
                         _ => {}
@@ -944,6 +1034,8 @@ impl MatterPanel {
             match key.code {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(bots.len().saturating_sub(1)),
+                KeyCode::Home => *selected = 0,
+                KeyCode::End => *selected = bots.len().saturating_sub(1),
                 KeyCode::Enter if !bots.is_empty() => {
                     let index = *selected;
                     self.sidebar_selected = None;

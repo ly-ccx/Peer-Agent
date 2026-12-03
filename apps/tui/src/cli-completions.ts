@@ -22,6 +22,7 @@ export function completionScript(shell: CompletionShell): string {
   if (shell === 'fish') {
     return [
       ...COMMANDS.map(([name, description]) => `complete -c peer -n __fish_use_subcommand -a ${name} -d '${description}'`),
+      "complete -c peer -n __fish_use_subcommand -l global -d 'Open the global Peer bot, even when hidden'",
       'complete -c peer -n __fish_use_subcommand -l classic -d \'Open task mode\'',
       'complete -c peer -n __fish_use_subcommand -l help -d \'Show help\'',
       'complete -c peer -n __fish_use_subcommand -l version -d \'Print version\'',
@@ -44,7 +45,7 @@ export function completionScript(shell: CompletionShell): string {
       '  )',
       '  if (( CURRENT == 2 )); then',
       '    _describe command commands',
-      '    _arguments \'--classic[Open task mode]\' \'--help[Show help]\' \'--version[Print version]\'',
+      '    _arguments \'--global[Open the global Peer bot, even when hidden]\' \'--classic[Open task mode]\' \'--help[Show help]\' \'--version[Print version]\'',
       '    return',
       '  fi',
       '  case "$words[2]" in',
@@ -62,7 +63,7 @@ export function completionScript(shell: CompletionShell): string {
     '_peer() {',
     '  local cur',
     '  cur="${COMP_WORDS[COMP_CWORD]}"',
-    `  local commands="${names} --classic --help --version"`,
+    `  local commands="${names} --global --classic --help --version"`,
     '  if [[ ${COMP_CWORD} -eq 1 ]]; then',
     '    COMPREPLY=( $(compgen -W "$commands" -- "$cur") )',
     '    return',

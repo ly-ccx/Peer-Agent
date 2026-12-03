@@ -43,6 +43,8 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotRowView {
+    pub is_global: bool,
+    pub pinned: bool,
     pub workspace_id: String,
     pub display_name: String,
     pub last_activity: Option<String>,
@@ -65,6 +67,7 @@ pub struct BotMessageView {
     pub card_number: Option<usize>,
     pub card_summary: Option<String>,
     pub direct_steps: Vec<peer_protocol::BotDirectStep>,
+    pub open_projects: Vec<(String, String)>,
 }
 
 impl BotMessageView {
@@ -80,6 +83,7 @@ impl BotMessageView {
             marks: Vec::new(),
             card_number: None,
             card_summary: None,
+            open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }
     }
@@ -144,6 +148,8 @@ pub struct BotShellView<'a> {
     pub is_host: bool,
     pub bots: &'a [BotRowView],
     pub selected_bot: usize,
+    pub ascii: bool,
+    pub connect_model: bool,
     pub active_bot_name: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
     pub model_badge: &'a str,
@@ -699,14 +705,38 @@ fn push_card_lines(
     // In Conversation view, pill chips render inside `push_rounded_card_lines`.
 }
 
-fn render_bot_list(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    bots: &[BotRowView],
-    selected: usize,
+pub(crate) fn global_bot_row(
+    bot: &BotRowView,
+    selected: bool,
+    width: usize,
     palette: &TuiPalette,
-    locale: TuiLocale,
-) {
+) -> Line<'static> {
+    let marker = if selected { "> [Global]" } else { "  [Global]" };
+    let name = clip_bot_line(
+        &terminal_text(&bot.display_name),
+        width.saturating_sub(marker.len() + 1),
+    );
+    Line::styled(
+        format!("{marker} {name}"),
+        if selected {
+            Style::new()
+                .fg(palette.text)
+                .bg(palette.selection)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(palette.text)
+        },
+    )
+}
+
+pub(crate) fn global_bot_rule(width: usize, ascii: bool, palette: &TuiPalette) -> Line<'static> {
+    let glyph = if ascii { "-" } else { SEPARATOR };
+    Line::styled(glyph.repeat(width.min(72)), Style::new().fg(palette.border))
+}
+
+fn render_bot_list(frame: &mut Frame<'_>, area: Rect, view: &BotShellView<'_>) {
+    let (bots, selected, palette, locale) =
+        (view.bots, view.selected_bot, view.palette, view.locale);
     let w = usize::from(area.width).max(1);
     let h = usize::from(area.height);
     if h < 3 {
@@ -754,7 +784,11 @@ fn render_bot_list(
     if bots.is_empty() {
         frame.render_widget(
             Paragraph::new(
-                "暂无已绑定的项目机器人。\n进入任意工作目录运行 `peer` 绑定，或按 `F2` / `/classic` 进入普通对话。",
+                if locale.is_zh() {
+                    "暂无可见的 Bot。\nF3 连接模型 · Ctrl+P 绑定目录或恢复全局 Bot"
+                } else {
+                    "No visible bots.\nF3 Connect a model · Ctrl+P Bind a folder or restore the global bot"
+                },
             )
             .style(Style::new().fg(palette.muted).bg(palette.background))
             .wrap(Wrap { trim: false }),
@@ -774,6 +808,13 @@ fn render_bot_list(
             let is_selected = idx == selected;
             if is_selected {
                 cursor_y = list_area.y + lines.len() as u16;
+            }
+            if bot.is_global {
+                lines.push(global_bot_row(bot, is_selected, w, palette));
+                if bot.pinned {
+                    lines.push(global_bot_rule(w, view.ascii, palette));
+                }
+                continue;
             }
             let caret = if is_selected {
                 CARET_SELECTED
@@ -857,7 +898,7 @@ fn render_bot_list(
     };
     frame.render_widget(
         Paragraph::new(Line::styled(
-            clip_bot_line(hint, w),
+            clip_bot_line(view.notice.unwrap_or(hint), w),
             Style::new().fg(palette.muted).bg(palette.background),
         )),
         chunks[3],
@@ -1762,6 +1803,19 @@ fn render_conversation_body(
             all_lines.extend(lines.into_iter().map(|line| (line, Vec::new())));
         }
 
+        for (_, name) in &msg.open_projects {
+            let action = format!(
+                "{}{} {} · Ctrl+P",
+                " ".repeat(body_indent),
+                if zh { "打开" } else { "Open" },
+                name
+            );
+            all_lines.push((
+                Line::styled(clip_bot_line(&action, width), Style::new().fg(palette.info)),
+                Vec::new(),
+            ));
+        }
+
         if let Some(cnum) = msg.card_number
             && frost.is_some()
             && !(card_focus && focused_card_num == Some(cnum))
@@ -2060,11 +2114,7 @@ pub fn render_bot_shell_with_links(
             } else {
                 CARET_IDLE
             },
-            if zh {
-                "否，进入普通任务模式"
-            } else {
-                "No, open task mode"
-            }
+            if zh { "否，返回" } else { "No, return" }
         );
         let horizontal = yes_txt.width() + 3 + no_txt.width() <= content_budget;
         let title_lbl = if zh {
@@ -2136,9 +2186,9 @@ pub fn render_bot_shell_with_links(
         lines.push(Line::styled(
             clip_bot_line(
                 if zh {
-                    "←/→ 选择 · 回车确认 · Esc 进入普通任务模式"
+                    "←/→ 选择 · 回车确认 · Esc 返回"
                 } else {
-                    "←/→ to choose · Enter to confirm · Esc for task mode"
+                    "←/→ to choose · Enter to confirm · Esc to return"
                 },
                 content_budget,
             ),
@@ -2520,14 +2570,7 @@ pub fn render_bot_shell_with_links(
     match view.screen {
         BotScreen::BindWorkspace { .. } => unreachable!(),
         BotScreen::BotList => {
-            render_bot_list(
-                frame,
-                body_area,
-                view.bots,
-                view.selected_bot,
-                palette,
-                view.locale,
-            );
+            render_bot_list(frame, body_area, &view);
         }
         BotScreen::Conversation => {
             if let Some(frost) = frost {
@@ -2541,7 +2584,41 @@ pub fn render_bot_shell_with_links(
                     }
                 }
             }
-            if frost.is_none_or(|frost| frost.page.is_chat()) {
+            if view.connect_model
+                && view.messages.is_empty()
+                && frost.is_none_or(|frost| frost.page.is_chat())
+            {
+                let zh = view.locale.is_zh();
+                let title = if zh {
+                    "F3 连接模型"
+                } else {
+                    "F3 Connect a model"
+                };
+                let body = if zh {
+                    "连接后即可和 Peer 对话。"
+                } else {
+                    "Connect a model to start chatting with Peer."
+                };
+                let prompt_area = Rect {
+                    y: body_area.y + u16::from(body_area.height > 3),
+                    height: body_area
+                        .height
+                        .saturating_sub(u16::from(body_area.height > 3)),
+                    ..body_area
+                };
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::styled(
+                            title,
+                            Style::new().fg(palette.text).add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(body, Style::new().fg(palette.text_soft)),
+                    ])
+                    .alignment(ratatui::layout::Alignment::Center)
+                    .wrap(Wrap { trim: false }),
+                    prompt_area,
+                );
+            } else if frost.is_none_or(|frost| frost.page.is_chat()) {
                 render_conversation_body(
                     frame,
                     body_area,
@@ -3094,8 +3171,50 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn global_rows_preserve_the_marker_and_use_the_frost_fallback() {
+        use crate::frost::{frost_ansi, frost_palette};
+        use ratatui::{Terminal, backend::TestBackend};
+        let bot = BotRowView {
+            is_global: true,
+            pinned: true,
+            workspace_id: "workspace".to_owned(),
+            display_name: "旅人e\u{301}".repeat(15),
+            last_activity: None,
+            needs_you: 0,
+            running: 0,
+            unread: 0,
+            preview: None,
+        };
+
+        for theme in [crate::ThemeScheme::Dark, crate::ThemeScheme::Light] {
+            let palette = frost_palette(theme);
+            let row = global_bot_row(&bot, true, 18, palette);
+            let output = row.spans[0].content.as_ref();
+            assert!(output.starts_with("> [Global] "));
+            assert!(output.ends_with('…'));
+            assert!(row.width() <= 18);
+            let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(vec![row, global_bot_rule(80, true, palette)]),
+                        frame.area(),
+                    );
+                    frost_ansi(frame.buffer_mut(), theme);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(71, 1)].symbol(), "-");
+            assert_eq!(buffer[(72, 1)].symbol(), " ");
+            assert!(matches!(buffer[(0, 0)].fg, Color::Indexed(_)));
+        }
+    }
+
+    #[test]
     fn bot_list_and_conversation_honor_adr_122_chrome_on_wide_and_narrow_viewports() {
         let bots = vec![BotRowView {
+            is_global: false,
+            pinned: false,
             workspace_id: "ws-1".into(),
             display_name: "Peer-Agent".into(),
             last_activity: Some("2026-11-05T12:36:10.000Z".into()),
@@ -3124,6 +3243,8 @@ mod tests {
                     is_host: true,
                     bots: &bots,
                     selected_bot: 0,
+                    ascii: false,
+                    connect_model: false,
                     active_bot_name: None,
                     workspace_path: None,
                     model_badge: "",
@@ -3191,6 +3312,7 @@ mod tests {
             marks: vec!["验证通过".into()],
             card_number: None,
             card_summary: None,
+            open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }];
         for (w, h) in [(120, 40), (40, 14), (16, 8)] {
@@ -3208,6 +3330,8 @@ mod tests {
                         is_host: true,
                         bots: &bots,
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("Peer-Agent"),
                         workspace_path: Some("/Users/demo/peer-dev"),
                         model_badge: "claude-sonnet-4-5 · Anthropic",
@@ -3263,8 +3387,8 @@ mod tests {
                     "Peer · 机器人模式",
                     "把这个目录绑定为机器人？",
                     "是，创建机器人  Y",
-                    "否，进入普通任务模式  N",
-                    "←/→ 选择 · 回车确认 · Esc 进入普通任务模式",
+                    "否，返回  N",
+                    "←/→ 选择 · 回车确认 · Esc 返回",
                 ],
             ),
             (
@@ -3273,8 +3397,8 @@ mod tests {
                     "Peer · Bot mode",
                     "Bind this directory to a bot?",
                     "Yes, create a bot  Y",
-                    "No, open task mode  N",
-                    "←/→ to choose · Enter to confirm · Esc for task mode",
+                    "No, return  N",
+                    "←/→ to choose · Enter to confirm · Esc to return",
                 ],
             ),
         ] {
@@ -3293,6 +3417,8 @@ mod tests {
                             is_host: true,
                             bots: &[],
                             selected_bot: 0,
+                            ascii: false,
+                            connect_model: false,
                             active_bot_name: None,
                             workspace_path: None,
                             model_badge: "",
@@ -3427,6 +3553,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: Some("/Users/demo/Documents/Develop/peer-dev"),
                         model_badge: "claude-sonnet-4-5 · Anthropic",
@@ -3530,6 +3658,8 @@ mod tests {
                             is_host: true,
                             bots: &[],
                             selected_bot: 0,
+                            ascii: false,
+                            connect_model: false,
                             active_bot_name: Some("peer-dev"),
                             workspace_path: Some("/Users/demo/peer-dev"),
                             model_badge: "claude-sonnet-4-5 · Anthropic",
@@ -3627,6 +3757,8 @@ mod tests {
                     is_host: true,
                     bots: &[],
                     selected_bot: 0,
+                    ascii: false,
+                    connect_model: false,
                     active_bot_name: Some("peer-dev"),
                     workspace_path: None,
                     model_badge: "gpt-5",
@@ -3684,6 +3816,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: None,
                         model_badge: "gpt-5",
@@ -3733,6 +3867,7 @@ mod tests {
             marks: vec![],
             card_number: None,
             card_summary: None,
+            open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }];
         let terminal_only_tasks = &tasks[2..];
@@ -3751,6 +3886,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: None,
                         model_badge: "gpt-5",
@@ -3806,6 +3943,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: None,
                         model_badge: "",
@@ -3858,6 +3997,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: None,
                         model_badge: "",
@@ -3918,6 +4059,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: None,
                         model_badge: "",
@@ -3974,6 +4117,7 @@ mod tests {
             reply_to_echo: None,
             card_number: None,
             card_summary: None,
+            open_projects: Vec::new(),
             direct_steps: Vec::new(),
             marks: Vec::new(),
             created_at: None,
@@ -3993,6 +4137,8 @@ mod tests {
                     is_host: true,
                     bots: &[],
                     selected_bot: 0,
+                    ascii: false,
+                    connect_model: false,
                     active_bot_name: Some("peer-dev"),
                     workspace_path: None,
                     model_badge: "gpt-5",
@@ -4065,6 +4211,8 @@ mod tests {
                     is_host: true,
                     bots: &[],
                     selected_bot: 0,
+                    ascii: false,
+                    connect_model: false,
                     active_bot_name: Some("peer-dev"),
                     workspace_path: None,
                     model_badge: "gpt-5",
@@ -4134,6 +4282,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: Some("~/Documents/Develop/peer-dev"),
                         model_badge: "gpt-6.1-sol",
@@ -4210,6 +4360,7 @@ mod tests {
             marks: vec![],
             card_number: None,
             card_summary: None,
+            open_projects: Vec::new(),
             direct_steps: Vec::new(),
         }];
         let active_tasks = [BotTaskRow {
@@ -4268,6 +4419,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: Some("~/Documents/Develop/peer-dev"),
                         model_badge: "gpt-6.1-sol",
@@ -4335,6 +4488,8 @@ mod tests {
                         is_host: true,
                         bots: &[],
                         selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
                         active_bot_name: Some("peer-dev"),
                         workspace_path: Some("~/Documents/Develop/peer-dev"),
                         model_badge: "gpt-6.1-sol",

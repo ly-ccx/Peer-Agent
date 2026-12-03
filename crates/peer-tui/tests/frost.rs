@@ -159,6 +159,7 @@ fn render(
         marks: vec![],
         card_number: None,
         card_summary: None,
+        open_projects: Vec::new(),
         direct_steps: Vec::new(),
     };
     let mut reply = message(
@@ -212,6 +213,8 @@ fn render(
         .into_iter()
         .enumerate()
         .map(|(i, name)| BotRowView {
+            is_global: false,
+            pinned: false,
             workspace_id: format!("ws-{i}"),
             display_name: name.into(),
             last_activity: None,
@@ -286,6 +289,8 @@ fn render(
                     is_host: lease.is_none(),
                     bots: &bots,
                     selected_bot: 0,
+                    ascii: false,
+                    connect_model: false,
                     active_bot_name: Some("kxt"),
                     workspace_path: Some(
                         "/Users/fixture/Documents/本地项目/一个非常长的工作区目录/Peer-Agent",

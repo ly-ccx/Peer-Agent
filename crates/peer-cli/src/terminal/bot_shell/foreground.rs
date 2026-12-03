@@ -76,6 +76,10 @@ impl Drop for Release {
 pub(super) struct DirectPermission(pub PermissionPort);
 
 impl PermissionInput for DirectPermission {
+    fn supports_project_creation_review(&self) -> bool {
+        true
+    }
+
     fn decide<'a>(
         &'a mut self,
         prompt: Value,

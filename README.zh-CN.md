@@ -5,6 +5,8 @@
 <p align="center"><strong>每个项目都有自己的 AI 同事。</strong></p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://ly-ccx.github.io/Peer-Agent/?lang=zh">官网</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh">用户指南</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">下载</a></p>
 
+连接模型后，可直接与内置全局 Bot **Peer** 对话，无需绑定目录。它可以汇总各项目动态，也可在你逐次批准后绑定目录或创建托管项目 Bot。你可以给 Peer 改名、换头像，并选择是否在 Bot 列表中显示或置顶。
+
 给代码仓库或工作目录绑定一个 **项目 Bot**。它持续保留项目规则、目录结构、关键决定和历史。为每个 Bot 搭配一只 19° 探头猫，切换项目时一眼就能认出来。
 
 告诉 Bot 你要达成什么，以及哪些地方需要你拍板。在主对话或任务书线程中，Bot 可按当前授权读写文件、执行命令、检索网页，并使用已连接的 Skill 和 MCP 工具。它可以直接处理，也可以委派给后台执行者。直接审批和工具步骤留在对话里。打开 **工作现场** 可以跟进任务书和委派任务。任务书核验并交付后，可从交付卡回到对应的工作。
@@ -42,8 +44,8 @@ Markdown-First 格式在离线迁移后将可读的 `MEMORY.md` 与 `topics/<slu
 ### 桌面端
 
 1. 在 [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) 选择对应平台的安装包。升级前备份完整的 Peer 数据目录。
-2. 在 **设置 → 服务商** 添加云端 API 或本地模型端点。
-3. 绑定目录或创建托管项目 Bot。可以从具体要求开始，例如「找出启动慢的原因。能保留公共 API 就直接修复，并给我看回归检查。」
+2. 打开 **Peer** 并连接模型，即可开始对话。
+3. 需要专属项目 Bot 时，可绑定目录或创建托管项目。可以从具体要求开始，例如「找出启动慢的原因。能保留公共 API 就直接修复，并给我看回归检查。」
 4. 要在同一项目发起新任务书，直接在当前 Bot 的主对话里交代新目标，再到 **工作现场** 跟进。
 
 在项目 Bot 视图，macOS 按 `Cmd+N`，Windows 和 Linux 按 `Ctrl+N`，可打开新建项目 Bot 面板。
@@ -60,7 +62,7 @@ peer --version
 peer
 ```
 
-在项目目录运行 `peer`，打开已绑定的 Bot 或绑定当前目录。**Peer Frost v2 Terminal Edition** 与桌面端共享本机项目状态。
+运行 `peer` 可打开当前目录绑定的 Bot。从未绑定的目录运行时，会进入全局 Peer。如果已隐藏全局 Bot，则打开 Bot 列表。即使已隐藏，也可从任意目录运行 `peer --global` 打开 Peer。按 `F3` 连接模型。**Peer Frost v2 Terminal Edition** 与桌面端共享本机项目状态。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -69,7 +71,9 @@ peer
 | `Enter` | 打开选中的任务书或 Run。Run 面包屑标明返回路径。 |
 | `1` / `2` | 浏览任务书、焦点离开输入框时，按卡上标出的数字选择。 |
 | `Tab` | 在任务书详情内切入或切出独立评论框。 |
-| `Ctrl+B` / `Ctrl+T` | 切换 Bot / 向当前宿主请求接管执行权。 |
+| `Ctrl+B` 或 `F2` | 切换 Bot。全局 Bot 带有 `[Global]` 标识。 |
+| `Ctrl+P` | 设置全局 Bot 的显隐和置顶。在项目 Bot 创建后，可选择「打开」切换过去。 |
+| `Ctrl+T` | 请求从当前宿主接管执行。 |
 
 用 `/theme` 切换 Obsidian 和 Paper。布局适配窄、中、宽三档终端。使用 `peer --classic` 打开普通任务会话。脚本可以读取相同的任务书并发表评论。
 

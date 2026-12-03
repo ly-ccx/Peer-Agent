@@ -22,7 +22,7 @@
 <p data-i18n="docs.nav.start">Start here</p>
 <a data-i18n="docs.welcome" href="#welcome">Overview</a>
 <a data-i18n="docs.install" href="#install">Install Peer</a>
-<a data-i18n="docs.desktop" href="#desktop">Your first Project Bot</a>
+<a data-i18n="docs.desktop" href="#desktop">Start with Peer on Desktop</a>
 <p data-i18n="docs.nav.concepts">Working together</p>
 <a data-i18n="docs.working" href="#working">Work with a Matter</a>
 <a data-i18n="docs.memory" href="#memory">Project memory</a>
@@ -42,6 +42,7 @@
 <article class="doc-page" id="welcome">
 <h1 data-i18n="docs.title">Working with Peer</h1>
 <p data-i18n="docs.intro" class="lede">A Project Bot is a standing point of contact for your repository or working folder. It carries the project’s rules, structure, decisions and previous work forward.</p>
+<p data-i18n="docs.global">Start with Peer, the built-in global Bot. Connect a model to chat without binding a workspace. Peer can summarize activity across projects and, after one-time approval, bind a folder or create a managed Project Bot. You can rename Peer, change its avatar, and choose whether it appears and stays pinned in the Bot list.</p>
 <p data-i18n="docs.entry">Ask for an outcome in the main conversation or a Matter thread. The Bot can read and write files, run commands, search the web and use connected Skills and MCP tools within your permissions. It may work directly or delegate in the background. Use the Work Panel to follow Matters and delegated tasks, and the delivery card to return to verified work.</p>
 </article>
 <article class="doc-page" id="install">
@@ -57,10 +58,10 @@ peer</code></pre>
 <p data-i18n="docs.install.progress">While Desktop downloads an update, the Bot sidebar shows the downloaded amount in MB. Hover over the progress ring for the package size, downloaded and total amounts, and current speed. The update dialog and Settings show the details directly, including full-download fallback and package verification.</p>
 </article>
 <article class="doc-page" id="desktop">
-<h2 data-i18n="docs.desktop">Your first Project Bot</h2>
+<h2 data-i18n="docs.desktop">Start with Peer on Desktop</h2>
 <ol>
-<li data-i18n="docs.bot.1">In Settings → Providers, add a model service. Choose a model appropriate for your work.</li>
-<li data-i18n="docs.bot.2">Bind an existing folder or create a managed project Bot. Give it a name and customize its peek-in cat avatar.</li>
+<li data-i18n="docs.bot.1">Open Peer and connect a model in the conversation. To manage providers later, open Settings → Providers.</li>
+<li data-i18n="docs.bot.2">For work in a dedicated project, bind an existing folder or create a managed Project Bot. Give it a name and customize its peek-in cat avatar.</li>
 <li data-i18n="docs.bot.3">Say what you want and where to ask you. For example, “Find the cause of the slow startup. Fix it if the public API can stay stable. Show me the regression check.”</li>
 <li data-i18n="docs.bot.4">To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the Work Panel to follow it.</li>
 </ol>
@@ -127,8 +128,10 @@ peer</code></pre>
 </article>
 <article class="doc-page" id="cli">
 <h2 data-i18n="docs.cli">Terminal and CLI</h2>
-<h3 data-i18n="docs.cli.start" id="cli-start">Open a project in the terminal</h3>
-<p data-i18n="docs.cli.body">Run peer in a working folder to open its Project Bot or bind the folder. Peer Frost v2 Terminal Edition shares the local work and memory with Desktop. The layout adapts at 104 and 144 columns. Use /theme to choose Obsidian or Paper.</p>
+<h3 data-i18n="docs.cli.start" id="cli-start">Open a Bot in the terminal</h3>
+<p data-i18n="docs.cli.body">Run peer to open the Bot bound to your current folder. From an unbound folder, it opens the global Peer Bot or shows the Bot list if you’ve hidden it. Run peer --global to open Peer from any folder, even when hidden. Use /theme for Obsidian or Paper.</p>
+<p data-i18n="docs.cli.globalKeys">Press Ctrl+B or F2 to switch Bots. The global Bot carries the [Global] label. In Ctrl+P, open Global bot settings to show, hide or pin it. Press F3 to connect a model if needed.</p>
+<p data-i18n="docs.cli.projectReview">When Peer asks to create a Project Bot, use the arrow or page keys to review the full folder path. Press 1 or y to approve once, 3 or n to deny, or 2 to cancel. Esc or F4 hides the review. Use F4 to reopen it. After creation, choose Open in Ctrl+P and press Enter to switch to the new Bot.</p>
 <h3 data-i18n="docs.cli.keys" id="cli-status">Navigate work and make decisions</h3>
 <table><thead><tr><th data-i18n="docs.cli.key">Key</th><th data-i18n="docs.cli.action">Action</th></tr></thead><tbody><tr><td><kbd>F4</kbd> / <kbd>F6</kbd></td><td data-i18n="docs.cli.key.panel">Toggle or focus the same Work Panel, respectively.</td></tr><tr><td><kbd>F5</kbd> / <kbd>Shift+F5</kbd></td><td data-i18n="docs.cli.key.process">Toggle the focused or latest saved tool steps in the conversation or Matter thread. Use Shift+F5 to open older steps.</td></tr><tr><td><kbd>↑</kbd> / <kbd>↓</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.open">Select and open a Matter or a Run. Use the Run breadcrumb and Esc to return.</td></tr><tr><td><kbd>1</kbd> / <kbd>2</kbd></td><td data-i18n="docs.cli.key.choose">Choose the numbered option on a Needs You card while the comment composer is out of focus. Follow the numbers shown.</td></tr><tr><td><kbd>Tab</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.comment">In Matter details, focus its comment composer with Tab and send with Enter. Comments go to that Matter’s thread.</td></tr><tr><td><kbd>c</kbd></td><td data-i18n="docs.cli.key.log">In a Run, open the Coordination Log.</td></tr><tr><td><kbd>Ctrl+B</kbd> / <kbd>Ctrl+T</kbd></td><td data-i18n="docs.cli.key.bot">Switch Bots or request execution takeover, respectively. You can send messages while Desktop holds execution.</td></tr></tbody></table>
 <h3 data-i18n="docs.cli.shell" id="cli-shell">Script against the same Matters</h3>

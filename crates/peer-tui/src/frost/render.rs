@@ -992,13 +992,31 @@ fn bot_rows(
     width: u16,
 ) -> Vec<Line<'static>> {
     let p = view.palette;
-    indices
-        .filter_map(|index| {
-            view.bots
-                .get(index)
-                .map(|bot| bot_row(view, index, bot, selected == Some(index), width, p))
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for index in indices {
+        let Some(bot) = view.bots.get(index) else {
+            continue;
+        };
+        let focused = selected == Some(index);
+        if bot.is_global {
+            rows.push(crate::bot_view::global_bot_row(
+                bot,
+                focused,
+                usize::from(width),
+                p,
+            ));
+            if bot.pinned {
+                rows.push(crate::bot_view::global_bot_rule(
+                    usize::from(width),
+                    view.ascii,
+                    p,
+                ));
+            }
+        } else {
+            rows.push(bot_row(view, index, bot, focused, width, p));
+        }
+    }
+    rows
 }
 
 fn bot_row(
@@ -1085,10 +1103,14 @@ pub(crate) fn render_overlay(
 ) {
     let p = view.palette;
     let zh = view.locale.is_zh();
-    let width = bounds.width.saturating_sub(4).min(54);
+    let width = bounds.width.saturating_sub(4).min(74);
     let height = match overlay {
-        FrostOverlay::Bots { indices, .. } => (indices.len().min(8) as u16 + 4).max(6),
-        FrostOverlay::Commands { .. } => FROST_COMMANDS.len() as u16 + 3,
+        FrostOverlay::Bots { indices, .. } => (indices.len().min(8) as u16 + 5).max(6),
+        FrostOverlay::Commands {
+            project_open_actions,
+            ..
+        } => (FROST_COMMANDS.len() + project_open_actions.len()) as u16 + 3,
+        FrostOverlay::GlobalSettings { .. } => 9,
     }
     .min(bounds.height.saturating_sub(2));
     if width < 4 || height < 4 {
@@ -1134,7 +1156,7 @@ pub(crate) fn render_overlay(
                     ),
                 ];
                 let slots = usize::from(inner.height.saturating_sub(2));
-                let start = selected.saturating_sub(slots.saturating_sub(1));
+                let start = selected.saturating_sub(slots.saturating_sub(2));
                 rows.extend(bot_rows(
                     view,
                     indices.iter().skip(start).copied(),
@@ -1153,7 +1175,10 @@ pub(crate) fn render_overlay(
                 }
                 rows
             }
-            FrostOverlay::Commands { selected } => {
+            FrostOverlay::Commands {
+                selected,
+                project_open_actions,
+            } => {
                 let mut rows = vec![section(
                     if zh {
                         " 命令与快捷键"
@@ -1162,26 +1187,87 @@ pub(crate) fn render_overlay(
                     },
                     p,
                 )];
+                let labels =
+                    project_open_actions
+                        .iter()
+                        .map(|(_, name)| format!("{} {name}", if zh { "打开" } else { "Open" }))
+                        .chain(FROST_COMMANDS.iter().map(|(cmd, cn, en)| {
+                            format!("{cmd:<16} {}", if zh { cn } else { en })
+                        }));
                 let slots = usize::from(inner.height.saturating_sub(1));
                 let start = selected.saturating_sub(slots.saturating_sub(1));
-                rows.extend(FROST_COMMANDS.iter().enumerate().skip(start).map(
-                    |(i, (cmd, cn, en))| {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{} {cmd:<11}", if i == selected { "›" } else { " " }),
-                                fg(p.info),
-                            ),
-                            Span::styled(if zh { *cn } else { *en }, fg(p.text_soft)),
-                        ])
-                        .style(if i == selected {
-                            Style::new().bg(p.selection).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::new()
-                        })
+                rows.extend(labels.enumerate().skip(start).map(|(index, label)| {
+                    selector_line(&label, index == selected, inner.width, p)
+                }));
+                rows
+            }
+            FrostOverlay::GlobalSettings {
+                selected,
+                preferences,
+                notice,
+            } => {
+                let mut rows = vec![section(
+                    if zh {
+                        " 全局 Bot 设置"
+                    } else {
+                        " Global bot settings"
                     },
+                    p,
+                )];
+                let state = |flag| match (flag, zh) {
+                    (Some(true), true) => "开启",
+                    (Some(false), true) => "关闭",
+                    (Some(true), false) => "On",
+                    (Some(false), false) => "Off",
+                    (None, _) => "?",
+                };
+                let (visible, pinned) = preferences.unzip();
+                let show = if zh {
+                    "在列表显示全局 Bot"
+                } else {
+                    "Show global bot in list"
+                };
+                let pin = if zh {
+                    "置顶全局 Bot"
+                } else {
+                    "Pin global bot"
+                };
+                rows.push(selector_line(
+                    &format!("{show} [{}]", state(visible)),
+                    selected == 0,
+                    inner.width,
+                    p,
                 ));
+                rows.push(selector_line(
+                    &format!("{pin} [{}]", state(pinned)),
+                    selected == 1,
+                    inner.width,
+                    p,
+                ));
+                rows.push(plain(
+                    if zh {
+                        " Space / Enter 切换 · Esc 返回"
+                    } else {
+                        " Space / Enter to toggle · Esc to return"
+                    },
+                    p,
+                ));
+                if let Some(note) = notice {
+                    rows.push(Line::styled(terminal_text(note), fg(p.warning)));
+                }
                 rows
             }
         };
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn selector_line(label: &str, selected: bool, width: u16, p: &TuiPalette) -> Line<'static> {
+    let marker = if selected { "> " } else { "  " };
+    let label = fit(label, width.saturating_sub(2));
+    let style = if selected {
+        fg(p.text).bg(p.selection).add_modifier(Modifier::BOLD)
+    } else {
+        fg(p.text_soft)
+    };
+    Line::styled(format!("{marker}{label}"), style)
 }

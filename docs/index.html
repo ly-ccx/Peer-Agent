@@ -53,7 +53,7 @@
           <span data-i18n="hero.line1">An AI colleague</span>
           <span class="line-muted" data-i18n="hero.line2">for each project.</span>
         </h1>
-        <p class="intro" data-i18n="hero.body">Bind a repository or folder to a Project Bot and tell it what you want to achieve. It can use tools within your permissions or delegate longer work in the background. Follow Matters and delegated tasks in the Work Panel, and open the delivery card when a result is verified.</p>
+        <p class="intro" data-i18n="hero.body">Connect a model and start chatting with the built-in global Peer Bot. It can summarize activity across projects and, with one-time approval, bind a folder or create a managed Project Bot. Rename Peer, customize its avatar, or choose whether it appears and stays pinned in the Bot list.</p>
         <div class="actions">
           <a class="button primary" href="#get">
             <span data-i18n="hero.download">Get the 0.1 preview</span>
@@ -300,8 +300,8 @@
           <!-- Panel 3: Desktop renderer capture -->
           <div id="panel-capture" role="tabpanel" data-stage-panel="capture" hidden>
             <div class="capture-wrap" id="capture-home">
-              <img class="shot-light" src="./screenshots/project-bot-showcase-light.jpg" alt="Peer Desktop with three project Bots and a conversation about updating a website" data-i18n-alt="shot.alt" width="1280" height="860">
-              <img class="shot-dark" src="./screenshots/project-bot-showcase-dark.jpg" alt="Peer Desktop with three project Bots and a conversation about updating a website" data-i18n-alt="shot.alt" width="1280" height="860">
+              <img class="shot-light" src="./screenshots/project-bot-showcase-light.jpg" alt="Earlier Peer Desktop layout with three sample Project Bots" data-i18n-alt="shot.alt" width="1280" height="860">
+              <img class="shot-dark" src="./screenshots/project-bot-showcase-dark.jpg" alt="Earlier Peer Desktop layout with three sample Project Bots" data-i18n-alt="shot.alt" width="1280" height="860">
             </div>
           </div>
         </div>
@@ -335,9 +335,9 @@
               <dl>
                 <dt data-i18n="story.goal">Your instruction</dt>
                 <dd id="story-request">“Investigate why this API endpoint stalls on cold start, and fix it without breaking public types.”</dd>
-                <dt data-i18n="story.bot">How the project Bot coordinates</dt>
+                <dt data-i18n="story.bot">What the Bot does</dt>
                 <dd id="story-bot">The Bot gathers project context and opens a Matter with a goal and completion criteria.</dd>
-                <dt data-i18n="story.owner">When it comes back to you</dt>
+                <dt data-i18n="story.owner">What you can do</dt>
                 <dd id="story-owner">Set the outcome and name what you want to review.</dd>
               </dl>
             </div>
@@ -447,21 +447,21 @@
               <h3 data-i18n="cases.fix.title">Investigate and repair</h3>
               <p class="example" data-i18n="cases.fix.example">“Find why this request is slow, and fix the cause.”</p>
               <p data-i18n="cases.fix.body">The Bot inspects the project and records what will count as done.</p>
-              <p class="deliverable" data-i18n="cases.fix.result">Bring back: root cause, diff and checks actually performed.</p>
+              <p class="deliverable" data-i18n="cases.fix.result">Review the cause, diff and regression check.</p>
             </div>
             <div class="case">
               <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg>
               <h3 data-i18n="cases.change.title">Move an engineering change</h3>
               <p class="example" data-i18n="cases.change.example">“Update this feature across the project. Keep the API compatible.”</p>
               <p data-i18n="cases.change.body">Follow the write Run and use the Matter thread to give feedback on that change.</p>
-              <p class="deliverable" data-i18n="cases.change.result">Bring back: scoped diffs, verifier verdict and open gaps.</p>
+              <p class="deliverable" data-i18n="cases.change.result">Review the diff, verification and any open issues.</p>
             </div>
             <div class="case">
               <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#search"></use></svg>
               <h3 data-i18n="cases.research.title">Research and document</h3>
               <p class="example" data-i18n="cases.research.example">“Compare these approaches and write down a recommendation.”</p>
               <p data-i18n="cases.research.body">Read the report and source material from the Matter.</p>
-              <p class="deliverable" data-i18n="cases.research.result">Bring back: structured conclusion, references and open questions.</p>
+              <p class="deliverable" data-i18n="cases.research.result">Review the conclusion, references and open questions.</p>
             </div>
           </div>
         </article>
@@ -582,8 +582,8 @@
 
       <div class="cli-install" id="download-cli">
         <div>
-          <h3 data-i18n="cli.title">Run peer in your project</h3>
-          <p class="fine" data-i18n="cli.body">The terminal shares your Bots and local work with Desktop. Native release archives are available for Apple silicon macOS and Linux x64.</p>
+          <h3 data-i18n="cli.title">Open Peer from the terminal</h3>
+          <p class="fine" data-i18n="cli.body">Run peer to open the Bot bound to your folder or, from an unbound folder, the global Peer Bot. If it’s hidden, peer opens the Bot list. Use peer --global to open it from anywhere, even when hidden. The terminal and Desktop share your Bots and local work.</p>
           <a class="fine" href="./docs.html#cli" data-i18n="cli.guide">CLI guide</a>
         </div>
         <div>
@@ -600,6 +600,7 @@
           </div>
           <div class="cli-presets" aria-label="Common peer commands">
             <code>peer</code>
+            <code>peer --global</code>
             <code>peer --classic</code>
             <code>peer doctor</code>
             <code>peer bots matter list</code>

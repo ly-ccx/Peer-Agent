@@ -1,3 +1,7 @@
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{
     cursor::{Hide, Show},
     event::{DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange},
@@ -27,6 +31,7 @@ pub(crate) use resumed::resume;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveMode {
     Auto,
+    Global,
     Bots,
     Classic,
 }
@@ -39,6 +44,8 @@ pub(super) enum ShellOutcome {
 }
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static REVIEW_KEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OSC8_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 const MAX_TERMINAL_CELLS: u32 = 200_000;
@@ -55,6 +62,10 @@ fn restore() {
         let _ = stdout.flush();
     }
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        #[cfg(unix)]
+        if REVIEW_KEYS_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = terminal::disable_raw_mode();
         let _ = execute!(
             io::stdout(),
@@ -111,6 +122,28 @@ impl TerminalGuard {
             restore();
         }
         result
+    }
+
+    /// Request press/repeat/release events while an explicit review is focused.
+    /// Legacy ANSI terminals ignore the progressive enhancement command.
+    #[cfg(unix)]
+    fn review_keys(&mut self, enabled: bool) -> io::Result<()> {
+        if REVIEW_KEYS_ACTIVE.load(Ordering::SeqCst) != enabled {
+            if enabled {
+                execute!(
+                    io::stdout(),
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                    )
+                )?;
+            } else {
+                execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+            }
+            REVIEW_KEYS_ACTIVE.store(enabled, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     pub fn draw(&mut self, composer: &Composer) -> io::Result<()> {
@@ -184,22 +217,11 @@ pub fn run_mode(initial_mode: InteractiveMode) -> io::Result<CliExit> {
                     )
                     .await?
                 }
-                InteractiveMode::Bots => {
+                InteractiveMode::Auto | InteractiveMode::Global | InteractiveMode::Bots => {
                     bot_shell::run_bot_shell(
                         home.clone(),
                         workspace.clone(),
-                        true,
-                        &mut prefs,
-                        &mut terminal,
-                        &shutdown,
-                    )
-                    .await?
-                }
-                InteractiveMode::Auto => {
-                    bot_shell::run_bot_shell(
-                        home.clone(),
-                        workspace.clone(),
-                        false,
+                        current,
                         &mut prefs,
                         &mut terminal,
                         &shutdown,

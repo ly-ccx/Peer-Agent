@@ -8,27 +8,30 @@
 //!   runs `NativeProjectHost::tick` asynchronously without blocking keyboard/navigation/cancel.
 //! - Full Bot slash commands (`/bots`, `/tasks`, `/task N`, `/cards`, `/approve N`, `/deny N`,
 //!   `/answer N ...`, `/memory`, `/objectives`, `/model`, `/takeover`, `/older`, `/latest`,
-//!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Classic switch + `F3` ModelPicker.
+//!   `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Bot switch + `F3` model setup.
 
+mod concierge;
 mod coordination;
 mod foreground;
 mod frost;
+mod global;
 mod matter;
+mod model_connection;
 
 use self::{
     coordination::TaskCoordination,
     foreground::{DirectPermission, ForegroundTick},
 };
 use super::{
-    ShellOutcome, TerminalGuard,
+    InteractiveMode, ShellOutcome, TerminalGuard,
     model_picker_adapter::load_picker_groups,
     resumed::ports::{Approval, Display, OutputPort, PermissionPort},
     theme_store::{self, TerminalPreferences},
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use peer_project_agent::{
-    BotProfile, DraftBody, DraftWriteRequest, FamiliarizeKind, ForegroundTickReport, LeaseStatus,
-    NativeProjectHost, PendingProbe, QuestionState, TurnEndKind,
+    BotProfile, DraftBody, DraftWriteRequest, FamiliarizeKind, ForegroundTickReport,
+    GlobalBotPreferences, LeaseStatus, NativeProjectHost, PendingProbe, QuestionState, TurnEndKind,
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage},
     load_local_image_attachment,
     matter::ConversationThreadTarget,
@@ -144,6 +147,11 @@ fn is_transient_nav_command(raw: &str) -> bool {
 struct BotShellState<'a> {
     home: PathBuf,
     workspace: PathBuf,
+    launch_workspace: PathBuf,
+    active_is_global: bool,
+    project_open_actions: Vec<(String, String)>,
+    concierge: concierge::ConciergeHistory,
+    global_preferences: Option<GlobalBotPreferences>,
     prefs: &'a mut TerminalPreferences,
     host: Arc<NativeProjectHost>,
     screen: BotScreen,
@@ -184,6 +192,7 @@ struct BotShellState<'a> {
     selected_effort: Option<String>,
     user_pinned_model: bool,
     model_picker: ModelPickerState,
+    model_connection: model_connection::ModelConnection,
     approval: Option<Approval>,
     direct_approval_hidden: bool,
     overlay: ClassicOverlay,
@@ -212,43 +221,38 @@ struct BotShellState<'a> {
 }
 
 impl<'a> BotShellState<'a> {
-    fn open(
+    async fn open(
         home: PathBuf,
-        workspace: PathBuf,
-        force_list: bool,
+        launch_workspace: PathBuf,
+        mode: InteractiveMode,
         prefs: &'a mut TerminalPreferences,
     ) -> io::Result<Self> {
         let host = Arc::new(
             NativeProjectHost::new(&home, crate::VERSION.trim(), None)
                 .map_err(|e| io::Error::other(e.to_string()))?,
         );
-        let bound_entry = host
-            .registry()
-            .find_by_path(&workspace.to_string_lossy())
-            .ok()
-            .flatten();
-        let bound_profile = bound_entry
-            .as_ref()
-            .and_then(|e| host.profiles().read(&e.workspace_id))
-            .filter(BotProfile::is_active);
-
-        let (initial_screen, active_ws, active_name) = if force_list {
-            (BotScreen::BotList, None, None)
-        } else if let (Some(entry), Some(profile)) = (bound_entry, bound_profile) {
-            (
-                BotScreen::Conversation,
-                Some(entry.workspace_id),
-                Some(profile.display_name),
-            )
+        let preferences = global::load(&home).await;
+        let initial =
+            global::startup(&host, &launch_workspace, mode, preferences.as_ref().ok()).await;
+        let mut notice = preferences.as_ref().err().map(ToString::to_string);
+        let initial = match initial {
+            Ok(initial) => initial,
+            Err(error) if mode == InteractiveMode::Global => return Err(error),
+            Err(error) => {
+                notice = Some(error.to_string());
+                None
+            }
+        };
+        let (workspace, active) = initial
+            .map(|(path, profile)| (path, Some(profile)))
+            .unwrap_or_else(|| (launch_workspace.clone(), None));
+        let active_is_global = active.as_ref().is_some_and(BotProfile::is_global);
+        let active_ws = active.as_ref().map(|profile| profile.workspace_id.clone());
+        let active_name = active.map(|profile| profile.display_name);
+        let initial_screen = if active_ws.is_some() {
+            BotScreen::Conversation
         } else {
-            (
-                BotScreen::BindWorkspace {
-                    workspace_path: workspace.to_string_lossy().into_owned(),
-                    confirm_yes: true,
-                },
-                None,
-                None,
-            )
+            BotScreen::BotList
         };
 
         let mut selected_provider = None;
@@ -285,6 +289,11 @@ impl<'a> BotShellState<'a> {
         let mut state = Self {
             home,
             workspace,
+            launch_workspace,
+            active_is_global,
+            project_open_actions: Vec::new(),
+            concierge: concierge::ConciergeHistory::default(),
+            global_preferences: preferences.ok(),
             prefs,
             host,
             screen: initial_screen,
@@ -315,7 +324,7 @@ impl<'a> BotShellState<'a> {
             draft_revision: 0,
             has_persisted_draft: false,
             draft_warning: None,
-            notice: None,
+            notice,
             delivery_notices: HashMap::new(),
             pending_scope: None,
             pending_messages: Vec::new(),
@@ -325,6 +334,7 @@ impl<'a> BotShellState<'a> {
             selected_effort,
             user_pinned_model: false,
             model_picker: ModelPickerState::default(),
+            model_connection: model_connection::ModelConnection::default(),
             approval: None,
             direct_approval_hidden: false,
             overlay: ClassicOverlay::None,
@@ -354,12 +364,10 @@ impl<'a> BotShellState<'a> {
                 .unwrap_or(120),
         };
         state.matter_panel.resize(state.terminal_cols);
-        if state.active_workspace_id.is_some() {
+        if state.active_workspace_id.is_some() && !state.active_is_global {
             state.matter_panel.set_branch(&state.workspace);
         }
-        if !matches!(state.screen, BotScreen::BindWorkspace { .. }) {
-            state.refresh_snapshot(true);
-        }
+        state.refresh_snapshot(true);
         Ok(state)
     }
 
@@ -403,12 +411,32 @@ impl<'a> BotShellState<'a> {
             self.selected_effort = resolved.selection["reasoningEffort"]
                 .as_str()
                 .map(str::to_owned);
+        } else {
+            self.selected_provider = None;
+            self.selected_model = None;
+            self.selected_display_name = None;
+            self.selected_effort = None;
         }
     }
 
     fn refresh_bots(&mut self) {
         let by_ws = self.host.supervisor().list_all_bot_sessions();
         let listed = self.host.directory().list(&by_ws);
+        let previous = self
+            .bots
+            .get(self.selected_bot)
+            .map(|row| row.workspace_id.clone());
+        let pref = self.global_preferences.as_ref();
+        let old = std::mem::take(&mut self.bots);
+        let mut listed: Vec<_> = listed
+            .into_iter()
+            .filter(|item| !item.profile.is_global() || pref.is_some_and(|p| p.visible))
+            .collect();
+        if pref.is_some_and(|p| p.pinned)
+            && let Some(index) = listed.iter().position(|item| item.profile.is_global())
+        {
+            listed[..=index].rotate_right(1);
+        }
         self.bots = listed.into_iter().map(|item| {
             let matters = peer_core_rpc::request_local_project_matter(
                 &self.host,
@@ -416,6 +444,8 @@ impl<'a> BotShellState<'a> {
                 serde_json::json!({"version":1,"workspaceId":item.workspace_id,"page":{"limit":100,"deliveredLimit":1}}),
             );
             BotRowView {
+                is_global: item.profile.is_global(),
+                pinned: item.profile.is_global() && pref.is_some_and(|p| p.pinned),
                 workspace_id: item.workspace_id,
                 display_name: item.profile.display_name,
                 last_activity: (!item.last_active_at.is_empty()).then_some(item.last_active_at),
@@ -425,7 +455,11 @@ impl<'a> BotShellState<'a> {
                 preview: (!item.preview.is_empty()).then_some(item.preview),
             }
         }).collect();
-        self.selected_bot = self.selected_bot.min(self.bots.len().saturating_sub(1));
+        self.selected_bot = previous
+            .as_ref()
+            .and_then(|id| self.bots.iter().position(|row| &row.workspace_id == id))
+            .unwrap_or_else(|| self.selected_bot.min(self.bots.len().saturating_sub(1)));
+        self.matter_panel.refresh_bot_selection(&old, &self.bots);
     }
 
     fn open_task_report(&mut self, workspace: &str, session_id: &str) {
@@ -584,6 +618,11 @@ impl<'a> BotShellState<'a> {
                 .read_interactions(&ws_id, self.interaction_limit, None)
         {
             familiarize_offer = page.familiarize_offer;
+            if self.active_is_global {
+                self.concierge
+                    .refresh(&self.host, &ws_id, &page.source_version);
+                self.project_open_actions = self.concierge.actions(&self.host);
+            }
             raw_messages = page.messages;
             self.matter_panel
                 .refresh_deliveries(&self.host, &ws_id, &raw_messages);
@@ -628,13 +667,18 @@ impl<'a> BotShellState<'a> {
                         .and_then(|arr| arr.first())
                         .and_then(|c| c["content"].as_str())
                         .map(str::to_owned);
-                    BotMessageView {
+                    let mut reply = BotMessageView {
                         reply_to_echo,
                         marks,
                         card_number,
                         card_summary,
                         ..bot_message(m)
+                    };
+                    if self.active_is_global {
+                        self.concierge
+                            .decorate_reply(m, &mut reply, &self.project_open_actions);
                     }
+                    reply
                 })
                 .collect();
         }
@@ -1212,6 +1256,17 @@ impl<'a> BotShellState<'a> {
             }
             BotCardAction::AnswerQuestion { card_id, text } => {
                 let ws_id = self.active_workspace_id.clone()?;
+                if self.active_is_global && self.resolve_role_selection("project_agent").is_err() {
+                    self.notice = Some(
+                        if self.prefs.locale.is_zh() {
+                            "请先按 F3 连接模型。草稿已保留。"
+                        } else {
+                            "Press F3 to connect a model. Your draft is still here."
+                        }
+                        .to_owned(),
+                    );
+                    return None;
+                }
                 let input_id = uuid::Uuid::new_v4().to_string();
                 match self
                     .host
@@ -1628,6 +1683,7 @@ impl<'a> BotShellState<'a> {
     }
 
     async fn shutdown_background_tasks(&mut self) {
+        self.model_connection.shutdown().await;
         self.approval = None;
         self.queued_ticks.clear();
         let ticks: Vec<_> = self
@@ -2094,19 +2150,7 @@ impl<'a> BotShellState<'a> {
             ProjectCommand::Model => {
                 self.composer.accepted();
                 self.clear_persisted_draft();
-                match load_picker_groups(&self.home) {
-                    Ok(groups) => {
-                        self.model_picker.open_with(
-                            groups,
-                            self.selected_provider.clone(),
-                            self.selected_model.clone(),
-                            self.selected_effort.clone(),
-                        );
-                    }
-                    Err(code) => {
-                        self.notice = Some(format!("无法读取模型配置（{code}）。"));
-                    }
-                }
+                self.open_model_picker();
                 None
             }
             ProjectCommand::Theme(arg) => {
@@ -2166,7 +2210,7 @@ impl<'a> BotShellState<'a> {
             ProjectCommand::Help => {
                 self.composer.accepted();
                 self.clear_persisted_draft();
-                self.matter_panel.command_picker();
+                self.matter_panel.command_picker(&self.project_open_actions);
                 self.slash_selected = 0;
                 self.screen = BotScreen::Conversation;
                 None
@@ -2409,13 +2453,16 @@ impl<'a> BotShellState<'a> {
             && self.messages.is_empty()
             && live_activity.is_none())
         .then(|| self.wordmark_started_at.elapsed().as_millis() as u64);
-        let review = self
-            .approval
-            .as_ref()
+        let current_approval = self.approval.as_ref().filter(|approval| {
+            approval.workspace_id.is_none() || approval.workspace_id == self.active_workspace_id
+        });
+        let review = current_approval
             .filter(|approval| approval.card.once_only && !self.direct_approval_hidden);
-        let approval_view = self
-            .approval
-            .as_ref()
+        let pending_review = self
+            .current_approval()
+            .is_some_and(|approval| approval.card.once_only)
+            && self.direct_approval_hidden;
+        let approval_view = current_approval
             .filter(|approval| !approval.card.once_only)
             .map(|approval| (&approval.card, approval.selected));
         let coordination = self.coordination.view(locale.is_zh());
@@ -2459,7 +2506,12 @@ impl<'a> BotShellState<'a> {
                 (_, false) => format!("Delivery blocked ({}) · /retry", blocker.error_code),
             })
         });
-        let mut frost = self.matter_panel.view(live, can_stop_run);
+        let mut frost = self.matter_panel.view(
+            live,
+            can_stop_run,
+            self.global_preferences.as_ref(),
+            self.notice.as_deref(),
+        );
         frost.host_notice = host_notice.as_deref();
         let mut composer = &self.composer;
         if self.screen == BotScreen::Conversation {
@@ -2468,11 +2520,36 @@ impl<'a> BotShellState<'a> {
             frost.page = peer_tui::frost::FrostPage::Chat;
             frost.input_focused = true;
         }
+        let notice = if pending_review {
+            Some(if zh {
+                "授权待决定 · F4 查看"
+            } else {
+                "Approval pending · F4 to review"
+            })
+        } else {
+            self.notice.as_deref()
+        };
         let mut shown_size = None;
+        let mut displayed_scroll = None;
+        #[cfg(unix)]
+        terminal.review_keys(review.is_some_and(|approval| approval.project_review.is_some()))?;
         terminal.draw_frame_with_links(&self.workspace, |frame, links| {
-            shown_size = Some((frame.area().width, frame.area().height));
             if let Some(approval) = review {
                 let size = (frame.area().width, frame.area().height);
+                if let Some(project) = &approval.project_review {
+                    displayed_scroll = Some(peer_tui::frost::render_project_review(
+                        frame,
+                        project,
+                        approval.scroll,
+                        locale,
+                        palette,
+                    ));
+                    shown_size = peer_tui::frost::project_review_fits(size).then_some(size);
+                    if !self.truecolor {
+                        frost_ansi(frame.buffer_mut(), self.prefs.scheme);
+                    }
+                    return;
+                }
                 let can_review = size.0 >= 30 && size.1 >= 12;
                 let status = if locale.is_zh() {
                     "↑/↓ 查看详情 · y 允许本次 · n 拒绝 · 2 取消 · Esc 隐藏"
@@ -2517,8 +2594,11 @@ impl<'a> BotShellState<'a> {
                     is_host,
                     bots: &self.bots,
                     selected_bot: self.selected_bot,
+                    ascii: std::env::var("TERM").is_ok_and(|term| term == "dumb"),
+                    connect_model: self.active_is_global && self.selected_model.is_none(),
+
                     active_bot_name: self.active_bot_name.as_deref(),
-                    workspace_path: Some(ws_str.as_ref()),
+                    workspace_path: (!self.active_is_global).then_some(ws_str.as_ref()),
                     model_badge,
                     effort_badge,
                     is_running,
@@ -2539,7 +2619,7 @@ impl<'a> BotShellState<'a> {
                     anchor: &self.anchor,
                     composer,
                     draft_warning: self.draft_warning.as_deref(),
-                    notice: self.notice.as_deref(),
+                    notice,
                     model_picker: &self.model_picker,
                     approval: approval_view,
                     overlay: Some(&self.overlay),
@@ -2550,12 +2630,19 @@ impl<'a> BotShellState<'a> {
                 },
                 links,
             );
+            if self.model_connection.is_open() {
+                links.clear();
+                self.model_connection.draw(frame, locale, palette);
+            }
             if !self.truecolor {
                 frost_ansi(frame.buffer_mut(), self.prefs.scheme);
             }
         })?;
-        if let (Some(approval), Some(size)) = (self.approval.as_mut(), shown_size) {
-            approval.shown_at = Some(size);
+        if let Some(approval) = self.approval.as_mut() {
+            approval.shown_at = shown_size;
+            if let Some(scroll) = displayed_scroll {
+                approval.scroll = scroll;
+            }
         }
         Ok(())
     }
@@ -2571,6 +2658,13 @@ impl<'a> BotShellState<'a> {
                 .runner()
                 .current_activity()
                 .is_none_or(|a| a.finished_at.is_some())
+    }
+
+    fn current_approval(&self) -> Option<&Approval> {
+        self.approval.as_ref().filter(|approval| {
+            approval.workspace_id.is_none()
+                || approval.workspace_id.as_deref() == self.active_workspace_id.as_deref()
+        })
     }
 
     fn handle_approval_key(&mut self, key: KeyEvent, terminal_size: (u16, u16)) -> bool {
@@ -2598,14 +2692,8 @@ impl<'a> BotShellState<'a> {
         match key.code {
             KeyCode::Esc if once_only => {
                 self.direct_approval_hidden = true;
-                self.notice = Some(
-                    if self.prefs.locale.is_zh() {
-                        "授权待决定 · F4 查看"
-                    } else {
-                        "Approval pending · F4 to review"
-                    }
-                    .to_owned(),
-                );
+                approval.shown_at = None;
+                self.matter_panel.focus_composer();
                 true
             }
             KeyCode::Up if once_only => {
@@ -2632,8 +2720,14 @@ impl<'a> BotShellState<'a> {
                 approval.selected = (approval.selected + 1) % 3;
                 true
             }
-            KeyCode::Char('1') | KeyCode::Char('y') | KeyCode::Char('Y') if no_ctrl_alt => {
-                if once_only && approval.shown_at != Some(terminal_size) {
+            KeyCode::Char('1' | 'y' | 'Y') if no_ctrl_alt => {
+                if once_only
+                    && (key.kind != KeyEventKind::Press
+                        || self.direct_approval_hidden
+                        || approval.expired()
+                        || approval.shown_at != Some(terminal_size)
+                        || !peer_tui::frost::project_review_fits(terminal_size))
+                {
                     return true;
                 }
                 if !check_viewport(self) {
@@ -2738,6 +2832,7 @@ impl<'a> BotShellState<'a> {
                 self.coordination.leave();
             }
             let mut dirty = self.coordination.receive(&self.home).await;
+            dirty |= self.poll_model_connection().await;
             if self
                 .matter_panel
                 .run_id()
@@ -2756,8 +2851,12 @@ impl<'a> BotShellState<'a> {
             if self.approval.is_none()
                 && let Ok(req) = self.worker_prompt_rx.try_recv()
             {
+                self.direct_approval_hidden = req.card.once_only
+                    && (req.workspace_id.is_some() && req.workspace_id != self.active_workspace_id
+                        || self.model_connection.is_open()
+                        || self.model_picker.open
+                        || self.overlay.is_open());
                 self.approval = Some(req);
-                self.direct_approval_hidden = false;
                 self.card_focus = false;
                 dirty = true;
             }
@@ -2849,6 +2948,16 @@ impl<'a> BotShellState<'a> {
                 Duration::from_secs(1)
             };
             if self.last_refresh.elapsed() >= refresh_interval {
+                let previous = self.global_preferences.take();
+                self.global_preferences =
+                    peer_project_agent::global_bot_preferences(&self.home).ok();
+                if previous != self.global_preferences
+                    || self.screen == BotScreen::BotList
+                    || self.matter_panel.is_picking()
+                {
+                    self.refresh_bots();
+                    dirty = true;
+                }
                 let other_workspaces: HashSet<_> = self
                     .active_workers
                     .values()
@@ -2898,6 +3007,9 @@ impl<'a> BotShellState<'a> {
                     }
                 }
                 if self.screen == BotScreen::Conversation {
+                    if self.active_is_global {
+                        self.sync_role_model_badge();
+                    }
                     self.coordination.refresh(&self.home);
                     self.refresh_snapshot(false);
                     if self.active_tick.is_none()
@@ -2978,12 +3090,19 @@ impl<'a> BotShellState<'a> {
             if event::poll(Duration::from_millis(poll_ms))? {
                 match event::read()? {
                     Event::Resize(cols, _) => {
+                        if let Some(approval) = self.approval.as_mut() {
+                            approval.shown_at = None;
+                            approval.scroll = 0;
+                        }
                         self.terminal_cols = cols;
                         self.matter_panel.resize(cols);
                         dirty = true;
                     }
                     Event::Paste(pasted) => {
-                        if (self.approval.is_none() || self.direct_approval_hidden)
+                        if self.model_connection.is_open() {
+                            self.model_connection.paste(pasted);
+                            dirty = true;
+                        } else if (self.current_approval().is_none() || self.direct_approval_hidden)
                             && !self.model_picker.open
                             && !self.overlay.is_open()
                             && !matches!(
@@ -3003,7 +3122,18 @@ impl<'a> BotShellState<'a> {
                         }
                     }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        if self.model_picker.open {
+                        if self.model_connection.is_open() {
+                            self.model_connection.key(key, &self.home);
+                            dirty = true;
+                        } else if self.model_picker.open {
+                            if key.code == KeyCode::Char('n')
+                                && key.modifiers == KeyModifiers::CONTROL
+                            {
+                                self.model_picker.close();
+                                self.model_connection.open();
+                                self.draw(terminal)?;
+                                continue;
+                            }
                             match self.model_picker.handle_key(key) {
                                 ModelPickerEvent::None => {}
                                 ModelPickerEvent::Close => {}
@@ -3036,14 +3166,24 @@ impl<'a> BotShellState<'a> {
                             dirty = true;
                         } else if key.code == KeyCode::F(4)
                             && self
-                                .approval
-                                .as_ref()
+                                .current_approval()
                                 .is_some_and(|approval| approval.card.once_only)
                         {
                             self.direct_approval_hidden = !self.direct_approval_hidden;
+                            if self.direct_approval_hidden {
+                                self.matter_panel.focus_composer();
+                            }
+                            if let Some(approval) = self.approval.as_mut() {
+                                approval.scroll = 0;
+                                approval.shown_at = None;
+                            }
                             dirty = true;
-                        } else if self.approval.is_some() && !self.direct_approval_hidden {
-                            let size = crossterm::terminal::size().unwrap_or((80, 24));
+                        } else if self.current_approval().is_some()
+                            && (!self.direct_approval_hidden
+                                || (key.code == KeyCode::Char('c')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL)))
+                        {
+                            let size = crossterm::terminal::size().unwrap_or((0, 0));
                             if self.handle_approval_key(key, size) {
                                 dirty = true;
                             }
@@ -3051,7 +3191,7 @@ impl<'a> BotShellState<'a> {
                             if self.handle_overlay_key(key.code) {
                                 dirty = true;
                             }
-                        } else if let (true, outcome) = self.handle_frost_key(key) {
+                        } else if let (true, outcome) = self.handle_frost_key(key).await {
                             if let Some(outcome) = outcome {
                                 self.shutdown_background_tasks().await;
                                 self.host.close();
@@ -3059,15 +3199,8 @@ impl<'a> BotShellState<'a> {
                             }
                             dirty = true;
                         } else if key.code == KeyCode::F(3) {
-                            if let Ok(groups) = load_picker_groups(&self.home) {
-                                self.model_picker.open_with(
-                                    groups,
-                                    self.selected_provider.clone(),
-                                    self.selected_model.clone(),
-                                    self.selected_effort.clone(),
-                                );
-                                dirty = true;
-                            }
+                            self.open_model_picker();
+                            dirty = true;
                         } else if key.code == KeyCode::Char('d')
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                             && self.composer.draft().is_empty()
@@ -3099,19 +3232,23 @@ impl<'a> BotShellState<'a> {
                                         KeyCode::Char('n' | 'N') | KeyCode::Esc
                                     ) || (code == KeyCode::Enter && !*confirm_yes) =>
                                     {
-                                        self.shutdown_background_tasks().await;
-                                        self.host.close();
-                                        return Ok(ShellOutcome::SwitchToClassic);
+                                        self.screen = if self.active_workspace_id.is_some() {
+                                            BotScreen::Conversation
+                                        } else {
+                                            BotScreen::BotList
+                                        };
+                                        dirty = true;
                                     }
                                     KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-                                        match self.host.bind_workspace(&self.workspace, None) {
+                                        match self.host.bind_workspace(&self.launch_workspace, None)
+                                        {
                                             Ok((entry, profile)) => {
-                                                self.active_workspace_id = Some(entry.workspace_id);
-                                                self.active_bot_name = Some(profile.display_name);
-                                                self.screen = BotScreen::Conversation;
-                                                self.matter_panel.set_branch(&self.workspace);
-                                                self.sync_role_model_badge();
-                                                self.refresh_snapshot(true);
+                                                self.open_bot(
+                                                    entry.workspace_id,
+                                                    profile.display_name,
+                                                    false,
+                                                    PathBuf::from(entry.path),
+                                                );
                                             }
                                             Err(err) => {
                                                 self.notice =
@@ -3138,6 +3275,14 @@ impl<'a> BotShellState<'a> {
                                         if self.selected_bot + 1 < self.bots.len() {
                                             self.selected_bot += 1;
                                         }
+                                        dirty = true;
+                                    }
+                                    KeyCode::Home | KeyCode::End => {
+                                        self.selected_bot = if key.code == KeyCode::Home {
+                                            0
+                                        } else {
+                                            self.bots.len().saturating_sub(1)
+                                        };
                                         dirty = true;
                                     }
                                     KeyCode::Enter => {
@@ -3410,8 +3555,7 @@ impl<'a> BotShellState<'a> {
                                         let workspace =
                                             self.active_workspace_id.as_deref().unwrap_or_default();
                                         let target = self
-                                            .approval
-                                            .as_ref()
+                                            .current_approval()
                                             .and_then(|item| item.turn_id.as_deref());
                                         let turn_cancel = self
                                             .foreground_ticks()
@@ -3493,12 +3637,12 @@ impl<'a> BotShellState<'a> {
 pub(super) async fn run_bot_shell(
     home: PathBuf,
     workspace: PathBuf,
-    force_list: bool,
+    mode: InteractiveMode,
     prefs: &mut TerminalPreferences,
     terminal: &mut TerminalGuard,
     shutdown: &CancellationToken,
 ) -> io::Result<ShellOutcome> {
-    let state = BotShellState::open(home, workspace, force_list, prefs)?;
+    let state = BotShellState::open(home, workspace, mode, prefs).await?;
     LocalSet::new()
         .run_until(state.run(terminal, shutdown))
         .await
@@ -3507,6 +3651,7 @@ pub(super) async fn run_bot_shell(
 fn bot_message(row: &serde_json::Value) -> BotMessageView {
     let kind = row["kind"].as_str().unwrap_or("agent_reply");
     BotMessageView {
+        open_projects: Vec::new(),
         id: row["id"].as_str().unwrap_or_default().to_owned(),
         revision: 1,
         role: row["role"].as_str().unwrap_or("assistant").to_owned(),
@@ -3534,6 +3679,172 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn global_startup_and_settings_keep_the_builtin_identity_and_draft() {
+        use super::{BotScreen, InteractiveMode};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use peer_tui::Action;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let launch = dir.path().join("launch");
+        std::fs::create_dir_all(&launch).unwrap();
+        let mut prefs = theme_store::load_preferences(&home);
+        let mut shell = BotShellState::open(
+            home.clone(),
+            launch.clone(),
+            InteractiveMode::Auto,
+            &mut prefs,
+        )
+        .await
+        .unwrap();
+        let global = shell.active_workspace_id.clone().unwrap();
+        assert!(shell.active_is_global);
+        assert_eq!(
+            shell.workspace,
+            home.join("global-workspace").canonicalize().unwrap()
+        );
+        assert!(
+            shell
+                .host
+                .registry()
+                .find_by_path(&launch.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        let (project, _) = shell.host.bind_workspace(&launch, Some("Project")).unwrap();
+        shell
+            .composer
+            .apply(Action::Insert("keep this draft".into()));
+        shell.refresh_bots();
+        assert_eq!(shell.bots[0].workspace_id, global);
+        assert!(shell.bots[0].pinned);
+
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(shell.handle_frost_key(ctrl('p')).await.0);
+        assert!(shell.handle_frost_key(press(KeyCode::Enter)).await.0);
+        shell.handle_frost_key(press(KeyCode::Down)).await;
+        shell.handle_frost_key(press(KeyCode::Char(' '))).await;
+        assert!(shell.bots.iter().any(|row| row.is_global && !row.pinned));
+        shell.handle_frost_key(press(KeyCode::Up)).await;
+        shell.handle_frost_key(press(KeyCode::Enter)).await;
+        shell.handle_frost_key(press(KeyCode::Esc)).await;
+        assert!(shell.bots.iter().all(|row| !row.is_global));
+        assert_eq!(shell.active_workspace_id.as_deref(), Some(global.as_str()));
+        assert_eq!(shell.composer.draft(), "keep this draft");
+        shell.host.close();
+        drop(shell);
+
+        let bound = BotShellState::open(
+            home.clone(),
+            launch.clone(),
+            InteractiveMode::Auto,
+            &mut prefs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bound.active_workspace_id.as_deref(),
+            Some(project.workspace_id.as_str())
+        );
+        bound.host.close();
+        drop(bound);
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let mut hidden = BotShellState::open(
+            home.clone(),
+            other.clone(),
+            InteractiveMode::Auto,
+            &mut prefs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hidden.screen, BotScreen::BotList);
+        assert!(hidden.active_workspace_id.is_none());
+        assert!(hidden.handle_frost_key(ctrl('p')).await.0);
+        hidden.handle_frost_key(press(KeyCode::Enter)).await;
+        hidden.handle_frost_key(press(KeyCode::Char(' '))).await;
+        assert!(hidden.bots.iter().any(|row| row.workspace_id == global));
+        hidden.toggle_global_preference(0).await;
+        hidden.host.close();
+        drop(hidden);
+
+        let explicit = BotShellState::open(home, other, InteractiveMode::Global, &mut prefs)
+            .await
+            .unwrap();
+        assert_eq!(
+            explicit.active_workspace_id.as_deref(),
+            Some(global.as_str())
+        );
+        let preferences = explicit.global_preferences.as_ref().unwrap();
+        assert!(!preferences.visible && !preferences.pinned);
+        explicit.host.close();
+    }
+
+    #[tokio::test]
+    async fn creation_review_accepts_only_a_rendered_once_press() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        use peer_runtime::session_host::{LocalPermissionDecision, PermissionInput};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = theme_store::load_preferences(dir.path());
+        let mut shell = BotShellState::open(
+            dir.path().join("data"),
+            dir.path().to_owned(),
+            super::InteractiveMode::Global,
+            &mut prefs,
+        )
+        .await
+        .unwrap();
+        let mut port = super::PermissionPort {
+            requests: shell.worker_prompt_tx.clone(),
+            display: shell.worker_display_tx.clone(),
+        };
+        let cancel = CancellationToken::new();
+        let path = dir.path().join("长目录".repeat(18));
+        let result = port.decide(json!({
+            "approval": {
+                "approvalId":"creation-approval","turnId":"direct-turn","toolCallId":"direct-call",
+                "workspaceId":shell.active_workspace_id,"conversationId":"fixture-chat","planId":null,"sessionId":null
+            },
+            "toolCallId":"direct-call","tool":"create_project_bot",
+            "scopes":[{
+                "kind":"project_bot_creation","mode":"bind","path":path,"displayName":"Reviewed project",
+                "avatar":{"kind":"generated","shape":"star","color":"#6474e5","variant":0,"head":"none","neck":"moon","backdrop":true},
+                "localAccessLevel":"ask_before_local"
+            }]
+        }), &cancel);
+        let decide = async {
+            let mut prompt = shell.worker_prompt_rx.recv().await.unwrap();
+            assert_eq!(
+                prompt.project_review.as_ref().unwrap().path,
+                path.to_str().unwrap()
+            );
+            prompt.shown_at = Some((80, 24));
+            shell.approval = Some(prompt);
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(shell.handle_approval_key(key(KeyCode::Char('1')), (29, 9)));
+            assert!(!shell.handle_approval_key(key(KeyCode::Enter), (80, 24)));
+            let repeat = KeyEvent::new_with_kind(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            );
+            assert!(shell.handle_approval_key(repeat, (80, 24)));
+            assert!(shell.handle_approval_key(key(KeyCode::Char('y')), (30, 10)));
+            assert!(shell.approval.is_some());
+            shell.approval.as_mut().unwrap().shown_at = Some((30, 10));
+            assert!(shell.handle_approval_key(key(KeyCode::Char('1')), (30, 10)));
+        };
+        assert_eq!(
+            tokio::join!(result, decide).0,
+            LocalPermissionDecision::Approve
+        );
+        shell.host.close();
+    }
+
+    #[tokio::test]
     async fn direct_permission_card_cancel_answers_the_current_call() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use peer_runtime::session_host::{LocalPermissionDecision, PermissionInput};
@@ -3544,7 +3855,10 @@ mod tests {
         let workspace = dir.path().join("checkout");
         std::fs::create_dir(&workspace).unwrap();
         let mut prefs = theme_store::load_preferences(&home);
-        let mut shell = BotShellState::open(home, workspace, true, &mut prefs).unwrap();
+        let mut shell =
+            BotShellState::open(home, workspace, super::InteractiveMode::Bots, &mut prefs)
+                .await
+                .unwrap();
         let mut port = super::PermissionPort {
             requests: shell.worker_prompt_tx.clone(),
             display: shell.worker_display_tx.clone(),
@@ -3587,7 +3901,10 @@ mod tests {
         std::fs::create_dir(&a).unwrap();
         std::fs::create_dir(&b).unwrap();
         let mut prefs = theme_store::load_preferences(&home);
-        let mut shell = BotShellState::open(home, b.clone(), true, &mut prefs).unwrap();
+        let mut shell =
+            BotShellState::open(home, b.clone(), super::InteractiveMode::Bots, &mut prefs)
+                .await
+                .unwrap();
         let (a, _) = shell.host.bind_workspace(&a, Some("Background")).unwrap();
         let (b, _) = shell.host.bind_workspace(&b, Some("Selected")).unwrap();
         shell.active_workspace_id = Some(b.workspace_id.clone());
@@ -3638,8 +3955,14 @@ mod tests {
         let workspace = directory.path().join("project");
         std::fs::create_dir(&workspace).unwrap();
         let mut prefs = theme_store::load_preferences(&home);
-        let mut shell =
-            BotShellState::open(home.clone(), workspace.clone(), true, &mut prefs).unwrap();
+        let mut shell = BotShellState::open(
+            home.clone(),
+            workspace.clone(),
+            super::InteractiveMode::Bots,
+            &mut prefs,
+        )
+        .await
+        .unwrap();
         let (entry, _) = shell
             .host
             .bind_workspace(&workspace, Some("Handoff"))

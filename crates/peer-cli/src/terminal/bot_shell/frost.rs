@@ -16,14 +16,45 @@ impl BotShellState<'_> {
         let Some(row) = self.bots.get(index).cloned() else {
             return;
         };
-        if self.active_workspace_id.as_deref() == Some(&row.workspace_id)
+        self.open_bot_by_id(&row.workspace_id);
+        self.selected_bot = index;
+    }
+
+    pub(super) fn open_bot_by_id(&mut self, id: &str) {
+        let Some(profile) = self
+            .host
+            .profiles()
+            .read(id)
+            .filter(peer_project_agent::BotProfile::is_active)
+        else {
+            self.notice = Some(
+                if self.prefs.locale.is_zh() {
+                    "此 Bot 已不可用。"
+                } else {
+                    "This bot is no longer available."
+                }
+                .to_owned(),
+            );
+            return;
+        };
+        let Ok(Some(entry)) = self.host.registry().get(id) else {
+            return;
+        };
+        let is_global = profile.is_global();
+        self.open_bot(
+            entry.workspace_id,
+            profile.display_name,
+            is_global,
+            PathBuf::from(entry.path),
+        );
+    }
+
+    pub(super) fn open_bot(&mut self, id: String, name: String, is_global: bool, path: PathBuf) {
+        if self.active_workspace_id.as_deref() == Some(&id)
             && self.screen == BotScreen::Conversation
         {
             return;
         }
-        let Ok(Some(entry)) = self.host.registry().get(&row.workspace_id) else {
-            return;
-        };
         if let Some(old) = self.active_workspace_id.clone() {
             self.bot_drafts.insert(
                 old.clone(),
@@ -35,21 +66,24 @@ impl BotShellState<'_> {
             self.release_idle_workspace(&old);
         }
         self.takeover_pending_since = None;
-        self.approval = None;
+
         self.card_focus = false;
         self.notice = None;
-        self.active_workspace_id = Some(row.workspace_id.clone());
-        self.active_bot_name = Some(row.display_name);
-        self.workspace = PathBuf::from(entry.path);
-        self.selected_bot = index;
+        self.active_workspace_id = Some(id.clone());
+        self.active_bot_name = Some(name);
+        self.active_is_global = is_global;
+        self.workspace = path;
         self.screen = BotScreen::Conversation;
         self.coordination.leave();
         self.matter_panel.reset_scope();
-        self.matter_panel.set_branch(&self.workspace);
+        if !is_global {
+            self.matter_panel.set_branch(&self.workspace);
+        }
         self.interaction_limit = 40;
         self.messages.clear();
+        self.project_open_actions.clear();
         self.wrap_cache.clear();
-        if let Some((draft, anchor)) = self.bot_drafts.remove(&row.workspace_id) {
+        if let Some((draft, anchor)) = self.bot_drafts.remove(&id) {
             self.composer = draft;
             self.anchor = anchor;
         }
@@ -85,7 +119,7 @@ impl BotShellState<'_> {
         outcome
     }
 
-    pub(super) fn handle_frost_key(&mut self, key: KeyEvent) -> (bool, Option<ShellOutcome>) {
+    pub(super) async fn handle_frost_key(&mut self, key: KeyEvent) -> (bool, Option<ShellOutcome>) {
         if matches!(self.screen, BotScreen::BindWorkspace { .. }) || self.card_focus {
             return (false, None);
         }
@@ -93,10 +127,25 @@ impl BotShellState<'_> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if (ctrl && key.code == KeyCode::Char('b')) || key.code == KeyCode::F(2) {
             if !self.matter_panel.is_picking() {
+                if workspace.is_some()
+                    && self
+                        .global_preferences
+                        .as_ref()
+                        .is_some_and(|pref| pref.visible)
+                    && !self.bots.iter().any(|row| row.is_global)
+                    && let Err(error) = super::global::ensure(&self.host).await
+                {
+                    self.notice = Some(error.to_string());
+                }
                 self.refresh_bots();
             }
+            let cols = if self.screen == BotScreen::BotList {
+                self.terminal_cols.min(143)
+            } else {
+                self.terminal_cols
+            };
             self.matter_panel
-                .toggle_bots(self.terminal_cols, &self.bots, workspace.as_deref());
+                .toggle_bots(cols, &self.bots, workspace.as_deref());
             return (true, None);
         }
         if (ctrl && key.code == KeyCode::Char('p'))
@@ -109,7 +158,7 @@ impl BotShellState<'_> {
                     .draft()
                     .is_empty())
         {
-            self.matter_panel.command_picker();
+            self.matter_panel.command_picker(&self.project_open_actions);
             return (true, None);
         }
         if ctrl && key.code == KeyCode::Char('t') && workspace.is_some() {
@@ -219,6 +268,15 @@ impl BotShellState<'_> {
                 }
             }
             FrostEvent::SwitchBot(index) => self.switch_bot(index),
+            FrostEvent::ToggleGlobalPreference(index) => self.toggle_global_preference(index).await,
+            FrostEvent::OpenProjectBot(id) => self.open_bot_by_id(&id),
+            FrostEvent::Command("/global-settings") => self.matter_panel.global_settings(),
+            FrostEvent::Command("/bind") => {
+                self.screen = BotScreen::BindWorkspace {
+                    workspace_path: self.launch_workspace.to_string_lossy().into_owned(),
+                    confirm_yes: true,
+                };
+            }
             FrostEvent::Command("/export") if !self.matter_panel.is_chat() => {
                 self.export_matter(workspace)
             }
