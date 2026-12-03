@@ -1,4 +1,8 @@
 //! Pure Matter projection and Frost terminal chrome for the native Bot shell.
+mod project_review;
+pub use project_review::{
+    ProjectCreationAvatar, ProjectCreationReview, project_review_fits, render_project_review,
+};
 mod render;
 mod theme;
 
@@ -179,10 +183,22 @@ pub enum FrostOverlay<'a> {
     },
     Commands {
         selected: usize,
+        project_open_actions: &'a [(String, String)],
+    },
+    GlobalSettings {
+        selected: usize,
+        preferences: Option<(bool, bool)>,
+        notice: Option<&'a str>,
     },
 }
 
-pub const FROST_COMMANDS: [(&str, &str, &str); 9] = [
+pub const FROST_COMMANDS: [(&str, &str, &str); 11] = [
+    ("/global-settings", "全局 Bot 设置", "Global bot settings"),
+    (
+        "/bind",
+        "绑定当前目录为项目 Bot",
+        "Bind current folder as a project bot",
+    ),
     ("/model", "模型与推理强度", "Model and reasoning effort"),
     (
         "/theme",

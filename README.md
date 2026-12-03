@@ -5,6 +5,8 @@
 <p align="center"><strong>An AI colleague for each project.</strong></p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://ly-ccx.github.io/Peer-Agent/">Website</a> · <a href="https://ly-ccx.github.io/Peer-Agent/docs.html">User guide</a> · <a href="https://github.com/ly-ccx/Peer-Agent/releases">Downloads</a></p>
 
+Connect a model and start chatting with **Peer**, the built-in global Bot. It can summarize activity across your projects and, with your approval for each request, bind a folder or create a managed Project Bot. Rename Peer, customize its avatar, or choose whether it appears and stays pinned in the Bot list.
+
 Bind a repository or working folder to a **Project Bot**. It keeps the project’s rules, structure, decisions and history close at hand. Give each Bot a distinctive 19° peek-in cat avatar so you can recognize it as you switch projects.
 
 Tell the Bot what you want to achieve and where it should stop for your input. In the main conversation or a Matter thread, the Bot can read and write files, run commands, search the web and use connected Skills and MCP tools within your permissions. It can act directly or delegate to a background worker. Direct approvals and tool steps stay in the conversation. Open the **Work Panel** to follow Matters and delegated tasks. When a Matter is verified and delivered, its card takes you back to the work.
@@ -42,8 +44,8 @@ The Markdown-first format stores a readable `MEMORY.md` and `topics/<slug>.md` u
 ### Desktop
 
 1. Choose a platform build from [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases). Back up your complete Peer data directory before upgrading.
-2. Add a cloud API or local model endpoint under **Settings → Providers**.
-3. Bind a folder or create a managed project Bot. Start with a concrete request such as “Find why startup is slow. Fix the cause if you can preserve the public API, and show me the regression check.”
+2. Open **Peer** and connect a model to start chatting.
+3. When you want a dedicated Project Bot, bind a folder or create a managed project. Start with a concrete request such as “Find why startup is slow. Fix the cause if you can preserve the public API, and show me the regression check.”
 4. To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the **Work Panel** to follow it.
 
 In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux to open the new Project Bot panel.
@@ -60,7 +62,7 @@ peer --version
 peer
 ```
 
-Run `peer` from your project to open its Bot or bind the folder. **Peer Frost v2 Terminal Edition** shares the local project state with Desktop.
+Run `peer` to open the Bot bound to your current folder. From an unbound folder, Peer opens the global Bot or shows the Bot list if you’ve hidden it. Use `peer --global` to open Peer from any folder, including when it’s hidden. Press `F3` to connect a model. **Peer Frost v2 Terminal Edition** shares local project state with Desktop.
 
 | Key | Action |
 | --- | --- |
@@ -69,7 +71,9 @@ Run `peer` from your project to open its Bot or bind the folder. **Peer Frost v2
 | `Enter` | Open the selected Matter or Run. Run breadcrumbs show the way back. |
 | `1` / `2` | Choose a numbered decision option while viewing the Matter outside the composer. Follow the numbers shown. |
 | `Tab` | In Matter details, switch focus to or from its comment composer. |
-| `Ctrl+B` / `Ctrl+T` | Switch Bots / request execution takeover from the current host. |
+| `Ctrl+B` or `F2` | Switch Bots. The global Bot carries a `[Global]` label. |
+| `Ctrl+P` | Change global Bot visibility or pinning. After a Project Bot is created, choose **Open** to switch to it. |
+| `Ctrl+T` | Request execution takeover from the current host. |
 
 Use `/theme` for Obsidian or Paper. The layout adapts across compact, medium and wide terminals. Use `peer --classic` for a regular task session. Scripts can read and comment on the same Matters.
 

@@ -1,6 +1,7 @@
 // Match the version in each generated JSON help header without reserializing the fixture.
 export const shellHelpVersions = [
   ['shell-completions.json', 'help'],
+  ['shell-completions.json', 'rootHelp'],
   ['session-shell.json', 'sessions'],
   ['session-shell.json', 'doctor'],
   ['session-shell.json', 'export'],

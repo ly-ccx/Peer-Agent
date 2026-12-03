@@ -165,13 +165,17 @@ describe('shouldRefuseInteractiveTui', () => {
   });
 });
 
-test('bots and classic are explicit interactive entry routes',()=>{
+test('bots, classic and global are explicit interactive entry routes', () => {
   expect(parsePeerArgv(['bots'])).toEqual({kind:'tui',bots:true});
   expect(parsePeerArgv(['--classic'])).toEqual({kind:'tui',classic:true});
   expect(formatPeerHelp('root')).toContain('peer bots');
   expect(formatPeerHelp('root')).toContain('peer --classic');
   expect(formatPeerHelp('root')).toContain('even when a bot is bound');
-  expect(formatPeerHelp('root')).toContain('F2 or type /classic');
+  expect(parsePeerArgv(['--global'])).toEqual({ kind: 'tui', global: true });
+  expect(parsePeerArgv(['--global', '--classic'])).toMatchObject({ kind: 'error', exitCode: 2 });
+  expect(parsePeerArgv(['--global', '--help'])).toEqual({ kind: 'help', topic: 'root' });
+  expect(formatPeerHelp('root')).toContain('Open the global Peer bot, even when hidden');
+  expect(formatPeerHelp('root')).toContain('Ctrl+B or F2 to switch bots, or type /classic');
 });
 
 test('bot exec keeps the bound model and accepts only a bounded input wait', () => {

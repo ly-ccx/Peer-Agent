@@ -1,6 +1,12 @@
-use crate::{BotMessageView, TuiLocale, TuiPalette, commands::clip_bot_line, terminal_text};
+use crate::{
+    BotMessageView, TuiLocale, TuiPalette, commands::clip_bot_line, markdown::wrap_plain_into,
+    terminal_text,
+};
 use peer_protocol::{BotDirectAction as Action, BotDirectStatus as Status};
-use ratatui::{style::Style, text::Line};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -115,7 +121,7 @@ pub(crate) fn direct_process_lines(
         Style::new().fg(palette.text_soft).bg(palette.panel_raised),
     )];
     if open {
-        lines.extend(steps.iter().map(|step| {
+        for step in steps {
             let (mark, color, label) = match step.status {
                 Status::Succeeded => ('✓', palette.success, if zh { "已完成" } else { "Done" }),
                 Status::Failed => ('✕', palette.danger, if zh { "失败" } else { "Failed" }),
@@ -132,8 +138,34 @@ pub(crate) fn direct_process_lines(
             if let Some(summary) = &step.result_summary {
                 detail.push_str(&format!(" · {}", terminal_text(summary)));
             }
-            Line::styled(clip_bot_line(&detail, width), Style::new().fg(color))
-        }));
+            lines.push(Line::styled(
+                clip_bot_line(&detail, width),
+                Style::new().fg(color),
+            ));
+            if let Some((_, evidence)) = message
+                .direct_evidence
+                .iter()
+                .find(|(id, _)| id == &step.tool_call_id)
+            {
+                let reference = format!("{padding}    Evidence {}", terminal_text(evidence));
+                let mut wrapped = Vec::new();
+                wrap_plain_into(
+                    &reference,
+                    width,
+                    Style::new().fg(palette.text_soft),
+                    &mut wrapped,
+                    usize::MAX,
+                );
+                lines.extend(wrapped.into_iter().map(|line| {
+                    Line::from(
+                        line.spans
+                            .into_iter()
+                            .map(|(text, style)| Span::styled(text, style))
+                            .collect::<Vec<_>>(),
+                    )
+                }));
+            }
+        }
     }
     lines
 }

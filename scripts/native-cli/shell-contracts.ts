@@ -10,9 +10,9 @@ for(const shell of ['bash','zsh','fish'] as const){
  assert.equal(stdout.join('\n')+'\n',completionScript(shell));
  scripts[shell]=stdout.join('\n')+'\n';
 }
-const vectors=[['completions','bash'],['completions','zsh'],['completions','fish'],['completions'],['completions','powershell'],['completions','bash','extra'],['completions','--help'],['completions','bash','--help'],['completions','--version']];
-const data={schemaVersion:1,scripts,help:formatPeerHelp('completions'),cases:vectors.map(argv=>({argv,expected:parsePeerArgv(argv)}))};
+const vectors=[['completions','bash'],['completions','zsh'],['completions','fish'],['completions'],['completions','powershell'],['completions','bash','extra'],['completions','--help'],['completions','bash','--help'],['completions','--version'],['--global'],['--global','--classic'],['--classic','--global'],['--global','--help'],['--global','--version']];
+const data={schemaVersion:1,scripts,help:formatPeerHelp('completions'),rootHelp:formatPeerHelp('root'),cases:vectors.map(argv=>({argv,expected:parsePeerArgv(argv)}))};
 const file='packages/protocol/contracts/native-cli/shell-completions.json';
 const output=JSON.stringify(data,null,2)+'\n';
 if(process.argv.includes('--write'))writeFileSync(file,output);else assert.equal(readFileSync(file,'utf8'),output,'regenerate actual TS shell contracts');
-console.log('3 actual TS completion scripts and 9 public parser cases match.');
+console.log(`3 actual TS completion scripts and ${vectors.length} public parser cases match.`);

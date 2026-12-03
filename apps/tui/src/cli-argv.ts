@@ -30,7 +30,7 @@ export type CompletionShell = 'bash' | 'zsh' | 'fish';
 export type PeerCliCommand =
   | { readonly kind: 'version' }
   | { readonly kind: 'help'; readonly topic: 'root' | 'exec' | 'result' | 'update' | 'sessions' | 'models' | 'doctor' | 'completions' | 'export' }
-  | { readonly kind: 'tui'; readonly classic?: boolean; readonly bots?: boolean; readonly resumeConversationId?: string }
+  | { readonly kind: 'tui'; readonly classic?: boolean; readonly global?: boolean; readonly bots?: boolean; readonly resumeConversationId?: string }
   | { readonly kind: 'exec'; readonly options: PeerExecOptions }
   | { readonly kind: 'update'; readonly checkOnly: boolean }
   | { readonly kind: 'sessions'; readonly sessions: PeerSessionsAction }
@@ -364,6 +364,13 @@ export function parsePeerArgv(argv: readonly string[]): PeerCliCommand {
 
   const [head, ...rest] = argv;
   if (head === undefined) return { kind: 'tui' };
+  if (head === '--global') {
+    if (rest.some(isHelpFlag)) return { kind: 'help', topic: 'root' };
+    return rest.length === 0 ? { kind: 'tui', global: true } : usageError('Usage: peer --global');
+  }
+  if (head === '--classic' && rest.includes('--global')) {
+    return rest.some(isHelpFlag) ? { kind: 'help', topic: 'root' } : usageError('Usage: peer --global');
+  }
   if (head === '--classic' && rest.length === 0) return { kind: 'tui', classic: true };
   if (head === 'bots' && rest.length === 0) return { kind: 'tui', bots: true };
   if (isHelpFlag(head) && rest.length === 0) return { kind: 'help', topic: 'root' };
@@ -521,26 +528,33 @@ export function formatPeerHelp(
     version,
     '',
     'Usage:',
-    '  peer                 Open this project bot (or ask to bind it)',
-    '  peer bots            Browse your bots',
-    '  peer --classic       Open ordinary task mode, even when a bot is bound',
-    '  peer --version       Print version',
-    '  peer --help          Show this help',
-    '  peer update          Install the newest release on this channel',
-    '  peer sessions        List, resume, or delete stored sessions',
-    '  peer models          List configured models',
-    '  peer doctor          Check the local install',
-    '  peer completions     Print a shell completion script',
-    '  peer export <id>     Export a stored session as Markdown',
-    '  peer exec [options] [prompt]',
-    '  peer result <interactive-result://…> [--json]',
-    '  peer result-cleanup-receipt < request.json',
-    '',
-    'Use `peer exec --help` for headless flags.',
-    'Use `peer update --help` to check or install a release.',
-    'Use `peer sessions --help`, `peer models --help`, `peer doctor --help`,',
-    '`peer completions --help`, or `peer export --help` for the other shell commands.',
-    'Inside bot mode, press F2 or type /classic to switch to task mode.',
+    "  peer                      Open this project bot or the built-in global Peer bot",
+    "  peer --global             Open the global Peer bot, even when hidden",
+    "  peer bots [--json]        Browse your bots (or list as JSON; `--standalone` skips daemon)",
+    "  peer bots session <show|decide> <id>",
+    "  peer bots matter <list|show|comment>",
+    "  peer bots memory-policy --workspace ID [--set KEY true|false] [--json] [--standalone]",
+    "  peer --classic            Open ordinary task mode, even when a bot is bound",
+    "  peer --version            Print version",
+    "  peer --help               Show this help",
+    "  peer update [--check]     Install or check the newest release on this channel",
+    "  peer sessions             List, resume, or delete stored sessions",
+    "  peer models               List configured models (or auth|logout|status|reconcile <channel>)",
+    "  peer doctor               Check the local install",
+    "  peer completions          Print a shell completion script (<bash|zsh|fish>)",
+    "  peer export <id>          Export a stored session as Markdown",
+    "  peer exec [options] [prompt]",
+    "  peer acp                  Run the ACP agent on stdio",
+    "  peer core --stdio | --daemon | status | stop",
+    "  peer result <interactive-result://…> [--json]",
+    "  peer result-cleanup-receipt < request.json",
+    "  peer recover --session <conversation-id> | --plan <goal-id>",
+    "  peer mcp <auth|refresh> <server-id>",
+    "",
+    "Use `peer exec --help`, `peer update --help`, `peer sessions --help`, `peer doctor --help`,",
+    "`peer completions --help`, or `peer export --help` for subcommand details.",
+    "Inside bot mode, press Ctrl+B or F2 to switch bots, or type /classic for task mode.",
+    "No Bun/Node sidecar is started.",
   ].join('\n');
 }
 

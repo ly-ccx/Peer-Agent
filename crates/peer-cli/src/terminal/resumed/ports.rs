@@ -115,6 +115,8 @@ pub(in crate::terminal) struct Approval {
     pub scroll: usize,
     pub shown_at: Option<(u16, u16)>,
     pub turn_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub project_review: Option<peer_tui::frost::ProjectCreationReview>,
 }
 impl Approval {
     pub fn expired(&self) -> bool {
@@ -181,6 +183,52 @@ pub(in crate::terminal) fn build_approval_card(
     }
 }
 
+fn project_creation_review(scope: &Value) -> Option<peer_tui::frost::ProjectCreationReview> {
+    use peer_tui::frost::{ProjectCreationAvatar, ProjectCreationReview};
+    if scope["kind"] != "project_bot_creation" || scope["localAccessLevel"] != "ask_before_local" {
+        return None;
+    }
+    let path = scope["path"]
+        .as_str()
+        .filter(|path| std::path::Path::new(path).is_absolute())?;
+    let name = scope["displayName"]
+        .as_str()
+        .filter(|name| !name.is_empty())?;
+    let managed = match scope["mode"].as_str()? {
+        "managed" => true,
+        "bind" => false,
+        _ => return None,
+    };
+    let avatar = &scope["avatar"];
+    let part = |key| avatar[key].as_str().map(str::to_owned);
+    let avatar = match avatar["kind"].as_str()? {
+        "image" => ProjectCreationAvatar::CustomImage,
+        "generated"
+            if avatar["shape"] == "star"
+                && avatar["color"] == "#6474e5"
+                && avatar["variant"] == 0
+                && avatar["head"] == "none"
+                && avatar["neck"] == "moon"
+                && avatar["backdrop"] == true =>
+        {
+            ProjectCreationAvatar::Default
+        }
+        "generated" => ProjectCreationAvatar::Generated {
+            shape: part("shape")?,
+            color: part("color")?,
+            head: part("head").unwrap_or_else(|| "none".to_owned()),
+            neck: part("neck").unwrap_or_else(|| "none".to_owned()),
+        },
+        _ => return None,
+    };
+    Some(ProjectCreationReview {
+        managed,
+        path: path.to_owned(),
+        name: name.to_owned(),
+        avatar,
+    })
+}
+
 pub(in crate::terminal) struct PermissionPort {
     pub requests: mpsc::Sender<Approval>,
     pub display: watch::Sender<Display>,
@@ -200,25 +248,43 @@ impl PermissionInput for PermissionPort {
             else {
                 return Deny;
             };
-            let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"],
-                "executionResourceScopes":prompt["executionResourceScopes"]});
-            let Ok(details) = serde_json::to_string_pretty(&details) else {
-                return Deny;
+            let card = build_approval_card(tool, &prompt);
+            let project_review = if tool == "create_project_bot" {
+                let Some(review) =
+                    project_creation_review(&prompt["scopes"][0]).filter(|_| card.once_only)
+                else {
+                    return Deny;
+                };
+                Some(review)
+            } else {
+                None
             };
-            let text = format!("本地授权请求 · {tool}\n调用 {call}\n{details}");
+            let text = if project_review.is_some() {
+                String::new()
+            } else {
+                let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"],
+                    "executionResourceScopes":prompt["executionResourceScopes"]});
+                let Ok(details) = serde_json::to_string_pretty(&details) else {
+                    return Deny;
+                };
+                format!("本地授权请求 · {tool}\n调用 {call}\n{details}")
+            };
             if text.len() > MAX_APPROVAL || peer_tui::terminal_text(&text) != text {
                 self.display.send_modify(|display| {
                     display.notice = Some("授权详情无法完整安全显示，本次调用已拒绝。");
                 });
                 return Deny;
             }
-            let card = build_approval_card(tool, &prompt);
             let (reply, receive) = oneshot::channel();
             if self
                 .requests
                 .try_send(Approval {
                     text,
                     card,
+                    project_review,
+                    workspace_id: prompt["approval"]["workspaceId"]
+                        .as_str()
+                        .map(str::to_owned),
                     selected: 0,
                     reply,
                     scroll: 0,
