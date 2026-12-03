@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createPeerCoreClient } from './peer-core-client.mjs';
 import { setupRemoteAccess } from './runtime-gateway/setup-remote-access.mjs';
 import { createAutomationRunner } from './automation-runner.mjs';
+import { createAutomationRuntimeOwner } from './automation-runtime-owner.mjs';
 import { createAutomationStore } from './automation-store.mjs';
 import { createConversationStore } from './conversation-store.mjs';
 import {
@@ -3622,6 +3623,94 @@ test('E2E: remote-device-connector (setupRemoteAccess + createRemoteProjectAcces
     remote?.stop();
     await client.dispose();
     await mockServer.close();
+    cleanup();
+  }
+});
+
+test('E2E: upgraded Automation owner attests a real Daemon and observes one migrated execution', async () => {
+  const { dataHome, workspace, cleanup } = makeTempDirs();
+  const { execFileSync } = await import('node:child_process');
+  const git = (...args) => execFileSync('git', args, { cwd: workspace, stdio: 'ignore' });
+  git('init');
+  git('-c', 'user.name=Phase 1B fixture', '-c', 'user.email=phase1b@example.invalid', 'commit', '--allow-empty', '-m', 'Temporary automation baseline');
+  const requests = [];
+  const endpoint = await startMockSseServer(({ body, res }) => {
+    requests.push(body);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(sseText('', 'Migrated Routine completed.'));
+  });
+  let client;
+  const logger = { info() {}, warn() {}, error() {} };
+  const bridge = createClassicCoreBridge({ getClient: () => client, logger });
+  client = createPeerCoreClient({
+    binaryPath: resolveTestBinary(),
+    dataHome,
+    transport: 'daemon',
+    shutdownDaemonOnDispose: true,
+    env: {
+      PEER_MODEL_API_KEY: 'test-key-routine-cutover',
+      PEER_MODEL_ID: 'e2e-mock-routine-cutover',
+      PEER_MODEL_BASE_URL: endpoint.baseUrl,
+    },
+    clientInfo: { name: 'peer-desktop-routine-e2e', version: '0.1.0-test' },
+    onNotification: bridge.handleNotification,
+    hostHandlers: bridge.createHostHandlers(),
+    onUnexpectedExit: bridge.handleUnexpectedExit,
+    logger,
+  });
+  const directory = path.join(dataHome, 'automations');
+  const legacyStore = createAutomationStore({ storeDir: directory });
+  const now = new Date().toISOString();
+  const onceAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  const legacy = legacyStore.createDefinition({
+    name: 'Migrated Routine',
+    prompt: 'MIGRATED-ONCE-THROUGH-DESKTOP',
+    workspacePath: workspace,
+    schedule: { kind: 'once', timezone: 'UTC', onceAt },
+    grant: { preset: 'observe', workspacePath: workspace, allowedCapabilityIds: ['local.file.read'],
+      askCapabilityIds: [], blockedCapabilityIds: [], confirmedAt: now, version: 1 },
+    notifications: { needsAttention: 'badge_only', failed: false, succeeded: false },
+    budget: { timeoutMs: 60_000 },
+    missedRunPolicy: 'run_latest',
+    overlapPolicy: 'skip',
+    status: 'active',
+  }, { automationId: 'phase1b-migrated-once', now });
+  const owner = createAutomationRuntimeOwner({
+    request: (method, params) => method === 'routine.cutover_legacy'
+      ? bridge.attestAutomationCutover(params)
+      : bridge.persistentWorkspaceRequest(method, params),
+    legacyStore,
+  });
+  try {
+    await client.start();
+    const created = await bridge.projectBotCreate({ workspacePath: workspace, name: 'Migration Bot', startFamiliarize: false });
+    assert.equal(created.ok, true, JSON.stringify(created));
+    const [unattested] = await owner.applicationService.list();
+    assert.equal(unattested.definition.diagnostic, 'LEGACY_WRITER_CUTOVER_REQUIRED');
+    assert.equal(requests.length, 0);
+
+    const cutover = await owner.start({ ownsPackagedInstance: true });
+    assert.equal(cutover.state, 'complete');
+    assert.equal(JSON.parse(readFileSync(path.join(directory, 'definitions.json'), 'utf8')).minimumWriterVersion, 2);
+    assert.equal(legacyStore.getRuntimeState().globallyPaused, true);
+    assert.deepEqual(legacyStore.listDefinitions(), []);
+    const deadline = Date.now() + 15_000;
+    let runs;
+    do {
+      runs = await owner.applicationService.listRuns({ automationId: legacy.automationId });
+      if (runs[0]?.status === 'succeeded') break;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    } while (Date.now() < deadline);
+    assert.equal(runs.length, 1, JSON.stringify(runs));
+    assert.equal(runs[0].status, 'succeeded', JSON.stringify(runs));
+    assert.equal(runs[0].receipt.summary, 'Migrated Routine completed.');
+    assert.deepEqual(await owner.start({ ownsPackagedInstance: true }), cutover);
+    assert.equal(requests.length, 1);
+    assert.match(JSON.stringify(requests[0]), /MIGRATED-ONCE-THROUGH-DESKTOP/);
+  } finally {
+    owner.dispose();
+    await client.dispose();
+    await endpoint.close();
     cleanup();
   }
 });
