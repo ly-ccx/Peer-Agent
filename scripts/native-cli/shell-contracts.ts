@@ -58,7 +58,7 @@ try {
   add('matter', matter);
   add('bots matter', matter);
   const workspaceActions = new Map<string, string[]>();
-  for (const family of ['group', 'page', 'routine', 'vault', 'skills', 'skill']) {
+  for (const family of ['browser', 'group', 'page', 'routine', 'vault', 'skills', 'skill']) {
     assert.ok(commands.has(family));
     const actions = help(family)
       .match(/<([^>]+)>/)![1]

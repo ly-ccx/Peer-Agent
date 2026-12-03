@@ -74,9 +74,6 @@ importers:
       highlight.js:
         specifier: ^11.11.1
         version: 11.11.1
-      playwright-core:
-        specifier: ^1.55.0
-        version: 1.62.1
       react:
         specifier: ^19.2.0
         version: 19.2.7
@@ -120,6 +117,9 @@ importers:
       fast-check:
         specifier: 4.3.0
         version: 4.3.0
+      playwright-core:
+        specifier: ^1.55.0
+        version: 1.62.1
       tailwindcss:
         specifier: ^4.3.0
         version: 4.3.0

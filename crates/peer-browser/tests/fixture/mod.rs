@@ -37,13 +37,24 @@ impl Fixture {
                 let received = received.clone();
                 let redirect = redirect.clone();
                 connections.spawn(async move {
+                // A TCP read can end before Cookie or the end of the HTTP head.
                 let mut buffer = [0; 8192];
-                let Ok(Ok(n)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    stream.read(&mut buffer),
-                )
-                .await
-                else {
+                let head = async {
+                    let mut used = 0;
+                    while used < buffer.len() {
+                        let count = stream.read(&mut buffer[used..]).await.ok()?;
+                        if count == 0 {
+                            return None;
+                        }
+                        let start = used.saturating_sub(3);
+                        used += count;
+                        if let Some(end) = buffer[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                            return Some(start + end + 4);
+                        }
+                    }
+                    None
+                };
+                let Ok(Some(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), head).await else {
                     return;
                 };
                 let text = String::from_utf8_lossy(&buffer[..n]);
@@ -54,6 +65,9 @@ impl Fixture {
                     .filter_map(|line| line.split_once(':'))
                     .find(|(key, _)| key.eq_ignore_ascii_case("Cookie"))
                     .map(|(_, v)| v.trim());
+                if path == "/slow-navigation" {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                }
                 if path == "/partial-transfer" {
                     let header = b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=fixture.txt\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
                     if stream.write_all(header).await.is_ok() && stream.write_all(&[b'X'; 1024]).await.is_ok() {

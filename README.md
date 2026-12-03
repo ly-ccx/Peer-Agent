@@ -29,6 +29,31 @@ Send a message to the main Bot from the dossier. Choose a numbered decision or e
 
 Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and Git lineage before integrating the changes.
 
+### Choose a browser for a Project Bot
+
+Browser Use 2.0 uses one Rust engine. Choose the embedded workbench (`embedded_workbench`) to watch the page, take over, or use Design Mode to point at an element. Terminal and background work normally use a fresh `managed_isolated` profile. If a target becomes unavailable, choose how to continue. Peer keeps the original target identity throughout the request.
+
+Open **Browser sessions and profiles** in the browser workbench or Vault. To retain a sign-in, create a named profile and explicitly select it for the current conversation. Its creating workspace and Bot own it permanently. One session can use it at a time. After closing that session, the same Bot can reopen it. Deleting it removes its sign-in data and retires its scoped grants.
+
+To use a tab in a running Chrome 144+ instance, open `chrome://inspect/#remote-debugging` in that instance and enable remote debugging. In Peer, enter that instance’s `DevToolsActivePort` path, review Chrome’s connection prompt, choose the tab and set its lifetime (1–900 seconds). Give the displayed selection ID to the Bot in the same conversation. Review the origin, tab, Bot and lifetime on Peer’s separate one-time approval. Revoke the selection in the workbench, Vault or CLI. Expiry and disconnection release the connection while Chrome and its tabs stay open. Group members, Routines and delegated workers need their own eligible target.
+
+From the bound project directory:
+
+```sh
+peer browser status --json
+peer browser profiles --json
+peer browser create-profile --name Research --json
+peer browser select-profile <profile-id> --json
+peer browser discover --endpoint-file <absolute-path-to-DevToolsActivePort> --json
+peer browser attach <instance-id> --target-id <tab-id> --ttl-seconds 300 --json
+peer browser sessions --json
+peer browser revoke <selection-id> --json
+```
+
+In the Bot TUI, use `/browser` to see the daemon’s live selections. Submit `/browser run <selection-id> <request>` to run one turn on the daemon holding that tab. A lost connection or expired selection requires a fresh selection. After handing off a locally hosted workspace, use `/takeover` to resume ordinary turns in this terminal. On a terminal narrower than 30 columns or shorter than 10 lines, enlarge it to approve. You can still deny or cancel.
+
+Use `peer browser detach <selection-id>` to disconnect. Dialog decisions and file transfers show their scope for review. For an upload from an unbound Classic session, Peer returns `CLASSIC_UPLOAD_UNAVAILABLE`. Open the Project Bot conversation to review the file selection and transfer.
+
 ## See what your Bot remembers
 
 Open **Memory** in the Bot profile to review global and project memory, automatic curation and cross-project preference learning. Peer uses a rebuildable local SQLite FTS5 index for existing memory search. It recalls relevant details as needed and keeps the stable prompt prefix reusable for providers that support caching. Delegated work can receive a read-only snapshot. Changes to memory policy apply before model requests are sent.

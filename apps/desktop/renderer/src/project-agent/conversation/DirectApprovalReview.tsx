@@ -26,7 +26,19 @@ export function browserApprovalReview(raw: string | undefined, capability: strin
     const review = JSON.parse(raw);
     const related = !!review.approvalScope?.browserOrigin;
     const origin = typeof review.arguments?.origin === 'string' ? new URL(review.arguments.origin) : null;
+    const selection = review.approvalScope?.arguments?.userSelection;
     return {
+      selection: selection && typeof selection.targetKind === 'string' ? {
+        kind: selection.targetKind as string,
+        external: selection.profileCategory === 'external',
+        target: String(selection.targetId ?? selection.profile?.name ?? ''),
+        origin: String(selection.origin ?? ''),
+        bot: String(selection.ownerBotId ?? ''),
+        conversation: String(selection.conversationId ?? ''),
+        ttl: Number(selection.ttlSeconds) || 0,
+        generation: Number(selection.connectionGeneration) || 0,
+      } : undefined,
+      action: typeof review.arguments?.action === 'string' ? review.arguments.action as string : '',
       related,
       origin: origin && ['https:', 'http:'].includes(origin.protocol) ? origin.origin : '',
       upload: capability === 'local.browser.transfer' && review.arguments?.action === 'upload' && !related,
@@ -84,6 +96,13 @@ export function DirectApprovalReview({ capability, raw, i18n }: {
       </div>
       {capability ? <code className="bot-direct-capability">{capability}</code> : null}
     </div>
+    {browser?.selection && <div className="ws-approval-scope">
+      <strong>{browser.selection.kind}</strong> · {browser.selection.external ? (zh ? '外部 Chrome 配置' : 'External Chrome profile') : (zh ? '命名持久配置' : 'Named persistent profile')} · {browser.selection.origin} · <code>{browser.selection.target}</code>
+      <p>Bot <code>{browser.selection.bot}</code> · {zh ? '会话' : 'Conversation'} <code>{browser.selection.conversation}</code></p>
+      {browser.selection.ttl > 0 && <p>{zh ? '有效期' : 'Lifetime'} {browser.selection.ttl}s · {zh ? '连接代次' : 'Connection generation'} {browser.selection.generation}</p>}
+    </div>}
+    {browser?.action && ['local.browser.dialog', 'local.browser.transfer'].includes(capability)
+      && <p className="ws-approval-scope">{zh ? '本次操作' : 'Requested action'} <code>{browser.action}</code></p>}
     {browser?.origin && <p className="ws-approval-scope">
       {browser.related ? (zh ? '额外来源' : 'Additional origin') : (zh ? '主来源' : 'Primary origin')}
       {' · '}<code>{browser.origin}</code>

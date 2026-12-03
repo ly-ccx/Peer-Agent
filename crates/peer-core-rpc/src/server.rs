@@ -851,6 +851,7 @@ impl CoreEngine {
             started_at: self.started_at,
             engine: Arc::clone(self),
             client_id,
+            browser_discovery_stop: self.shutdown.child_token(),
             peer: RpcPeer::new(
                 Arc::clone(&self.hub),
                 Some(client_id),
@@ -906,6 +907,7 @@ pub struct ServerContext {
     pub started_at: Instant,
     engine: Arc<CoreEngine>,
     client_id: u64,
+    pub(crate) browser_discovery_stop: CancellationToken,
     pub peer: RpcPeer,
     pub access: ConversationAccess,
     pub runtime: Arc<NativeConversationRuntime>,
@@ -958,7 +960,7 @@ impl ServerContext {
     }
 
     fn initialize(&self, params_value: Value) -> Result<Value, RpcError> {
-        let params: InitializeParams = serde_json::from_value(params_value)
+        let mut params: InitializeParams = serde_json::from_value(params_value)
             .map_err(|err| RpcError::invalid_params(format!("Invalid initialize params: {err}")))?;
         params.validate()?;
 
@@ -973,6 +975,12 @@ impl ServerContext {
                 ));
             }
         }
+        // Older Desktop clients can still connect with their other capabilities.
+        // Retired external-browser tools cannot re-enter the runtime projection.
+        params.external_capabilities.retain(|cap| {
+            !cap.capability_id.starts_with("local.web.external.")
+                && !cap.alias.starts_with("browser_external_")
+        });
         let aliases: Vec<String> = params
             .external_capabilities
             .iter()
@@ -1192,6 +1200,25 @@ impl ServerContext {
             } else {
                 json!({"current":current})
             });
+        }
+        if method == "browser.control"
+            || (method == "project.bot.submitInput" && params.get("browserSelection").is_some())
+        {
+            let interactive = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|s| s.client_info.as_ref())
+                .is_some_and(|c| matches!(c.name.as_str(), "peer-desktop" | "peer-cli"));
+            if !interactive {
+                return Err(RpcError::unauthorized("Interactive local host required"));
+            }
+            if method == "browser.control" {
+                return crate::browser_control::handle(self, params).await;
+            }
         }
         if method == "browser.host.register" {
             if params != json!({}) {
@@ -1717,6 +1744,7 @@ where
     if stop_daemon {
         engine.shutdown.cancel();
     }
+    context.browser_discovery_stop.cancel();
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}

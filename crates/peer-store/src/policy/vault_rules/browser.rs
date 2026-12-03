@@ -247,6 +247,7 @@ fn current_binding(
     if binding.expires_at <= chrono::Utc::now().timestamp() || binding.related_origins.len() > 8 {
         return Ok(false);
     }
+    ensure_profile_current(db, &binding.origin.profile_id)?;
     let call = call_key(&binding.conversation_id, &binding.tool_call_id)?;
     let grant = grant_key(&binding.workspace_id, &binding.grant_id)?;
     let scope = super::replay(db, &format!("{grant}/scope"), "browser_dispatch_scope")?;
@@ -321,6 +322,19 @@ fn publish_receipt(
     }
     super::receipt(db, key, fingerprint, document)
 }
+pub(super) fn ensure_profile_current(db: &rusqlite::Connection, profile: &str) -> Result<()> {
+    if profile.starts_with("named-")
+        && super::replay(
+            db,
+            &format!("browser-profile/{profile}/retired"),
+            "browser_profile_retired",
+        )?
+        .is_some()
+    {
+        return Err(RuleError::Scope);
+    }
+    Ok(())
+}
 fn ensure_unrevoked(db: &rusqlite::Connection, grant: &str) -> Result<()> {
     if super::replay(db, &format!("{grant}/revoke"), "browser_revoke")?.is_some() {
         return Err(RuleError::ApprovalUnavailable);
@@ -328,6 +342,34 @@ fn ensure_unrevoked(db: &rusqlite::Connection, grant: &str) -> Result<()> {
     Ok(())
 }
 impl super::PolicyStore {
+    /// Revoke all scopes derived from a named directory before its physical removal.
+    /// A tombstone also closes concurrent or late registration of a new rule/grant.
+    pub fn retire_named_browser_profile(&self, profile: &str, at: &str) -> Result<()> {
+        if profile
+            .strip_prefix("named-")
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            .is_none()
+        {
+            return Err(RuleError::Scope);
+        }
+        self.vault_write(|tx|{
+            publish_receipt(tx,&format!("browser-profile/{profile}/retired"),"browser_profile_retired",&serde_json::json!(true))?;
+            for mut rule in super::rows(tx,None,None,false)? {
+                if matches!(&rule.scope_constraint,peer_protocol::vault::VaultScopeConstraint::BrowserOrigin(origin) if origin.profile_id==profile) {
+                    rule.revoked_at=Some(at.to_owned());rule.revision+=1;
+                    super::store_rule(tx,&rule,Some(("revoke",at)))?;
+                }
+            }
+            let mut statement=tx.prepare("SELECT operation_id FROM vault_rule_operations WHERE fingerprint='browser_dispatch_scope' AND json_extract(receipt,'$.origin.profileId')=?1")?;
+            let scopes=statement.query_map([profile],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for scope in scopes {
+                let key=scope.strip_suffix("/scope").ok_or(RuleError::Scope)?;
+                publish_receipt(tx,&format!("{key}/revoke"),"browser_revoke",&serde_json::json!(true))?;
+            }
+            Ok(())
+        })
+    }
+
     /// Record the identity supplied by the admitted Core call before starting its adapter.
     pub fn register_browser_grant(
         &self,
@@ -362,6 +404,9 @@ impl super::PolicyStore {
             publish_receipt(tx, &format!("{key}/owner"), "browser_owner", &owner)?;
             publish_receipt(tx, &grant_key, "browser_grant", &serde_json::json!(key))?;
             if let Some(scope) = scope {
+                if let Some(origin) = scope.origin {
+                    ensure_profile_current(tx, &origin.profile_id)?;
+                }
                 publish_receipt(
                     tx,
                     &format!("{grant_key}/scope"),
@@ -820,6 +865,44 @@ impl BrowserImageGate {
 #[cfg(test)]
 mod embedded_grant_tests {
     use super::*;
+
+    #[test]
+    fn named_profile_retirement_revokes_existing_and_rejects_late_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("projects/bot");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("profile.json"),
+            r#"{"workspaceId":"bot","agentConversationId":"conv","displayName":"Bot","avatar":{}}"#,
+        )
+        .unwrap();
+        let store = crate::PolicyStore::new(root.path());
+        store
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, "now", None)
+            .unwrap();
+        let id = format!("named-{}", uuid::Uuid::new_v4());
+        let origin = destination("https://example.test", TargetKind::ManagedIsolated, &id).unwrap();
+        let register = |call: &str| {
+            store.register_browser_dispatch(
+                "bot",
+                "conv",
+                call,
+                call,
+                Some(&AdmittedBrowserScope {
+                    capability: "local.browser.observe",
+                    revision: 1,
+                    origin: Some(&origin),
+                    related_origins: &[],
+                }),
+            )
+        };
+        register("first").unwrap();
+        store.check_browser_grant("bot", "first").unwrap();
+        store.retire_named_browser_profile(&id, "now").unwrap();
+        store.retire_named_browser_profile(&id, "now").unwrap();
+        assert!(store.check_browser_grant("bot", "first").is_err());
+        assert!(register("late").is_err());
+    }
 
     #[test]
     fn evidence_requires_exact_admitted_scope_and_stays_with_its_principal() {

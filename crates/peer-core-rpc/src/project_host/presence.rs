@@ -406,20 +406,15 @@ impl ProjectHostRuntime {
                 "blocked" | "awaiting_outcome" | "verification_failed"
             ) || session.phase == "blocked";
         }
-        let approvals = ApprovalStore::new(&self.data_home)
-            .list(Some(&workspace), None)
-            .unwrap_or_default();
-        for row in &approvals {
-            if row["state"] == "open"
-                && row["deadlineAt"]
-                    .as_str()
-                    .and_then(parse_iso_ms)
-                    .is_none_or(|deadline| deadline > now)
-                && let Some(id) = row["approvalId"].as_str()
-            {
-                pending.insert(id.to_owned());
-            }
-        }
+        pending.extend(
+            ApprovalStore::new(&self.data_home)
+                .pending_presence_ids(&workspace, |deadline| {
+                    deadline
+                        .and_then(parse_iso_ms)
+                        .is_none_or(|expiry| expiry > now)
+                })
+                .unwrap_or_default(),
+        );
         let matters = MatterStore::new(&self.data_home)
             .read::<_, MatterStoreError>(&workspace, |read| {
                 read.map(|read| read.presence_facts())

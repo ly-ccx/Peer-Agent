@@ -18,12 +18,12 @@ const RECORD: &str = ".peer-browser-lease-v1";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Identity {
+pub(crate) struct Identity {
     pid: u32,
     started: u64,
 }
 impl Identity {
-    fn read(pid: u32) -> Option<Self> {
+    pub(crate) fn read(pid: u32) -> Option<Self> {
         let id = Pid::from_u32(pid);
         let mut sys = System::new();
         sys.refresh_processes_specifics(
@@ -38,7 +38,7 @@ impl Identity {
             })
             .filter(|p| p.started != 0)
     }
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         Self::read(self.pid).as_ref() == Some(self)
     }
 }

@@ -1,3 +1,5 @@
+import { useResourceWorkspace } from '../ResourceWorkspaceContext';
+import { BrowserControls } from '../../project-agent/workspace/BrowserControls';
 import { browserFeedbackNoticeText } from '../feedback/browserFeedbackNotice';
 import { createCompositionGuard } from '../../chat/state/compositionGuard';
 import { MotionSurface } from '../../app/components/MotionSurface';
@@ -156,6 +158,7 @@ export function BrowserView({
   suspendBlank = false,
   lazyTabs = false,
 }: BrowserViewProps) {
+  const owner = useResourceWorkspace()?.owner;
   const tabsId = useId();
   const [prepared, setPrepared] = useState<{ conversation: string, partition: string } | null>(null);
   useEffect(() => {
@@ -660,6 +663,7 @@ export function BrowserView({
         <summary><PeerIcon name="chevronRight" size={12} />{isZh ? '按网址恢复的网页' : 'Page restored from URL'}</summary>
         <p>{browserRecoveryDescription(isZh)}</p>
       </MotionDetails> : null}
+      {owner && conversationId && owner.conversationId === conversationId && <BrowserControls workspaceId={owner.workspaceId} conversationId={conversationId} zh={isZh} />}
       <div className="browser-statusbar" data-loading={activeRuntime.loading}>
         <span className="browser-status-text">
           {menuNotice

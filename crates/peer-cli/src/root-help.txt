@@ -23,6 +23,7 @@ Usage:
   peer mcp <auth|refresh> <server-id>
 
 Native workspace commands / 原生工作台命令 (device daemon):
+  peer browser             Inspect sessions, select a profile or attach to a tab / 查看会话、选择配置或连接标签页
   peer matter              Read a Matter, send to its Bot, or answer a decision / 查阅任务手册、给主 Bot 发消息或拍板
   peer group               Manage group chats and talk to teammates / 管理群聊并向同事发言
   peer page                Browse Pages and manage versioned documents / 浏览 Pages 与管理文档修订

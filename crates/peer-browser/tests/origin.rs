@@ -43,6 +43,34 @@ impl OriginAdmission for LocalPreview {
     }
 }
 #[tokio::test]
+async fn receipt_fixture_reads_cookie_headers_split_across_tcp_writes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = fixture::Fixture::start("127.0.0.1", None).await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", site.port))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /receipt HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    // The fixture may not acknowledge a partial HTTP header.
+    let mut byte = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), stream.read(&mut byte))
+            .await
+            .is_err()
+    );
+    stream
+        .write_all(b"Cookie: fixture=split-receipt\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.ends_with("<button>Receipt split-receipt</button>"));
+    site.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires an installed Chromium executable"]
 async fn chrome_uses_authenticated_proxy_for_preview_and_rechecks_redirect() {
     let other = fixture::Fixture::start("localhost", None).await.unwrap();

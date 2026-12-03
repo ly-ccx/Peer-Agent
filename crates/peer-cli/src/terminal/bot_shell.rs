@@ -11,6 +11,7 @@
 //!   `/new`, `/save-draft`, `/classic`, `/help`, `/quit`) + `F2` Bot switch + `F3` model setup.
 
 mod approval;
+mod browser;
 mod concierge;
 mod coordination;
 mod foreground;
@@ -211,6 +212,7 @@ struct BotShellState<'a> {
     worker_display_rx: watch::Receiver<Display>,
     queued_ticks: VecDeque<String>,
     takeover_pending_since: Option<Instant>,
+    browser_lease_handoffs: HashSet<String>,
     yielded_until: HashMap<String, Instant>,
     last_activity_revision: u64,
     last_refresh: Instant,
@@ -354,6 +356,7 @@ impl<'a> BotShellState<'a> {
             worker_display_rx,
             queued_ticks: VecDeque::new(),
             takeover_pending_since: None,
+            browser_lease_handoffs: HashSet::new(),
             yielded_until: HashMap::new(),
             last_activity_revision: 0,
             last_refresh: Instant::now(),
@@ -1863,6 +1866,10 @@ impl<'a> BotShellState<'a> {
 
     async fn handle_submit(&mut self, text: &str) -> Option<ShellOutcome> {
         let trimmed = text.trim();
+        if trimmed == "/browser" || trimmed.starts_with("/browser ") {
+            self.browser_command(trimmed).await;
+            return None;
+        }
         if trimmed == "/attach"
             || trimmed
                 .strip_prefix("/attach")
@@ -1885,6 +1892,9 @@ impl<'a> BotShellState<'a> {
                     self.notice = Some("请先打开或绑定一个项目机器人。".to_owned());
                     return None;
                 };
+                if !self.local_browser_handoff_ready(&ws_id) {
+                    return None;
+                }
                 let input_id = uuid::Uuid::new_v4().to_string();
                 match self.host.submit_user_input(&ws_id, &input_id, &body, None) {
                     Ok(_) => {
@@ -2273,6 +2283,9 @@ impl<'a> BotShellState<'a> {
             self.notice = Some("请先打开或绑定一个项目机器人。".to_owned());
             return None;
         };
+        if !self.local_browser_handoff_ready(&ws_id) {
+            return None;
+        }
         let rest = trimmed.strip_prefix("/attach").unwrap_or("").trim();
         if rest.is_empty() {
             self.notice = Some("用法: /attach <图片路径> [附带说明]".to_owned());

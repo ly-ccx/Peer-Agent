@@ -1,0 +1,64 @@
+.ws-browser-controls {
+  color: var(--graphite-base);
+  padding: var(--space-2);
+  min-width: 0;
+}
+.ws-browser-fields {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  grid-auto-rows: max-content;
+  align-content: start;
+  margin: var(--space-3) 0 0;
+  overflow-wrap: anywhere;
+  padding: var(--space-3);
+  border: 1px solid var(--graphite-hairline);
+  border-radius: var(--ui-radius-inset);
+}
+.browser-view .ws-browser-fields {
+  max-height: 58vh;
+  overflow: auto;
+}
+.ws-browser-fields > h4,
+.ws-browser-fields > p {
+  margin: 0;
+}
+.ws-browser-fields input,
+.ws-browser-fields select {
+  max-width: 100%;
+}
+.ws-browser-fields small {
+  display: block;
+}
+
+.ws-browser-form,
+.ws-browser-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ws-browser-form > p {
+  margin: 0;
+}
+.ws-browser-selection {
+  justify-content: space-between;
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--graphite-hairline);
+}
+.ws-browser-selection small {
+  color: var(--graphite-soft);
+}
+.ws-browser-fields > button {
+  justify-self: start;
+}
+.ws-browser-fields > h4 {
+  font-weight: 600;
+}
+.ws-browser-fields > h4:not(:first-child) {
+  margin-block-start: var(--space-2);
+}
+.ws-browser-fields .ws-browser-danger {
+  color: var(--state-danger);
+}

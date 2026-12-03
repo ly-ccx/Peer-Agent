@@ -1,3 +1,4 @@
+import { BrowserControls } from './BrowserControls';
 import type { BotListItem } from '@peer-agent/protocol';
 import { useCallback, useEffect, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -20,6 +21,8 @@ export function WorkspaceVault({
   ruleId?: string;
   bots: readonly BotListItem[];
 }) {
+  const [profileOwner, setProfileOwner] = useState('');
+  const profileBot = bots.find(bot => bot.workspaceId === profileOwner);
   const names = new Map(bots.map((bot) => [bot.workspaceId, bot.profile.displayName]));
   const decisions = {
     allow_always: zh ? '始终允许' : 'Always allow',
@@ -62,6 +65,14 @@ export function WorkspaceVault({
   return (
     <article className="ws-paper">
       <h2>{zh ? '规则与记忆账本' : 'Vault'}</h2>
+      <section>
+        <h3>{zh ? '浏览器' : 'Browser'}</h3>
+        <label>{zh ? '所属 Bot' : 'Profile owner'} <select value={profileOwner} onChange={e => setProfileOwner(e.target.value)}>
+          <option value="">{zh ? '选择 Bot' : 'Choose a Bot'}</option>
+          {bots.map(bot => <option value={bot.workspaceId} key={bot.workspaceId}>{bot.profile.displayName}</option>)}
+        </select></label>
+        {profileBot?.profile.agentConversationId && <BrowserControls key={profileOwner} workspaceId={profileOwner} conversationId={profileBot.profile.agentConversationId} zh={zh} />}
+      </section>
       <section>
         <h3>GLOBAL_RULES.md</h3>
         {global.data && (

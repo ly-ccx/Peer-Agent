@@ -1,5 +1,5 @@
 //! Reverse RPC capability provider for Desktop-only external capabilities
-//! (`local.web.control.*`, `local.browser.external.*`, `local.desktop_preview.*`,
+//! (`local.web.control.*`, `local.desktop_preview.*`,
 //! `local.image.*`, `local.search.aggregate`, `local.automation.propose`).
 //!
 //! All capabilities still flow through `ProviderRegistry::project_for_mode`,

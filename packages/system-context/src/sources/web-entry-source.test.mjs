@@ -6,7 +6,7 @@ import {
   renderWebEntryPrompt,
 } from './web-entry-source.mjs';
 
-test('web entry source always admits the L1 default-entry rule', () => {
+test('web entry source always admits the browser target selection rule', () => {
   const source = createWebEntryPromptSource();
   assert.equal(source.id, 'runtime.web-entry');
   assert.equal(source.layer, 'L5_TOOL_RULES');
@@ -16,17 +16,14 @@ test('web entry source always admits the L1 default-entry rule', () => {
   assert.equal(sections.length, 1);
   assert.equal(sections[0].id, 'runtime.web-entry');
   assert.equal(sections[0].layer, 'L5_TOOL_RULES');
-  assert.match(sections[0].content, /browser_\*/);
-  assert.match(sections[0].content, /browser_external_\*/);
-  assert.match(sections[0].content, /ADR 72/);
-  assert.match(sections[0].content, /Do not open Playwright/);
-  assert.doesNotMatch(sections[0].content, /delete browser_external/);
+  assert.equal(sections[0].content, renderWebEntryPrompt());
 });
 
-test('web entry prompt names in-app tools and keeps L2 explicit', () => {
+test('target routing requires explicit selection and preserves a failed target', () => {
   const content = renderWebEntryPrompt();
-  assert.match(content, /browser_open_panel/);
-  assert.match(content, /browser_click/);
-  assert.match(content, /separate profile|isolated Chromium/i);
-  assert.match(content, /Never attach the in-app webview/);
+  assert.match(content, /Foreground Desktop work uses embedded_workbench on the same visible tab/);
+  assert.match(content, /Background and native tasks use managed_isolated/);
+  assert.match(content, /explicit_attach only after the user selects the instance and tab/);
+  assert.match(content, /Keep the original target on locator failure, denial or disconnection/);
+  assert.doesNotMatch(content, /browser_external_|Playwright/);
 });

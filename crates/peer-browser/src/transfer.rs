@@ -222,6 +222,12 @@ impl Download {
     }
 }
 impl ManagedTarget {
+    fn download_params(&self, mut params: Value) -> Value {
+        if !self.supervisor.context_id.is_empty() {
+            params["browserContextId"] = json!(self.supervisor.context_id);
+        }
+        params
+    }
     /// Downloads first complete in a new private directory. A separate approved call
     /// publishes the immutable result. The page's suggested filename is never used as a path.
     pub async fn download(&self, url: &str, c: &CancellationToken) -> Result<Value, BrowserError> {
@@ -244,7 +250,7 @@ impl ManagedTarget {
                 &self.transport,
                 &root,
                 Method::SetDownload,
-                json!({"behavior":"allowAndName","browserContextId":self.supervisor.context_id,"downloadPath":dir.path(),"eventsEnabled":true}),
+                self.download_params(json!({"behavior":"allowAndName","downloadPath":dir.path(),"eventsEnabled":true})),
                 c,
             )
             .await?;
@@ -314,7 +320,7 @@ impl ManagedTarget {
             &self.transport,
             &root,
             Method::SetDownload,
-            json!({"behavior":"deny","browserContextId":self.supervisor.context_id,"eventsEnabled":true}),
+            self.download_params(json!({"behavior":"deny","eventsEnabled":true})),
             &CancellationToken::new(),
         )
         .await;
@@ -325,7 +331,7 @@ impl ManagedTarget {
                 &self.transport,
                 &root,
                 Method::CancelDownload,
-                json!({"guid":id,"browserContextId":self.supervisor.context_id}),
+                self.download_params(json!({"guid":id})),
                 &CancellationToken::new(),
             )
             .await;

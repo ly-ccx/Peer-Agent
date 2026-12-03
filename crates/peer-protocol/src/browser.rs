@@ -112,3 +112,67 @@ pub fn matches_recorded_arguments(
     }
     crate::approval_args_digest(recorded).ok().as_deref() == Some(digest)
 }
+
+/// Local interactive host input. This control is not projected as a model tool.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserControlRequest {
+    pub workspace_id: String,
+    pub conversation_id: String,
+    #[serde(flatten)]
+    pub operation: BrowserControl,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum BrowserControl {
+    Status,
+    Sessions,
+    Profiles,
+    CreateProfile {
+        name: String,
+    },
+    DeleteProfile {
+        profile_id: String,
+    },
+    SelectProfile {
+        profile_id: String,
+    },
+    Discover {
+        endpoint_file: String,
+        #[serde(default)]
+        discovery_id: Option<String>,
+    },
+    Attach {
+        instance_id: String,
+        target_id: String,
+        ttl_seconds: u32,
+    },
+    Detach {
+        selection_id: String,
+    },
+    Revoke {
+        selection_id: String,
+    },
+}
+
+/// Interactive input may select only the daemon connection the user just reviewed.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrowserTurnSelection {
+    pub selection_id: String,
+    pub conversation_id: String,
+    pub connection_generation: u64,
+}
+
+/// Durable input identity for a single, user-selected daemon attachment.
+/// Its presence restricts execution. Only the original socket owner can admit it.
+pub const ATTACH_INPUT_PREFIX: &str = "browser-attach-";
+
+pub fn attach_input_id(selection: &str) -> String {
+    format!("{ATTACH_INPUT_PREFIX}{selection}")
+}

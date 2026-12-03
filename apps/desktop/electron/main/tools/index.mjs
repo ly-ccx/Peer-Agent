@@ -13,7 +13,6 @@ import { DELEGATION_TOOL_DEFINITIONS } from './delegation-tool-definitions.mjs';
 import { MEMORY_TOOL_DEFINITIONS } from './memory-tool-definitions.mjs';
 import { SEARCH_TOOL_DEFINITIONS } from './search-tool-definitions.mjs';
 import { WEB_TOOL_DEFINITIONS } from './web-tool-definitions.mjs';
-import { EXTERNAL_BROWSER_TOOL_DEFINITIONS } from './external-browser-tool-definitions.mjs';
 import { DESKTOP_PREVIEW_TOOL_DEFINITIONS } from './desktop-preview-tool-definitions.mjs';
 import { isDesktopPreviewAvailable } from '../runtime-gateway/desktop-preview-service.mjs';
 import {
@@ -72,7 +71,6 @@ export function createRuntimeToolRegistry({ mcpRegistry, skillStore, turnProfile
       ...INTERACTION_TOOL_DEFINITIONS,
       ...AUTOMATION_TOOL_DEFINITIONS,
       ...WEB_TOOL_DEFINITIONS,
-      ...EXTERNAL_BROWSER_TOOL_DEFINITIONS,
       ...(isDesktopPreviewAvailable() ? DESKTOP_PREVIEW_TOOL_DEFINITIONS : []),
       ...desktopInteractiveToolDefinitions(turnProfile),
       ...createMcpToolDefinitionsFromRegistry(mcpRegistry),

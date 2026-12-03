@@ -134,6 +134,8 @@ impl Secret {
     }
 }
 pub(crate) struct Proxy {
+    kind: TargetKind,
+    selected_origin: Option<String>,
     access: Arc<Access>,
     secret: Option<Arc<Secret>>,
     pub(crate) address: Option<SocketAddr>,
@@ -177,6 +179,8 @@ impl Proxy {
             connections.shutdown().await;
         });
         Ok(Self {
+            kind: TargetKind::ManagedIsolated,
+            selected_origin: None,
             access,
             secret: Some(secret),
             address: Some(address),
@@ -186,6 +190,8 @@ impl Proxy {
     }
     pub(crate) fn embedded(owner: Owner, profile: String) -> Self {
         Self {
+            kind: TargetKind::EmbeddedWorkbench,
+            selected_origin: None,
             access: Arc::new(Access {
                 owner,
                 profile,
@@ -199,11 +205,13 @@ impl Proxy {
         }
     }
     pub(crate) fn kind(&self) -> TargetKind {
-        if self.address.is_some() {
-            TargetKind::ManagedIsolated
-        } else {
-            TargetKind::EmbeddedWorkbench
-        }
+        self.kind
+    }
+    pub(crate) fn external(owner: Owner, profile: String, origin: String) -> Self {
+        let mut policy = Self::embedded(owner, profile);
+        policy.kind = TargetKind::ExplicitAttach;
+        policy.selected_origin = Some(origin);
+        policy
     }
     pub(crate) fn owner(&self) -> &Owner {
         &self.access.owner
@@ -253,6 +261,13 @@ impl Proxy {
             .suspended = false;
     }
     pub(crate) async fn check_request(&self, url: &str, method: &str) -> Result<(), BrowserError> {
+        if let Some(selected) = &self.selected_origin
+            && url::Url::parse(url)
+                .ok()
+                .is_none_or(|u| u.origin().ascii_serialization() != *selected)
+        {
+            return Err(BrowserError::OriginDenied);
+        }
         let scope = destination(url, self.kind(), &self.access.profile)
             .map_err(|_| BrowserError::OriginDenied)?;
         self.access.check(&scope, method).await.map(|_| ())

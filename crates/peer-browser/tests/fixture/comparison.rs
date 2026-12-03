@@ -246,3 +246,119 @@ async fn classic_and_ax_same_document() {
 
 #[path = "actions.rs"]
 mod actions;
+
+#[tokio::test]
+#[ignore = "real Chromium with a user-owned persistent profile"]
+async fn named_profile_reopens_actual_origin_storage_only_for_its_creator() {
+    use crate::named_profile::ProfileCatalog;
+    let home = tempfile::tempdir().unwrap();
+    let catalog = ProfileCatalog::new(home.path());
+    let id = catalog
+        .create("ws", "owner", "Research")
+        .unwrap()
+        .profile_id;
+    let origin = fixture::Fixture::start("127.0.0.1", None).await.unwrap();
+    let temp = home.path().join("project-runtime/browser-profiles");
+    let manager = TargetManager::default();
+    let cancel = CancellationToken::new();
+    for conversation in ["first", "reopened"] {
+        let owner = Owner {
+            bot: "owner".into(),
+            conversation: conversation.into(),
+            target_key: "page".into(),
+        };
+        let target = manager
+            .open_selected(
+                &temp,
+                owner.clone(),
+                TargetKind::ManagedIsolated,
+                Visibility::Headless,
+                Some((&catalog, "ws", &id)),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        target
+            .bind_admission(
+                &owner,
+                Arc::new(FixtureAccess {
+                    owner: owner.clone(),
+                    origins: [
+                        ("127.0.0.1".into(), origin.port),
+                        ("localhost".into(), origin.port),
+                    ],
+                }),
+            )
+            .unwrap();
+        target
+            .supervisor
+            .navigate(&format!("{}/receipt", origin.origin), &cancel)
+            .await
+            .unwrap();
+        let page = target
+            .supervisor
+            .documents()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.main)
+            .unwrap()
+            .target;
+        if conversation == "first" {
+            assert_eq!(
+                evaluate(
+                    &target,
+                    &page,
+                    "localStorage.setItem('fixture','owner-a'); localStorage.getItem('fixture')",
+                    &cancel
+                )
+                .await,
+                "owner-a"
+            );
+            let competing = Owner {
+                conversation: "competing".into(),
+                ..owner.clone()
+            };
+            assert!(matches!(
+                manager
+                    .open_selected(
+                        &temp,
+                        competing,
+                        TargetKind::ManagedIsolated,
+                        Visibility::Headless,
+                        Some((&catalog, "ws", &id)),
+                        &cancel
+                    )
+                    .await,
+                Err(BrowserError::Busy)
+            ));
+        } else {
+            assert_eq!(
+                evaluate(&target, &page, "localStorage.getItem('fixture')", &cancel).await,
+                "owner-a"
+            );
+        }
+        manager.close(&owner).await.unwrap();
+        let foreign = Owner {
+            bot: "other".into(),
+            conversation: "other-turn".into(),
+            target_key: "page".into(),
+        };
+        assert!(matches!(
+            manager
+                .open_selected(
+                    &temp,
+                    foreign,
+                    TargetKind::ManagedIsolated,
+                    Visibility::Headless,
+                    Some((&catalog, "ws", &id)),
+                    &cancel
+                )
+                .await,
+            Err(BrowserError::ProfileUnavailable)
+        ));
+    }
+    catalog.delete("ws", "owner", &id, || Ok(())).unwrap();
+    assert!(catalog.list("ws", "owner").unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(temp).unwrap().count(), 0);
+    origin.close().await;
+}

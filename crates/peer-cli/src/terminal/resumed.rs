@@ -183,7 +183,9 @@ impl Session {
         terminal.draw_frame(|frame| {
             let (status, approval) = if let Some(approval) = &self.approval {
                 let area = frame.area();
-                if area.width >= 28 && area.height >= 12 {
+                if peer_tui::frost::project_review_fits((area.width, area.height))
+                    && area.height >= 12
+                {
                     shown_at = Some((area.width, area.height));
                     (
                         APPROVAL_CONTROLS,

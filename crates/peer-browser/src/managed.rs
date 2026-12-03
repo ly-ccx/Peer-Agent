@@ -1,5 +1,6 @@
 //! Temporary profiles and process trees are owned by the manager, including pending launches.
 use crate::lease::ProfileLease;
+use crate::named_profile::{NamedLease, ProfileCatalog};
 use crate::{
     BrowserError, CancellationToken, TargetKind,
     egress::{OriginAdmission, Proxy},
@@ -126,16 +127,24 @@ impl ManagedTarget {
 }
 
 struct ProcessReaper {
+    named: Option<NamedLease>,
     child: Option<Box<dyn ChildWrapper>>,
     profile: Option<ProfileLease>,
 }
 impl ProcessReaper {
     async fn reap(&mut self) -> Result<()> {
         if let Some(child) = self.child.as_mut() {
+            let graceful_wait = if self.named.is_some() { 4000 } else { 400 };
             #[cfg(unix)]
-            drop(child.stdin().take());
+            if let Some(mut guardian) = child.stdin().take()
+                && self.named.is_some()
+            {
+                // Browser.close lets Chromium finish writing the persistent profile.
+                // A Core crash still closes stdin without this explicit flush request.
+                let _ = guardian.write_all(b"flush\n").await;
+            }
             let wait = |time| tokio::time::sleep(Duration::from_millis(time));
-            let clean = tokio::select! { status=child.wait()=>status.is_ok(), _=wait(400)=>false };
+            let clean = tokio::select! { status=child.wait()=>status.is_ok(), _=wait(graceful_wait)=>false };
             if !clean {
                 #[cfg(unix)]
                 {
@@ -156,6 +165,7 @@ impl ProcessReaper {
             }
         }
         self.child.take();
+        self.named.take();
         if let Some(profile) = self.profile.take() {
             profile
                 .close()
@@ -169,10 +179,12 @@ impl Drop for ProcessReaper {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
             let profile = self.profile.take();
+            let named = self.named.take();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let _ = child.wait().await;
                     drop(profile);
+                    drop(named);
                 });
             } else if let Some(profile) = profile {
                 // Recovery must prove the tree has exited before removing the lease.
@@ -183,6 +195,7 @@ impl Drop for ProcessReaper {
 }
 
 struct Slot {
+    named_id: Option<String>,
     kind: TargetKind,
     visibility: Visibility,
     cancel: CancellationToken,
@@ -250,6 +263,23 @@ impl TargetManager {
         visibility: Visibility,
         cancel: &CancellationToken,
     ) -> Result<Arc<ManagedTarget>> {
+        self.open_selected(root, owner, kind, visibility, None, cancel)
+            .await
+    }
+
+    /// A named profile must be selected by the local user for this exact owner.
+    pub async fn open_selected(
+        &self,
+        root: &Path,
+        owner: Owner,
+        kind: TargetKind,
+        visibility: Visibility,
+        named: Option<(&ProfileCatalog, &str, &str)>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<ManagedTarget>> {
+        if named.is_some() && kind != TargetKind::ManagedIsolated {
+            return Err(BrowserError::ProfileUnavailable);
+        }
         if kind == TargetKind::ExplicitAttach
             || kind == TargetKind::EmbeddedWorkbench && visibility != Visibility::Headed
         {
@@ -268,6 +298,7 @@ impl TargetManager {
             .entry(owner.clone())
             .or_insert_with(|| {
                 Arc::new(Slot {
+                    named_id: named.map(|(_, _, id)| id.to_owned()),
                     kind,
                     visibility,
                     cancel: CancellationToken::new(),
@@ -276,16 +307,92 @@ impl TargetManager {
                 })
             })
             .clone();
-        let _admission = slot.gate.read().await;
-        if slot.kind != kind || slot.visibility != visibility || slot.cancel.is_cancelled() {
+        let _admission = slot.gate.write().await;
+        if slot.named_id.as_deref() != named.map(|(_, _, id)| id)
+            || slot.kind != kind
+            || slot.visibility != visibility
+            || slot.cancel.is_cancelled()
+        {
             return Err(BrowserError::TargetKindUnavailable);
         }
         let target = tokio::select! {biased;
             _=cancel.cancelled()=>Err(BrowserError::Cancelled),
             _=slot.cancel.cancelled()=>Err(BrowserError::Cancelled),
-            result=slot.launch.get_or_try_init(|| async { if kind == TargetKind::EmbeddedWorkbench {self.attach(root, &owner, &slot.cancel).await} else {self.launch(root, visibility, &owner).await} })=>result.cloned(),
+            result=slot.launch.get_or_try_init(|| async { if kind == TargetKind::EmbeddedWorkbench {self.attach(root, &owner, &slot.cancel).await} else {self.launch(root, visibility, &owner, named).await} })=>result.cloned(),
         };
+        if target.is_err() && slot.launch.get().is_none() {
+            slot.cancel.cancel();
+            self.slots
+                .lock()
+                .expect("managed targets")
+                .retain(|_, stored| !Arc::ptr_eq(stored, &slot));
+        }
         target
+    }
+    pub async fn open_external(
+        &self,
+        owner: Owner,
+        tab: &crate::explicit_attach::SelectedTab,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<ManagedTarget>> {
+        let slot = Arc::new(Slot {
+            kind: TargetKind::ExplicitAttach,
+            visibility: Visibility::Headed,
+            named_id: None,
+            cancel: tab.connection(),
+            launch: OnceCell::new(),
+            gate: Default::default(),
+        });
+        {
+            let mut guard = self.slots.lock().expect("managed targets");
+            guard.retain(|_, value| {
+                value.kind != TargetKind::ExplicitAttach || !value.cancel.is_cancelled()
+            });
+            if guard.contains_key(&owner) {
+                return Err(BrowserError::Busy);
+            }
+            guard.insert(owner.clone(), slot.clone());
+        }
+        let _admission = slot.gate.read().await;
+        let opened = async {
+            tab.verify(cancel).await?;
+            let profile_id = format!("attached-{}", uuid::Uuid::new_v4());
+            let proxy = Arc::new(Proxy::external(
+                owner.clone(),
+                profile_id,
+                tab.origin.clone(),
+            ));
+            let supervisor = CdpSupervisor::start_embedded(
+                tab.transport.clone(),
+                proxy.clone(),
+                tab.target_id.clone(),
+                Duration::ZERO,
+            )
+            .await?;
+            Ok(Arc::new(ManagedTarget {
+                transport: tab.transport.clone(),
+                supervisor,
+                proxy,
+                snapshots: Default::default(),
+                downloads: Default::default(),
+                capture_gate: Default::default(),
+                visibility: Visibility::Headed,
+                process: tokio::sync::Mutex::new(ProcessReaper {
+                    child: None,
+                    profile: None,
+                    named: None,
+                }),
+            }))
+        };
+        let result = tokio::select! {biased;_=cancel.cancelled()=>Err(BrowserError::Cancelled),_=slot.cancel.cancelled()=>Err(BrowserError::Disconnected),result=slot.launch.get_or_try_init(||opened)=>result.cloned()};
+        if result.is_err() {
+            tab.disconnect();
+            self.slots
+                .lock()
+                .expect("managed targets")
+                .retain(|_, stored| !Arc::ptr_eq(stored, &slot));
+        }
+        result
     }
     pub async fn close_all(&self) -> Result<()> {
         let owners: Vec<_> = self
@@ -316,7 +423,7 @@ impl TargetManager {
         if let Some(target) = slot.launch.get() {
             target.proxy.close().await;
             // Closing the owned process is the final fallback even when the protocol has disconnected.
-            let control = if target.kind() == TargetKind::EmbeddedWorkbench {
+            let control = if target.kind() != TargetKind::ManagedIsolated {
                 target.transport.unbind().await
             } else {
                 let _ = target
@@ -342,7 +449,7 @@ impl TargetManager {
     }
 }
 
-fn executable() -> Result<PathBuf> {
+pub(crate) fn executable() -> Result<PathBuf> {
     if let Some(explicit) = std::env::var_os("PEER_BROWSER_EXECUTABLE") {
         let path = PathBuf::from(explicit);
         return path
@@ -431,6 +538,7 @@ impl TargetManager {
             visibility: Visibility::Headed,
             process: tokio::sync::Mutex::new(ProcessReaper {
                 child: None,
+                named: None,
                 profile: Some(staging),
             }),
         }))
@@ -440,6 +548,7 @@ impl TargetManager {
         root: &Path,
         visibility: Visibility,
         owner: &Owner,
+        named: Option<(&ProfileCatalog, &str, &str)>,
     ) -> Result<Arc<ManagedTarget>> {
         #[cfg(target_os = "linux")]
         if visibility == Visibility::Headed
@@ -453,22 +562,41 @@ impl TargetManager {
         crate::lease::recover(root).await?;
         let root = fs::canonicalize(root).map_err(|_| BrowserError::ProfileUnavailable)?;
         let profile = ProfileLease::create(&root)?;
-        let port_file = profile.path().join("DevToolsActivePort");
-        let mut process = ProcessReaper {
-            child: None,
-            profile: Some(profile),
-        };
-        let dir = process.profile.as_ref().expect("new lease").path();
-        let proxy = Arc::new(
-            Proxy::bind(
-                owner.clone(),
-                dir.file_name()
+        let (named_lease, profile_id) = if let Some((catalog, workspace, id)) = named {
+            (
+                Some(catalog.acquire(workspace, &owner.bot, id)?),
+                id.to_owned(),
+            )
+        } else {
+            (
+                None,
+                profile
+                    .path()
+                    .file_name()
                     .and_then(|v| v.to_str())
                     .ok_or(BrowserError::ProfileUnavailable)?
                     .to_owned(),
             )
-            .await?,
-        );
+        };
+        let mut process = ProcessReaper {
+            child: None,
+            profile: Some(profile),
+            named: named_lease,
+        };
+        let dir = process
+            .named
+            .as_ref()
+            .map(NamedLease::directory)
+            .unwrap_or_else(|| process.profile.as_ref().expect("new lease").path());
+        let port_file = dir.join("DevToolsActivePort");
+        if named.is_some() {
+            match fs::remove_file(&port_file) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(BrowserError::ProfileUnavailable),
+            }
+        }
+        let proxy = Arc::new(Proxy::bind(owner.clone(), profile_id).await?);
         // The guardian is the process-group leader. EOF on its private stdin is an
         // OS-owned Core death notification. Chromium never inherits that descriptor.
         // Arguments are passed through as separate OS strings, never as shell source.
@@ -483,8 +611,10 @@ impl TargetManager {
                     r#"IFS= read -r ready || exit 0
 [ "$ready" = start ] || exit 1
 "$@" </dev/null &
+browser=$!
 trap '' TERM
 IFS= read -r closed || :
+if [ "$closed" = flush ]; then wait "$browser"; fi
 kill -TERM "-$$"
 /bin/sleep 0.2
 kill -KILL "-$$"
@@ -554,6 +684,9 @@ kill -KILL "-$$"
             .as_mut()
             .expect("registered lease")
             .started(child.id().ok_or(BrowserError::BrowserUnavailable)?)?;
+        if let Some(lease) = process.named.as_ref() {
+            lease.started(child.id().ok_or(BrowserError::BrowserUnavailable)?)?;
+        }
         #[cfg(unix)]
         child
             .stdin()
@@ -597,7 +730,11 @@ kill -KILL "-$$"
         .await
         .map_err(|_| BrowserError::Timeout)?;
         let transport = Arc::new(connected?);
-        let supervisor = CdpSupervisor::start(transport.clone(), proxy.clone()).await?;
+        let supervisor = if named.is_some() {
+            CdpSupervisor::start_persistent(transport.clone(), proxy.clone()).await?
+        } else {
+            CdpSupervisor::start(transport.clone(), proxy.clone()).await?
+        };
         Ok(Arc::new(ManagedTarget {
             transport,
             proxy,

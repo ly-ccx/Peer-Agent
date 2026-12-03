@@ -1,4 +1,5 @@
 //! Human actions in the persistent workspace, dispatched to the device daemon.
+mod browser;
 mod group;
 mod page;
 mod routine;
@@ -50,6 +51,7 @@ pub struct WorkspaceCommand {
 pub(crate) fn parse(args: &[String]) -> Command {
     let family = args[0].as_str();
     let (actions, rest): (&[Action], _) = match family {
+        "browser" => (browser::ACTIONS, &args[1..]),
         "group" => (group::ACTIONS, &args[1..]),
         "page" => (page::ACTIONS, &args[1..]),
         "routine" => (routine::ACTIONS, &args[1..]),
@@ -184,6 +186,7 @@ impl WorkspaceCommand {
 
     async fn execute(&self, home: &Path, client: &mut DaemonClient, input: &str) -> Reply<Value> {
         match self.family.as_str() {
+            "browser" => self.browser(home, client).await,
             "group" => self.group(client, input).await,
             "page" => self.pages(client, home).await,
             "vault" => self.vault(client).await,

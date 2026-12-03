@@ -41,16 +41,23 @@ function runtimeExportTarget(packageJson) {
   return packageJson.main;
 }
 
+const { assertBrowserRuntime } = require('./check-browser-runtime.cjs');
+
 function mainProcessWorkspaceImports(archivePath) {
   const imports = new Set();
   const importPattern = /(?:from\s*|import\s*\()\s*['"](@peer-agent\/[^/'"]+)/g;
 
   for (const nativeEntry of listPackage(archivePath)) {
     const archiveEntry = nativeEntry.replaceAll('\\', '/');
+    if (/(?:^|\/)node_modules\/playwright(?:-core)?(?:\/|$)/.test(archiveEntry)
+      || archiveEntry.endsWith('/external-browser-adapter.mjs')) {
+      throw new Error(`Retired browser runtime included in ${archivePath}: ${archiveEntry}`);
+    }
     if (!archiveEntry.startsWith('/electron/') || !archiveEntry.endsWith('.mjs')) continue;
     if (archiveEntry.includes('.test.')) continue;
 
     const source = readArchiveFile(archivePath, archiveEntry.slice(1)).toString('utf8');
+    assertBrowserRuntime(source, archiveEntry);
     for (const match of source.matchAll(importPattern)) imports.add(match[1]);
   }
 

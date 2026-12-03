@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Managed browser surfaces. Endpoints and CDP frames stay inside this crate.
+pub mod explicit_attach;
 pub mod host_bridge;
 mod transport;
 pub use peer_protocol::browser::TargetKind;
@@ -34,6 +35,7 @@ pub enum BrowserError {
 pub mod egress;
 mod lease;
 pub mod managed;
+pub mod named_profile;
 
 pub mod supervisor;
 

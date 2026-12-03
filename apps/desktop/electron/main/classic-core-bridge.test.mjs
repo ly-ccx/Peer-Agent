@@ -178,6 +178,7 @@ test('collectDesktopExternalCapabilities excludes search aggregate and includes 
   assert.ok(caps.length > 0);
   const byId = new Map(caps.map((c) => [c.capabilityId, c]));
   assert.equal(byId.has('local.search.aggregate'), false);
+  assert.ok(caps.every(c => !c.alias.startsWith('browser_external_') && !c.capabilityId.startsWith('local.web.external.')));
   for (const cap of caps) {
     assert.ok(
       DESKTOP_EXTERNAL_CAPABILITY_PREFIXES.some((prefix) => cap.capabilityId.startsWith(prefix)),
@@ -242,11 +243,16 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
     if (prompt.includes('external_tool_test')) {
       if (!lastTool) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        res.end(sseToolCall('call-ext', 'browser_open_panel', { url: 'https://example.org' }));
+        const names = body.tools.map(t => t.function.name);
+        assert.ok(names.includes('browser_session') && !names.includes('browser_open_panel'));
+        assert.ok(names.includes('propose_automation_task'));
+        res.end(sseToolCall('call-ext', 'propose_automation_task', {
+          name: 'Fixture digest', prompt: 'Summarize the fixture', schedule: { kind: 'daily', hour: 9 }, confidence: 'high',
+        }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.end(sseText('', 'Browser panel opened via reverse host RPC.'));
+      res.end(sseText('', 'Automation proposed via reverse host RPC.'));
       return;
     }
 
@@ -270,8 +276,8 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
         ok: true,
         result: {
           status: 'success',
-          output: { openedUrl: request.call?.arguments?.url, via: 'mock-desktop-host' },
-          evidence: { artifactRefs: ['artifact://browser-panel-1'] },
+          output: { proposedName: request.call?.arguments?.name, via: 'mock-desktop-host' },
+          evidence: { artifactRefs: ['artifact://fixture-proposal'] },
         },
       };
     },
@@ -404,10 +410,10 @@ test('E2E: Node bridge <-> peer-native core --stdio executes chat streaming, per
       },
     });
     assert.equal(out3.ok, true);
-    assert.equal(out3.text, 'Browser panel opened via reverse host RPC.');
+    assert.equal(out3.text, 'Automation proposed via reverse host RPC.');
     assert.equal(externalExecutions.length, 1);
-    assert.equal(externalExecutions[0].request.call.capabilityId, 'local.web.control.openPanel');
-    assert.equal(externalExecutions[0].request.call.arguments.url, 'https://example.org');
+    assert.equal(externalExecutions[0].request.call.capabilityId, 'local.automation.propose');
+    assert.equal(externalExecutions[0].request.call.arguments.name, 'Fixture digest');
 
     // A safe validation receipt survives the live port and the stored conversation.
     sentEvents.length = 0;
