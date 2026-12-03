@@ -2,14 +2,16 @@ import { useInputPrediction } from '../../chat/hooks/useInputPrediction';
 import { ComposerInputSuggestion } from '../../chat/components/ComposerInputSuggestion';
 import { ResourceFeedbackCards } from './ResourceFeedbackCards';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { QuoteChip } from './QuoteChip';
 import { PeerIcon } from '../../ui/icons';
-import type { InputDraftValue } from '@peer-agent/protocol';
+import type { InputDraftValue, ResourceFeedback } from '@peer-agent/protocol';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { getClipboardFiles } from '../../chat/state/quickChatAttachments';
 import { useComposerAttachments } from './useComposerAttachments';
 import { BotAttachments } from './BotAttachments';
+
+const EMPTY_FEEDBACK: readonly ResourceFeedback[] = [];
 
 export function BotComposer({
   i18n,
@@ -64,11 +66,15 @@ export function BotComposer({
   readonly onOpenTaskRef?: (sessionId: string) => void;
 }) {
   const text = draft.text;
-  const setText = (text: string) => onDraftChange({ text });
+  const setText = useCallback((text: string) => onDraftChange({ text }), [onDraftChange]);
   const composition = useCompositionGuard();
   const [dragging, setDragging] = useState(false);
   const [permissionSaving, setPermissionSaving] = useState(false);
   const uploads = useComposerAttachments(i18n.locale.startsWith('zh'), { attachments: draft.attachments, onChange: attachments => onDraftChange({ attachments }) });
+  const resourceFeedback = draft.resourceFeedback ?? EMPTY_FEEDBACK;
+  const removeFeedback = useCallback((id: string) => {
+    onDraftChange({ resourceFeedback: resourceFeedback.filter(row => row.id !== id) });
+  }, [onDraftChange, resourceFeedback]);
   const fileInput = useRef<HTMLInputElement>(null);
   const trimmed = text.trim();
   const taskRefs = draft.taskRefs ?? [];
@@ -94,7 +100,8 @@ export function BotComposer({
   }, [draftRequest?.id, ready]);
 
   function send() {
-    if (!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.isReading() || modelUpdating || permissionSaving || composition.active()) return;
+    if (!ready || waitingForModel || resourceRecipientChanged || !hasContent || tooLong || uploads.isReading()
+      || modelUpdating || permissionSaving || composition.active() || prediction.isEditingComposition()) return;
     prediction.invalidate();
     onSend();
   }
@@ -124,8 +131,8 @@ export function BotComposer({
         send();
       }}
     >
-      <ResourceFeedbackCards rows={draft.resourceFeedback ?? []} botName={botName} conversationId={resourceRecipientConversationId} isZh={i18n.locale.startsWith('zh')}
-        onRemove={id => onDraftChange({ resourceFeedback: (draft.resourceFeedback ?? []).filter(row => row.id !== id) })} />
+      <ResourceFeedbackCards rows={resourceFeedback} botName={botName} conversationId={resourceRecipientConversationId} isZh={i18n.locale.startsWith('zh')}
+        onRemove={removeFeedback} />
       {taskRefs.length > 0 ? (
         <div className="bot-composer-task-refs" aria-label={i18n.locale.startsWith('zh') ? '已引用的任务' : 'Referenced tasks'}>
           {taskRefs.map((ref) => (
@@ -168,7 +175,7 @@ export function BotComposer({
       <div className="composer-input-field">
         <textarea
           ref={textareaRef}
-          value={text}
+          value={prediction.editorText}
           disabled={!ready}
           rows={1}
           placeholder={prediction.isPresented ? '' : prompt}

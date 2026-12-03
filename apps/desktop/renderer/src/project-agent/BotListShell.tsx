@@ -630,6 +630,14 @@ export function BotListShell({
     setTaskRequest(current => ({ ...request, viewIdentity: switchKey, id: (current?.id ?? 0) + 1 }));
   }, [opened, openBotView, revealPrimary, switchKey]);
 
+  const openedWorkspaceId = opened?.workspaceId;
+  const handleBotDeleted = useCallback(() => {
+    if (!openedWorkspaceId) return;
+    botSwitchViewCache.evict(openedWorkspaceId);
+    setDrawerMemory(current => closeDrawer(current));
+    setNav(current => pruneDeletedWorkspace(current, openedWorkspaceId));
+  }, [openedWorkspaceId]);
+
   const sidebarExpandButton = nav.sidebarCollapsed || resources?.navigationCollapsed ? (
     <button
       type="button"
@@ -1200,11 +1208,7 @@ export function BotListShell({
           onOpenConversation={onOpenConversation}
           onOpenAutomations={onOpenAutomations}
           onOpenCapabilities={onOpenCapabilities}
-          onDeleted={() => {
-            botSwitchViewCache.evict(opened.workspaceId);
-            setDrawerMemory((current) => closeDrawer(current));
-            setNav((current) => pruneDeletedWorkspace(current, opened.workspaceId));
-          }}
+          onDeleted={handleBotDeleted}
         />
       ) : null}
       {attention ? <AttentionSheet workspaceId={attention.workspaceId} i18n={i18n}

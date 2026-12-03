@@ -115,8 +115,10 @@ test('sidebar reflow keeps a visible paragraph at its reading offset, in both di
     heights: rows.map((_, index) => [`m${index}`, 72] as const) });
   assert.equal(mounted.scroller.scrollTop, 1464);
   mounted.resize(600, 104, 70);
+  mounted.flush();
   assert.equal(20 * 104 + 70 - mounted.scroller.scrollTop, 16, 'the same paragraph stays in place after wrapping');
   mounted.resize(800, 72, 40);
+  mounted.flush();
   assert.equal(mounted.scroller.scrollTop, 1464, 'restoring width restores the reading position without following');
   mounted.dispose();
 });
@@ -130,6 +132,7 @@ test('sidebar reflow cannot override a current reading gesture', () => {
   mounted.nativeScroll.forEach(capture => capture());
   const applied = mounted.scroller.scrollTop;
   mounted.resize(600, 104, 70);
+  mounted.flush();
   assert.equal(mounted.scroller.scrollTop, applied, 'pointer/scroll intent wins over automatic compensation');
   mounted.dispose();
 });
@@ -141,6 +144,20 @@ test('mounting and leaving a conversation invoke frame APIs with their browser r
   mounted.dispose();
   assert.equal(mounted.cancelled, 2);
   assert.equal(mounted.frames.size, 0, 'leaving the conversation releases the pending native frame');
+});
+
+test('ResizeObserver coalesces notifications into one geometry pass and cancels it on leave', () => {
+  const mounted = mountConversation();
+  mounted.flush();
+  mounted.flush();
+  const before = mounted.requested;
+  mounted.resize(750, 80, 45);
+  mounted.resize(700, 90, 50);
+  mounted.resize(650, 100, 55);
+  assert.equal(mounted.requested, before + 1);
+  assert.equal(mounted.frames.size, 1);
+  mounted.dispose();
+  assert.equal(mounted.frames.size, 0);
 });
 
 test('a same-frame geometry commit reconciles the final bottom once, then becomes idle', () => {
@@ -214,6 +231,7 @@ test('hiding a following thread via display:none keeps virtual top intact and re
 
   // Switch back to main bot after scrollHeight grew while hidden (both browser-preserved and 0-reset scrollTop).
   mounted.reveal({ scrollTop: initialBottom, scrollHeight: 85 * 72 });
+  mounted.flush();
   assert.equal(mounted.scroller.scrollTop, 85 * 72 - 320, 'returning from hidden jumps to the latest bottom');
   assert.equal(mounted.top, 85 * 72 - 320, 'virtual top stays synchronized with restored scrollTop');
   assert.equal(mounted.following, true);
@@ -222,6 +240,7 @@ test('hiding a following thread via display:none keeps virtual top intact and re
   mounted.hide();
   mounted.view.onScroll();
   mounted.reveal({ scrollTop: 0, scrollHeight: 85 * 72 });
+  mounted.flush();
   assert.equal(mounted.scroller.scrollTop, 85 * 72 - 320, 'zero-box collapse recovers bottom on reveal');
   assert.equal(mounted.top, 85 * 72 - 320);
   assert.equal(mounted.following, true);
@@ -248,6 +267,7 @@ test('hiding while reading history preserves the reading anchor and restores it 
 
   // Browser resets scrollTop to 0 while hidden; reveal must restore the exact reading offset without resuming follow.
   mounted.reveal({ scrollTop: 0, scrollHeight: 85 * 72 });
+  mounted.flush();
   assert.equal(mounted.scroller.scrollTop, 2904);
   assert.equal(mounted.top, 2904);
   assert.equal(mounted.following, false);

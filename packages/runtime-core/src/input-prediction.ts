@@ -44,7 +44,7 @@ export function createInputPredictionController({ port, createId, now = Date.now
   apply: (text: string, input: PredictionInput) => void;
   debounceMs?: { next_turn: number; continuation: number }; validationMs?: number;
 }) {
-  let input: PredictionInput | null = null, dismissed = '', acceptedText: string | null = null;
+  let input: PredictionInput | null = null, dismissed: PredictionInput | null = null, acceptedText: string | null = null;
   let version = 0, generation = 0, requestId: string | null = null, disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
   let view: PredictionView = IDLE_VIEW;
@@ -102,8 +102,11 @@ export function createInputPredictionController({ port, createId, now = Date.now
     if (!sameContext || (next.text !== input?.text && next.text !== acceptedText)) acceptedText = null;
     input = next; version++;
     stopPending();
-    const semanticKey = JSON.stringify([next.workspaceId, next.conversationId, next.contextVersion, next.text, next.quoteMessageId]);
-    if (!eligible(next) || dismissed === semanticKey || acceptedText === next.text) {
+    // An empty editor is still eligible for next-turn suggestions.
+    if (!eligible(next) || acceptedText === next.text || (dismissed
+      && dismissed.workspaceId === next.workspaceId && dismissed.conversationId === next.conversationId
+      && dismissed.contextVersion === next.contextVersion && dismissed.quoteMessageId === next.quoteMessageId
+      && dismissed.text === next.text)) {
       publish(IDLE_VIEW);
       return;
     }
@@ -131,7 +134,7 @@ export function createInputPredictionController({ port, createId, now = Date.now
   }
   return { composerInstanceId, update, accept, invalidate: cancel,
     suppressDraft(text: string) { acceptedText = text; cancel(); },
-    dismiss() { if (input) dismissed = JSON.stringify([input.workspaceId, input.conversationId, input.contextVersion, input.text, input.quoteMessageId]); cancel(); },
+    dismiss() { if (input && eligible(input)) dismissed = input; cancel(); },
     getSnapshot: () => view,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     dispose() { disposed = true; cancel(); listeners.clear(); },

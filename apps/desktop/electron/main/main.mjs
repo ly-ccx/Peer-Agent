@@ -196,6 +196,7 @@ import {
 import { resolveProviderCredential, refreshExpiredOAuthProviders } from './provider-credential-resolver.mjs';
 import {
   bindDesktopAppLifecycle,
+  closeMainWindowForQuit,
   createDesktopCompositionRoot,
 } from './desktop-composition-root.mjs';
 import {
@@ -4203,6 +4204,7 @@ desktopLifecycleBinding = hasSingleInstanceLock ? bindDesktopAppLifecycle({
   app,
   root: desktopCompositionRoot,
   platform: process.platform,
+  prepareQuit: () => closeMainWindowForQuit(getPeerAgentMainWindow()),
   logger: console,
   onActivate: () => {
     // 以主窗口角色为准，避免辅助窗口影响主窗口唤起或重建。

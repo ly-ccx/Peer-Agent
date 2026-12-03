@@ -35,10 +35,12 @@ test('keystrokes publish the draft locally and do not wait for a slow draft writ
   const elapsed = performance.now() - started;
   assert.ok(elapsed < 50, `40 local keystrokes took ${elapsed}ms beside a ${history.length}-message fixture that the editor never received`);
   assert.equal(session.getSnapshot().draft.text, '字'.repeat(40));
-  assert.equal(writes.length, 1);
+  assert.equal(writes.length, 0);
+  const saving = session.flush();
+  assert.deepEqual(writes, ['字'.repeat(40)]);
   block = false;
   resume();
-  await session.flush();
+  await saving;
   assert.equal(writes.at(-1), '字'.repeat(40));
 });
 

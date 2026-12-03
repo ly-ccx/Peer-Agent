@@ -18,8 +18,8 @@ export function useComposerAttachments(isZh: boolean, controlled?: { attachments
   const replace = useCallback((next: readonly ProjectInputAttachment[]) => {
     if (!mounted.current) return;
     current.current = next;
-    changed.current?.(next);
-    if (mounted.current) setAttachments(next);
+    if (changed.current) changed.current(next);
+    else setAttachments(next);
   }, []);
   const add = useCallback((files: readonly File[]) => {
     if (!files.length) return;
@@ -39,9 +39,12 @@ export function useComposerAttachments(isZh: boolean, controlled?: { attachments
       if (mounted.current) setReading(reads.current > 0);
     });
   }, [isZh, replace]);
-  return { attachments: controlled?.attachments ?? attachments, error, reading, add,
+  const remove = useCallback((id: string) => {
+    replace(current.current.filter(item => item.id !== id));
+    setError(null);
+  }, [replace]);
+  return { attachments: controlled?.attachments ?? attachments, error, reading, add, remove,
     isReading: () => reads.current > 0,
-    remove: (id: string) => { replace(current.current.filter(item => item.id !== id)); setError(null); },
     clear: () => { replace([]); setError(null); },
   };
 }

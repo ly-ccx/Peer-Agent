@@ -5,7 +5,7 @@ import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import type { BotGitBranches, BotGitErrorCode, BotGitMutation, BotGitOverview, BotGitRepository } from '@peer-agent/protocol';
-import { refreshBotGit } from '../state/botGitRefresh';
+import { BOT_GIT_REFRESH, refreshBotGit } from '../state/botGitRefresh';
 import { useBotSwitchSlot } from '../state/useBotSwitchView';
 import { gitBranchLabel, gitChangeLabel } from './BotWorkGitSection';
 import '../styles/bot-branch-pill.css';
@@ -14,6 +14,8 @@ type Overview = Extract<BotGitOverview, { ok: true }>;
 type Branches = Extract<BotGitBranches, { ok: true }>;
 type BranchOption = { ref: string; name: string };
 const unavailable = { ok: false, code: 'git_unavailable' } as const;
+// Broad Bot events carry no Git revision. Sample them no more often than the host observation TTL.
+const BACKGROUND_REFRESH_MS = 1_500;
 
 function CommitCounts({ repo, i18n }: { repo: BotGitRepository; i18n: I18nRuntime }) {
   return <span className="bot-branch-counts">
@@ -34,6 +36,7 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
   const [repoKey, setRepoKey] = useState<string>();
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
+  const lastReadAt = useRef(-Infinity);
   const forceRefresh = useRef(false);
   const [readFailed, setReadFailed] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -47,6 +50,7 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
     setVerified(false);
     // Let the selected Bot commit its conversation before starting Git discovery.
     const timer = setTimeout(() => {
+      lastReadAt.current = performance.now();
       const force = forceRefresh.current;
       forceRefresh.current = false;
       const failed = (code?: BotGitErrorCode) => {
@@ -59,23 +63,37 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
           if (!disposed) { setOverview(result); setVerified(true); setReadFailed(false); }
         } else failed(result.code);
       }).catch(() => failed());
-    }, 48);
+    }, refresh ? 0 : 48);
     return () => { disposed = true; clearTimeout(timer); };
   }, [workspaceId, refresh, slot]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const reload = () => setRefresh(value => value + 1);
+    const reload = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      setRefresh(value => value + 1);
+    };
+    const gitChanged = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === workspaceId) reload();
+    };
+    const reloadWhenStale = () => {
+      const remaining = lastReadAt.current + BACKGROUND_REFRESH_MS - performance.now();
+      if (remaining > 0) timer = setTimeout(reloadWhenStale, remaining);
+      else reload();
+    };
     const unsubscribe = clientApi.onProjectAgentChanged(event => {
       if (event?.workspaceIds?.length && !event.workspaceIds.includes(workspaceId)) return;
-      clearTimeout(timer);
-      timer = setTimeout(reload, 120);
+      if (timer !== undefined) return;
+      timer = setTimeout(reloadWhenStale, 120);
     });
     window.addEventListener('focus', reload);
+    window.addEventListener(BOT_GIT_REFRESH, gitChanged);
     return () => {
       clearTimeout(timer);
       unsubscribe();
       window.removeEventListener('focus', reload);
+      window.removeEventListener(BOT_GIT_REFRESH, gitChanged);
     };
   }, [workspaceId]);
 
@@ -111,7 +129,6 @@ export const BotBranchPill = memo(function BotBranchPill({ workspaceId, i18n }: 
     try {
       const result = await action().catch(() => unavailable);
       if (!result.ok && result.code !== 'outcome_unknown') return result;
-      setRefresh(value => value + 1);
       refreshBotGit(workspaceId);
       return result;
     } finally {

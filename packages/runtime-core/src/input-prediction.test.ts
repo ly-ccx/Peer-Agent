@@ -33,6 +33,7 @@ test('a visible candidate remains separate until explicit acceptance, then suppr
 test('IME, selected text, mid-text caret, background and unavailable context never request inference', async t => {
   const f = setup(); t.after(f.controller.dispose);
   for (const patch of [{ composing: true }, { active: false }, { eligible: false }, { contextVersion: '' },
+    { text: '字'.repeat(2049), selectionStart: 2049, selectionEnd: 2049 },
     { text: 'ab', selectionStart: 1, selectionEnd: 1 }, { text: 'ab', selectionStart: 0, selectionEnd: 2 }]) {
     f.controller.update({ ...input, ...patch }); await pause(3);
   }

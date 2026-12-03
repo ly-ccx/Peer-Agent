@@ -44,14 +44,20 @@ function partitionUploadChunks(uploads: readonly import('@peer-agent/protocol').
 }
 
 /** Presentation continuity only; ports own storage and the existing governed input queue. */
-export function createProjectInputRecovery({ workspaceId, surface, port, createId, now = () => new Date().toISOString(), receiptTimeoutMs = 30_000 }: {
+export function createProjectInputRecovery({ workspaceId, surface, port, createId, now = () => new Date().toISOString(), receiptTimeoutMs = 30_000,
+  debounceMs = 300, maxWaitMs = 1_000 }: {
   workspaceId: string; surface: LocalInputSurface; port: ProjectInputRecoveryPort; createId: () => string; now?: () => string; receiptTimeoutMs?: number;
+  debounceMs?: number; maxWaitMs?: number;
 }) {
   const address = { workspaceId, surface };
   let view: InputRecoveryView = { revision: 0, draft: emptyInputDraft(), pending: [], ready: false, error: null, sending: EMPTY_IDS, received: [], rejected: EMPTY_REJECTED, mutating: EMPTY_IDS };
   let changed = 0, saved = 0;
   let earlyEdits: Partial<InputDraftValue> | null = null;
   let writing: Promise<boolean> | null = null, loading: Promise<boolean> | null = null;
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let saveDeadline: number | undefined;
+  // A deadline or explicit flush can become due while the CAS writer is busy.
+  let writeRequested = false;
   const listeners = new Set<() => void>(), storedAttachments = new Map<string, import('@peer-agent/protocol').ProjectInputAttachment>(), active = new Map<string, Promise<ProjectAgentSubmitInputResult>>();
   const draftOrigins = new Map<string, InputDraftValue['quote']>();
   const optionOrigins = new Set<string>();
@@ -152,22 +158,39 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
     })();
     return loading;
   }
+  function clearScheduledSave() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    saveDeadline = undefined;
+  }
+  function scheduleSave() {
+    if (debounceMs <= 0 || maxWaitMs <= 0) { void flush(); return; }
+    if (writeRequested || saved === changed) return;
+    const time = Date.now();
+    saveDeadline ??= time + maxWaitMs;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { void flush(); }, Math.min(debounceMs, Math.max(0, saveDeadline - time)));
+  }
   async function flush(): Promise<boolean> {
-    if (!view.ready) return false;
+    clearScheduledSave();
+    if (!view.ready && (!earlyEdits || !await load())) return false;
+    writeRequested = true;
     while (writing) {
       const ok = await writing;
       if (!ok) return false;
-      if (saved === changed) return true;
     }
-    if (saved === changed) return true;
+    if (!writeRequested || saved === changed) { writeRequested = false; return true; }
     writing = (async () => {
-      while (saved !== changed) {
+      while (writeRequested && saved !== changed) {
+        writeRequested = false;
+        clearScheduledSave();
         const version = changed, state = view;
         const revision = await writeState(state.draft, state.pending);
-        if (revision === null) return false;
+        if (revision === null) { writeRequested = false; return false; }
         saved = version;
         publish({ revision, error: null });
       }
+      writeRequested = false;
       return true;
     })().finally(() => { writing = null; });
     return writing;
@@ -178,9 +201,15 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
       if (!rows || rows.some(row => row.recipient.workspaceId !== workspaceId)) { publish({ error: 'INVALID_RESOURCE_FEEDBACK' }); return; }
       patch = { ...patch, resourceFeedback: rows };
     }
+    const keys = Object.keys(patch) as (keyof InputDraftValue)[];
+    // Before hydration, even an empty value can deliberately override the stored field.
+    if (!keys.length || (view.ready && keys.every(key => Object.is(view.draft[key], patch[key])))) return;
     if (!view.ready) earlyEdits = { ...earlyEdits, ...patch };
     changed++; publish({ draft: { ...view.draft, ...patch } });
-    if (view.ready) void flush();
+    if (view.ready) {
+      if (keys.length === 1 && keys[0] === 'text') scheduleSave();
+      else void flush();
+    }
   }
   function acknowledge(ids: readonly string[]) {
     for (const id of ids) { draftOrigins.delete(id); optionOrigins.delete(id); }
@@ -238,7 +267,7 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
     publish({ mutating: [...mutatingIds] });
     try {
       while (writing || saved !== changed) {
-        const ok = writing ? await writing : await flush();
+        const ok = await flush();
         if (!ok) return { ok: false, code: view.error || 'DRAFT_SAVE_FAILED' };
       }
       if (active.has(inputId)) return { ok: false, code: 'INPUT_SENDING' };
@@ -363,6 +392,9 @@ export function createProjectInputRecovery({ workspaceId, surface, port, createI
     getSnapshot: () => view,
     subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; },
     load, edit, flush, acknowledge, send,
+    // The surface detaches here; cached sessions can still reconcile late receipts.
+    dispose: flush,
+    hasUnsavedChanges: () => saved !== changed || writing !== null,
     discard: (inputId: string) => persistPendingMutation(inputId, 'discard'),
     restoreToDraft: (inputId: string, options?: { readonly replaceDraft?: boolean }) => persistPendingMutation(inputId, 'restore', options),
     observeReceived(ids: readonly string[], answered?: readonly { readonly answerTo: string; readonly text: string }[]) {

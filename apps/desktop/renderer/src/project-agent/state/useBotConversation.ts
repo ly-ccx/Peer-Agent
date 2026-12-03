@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { TranslationKey } from '@peer-agent/i18n';
 import { clientApi } from '../../clientApi';
 import { useInputRecoverySession, useInputRecoveryState } from './useInputRecovery';
@@ -87,6 +87,9 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
   const [messages, setMessages] = useState<readonly BotChatMessage[]>(initialMessages);
   const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(() => readFamiliarizeOffer(warm.timeline?.latest.familiarizeOffer));
   const session = useInputRecoverySession(workspaceId);
+  useLayoutEffect(() => {
+    if (!viewing && session.hasUnsavedChanges()) void session.flush();
+  }, [session, viewing]);
   const recovery = { session, state: useInputRecoveryState(session, conversationInputKeys) };
   const [inputDelivery, setInputDelivery] = useState<BotInputDeliveryRead>(() => warm.delivery ?? {});
   const localPending = useMemo<readonly PendingBotInput[]>(() => [

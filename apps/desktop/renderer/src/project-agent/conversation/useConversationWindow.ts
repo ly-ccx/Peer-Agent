@@ -255,11 +255,24 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       if (wasHidden) revealCallbacks.current(node, changed, restoredByReflow);
     };
     measure();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    let measureFrame: number | null = null;
+    const scheduleMeasure = () => {
+      if (measureFrame !== null) return;
+      measureFrame = window.requestAnimationFrame(() => {
+        measureFrame = null;
+        measure();
+      });
+    };
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleMeasure);
     observer?.observe(node); if (tailRef.current) observer?.observe(tailRef.current);
     for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) observer?.observe(row);
-    node.addEventListener('load', measure, true); window.addEventListener('resize', measure);
-    return () => { observer?.disconnect(); node.removeEventListener('load', measure, true); window.removeEventListener('resize', measure); };
+    node.addEventListener('load', scheduleMeasure, true); window.addEventListener('resize', scheduleMeasure);
+    return () => {
+      observer?.disconnect();
+      if (measureFrame !== null) window.cancelAnimationFrame(measureFrame);
+      node.removeEventListener('load', scheduleMeasure, true);
+      window.removeEventListener('resize', scheduleMeasure);
+    };
   }, [keys, view.start, view.end]);
 
   const restoreReading = async () => {

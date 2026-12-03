@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import type { ObligationGrantView, ObligationWriterState } from '../conversation/ObligationGrantCard';
+import { conversationValuesEqual } from './conversationValueEquality';
 
 const POLL_MS = 15_000;
 
@@ -20,13 +21,15 @@ export function useObligationGrants(workspaceId: string, parentConversationId: s
         return;
       }
       setError(null);
-      setWriter(result.writer?.ok === false ? result.writer : null);
-      setGrants((result.grants || []).filter(grant => grant.status === 'pending').map(grant => ({
+      const nextWriter = result.writer?.ok === false ? result.writer : null;
+      setWriter(previous => conversationValuesEqual(previous, nextWriter) ? previous : nextWriter);
+      const nextGrants = (result.grants || []).filter(grant => grant.status === 'pending').map(grant => ({
         grantId: grant.grantId, status: grant.status, items: (grant.items || []).map(item => ({
           sessionId: item.sessionId, title: item.displayTitle || undefined, shortId: item.shortId || undefined, gaps: item.gaps || [],
           actions: Array.isArray(item.actions) ? item.actions.filter((action): action is string => typeof action === 'string') : [],
         })),
-      })));
+      }));
+      setGrants(previous => conversationValuesEqual(previous, nextGrants) ? previous : nextGrants);
     } catch {
       setError('UNAVAILABLE');
     }
