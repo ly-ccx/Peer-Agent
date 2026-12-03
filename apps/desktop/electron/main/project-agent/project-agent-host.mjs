@@ -109,6 +109,7 @@ export function createProjectAgentHost(options = {}) {
 }
 
 export function registerDesktopProjectAgent({
+  validateDesignFeedback,
   enabled,
   dataHome,
   conversationStore,
@@ -576,6 +577,7 @@ export function registerDesktopProjectAgent({
     readLeaseEpoch, supervisor, goalPlanStore, goalRunner, agentTurnExecutor, objectiveWatches, executionScheduler,
     changed: workspaceId => broadcast?.('project-agent:changed', { workspaceIds: [workspaceId] }) });
   const projectAgent = createProjectAgentApplicationService({
+    validateDesignFeedback,
     inputDrafts,
     recoveryControl,
     accessAuthority,
@@ -635,6 +637,12 @@ export function registerDesktopProjectAgent({
     approvals: approvalStore,
     readEvidenceBody,
     bindWorkspace: (sender) => workspace.addWorkspace(sender),
+    chooseUploadFile: async sender => {
+      const parent = sender && BrowserWindow.fromWebContents(sender);
+      if (!parent || parent.isDestroyed()) return null;
+      const { canceled, filePaths } = await dialog.showOpenDialog(parent, { properties: ['openFile'] });
+      return canceled || filePaths.length !== 1 ? null : filePaths[0];
+    },
     chooseFolder: async (sender, currentPath) => {
       const parent = sender ? BrowserWindow.fromWebContents(sender) : undefined;
       const defaultPath = currentPath && existsSync(currentPath)

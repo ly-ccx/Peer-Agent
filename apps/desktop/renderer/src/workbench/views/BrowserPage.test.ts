@@ -29,7 +29,7 @@ function harness() {
   }).outputText, { exports, require: (id: string) => { if (id in modules) return modules[id]; throw Error(id); } });
   function render(url = 'https://example.com/saved') {
     index = 0; effects.length = 0;
-    return exports.BrowserPage({ idPrefix: 'tabs', tab: { id: 'one', url, title: 'Saved', visited: true },
+    return exports.BrowserPage({ idPrefix: 'tabs', partition: 'peer-browser-owner-a', tab: { id: 'one', url, title: 'Saved', visited: true },
       active: true, conversationId: 'conversation-A', claimForeground: false, onHandleChange() {},
       onMetadataChange() {}, onRuntimeChange: (_: any, patch: any) => runtime.push(patch) });
   }
@@ -41,7 +41,7 @@ function harness() {
 
 test('kept guest metadata updates do not replace its src or registration ownership', () => {
   const h = harness();
-  assert.equal(h.element.props.partition, 'persist:peer-browser');
+  assert.equal(h.element.props.partition, 'peer-browser-owner-a');
   const updated = h.render('https://example.com/current');
   assert.equal(updated.props.src, 'https://example.com/saved');
   assert.equal(h.navigation(), 0);
@@ -58,6 +58,9 @@ test('guest crash drops its live handle and reports failure without automatic na
   assert.equal(h.unregistered[0].conversationId, 'conversation-A'); assert.equal(h.unregistered[0].webContentsId, 21);
   const registrations = h.registrations.length;
   h.listeners.get('did-stop-loading')!({});
+  h.listeners.get('dom-ready')!({});
+  h.listeners.get('did-navigate')!({});
+  assert.equal(h.runtime.at(-1), last);
   assert.equal(h.registrations.length, registrations, 'a crashed handle must not be registered again');
   assert.equal(h.navigation(), 0); h.cleanup();
 });

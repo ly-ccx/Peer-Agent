@@ -44,7 +44,7 @@ const files = [
   "apps/desktop/renderer/src/workbench/feedback/resourceSelection.browser.test.mjs",
   "apps/desktop/electron/main/runtime-gateway/browser-target-continuity.test.mjs",
   "apps/desktop/renderer/src/workbench/nativeBrowserPresentation.test.ts",
-  "apps/desktop/electron/main/runtime-gateway/local-browser-control-provider-headless.test.mjs",
+  "apps/desktop/electron/main/embedded-browser-host.test.mjs",
   "packages/protocol/src/browser-window.test.ts",
   "apps/desktop/electron/main/browser-window-controller.test.mjs",
   "apps/desktop/electron/main/browser-core-application-service.test.mjs",
@@ -132,7 +132,7 @@ const files = [
   "packages/runtime-node/src/project-agent/turn-activity.test.mjs",
   "packages/system-context/src/sources/runtime-source.test.mjs"
 ];
-const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...files], {
+const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', '--test-reporter=tap', ...files], {
   cwd: root, stdio: 'inherit', env: { ...process.env,
     PEER_PLAYWRIGHT_MODULE: process.env.PEER_PLAYWRIGHT_MODULE || import.meta.resolve('playwright-core'),
   },

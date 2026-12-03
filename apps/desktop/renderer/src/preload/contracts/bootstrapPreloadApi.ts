@@ -812,11 +812,15 @@ export interface BootstrapPreloadApi {
     readonly browserTabId?: string;
     readonly error?: string;
   }>;
+  readonly prepareBrowserPartition: (conversationId: string) => Promise<{ partition?: string }>;
+  readonly browserControl: (payload: { tab: string, action: 'status' | 'takeover' | 'handback' | 'pick' | 'revoke' }) => Promise<{ ok: boolean, phase?: string }>;
+  readonly onBrowserControlState: (listener: (state: { tab: string, phase: string }) => void) => () => void;
   readonly onBrowserPanelRevealRequest: (listener: (request: {
     readonly requestId: string;
     readonly conversationId: string;
     readonly focus: boolean;
     readonly sessionPolicy: 'reuse-or-create';
+    readonly requireVisible?: boolean;
   }) => void) => () => void;
   readonly acknowledgeBrowserPanelReveal: (payload: {
     readonly requestId: string;
@@ -825,6 +829,9 @@ export interface BootstrapPreloadApi {
     readonly status?: 'opened' | 'activated' | 'already_active';
     readonly sessionId?: string;
     readonly focused?: boolean;
+    readonly visible?: boolean;
+    readonly webContentsId?: number;
+    readonly browserTabId?: string;
     readonly error?: string;
   }) => Promise<boolean>;
   readonly unregisterBrowserWebContents: (registration: {

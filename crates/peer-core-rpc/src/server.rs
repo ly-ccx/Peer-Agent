@@ -149,6 +149,7 @@ impl Drop for PendingReverseCall {
 }
 
 struct ClientSlot {
+    desktop_browser: Option<peer_browser::host_bridge::DesktopRegistration>,
     writer: FrameWriter,
     initialized: bool,
     client_info: Option<crate::protocol::ClientInfo>,
@@ -179,6 +180,7 @@ impl PeerHub {
             guard.insert(
                 client_id,
                 ClientSlot {
+                    desktop_browser: None,
                     writer,
                     initialized: false,
                     client_info: None,
@@ -321,6 +323,12 @@ impl PeerHub {
                 .filter(|slot| slot.initialized)
                 .map(|slot| (slot.writer.clone(), Arc::clone(&slot.pending)))
         };
+
+        if method.starts_with("host.browser.") {
+            let id = preferred_client_id?;
+            guard.get(&id)?.desktop_browser.as_ref()?;
+            return pick_slot(id);
+        }
 
         if method == "host.ping" {
             if let Some(id) = preferred_client_id
@@ -579,6 +587,43 @@ impl RpcPeer {
                 format!("Host request '{method}' timed out"), None)),
             res = exchange => res,
         }
+    }
+}
+
+impl peer_browser::host_bridge::DesktopPort for RpcPeer {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        params: Value,
+        cancel: &'a CancellationToken,
+        limit: Duration,
+    ) -> peer_browser::host_bridge::BoxFuture<'a, Result<Value, peer_browser::BrowserError>> {
+        Box::pin(async move {
+            self.call_host_with_timeout(method, params, limit, cancel)
+                .await
+                .map_err(|err| {
+                    use peer_browser::BrowserError;
+                    if cancel.is_cancelled() {
+                        return BrowserError::Cancelled;
+                    }
+                    match err.message.as_str() {
+                        "BROWSER_CANCELLED" | "Host request cancelled" => BrowserError::Cancelled,
+                        "BROWSER_OWNER_MISMATCH" | "BROWSER_SCOPE_DENIED" => {
+                            BrowserError::OriginDenied
+                        }
+                        "BROWSER_HOST_UNAVAILABLE" => BrowserError::GuiUnavailable,
+                        "BROWSER_GUEST_UNREGISTERED" | "BROWSER_GUEST_UNAVAILABLE" => {
+                            BrowserError::TargetKindUnavailable
+                        }
+                        "BROWSER_TARGET_BUSY" => BrowserError::Busy,
+                        "PAUSED" => BrowserError::Paused,
+                        "STALE" => BrowserError::StaleElementRef,
+                        "UNSUPPORTED" => BrowserError::UnsupportedCapability,
+                        message if message.ends_with("timed out") => BrowserError::Timeout,
+                        _ => BrowserError::Disconnected,
+                    }
+                })
+        })
     }
 }
 
@@ -1046,6 +1091,137 @@ impl ServerContext {
         }
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return Err(RpcError::not_initialized());
+        }
+        if matches!(
+            method,
+            "browser.host.checkObservation" | "browser.host.revokeObservation"
+        ) {
+            let revoke = method == "browser.host.revokeObservation";
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Request {
+                connection: String,
+                bot: String,
+                conversation: String,
+                tool_call_id: String,
+                document_epoch: u64,
+                origin: String,
+            }
+            let request: Request = serde_json::from_value(params)
+                .map_err(|_| RpcError::invalid_params("Invalid observation scope"))?;
+            let registered = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("Peer hub unavailable"))?
+                .get(&self.client_id)
+                .and_then(|slot| slot.desktop_browser.as_ref())
+                .is_some_and(|host| host.generation() == request.connection);
+            if !registered {
+                return Err(RpcError::unauthorized("Registered Desktop host required"));
+            }
+            let home = self.config.data_home.clone();
+            let current = tokio::task::spawn_blocking(move || {
+                use peer_store::vault_rules::browser::destination;
+                let store = peer_store::PolicyStore::new(&home);
+                let classic_workspace =
+                    if peer_store::vault_rules::browser::is_classic_owner(&request.bot) {
+                        let meta = peer_store::ConversationStore::new(&home)
+                            .read_metadata(&request.conversation)
+                            .ok()?
+                            .metadata?;
+                        let workspace = PathBuf::from(meta["workspacePath"].as_str()?);
+                        if peer_store::vault_rules::browser::classic_owner(
+                            &workspace,
+                            &request.conversation,
+                        )
+                        .ok()?
+                            != request.bot
+                        {
+                            return None;
+                        }
+                        Some(workspace)
+                    } else {
+                        None
+                    };
+                let gate = match &classic_workspace {
+                    Some(workspace) => store.classic_image_gate(workspace, &request.conversation),
+                    None => store.browser_image_gate(&request.bot),
+                }
+                .ok()?;
+                let receipt = gate
+                    .observation(&request.bot, &request.conversation, &request.tool_call_id)
+                    .ok()?;
+                let scope = receipt.observation.origin;
+                let target = peer_protocol::browser::TargetKind::EmbeddedWorkbench;
+                let matches = receipt.document_epoch == request.document_epoch
+                    && scope.target_kind == target
+                    && destination(&request.origin, target, &scope.profile_id)
+                        .ok()
+                        .as_ref()
+                        == Some(&scope);
+                if !matches || !revoke {
+                    return Some(matches);
+                }
+                drop(gate);
+                // The write transaction independently verifies the immutable call and owner binding.
+                let operation = format!("revoke-{}", request.tool_call_id);
+                let result = match classic_workspace {
+                    Some(workspace) => store.revoke_classic_browser_call(
+                        &workspace,
+                        &request.conversation,
+                        &request.tool_call_id,
+                        &operation,
+                    ),
+                    None => store.revoke_browser_call(
+                        &request.bot,
+                        &request.conversation,
+                        &request.tool_call_id,
+                        &operation,
+                    ),
+                }
+                .ok()?;
+                result["ok"].as_bool()
+            })
+            .await
+            .unwrap_or(None)
+            .unwrap_or(false);
+            return Ok(if revoke {
+                json!({"revoked":current})
+            } else {
+                json!({"current":current})
+            });
+        }
+        if method == "browser.host.register" {
+            if params != json!({}) {
+                return Err(RpcError::invalid_params(
+                    "Unexpected registration parameters",
+                ));
+            }
+            let mut clients = self
+                .engine
+                .hub
+                .clients
+                .lock()
+                .map_err(|_| RpcError::internal_error("peer hub lock poisoned"))?;
+            let slot = clients
+                .get_mut(&self.client_id)
+                .ok_or_else(RpcError::shutting_down)?;
+            if slot
+                .client_info
+                .as_ref()
+                .is_none_or(|client| client.name != "peer-desktop")
+            {
+                return Err(RpcError::unauthorized("Desktop host required"));
+            }
+            let desktop = slot.desktop_browser.get_or_insert_with(|| {
+                peer_browser::host_bridge::DesktopRegistration::install(
+                    &self.config.data_home,
+                    Arc::new(self.peer.clone()),
+                )
+            });
+            return Ok(json!({"connection":desktop.generation()}));
         }
         if matches!(
             method,

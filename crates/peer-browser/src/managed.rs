@@ -46,6 +46,38 @@ pub struct ManagedTarget {
 }
 
 impl ManagedTarget {
+    pub fn guest_generation(&self) -> Option<&str> {
+        self.transport.guest_generation()
+    }
+    pub async fn begin_observation(&self, cancel: &CancellationToken) -> Result<Option<String>> {
+        self.transport.begin_observation(cancel).await
+    }
+    pub async fn finish_observation(
+        &self,
+        token: Option<&str>,
+        tool_call: &str,
+        epoch: u64,
+        goal: Option<&serde_json::Value>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        if self.supervisor.document_epoch()? != epoch {
+            return Err(BrowserError::StaleElementRef);
+        }
+        if goal.is_some() && token.is_none() {
+            return Err(BrowserError::GuiUnavailable);
+        }
+        if let Some(token) = token {
+            return self
+                .transport
+                .finish_observation(token, tool_call, epoch, goal, cancel)
+                .await;
+        }
+        Ok(None)
+    }
+    pub fn kind(&self) -> TargetKind {
+        self.proxy.kind()
+    }
+
     pub(crate) async fn download_directory(&self) -> Result<tempfile::TempDir> {
         let process = self.process.lock().await;
         let dir = process
@@ -75,6 +107,9 @@ impl ManagedTarget {
     }
     pub async fn pause_and_drain(&self, limit: Duration) -> Result<()> {
         // Close the dispatch gate on the first poll, before waiting for the listener.
+        if self.kind() == TargetKind::EmbeddedWorkbench {
+            return self.transport.pause_and_drain(limit).await;
+        }
         let (drained, _) =
             tokio::join!(biased; self.transport.pause_and_drain(limit), self.proxy.close());
         drained
@@ -148,6 +183,7 @@ impl Drop for ProcessReaper {
 }
 
 struct Slot {
+    kind: TargetKind,
     visibility: Visibility,
     cancel: CancellationToken,
     launch: OnceCell<Arc<ManagedTarget>>,
@@ -172,6 +208,16 @@ impl TargetManager {
         executable().is_ok()
     }
 
+    pub fn profile_kind(&self, profile: &str) -> Option<TargetKind> {
+        self.slots
+            .lock()
+            .ok()?
+            .values()
+            .filter(|slot| !slot.cancel.is_cancelled())
+            .filter_map(|slot| slot.launch.get())
+            .find(|t| t.profile_id() == profile)
+            .map(|t| t.kind())
+    }
     /// Existing actions may never create a replacement for a closed or missing target.
     pub fn target(&self, owner: &Owner) -> Result<Arc<ManagedTarget>> {
         self.slots
@@ -204,7 +250,9 @@ impl TargetManager {
         visibility: Visibility,
         cancel: &CancellationToken,
     ) -> Result<Arc<ManagedTarget>> {
-        if kind != TargetKind::ManagedIsolated {
+        if kind == TargetKind::ExplicitAttach
+            || kind == TargetKind::EmbeddedWorkbench && visibility != Visibility::Headed
+        {
             return Err(BrowserError::TargetKindUnavailable);
         }
         if [&owner.bot, &owner.conversation, &owner.target_key]
@@ -220,6 +268,7 @@ impl TargetManager {
             .entry(owner.clone())
             .or_insert_with(|| {
                 Arc::new(Slot {
+                    kind,
                     visibility,
                     cancel: CancellationToken::new(),
                     launch: OnceCell::new(),
@@ -228,13 +277,13 @@ impl TargetManager {
             })
             .clone();
         let _admission = slot.gate.read().await;
-        if slot.visibility != visibility || slot.cancel.is_cancelled() {
+        if slot.kind != kind || slot.visibility != visibility || slot.cancel.is_cancelled() {
             return Err(BrowserError::TargetKindUnavailable);
         }
         let target = tokio::select! {biased;
             _=cancel.cancelled()=>Err(BrowserError::Cancelled),
             _=slot.cancel.cancelled()=>Err(BrowserError::Cancelled),
-            result=slot.launch.get_or_try_init(||self.launch(root,visibility,&owner))=>result.cloned(),
+            result=slot.launch.get_or_try_init(|| async { if kind == TargetKind::EmbeddedWorkbench {self.attach(root, &owner, &slot.cancel).await} else {self.launch(root, visibility, &owner).await} })=>result.cloned(),
         };
         target
     }
@@ -267,17 +316,23 @@ impl TargetManager {
         if let Some(target) = slot.launch.get() {
             target.proxy.close().await;
             // Closing the owned process is the final fallback even when the protocol has disconnected.
-            let _ = target
-                .transport
-                .call(
-                    &CdpTarget::Browser,
-                    Method::Close,
-                    json!({}),
-                    &CancellationToken::new(),
-                    Duration::from_millis(250),
-                )
-                .await;
+            let control = if target.kind() == TargetKind::EmbeddedWorkbench {
+                target.transport.unbind().await
+            } else {
+                let _ = target
+                    .transport
+                    .call(
+                        &CdpTarget::Browser,
+                        Method::Close,
+                        json!({}),
+                        &CancellationToken::new(),
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                Ok(())
+            };
             target.process.lock().await.reap().await?;
+            control?;
         }
         self.slots
             .lock()
@@ -341,6 +396,45 @@ fn executable() -> Result<PathBuf> {
 }
 
 impl TargetManager {
+    async fn attach(
+        &self,
+        home: &Path,
+        owner: &Owner,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<ManagedTarget>> {
+        let directory = home.join("project-runtime/browser-profiles");
+        fs::create_dir_all(&directory).map_err(|_| BrowserError::ProfileUnavailable)?;
+        let staging = ProfileLease::create(&directory)?;
+        let profile = staging
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(BrowserError::ProfileUnavailable)?
+            .to_owned();
+        let began = tokio::time::Instant::now();
+        let bridge = Arc::new(
+            crate::host_bridge::HostBridgeCdpTransport::attach(home, owner, &profile, cancel)
+                .await?,
+        );
+        let root_id = bridge.root_id().to_owned();
+        let proxy = Arc::new(Proxy::embedded(owner.clone(), profile));
+        let supervisor =
+            CdpSupervisor::start_embedded(bridge.clone(), proxy.clone(), root_id, began.elapsed())
+                .await?;
+        Ok(Arc::new(ManagedTarget {
+            transport: bridge,
+            proxy,
+            supervisor,
+            snapshots: Default::default(),
+            downloads: Default::default(),
+            capture_gate: Default::default(),
+            visibility: Visibility::Headed,
+            process: tokio::sync::Mutex::new(ProcessReaper {
+                child: None,
+                profile: Some(staging),
+            }),
+        }))
+    }
     async fn launch(
         &self,
         root: &Path,
@@ -421,7 +515,10 @@ kill -KILL "-$$"
                 "--dns-prefetch-disable",
                 "--proxy-bypass-list=<-loopback>",
             ]);
-            cmd.arg(format!("--proxy-server=http://{}", proxy.address));
+            cmd.arg(format!(
+                "--proxy-server=http://{}",
+                proxy.address.expect("bound managed proxy")
+            ));
             #[cfg(test)]
             if self.strict_hidpi_fixture {
                 cmd.args([

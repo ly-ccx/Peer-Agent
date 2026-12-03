@@ -1591,6 +1591,38 @@ fn record_is_interactive(record: &Value) -> bool {
             })
 }
 
+fn frozen_browser_preview(home: &Path, capsule: &Value) -> Option<Value> {
+    use peer_store::browser_image::{ImageAccess, SensitivityClass};
+    let digest = capsule["modelSha256"].as_str()?;
+    let identity = &capsule["identity"];
+    let owner = identity["workspaceId"].as_str()?;
+    let conversation = identity["conversationId"].as_str()?;
+    let call = capsule["toolCallId"].as_str()?;
+    let gate = peer_store::PolicyStore::new(home)
+        .browser_image_gate(owner)
+        .ok()?;
+    let binding = gate.resolve(owner, conversation, call).ok()?;
+    let access = ImageAccess {
+        owner_bot_id: owner,
+        conversation_id: conversation,
+        tool_call_id: call,
+        grant_active: &|id| id == binding.grant_id,
+    };
+    let (image, bytes) = peer_store::ToolArtifactStore::new(home)
+        .read_browser_pixels(&binding.artifact, &access, &|| false)
+        .ok()?;
+    if image.capture.sensitivity_class == SensitivityClass::D3
+        || image.capture.document_epoch != capsule["documentEpoch"].as_u64()?
+        || image.model.as_ref()?.sha256 != digest
+    {
+        return None;
+    }
+    Some(json!({
+        "dataUrl": format!("data:{};base64,{}", image.actual_mime, crate::project_bot::encode_base64(&bytes)),
+        "width":image.model_width, "height":image.model_height
+    }))
+}
+
 pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let data_home = &ctx.config.data_home;
     let obj = params_val.as_object();
@@ -1683,7 +1715,13 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
     if let Some(ref rec) = record_opt {
         if peer_project_agent::matter::MatterService::is_browser_evidence(rec) {
             return Ok(match browser_capsule(rec) {
-                Some(capsule) => {
+                Some(mut capsule) => {
+                    if capsule["sensitivityClass"] != "D3" && capsule["modelSha256"].is_string() {
+                        let Some(preview) = frozen_browser_preview(data_home, &capsule) else {
+                            return Ok(ok_fail("SCOPE_DENIED"));
+                        };
+                        capsule["preview"] = preview;
+                    }
                     let mut response = present_evidence(
                         &evidence_ref,
                         Some("screenshot"),

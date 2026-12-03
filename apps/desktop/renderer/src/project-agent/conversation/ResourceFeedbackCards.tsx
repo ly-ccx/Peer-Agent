@@ -1,7 +1,18 @@
-import { memo } from 'react';
+import { memo, useLayoutEffect, useRef } from 'react';
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import type { ResourceFeedback } from '@peer-agent/protocol';
 import { PeerIcon } from '../../ui/icons';
+function SelectionCrop({ pixels, label }: { pixels: readonly number[]; label: string }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useLayoutEffect(() => {
+    const ctx = canvas.current?.getContext('2d');
+    if (!ctx) return;
+    const image = ctx.createImageData(4, 3);
+    pixels.forEach((value, i) => image.data.set([value * 85, value * 85, value * 85, 255], i * 4));
+    ctx.putImageData(image, 0, 0);
+  }, [pixels]);
+  return <canvas role="img" aria-label={label} ref={canvas} width={4} height={3} className="browser-selection-thumbnail" />;
+}
 export const ResourceFeedbackCards = memo(function ResourceFeedbackCards({ rows, botName, conversationId, isZh, onRemove, sent = false }: {
   readonly rows: readonly ResourceFeedback[]; readonly botName: string; readonly conversationId?: string; readonly isZh: boolean; readonly onRemove?: (id: string) => void; readonly sent?: boolean;
 }) {
@@ -28,6 +39,10 @@ export const ResourceFeedbackCards = memo(function ResourceFeedbackCards({ rows,
         <>{onRemove ? <button type="button" className="ui-button is-icon" aria-label={isZh ? '移除此资源引用' : 'Remove this resource reference'} onClick={() => onRemove(row.id)}><PeerIcon name="close" size={14} /></button> : null}</></header>
       <p title={row.resource.kind === 'interactive' ? row.resource.reference.contentVersion : JSON.stringify(row.version)}>{row.selection.kind === 'source' ? (isZh ? `源码 ${row.selection.range.startLine}:${row.selection.range.startColumn}—${row.selection.range.endLine}:${row.selection.range.endColumn}` : `Source ${row.selection.range.startLine}:${row.selection.range.startColumn}—${row.selection.range.endLine}:${row.selection.range.endColumn}`) : row.selection.kind === 'conditions' ? (isZh ? '用户选择的条件，未验证' : 'User-selected conditions, unverified') : (isZh ? '讨论引用' : 'Discussion reference')} · {version}</p>
       {row.resource.kind === 'web' && row.resource.pageUrl ? <p title={row.resource.pageUrl}>{isZh ? '所在页面：' : 'Containing page: '}{row.resource.pageUrl}</p> : null}
+      {row.selection.kind === 'design' && <div className="browser-selection-caption">
+        <SelectionCrop pixels={row.selection.crop} label={isZh ? '脱敏选区缩略图' : 'Redacted selection thumbnail'} />
+        <span>{isZh ? '设计选区' : 'Design selection'} · {row.selection.rect[2]} × {row.selection.rect[3]} px</span>
+      </div>}
       <blockquote>{row.excerpt}</blockquote>
       {stale ? <p role="alert">{isZh ? '原收件会话已变化；请移除此引用后重新选择。' : 'The original recipient conversation changed. Remove this reference and select it again.'}</p> : null}
     </section>;

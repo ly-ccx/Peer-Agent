@@ -118,7 +118,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:resume-session', (_event, payload) => ports.resumeSession(payload));
       ipc.handle('project-agent:verify-session', (_event, payload) => ports.verifySession(payload));
       ipc.handle('project-agent:list-approvals', (_event, payload) => ports.listApprovals(payload));
-      ipc.handle('project-agent:decide-approval', (_event, payload) => ports.decideApproval(payload));
+      ipc.handle('project-agent:decide-approval', (event, payload) => ports.decideApproval(payload, event.sender));
       ipc.handle('project-agent:mark-read', (_event, payload) => ports.markRead(payload));
       ipc.handle('project-agent:search', (_event, payload) => ports.search(payload));
       ipc.handle('project-agent:list-history', (_event, payload) => ports.listHistory(payload));

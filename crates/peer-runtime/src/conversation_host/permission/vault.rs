@@ -23,12 +23,49 @@ impl VaultBinding {
 }
 
 impl Host<'_> {
+    pub(in crate::conversation_host) fn browser_owner_id(&self) -> Result<String, HostError> {
+        match self.access.bot_principal()? {
+            Some(bot) => Ok(bot.workspace_id),
+            None => {
+                vault_rules::browser::classic_owner(&self.workspace, &self.identity.conversation_id)
+                    .map_err(|_| HostError("browser_owner_unavailable"))
+            }
+        }
+    }
+
+    pub(super) fn browser_target_kind(
+        &self,
+        owner: &str,
+        args: &Value,
+    ) -> Option<peer_browser::TargetKind> {
+        crate::providers::browser::bound_target_kind(
+            &self.home,
+            peer_browser::managed::Owner {
+                bot: owner.to_owned(),
+                conversation: self.identity.conversation_id.clone(),
+                target_key: args["targetKey"].as_str().unwrap_or("page").to_owned(),
+            },
+            args["profileId"].as_str()?,
+        )
+    }
+
     fn vault_target(
         &self,
         workspace: &str,
         capability: &str,
         args: &Value,
     ) -> Option<vault_rules::ObservedRuleTarget> {
+        if let Some(cap) = peer_protocol::browser::BrowserCapability::from_id(capability) {
+            let mut target = vault_rules::observe_browser_target(
+                cap,
+                args,
+                self.browser_target_kind(workspace, args)?,
+            )?;
+            if vault_rules::browser::is_classic_owner(workspace) {
+                target.persistent_eligible = false;
+            }
+            return Some(target);
+        }
         let read = args["path"].as_str().map(Path::new);
         vault_rules::observe_target(
             &self.home,
@@ -50,16 +87,24 @@ impl Host<'_> {
         {
             return Ok(None);
         }
-        let Some(principal) = self.access.bot_principal()? else {
+        let workspace = if peer_protocol::browser::BrowserCapability::from_id(capability).is_some()
+        {
+            self.browser_owner_id()?
+        } else if let Some(bot) = self.access.bot_principal()? {
+            bot.workspace_id
+        } else {
             return Ok(None);
         };
-        let workspace = principal.workspace_id;
         let Some(target) = self.vault_target(&workspace, capability, args) else {
             return Ok(None);
         };
-        let rule = PolicyStore::new(&self.home)
-            .match_vault_rule(&workspace, capability, &target.scope)
-            .map_err(|error| HostError(error.code()))?;
+        let rule = if vault_rules::browser::is_classic_owner(&workspace) {
+            None
+        } else {
+            PolicyStore::new(&self.home)
+                .match_vault_rule(&workspace, capability, &target.scope)
+                .map_err(|error| HostError(error.code()))?
+        };
         Ok(Some(VaultBinding {
             workspace,
             target: target.scope,
@@ -83,6 +128,11 @@ impl Host<'_> {
             })
         {
             return Err(unavailable());
+        }
+        if vault_rules::browser::is_classic_owner(&binding.workspace) {
+            return (self.browser_owner_id()? == binding.workspace)
+                .then_some(())
+                .ok_or_else(unavailable);
         }
         let existing = PolicyStore::new(&self.home)
             .match_vault_rule(&binding.workspace, capability, &binding.target)

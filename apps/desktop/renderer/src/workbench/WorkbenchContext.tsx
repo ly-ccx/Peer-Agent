@@ -419,6 +419,7 @@ export function WorkbenchProvider({
 
   useEffect(() => clientApi.onBrowserPanelRevealRequest((request) => {
     const requestId = typeof request.conversationId === 'string' ? request.conversationId.trim() : '';
+    if (request.requireVisible && (conversationId !== requestId || !isPageActive)) return;
     const requestKey = workbenchSessionKey(requestId || null);
     const existing = latestRef.current.browserSessionMap[requestKey]
       ?? defaultBrowserSessionsRef.current[requestKey]

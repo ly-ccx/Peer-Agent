@@ -28,6 +28,7 @@ export function createBrowserCoreApplicationService({
   writeFile,
   openExternal,
   bindSelectionFeedback,
+  matchesPartition,
 } = {}) {
   const ports = {
     getActiveWebContentsId: assertFunction(getActiveWebContentsId, 'getActiveWebContentsId'),
@@ -150,8 +151,21 @@ export function createBrowserCoreApplicationService({
   }
 
   return Object.freeze({
+    getOwnedGuest: id => owned.get(id),
+    visibleGuest(payload, sender) {
+      const record = owned.get(payload.webContentsId);
+      if (!record || record.sender !== sender || record.wc.isDestroyed() || record.wc.isCrashed()
+        || ports.getActiveWebContentsId() !== record.wc.id
+        || ports.getActiveWebContentsId(payload.conversationId) !== record.wc.id
+        || record.registration.browserTabId !== payload.browserTabId
+        || record.registration.conversationId !== payload.conversationId || !record.registration.claimForeground) return null;
+      return { wc: record.wc, sender, tab: payload.browserTabId, conversation: payload.conversationId, visible: true };
+    },
     registerWebContents: (registration = {}, sender) => {
       if (!ownedRegistration(sender, registration)) return { ok: false, error: 'browser_owner_mismatch' };
+      const previous = owned.get(Number(registration.webContentsId));
+      if (previous && (previous.sender !== sender || previous.registration.conversationId !== registration.conversationId || previous.registration.browserTabId !== registration.browserTabId)) return { ok: false, error: 'browser_owner_mismatch' };
+      if (matchesPartition && !matchesPartition(ports.getWebContentsById(Number(registration.webContentsId)), registration)) return { ok: false, error: 'browser_partition_mismatch' };
       const safe = Object.fromEntries(['webContentsId', 'conversationId', 'browserTabId', 'active', 'claimForeground', 'url', 'title', 'metadataOnly']
         .filter(key => Object.hasOwn(registration, key)).map(key => [key, registration[key]]));
       const result = runRegistryCommand(ports.registerWebContents, safe);
@@ -169,7 +183,7 @@ export function createBrowserCoreApplicationService({
     },
     unregisterWebContents: (registration = {}, sender) => {
       const id = Number(registration.webContentsId), previous = owned.get(id);
-      if (!ownedRegistration(sender, registration) && !(previous && previous.sender === sender && previous.registration.browserTabId === registration.browserTabId && previous.registration.conversationId === registration.conversationId)) return { ok: false, error: 'browser_owner_mismatch' };
+      if (!previous || previous.sender !== sender || previous.registration.browserTabId !== registration.browserTabId || previous.registration.conversationId !== registration.conversationId) return { ok: false, error: 'browser_owner_mismatch' };
       if (previous) { previous.stopFeedback?.(); previous.wc.removeListener?.('destroyed', previous.destroyed); owned.delete(id); }
       return runRegistryCommand(ports.unregisterWebContents, registration);
     },

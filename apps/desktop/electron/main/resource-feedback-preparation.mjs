@@ -61,6 +61,10 @@ export function createResourceFeedbackPreparation({ isMainSender, getRecipient, 
       if (payload.ok && !item.claimed) return { ok: false };
       const recipient = await recipientMatches(item.feedback).catch(() => false);
       if (locate(sender, payload) !== item || disposed) return { ok: false };
+      if (payload.ok && item.feedback.selection.kind === 'design' && !await item.isCurrent()) {
+        finish(item.requestId, fail('SOURCE_CHANGED'));
+        return { ok: false };
+      }
       const result = !recipient ? fail('RESOURCE_FEEDBACK_RECIPIENT_CHANGED') : payload.ok ? { ok: true, id: item.feedback.id }
         : fail(typeof payload.code === 'string' && /^[A-Z0-9_]{1,100}$/.test(payload.code) ? payload.code : 'DRAFT_SAVE_FAILED');
       return { ok: finish(item.requestId, result) };

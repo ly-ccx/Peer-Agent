@@ -1,3 +1,4 @@
+import { BrowserEvidenceContext } from './BrowserEvidenceLink';
 import { GlobalBotModelConnection } from './GlobalBotModelConnection';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue } from '@peer-agent/protocol';
@@ -179,8 +180,8 @@ export function BotConversation({
       [detailsKey]: { main: true, ...current[detailsKey], [key]: value },
     });
   } };
-  const openEvidence = (evidenceRef: string) => onInspect?.({ replyId: replyDetailsId ?? undefined, fromReplyId: replyDetailsId ?? undefined,
-    evidence: { ok: false, evidenceRef, kind: 'observation', summary: '', truncated: false, code: '' }, rounds: null });
+  const openEvidence = (evidenceRef: string, sourceTurn?: string) => onInspect?.({ replyId: replyDetailsId ?? undefined, fromReplyId: replyDetailsId ?? undefined,
+    evidence: { ok: false, evidenceRef, turnId: sourceTurn || detailsKey || undefined, kind: 'observation', summary: '', truncated: false, code: '' }, rounds: null });
 
   const obligations = useObligationGrants(workspaceId, profile.agentConversationId, onRefreshWork);
   const thread = useRef<HTMLDivElement>(null);
@@ -218,6 +219,7 @@ export function BotConversation({
   const tailCards = global ? directCards.filter(card => card.refs?.capabilityId !== PROJECT_CREATION_CAPABILITY
     || !visibleTurns.has(card.refs.turnId) && (card.resolvedState !== 'resolved' || card.refs.turnId === lastCreationTurn)) : undefined;
   return (
+    <BrowserEvidenceContext.Provider value={onInspect ? openEvidence : null}>
     <BotInputContext.Provider value={conversation.answer}>
     <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
     <BotWorkPanel suppressed={suppressWorkPanel} workspaceId={workspaceId} gitEnabled={!global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
@@ -353,5 +355,6 @@ export function BotConversation({
     </BotWorkPanel>
     </GlobalConciergeContext.Provider>
     </BotInputContext.Provider>
+    </BrowserEvidenceContext.Provider>
   );
 }

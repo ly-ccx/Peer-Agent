@@ -86,7 +86,7 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
           tiny: rect(tinyBody), tinyText: rangeRect(tinyBody.querySelector('p')),
           short: rect(body('short')), shortText: rangeRect(body('short').querySelector('p')),
           continuous: [...continuous].map(rect), wide: rect(body('code-table')), rule: rect(body('code-table').querySelector('hr')),
-          actions: rect(context), buttons: [...context.querySelectorAll('button')].map(button => ({ ...rect(button), ...scroll(button), label: rect(button.querySelector('span') ?? button) })),
+          actions: rect(context), buttons: [...context.querySelectorAll('button')].map(button => ({ ...rect(button), ...scroll(button), iconOnly: button.classList.contains('bot-message-action-icon'), label: rect(button.querySelector('span, svg') ?? button) })),
           code: scrollInside(get('#bot-msg-fit-code-table pre')),
           table: scrollInside(get('#bot-msg-fit-code-table .markdown-table-scroll')),
           css: { width: tinyBody.computedStyleMap().get('width').toString(), maxWidth: style.maxWidth,
@@ -107,7 +107,8 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
       assert.ok(sizes.actions.top >= sizes.tiny.bottom && sizes.actions.width > sizes.tiny.width, diagnostics);
       assert.ok(sizes.buttons.length >= 2, diagnostics);
       for (const [index, button] of sizes.buttons.entries()) {
-        assert.ok(button.scrollWidth <= button.clientWidth && button.label.right <= button.right + 1
+        // Icon buttons intentionally paint a tooltip outside the keycap. Measure its visible glyph directly.
+        assert.ok((button.iconOnly || button.scrollWidth <= button.clientWidth) && button.label.left >= button.left - 1 && button.label.right <= button.right + 1
           && button.top >= sizes.actions.top && button.bottom <= sizes.actions.bottom, diagnostics);
         if (index) assert.ok(button.left >= sizes.buttons[index - 1].right, diagnostics);
       }

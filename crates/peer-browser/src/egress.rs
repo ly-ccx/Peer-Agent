@@ -135,8 +135,8 @@ impl Secret {
 }
 pub(crate) struct Proxy {
     access: Arc<Access>,
-    secret: Arc<Secret>,
-    pub(crate) address: SocketAddr,
+    secret: Option<Arc<Secret>>,
+    pub(crate) address: Option<SocketAddr>,
     stop: CancellationToken,
     server: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -178,11 +178,32 @@ impl Proxy {
         });
         Ok(Self {
             access,
-            secret,
-            address,
+            secret: Some(secret),
+            address: Some(address),
             stop,
             server: tokio::sync::Mutex::new(Some(server)),
         })
+    }
+    pub(crate) fn embedded(owner: Owner, profile: String) -> Self {
+        Self {
+            access: Arc::new(Access {
+                owner,
+                profile,
+                admission: Default::default(),
+                control_ports: Default::default(),
+            }),
+            secret: None,
+            address: None,
+            stop: CancellationToken::new(),
+            server: Default::default(),
+        }
+    }
+    pub(crate) fn kind(&self) -> TargetKind {
+        if self.address.is_some() {
+            TargetKind::ManagedIsolated
+        } else {
+            TargetKind::EmbeddedWorkbench
+        }
     }
     pub(crate) fn owner(&self) -> &Owner {
         &self.access.owner
@@ -232,12 +253,14 @@ impl Proxy {
             .suspended = false;
     }
     pub(crate) async fn check_request(&self, url: &str, method: &str) -> Result<(), BrowserError> {
-        let scope = destination(url, TargetKind::ManagedIsolated, &self.access.profile)
+        let scope = destination(url, self.kind(), &self.access.profile)
             .map_err(|_| BrowserError::OriginDenied)?;
         self.access.check(&scope, method).await.map(|_| ())
     }
     pub(crate) fn credentials(&self, challenge: &Value) -> Value {
-        self.secret.auth(challenge)
+        self.secret
+            .as_ref()
+            .map_or_else(|| json!({"response":"CancelAuth"}), |s| s.auth(challenge))
     }
     pub(crate) async fn close(&self) {
         self.stop.cancel();
@@ -540,7 +563,7 @@ mod tests {
         }
     }
     async fn get(proxy: &Proxy, port: u16, credential: Option<&str>) -> Vec<u8> {
-        let mut socket = TcpStream::connect(proxy.address).await.unwrap();
+        let mut socket = TcpStream::connect(proxy.address.unwrap()).await.unwrap();
         let auth = credential
             .map(|v| format!("Proxy-Authorization: {v}\r\n"))
             .unwrap_or_default();
@@ -569,7 +592,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        let auth = Some(proxy.secret.authorization.as_str());
+        let auth = Some(proxy.secret.as_ref().unwrap().authorization.as_str());
         assert!(get(&proxy, port, None).await.starts_with(b"HTTP/1.1 407"));
         assert!(
             get(&proxy, port, Some("Basic unrelated"))
@@ -601,7 +624,7 @@ mod tests {
         revoked.cancel();
         assert!(get(&proxy, port, auth).await.starts_with(b"HTTP/1.1 403"));
         proxy.close().await;
-        assert!(TcpStream::connect(proxy.address).await.is_err());
+        assert!(TcpStream::connect(proxy.address.unwrap()).await.is_err());
     }
     #[test]
     fn resolution_is_checked_as_a_set_and_returns_a_numeric_dial_target() {
@@ -656,7 +679,7 @@ mod tests {
     #[tokio::test]
     async fn credentials_only_answer_this_instances_proxy_challenge() {
         let p = Proxy::bind(owner(), "profile".into()).await.unwrap();
-        let mut challenge = json!({"source":"Server","scheme":"basic","origin":p.secret.origin,"realm":p.secret.realm});
+        let mut challenge = json!({"source":"Server","scheme":"basic","origin":p.secret.as_ref().unwrap().origin,"realm":p.secret.as_ref().unwrap().realm});
         assert_eq!(p.credentials(&challenge), json!({"response":"CancelAuth"}));
         challenge["source"] = json!("Proxy");
         let result = p.credentials(&challenge);

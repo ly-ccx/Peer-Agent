@@ -23,6 +23,9 @@ use tokio_tungstenite::{
 
 type Result<T> = std::result::Result<T, BrowserError>;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn new_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 const CAPACITY: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +93,7 @@ pub enum Method {
     ScriptDisabled,
 }
 impl Method {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         use Method::*;
         match self {
             Version => "Browser.getVersion",
@@ -133,7 +136,7 @@ impl Method {
             LayoutMetrics => "Page.getLayoutMetrics",
         }
     }
-    fn write(self) -> bool {
+    pub(crate) fn write(self) -> bool {
         !matches!(
             self,
             Self::Version
@@ -148,7 +151,7 @@ impl Method {
                 | Self::LayoutMetrics
         )
     }
-    fn supports(self, target: &CdpTarget) -> bool {
+    pub(crate) fn supports(self, target: &CdpTarget) -> bool {
         match self {
             Self::Version
             | Self::Close
@@ -214,6 +217,25 @@ struct Outbound {
 #[async_trait]
 pub trait CdpTransport: Send + Sync {
     fn generation(&self) -> u64;
+    fn guest_generation(&self) -> Option<&str> {
+        None
+    }
+    async fn begin_observation(&self, _cancel: &CancellationToken) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn finish_observation(
+        &self,
+        _token: &str,
+        _tool_call: &str,
+        _epoch: u64,
+        _goal: Option<&Value>,
+        _cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn unbind(&self) -> Result<()> {
+        Err(BrowserError::UnsupportedCapability)
+    }
     fn subscribe(&self) -> (u64, mpsc::Receiver<CdpEvent>);
     fn pending_dialog_input(&self, _target: &CdpTarget) -> Option<DialogInputReceipt> {
         None

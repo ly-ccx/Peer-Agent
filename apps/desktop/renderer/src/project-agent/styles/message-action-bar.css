@@ -1,6 +1,4 @@
 .bot-message-actions {
-  --message-copy-bg: rgba(45, 157, 103, 0.11);
-  --message-copy-ink: #1f8252;
   display: inline-flex;
   align-items: center;
   align-self: flex-start;
@@ -12,11 +10,6 @@
   transform: translateY(-1px);
   pointer-events: none;
   transition: opacity 150ms ease, transform 150ms ease;
-}
-
-[data-theme="dark"] .bot-message-actions {
-  --message-copy-bg: rgba(83, 199, 140, 0.14);
-  --message-copy-ink: #66d99e;
 }
 
 /* The message columns already space their children by 8px and 7px. */
@@ -92,8 +85,8 @@
 .bot-message-actions > .bot-message-action-copy[data-copied="true"] {
   width: auto;
   padding: 0 9px 0 7px;
-  background: var(--message-copy-bg);
-  color: var(--message-copy-ink);
+  background: var(--state-success-soft);
+  color: var(--state-success);
 }
 
 .bot-message-action-icon[data-copied="true"] > span {

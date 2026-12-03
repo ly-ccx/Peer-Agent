@@ -10,7 +10,7 @@ use crate::{
 use async_trait::async_trait;
 use peer_protocol::browser::BrowserOriginScope;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 struct FixtureAccess {
@@ -71,15 +71,9 @@ async fn evaluate(
 }
 
 #[tokio::test]
-#[ignore = "same-build comparison requires Chromium and Node >= 22.15"]
+#[ignore = "same-build comparison requires Chromium"]
 async fn classic_and_ax_same_document() {
-    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/classic.mjs");
-    let compiled = std::process::Command::new("node")
-        .arg(module)
-        .output()
-        .unwrap();
-    assert!(compiled.status.success());
-    let collector = String::from_utf8(compiled.stdout).unwrap();
+    let collector = include_str!("classic-roles.js");
     let second = fixture::Fixture::start("localhost", None).await.unwrap();
     let first = fixture::Fixture::start("127.0.0.1", Some(second.origin.clone()))
         .await
@@ -213,7 +207,7 @@ async fn classic_and_ax_same_document() {
         }
         let classic = async {
             let start = Instant::now();
-            let result = evaluate(&target, main, &collector, &cancel).await;
+            let result = evaluate(&target, main, collector, &cancel).await;
             let elapsed = start.elapsed().as_micros();
             assert!(result["count"].as_u64().unwrap() > 0);
             (elapsed, serde_json::to_vec_pretty(&result).unwrap().len())

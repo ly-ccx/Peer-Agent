@@ -172,6 +172,7 @@ export function createPeerCoreClient(options = {}) {
     externalCapabilities = [],
     onNotification = null,
     hostHandlers = {},
+    embeddedBrowserHost = null,
     onUnexpectedExit = null,
     logger = console,
     spawnImpl = spawn,
@@ -207,6 +208,7 @@ export function createPeerCoreClient(options = {}) {
     return {
       'host.ping': () => ({ ok: true, surface: 'desktop' }),
       ...hostHandlers,
+      ...embeddedBrowserHost?.handlers,
     };
   }
 
@@ -398,7 +400,7 @@ export function createPeerCoreClient(options = {}) {
     const controller = new AbortController();
     targetChannel.reverseRequests.set(id, controller);
     try {
-      const result = await handler(params ?? {}, { signal: controller.signal });
+      const result = await handler(params ?? {}, { signal: controller.signal, connection: targetChannel.browserConnection });
       if (!controller.signal.aborted && channel === targetChannel && generation === childGeneration && state !== 'disposed') {
         await writeFrame(targetChannel, {
           jsonrpc: '2.0',
@@ -489,7 +491,17 @@ export function createPeerCoreClient(options = {}) {
     }
   }
 
+  async function registerBrowserHost(targetChannel) {
+    if (!embeddedBrowserHost) return;
+    const { connection } = await sendRequestOnChannel(targetChannel, 'browser.host.register');
+    if (typeof connection !== 'string' || !connection || channel !== targetChannel) {
+      throw new Error('peer_core_browser_registration_failed');
+    }
+    targetChannel.browserConnection = connection;
+  }
+
   function finalizeChannel(targetChannel, generation, { code = null, signal = null, error = null } = {}) {
+    if (targetChannel.browserConnection) embeddedBrowserHost?.disconnect(targetChannel.browserConnection);
     for (const controller of targetChannel.reverseRequests.values()) controller.abort();
     targetChannel.reverseRequests.clear();
     if (generation !== childGeneration) return;
@@ -640,6 +652,7 @@ export function createPeerCoreClient(options = {}) {
       }
       checkInitializedWriter(initResult);
       checkServerVersion(initResult?.server?.version);
+      await registerBrowserHost(stdioChannel);
       serverVersion = initResult?.server?.version ?? null;
       activePid = initResult?.pid ?? spawned.pid ?? null;
       projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;
@@ -797,6 +810,7 @@ export function createPeerCoreClient(options = {}) {
       }
       checkServerVersion(actualVersion, descriptor.serverVersion ?? null);
       checkInitializedWriter(initResult);
+      await registerBrowserHost(daemonChannel);
       serverVersion = actualVersion ?? null;
       activePid = initResult?.pid ?? descriptor.pid ?? null;
       projectSessionCoordinationVersion = initResult?.capabilities?.projectSessionCoordinationVersion;

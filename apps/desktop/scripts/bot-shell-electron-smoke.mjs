@@ -970,9 +970,9 @@ async function runL1Smoke() {
   await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
   await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
-  await page.locator('.matter-breadcrumb-button').click();
+  await page.locator('.ws-matter').getByRole('button', { name: '关闭手册', exact: true }).click();
   await composer.waitFor();
-  report.checks.push('five real Bot rows, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
+  report.checks.push('five seeded Bots and the built-in Global Bot, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
 
 try {
@@ -1015,7 +1015,19 @@ try {
   await page.bringToFront();
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
   await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
-  await until(() => page.locator('.bot-row').count(), count => sharedUiOnly ? count >= fixture.scale.bots : count === fixture.scale.bots);
+  if (l1Smoke) {
+    const ids = fixture.bots.map(bot => bot.workspaceId);
+    const catalog = await until(() => page.evaluate(() => window.peerAgent.projectAgentList()), result =>
+      result.ok && result.items?.length === ids.length + 1);
+    const global = catalog.items.filter(bot => bot.profile?.kind === 'global');
+    assert.equal(global.length, 1, 'the built-in Global Bot has its own workspace');
+    ids.push(global[0].workspaceId);
+    assert.deepEqual(catalog.items.map(bot => bot.workspaceId).sort(), ids.sort());
+    await until(() => page.locator('[data-entry^="bot:"]').evaluateAll(rows => rows.map(row => row.dataset.entry.slice(4)).sort()),
+      visible => JSON.stringify(visible) === JSON.stringify(ids));
+  } else {
+    await until(() => page.locator('.bot-row').count(), count => sharedUiOnly ? count >= fixture.scale.bots : count === fixture.scale.bots);
+  }
   if (!memoryPolicyOnly && fixture.scale.memories > 0) {
     // Keep bootstrap isolated from the seeded memory corpus. Existing ordinary
     // memory projections use an applied Core receipt before their first read.

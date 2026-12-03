@@ -89,8 +89,10 @@ export function createBrowserIpcRegistrations({ browser, sessionImport, fdaDrag,
         event.returnValue = ports.startAppDrag(payload, event.sender);
       });
       ipc.handle('browser:get-app-drag-target', () => ports.getAppDragTarget());
-      ipc.handle('browser:panel-reveal-ack', (_event, payload = {}) =>
-        ports.acknowledgePanelReveal(payload));
+      ipc.handle('browser:panel-reveal-ack', (event, payload = {}) =>
+        ports.acknowledgePanelReveal(payload, event.sender));
+      ipc.handle('browser:prepare-partition', (event, payload) => browser.preparePartition(event.sender, payload));
+      ipc.handle('browser:control', (event, payload) => browser.control(event.sender, payload));
     }),
   ];
 }

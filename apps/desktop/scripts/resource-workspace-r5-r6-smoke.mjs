@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { _electron } from 'playwright-core';
-import { seedBotShellHome } from './seed-bot-shell-home.mjs';
+import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url));
@@ -53,7 +53,7 @@ const broken = Buffer.alloc(33); imageBytes.copy(broken, 0, 0, 33); put('broken.
 const now = new Date().toISOString(), conversationPath = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const history = [{ id: 'combo-input', kind: 'user_input', role: 'user', content: '查看组合测试文档。', createdAt: now },
   { id: 'combo-reply', kind: 'agent_reply', role: 'assistant', replyTo: ['combo-input'], content: `已准备好临时文档：[查看正文](${path.join(project, 'history/guide.md')})`, createdAt: now }];
-writeFileSync(conversationPath, history.map(item => JSON.stringify(item)).join('\n') + '\n');
+writeBotShellHistory(home, fixture.bots[0].conversationId, history);
 const originalConversation = readFileSync(conversationPath), originalSource = readFileSync(path.join(project, 'source.ts'));
 const entry = path.join(root, 'entry.mjs');
 writeFileSync(entry, `import {app} from 'electron';\napp.setPath('userData',${JSON.stringify(path.join(root, 'chromium'))});\nawait import(${JSON.stringify(pathToFileURL(path.join(source, 'apps/desktop/electron/main/main.mjs')).href)});`);
@@ -71,44 +71,48 @@ const launch = async () => {
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', chunk => logs.push(String(chunk)));
   page = await until(async () => app.windows().find(win => win.url().includes('/dist/index.html') && !win.url().includes('window=')), Boolean, 'main window', 30000);
   page.setDefaultTimeout(15000); page.on('pageerror', error => report.pageErrors.push(error.message)); await page.setViewportSize({ width: 1600, height: 1000 });
-  await until(() => page.locator('html').getAttribute('data-theme'), value => value === theme, 'theme'); await page.locator('.bot-row').first().click();
+  await until(() => page.locator('html').getAttribute('data-theme'), value => value === theme, 'theme'); await page.locator('[data-entry="bot:' + fixture.bots[0].workspaceId + '"]').click();
 };
 const stop = async () => { if (handle) { report.stops.push(await registry.stop({ handleId: handle, reason: 'owned' })); handle = undefined; } };
 const panel = () => page.locator('.resource-workspace'), active = () => page.locator('.resource-document[data-active="true"]'), body = () => active().locator('.resource-document-body');
 const open = async target => { await panel().getByRole('button', { name: '新标签页', exact: true }).click();
   await page.locator('.resource-address input').fill(target); await page.locator('.resource-address input').press('Enter'); };
+const browseDirectory = async () => {
+  await panel().getByRole('button', { name: '新标签页', exact: true }).click();
+  await panel().getByRole('button', { name: '文件与目录', exact: true }).click();
+};
 const read = reference => page.evaluate(reference => window.peerAgent.readFile('', undefined, undefined, reference), reference);
 try {
   await launch(); await page.getByRole('button', { name: '工作区', exact: true }).click();
   const draft = () => page.locator('.bot-main textarea').first(); await draft().fill('主对话草稿保留');
   await open('./history/guide.md'); await body().getByRole('heading', { name: '当前正文', exact: true }).waitFor();
-  await active().locator('.resource-document-history summary').click(); await active().getByRole('textbox', { name: '完整提交 SHA', exact: true }).fill(commit);
+  await active().locator('.resource-document-history-popover summary').click(); await active().getByRole('textbox', { name: '完整提交 SHA', exact: true }).fill(commit);
   await active().getByRole('button', { name: '打开历史版本', exact: true }).click(); await body().getByRole('heading', { name: '历史正文', exact: true }).waitFor();
   const metadata = await read({ workspaceId: fixture.bots[0].workspaceId, path: path.join(project, 'history/guide.md'), revision: { kind: 'git', commit } });
   assert.equal(metadata.ok, true); assert.equal(metadata.revision.commit, commit); assert.match(metadata.content, /历史正文/);
   await body().getByRole('link', { name: 'Nested', exact: true }).click(); await body().getByRole('heading', { name: '历史嵌套正文', exact: true }).waitFor();
+  await active().locator('.resource-document-history-popover summary').click();
   assert.ok((await active().innerText()).includes(commit)); await shot('01-history-nested');
   await active().getByRole('button', { name: '打开当前文件', exact: true }).click(); await body().getByRole('heading', { name: '当前嵌套正文', exact: true }).waitFor();
   const missing = await read({ workspaceId: fixture.bots[0].workspaceId, path: 'absent.md', revision: { kind: 'git', commit } }); assert.equal(missing.ok, false);
   report.checks.push('R5-02 actual Git blob, immutable commit, nested same-commit navigation, separate live tab and missing history failure');
 
-  await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  const slot = page.locator('.resource-details-slot'); await slot.getByRole('tab', { name: '设置', exact: true }).click();
+  await page.locator('button[data-profile-drawer]').click();
+  const slot = page.locator('.bot-drawer-body:visible'); await slot.getByRole('tab', { name: '设置', exact: true }).click();
   const nameInput = slot.locator('.bot-settings-name-row input'); await nameInput.waitFor(); await until(() => nameInput.isEnabled(), Boolean, 'Bot name loaded');
   await nameInput.fill('尚未保存的名字'); const originalInput = await nameInput.elementHandle();
-  await panel().getByRole('button', { name: '浏览目录', exact: true }).click();
+  await browseDirectory();
   await page.locator('.workbench-tree-row').filter({ hasText: /^history$/ }).waitFor();
-  await panel().getByRole('button', { name: '返回机器人信息', exact: true }).click();
-  assert.equal(await nameInput.inputValue(), '尚未保存的名字'); assert.equal(await originalInput.evaluate(el => el === document.querySelector('.resource-details-slot .bot-settings-name-row input')), true);
+  assert.equal(await nameInput.inputValue(), '尚未保存的名字'); assert.equal(await originalInput.evaluate(el => el.isConnected && el.value === '尚未保存的名字'), true);
   assert.equal(await page.locator('.app-drawer-overlay:visible').count(), 0); assert.equal(await draft().inputValue(), '主对话草稿保留');
-  await shot('02-details-draft-return'); report.checks.push('R5a settings and resource share one pane; one-step return preserves exact field DOM, unsaved name and main Composer; no overlay');
+  await shot('02-details-draft-return'); report.checks.push('R5a independent Bot profile and resource pane preserve the same settings field, unsaved name and main Composer without an overlay');
 
-  await panel().getByRole('button', { name: '浏览目录', exact: true }).click();
+  await browseDirectory();
   const row = name => page.locator('.workbench-tree-row').filter({ hasText: new RegExp(`^${name}$`) });
   await row('directory').click(); await row('branch').click(); await row('item-69.txt').waitFor();
   const tree = () => page.locator('.workbench-tree'); await tree().evaluate(el => { el.scrollTop = 440; el.dispatchEvent(new Event('scroll')); });
   await until(async () => JSON.parse(readFileSync(settingsPath, 'utf8')).workbench?.directorySessions?.[fixture.bots[0].workspaceId]?.readings, entries => entries?.some(entry => entry.expanded.includes('directory/branch')), 'directory metadata saved');
-  await panel().getByRole('button', { name: '新标签页', exact: true }).click(); await panel().getByRole('button', { name: '浏览目录', exact: true }).click();
+  await browseDirectory();
   await row('item-69.txt').waitFor(); await shot('03-directory-restored'); report.checks.push('R5-03 expanded directory branches persist and recover through the real host without opening the selected file');
 
   for (const name of ['safe.html', 'safe.svg']) { await open(`./${name}`); await body().locator('.source-line').first().waitFor();
@@ -137,12 +141,12 @@ try {
   await guest().evaluate(wv => wv.executeJavaScript('document.querySelector("#draft").value="网页未提交草稿"'));
   const guestId = await guest().evaluate(wv => wv.getWebContentsId());
   await open('./history/guide.md'); await body().getByRole('heading', { name: '当前正文', exact: true }).waitFor();
-  await panel().getByRole('button', { name: '打开网页视图', exact: true }).click(); assert.equal(await guest().evaluate(wv => wv.getWebContentsId()), guestId);
+  await panel().getByRole('tab', { name: /组合网页/ }).click(); assert.equal(await guest().evaluate(wv => wv.getWebContentsId()), guestId);
   assert.equal(await guest().evaluate(wv => wv.executeJavaScript('document.querySelector("#draft").value')), '网页未提交草稿');
   await shot('07-web-keepalive');
   await until(async () => JSON.parse(readFileSync(settingsPath, 'utf8')).workbench?.browserSessions, sessions => sessions && Object.values(sessions).some(session => session.tabs?.some(tab => tab.url?.startsWith(url))), 'browser address acknowledged on disk');
   await stop(); await launch(); await page.getByRole('button', { name: '工作区', exact: true }).click();
-  await panel().getByRole('button', { name: '打开网页视图', exact: true }).click(); await page.locator('.browser-recovery-notice').waitFor();
+  await panel().getByRole('tab', { name: /组合网页/ }).click(); await page.locator('.browser-recovery-notice').waitFor();
   await until(() => guest().evaluate(wv => { try { return wv.getURL().startsWith('http://127.0.0.1:'); } catch { return false; } }), Boolean, 'reopened loopback guest');
   assert.equal(await guest().evaluate(wv => wv.executeJavaScript('document.querySelector("#draft").value')), '');
   await shot('08-web-url-recovery');
@@ -151,7 +155,7 @@ try {
   await page.locator('.browser-error').waitFor(); await page.locator('.browser-error-retry').click();
   await until(() => page.locator('.browser-error').count(), count => count === 0, 'explicit crashed guest recovery');
   await until(() => guest().evaluate(wv => wv.executeJavaScript('Boolean(document.querySelector("#draft"))')), Boolean, 'recovered guest DOM');
-  await panel().getByRole('button', { name: '浏览目录', exact: true }).click(); await row('item-69.txt').waitFor();
+  await browseDirectory(); await row('item-69.txt').waitFor();
   await until(() => tree().evaluate(el => el.scrollTop), value => Math.abs(value - 440) < 2, 'directory reading position after fresh process');
   assert.equal(await tree().locator('.workbench-tree-row[data-selected="true"]').innerText(), 'branch');
   await shot('09-directory-process-recovery');

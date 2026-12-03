@@ -51,7 +51,10 @@ describe('workbench maximize behavior', () => {
     assert.match(panelSource, /\{resourceMode \? resizer : null\}/);
     assert.match(panelSource, /\{!resourceMode \? resizer : null\}/);
     assert.match(panelSource, /maximized \? '100%' : `\$\{displayedWidth\}px`/);
-    assert.match(panelSource, /const displayedWidth = resourceMode \? Math\.min\(width, resizeLimit\) : width/);
+    assert.match(panelSource, /const displayedWidth = resourceMode \|\| browserPanel \? Math\.min\(preferredWidth, resizeLimit\) : width/);
+    assert.match(panelSource, /\[browserWidth, setBrowserWidth\] = useState\(400\)/);
+    assert.match(panelSource, /const minWidth = browserPanel \? 340 : WORKBENCH_MIN_WIDTH/);
+    assert.match(panelSource, /const resizeLimit = browserPanel \? Math\.min\(560, layoutLimit\) : layoutLimit/);
   });
 
   it('captures the workbench resizer pointer and clears the drag session on cancel', () => {

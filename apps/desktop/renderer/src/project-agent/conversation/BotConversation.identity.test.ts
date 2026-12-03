@@ -30,6 +30,7 @@ test('conversation siblings keep distinct identities while loading, recovering a
     },
     'react/jsx-runtime': jsxRuntime,
     '@peer-agent/protocol': { isGlobalBotProfile },
+    './BrowserEvidenceLink': { BrowserEvidenceContext: { Provider: component('EvidenceProvider') } },
     './GlobalConciergeContext': { GlobalConciergeContext: { Provider: component('ConciergeProvider') } },
     './DirectToolApprovalCards': { useDirectToolApprovalCards: () => [], DirectToolApprovalCards: component('DirectToolApprovalCards') },
     '../state/useBotConversation': { useBotConversation: () => conversation },
@@ -55,7 +56,8 @@ test('conversation siblings keep distinct identities while loading, recovering a
   const render = (workspaceId: string, taskWorkspace?: ReactElement) => {
     const tree = exports.BotConversation({ workspaceId, taskWorkspace, profile: {}, modelControls: { views: {} },
       avatar: { kind: 'generated', color: 'lake' }, i18n: { t: (key: string) => key } });
-    const panel = tree.props.children.props.children;
+    assert.equal(tree.type, component('EvidenceProvider'));
+    const panel = tree.props.children.props.children.props.children;
     assert.equal(panel.type, component('BotWorkPanel'), 'one stable panel layout owns the conversation');
     const [convo, matter, task] = panel.props.children;
     assert.equal(matter, undefined);

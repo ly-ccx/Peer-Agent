@@ -1,5 +1,5 @@
 /**
- * 将已解密 Cookie 写入 Electron persist:peer-browser。
+ * 将已解密 Cookie 写入 Electron 当前已登记的浏览会话分区。
  * 调用方负责解密；本模块不接触 Keychain / SQLite。
  */
 

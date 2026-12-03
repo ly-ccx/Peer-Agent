@@ -6,7 +6,7 @@ const REPLY_DETAILS_BUTTON = '.bot-message-action-details, .bot-reply-context > 
 
 /** Search results can retain the previous snapshot while the new query loads. */
 export async function selectBotByName(page, name) {
-  const row = page.locator('.bot-row').filter({ has: page.getByText(name, { exact: true }) });
+  const row = page.locator('.ws-pin[data-entry^="bot:"], .bot-row').filter({ has: page.getByText(name, { exact: true }) });
   if (!await row.count()) await (await openBotListSearch(page)).fill(name);
   await row.click();
   await page.waitForFunction(name => document.querySelector('.bot-composer textarea')?.getAttribute('placeholder')?.includes(name), name);

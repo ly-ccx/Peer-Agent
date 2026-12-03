@@ -4,7 +4,7 @@ import type { BotApprovalDecision } from '@peer-agent/protocol';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
 import { clientApi } from '../../clientApi';
 import type { BotChatCard } from '../state/botConversationState';
-import { DirectApprovalReview } from '../conversation/DirectApprovalReview';
+import { browserApprovalReview, DirectApprovalReview } from '../conversation/DirectApprovalReview';
 import { approvalCardReceipt } from '../state/cardDecisionReceipt';
 import { vaultScopeLabel } from './vaultScopeLabel';
 import { readBotCards } from '../state/botConversationState';
@@ -22,6 +22,7 @@ export function VaultApproval({
   ready: boolean;
 }) {
   const zh = i18n.locale.startsWith('zh');
+  const browser = browserApprovalReview(card.approvalReview, card.refs?.capabilityId ?? card.content);
   const scope = vaultScopeLabel(card.ruleScope, zh);
   const [receipt, setReceipt] = useState<{ state: string; ruleId?: string }>();
   const [busy, setBusy] = useState(false);
@@ -72,6 +73,7 @@ export function VaultApproval({
       });
       if (!result.ok) {
         pending.current = null;
+        if (result.code === 'FILE_SELECTION_CANCELLED') return;
         throw new Error(result.code);
       }
       const actual = approvalCardReceipt(workspaceId, card, result);
@@ -116,7 +118,11 @@ export function VaultApproval({
             title={choice === 'allow_always' ? card.ruleBlockedReason : undefined}
             onClick={() => void decide(choice)}
           >
-            {i18n.t(`workspace.approval.${choice}`)}
+            {choice === 'allow_once' && browser?.upload
+              ? (zh ? '选择文件并允许本次' : 'Choose file and allow once')
+              : choice === 'allow_always' && browser && !card.allowedDecisions?.includes(choice)
+                ? (zh ? '仅支持本次' : 'One-time only')
+                : i18n.t(`workspace.approval.${choice}`)}
           </button>
         ))}
       </div>

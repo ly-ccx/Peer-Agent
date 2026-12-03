@@ -69,6 +69,8 @@ test('browser owner registers Browser, Session Import, and FDA channels once', (
     'browser:hide-fda-drag-float',
     'browser:get-app-drag-target',
     'browser:panel-reveal-ack',
+    'browser:prepare-partition',
+    'browser:control',
   ]);
   assert.deepEqual([...listeners.keys()], [
     'browser:fda-drag-float-dragging',
@@ -192,7 +194,7 @@ test('browser owner preserves FDA payloads and synchronous returnValue semantics
       conversationId: 'conversation-a',
       ok: true,
       status: 'opened',
-    }],
+    }, sender],
     ['set-dragging', { dragging: true }],
     ['hide-float-sync'],
     ['start-app-drag', { appPath: '/Applications/Peer Agent.app' }, sender],
@@ -226,7 +228,7 @@ test('browser owner preserves default empty payloads', () => {
     ['list-session-sites', {}],
     ['import-site-session', {}],
     ['open-fda-settings', {}],
-    ['acknowledge-panel-reveal', {}],
+    ['acknowledge-panel-reveal', {}, sender],
     ['set-dragging', {}],
     ['start-app-drag', {}, sender],
   ]);

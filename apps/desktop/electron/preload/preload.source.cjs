@@ -191,6 +191,13 @@ contextBridge.exposeInMainWorld('peerAgent', {
   // 会话级内嵌浏览器标签控制句柄注册（见 ADR 40 / 46）。
   registerBrowserWebContents: (registration) =>
     ipcRenderer.invoke('browser:register-webcontents', registration),
+  prepareBrowserPartition: conversationId => ipcRenderer.invoke('browser:prepare-partition', { conversationId }),
+  browserControl: payload => ipcRenderer.invoke('browser:control', payload),
+  onBrowserControlState: listener => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('browser:control-state', handler);
+    return () => ipcRenderer.removeListener('browser:control-state', handler);
+  },
   onBrowserPanelRevealRequest: (listener) => {
     const handler = (_event, request) => listener(request);
     ipcRenderer.on('browser:panel-reveal-request', handler);
@@ -229,7 +236,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   listBrowserSessionSites: (profileId) =>
     ipcRenderer.invoke('browser:list-session-sites', { profileId }),
   /**
-   * 导入选定站点 Cookie 到 persist:peer-browser。
+   * 导入选定站点 Cookie 到 当前已登记的浏览会话分区。
    * 仅 Cookie，不导入密码。
    */
   importBrowserSiteSession: (payload) =>

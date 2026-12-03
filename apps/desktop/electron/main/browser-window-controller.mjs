@@ -8,7 +8,7 @@ const same = (a, b) => a && b && ['viewId', 'windowId', 'generation'].every(k =>
 const alive = wc => wc && !wc.isDestroyed();
 /** Owns native chrome + one remote instance. No task, permission, filesystem or script port. */
 export function createBrowserWindowController({ BrowserWindow, WebContentsView, trustedWindows, rendererLocation, preloadPath,
-  getWebContents, getEntry, register, unregister, getOwner, getAppearance = () => ({}), getLocale = () => '',
+  getWebContents, getEntry, register, unregister, getOwner, restoreSource, getAppearance = () => ({}), getLocale = () => '',
   prepareFeedback, popupFeedback, getFeedbackRecipient, isZh = () => false,
   canFocus = () => false, rebuildMenu = () => {}, createId = randomUUID }) {
   const records = new Map(), handoffs = createResourceWindowHandoffs(); let disposed = false, preparing = 0;
@@ -41,6 +41,9 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
     const current = getEntry(r.owner.conversationId);
     if (r.retiring && !disposed && current?.webContentsId === r.view.webContents.id) register({ ...current, available: false, active: true, claimForeground: false });
     else unregister({ webContentsId: r.view.webContents.id, conversationId: r.owner.conversationId, browserTabId: r.tabId });
+    if (!r.retiring && !disposed && current?.webContentsId === r.view.webContents.id) {
+      restoreSource?.(r.sourceSender, r.sourceId, r.owner.conversationId, r.sourceTabId);
+    }
     if (alive(r.view.webContents)) r.view.webContents.close({ waitForBeforeUnload: false }); rebuildMenu();
   };
   async function resolveSource(sender, raw) {
@@ -62,9 +65,9 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
       const found = await resolveSource(sender, raw); if (!found) return fail('scope_denied');
       const win = winCreated = new BrowserWindow({ width: 1040, height: 780, minWidth: 480, minHeight: 400, show: false, title: 'Peer Browser',
         webPreferences: { preload: preloadPath, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false } });
-      const view = new WebContentsView({ webPreferences: { partition: 'persist:peer-browser', sandbox: true,
+      const view = new WebContentsView({ webPreferences: { session: found.source.session, sandbox: true,
         contextIsolation: true, nodeIntegration: false, webviewTag: false, backgroundThrottling: false } });
-      r = { win, view, sourceSender: sender, sourceTabId: found.request.browserTabId, owner: found.owner,
+      r = { win, view, sourceSender: sender, sourceId: found.source.id, sourceTabId: found.request.browserTabId, owner: found.owner,
         identity: { viewId: createId(), windowId: createId(), generation: createId() }, tabId: createId(),
         closed: false, presented: false, sequence: 0, failure: null, ready: false };
       records.set(win.webContents, r); preparing -= 1; counted = false;

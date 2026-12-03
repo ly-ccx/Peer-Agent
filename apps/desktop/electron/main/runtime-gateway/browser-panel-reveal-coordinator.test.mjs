@@ -184,3 +184,20 @@ test('native ready receipt bypasses renderer reveal; native failure cannot fall 
     assert.deepEqual(sent, []);
   } finally { coordinator.dispose(); }
 });
+
+test('one cancelled waiter cannot cancel another caller for the registered guest', async () => {
+  let payload;
+  const reveal = createBrowserPanelRevealCoordinator({
+    broadcast: (_channel, request) => { payload = request; },
+    visibleGuest: () => ({ tab: 'live' }),
+  });
+  const args = { conversationId: 'chat', requireVisible: true };
+  const controller = new AbortController();
+  const first = reveal.ensureBrowserReady({ ...args, signal: controller.signal });
+  const second = reveal.ensureBrowserReady(args);
+  controller.abort();
+  await assert.rejects(first, /BROWSER_CANCELLED/);
+  assert.ok(reveal.acknowledge({ ...payload, visible: true }, {}));
+  assert.deepEqual(await second, { tab: 'live' });
+  reveal.dispose();
+});

@@ -725,10 +725,31 @@ impl InputQueue {
             let (inputs, mut cursor, start, _) = self.delivery_snapshot(ws)?;
             let mut consumed = Vec::new();
             for item in &inputs[start..] {
-                let msg = item.conversation_message()?;
+                let conversation = route(item)?;
+                let mut msg = item.conversation_message()?;
+                if let Some(rows) = item
+                    .resource_feedback
+                    .as_deref()
+                    .filter(|rows| !rows.is_empty())
+                {
+                    if item.workspace_id != ws
+                        || !item.thread_target.is_main()
+                        || peer_protocol::design_selection::reviewed_summary(
+                            rows,
+                            ws,
+                            &conversation,
+                        )
+                        .is_none()
+                    {
+                        return Err(ProjectError::code("history_resource_feedback_unsupported"));
+                    }
+                    msg["resourceFeedback"] = json!(rows);
+                    msg["feedbackOwner"] = json!(ws);
+                    msg["feedbackConversation"] = json!(conversation);
+                }
                 lock.check_owned()?;
                 conversations
-                    .append_message_idempotent(&route(item)?, &msg, &item.created_at, None)
+                    .append_message_idempotent(&conversation, &msg, &item.created_at, None)
                     .map_err(|error| match error.code() {
                         "BACKGROUND_HISTORY_CORRUPT"
                         | "BACKGROUND_HISTORY_LIMIT"

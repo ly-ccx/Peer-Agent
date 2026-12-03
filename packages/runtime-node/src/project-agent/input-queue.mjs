@@ -385,7 +385,7 @@ function normalizeSubmission(input, workspaceId, createdAt, { stored = false } =
   encodeResourceFeedbackTransport(resourceFeedback, uploaded);
   const attachments = uploaded.filter(item => !isInteractiveFeedbackAttachment(item));
   if (!resourceFeedback || resourceFeedback.some(row => row.recipient.workspaceId !== workspaceId)) throw Object.assign(new TypeError('INVALID_RESOURCE_FEEDBACK'), { code: 'INVALID_RESOURCE_FEEDBACK' });
-  if (!text && attachments.length === 0 && !resourceFeedback.some(row => row.resource.kind === 'interactive')) throw new TypeError('text or attachments are required');
+  if (!text && attachments.length === 0 && !resourceFeedback.some(row => row.resource.kind === 'interactive' || row.selection.kind === 'design')) throw new TypeError('text or attachments are required');
   if (text.length > 100_000) throw new TypeError('text is too long');
   const suppliedAt = Date.parse(input?.createdAt);
   const normalized = {

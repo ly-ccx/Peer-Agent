@@ -164,3 +164,82 @@ async fn missing_nested_parent_read_list_search_and_edit_return_recoverable_tool
         "failed read/list/search/edit must never create missing directories"
     );
 }
+
+#[test]
+fn desktop_only_projection_requires_a_registration_for_this_data_home() {
+    use peer_browser::host_bridge::{BoxFuture, DesktopPort, DesktopRegistration};
+    struct Port;
+    impl DesktopPort for Port {
+        fn request<'a>(
+            &'a self,
+            _: &'static str,
+            _: Value,
+            _: &'a CancellationToken,
+            _: std::time::Duration,
+        ) -> BoxFuture<'a, Result<Value, peer_browser::BrowserError>> {
+            panic!("projection must never dispatch");
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let registration = DesktopRegistration::install(home.path(), Arc::new(Port));
+    let projected = |home: &Path| {
+        let mut registry = ProviderRegistry {
+            data_home: Some(home.into()),
+            ..ProviderRegistry::default()
+        };
+        registry.add_browser_if_available(false);
+        registry.browser_targets.is_some()
+    };
+    assert!(projected(home.path()));
+    assert!(!projected(other.path()));
+    drop(registration);
+    assert!(!projected(home.path()));
+}
+
+#[tokio::test]
+#[ignore = "launches a real temporary managed Chromium"]
+async fn classic_registry_awaits_browser_cleanup_and_owns_only_one_manager() {
+    use peer_browser::{
+        TargetKind,
+        managed::{Owner, Visibility},
+    };
+    let profiles = tempfile::tempdir().unwrap();
+    let mut registry = ProviderRegistry::default();
+    let classic = browser::BrowserProvider::classic();
+    let manager = classic.browser_manager().unwrap();
+    registry.register(Box::new(classic));
+    registry.add_browser_if_available(true);
+    assert!(Arc::ptr_eq(
+        registry.browser_targets.as_ref().unwrap(),
+        &manager
+    ));
+    assert_eq!(
+        registry
+            .providers
+            .iter()
+            .filter(|p| p.browser_manager().is_some())
+            .count(),
+        1
+    );
+    let owner = Owner {
+        bot: "@classic-test".into(),
+        conversation: "c".into(),
+        target_key: "page".into(),
+    };
+    let target = manager
+        .open(
+            profiles.path(),
+            owner.clone(),
+            TargetKind::ManagedIsolated,
+            Visibility::Headless,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let path = profiles.path().join(target.profile_id());
+    assert!(path.is_dir());
+    registry.close_browsers().await.unwrap();
+    assert!(!path.exists());
+    assert!(manager.target(&owner).is_err());
+}

@@ -19,6 +19,8 @@ export interface AgentProcessEntry {
 }
 
 export interface BotEvidenceInspect extends ProjectAgentEvidenceReadResult {
+  readonly turnId?: string;
+  readonly matterId?: string;
   readonly ok: boolean;
   readonly evidenceRef: string;
   readonly kind: NonNullable<ProjectAgentEvidenceReadResult['kind']>;

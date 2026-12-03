@@ -1220,6 +1220,25 @@
   }
 
   /* 工具条：导航按钮组 + 地址栏 */
+  .browser-control-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    background: var(--paper-sheet);
+    color: var(--graphite-base);
+  }
+  .browser-control-bar > span:first-child {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+  .browser-control-bar > button {
+    margin-inline-start: auto;
+    background: var(--chrome-keycap-bg);
+  }
+
   .browser-toolbar {
     flex: 0 0 auto;
     display: flex;
@@ -2556,3 +2575,11 @@
 
 .diff-rename-arrow { display: inline-block; vertical-align: -0.15em; margin-inline: 5px; }
 .diff-rename-source { overflow-wrap: anywhere; }
+
+.browser-selection-caption { display: flex; align-items: center; gap: var(--space-2); }
+.browser-selection-thumbnail { width: 36px; height: 27px; image-rendering: pixelated; border-radius: var(--ui-radius-control); }
+
+.browser-frozen-evidence { margin: var(--space-3) 0; }
+.browser-frozen-evidence img { display: block; max-width: 100%; height: auto; margin-top: var(--space-2); }
+
+.browser-control-bar .browser-revoke-observation { color: var(--state-danger); }

@@ -1,3 +1,4 @@
+import { BrowserEvidenceLink } from './BrowserEvidenceLink';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useEffect, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -39,5 +40,23 @@ export function DirectToolApprovalCards({ workspaceId, conversationId, i18n, car
   readonly cards?: readonly BotChatCard[];
 }) {
   const standalone = useDirectToolApprovalCards(workspaceId, cards ? null : conversationId);
-  return <CardView workspaceId={workspaceId} cards={cards ?? standalone} i18n={i18n} />;
+  const visible = cards ?? standalone;
+  const scope = JSON.stringify([workspaceId, conversationId]);
+  const [history, setHistory] = useState<{ scope: string; observations: { turn: string; call: string }[] }>({ scope, observations: [] });
+  useEffect(() => {
+    const completed = visible.flatMap(card => card.refs?.capabilityId === 'local.browser.observe'
+      && card.resolution?.state === 'approved' && card.refs.turnId && card.refs.toolCallId
+      ? [{ turn: card.refs.turnId, call: card.refs.toolCallId }] : []);
+    setHistory(previous => {
+      const retained = previous.scope === scope ? previous.observations : [];
+      const fresh = completed.filter(row => !retained.some(old => row.call === old.call && row.turn === old.turn));
+      return !fresh.length && previous.scope === scope ? previous : { scope, observations: [...retained, ...fresh].slice(-8) };
+    });
+  }, [scope, visible]);
+  return <>
+    {history.scope === scope && history.observations.map(row => <BrowserEvidenceLink key={row.call} workspaceId={workspaceId}
+      turnId={row.turn} toolCallId={row.call} isZh={i18n.locale.startsWith('zh')} />)}
+    <CardView workspaceId={workspaceId} cards={visible} i18n={i18n} />
+  </>;
+
 }

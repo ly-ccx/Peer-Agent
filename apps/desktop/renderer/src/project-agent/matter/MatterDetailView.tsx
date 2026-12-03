@@ -64,6 +64,8 @@ export function MatterEvidence({ refs, onOpen }: { refs: readonly string[]; onOp
     : <span key={ref} className="matter-chip" title={ref}>Evidence {index + 1}</span>)}</div> : null;
 }
 
+type OpenMatterEvidence = (ref: string, turnId?: string, task?: { sessionId: string; planId: string; followUpEpoch: number }) => void;
+
 function ActivityRow({ activity, isZh, onEvidence, onQuote, onRun, steps }: {
   onRun?: () => void; steps?: import('react').ReactNode;
   activity: MatterActivity; isZh: boolean; onEvidence: (ref: string) => void; onQuote: (activity: MatterActivity) => void;
@@ -89,7 +91,7 @@ function ActivityRow({ activity, isZh, onEvidence, onQuote, onRun, steps }: {
 export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, onRun, onEvidence }: {
   workspaceId: string; matterId: string; focusDecision?: boolean; read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean;
-  onRun: (run: MatterRun) => void; onEvidence: (ref: string) => void;
+  onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence;
 }) {
   const detail = read.value;
   const matter = detail?.matter;
@@ -236,10 +238,15 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
                 const payload = activity.payload;
                 const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
                 const run = detail.runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
-                const message = !payload.sourceUnavailable && read.messages.find(item => item.id === payload.messageId);
+                const message = payload.sourceUnavailable ? undefined : read.messages.find(item => item.id === payload.messageId);
                 return <ActivityRow key={activity.activityId} activity={activity} isZh={isZh}
-                  steps={message && message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])} steps={message.directSteps} i18n={i18n}/> : undefined}
-                  onRun={run ? () => onRun(run) : undefined} onEvidence={onEvidence}
+                  steps={message && message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])} steps={message.directSteps} onOpenEvidence={ref => onEvidence(ref, message.turnId)} i18n={i18n}/> : undefined}
+                  onRun={run ? () => onRun(run) : undefined} onEvidence={ref => {
+                    const turn = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
+                    const task = run && typeof target.planId === 'string'
+                      ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch } : undefined;
+                    onEvidence(ref, turn, task);
+                  }}
                   onQuote={item => { setQuote(item); textarea.current?.focus({ preventScroll: true }); }} />;
               })}
             </ol>
@@ -254,7 +261,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
               {remainingMessages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
                 <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
                   {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])}
-                    steps={message.directSteps} i18n={i18n} /> : null}
+                    steps={message.directSteps} onOpenEvidence={ref => onEvidence(ref, message.turnId)} i18n={i18n} /> : null}
                   {message.pending ? <small>{i18n.t('projectAgent.chat.receivedWaiting')}</small> : null}</div>
                 <MatterTime value={message.createdAt} isZh={isZh} /></li>)}
             </ol> : null}
