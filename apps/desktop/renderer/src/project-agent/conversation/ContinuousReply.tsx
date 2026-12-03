@@ -2,6 +2,7 @@ import { GlobalConciergeTurn } from './GlobalConciergeTurn';
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { referencesForReplyParagraph } from '../state/botResourceReference';
 import { useRef } from 'react';
+import { parseQuietReply } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { stripHistoricalLocalRecordForDisplay } from '../../chat/state/historicalLocalRecord';
@@ -12,18 +13,21 @@ import { CardView } from './CardView';
 import { ReplyAnchors } from './ReplyAnchors';
 import type { ReplyAnchor } from '../state/replyReferenceState';
 import { ReplyPresence } from './ReplyPresence';
+import { MessageActionBar, replyDetailsSummary } from './MessageActionBar';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
 import { DirectProcess } from './DirectProcess';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
   readonly actionsReady?: boolean;
+  readonly latest?: boolean;
+  readonly detailsExpanded?: boolean;
   readonly beforeProcessToggle?: () => void;
   readonly workspaceId: string; readonly reply: BotReplyRow; readonly referenceIds: readonly string[];
   readonly anchors: ReadonlyMap<string, ReplyAnchor>; readonly highlighted: boolean; readonly i18n: I18nRuntime;
-  readonly onJump: (id: string) => void; readonly onQuote: (id: string, excerpt: string) => void;
+  readonly onJump: (id: string) => void; readonly onQuote?: (id: string, excerpt: string) => void;
   readonly onReload: () => void; readonly onOpenDetails?: (id: string) => void;
   readonly workIndex: BotWorkIndex; readonly taskRows: readonly BotWorkRow[]; readonly onOpenWork: (sessionId: string) => void;
 }) {
@@ -31,7 +35,8 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
   const message = reply.message;
   const running = isActivityRunning(reply.activity ?? null);
   const isAgentReply = message?.kind === 'agent_reply';
-  const cleanMessageContent = isAgentReply ? stripHistoricalLocalRecordForDisplay(message.content) : '';
+  const cleanMessageContent = isAgentReply
+    ? parseQuietReply(stripHistoricalLocalRecordForDisplay(message.content)).leadingText : '';
   const cleanParagraphs = reply.paragraphs.flatMap((paragraph, index) => {
     const clean = stripHistoricalLocalRecordForDisplay(paragraph.text);
     if (clean) return [{ ...paragraph, text: clean }];
@@ -78,8 +83,14 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
     <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
     <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
-    {isAgentReply && cleanMessageContent.trim() ? <BotSelectionQuote root={body} label={i18n.t('projectAgent.chat.quote')} onQuote={excerpt => onQuote(message.id, excerpt)} /> : null}
-    <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails}
-      onQuote={isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined} />
+    {onQuote && isAgentReply && cleanMessageContent.trim() ? <BotSelectionQuote root={body} label={i18n.t('projectAgent.chat.quote')} onQuote={excerpt => onQuote(message.id, excerpt)} /> : null}
+    {running || !message ? <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails} />
+      : <MessageActionBar i18n={i18n} content={cleanMessageContent} latest={latest}
+        onQuote={onQuote && isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined}
+        details={openDetails ? {
+          summary: replyDetailsSummary(message, i18n.locale),
+          expanded: detailsExpanded,
+          onToggle: openDetails,
+        } : undefined} />}
   </article>;
 }

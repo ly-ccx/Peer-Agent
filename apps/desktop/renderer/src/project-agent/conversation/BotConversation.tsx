@@ -58,6 +58,8 @@ export function BotConversation({
   taskRequest = null,
   replyDetailsId = null,
   replyDetailsTarget = null,
+  expandedReplyId,
+  onCloseReplyDetails,
   workPanelTarget = null,
   taskWorkspace,
   matterPane,
@@ -95,6 +97,8 @@ export function BotConversation({
   readonly taskRequest?: TaskConversationRequest | null;
   readonly replyDetailsId?: string | null;
   readonly replyDetailsTarget?: HTMLElement | null;
+  readonly expandedReplyId?: string | null;
+  readonly onCloseReplyDetails?: () => void;
   readonly workPanelTarget?: HTMLElement | null;
   readonly taskWorkspace?: ReactNode;
   readonly matterPane?: ReactNode;
@@ -283,13 +287,18 @@ export function BotConversation({
           onLocateSession={onLocateSession}
           onOpenMatter={onOpenMatter}
           onOpenMatterEvidence={openEvidence}
-          onOpenDetails={(replyId) => {
-            onInspect?.({
+          expandedReplyId={expandedReplyId}
+          onOpenDetails={onInspect ? (replyId) => {
+            if (expandedReplyId && (expandedReplyId === replyId || relatedReply && replyRowContains(relatedReply, replyId))) {
+              onCloseReplyDetails?.();
+              return;
+            }
+            onInspect({
               replyId,
               evidence: null,
               rounds: null,
             });
-          }}
+          } : undefined}
         />
       )}
       {conversation.stopError ? <p className="bot-thread-error" role="alert">{i18n.t('projectAgent.chat.stopFailed')}</p> : null}

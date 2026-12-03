@@ -60,6 +60,7 @@ export function BotMessageList({
   onOpenMatter,
   onOpenMatterEvidence,
   onOpenDetails,
+  expandedReplyId,
   followRequestId = 0,
   onReload = () => {},
   focusTaskRequest = null,
@@ -90,7 +91,7 @@ export function BotMessageList({
   readonly highlightRequestId?: number;
   readonly i18n: I18nRuntime;
   readonly onJump: (messageId: string) => void;
-  readonly onQuote: (messageId: string, excerpt: string) => void;
+  readonly onQuote?: (messageId: string, excerpt: string) => void;
   readonly onRetry: (inputId: string) => void;
   readonly onDiscard?: (inputId: string) => Promise<import('@peer-agent/protocol').ProjectInputMutationResult> | void;
   readonly onRestoreToDraft?: (inputId: string) => Promise<import('@peer-agent/protocol').ProjectInputMutationResult> | void;
@@ -98,6 +99,7 @@ export function BotMessageList({
   readonly onOpenMatter?: (matter: MatterTarget) => void;
   readonly onOpenMatterEvidence?: (reference: string) => void;
   readonly onOpenDetails?: (replyId: string) => void;
+  readonly expandedReplyId?: string | null;
   readonly focusTaskRequest?: TaskConversationRequest | null;
   /** Sits with the latest line. Kept inside the thread so the unused scroll area cannot open a gap above it. */
   readonly emptyContent?: ReactNode;
@@ -133,6 +135,15 @@ export function BotMessageList({
   const messages = rows.flatMap(row => row.type === 'reply' ? [...row.messages] : row.type === 'message' ? [row.message] : []);
   const anchors = replyAnchorsForMessages(messages, { user: i18n.t('projectAgent.chat.you'), bot: label });
   const replied = repliedUserIds(messages);
+  let latestReply: BotConversationViewRow | undefined;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index];
+    if (row && row.type !== 'separator' && row.message?.kind === 'agent_reply'
+      && (row.type !== 'reply' || !replyRowRunning(row))) {
+      latestReply = row;
+      break;
+    }
+  }
   const loadOlder = async () => {
     if (!onLoadOlder || loadingOlderRef.current) return;
     loadingOlderRef.current = true;
@@ -202,6 +213,7 @@ export function BotMessageList({
         ) : null}
         {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
           i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
+          latest={row === latestReply} detailsExpanded={replyRowContains(row, expandedReplyId)}
           onReload={onReload} onOpenDetails={onOpenDetails} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
         ) : row.message.kind === 'user_input' ? (
@@ -214,6 +226,7 @@ export function BotMessageList({
             workIndex={workIndex}
             anchors={anchors}
             onJump={onJump}
+            onQuote={onQuote ? (excerpt) => onQuote(row.message.id, excerpt) : undefined}
             highlighted={highlighted === row.message.id}
             i18n={i18n}
             onRetry={onRetry}
@@ -266,7 +279,9 @@ export function BotMessageList({
             referenceIds={references.get(row) ?? []}
             i18n={i18n}
             onJump={onJump}
-            onQuote={(excerpt) => onQuote(row.message.id, excerpt)}
+            onQuote={onQuote ? (excerpt) => onQuote(row.message.id, excerpt) : undefined}
+            latest={row === latestReply}
+            detailsExpanded={replyRowContains(row, expandedReplyId)}
             onOpenDetails={onOpenDetails ? () => onOpenDetails(row.message.id) : undefined}
             workIndex={workIndex}
             taskRows={taskReferences.get(row) ?? []}

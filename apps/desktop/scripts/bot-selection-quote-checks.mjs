@@ -100,7 +100,7 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
     // must not turn UI copy into a quote of the body.
     assert.equal(await reply.locator('.bot-cards').count(), 0);
     await reply.evaluate(node => {
-      const range = window.getSelection().getRangeAt(0); range.setEndAfter(node.querySelector('.bot-reply-context'));
+      const range = window.getSelection().getRangeAt(0); range.setEndAfter(node.querySelector('.bot-message-actions'));
       document.dispatchEvent(new Event('selectionchange'));
     });
     await action.waitFor({ state: 'detached' });

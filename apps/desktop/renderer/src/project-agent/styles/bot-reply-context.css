@@ -7,8 +7,6 @@
 .bot-reply-context[data-running="true"] > button,
 .bot-reply:is(:hover, :focus-within) > .bot-reply-context > button,
 .bot-system:is(:hover, :focus-within) > .bot-reply-context > button { opacity: 1; pointer-events: auto; }
-.bot-reply-context[data-quotable="true"] { gap: 14px; flex-wrap: nowrap; }
-.bot-reply-context[data-quotable="true"] > button:last-child { margin-inline-start: auto; min-width: 0; }
 @media (hover: none) { .bot-reply-context > button { opacity: 1; pointer-events: auto; } }
 @media (forced-colors: active) { .bot-reply-context > button { opacity: 1; pointer-events: auto; } }
 .bot-reply-context > button .bot-avatar { width: 18px; height: 18px; flex-basis: 18px; }

@@ -6,7 +6,7 @@ import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage'
 import { stripHistoricalLocalRecordForDisplay } from '../../chat/state/historicalLocalRecord';
 import { BotSelectionQuote } from './BotSelectionQuote';
 import type { BotChatMessage } from '../state/botConversationState';
-import { ReplyContext } from './ReplyContext';
+import { MessageActionBar, replyDetailsSummary } from './MessageActionBar';
 import { CardView } from './CardView';
 import { ReplyAnchors } from './ReplyAnchors';
 import type { ReplyAnchor } from '../state/replyReferenceState';
@@ -27,6 +27,8 @@ export function ReplyBubble({
   onJump,
   onQuote,
   onOpenDetails,
+  detailsExpanded = false,
+  latest = false,
   workIndex,
   taskRows,
   onOpenWork,
@@ -42,8 +44,10 @@ export function ReplyBubble({
   readonly highlighted: boolean;
   readonly i18n: I18nRuntime;
   readonly onJump: (messageId: string) => void;
-  readonly onQuote: (excerpt: string) => void;
+  readonly onQuote?: (excerpt: string) => void;
   readonly onOpenDetails?: () => void;
+  readonly detailsExpanded?: boolean;
+  readonly latest?: boolean;
   readonly workIndex: BotWorkIndex;
   readonly taskRows: readonly BotWorkRow[];
   readonly onOpenWork: (sessionId: string) => void;
@@ -78,9 +82,14 @@ export function ReplyBubble({
       <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={message.meta?.evidenceRefs ?? []} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
       <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
       <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
-      <BotSelectionQuote root={bodyRef} label={i18n.t('projectAgent.chat.quote')} onQuote={onQuote} />
-      <ReplyContext i18n={i18n} onOpenDetails={onOpenDetails}
-        onQuote={cleanContent.trim() ? () => onQuote(cleanContent) : undefined} />
+      {onQuote && cleanContent.trim() ? <BotSelectionQuote root={bodyRef} label={i18n.t('projectAgent.chat.quote')} onQuote={onQuote} /> : null}
+      <MessageActionBar i18n={i18n} content={cleanContent} latest={latest}
+        onQuote={onQuote && cleanContent.trim() ? () => onQuote(cleanContent) : undefined}
+        details={onOpenDetails ? {
+          summary: replyDetailsSummary(message, i18n.locale),
+          expanded: detailsExpanded,
+          onToggle: onOpenDetails,
+        } : undefined} />
     </article>
   );
 }

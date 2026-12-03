@@ -347,6 +347,11 @@ export type TranslationKey =
   | 'projectAgent.chat.disposition.queued'
   | 'projectAgent.chat.disposition.outOfScope'
   | 'projectAgent.chat.quote'
+  | 'projectAgent.chat.copyContent'
+  | 'projectAgent.chat.copied'
+  | 'projectAgent.chat.copyFailed'
+  | 'projectAgent.chat.quoteReply'
+  | 'projectAgent.chat.detailsShort'
   | 'projectAgent.chat.quoteRemove'
   | 'projectAgent.chat.protocolLeakFallback'
   | 'projectAgent.chat.placeholder'
@@ -2289,6 +2294,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.disposition.queued': '已排队',
     'projectAgent.chat.disposition.outOfScope': '这句话针对的是『{title}』，没有影响其他任务',
     'projectAgent.chat.quote': '引用',
+    'projectAgent.chat.copyContent': '复制内容',
+    'projectAgent.chat.copied': '已复制',
+    'projectAgent.chat.copyFailed': '复制失败',
+    'projectAgent.chat.quoteReply': '引用回复',
+    'projectAgent.chat.detailsShort': '详情',
     'projectAgent.chat.quoteRemove': '取消引用',
     'projectAgent.chat.protocolLeakFallback': '该回复仅包含无效的工具调用格式，已自动隐藏。请重试或继续追问。',
     'projectAgent.chat.placeholder': '给 {name} 发消息',
@@ -3969,6 +3979,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.disposition.queued': 'Queued',
     'projectAgent.chat.disposition.outOfScope': 'This message was about “{title}” and did not affect the others',
     'projectAgent.chat.quote': 'Quote',
+    'projectAgent.chat.copyContent': 'Copy',
+    'projectAgent.chat.copied': 'Copied',
+    'projectAgent.chat.copyFailed': 'Copy failed',
+    'projectAgent.chat.quoteReply': 'Quote',
+    'projectAgent.chat.detailsShort': 'Details',
     'projectAgent.chat.quoteRemove': 'Remove quote',
     'projectAgent.chat.protocolLeakFallback': 'This reply contained only invalid tool-call markup and was hidden. Please retry or ask again.',
     'projectAgent.chat.placeholder': 'Message {name}',
