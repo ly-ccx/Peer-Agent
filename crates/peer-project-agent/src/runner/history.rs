@@ -21,6 +21,7 @@ pub(super) struct TurnHistory {
     pub yield_row: Option<Value>,
     boundary: Option<(usize, Value)>,
     segment_start: usize,
+    segment_user_start: usize,
     live: VecDeque<(Value, usize)>,
     live_bytes: usize,
     ordinal: usize,
@@ -129,6 +130,12 @@ impl TurnHistory {
             return;
         }
         if kind == CONTEXT_BOUNDARY_KIND {
+            // Keep identities for existing work and receipts. Their excerpts
+            // can reach the model through reply-anchor repair diagnostics.
+            for user in &mut self.users[self.segment_user_start..] {
+                user.text.clear();
+            }
+            self.segment_user_start = self.users.len();
             self.segment_start = ordinal + 1;
             self.boundary = None;
             self.live.clear();
@@ -353,6 +360,13 @@ mod tests {
             store.append_message_idempotent(id, &row, at, None).unwrap();
         }
         let history = read_turn_history(&store, id, &[], &HashSet::new(), &[]).unwrap();
+        assert!(history.user_ids.contains("old"));
+        assert!(
+            history
+                .users
+                .iter()
+                .any(|user| user.message_id == "old" && user.text.is_empty())
+        );
         let projected = super::super::load_bot_history(home.path(), "ws", &history.model_rows);
         assert_eq!(
             projected.continuity_summary.as_deref(),
