@@ -5,7 +5,7 @@ import type { DrawerSession } from '../state/drawerState';
 import { clientApi } from '../../clientApi';
 import { ExecutorIcon } from '../ExecutorIcon';
 import { PeerIcon } from '../../ui/icons';
-import { matterRunModel, matterRunRole } from './MatterDetailView';
+import { matterRunModel, matterRunRole } from './MatterPrimitives';
 import { matterDisplayTitle } from './matterState';
 
 export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, isZh, titleId, onBot, onMatter, onEvidence }: {

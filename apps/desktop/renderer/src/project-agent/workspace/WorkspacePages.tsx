@@ -1,3 +1,4 @@
+import { CraftedObjectIcon, resolveCraftedObjectKind } from '../../ui/icons';
 import { EmptyState } from '../../ui/EmptyState';
 import { useCallback, useEffect, useState } from 'react';
 import type { PageMatterRef, PageRecord } from '@peer-agent/protocol';
@@ -103,7 +104,7 @@ function PageDetail({
   return (
     <section className="ws-document">
       <header className="ws-actions">
-        <h3>{page.title}</h3>
+        <CraftedObjectIcon kind={resolveCraftedObjectKind(page.title, page.kind === 'matter_dossier' ? page.kind : page.format)} size={32} /><h3>{page.title}</h3>
         {current && 'version' in current && (
           <>
             <small>v{current.version.revision}</small>
@@ -236,8 +237,8 @@ export function WorkspacePages({ zh, botId, initialPage, onMatter }: { initialPa
       </div>
       {rows.map((row) => (
         <div key={row.id} className="ws-line">
-          <button aria-pressed={row.id === selected} onClick={() => setSelected(row.id)}>
-            {row.title}
+          <button className="ws-page-title" aria-pressed={row.id === selected} onClick={() => setSelected(row.id)}>
+            <CraftedObjectIcon kind={resolveCraftedObjectKind(row.title, row.kind === 'matter_dossier' ? row.kind : row.format)} size={28} /><span>{row.title}</span>
           </button>
           <small>
             {row.format ?? 'Matter'} · v{row.revision}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { BrowserControlAction, BrowserSelectionView, BrowserTabChoice } from '@peer-agent/protocol';
 import { CopyButton } from '../../ui/CopyButton';
 import { EmptyState } from '../../ui/EmptyState';
-import { PeerIcon } from '../../ui/icons';
+import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { inputRecoveryFor } from '../state/useInputRecovery';
 import './browser-controls.css';
 import { clientApi } from '../../clientApi';
@@ -123,7 +123,7 @@ function BrowserSelection({ workspaceId, conversationId, zh, onOpenChat }: Props
   const external = selected.filter(row => row.details.targetKind === 'explicit_attach');
   const tabs = instance?.tabs ?? [];
   return <fieldset className="ws-browser-fields" aria-labelledby={titleId} disabled={busy}>
-    <div className="ws-browser-title"><span className="ws-browser-emblem"><PeerIcon name="globe" size={18} /></span><h4 id={titleId}>{zh ? '连接我的 Chrome 浏览器' : 'Connect my Chrome browser'}</h4>
+    <div className="ws-browser-title"><CraftedObjectIcon kind="browser" /><h4 id={titleId}>{zh ? '连接我的 Chrome 浏览器' : 'Connect my Chrome browser'}</h4>
       <small role="status" data-connected={!read.error && Boolean(external.length || instance)}>{read.error ? (zh ? '状态待确认' : 'Status unconfirmed') : external.length || instance ? (zh ? '已连接' : 'Connected') : read.value ? (zh ? '未连接' : 'Disconnected') : (zh ? '读取中…' : 'Loading…')}</small></div>
     <section><h4>{zh ? '1. 连接浏览器' : '1. Connect browser'}</h4>
       <p>{zh ? '在 Chrome 144+ 的 chrome://inspect/#remote-debugging 启用远程调试，并在 Chrome 中确认连接。' : 'Enable remote debugging at chrome://inspect/#remote-debugging in Chrome 144+, then confirm the connection in Chrome.'}</p>

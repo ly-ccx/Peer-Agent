@@ -1,3 +1,6 @@
+import type { MatterRun } from '@peer-agent/protocol';
+import type { BotWorkIndex } from '../state/botWorkState';
+import type { DrawerSession } from '../state/drawerState';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterGit, MatterStatus, MatterSummary } from '@peer-agent/protocol';
@@ -62,11 +65,27 @@ export function MatterLineage({ git, isZh }: { git?: MatterGit | null; isZh: boo
 }
 
 const runLabels: Record<string, readonly [string, string]> = {
-  settled: ['已结束', 'Finished'], succeeded: ['已完成', 'Completed'], completed: ['已完成', 'Completed'],
+  queued: ['排队中', 'Queued'], running: ['运行中', 'Running'], settled: ['已结束', 'Finished'], succeeded: ['已完成', 'Completed'], completed: ['已完成', 'Completed'],
   waiting: ['等待中', 'Waiting'], unknown: ['结果待核对', 'Outcome unconfirmed'],
 };
 export function matterRunStatusLabel(status: string, i18n: I18nRuntime) {
   const known = WORK_SESSION_STATUSES.find(value => value === status);
   return known ? i18n.t(`projectAgent.chat.sessionState.${known}`)
     : runLabels[status]?.[i18n.locale.startsWith('zh') ? 0 : 1] ?? (i18n.locale.startsWith('zh') ? '状态待确认' : 'Status unconfirmed');
+}
+
+export function runSession(run: MatterRun, workIndex: BotWorkIndex): DrawerSession | undefined {
+  const session = workIndex.byId.get(run.sessionId);
+  return session && (session.followUpEpoch ?? 0) === run.followUpEpoch ? session : undefined;
+}
+
+export function matterRunRole(run: MatterRun, session: DrawerSession | undefined, isZh: boolean) {
+  return session?.title || (run.executionMode === 'read_only_review'
+    ? (isZh ? '审阅' : 'Review')
+    : (run.role === 'worker' ? (isZh ? '协作助手' : 'Worker') : run.role));
+}
+
+export function matterRunModel(session: DrawerSession | undefined, isZh: boolean) {
+  return [session?.modelLabel || (isZh ? '模型缺失' : 'Model unavailable'),
+    session?.modelEffort || (isZh ? '强度缺失' : 'Effort unavailable')].join(' · ');
 }

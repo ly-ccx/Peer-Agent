@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { resolveCraftedObjectKind } from '../ui/icons/craftedObjectKind.ts';
 import * as bindings from './deliveryBindingState.ts';
 const jsx = { jsx: (type: unknown, props: object) => ({ type, props }), jsxs: (type: unknown, props: object) => ({ type, props }) };
 function load(file: string, modules: Record<string, unknown>) {
@@ -20,7 +21,7 @@ test('saved summaries remain literal and explicitly incomplete; an empty deliver
   const history = load('./DeliveryHistory.tsx', { './file-preview/RasterImageView': { RasterImageView: 'image' } });
   const tree = history.DeliveryHistory({ delivery, isZh: true }); assert.ok(text(tree).includes('+saved')); assert.ok(text(tree).includes('未保存完整历史正文'));
   const opened: any[] = [];
-  const list = load('../project-agent/drawer/EvidenceDeliveries.tsx', { '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': { PeerIcon: 'icon' },
+  const list = load('../project-agent/drawer/EvidenceDeliveries.tsx', { '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': { PeerIcon: 'icon', CraftedObjectIcon: 'object-icon', resolveCraftedObjectKind },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ ready: true, openDelivery: (value: any, options: any) => opened.push({ value, options }) }) }, '../../workbench/DeliveryHistory': { DeliveryHistory: 'history' } });
   assert.equal(list.EvidenceDeliveries({ deliveries: [], isZh: true }), null);
   const fromDetail = { workspaceId: 'bot', kind: 'evidence', evidenceRef: binding.evidenceRef };
@@ -52,7 +53,7 @@ test('an interactive card names the fixed result and opens the domain reference 
   const history = load('./DeliveryHistory.tsx', { './file-preview/RasterImageView': { RasterImageView: 'image' } });
   assert.ok(text(history.DeliveryHistory({ delivery: result, isZh: true })).includes('固定版本'));
   const opened: any[] = [];
-  const list = load('../project-agent/drawer/EvidenceDeliveries.tsx', { '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': { PeerIcon: 'icon' },
+  const list = load('../project-agent/drawer/EvidenceDeliveries.tsx', { '../../app/components/MotionDetails': { MotionDetails: 'details' }, '../../ui/icons': { PeerIcon: 'icon', CraftedObjectIcon: 'object-icon', resolveCraftedObjectKind },
     '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({ ready: true, openDelivery: (value: any) => opened.push(value) }) }, '../../workbench/DeliveryHistory': { DeliveryHistory: 'history' } });
   const tree = list.EvidenceDeliveries({ deliveries: [result], isZh: true }), button = find(tree, node => node.type === 'button');
   assert.equal(button.props.disabled, false); assert.equal(text(button), '打开交互结果');

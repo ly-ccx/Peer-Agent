@@ -29,6 +29,8 @@ export interface ImageLightboxSource {
   readonly name?: string;
   /** 已就绪的图片 dataUrl；缺失时按引用或真实路径加载。 */
   readonly dataUrl?: string;
+  /** Read a governed historical image by its owning reference, including on retry. */
+  readonly load?: () => Promise<string>;
   readonly inputImage?: InputImageReference;
   /** An attachment display name alone must never be interpreted as a path. */
   readonly displayNameOnly?: boolean;
@@ -59,24 +61,37 @@ function looksLikeRealPath(path: string): boolean {
  */
 export function ImageLightbox({
   source,
+  navigation,
   isZh,
   onClose,
 }: {
   readonly source: ImageLightboxSource;
+  readonly navigation?: { index: number; total: number; go: (index: number) => void };
   readonly isZh: boolean;
   readonly onClose: () => void;
 }) {
+  useEffect(() => {
+    if (!navigation) return;
+    function navigate(event: KeyboardEvent) {
+      if (!navigation || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const step = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+      const next = navigation.index + step;
+      if (step && next >= 0 && next < navigation.total) { event.preventDefault(); navigation.go(next); }
+    }
+    window.addEventListener('keydown', navigate);
+    return () => window.removeEventListener('keydown', navigate);
+  }, [navigation]);
   const fileName = source.name ?? source.path.split(/[\\/]/).pop() ?? source.path;
   const ref = source.inputImage;
   const realPath = !ref && !source.displayNameOnly && looksLikeRealPath(source.path) ? source.path : null;
-  const identity = useMemo(() => ({ path: source.path, dataUrl: source.dataUrl, realPath,
+  const identity = useMemo(() => ({ path: source.path, dataUrl: source.dataUrl, load: source.load, realPath,
     workspaceId: ref?.workspaceId, digest: ref?.blobDigest, mime: ref?.mimeType }),
-  [source.path, source.dataUrl, realPath, ref?.workspaceId, ref?.blobDigest, ref?.mimeType]);
+  [source.path, source.dataUrl, source.load, realPath, ref?.workspaceId, ref?.blobDigest, ref?.mimeType]);
   const [attempt, setAttempt] = useState(0);
   const retrySource = useMemo(() => ({ skipInline: false }), [identity]);
   const image = useResourceRead(identity, async () => {
     const url = (!retrySource.skipInline && source.dataUrl) ||
-      (ref ? await loadInputImageDataUrl(ref) : realPath ? await loadLocalImageDataUrl(realPath) : null);
+      (source.load ? await source.load() : ref ? await loadInputImageDataUrl(ref) : realPath ? await loadLocalImageDataUrl(realPath) : null);
     if (!url?.startsWith('data:image/')) throw Error('IMAGE_UNAVAILABLE');
     return url;
   });
@@ -88,7 +103,7 @@ export function ImageLightbox({
   const copied = actions.get('copy').confirmed;
   useEffect(() => { setAttempt(0); setZoomed(false); setDims(null); setDecodeFailed(false); }, [identity]);
   const retry = () => {
-    retrySource.skipInline = Boolean(ref || realPath);
+    retrySource.skipInline = Boolean(source.load || ref || realPath);
     if (realPath) invalidateLocalImagePreview(realPath);
     setDecodeFailed(false); setDims(null); setZoomed(false); setAttempt(value => value + 1);
     void image.reload();
@@ -152,6 +167,13 @@ export function ImageLightbox({
               </span>
             </div>
             <div className="markdown-local-image-lightbox-actions">
+              {navigation && navigation.total > 1 && <>
+                <button type="button" aria-label={isZh ? '上一张' : 'Previous image'} disabled={navigation.index === 0}
+                  onClick={() => navigation.go(navigation.index - 1)}><PeerIcon name="chevronLeft" size={15} /></button>
+                <span aria-live="polite">{navigation.index + 1} / {navigation.total}</span>
+                <button type="button" aria-label={isZh ? '下一张' : 'Next image'} disabled={navigation.index + 1 === navigation.total}
+                  onClick={() => navigation.go(navigation.index + 1)}><PeerIcon name="chevronRight" size={15} /></button>
+              </>}
               {source.sizeLabel ? (
                 <span className="markdown-local-image-lightbox-dims">{source.sizeLabel}</span>
               ) : null}

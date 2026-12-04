@@ -333,9 +333,9 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   }
   await requestApproval();
   const owner = page.locator('.ws-owner').last();
-  assert.match(await owner.innerText(), /审批归属原发言 Bot · peer-dev/);
+  assert.match(await owner.innerText(), /发起审批的机器人 · peer-dev/);
   assert.equal(await owner.locator('.ws-approval-scope').innerText(), '作用范围：页面 · ' + doc.record.id);
-  assert.equal(await page.locator('.ws-matter>header>b svg, .ws-events .ws-line .inline-icon').count(), 2);
+  assert.equal(await page.locator('.ws-matter>header>b [data-crafted-kind="matter"], .ws-events .ws-line [data-crafted-kind="matter"]').count(), 2);
   assert.equal(
     await page.locator('.ws-composer textarea').evaluate((el) => getComputedStyle(el).resize),
     'none',
@@ -583,7 +583,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     })
   ).routine;
   await button('返回工作现场').click();
-  await button('自动化与守望').click();
+  await button('自动任务与事件提醒').click();
   assert.equal(await button('当前项目').getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByRole('button', { name: /联调日报/ }).filter({has: page.locator('b')}).count(), 0);
   await button('全部项目').click();

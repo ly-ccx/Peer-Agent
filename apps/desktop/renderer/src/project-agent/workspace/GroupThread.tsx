@@ -1,7 +1,7 @@
 import { OverflowMenu } from '../../app/components/OverflowMenu';
 import { Overlay } from '../../app/components/Overlay';
 import { editMentions, groupApprovalOwner } from './groupMessageState';
-import { PeerIcon } from '../../ui/icons';
+import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { resolveCatTheme } from '../botCatParts';
 import { type CSSProperties, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type {
@@ -76,7 +76,7 @@ function MatterLink({
   return (
     <div className="ws-line">
       <span>
-        <PeerIcon name="fileText" className="inline-icon" size={14} />
+        <CraftedObjectIcon kind="matter" size={28} />
         {zh ? '任务书' : 'Matter'} {state.data && '#' + state.data.number + ' · ' + state.data.title}
         {origin && <small>{zh ? '来源' : 'From'} · {origin}</small>}
       </span>

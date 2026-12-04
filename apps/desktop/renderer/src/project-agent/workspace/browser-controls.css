@@ -66,8 +66,6 @@
 .ws-browser-title, .ws-browser-tab { display: flex; align-items: center; gap: 8px; }
 .ws-browser-fields h4 { margin: 0; font-size: 13px; }
 .ws-browser-title h4 { font-size: 16px; }
-.ws-browser-emblem { display: grid; place-items: center; width: 32px; height: 32px; flex: none;
-  color: var(--state-success); background: var(--state-success-soft); border-radius: var(--ui-radius-control); }
 .ws-browser-title > small { padding: 3px 8px; border-radius: var(--ui-radius-pill); background: var(--control-fill); }
 .ws-browser-title > small[data-connected="true"] { color: var(--state-success); background: var(--state-success-soft); }
 .ws-browser-title > small, .ws-browser-tab > small { margin-inline-start: auto; }

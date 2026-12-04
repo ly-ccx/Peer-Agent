@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Overlay } from '../../app/components/Overlay';
-import { PeerIcon } from '../../ui/icons';
+import { CraftedObjectIcon, resolveCraftedObjectKind, PeerIcon } from '../../ui/icons';
 import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
 import { DiffViewer } from '../../workbench/file-preview/DiffViewer';
 import type { BotDocumentReference } from '@peer-agent/protocol';
@@ -30,7 +30,7 @@ export function BotWorkMaterials({ materials, i18n, onOpenTask }: {
         data-document-preview-open={material.preview ? undefined : material.reference?.path}
         onClick={event => open(material, event.currentTarget)}>
         {material.preview?.kind === 'image' ? <img className="bot-work-panel-thumbnail" src={material.preview.dataUrl} alt="" loading="lazy" />
-          : <span className="bot-work-panel-material-icon"><PeerIcon name={material.kind === 'image' ? 'image' : material.kind === 'code' ? 'terminal' : 'fileText'} size={18} /></span>}
+          : <CraftedObjectIcon kind={resolveCraftedObjectKind(material.reference?.path ?? material.label, material.kind)} size={32} />}
         <span className="bot-work-panel-material-copy"><strong>{material.label}</strong>
           <span>{i18n.t(`projectAgent.workPanel.${material.kind}`)} · {i18n.t(`projectAgent.workPanel.${material.source}`)}</span>
           {material.sourceLabel ? <span>{material.sourceLabel}</span> : null}

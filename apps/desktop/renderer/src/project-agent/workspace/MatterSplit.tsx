@@ -1,3 +1,4 @@
+import { TaskCancellationProvider } from '../state/TaskCancellation';
 import { MatterBreadcrumb } from '../matter/MatterBreadcrumb';
 import { useCallback, useId, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -5,7 +6,7 @@ import { EvidenceView } from '../drawer/EvidenceView';
 import { readDrawerSession } from '../state/drawerState';
 import { indexBotWork } from '../state/botWorkState';
 import { useWorkspaceRead } from './workspaceRead';
-import { PeerIcon } from '../../ui/icons';
+import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterRun, PageMatterRef } from '@peer-agent/protocol';
 import { MatterDetailView } from '../matter/MatterDetailView';
@@ -58,6 +59,16 @@ export function MatterSplit({
   const matter = read.value?.matter;
   const zh = i18n.locale.startsWith('zh');
   const source = matter?.source;
+  const pane = <MatterDetailView
+    {...target}
+    read={read}
+    hidden={!!evidence}
+    workIndex={work ?? sessions.data ?? indexBotWork([], false)}
+    i18n={i18n}
+    isZh={zh}
+    onEvidence={(evidenceRef, turnId, task) => setEvidence({ evidenceRef, turnId, task, matterId: target.matterId })}
+    onRun={run => { if (matter) onRun(matter, run); }}
+  />;
   return (
     <aside className="ws-matter" data-full={full}>
       <header className="ws-actions">
@@ -73,7 +84,7 @@ export function MatterSplit({
           />
         ) : (
           <b>
-            <PeerIcon name="fileText" className="inline-icon" size={14} />
+            <CraftedObjectIcon kind="matter" size={18} />
             {matter ? '#' + matter.number + ' ' + matter.title : zh ? '任务书' : 'Matter'}
           </b>
         )}
@@ -97,18 +108,10 @@ export function MatterSplit({
           <EvidenceView evidence={evidence} task={evidence.task} workspaceId={target.workspaceId} i18n={i18n} />
         </section>
       )}
-      <MatterDetailView
-        {...target}
-        read={read}
-        hidden={!!evidence}
-        workIndex={work ?? sessions.data ?? indexBotWork([], false)}
-        i18n={i18n}
-        isZh={zh}
-        onEvidence={(evidenceRef, turnId, task) => setEvidence({ evidenceRef, turnId, task, matterId: target.matterId })}
-        onRun={(run) => {
-          if (matter) onRun(matter, run);
-        }}
-      />
+      {work ? pane : <TaskCancellationProvider workspaceId={target.workspaceId} onRefresh={async () => {
+        sessions.refresh();
+        await read.reload();
+      }}>{pane}</TaskCancellationProvider>}
     </aside>
   );
 }

@@ -4,7 +4,8 @@ export function taskCancellationFocus(trigger: HTMLButtonElement): (accepted: bo
   if (document.activeElement !== trigger) return () => {};
   const detail = trigger.closest('.bot-task-detail');
   const workspace = trigger.closest('.bot-task-workspace');
-  const returnTo = detail?.querySelector<HTMLElement>('.bot-task-back')
+  const returnTo = trigger.closest('.matter-run-chip')?.querySelector<HTMLElement>('.matter-run-open')
+    ?? detail?.querySelector<HTMLElement>('.bot-task-back')
     ?? trigger.closest('.bot-work-row')?.querySelector<HTMLElement>('summary')
     ?? workspace?.closest('.bot-main-thread')?.querySelector<HTMLElement>('.bot-crumb-parent');
   let accepted = false;
