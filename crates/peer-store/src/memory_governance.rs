@@ -575,7 +575,7 @@ impl MemoryGovernance {
     }
 
     // The request-scoped reader already holds the WAL open through admission.
-    pub(crate) fn hold_retrieval_connection(&self) -> Result<impl Drop> {
+    pub(crate) fn hold_retrieval_connection(&self) -> Result<Option<Connection>> {
         self.retry(&|| false, || {
             if self.retrieval_connection.is_some() {
                 Ok(None)
