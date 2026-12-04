@@ -101,14 +101,17 @@ impl MemoryDirectory {
         };
         #[cfg(windows)]
         let file = {
-            if create {
-                match fs::create_dir(&path) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                    Err(error) => return Err(safe_io(error)),
+            match open_directory(&path) {
+                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                    match fs::create_dir(&path) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(error) => return Err(safe_io(error)),
+                    }
+                    open_directory(&path).map_err(safe_io)?
                 }
+                opened => opened.map_err(safe_io)?,
             }
-            open_directory(&path).map_err(safe_io)?
         };
         if !plain_dir(&file.metadata().map_err(safe_io)?) {
             return Err(Code::PathEscape);
@@ -121,7 +124,15 @@ impl MemoryDirectory {
         result.check_current()?;
         // Reject a differently spelled path resolving to the same entry on
         // case-insensitive filesystems, including the workspace scope component.
-        if !self.names()?.iter().any(|entry| entry == name) {
+        let mut exact = false;
+        for entry in fs::read_dir(&self.path).map_err(safe_io)? {
+            if entry.map_err(safe_io)?.file_name() == name {
+                exact = true;
+                break;
+            }
+        }
+        self.check_current()?;
+        if !exact {
             return Err(Code::PathEscape);
         }
         Ok(result)

@@ -139,7 +139,7 @@ async fn real_project_turns_use_approval_claim_evidence_and_settlement() {
     };
 
     let mut approved = Decision {
-        next: LocalPermissionDecision::ApproveSession,
+        next: LocalPermissionDecision::Approve,
         prompts: Vec::new(),
     };
     let mut direct = runtime

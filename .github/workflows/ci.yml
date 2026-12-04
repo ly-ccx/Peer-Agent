@@ -172,11 +172,16 @@ jobs:
         run: cargo check --locked --workspace
 
       - name: Measure Windows Published memory and verify archive replacement
+        id: windows-memory-eval
         shell: pwsh
         run: |
+          $benchmark = 'memory::eval_harness::published_500_topics_cold_rebuild_and_hot_lookup'
+          cargo test --locked -p peer-project-agent --lib $benchmark -- --exact --nocapture --test-threads=1
+          $performance = $LASTEXITCODE
           cargo test --locked -p peer-store --lib memory_migration_io::tests -- --nocapture --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p peer-project-agent --lib memory::eval_harness -- --nocapture --test-threads=1
+          $archive = $LASTEXITCODE
+          cargo test --locked -p peer-project-agent --lib memory::eval_harness -- --skip $benchmark --nocapture --test-threads=1
+          if ($performance -ne 0 -or $archive -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Verify Windows JavaScript and Rust model lock recovery
         shell: pwsh
@@ -213,6 +218,10 @@ jobs:
 
       - name: Build Windows release binaries (peer-native + peer-credential-helper)
         run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
+
+      - name: Measure Published memory in Windows release mode
+        if: ${{ !cancelled() && (success() || steps.windows-memory-eval.outcome == 'failure') }}
+        run: cargo test --locked --release -p peer-project-agent --lib memory::eval_harness::published_500_topics_cold_rebuild_and_hot_lookup -- --exact --nocapture --test-threads=1
 
       - name: Build credential helper test fixture for Windows unit tests
         run: cargo build --locked -p peer-credential-helper --features test-fixtures --example vault-fixture
