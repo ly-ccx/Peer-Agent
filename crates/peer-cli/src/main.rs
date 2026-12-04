@@ -9,6 +9,15 @@ use std::{
 const SHELL_CONTRACT: &str =
     include_str!("../../../packages/protocol/contracts/native-cli/shell-completions.json");
 
+fn write_help_template(out: &mut impl Write, template: &str) -> io::Result<()> {
+    write!(
+        out,
+        "peer {}\n\n{}",
+        VERSION.trim(),
+        template.replace("\r\n", "\n")
+    )
+}
+
 fn stamp_help_version(template: &str) -> String {
     if let Some((first, rest)) = template.split_once('\n')
         && first.starts_with("peer ")
@@ -62,12 +71,7 @@ fn run() -> io::Result<CliExit> {
         }
         Command::Version => finish_stdout(writeln!(out, "peer {}", VERSION.trim()))?,
         Command::Help => {
-            finish_stdout(write!(
-                out,
-                "peer {}\n\n{}",
-                VERSION.trim(),
-                include_str!("root-help.txt")
-            ))?;
+            finish_stdout(write_help_template(&mut out, include_str!("root-help.txt")))?;
         }
 
         Command::Update { check_only } => {
@@ -83,11 +87,9 @@ fn run() -> io::Result<CliExit> {
             finish_stdout(write!(out, "{}", data["scripts"][&shell].as_str().unwrap()))?;
         }
         Command::CompletionsHelp => {
-            finish_stdout(write!(
-                out,
-                "peer {}\n\n{}",
-                VERSION.trim(),
-                include_str!("completions-help.txt")
+            finish_stdout(write_help_template(
+                &mut out,
+                include_str!("completions-help.txt"),
             ))?;
         }
         Command::ShellHelp(topic) => {
@@ -206,4 +208,19 @@ fn run() -> io::Result<CliExit> {
         }
     }
     Ok(CliExit::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_template_preserves_blank_lines_and_final_lf_across_checkouts() {
+        let expected = format!("peer {}\n\nUsage:\n\n  peer\n", VERSION.trim());
+        for template in ["Usage:\n\n  peer\n", "Usage:\r\n\r\n  peer\r\n"] {
+            let mut out = Vec::new();
+            write_help_template(&mut out, template).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
 }
