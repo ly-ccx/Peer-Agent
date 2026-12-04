@@ -150,6 +150,9 @@ test('work directories and permissions settings are available through the RC.51 
   await otherRoutine.waitFor();
   await button('返回工作现场').click();
 
+  // Include the complete ledger and browser card in the settings evidence.
+  // The separate browser controls regression verifies scrolling at 960px.
+  await page.setViewportSize({ width: 1440, height: 1080 });
   await page.locator('.bot-app-menu-button').click();
   await page.getByRole('menuitem', { name: '设置', exact: true }).click();
   await button('规则与授权').click();
