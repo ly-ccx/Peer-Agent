@@ -1698,6 +1698,7 @@ impl<'a> ClassicSession<'a> {
             return true;
         }
         let once_only = approval.card.once_only;
+        let allow_cancel = approval.project_review.is_some();
         let shown_at = approval.shown_at;
         let no_ctrl_alt = !key
             .modifiers
@@ -1717,11 +1718,19 @@ impl<'a> ClassicSession<'a> {
         };
         match key.code {
             KeyCode::Up | KeyCode::Left => {
-                approval.selected = (approval.selected + 2) % 3;
+                approval.selected = if once_only && !allow_cancel {
+                    if approval.selected == 0 { 2 } else { 0 }
+                } else {
+                    (approval.selected + 2) % 3
+                };
                 true
             }
             KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
-                approval.selected = (approval.selected + 1) % 3;
+                approval.selected = if once_only && !allow_cancel {
+                    if approval.selected == 0 { 2 } else { 0 }
+                } else {
+                    (approval.selected + 1) % 3
+                };
                 true
             }
             KeyCode::Char('1') | KeyCode::Char('y') | KeyCode::Char('Y') if no_ctrl_alt => {
@@ -1734,6 +1743,9 @@ impl<'a> ClassicSession<'a> {
                 true
             }
             KeyCode::Char('2') if no_ctrl_alt => {
+                if once_only && !allow_cancel {
+                    return true;
+                }
                 if !check_viewport(self) {
                     return true;
                 }
@@ -1758,7 +1770,8 @@ impl<'a> ClassicSession<'a> {
             KeyCode::Enter if key.modifiers.is_empty() => {
                 let decision = match approval.selected.min(2) {
                     0 => LocalPermissionDecision::Approve,
-                    1 if once_only => LocalPermissionDecision::Cancel,
+                    1 if once_only && allow_cancel => LocalPermissionDecision::Cancel,
+                    1 if once_only => return true,
                     1 => LocalPermissionDecision::ApproveSession,
                     _ => LocalPermissionDecision::Deny,
                 };

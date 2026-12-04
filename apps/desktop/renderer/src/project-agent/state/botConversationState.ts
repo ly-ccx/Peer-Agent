@@ -53,7 +53,7 @@ export interface BotChatCard {
   readonly content: string;
   readonly approvalReview?: string;
   readonly policyRevision?: number | string;
-  readonly allowedDecisions?: readonly import('@peer-agent/protocol').BotApprovalDecision[];
+  readonly allowedDecisions?: readonly (import('@peer-agent/protocol').BotApprovalDecision | import('@peer-agent/protocol').WorkerApprovalDecision)[];
   readonly ruleScope?: string;
   readonly ruleBlockedReason?: string;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
@@ -786,7 +786,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
       cardId,
       kind: readString(record.kind) || 'card',
       ...(typeof record.policyRevision === 'string' || typeof record.policyRevision === 'number' ? { policyRevision: record.policyRevision } : {}),
-      ...(Array.isArray(record.allowedDecisions) ? { allowedDecisions: record.allowedDecisions.filter((d): d is import('@peer-agent/protocol').BotApprovalDecision => d === 'allow_once' || d === 'allow_always' || d === 'deny') } : {}),
+      ...(Array.isArray(record.allowedDecisions) ? { allowedDecisions: record.allowedDecisions.filter((d): d is NonNullable<BotChatCard['allowedDecisions']>[number] => d === 'allow_once' || d === 'allow_always' || d === 'allow_task' || d === 'deny') } : {}),
       ...(record.suggestedRuleScope ? { ruleScope: JSON.stringify(record.suggestedRuleScope) } : {}),
       ...(typeof record.persistentRuleBlockedReason === 'string' ? { ruleBlockedReason: record.persistentRuleBlockedReason } : {}),
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),

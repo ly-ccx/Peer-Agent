@@ -23,6 +23,10 @@ pub(super) fn redact(raw: &str) -> String {
     if end < raw.len() {
         text.push_str("\n...[preview truncated]");
     }
+    redact_patterns(text)
+}
+
+fn redact_patterns(mut text: String) -> String {
     static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     for (re, to) in RE.get_or_init(|| {
         vec![
@@ -45,9 +49,12 @@ pub(super) fn redact(raw: &str) -> String {
     text
 }
 pub(super) fn origin(raw: &str) -> String {
+    redact_origin(redact(raw))
+}
+
+fn redact_origin(text: String) -> String {
     static URL: OnceLock<Regex> = OnceLock::new();
     static QUERY: OnceLock<Regex> = OnceLock::new();
-    let text = redact(raw);
     let text = URL
         .get_or_init(|| regex(&format!(r"((?i-u:[a-z][a-z0-9+.-]*)://)[^/{WS}]*@")))
         .replace_all(&text, "${1}[redacted]@");
@@ -60,6 +67,17 @@ pub(super) fn origin(raw: &str) -> String {
         .replace_all(&text, "${1}[redacted]")
         .into_owned()
 }
+// Review receives bounded input. Remove sensitive values before serializing it.
+pub(crate) fn redact_approval(raw: &str) -> String {
+    static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
+    let protected = CREDENTIAL
+        .get_or_init(|| regex(
+            r#"(?i:((?:\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|token|secret|password)\s*[=:]\s*|--(?:[a-z0-9_-]*-)?(?:api[_-]?key|token|secret|password)\s+))(?:'[^']*'|"[^"]*"|[^\s,;]+))"#,
+        ))
+        .replace_all(raw, "${1}[REDACTED]");
+    redact_origin(redact_patterns(protected.into_owned()))
+}
+
 pub(super) struct JsonLimit(pub usize);
 impl Write for JsonLimit {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

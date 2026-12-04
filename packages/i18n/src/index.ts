@@ -565,6 +565,13 @@ export type TranslationKey =
   | 'projectAgent.direct.runTool'
   | 'projectAgent.direct.awaitingApproval'
   | 'projectAgent.direct.allowOnce'
+  | 'projectAgent.direct.noOsSandbox'
+  | 'projectAgent.direct.hookAsk'
+  | 'projectAgent.direct.askAccess'
+  | 'projectAgent.direct.missingReview'
+  | 'projectAgent.direct.onceOnlyReason'
+  | 'projectAgent.direct.risk'
+  | 'access.full_local_hint'
   | 'projectAgent.direct.path'
   | 'projectAgent.direct.writePreview'
   | 'projectAgent.direct.editBefore'
@@ -2545,7 +2552,14 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.readSkill': '读取技能',
     'projectAgent.direct.runTool': '调用工具',
     'projectAgent.direct.awaitingApproval': '等待批准',
-    'projectAgent.direct.allowOnce': '允许一次',
+    'projectAgent.direct.allowOnce': '仅这一次',
+    'projectAgent.direct.noOsSandbox': '当前子进程尚无系统级文件系统沙箱，仅支持单次确认。',
+    'projectAgent.direct.hookAsk': '预执行 Hook 要求先确认此操作。',
+    'projectAgent.direct.askAccess': '当前访问档位要求先确认此本地操作。',
+    'projectAgent.direct.missingReview': '缺少可审核命令详情。请拒绝此请求，再从原任务重新发起操作。',
+    'projectAgent.direct.onceOnlyReason': '此请求的授权范围仅限当前调用。',
+    'projectAgent.direct.risk': '风险 {value}',
+    'access.full_local_hint': '自动放行已准入的本地调用，包括工作树内合规命令。越界和破坏性命令仍会被拒绝，预执行 Hook 询问、重签复查与后台例外仍适用。工作树命令当前缺少系统级文件系统隔离。',
     'projectAgent.direct.path': '目标路径：{value}',
     'projectAgent.direct.writePreview': '写入预览：{value}',
     'projectAgent.direct.editBefore': '原片段：{value}',
@@ -4265,6 +4279,13 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.runTool': 'Run tool',
     'projectAgent.direct.awaitingApproval': 'Awaiting approval',
     'projectAgent.direct.allowOnce': 'Allow once',
+    'projectAgent.direct.noOsSandbox': 'This child process has no OS filesystem sandbox. Only one-time approval is available.',
+    'projectAgent.direct.hookAsk': 'The pre-execution hook requires confirmation before this call.',
+    'projectAgent.direct.askAccess': 'The current access level requires approval before this local action.',
+    'projectAgent.direct.missingReview': 'Review details are missing. Deny this request, then reissue the action from its task.',
+    'projectAgent.direct.onceOnlyReason': 'Authorization for this request is limited to the current call.',
+    'projectAgent.direct.risk': 'Risk {value}',
+    'access.full_local_hint': 'Automatically allow admitted local calls, including compliant worktree commands. Out-of-scope and destructive commands remain blocked. Pre-execution hook prompts, reissue checks, and background exceptions still apply. Worktree commands currently lack OS filesystem isolation.',
     'projectAgent.direct.path': 'Path: {value}',
     'projectAgent.direct.writePreview': 'Write preview: {value}',
     'projectAgent.direct.editBefore': 'Before: {value}',

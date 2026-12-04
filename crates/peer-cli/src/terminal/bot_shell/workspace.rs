@@ -1000,6 +1000,7 @@ impl WorkspaceView {
                 frame,
                 &text,
                 blocked,
+                false,
                 self.selected,
                 locale,
                 palette,

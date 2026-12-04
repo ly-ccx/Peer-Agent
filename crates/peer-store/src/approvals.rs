@@ -59,11 +59,24 @@ pub struct HostApproval<'a> {
     pub deadline_at: Option<&'a str>,
 }
 
+pub const APPROVAL_REVIEW_MAX_BYTES: usize = 32_768;
+
 pub struct ProjectTurnApproval<'a> {
     pub tool_call_id: &'a str,
     pub operation_digest: &'a str,
     pub scope: &'a Value,
     pub suggested_rule_scope: Option<&'a peer_protocol::vault::VaultScopeConstraint>,
+    pub review: Option<&'a str>,
+}
+
+pub struct WorkerApproval<'a> {
+    pub tool_call_id: &'a str,
+    pub review: Option<&'a str>,
+    pub allowed_decisions: &'a Value,
+    pub risk_level: Option<&'a str>,
+    pub task_name: Option<&'a str>,
+    pub matter_id: Option<&'a str>,
+    pub matter_dispatch_operation: Option<&'a str>,
 }
 /// Facts from an authenticated local interaction or current policy evaluation.
 /// The Store does not infer either provenance from model text or a JSON flag.
@@ -519,7 +532,7 @@ impl ApprovalStore {
         request: &HostApproval<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, StoreError> {
-        self.open_bound(request, None, cancel)
+        self.open_bound(request, None, None, cancel)
     }
 
     pub fn is_project_turn(row: &Value) -> bool {
@@ -540,13 +553,42 @@ impl ApprovalStore {
         {
             return Err(StoreError::InvalidInput);
         }
-        self.open_bound(request, Some(tool), None)
+        self.open_bound(request, Some(tool), None, None)
+    }
+
+    pub fn open_worker_mirror(
+        &self,
+        request: &HostApproval<'_>,
+        worker: WorkerApproval<'_>,
+    ) -> Result<Value, StoreError> {
+        self.open_bound(request, None, Some(worker), None)
+    }
+
+    pub fn worker_review_required(row: &Value) -> bool {
+        !Self::is_project_turn(row)
+            && row["capabilityId"] != "local.image.read"
+            && (row["sessionId"].is_string() || row["capabilityId"] == "local.shell.exec")
+    }
+
+    pub fn worker_decision_allowed(row: &Value, decision: &str) -> bool {
+        if decision == "deny" {
+            return true;
+        }
+        row["state"] == "open"
+            && nonempty(&row["toolCallId"], 200)
+            && row["approvalReview"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty() && r.len() <= APPROVAL_REVIEW_MAX_BYTES)
+            && row["allowedDecisions"]
+                .as_array()
+                .is_some_and(|choices| choices.iter().any(|choice| choice == decision))
     }
 
     fn open_bound(
         &self,
         request: &HostApproval<'_>,
         project_tool: Option<ProjectTurnApproval<'_>>,
+        worker: Option<WorkerApproval<'_>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, StoreError> {
         let mut row = json!({"approvalId":request.approval_id,"workspaceId":request.workspace_id,"conversationId":request.conversation_id,"streamId":request.stream_id,"planId":request.plan_id,"capabilityId":request.capability_id,"summary":request.capability_id,"riskLevel":null,"argsDigest":request.args_digest,"createdAt":request.created_at,"state":"open","policyRevision":request.policy_revision});
@@ -562,12 +604,40 @@ impl ApprovalStore {
             row["toolCallId"] = json!(tool.tool_call_id);
             row["operationArgsDigest"] = json!(tool.operation_digest);
             row["approvalScope"] = tool.scope.clone();
+            if let Some(review) = tool.review {
+                row["approvalReview"] = json!(review);
+            }
             if let Some(scope) = tool.suggested_rule_scope {
                 row["allowedDecisions"] = json!(["allow_once", "allow_always", "deny"]);
                 row["suggestedRuleScope"] = json!(scope);
             } else {
                 row["allowedDecisions"] = json!(["allow_once", "deny"]);
                 row["persistentRuleBlockedReason"] = json!("CAPABILITY_OR_SCOPE_NOT_PERSISTABLE");
+            }
+        }
+        if let Some(worker) = worker {
+            row["toolCallId"] = json!(worker.tool_call_id);
+            row["riskLevel"] = json!(worker.risk_level);
+            row["allowedDecisions"] = if let Some(review) = worker.review {
+                row["approvalReview"] = json!(review);
+                if worker.allowed_decisions == &json!(["allow_once", "allow_task", "deny"]) {
+                    json!(["allow_once", "allow_task", "deny"])
+                } else {
+                    json!(["allow_once", "deny"])
+                }
+            } else {
+                json!(["deny"])
+            };
+            for (key, value) in [
+                ("taskName", worker.task_name),
+                ("matterId", worker.matter_id),
+                ("matterDispatchOperation", worker.matter_dispatch_operation),
+            ] {
+                if let Some(value) =
+                    value.filter(|v| !v.is_empty() && v.encode_utf16().count() <= 200)
+                {
+                    row[key] = json!(value);
+                }
             }
         }
         validate(&row, request.workspace_id)?;
@@ -985,7 +1055,7 @@ fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
             return Err(bad);
         }
     }
-    if (row.get("turnId").is_some() || row.get("toolCallId").is_some())
+    if row.get("turnId").is_some()
         && (!nonempty(&row["turnId"], 200)
             || !nonempty(&row["toolCallId"], 200)
             || row["turnId"] != row["streamId"]
@@ -993,6 +1063,25 @@ fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
             || !row["planId"].is_null()
             || workspace.is_none()
             || !nonempty(&row["conversationId"], 200))
+    {
+        return Err(bad);
+    }
+    if row.get("turnId").is_none()
+        && row.get("toolCallId").is_some()
+        && (workspace.is_none()
+            || !nonempty(&row["planId"], 200)
+            || !nonempty(&row["sessionId"], 200)
+            || !nonempty(&row["toolCallId"], 200)
+            || !nonempty(&row["conversationId"], 200)
+            || !nonempty(&row["streamId"], 200)
+            || !nonempty(&row["policyRevision"], 200))
+    {
+        return Err(bad);
+    }
+    if let Some(review) = row.get("approvalReview")
+        && review
+            .as_str()
+            .is_none_or(|s| s.is_empty() || s.len() > APPROVAL_REVIEW_MAX_BYTES)
     {
         return Err(bad);
     }
@@ -1098,6 +1187,7 @@ mod browser_approval_tests {
                         operation_digest: &digest,
                         scope: &json!("exact origin"),
                         suggested_rule_scope: None,
+                        review: None,
                     },
                 )
                 .unwrap()

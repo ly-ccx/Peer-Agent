@@ -1248,7 +1248,14 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
             else {
                 continue;
             };
-            let mut review = if let Some(cap) =
+            let Some(mut review) = approval["approvalReview"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(Value::is_object)
+            else {
+                continue;
+            };
+            if let Some(cap) =
                 peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
             {
                 let Some(arguments) = browser_card_arguments(ctx, &approval, pending) else {
@@ -1257,18 +1264,12 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
                 if step["tool"] != cap.names().0 {
                     continue;
                 }
-                json!({"tool":cap.names().0,"arguments":arguments})
-            } else {
-                let arguments = if pending.capability_id == "local.page.update" {
-                    json!({"pageId":step["args"]["pageId"],"expectedRevision":step["args"]["expectedRevision"],"restoreRevision":step["args"]["restoreRevision"]})
-                } else {
-                    step["args"].clone()
-                };
-                json!({
-                    "tool":step["tool"], "arguments":arguments,
-                    "writeScopes":pending.declared_scopes
-                })
-            };
+                review["arguments"] = arguments;
+            } else if pending.capability_id == "local.page.update" {
+                let args = &review["arguments"];
+                review["arguments"] = json!({"pageId":args["pageId"],"expectedRevision":args["expectedRevision"],"restoreRevision":args["restoreRevision"]});
+            }
+            review["writeScopes"] = json!(pending.declared_scopes);
             review["approvalScope"] = approval["approvalScope"].clone();
             let show = serde_json::to_string_pretty(&review).unwrap_or_default();
             // A truncated command or path must not be offered for confirmation.

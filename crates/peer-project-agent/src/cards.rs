@@ -78,6 +78,7 @@ struct DraftCard {
     completion_review: Option<Value>,
     recovery: Option<Value>,
     recovery_work_state: Option<Value>,
+    approval_review: Option<Value>,
     actions: Vec<Value>,
     refs: Map<String, Value>,
 }
@@ -104,6 +105,7 @@ impl DraftCard {
             completion_review: None,
             recovery: None,
             recovery_work_state: None,
+            approval_review: None,
             actions,
             refs,
         }
@@ -246,7 +248,7 @@ fn approval_content(approval: &Value) -> String {
         .iter()
         .filter_map(|k| {
             let v = bounded_id(approval[*k].as_str(), ID_MAX);
-            (!v.is_empty()).then_some(v)
+            (!v.is_empty() && v != summary).then_some(v)
         })
         .collect();
     if extra.is_empty() {
@@ -335,15 +337,33 @@ fn build_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
             continue;
         }
         let cap = approval["capabilityId"].as_str().unwrap_or("");
-        let actions = if closed {
+        let worker_review = ApprovalStore::worker_review_required(approval);
+        let allowed = |choice| ApprovalStore::worker_decision_allowed(approval, choice);
+        let mut actions = if closed {
             Vec::new()
         } else {
-            approval_actions(&approval_id, state, cap)
+            approval_actions(
+                &approval_id,
+                if worker_review { "open" } else { state },
+                cap,
+            )
         };
-        out.push(DraftCard::basic(
+        if worker_review {
+            actions.retain(|action| match action["id"].as_str() {
+                Some("allow") => allowed("allow_once"),
+                Some("allow_task") => allowed("allow_task"),
+                Some("reject") => true,
+                _ => false,
+            });
+        }
+        let mut draft = DraftCard::basic(
             card_id,
             "approval",
-            approval_content(approval),
+            if worker_review {
+                clip_text(approval["taskName"].as_str(), cap)
+            } else {
+                approval_content(approval)
+            },
             closed,
             if closed {
                 state.to_owned()
@@ -352,7 +372,27 @@ fn build_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
             },
             actions,
             approval_refs(approval, &approval_id),
-        ));
+        );
+        if worker_review && !closed {
+            for field in [
+                "toolCallId",
+                "planId",
+                "matterId",
+                "matterDispatchOperation",
+            ] {
+                insert_bounded_ref(&mut draft.refs, field, approval[field].as_str(), None);
+            }
+            let choices: Vec<_> = ["allow_once", "allow_task", "deny"]
+                .into_iter()
+                .filter(|choice| allowed(choice))
+                .collect();
+            draft.approval_review = Some(json!({
+                "allowedDecisions": choices,
+                "approvalReview": if allowed("allow_once") { approval["approvalReview"].as_str() } else { None },
+                "policyRevision": approval["policyRevision"],
+            }));
+        }
+        out.push(draft);
     }
 }
 
@@ -659,6 +699,9 @@ fn apply_resolution(card: DraftCard, stored: Option<&CardResolution>) -> Value {
             Value::Array(card.actions)
         },
     );
+    if let Some(Value::Object(review)) = card.approval_review {
+        obj.extend(review.into_iter().filter(|(_, value)| !value.is_null()));
+    }
     obj.insert("refs".into(), Value::Object(card.refs));
     Value::Object(obj)
 }
@@ -2165,6 +2208,7 @@ fn build_unavailable_cards(
             completion_review: None,
             recovery,
             recovery_work_state: work_state.map(|s| json!(s)),
+            approval_review: None,
             actions,
             refs,
         });
@@ -2312,7 +2356,7 @@ mod tests {
             "approvalId": "ap-stale",
             "sessionId": "sess-2",
             "capabilityId": "local.shell.exec",
-            "summary": "Run cargo test",
+            "summary": "local.shell.exec",
             "state": "stale",
         });
         let img_approval = json!({
@@ -2395,19 +2439,17 @@ mod tests {
             .collect();
         assert!(!by_id.contains_key("card:approval:grant-img"));
 
-        // Approval ignores cards.jsonl resolved record and builds standard 3 actions.
+        // Historical worker requests must be denied or reissued for review.
         let cw = by_id["card:approval:ap-write"];
         assert_eq!(cw["resolvedState"], "open");
-        assert_eq!(
-            cw["content"],
-            "Write hello.txt · local.file.write · medium · Edit"
-        );
-        assert_eq!(cw["actions"].as_array().unwrap().len(), 3);
-
-        // Stale non-image approval produces single `continue` action.
+        assert_eq!(cw["content"], "Edit");
+        assert_eq!(cw["allowedDecisions"], json!(["deny"]));
+        assert_eq!(cw["actions"].as_array().unwrap().len(), 1);
         let cs = by_id["card:approval:ap-stale"];
+        assert_eq!(cs["content"], "local.shell.exec");
+        assert_eq!(cs["allowedDecisions"], json!(["deny"]));
         assert_eq!(cs["actions"].as_array().unwrap().len(), 1);
-        assert_eq!(cs["actions"][0]["id"], "continue");
+        assert_eq!(cs["actions"][0]["id"], "reject");
 
         // local.image.read uses imageReadScope.path & 4 actions including cancel_read.
         let ci = by_id["card:approval:ap-img"];

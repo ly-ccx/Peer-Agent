@@ -7,7 +7,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathOf } from '../data-store.mjs';
-import { isDirectTurnApproval } from './approval-store.mjs';
+import { isDirectTurnApproval, workerApprovalAllows, workerApprovalNeedsReview } from './approval-store.mjs';
 import { projectReplyQuestions } from './question-lifecycle.mjs';
 import { formatGoalDeliveryHandoff } from '@peer-agent/protocol';
 
@@ -116,14 +116,19 @@ function approvalCards(facts) {
     if (state !== 'open' && state !== 'stale' && !CLOSED_APPROVAL.has(state)) continue;
     const closed = CLOSED_APPROVAL.has(state);
     const cardId = cardIdOf('approval', approvalId);
+    const worker = workerApprovalNeedsReview(approval);
+    const choices = worker && !closed ? ['allow_once', 'allow_task', 'deny'].filter(choice => workerApprovalAllows(approval, choice)) : null;
+    const actions = closed ? [] : approvalActions(approvalId, worker ? 'open' : state, approval.capabilityId);
     cards.push(draft({
       cardId,
       kind: 'approval',
-      content: approvalContent(approval),
+      content: worker ? clip(approval.taskName, approval.capabilityId) : approvalContent(approval),
       factResolved: closed,
       factState: closed ? state : '',
-      actions: closed ? [] : approvalActions(approvalId, state, approval.capabilityId),
+      actions: choices ? actions.filter(item => choices.includes({ allow: 'allow_once', allow_task: 'allow_task', reject: 'deny' }[item.id])) : actions,
       refs: approvalRefs(approval, approvalId),
+      ...(choices ? { allowedDecisions: choices, policyRevision: approval.policyRevision,
+        approvalReview: choices.includes('allow_once') ? approval.approvalReview : undefined } : {}),
     }));
   }
   return cards;
@@ -161,7 +166,7 @@ function approvalContent(approval) {
   const summary = clip(approval.summary, '需要你批准');
   const extra = [approval.capabilityId, approval.riskLevel, approval.taskName]
     .map((item) => boundedId(item, ID_MAX))
-    .filter(Boolean);
+    .filter(value => value && value !== summary);
   if (extra.length === 0) return summary;
   return clip(`${summary} · ${extra.join(' · ')}`, summary);
 }
@@ -181,6 +186,10 @@ function approvalActions(approvalId, state, capabilityId) {
 function approvalRefs(approval, approvalId) {
   return refs({
     approvalId,
+    toolCallId: boundedId(approval.toolCallId, ID_MAX),
+    planId: boundedId(approval.planId, ID_MAX),
+    matterId: boundedId(approval.matterId, ID_MAX),
+    matterDispatchOperation: boundedId(approval.matterDispatchOperation, ID_MAX),
     sessionId: boundedId(approval.sessionId, ID_MAX),
     capabilityId: boundedId(approval.capabilityId, ID_MAX),
     riskLevel: boundedId(approval.riskLevel, ID_MAX),
@@ -412,6 +421,9 @@ function applyResolution(card, stored) {
     resolvedState: resolved ? 'resolved' : 'open',
     ...(resolution ? { resolution } : {}),
     content: card.content,
+    ...(card.allowedDecisions ? { allowedDecisions: card.allowedDecisions } : {}),
+    ...(card.approvalReview ? { approvalReview: card.approvalReview } : {}),
+    ...(card.policyRevision != null ? { policyRevision: card.policyRevision } : {}),
     ...(card.failureStatus ? { failureStatus: card.failureStatus } : {}),
     ...(card.recoveryAction ? { recoveryAction: card.recoveryAction } : {}),
     ...(card.completionReview ? { completionReview: card.completionReview } : {}),

@@ -10,6 +10,7 @@ use peer_store::{
     ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, PolicyStore, ProjectTurnApproval,
 };
 mod browser_origins;
+mod review;
 mod vault;
 use vault::VaultBinding;
 #[derive(Clone, Copy)]
@@ -20,6 +21,7 @@ pub(super) struct PermissionCall<'a> {
     pub resource_scopes: &'a [peer_protocol::ExecutionResourceScope],
     pub args: &'a Value,
     pub write_scope: Option<&'a Value>,
+    pub cwd: Option<&'a Path>,
     pub requires_process_approval: bool,
     pub requires_once_approval: bool,
     pub requires_scoped_approval: bool,
@@ -60,6 +62,7 @@ impl ToolGrant {
 struct DecisionContext<'a> {
     risk_level: &'a str,
     reason: &'a str,
+    reason_code: &'static str,
     session_key: Option<String>,
     suggested_rule_scope: Option<VaultScopeConstraint>,
 }
@@ -401,8 +404,13 @@ impl Host<'_> {
             && level == LocalAccessLevel::AskBeforeLocal
             && permission == ProviderPermission::Read
             && !matches!(capability, "local.web.search" | "local.web.fetch");
+        let full_worktree_shell = level == LocalAccessLevel::FullLocal
+            && capability == "local.shell.exec"
+            && operation.write_scope.is_some();
         let permitted = self.direct_reissue.is_none()
-            && !force_approval
+            && (!operation.requires_process_approval || full_worktree_shell)
+            && !operation.requires_once_approval
+            && !operation.requires_scoped_approval
             && !global_local_read
             && !(self.direct_background
                 && matches!(
@@ -469,6 +477,7 @@ impl Host<'_> {
             )?;
             (false, "vault_rule_denied", None, false)
         } else if vault_decision == Some(VaultRuleDecision::AllowAlways)
+            && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
             && !self.direct_remote
             && self.direct_reissue.is_none()
             && !operation.requires_process_approval
@@ -482,6 +491,7 @@ impl Host<'_> {
             (true, "vault_rule_allowed", None, false)
         } else if let Some((true, auto_reason)) = automation
             && !force_approval
+            && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
             && vault_decision != Some(VaultRuleDecision::AskFirst)
         {
             if hook == HookDecision::Allow {
@@ -503,6 +513,8 @@ impl Host<'_> {
                     "host_policy_conversation_goal"
                 } else if permission == ProviderPermission::WorkingPlan {
                     "host_policy_working_plan"
+                } else if full_worktree_shell {
+                    "local_access_level_full_worktree_unboxed"
                 } else if level == LocalAccessLevel::FullLocal {
                     "local_access_level_full"
                 } else if permission == ProviderPermission::Read {
@@ -533,20 +545,61 @@ impl Host<'_> {
                         call,
                     )?;
                 }
-                let reason_hint = if selection.is_some() {
-                    "Review the browser target, owner and scope before approving this call once."
+                let (reason_code, reason_hint) = if hook == HookDecision::Ask {
+                    (
+                        "hook_ask",
+                        "The pre-execution hook requires approval before this call.",
+                    )
+                } else if selection.is_some() {
+                    (
+                        "browser_target_review",
+                        "Review the browser target, owner and scope before approving this call once.",
+                    )
                 } else if operation.requires_scoped_approval {
-                    "Review the target and its expected revision before applying this update."
+                    (
+                        "scoped_revision_review",
+                        "Review the target and its expected revision before applying this update.",
+                    )
                 } else if operation.requires_once_approval {
-                    "Review the canonical folder and initial Bot settings. This request requires approval for this call only."
+                    (
+                        "project_creation_review",
+                        "Review the canonical folder and initial Bot settings. This request requires approval for this call only.",
+                    )
                 } else if operation.requires_process_approval {
-                    "This task command starts a child process without an OS filesystem sandbox. Review the command and its arguments before approving this run."
-                } else if hook == HookDecision::Ask {
-                    "Hook policy requires approval before local execution."
+                    (
+                        "approval_required_no_os_sandbox",
+                        "This child process has no OS filesystem sandbox. Only one-time approval is available.",
+                    )
+                } else if self.direct_reissue.is_some() {
+                    (
+                        "reissue_review",
+                        "Review the scope again before approving the reissued call.",
+                    )
+                } else if self.direct_background {
+                    (
+                        "background_review",
+                        "This background call requires explicit approval.",
+                    )
+                } else if vault_decision == Some(VaultRuleDecision::AskFirst) {
+                    (
+                        "vault_ask_first",
+                        "A Vault rule requires approval before this call.",
+                    )
                 } else if permission == ProviderPermission::Read && inside == Some(false) {
-                    "Outside workspace file read requires approval."
+                    (
+                        "outside_workspace_read",
+                        "Outside workspace file read requires approval.",
+                    )
+                } else if level == LocalAccessLevel::AskBeforeLocal {
+                    (
+                        "ask_before_local",
+                        "The current access level requires approval before this local call.",
+                    )
                 } else {
-                    "This action needs your approval before local execution."
+                    (
+                        "local_approval_required",
+                        "This action needs your approval before local execution.",
+                    )
                 };
                 let decided = self
                     .decide(
@@ -557,6 +610,7 @@ impl Host<'_> {
                         DecisionContext {
                             risk_level: risk_label(permission, risk),
                             reason: reason_hint,
+                            reason_code,
                             session_key,
                             suggested_rule_scope: self
                                 .suggested_vault_scope(vault_binding.as_ref()),
@@ -618,6 +672,9 @@ impl Host<'_> {
             related_browser_origins: Vec::new(),
             read_path_error: read_path_error.filter(|error| error.0 == reason),
         };
+        if reason == "local_access_level_full_worktree_unboxed" {
+            grant.facts["scope"]["enforcement"] = json!("provider_path_checks_no_os_sandbox");
+        }
         if let Some(admission) = &grant.admission {
             grant.facts["capabilityId"] = json!(capability);
             grant.facts["metadata"]["admission"] = json!(admission);
@@ -751,6 +808,7 @@ impl Host<'_> {
         } else {
             None
         };
+        let review = review::build(operation, scope, &ctx);
         let row = if direct {
             let operation_digest = peer_protocol::approval_args_digest(args)
                 .map_err(|_| HostError("permission_arguments_invalid"))?;
@@ -761,6 +819,7 @@ impl Host<'_> {
                     operation_digest: &operation_digest,
                     scope,
                     suggested_rule_scope: ctx.suggested_rule_scope.as_ref(),
+                    review: review.as_deref(),
                 },
             )?
         } else {
@@ -778,6 +837,13 @@ impl Host<'_> {
             .ok_or(HostError("permission_unavailable"))?;
         let access = self.access.clone();
         let owned = self.owned.clone();
+        let allowed_decisions = if ctx.suggested_rule_scope.is_some() && direct {
+            json!(["allow_once", "allow_always", "deny"])
+        } else if ctx.session_key.is_some() {
+            json!(["allow_once", "allow_task", "deny"])
+        } else {
+            json!(["allow_once", "deny"])
+        };
         let mut prompt = json!({
             "approval": row,
             "toolCallId": call,
@@ -786,6 +852,9 @@ impl Host<'_> {
             "workspacePath": self.workspace.to_string_lossy(),
             "reason": ctx.reason,
             "riskLevel": ctx.risk_level,
+            "reasonCode": ctx.reason_code,
+            "approvalReview": review,
+            "allowedDecisions": allowed_decisions,
             "arguments": crate::providers::browser::argument_record(capability,args).as_ref().unwrap_or(args),
             "scopes": [scope],
             "executionResourceScopes": resource_scopes,
@@ -833,9 +902,7 @@ impl Host<'_> {
         } else if direct && time::OffsetDateTime::now_utc() >= expiry {
             decision = LocalPermissionDecision::Timeout;
         }
-        if (operation.requires_once_approval || operation.requires_scoped_approval)
-            && decision == LocalPermissionDecision::ApproveSession
-        {
+        if ctx.session_key.is_none() && decision == LocalPermissionDecision::ApproveSession {
             decision = LocalPermissionDecision::Deny;
         }
         if upload
@@ -1107,6 +1174,7 @@ impl Host<'_> {
             } else {
                 self.decide(
                     PermissionCall {
+                        cwd: None,
                         write_scope: None,
                         requires_process_approval: false,
                         requires_once_approval: false,
@@ -1127,6 +1195,7 @@ impl Host<'_> {
                         } else {
                             "Outside workspace file read requires approval."
                         },
+                        reason_code: "outside_workspace_read",
                         session_key: read_key,
                         suggested_rule_scope: None,
                     },

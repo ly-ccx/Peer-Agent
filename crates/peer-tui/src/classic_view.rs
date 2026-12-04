@@ -816,19 +816,7 @@ pub(crate) fn render_approval_dock(
     }
 
     let sel = selected.min(2);
-    let options = if card.once_only && locale.is_zh() {
-        [
-            ("1. 允许本次", palette.success),
-            ("2. 取消调用", palette.muted),
-            ("3. 拒绝", palette.danger_soft),
-        ]
-    } else if card.once_only {
-        [
-            ("1. Allow once", palette.success),
-            ("2. Cancel call", palette.muted),
-            ("3. Deny", palette.danger_soft),
-        ]
-    } else if locale.is_zh() {
+    let options = if locale.is_zh() {
         [
             ("1. 允许本次", palette.success),
             ("2. 本会话允许此操作", palette.diff_hunk),
@@ -842,6 +830,9 @@ pub(crate) fn render_approval_dock(
         ]
     };
     for (idx, (label, fg)) in options.iter().enumerate() {
+        if card.once_only && idx == 1 {
+            continue;
+        }
         let is_sel = idx == sel;
         let caret = if is_sel { "› " } else { "  " };
         let style = if is_sel {
@@ -861,9 +852,9 @@ pub(crate) fn render_approval_dock(
 
     if show_hint {
         let hint = if card.once_only && locale.is_zh() {
-            "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 2 取消 · 3/n/Esc 拒绝"
+            "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 3/n/Esc 拒绝"
         } else if card.once_only {
-            "↑/↓ select · Enter confirm · 1/y once · 2 cancel · 3/n/Esc deny"
+            "↑/↓ select · Enter confirm · 1/y once · 3/n/Esc deny"
         } else if locale.is_zh() {
             "↑/↓ 选择 · Enter 确认 · 1/y 允许本次 · 2 本会话允许 · 3/n/Esc 拒绝"
         } else {

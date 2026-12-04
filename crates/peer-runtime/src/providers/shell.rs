@@ -197,6 +197,9 @@ impl CapabilityProvider for ShellProvider {
     }
 }
 impl PreparedEffect for ShellEffect {
+    fn working_directory(&self) -> Option<&Path> {
+        Some(&self.cwd)
+    }
     fn write_scope_facts(&self) -> Option<Value> {
         self.scoped.as_ref().map(scoped::ScopedCommand::facts)
     }

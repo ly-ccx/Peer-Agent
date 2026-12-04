@@ -192,6 +192,7 @@ pub fn render_tool_review(
     frame: &mut Frame<'_>,
     text: &str,
     blocked_reason: Option<&str>,
+    allow_task: bool,
     scroll: usize,
     locale: TuiLocale,
     palette: &TuiPalette,
@@ -230,11 +231,13 @@ pub fn render_tool_review(
     if let Some(reason) = blocked_reason {
         wrap_cells(&terminal_text(reason), usize::from(area.width), &mut lines);
     }
-    let controls = match (zh, blocked_reason.is_some()) {
-        (true, false) => "1 允许本次\n2 同类总是允许\n3 拒绝 · Esc 收起",
-        (true, true) => "1 允许本次\n2 禁用（查看范围说明）\n3 拒绝 · Esc 收起",
-        (false, false) => "1 Allow once\n2 Always allow matching\n3 Deny · Esc Hide",
-        (false, true) => "1 Allow once\n2 Disabled (see scope)\n3 Deny · Esc Hide",
+    let controls = match (zh, allow_task, blocked_reason.is_some()) {
+        (true, true, _) => "1 允许本次\n2 本任务允许此操作\n3 拒绝 · Esc 收起",
+        (true, false, false) => "1 允许本次\n2 同类总是允许\n3 拒绝 · Esc 收起",
+        (true, false, true) => "1 允许本次\n3 拒绝 · Esc 收起",
+        (false, true, _) => "1 Allow once\n2 Allow this operation for this task\n3 Deny · Esc Hide",
+        (false, false, false) => "1 Allow once\n2 Always allow matching\n3 Deny · Esc Hide",
+        (false, false, true) => "1 Allow once\n3 Deny · Esc Hide",
     };
     let height = area.height - 4;
     let offset = scroll.min(lines.len().saturating_sub(usize::from(height)));
