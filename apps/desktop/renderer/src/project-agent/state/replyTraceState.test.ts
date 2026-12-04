@@ -6,7 +6,7 @@ import { normalizeBotMessage } from './botConversationState.ts';
 import type { BotReplyRow } from './botReplyContinuity';
 import { replyDetailsFromPage } from './botActivityState.ts';
 import { replyActivityLabel } from './replyActivityLabel.ts';
-import { replyTrace, traceDuration, traceFooter, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { type TraceStep, replyTrace, traceDuration, traceFooter, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
 
 const start = Date.parse('2026-12-04T00:00:00Z');
 const active: ProjectAgentActivity = {
@@ -70,6 +70,8 @@ test('recorded spans interleave with tool receipts. Search, failure filtering an
   const all = visibleTraceSteps(trace.steps, 'all', '', null);
   assert.deepEqual(traceRows(all, true).map(step => step.kind), ['thought', 'burst', 'tool']);
   assert.deepEqual(traceRows(all, false).map(step => step.id), trace.steps.map(step => step.id));
+  const spawn: TraceStep = { id: 'tool:spawn', kind: 'tool', name: 'spawn_session', text: '', details: { verb: 'spawn' } };
+  assert.deepEqual(visibleTraceSteps([...trace.steps, spawn], 'command', '', null).map(step => step.id), ['tool:shell', 'tool:spawn']);
   assert.deepEqual(visibleTraceSteps(trace.steps, 'failure', '128', null).map(step => step.id), ['tool:shell']);
   assert.deepEqual(visibleTraceSteps(trace.steps, 'all', '', 'tool:grep').find(step => step.id === 'tool:grep'), trace.steps[2]);
 });

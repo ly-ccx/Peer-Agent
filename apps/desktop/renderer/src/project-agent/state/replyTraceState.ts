@@ -236,7 +236,7 @@ export function visibleTraceSteps(steps: readonly TraceStep[], filter: TraceFilt
     if (step.id === picked) return true;
     if (step.kind === 'model' && !step.failed) return false;
     if (filter === 'failure' && !step.failed || filter === 'thought' && step.kind !== 'thought'
-      || filter === 'command' && !(COMMANDS.has(step.name) || step.details?.verb === 'bash')) return false;
+      || filter === 'command' && !(COMMANDS.has(step.name) || COMMANDS.has(step.details?.verb ?? ''))) return false;
     return !search || [step.name, step.text, step.details?.verb, step.details?.commandPreview, step.details?.targetSummary,
       step.details?.errorCode, step.details?.errorSummary].some(part => part?.toLocaleLowerCase().includes(search));
   });

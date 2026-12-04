@@ -109,6 +109,8 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
   await inline.click();
   await narrow.waitFor();
   assert.doesNotMatch(await details.innerText(), /PRIVATE_REASONING_MUST_NOT_RENDER/);
+  await narrow.getByRole('button', { name: '4 条命令与调度' }).click();
+  assert.equal(await narrow.locator('.bot-trace-step').count(), 4);
   await narrow.getByRole('button', { name: '3 处失败' }).click();
   assert.equal(await narrow.locator('.bot-trace-step').count(), 3);
   await narrow.getByRole('searchbox').fill('exit 128');
