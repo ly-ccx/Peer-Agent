@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const repository = path.resolve(desktop, '../..');
@@ -62,7 +62,7 @@ async function launch({ top, home, temp, entry }, scenario, callback) {
     PEER_CORE_BINARY_PATH: core, PEER_CREDENTIAL_HELPER_PATH: vault,
   };
   for (const name of ['ELECTRON_RUN_AS_NODE', 'VITE_DEV_SERVER_URL', 'PEER_KNOWLEDGE_ROOT', 'PEER_MODEL_API_KEY', 'PEER_MODEL_ID', 'PEER_MODEL_BASE_URL']) delete env[name];
-  const app = await _electron.launch({ args: [entry], env, cwd: desktop, timeout: 30_000 });
+  const app = await launchElectronTest({ args: [entry], env, cwd: desktop, timeout: 30_000 });
   let active = true;
   let page;
   try {

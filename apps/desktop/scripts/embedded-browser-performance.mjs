@@ -1,3 +1,4 @@
+import { setupElectronFixtureWindows, mapElectronTestWindow } from '../electron/main/electron-test-window.cjs';
 // Measures the Electron host seam on real webview guests. Only the fixture registers a local file.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -10,14 +11,17 @@ import { createEmbeddedBrowserHost } from '../electron/main/embedded-browser-hos
 
 async function collect(electron, root) {
   const { app, BrowserWindow, webContents } = electron;
+  const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
   app.setPath('home', root);
   app.setPath('userData', root);
   await app.whenReady();
-  const win = new BrowserWindow({
+  const win = createWindow({
     width: 900,
     height: 650,
     webPreferences: { webviewTag: true, sandbox: true, nodeIntegration: false, contextIsolation: true },
   });
+  // This probe benchmarks admission through the real visible-host gate.
+  if (!win.isVisible()) mapElectronTestWindow(win);
   const guestUrl = pathToFileURL(path.join(root, 'fixture.html')).href;
   await writeFile(path.join(root, 'fixture.html'), '<!doctype html><label>Station note <input autofocus></label>');
   await writeFile(

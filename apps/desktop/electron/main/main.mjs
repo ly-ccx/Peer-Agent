@@ -11,6 +11,7 @@ import { createResourceFeedbackPreparation } from './resource-feedback-preparati
 import { createResourceFeedbackIpcRegistrations } from './ipc/register-resource-feedback-ipc.mjs';
 import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
+import { silentElectronTest, hideElectronTestDock, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { installPageCanvasHost } from './page-canvas-host.mjs';
 import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
@@ -270,6 +271,8 @@ import { createEditorPreferenceService } from './editor-preference-service.mjs';
 import { planMacAppIconRead } from './mac-app-icon.mjs';
 import { createPasswordVaultFillApplicationService } from './password-vault-fill-application-service.mjs';
 import { createWorkspaceApplicationService } from './workspace-application-service.mjs';
+
+if (silentElectronTest) hideElectronTestDock(app);
 import {
   initAutoUpdater,
   stopAutoUpdater,
@@ -782,9 +785,11 @@ function openConversationFromTaskNotification(payload = {}) {
   };
   const mainWindow = getPeerAgentMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    if (!handleElectronTestWindowReveal(mainWindow)) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
     if (conversationId) {
       mainWindow.webContents.send('quick-chat:open-conversation', eventPayload);
     }
@@ -841,9 +846,11 @@ function openAutomationRunFromNotification(payload = {}) {
 function showOrCreateMainWindow() {
   const existing = getPeerAgentMainWindow();
   if (existing && !existing.isDestroyed()) {
-    if (existing.isMinimized()) existing.restore();
-    existing.show();
-    existing.focus();
+    if (!handleElectronTestWindowReveal(existing)) {
+      if (existing.isMinimized()) existing.restore();
+      existing.show();
+      existing.focus();
+    }
     return existing;
   }
   createWindow();
@@ -853,9 +860,11 @@ function showOrCreateMainWindow() {
 function sendMainWindowChannel(channel, payload) {
   const existing = getPeerAgentMainWindow();
   if (existing && !existing.isDestroyed()) {
-    if (existing.isMinimized()) existing.restore();
-    existing.show();
-    existing.focus();
+    if (!handleElectronTestWindowReveal(existing)) {
+      if (existing.isMinimized()) existing.restore();
+      existing.show();
+      existing.focus();
+    }
     existing.webContents.send(channel, payload);
     return;
   }
@@ -2796,6 +2805,7 @@ function createWindow() {
     minHeight: 720,
     title: 'Peer Agent',
     show: false,
+    ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
     backgroundColor: isMac ? '#00000000' : '#1e1e2e',
     ...(isMac
       ? {
@@ -2812,6 +2822,7 @@ function createWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      ...(silentElectronTest ? { backgroundThrottling: false } : {}),
       webviewTag: true,
     },
   });
@@ -2841,7 +2852,7 @@ function createWindow() {
   const revealMainWindow = () => {
     if (shown || mainWindow.isDestroyed()) return;
     shown = true;
-    if (!mainWindow.isVisible()) mainWindow.show();
+    if (!mainWindow.isVisible() && !handleElectronTestWindowReveal(mainWindow)) mainWindow.show();
   };
   // 首屏内容可画时再 show，避免冷启动透明窗体闪黑。
   mainWindow.once('ready-to-show', revealMainWindow);

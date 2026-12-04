@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowPath } from './electron-test-launch.mjs';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -35,10 +35,11 @@ test('evidence cards own their layout in task and reply containers', async () =>
     <body><main style="width:360px;padding:20px;background:var(--paper-sheet)">
     <div class="bot-drawer-detail bot-task-detail">${html}</div></main></body></html>`);
   const main = path.join(output, 'main.cjs');
-  writeFileSync(main, `const {app,BrowserWindow}=require('electron');
+  writeFileSync(main, `const {app,BrowserWindow}=require('electron');const {setupElectronFixtureWindows}=require(${JSON.stringify(electronTestWindowPath)});
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('userData',${JSON.stringify(path.join(output, 'data'))});
-    app.whenReady().then(()=>new BrowserWindow({width:760,height:820,show:false}).loadFile(${JSON.stringify(file)}));`);
-  const app = await _electron.launch({ executablePath: require('electron'), args: [main] });
+    app.whenReady().then(()=>createWindow({width:760,height:820,show:false}).loadFile(${JSON.stringify(file)}));`);
+  const app = await launchElectronTest({ executablePath: require('electron'), args: [main] });
   try {
     const page = await app.firstWindow();
     await page.locator('.bot-evidence-list button').first().waitFor();

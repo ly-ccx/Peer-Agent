@@ -6,7 +6,7 @@ import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 import { seedExecutionHistory } from './seed-execution-history.mjs';
@@ -85,7 +85,7 @@ try {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_WORKSPACE_ROOT: project,
     PEER_CREDENTIAL_HELPER_PATH: arg('--credential-helper') || path.join(source, 'target/release/peer-credential-helper') };
   delete env.ELECTRON_RUN_AS_NODE;
-  app = await _electron.launch({ args: [isolation.launch.desktopDir, '--user-data-dir=' + path.join(root, 'chromium')], cwd: isolation.launch.desktopDir, env, timeout: 30000 });
+  app = await launchElectronTest({ args: [isolation.launch.desktopDir, '--user-data-dir=' + path.join(root, 'chromium')], cwd: isolation.launch.desktopDir, env, timeout: 30000 });
   app.process().once('exit', (code, signal) => { report.processExit = { code, signal }; });
   page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean);
   page.on('pageerror', error => report.pageErrors.push(error.message));

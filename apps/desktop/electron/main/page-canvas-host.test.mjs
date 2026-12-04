@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowModule } from '../../scripts/electron-test-launch.mjs';
 import { getDesktopIpcPolicy } from '../ipc/channels.mjs';
 import { preparePageCanvas } from './page-canvas-host.mjs';
 
@@ -44,10 +44,12 @@ test(
       entry,
       `
     import {app,BrowserWindow,session} from 'electron';
+    import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import {installPageCanvasHost,preparePageCanvas} from ${JSON.stringify(new URL('./page-canvas-host.mjs', import.meta.url).href)};
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('home',${JSON.stringify(root)});app.setPath('userData',${JSON.stringify(path.join(root, 'chromium'))});
     app.whenReady().then(async () => {
-    const win=new BrowserWindow({webPreferences:{webviewTag:true,sandbox:true,contextIsolation:true,nodeIntegration:false}});
+    const win=createWindow({webPreferences:{webviewTag:true,sandbox:true,contextIsolation:true,nodeIntegration:false}});
     installPageCanvasHost(win.webContents,session);
     await win.loadURL('data:text/html,<body></body>');
     const fakeRead=async()=>({ok:true,record:{},version:{revision:1,format:'html_canvas'},content:${JSON.stringify(content)}});
@@ -58,7 +60,7 @@ test(
     });
   `,
     );
-    const app = await _electron.launch({
+    const app = await launchElectronTest({
       args: [entry],
       env: { ...process.env, PEER_AGENT_HOME: root },
       timeout: 20000,

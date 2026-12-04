@@ -54,6 +54,13 @@ export async function checkBotReplyWidths({ page, report, captureDirectory }) {
       }, theme);
       await page.locator('.bot-thread').evaluate(thread => { thread.scrollTop = 0; });
       await tinyBubble.hover();
+      // Frame the first input and trailing card in the same viewport even
+      // when platform font metrics leave a few pixels below the fold.
+      await page.locator('.bot-thread').evaluate(thread => {
+        const card = thread.querySelector('[data-card-id="fit-card"]');
+        const overflow = card.getBoundingClientRect().bottom - thread.getBoundingClientRect().bottom;
+        if (overflow > 0) thread.scrollTop += Math.ceil(overflow);
+      });
       const sizes = await page.locator('.bot-convo').evaluate(convo => {
         const get = selector => convo.querySelector(selector);
         const body = id => get(`#bot-msg-fit-${id} .bot-reply-body`);

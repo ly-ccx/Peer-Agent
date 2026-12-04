@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest } from '../../scripts/electron-test-launch.mjs';
 
 test('production panel: theme matrix and modal/non-modal keyboard boundaries', {
   skip: process.env.PEER_BACKGROUND_UI_SMOKE !== '1', timeout: 90000,
@@ -15,7 +15,7 @@ test('production panel: theme matrix and modal/non-modal keyboard boundaries', {
   delete env.ELECTRON_RUN_AS_NODE;
   let app;
   t.after(async () => { try { await app?.close(); } finally { rmSync(home, { recursive: true, force: true }); } });
-  app = await electron.launch({ args: [fileURLToPath(new URL('../../scripts/background-tasks-electron-fixture.mjs', import.meta.url))], env, timeout: 10000 });
+  app = await launchElectronTest({ args: [fileURLToPath(new URL('../../scripts/background-tasks-electron-fixture.mjs', import.meta.url))], env, timeout: 10000 });
   const page = await app.firstWindow();
   page.setDefaultTimeout(8000);
   const panel = page.locator('.background-runtime-panel');

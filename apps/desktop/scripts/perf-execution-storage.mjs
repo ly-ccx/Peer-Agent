@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { createPackage } from '@electron/asar';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { createWorkCoordinationStore } from '../../../packages/runtime-node/dist/project-agent/work-coordination-store.mjs';
 import { createConversationStore } from '@peer-agent/conversation-store';
 const outputIndex=process.argv.indexOf('--output'), output=outputIndex<0?null:process.argv[outputIndex+1];
@@ -35,7 +35,7 @@ try{
  writeFileSync(path.join(pack,'main.mjs'),"import {app} from 'electron'; import * as hooks from 'node:perf_hooks'; globalThis.perfHooks=hooks; import {createConversationStore} from '@peer-agent/conversation-store'; globalThis.perfStore=createConversationStore; app.whenReady().then(()=>{});");
  const archive=path.join(root,'perf.asar');await createPackage(pack,archive);
  const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
- app=await _electron.launch({args:[archive,'--user-data-dir='+path.join(root,'chromium')],env,timeout:30000});
+ app=await launchElectronTest({args:[archive,'--user-data-dir='+path.join(root,'chromium')],env,timeout:30000});
  report.electron=await app.evaluate(async({},{conversations,id})=>{
    const {monitorEventLoopDelay,performance}=globalThis.perfHooks;
    const store=globalThis.perfStore({storeDir:conversations}),samples=[],sync=[],gaps=[];

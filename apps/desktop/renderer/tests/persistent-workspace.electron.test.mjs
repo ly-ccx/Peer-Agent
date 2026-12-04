@@ -485,7 +485,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     'silent comment',
   );
   await button('← 缩回右侧抽屉').click();
-  await button('返回群聊消息 →').click();
+  await button('返回群聊消息').click();
   await send('/new');
   await until(
     async () => (await groupWindow()).events.some((e) => e.type === 'context_boundary'),

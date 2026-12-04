@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, renameSync, writeFileSync } from 
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowModule } from './electron-test-launch.mjs';
 import { build, transformWithEsbuild } from 'vite';
 const desktop = fileURLToPath(new URL('..', import.meta.url)), repo = path.resolve(desktop, '../..');
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -79,6 +79,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
   const location = pathToFileURL(path.join(output, 'index.html')).href, mainFile = path.join(root, 'main.mjs');
   writeFileSync(mainFile, `
     import{app,BrowserWindow,ipcMain}from'electron';
+    import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
     import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES}from${JSON.stringify(href('packages/runtime-node/dist/interactive-results-public.js'))};
     import{createProjectInputDraftStore}from${JSON.stringify(href('packages/runtime-node/src/project-agent/input-draft-store.mjs'))};
@@ -97,6 +98,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     import{registerIpcOwners}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-all.mjs'))};
     import{createResourceWindowIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-resource-window-ipc.mjs'))};
     import{createInteractiveResultsIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-interactive-results-ipc.mjs'))};
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});
     // The driver verifies closing the last window before it closes the app.
     app.on('window-all-closed',()=>{});
@@ -111,8 +113,9 @@ test('the main workspace opens canonical interactive deliveries, restores result
       +Array.from({length:32},(_,i)=>'Text("Saved model observation '+i+'. Fixed content preserves the reading position while changing local conditions.")').join(',')+'])';
     const draft={publication:{kind:'create'},title:'Workspace trial',textFallback:'Unverified saved model trial.',program,inputs:[]};
     const receipt=resultStore.commitPublication({owner,source:{conversationId:'worker',sessionId:'session',planId:'plan',executionEpoch:'epoch',toolCallId:'publication'},draft,content:await validateDraft(draft),provenance:[],dataLevel:'D3_private',grant:{toolCallId:'publication',grantId:'fixture-grant',granted:true}},()=>true);resultStore.markIndexed(receipt.callRef,receipt.indexEntry);
-    const windows=createTrustedWindowRegistry(),source=new BrowserWindow({show:process.platform==='linux',width:1180,height:820,webPreferences:{backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false,preload:${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))}}});
-    source.show=()=>{};windows.registerWindow({window:source,role:'main',allowedLocations:[${JSON.stringify(location)}]});
+    const windows=createTrustedWindowRegistry(),source=createWindow({show:process.platform==='linux',width:1180,height:820,webPreferences:{backgroundThrottling:false,sandbox:true,contextIsolation:true,nodeIntegration:false,preload:${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))}}});
+    if (process.env.CI === 'true' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') source.show=()=>{};
+    windows.registerWindow({window:source,role:'main',allowedLocations:[${JSON.stringify(location)}]});
     let host,activeOwner=owner,settingsWrites=[],fileReads=0,legacyHistoryWrites=0,blockedCloses=0,closeAttempts=0,navigations=0;
     source.on('will-prevent-unload',()=>{blockedCloses++});
     source.webContents.on('did-start-navigation',(_event,_url,_sameDocument,mainFrame)=>{if(mainFrame)navigations++});
@@ -141,9 +144,8 @@ test('the main workspace opens canonical interactive deliveries, restores result
     };
     const nativeWindows=[];
     function FixtureWindow(options) {
-      // An unmapped X11 window does not reliably produce screenshot frames.
-      const win=new BrowserWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
-      if (process.platform !== 'linux') win.show=()=>{};
+      const win=createWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
+      if (process.env.CI === 'true' && process.platform !== 'linux' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') win.show=()=>{};
       nativeWindows.push(win);return win;
     }
     FixtureWindow.fromWebContents=contents=>BrowserWindow.fromWebContents(contents);
@@ -211,7 +213,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
   `);
   const launcher = path.join(root, 'main.cjs');
   writeFileSync(launcher, `const{app}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});import('./main.mjs').catch(error=>{console.error(error);app.exit(1)});`);
-  const electron = await _electron.launch({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [launcher], timeout: 30_000, env: { ...process.env, NODE_ENV: 'production' } });
+  const electron = await launchElectronTest({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [launcher], timeout: 30_000, env: { ...process.env, NODE_ENV: 'production' } }, process.platform === 'linux' ? 'inactive' : 'hidden');
   const errors = [], external = [];
   const observe = page => { page.on('pageerror', error => errors.push(error.message)); page.on('console', event => { if (event.type() === 'error') errors.push(event.text()); }); page.on('websocket', socket => external.push(socket.url()));
     page.on('dialog', dialog => { void dialog.dismiss().catch(error => { if (!error.message.includes('No dialog is showing')) errors.push(error.message); }); }); };

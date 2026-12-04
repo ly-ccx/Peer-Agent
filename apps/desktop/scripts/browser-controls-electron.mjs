@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 
 const desktop = fileURLToPath(new URL('../', import.meta.url));
@@ -50,7 +50,7 @@ try {
     assert.ok(Date.now() < deadline && chrome.exitCode === null, 'fixture instance failed to expose its endpoint');
     await delay(100);
   }
-  app = await _electron.launch({ args: ['--force-color-profile=srgb', entry], cwd: desktop, env });
+  app = await launchElectronTest({ args: ['--force-color-profile=srgb', entry], cwd: desktop, env }, 'inactive');
   const isMain = p => p.url().includes('/dist/index.html') && !new URL(p.url()).searchParams.has('window');
   const page = app.windows().find(isMain) ?? await app.waitForEvent('window', { predicate: isMain, timeout: 30000 });
   const errors = [];

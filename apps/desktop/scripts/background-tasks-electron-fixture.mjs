@@ -1,3 +1,4 @@
+import { setupElectronFixtureWindows } from '../electron/main/electron-test-window.cjs';
 // Isolated smoke-test composition: production UI, preload, IPC and runtime.
 // Never connects to the user's data home or running Peer instance.
 import { app, BrowserWindow, ipcMain } from 'electron';
@@ -12,6 +13,7 @@ import { createRuntimeHostIpcRegistrations } from '../electron/main/ipc/register
 
 const home = process.env.PEER_BACKGROUND_SMOKE_HOME;
 if (!home || process.env.PEER_AGENT_HOME !== home) throw new Error('Isolated test home required');
+const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
 app.setPath('userData', home);
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -120,7 +122,7 @@ app.whenReady().then(async () => {
   });
   const assets = path.join(desktop, 'dist/assets');
   const css = readdirSync(assets).filter((name) => name.endsWith('.css')).map((name) => readFileSync(path.join(assets, name), 'utf8')).join('\n');
-  const win = new BrowserWindow({ width: 1120, height: 850, show: true, webPreferences: {
+  const win = createWindow({ width: 1120, height: 850, show: true, webPreferences: {
     preload: path.join(desktop, 'electron/preload/preload.cjs'), contextIsolation: true, nodeIntegration: false,
   } });
   const html = `<html data-theme="dark"><meta charset="utf-8"><style>${css}</style><body><div id="root"></div><script>${result.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`;

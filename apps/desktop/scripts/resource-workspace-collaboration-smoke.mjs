@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { createGoalPlanStore } from '@peer-agent/runtime-node';
@@ -39,7 +39,7 @@ const state = async () => page.evaluate(async workspaceId => window.peerAgent.re
 try {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_WORKSPACE_ROOT: bot.path };
   delete env.ELECTRON_RUN_AS_NODE; delete env.VITE_DEV_SERVER_URL; delete env.PEER_KNOWLEDGE_ROOT;
-  app = await _electron.launch({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 }); handle = owned.register({ process: app.process(), close: () => app.close() });
+  app = await launchElectronTest({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 }); handle = owned.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(async () => app.windows().find(w => w.url().includes('/dist/index.html') && !w.url().includes('window=')), Boolean, 'main window');
   page.on('pageerror', error => report.pageErrors.push(error.message)); page.setDefaultTimeout(15000); await page.setViewportSize({ width: 1600, height: 1000 });

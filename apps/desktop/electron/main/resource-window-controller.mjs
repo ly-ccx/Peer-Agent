@@ -1,3 +1,4 @@
+import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { createResourceWindowEditSource } from './resource-window-edit-source.mjs';
 import { createResourceWindowFeedback } from './resource-window-feedback.mjs';
 import { createResourceViewRegistry } from './resource-view-registry.mjs';
@@ -76,8 +77,10 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       const captured = scopes.get(context.viewId);
       if (!scope.ok || !captured || resourceWindowSourceBinding(scope) !== resourceWindowSourceBinding(captured) || scope.owner.conversationId !== context.owner.conversationId || disposed) throw new Error('source_unavailable');
       win = new BrowserWindow({ width: 1040, height: 780, minWidth: 480, minHeight: 400, show: false,
+        ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
         title: context.title || (context.resource.kind === 'interactive' ? 'Peer' : context.resource.reference.path.split(/[\\/]/).pop()) || 'Peer',
-        webPreferences: { preload: preloadPath, contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false } });
+        webPreferences: { preload: preloadPath, contextIsolation: true, sandbox: true, nodeIntegration: false, webviewTag: false,
+          ...(silentElectronTest ? { backgroundThrottling: false } : {}) } });
       trustedWindows.registerWindow({ window: win, role: 'resource', allowedLocations: [rendererLocation] });
       const attached = registry.attach(context, win.webContents);
       if (!attached.ok) throw new Error(attached.status);
@@ -111,7 +114,7 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       const url = new URL(rendererLocation); url.searchParams.set('window', 'resource');
       await loadWindow(win, url.toString());
       if (disposed || win.isDestroyed() || !registry.bootstrap(win.webContents).ok) throw new Error('source_unavailable');
-      win.show();
+      if (!handleElectronTestWindowReveal(win)) win.show();
       const latest = registry.bootstrap(win.webContents);
       return { ...attached, persisted: latest.ok && persist(latest.context) };
     } catch {
@@ -200,7 +203,7 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
       const status = await handoffs.request(latest.sourceSender, identity, 'return', requestId => latest.sourceSender.send('resource-window:return-target', { requestId, context: latest.context, expiresAt: Date.now() + 3000 }));
       if (!['returned', 'source_tab_closed'].includes(status)) return fail(status === 'cancelled' ? 'cancelled' : 'source_unavailable');
       if (!registry.returnTarget(sender, identity).ok || win.isDestroyed()) return fail('source_unavailable');
-      if (win.isMinimized()) win.restore(); win.show(); win.focus();
+      if (!handleElectronTestWindowReveal(win)) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
       return { ok: true, context: latest.context, returnStatus: status };
     },
     close(sender, identity) {
