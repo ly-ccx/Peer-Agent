@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { openWorkPanel } from './bot-work-panel-checks.mjs';
@@ -279,7 +279,8 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const [child] = children;
   const matterId = child.matterId;
   assert.ok(matterId);
-  const dossier = await until(() => history(home, { conversationId: matterId }),
+  const dossierFile = path.join(home, 'conversations', matterId + '.jsonl');
+  const dossier = await until(() => existsSync(dossierFile) ? jsonLines(dossierFile) : [],
     rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
   await checkMatterDelivery(page, matterId, completion);
   const terminalEvents = jsonLines(path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl'))
