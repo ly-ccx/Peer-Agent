@@ -235,7 +235,7 @@ pub(crate) type WindowsSourceKeys = [Option<(u64, u64)>; 2];
 // NTFS can reuse creation time on replacement. Keep physical IDs as an
 // in-memory witness alongside the portable conversation source revision.
 #[cfg(windows)]
-fn windows_source_keys(
+pub(crate) fn windows_source_keys(
     body: &Path,
     has_body: bool,
     stream: &Path,

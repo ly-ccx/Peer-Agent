@@ -785,6 +785,17 @@ impl ConversationStore {
             .iter()
             .map(|file| identity(file))
             .collect::<Result<_, _>>()?;
+        #[cfg(windows)]
+        let observe_source_keys = || {
+            crate::conversation_records::windows_source_keys(
+                &files[1],
+                before[1].is_some(),
+                &files[2],
+                before[2].is_some(),
+            )
+        };
+        #[cfg(windows)]
+        let windows_source_keys = observe_source_keys()?;
         let mut remaining = budget;
         // Shared across index, history and sidecar, including overwritten keys.
         // Bytes alone do not bound the number of small allocated JSON nodes.
@@ -868,8 +879,12 @@ impl ConversationStore {
         if before != after {
             return Err(StoreError::VersionChanged);
         }
+        #[cfg(windows)]
+        if observe_source_keys()? != windows_source_keys {
+            return Err(StoreError::VersionChanged);
+        }
         let strict = source_revision(&Sha256::digest(index_line).into(), &before[1..]);
-        Ok(HistorySnapshot {
+        let snapshot = HistorySnapshot {
             history: PersistedHistory {
                 conversation_id: conversation_id.to_owned(),
                 content_revision: revision,
@@ -880,7 +895,10 @@ impl ConversationStore {
             execution: ExecutionSource::new(&strict, &meta, &before[1..]),
             source_revision: strict,
             index_version: before.into_iter().next().flatten(),
-        })
+        };
+        #[cfg(windows)]
+        let snapshot = snapshot.with_windows_source_keys(windows_source_keys);
+        Ok(snapshot)
     }
 }
 
@@ -1002,6 +1020,9 @@ mod browser_source_tests {
         let message = json!({"id":"one","role":"user","content":"first"}).to_string() + "\n";
         fs::write(&body, &message).unwrap();
         let snapshot = store.read_execution_history("turn").unwrap();
+        let committed = store.read_committed("turn", Some(1), 4096).unwrap();
+        assert!(snapshot.same_execution_source(&committed));
+        assert!(committed.same_execution_source(&snapshot));
         assert!(store.browser_source_matches(&snapshot).unwrap());
         assert!(store.check_browser_source(&snapshot, false).unwrap());
         let stream = store.directory.join("turn.stream.json");
@@ -1009,12 +1030,14 @@ mod browser_source_tests {
         fs::write(&stream, marker.to_string()).unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
         let streaming = store.read_execution_history("turn").unwrap();
+        let committed = store.read_committed("turn", Some(1), 4096).unwrap();
+        assert!(streaming.same_execution_source(&committed));
         assert!(store.browser_source_matches(&streaming).unwrap());
         fs::remove_file(&stream).unwrap();
         assert!(!store.browser_source_matches(&streaming).unwrap());
         fs::write(&body, message.replace("first", "other")).unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
-        let snapshot = store.read_execution_history("turn").unwrap();
+        let snapshot = store.read_committed("turn", Some(1), 4096).unwrap();
         let modified = fs::metadata(&body).unwrap().modified().unwrap();
         fs::rename(&body, store.directory.join("old.jsonl")).unwrap();
         fs::write(&body, &message).unwrap();
