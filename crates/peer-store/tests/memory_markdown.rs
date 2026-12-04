@@ -76,6 +76,35 @@ fn markdown(body: &str) -> Vec<u8> {
     format!("{FORMAT}{body}").into_bytes()
 }
 
+#[test]
+fn retrieval_connection_observes_revocation_from_another_handle() {
+    let fixture = Fixture::new();
+    let reader = MemoryGovernance::open_for_retrieval(fixture.root.path(), KEY).unwrap();
+    let source = open(fixture.root.path(), &reader);
+    fs::write(fixture.topic(NAME), markdown("Use orchid for backups.")).unwrap();
+    let hits = source.ranked_topics("orchid", "", TS, 1).unwrap();
+    let (_, doc) = hits.into_iter().next().unwrap();
+    let before = reader.revocation_epoch(&scope()).unwrap();
+    let revoked = fixture
+        .governance
+        .revoke(&doc.reference, Code::Revoked, "revoke-search-hit", &|| {
+            false
+        })
+        .unwrap();
+    assert!(revoked > before);
+    assert_eq!(reader.revocation_epoch(&scope()), Ok(revoked));
+    assert_eq!(
+        source.confirm_hit(doc, TS).err().unwrap().code,
+        Code::Revoked
+    );
+    assert!(
+        source
+            .ranked_topics("orchid", "", TS, 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn fail_read(
     store: &MemoryMarkdown<'_>,
     filename: &str,
