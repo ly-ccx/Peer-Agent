@@ -1529,3 +1529,8 @@
 
 .general-bot-time { display: inline-flex; align-items: center; gap: 4px; }
 .general-bot-time .pa-dropdown { min-width: 52px; }
+
+.settings-nav-item > .settings-nav-icon {
+  flex: none;
+  margin-inline-end: var(--space-2);
+}

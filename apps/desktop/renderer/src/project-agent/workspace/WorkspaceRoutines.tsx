@@ -2,8 +2,6 @@ import { useCallback, useState } from 'react';
 import type { Routine, RoutineRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
-const routines = () =>
-  collectPages((cursor) => clientApi.projectAgentWorkspaceRequest('routine.list', { cursor }));
 function RunHistory({ routineId, zh }: { routineId: string; zh: boolean }) {
   const state = useWorkspaceRead(
     routineId,
@@ -53,8 +51,16 @@ function RunHistory({ routineId, zh }: { routineId: string; zh: boolean }) {
     </section>
   );
 }
-export function WorkspaceRoutines({ zh, targetName }: { zh: boolean; targetName: (id: string) => string }) {
-  const list = useWorkspaceRead('routines', routines, clientApi.onProjectAgentRoutineChanged);
+export function WorkspaceRoutines({ zh, botId, targetName, onManageSchedules }: {
+  zh: boolean; botId?: string; targetName: (id: string) => string; onManageSchedules: () => void;
+}) {
+  const list = useWorkspaceRead(
+    botId ?? 'all',
+    useCallback(() => collectPages(cursor => clientApi.projectAgentWorkspaceRequest('routine.list', {
+      cursor, ...(botId ? { targetKind: 'bot', targetId: botId } : {}),
+    })), [botId]),
+    clientApi.onProjectAgentRoutineChanged,
+  );
   const [history, setHistory] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -77,15 +83,15 @@ export function WorkspaceRoutines({ zh, targetName }: { zh: boolean; targetName:
   }
   return (
     <article className="ws-paper">
-      <h2>{zh ? '例行任务' : 'Routines'}</h2>
+      <button type="button" onClick={onManageSchedules}>{zh ? '管理计划' : 'Manage schedules'}</button>
       {list.data && list.data.length > 0 && (
         <div className="ws-table-scroll">
           <table className="ws-routines">
             <thead>
               <tr>
                 {(zh
-                  ? ['例行任务', '目标', '触发频率', '最近状态', '下次唤醒', '操作']
-                  : ['Routine', 'Target', 'Trigger', 'Latest status', 'Next wake', 'Actions']
+                  ? ['自动化', '目标', '触发频率', '最近状态', '下次唤醒', '操作']
+                  : ['Automation', 'Target', 'Trigger', 'Latest status', 'Next wake', 'Actions']
                 ).map((label) => (
                   <th key={label} scope="col">
                     {label}
@@ -148,7 +154,7 @@ export function WorkspaceRoutines({ zh, targetName }: { zh: boolean; targetName:
           </table>
         </div>
       )}
-      {list.data?.length === 0 && <p>{zh ? '暂无例行任务' : 'No routines'}</p>}
+      {list.data?.length === 0 && <p>{zh ? '暂无自动化' : 'No automations'}</p>}
       {history && <RunHistory key={history} routineId={history} zh={zh} />}
       {(error || list.error) && <p role="alert">{error || list.error}</p>}
     </article>

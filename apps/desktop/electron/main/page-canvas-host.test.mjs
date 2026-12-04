@@ -73,11 +73,15 @@ test(
         const guest = webContents.getAllWebContents().find((wc) => wc.getType() === 'webview');
         const frame = guest?.mainFrame.frames.find((frame) => frame.url === 'about:srcdoc');
         if (!frame) return null;
-        const facts = await frame.executeJavaScript(`({
-        color:getComputedStyle(document.body).color,svg:!!document.querySelector('svg'),
-        pixel:document.querySelector('canvas')?.getContext('2d').getImageData(0,0,1,1).data[3],
-        api:typeof window.peerAgent,node:typeof window.require,origin:self.origin
-      })`);
+        const facts = await frame.executeJavaScript(`(()=>{
+        if (!document.body) return null;
+        return {
+          color:getComputedStyle(document.body).color,svg:!!document.querySelector('svg'),
+          pixel:document.querySelector('canvas')?.getContext('2d').getImageData(0,0,1,1).data[3],
+          api:typeof window.peerAgent,node:typeof window.require,origin:self.origin
+        };
+      })()`);
+        if (!facts) return null;
         return {
           facts,
           sandbox: await guest.executeJavaScript("document.querySelector('iframe').sandbox.value"),

@@ -32,8 +32,10 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   await settingsTrigger.focus(); await settingsTrigger.press('Enter');
   const menu = page.getByRole('menu', { name: '设置', exact: true });
   await menu.waitFor();
-  assert.equal(await menu.getByRole('menuitem').count(), 4);
-  assert.equal(await menu.locator('button svg').count(), 4);
+  const menuItems = menu.getByRole('menuitem');
+  assert.equal(await menuItems.count(), 3);
+  assert.equal(await menu.locator('button svg').count(), 3);
+  assert.equal(await menu.getByRole('menuitem', { name: '自动化', exact: true }).count(), 0, 'automation management opens from the work panel');
   const focused = () => page.evaluate(() => document.activeElement?.textContent?.trim());
   assert.equal(await focused(), '设置');
   await page.keyboard.press('ArrowDown'); assert.equal(await focused(), '历史对话');
@@ -59,7 +61,7 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   await settingsTrigger.focus(); await settingsTrigger.press('Enter'); await menu.waitFor();
   await page.keyboard.press('Shift+Tab'); await menu.waitFor({ state: 'detached' });
   assert.equal(await settingsTrigger.evaluate(node => node === document.activeElement), true);
-  checks.push('settings replaces the identity placeholder; all four SVG menu items support arrows, Home/End, and Escape or Tab focus return');
+  checks.push('settings replaces the identity placeholder; all three SVG menu items support arrows, Home/End, and Escape or Tab focus return');
   const initial = await page.evaluate(() => window.peerAgent.updaterGetStatus());
   const candidate = /^(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)$/.exec(initial.currentVersion);
   assert.equal(await badge.locator('.sidebar-version-text').textContent(), `v${candidate?.[1] ?? initial.currentVersion}`);

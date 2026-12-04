@@ -30,10 +30,21 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     await page.waitForFunction((m) => document.documentElement.dataset.theme === m, mode);
   };
   const geometry = {};
-  async function shot(name, targets = [], hover = false) {
-    await capture.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
-    if (!hover) await page.mouse.move(1000, 54);
-    await wait(240);
+  async function shot(name, targets = [], hoverTarget) {
+    const needsResize = await page.evaluate(() => innerWidth !== 1440 || innerHeight !== 960);
+    if (needsResize) {
+      await capture.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
+      await page.waitForFunction(() => innerWidth === 1440 && innerHeight === 960);
+    }
+    await page.mouse.move(1000, 54);
+    if (hoverTarget) {
+      const tooltip = page.locator('.ws-pop[role=tooltip]');
+      await tooltip.waitFor({ state: 'hidden' });
+      await hoverTarget.hover();
+      await tooltip.waitFor();
+    } else {
+      await wait(240);
+    }
     const metrics = await page.evaluate((selectors) => {
       const rect = (el) => {
         const r = el.getBoundingClientRect();
@@ -61,7 +72,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
         tiles: [...document.querySelectorAll('.ws-pin-portrait')].filter((el) => el.closest('.ws-pins')).map(rect),
         textOverflow: [
           ...document.querySelectorAll(
-            '.ws-pin-name,.ws-group-top b,.ws-copy b,.ws-utils button,.ws-owner .ws-actions button,.ws-matter>header>b,.matter-decision button,.ws-bubble,.ws-member-strip span',
+            '.ws-pin-name,.ws-group-top b,.ws-copy b,.ws-owner .ws-actions button,.ws-matter>header>b,.matter-decision button,.ws-bubble,.ws-member-strip span',
           ),
         ]
           .filter((el) => {
@@ -252,14 +263,12 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await page.locator('.ws-pop[role=tooltip]').waitFor();
   assert.ok(Number(await hoverRow.getAttribute('data-hover-time')) >= 195, 'hover waits for the 200 ms dwell');
   assert.ok(
-    (await shot('03-multipin-3col-teams-obsidian', ['.ws-pop', '.ws-pins .ws-collage'], true)).tiles.every(
+    (await shot('03-multipin-3col-teams-obsidian', ['.ws-pop', '.ws-pins .ws-collage'], hoverRow)).tiles.every(
       (r) => r.width === 56,
     ),
   );
   await theme('light');
-  await hoverRow.hover();
-  await page.locator('.ws-pop').waitFor();
-  await shot('04-multipin-3col-teams-paper', ['.ws-pop', '.ws-collage'], true);
+  await shot('04-multipin-3col-teams-paper', ['.ws-pop', '.ws-collage'], hoverRow);
   await entryRow('group:' + groupId).click();
   const send = async (text) => {
     await page.locator('.ws-composer textarea').fill(text);
@@ -320,7 +329,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
       '已记录页面修订结果。',
     );
     await send('请核对并修订接力流程画布标题。');
-    await button('始终允许（写入 Vault）').waitFor();
+    await button('始终允许').waitFor();
   }
   await requestApproval();
   const owner = page.locator('.ws-owner').last();
@@ -339,7 +348,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     directTurn: true,
   });
   assert.ok(!JSON.stringify(other.directCards ?? []).includes(approval.payload.approvalId));
-  await button('始终允许（写入 Vault）').scrollIntoViewIfNeeded();
+  await button('始终允许').scrollIntoViewIfNeeded();
   for (const [mode, name] of [
     ['dark', '05-group-chat-split-matter-obsidian'],
     ['light', '06-group-chat-split-matter-paper'],
@@ -363,26 +372,27 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     assert.ok(styled, mode + ' approval actions use the Frost keycap and danger tokens');
     await shot(name, ['.ws-member-strip', '.ws-handoff', '.ws-owner .ws-actions button', '.ws-matter>header']);
   }
-  await button('始终允许（写入 Vault）').click();
+  await button('始终允许').click();
   const rule = await until(
     async () =>
       (await rpc('vault.rules.list')).items.find((r) => r.source.approvalId === approval.payload.approvalId),
     'rule committed',
   );
   assert.equal(rule.botScope.botId, bots[0]);
-  await button('去 Vault 撤销 →').click();
   await theme('dark');
+  await button('查看授权').click();
   assert.equal(
     await page.getByRole('textbox', { name: 'GLOBAL_RULES.md' }).evaluate((el) => getComputedStyle(el).resize),
     'none',
   );
-  await shot('08b-vault-rule-before-revoke-obsidian', ['.ws-paper button[id], .ws-line button']);
+  await shot('08b-vault-rule-before-revoke-obsidian', ['#vault-rule-' + rule.id, '.ws-settings-rules .ws-line button']);
   await button('撤销').click();
   await until(
     async () =>
       (await rpc('vault.rules.list', { includeRevoked: true })).items.find((r) => r.id === rule.id)?.revokedAt,
     'rule revoked',
   );
+  await page.locator('.settings-nav-header button').click();
   await entryRow('group:' + groupId).click();
   await ready();
   await requestApproval();
@@ -491,7 +501,11 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     async () => (await groupWindow()).events.some((e) => e.type === 'context_boundary'),
     'group conversation boundary',
   );
-  await button('文档').click();
+  await entryRow('bot:' + bots[0]).click();
+  const workToggle = page.locator('.bot-work-panel-toggle');
+  if (await workToggle.getAttribute('aria-expanded') === 'false') await workToggle.click();
+  await button('产出与文档').click();
+  assert.equal(await button('当前项目').getAttribute('aria-pressed'), 'true');
   await page.locator('.ws-paper select').selectOption('html_canvas');
   await button('RC.51 接力流程画布').click();
   await theme('dark');
@@ -555,7 +569,12 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
       },
     })
   ).routine;
-  await button('例行').click();
+  await button('返回工作现场').click();
+  await button('自动化与守望').click();
+  assert.equal(await button('当前项目').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByRole('rowheader', { name: '联调日报' }).count(), 0);
+  await button('全部项目').click();
+  await page.getByRole('rowheader', { name: '联调日报' }).waitFor();
   await page.getByRole('switch').click();
   await until(
     async () => (await rpc('routine.list')).items.find((row) => row.id === routine.id)?.enabled === false,

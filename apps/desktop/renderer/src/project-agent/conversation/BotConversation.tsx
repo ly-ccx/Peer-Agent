@@ -46,6 +46,7 @@ export function BotConversation({
   onReplyArrived,
   onReplyPresenceChange,
   onLocateSession,
+  onOpenDocuments,
   onOpenAutomations,
   onOpenProviders,
   hasModel = false,
@@ -87,7 +88,8 @@ export function BotConversation({
   readonly onReplyArrived?: (workspaceId: string) => void;
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
-  readonly onOpenAutomations: () => void;
+  readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
+  readonly onOpenAutomations: (trigger: HTMLButtonElement) => void;
   readonly onOpenProviders?: () => void;
   readonly hasModel?: boolean;
   readonly onModelConnected?: () => Promise<void>;
@@ -222,11 +224,11 @@ export function BotConversation({
     <BrowserEvidenceContext.Provider value={onInspect ? openEvidence : null}>
     <BotInputContext.Provider value={conversation.answer}>
     <GlobalConciergeContext.Provider value={global ? { cards: creationCards, onOpenBot: onOpenProjectBot, onOpenEvidence: openEvidence } : null}>
-    <BotWorkPanel suppressed={suppressWorkPanel} workspaceId={workspaceId} gitEnabled={!global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
+    <BotWorkPanel suppressed={suppressWorkPanel} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
-      obligationGrants={obligations.grants} onOpenAutomations={onOpenAutomations}
+      obligationGrants={obligations.grants} onOpenDocuments={onOpenDocuments} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {

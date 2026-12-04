@@ -10,7 +10,6 @@ interface AppMenuProps {
   readonly onClose: () => void;
   readonly onOpenSettings: () => void;
   readonly onOpenHistory: () => void;
-  readonly onOpenAutomations: () => void;
   readonly onOpenCapabilities: () => void;
   readonly metadata?: ReactNode;
 }
@@ -22,7 +21,6 @@ export function AppMenu({
   onClose,
   onOpenSettings,
   onOpenHistory,
-  onOpenAutomations,
   onOpenCapabilities,
   metadata,
 }: AppMenuProps) {
@@ -98,10 +96,6 @@ export function AppMenu({
           <button type="button" role="menuitem" tabIndex={-1} onClick={() => { returnFocus.current = 'trigger'; onOpenHistory(); }}>
             <PeerIcon name="history" size={16} />
             {i18n.t('projectAgent.list.history')}
-          </button>
-          <button type="button" role="menuitem" tabIndex={-1} onClick={onOpenAutomations}>
-            <PeerIcon name="repeat" size={16} />
-            {i18n.t('projectAgent.list.automations')}
           </button>
           <button type="button" role="menuitem" tabIndex={-1} onClick={onOpenCapabilities}>
             <PeerIcon name="blocks" size={16} />

@@ -66,12 +66,13 @@ function memoryLabel(i18n: I18nRuntime, value: string, options: readonly { value
 
 export function MemoryTab(props: MemoryTabProps) { return <MemoryScope key={props.workspaceId} {...props} />; }
 interface MemoryTabProps {
-  readonly workspaceId: string; readonly global?: boolean; readonly i18n: I18nRuntime;
+  readonly workspaceId: string; readonly global?: boolean; readonly controlsInitiallyOpen?: boolean; readonly i18n: I18nRuntime;
 }
 
 function MemoryScope({
   workspaceId,
   global = false,
+  controlsInitiallyOpen,
   i18n,
 }: MemoryTabProps) {
   const resource = useResourceRead(workspaceId, async () => {
@@ -87,7 +88,7 @@ function MemoryScope({
   }), [workspaceId, resource.reload]);
   const actions = useResourceActions(workspaceId);
   const [receipt, setReceipt] = useState<ProjectMemorySetSwitchesResult | null>(null);
-  const [controlsOpen, setControlsOpen] = useState<boolean>();
+  const [controlsOpen, setControlsOpen] = useState<boolean | undefined>(controlsInitiallyOpen);
   const policy = resource.value?.policy;
   const readFailed = resource.error || (resource.loaded && !resource.value);
   const canUse = !readFailed && policy?.useMemory === true && !policy.rootStatus.readOnly;

@@ -229,8 +229,10 @@ test('automation disclosure reads only when active, filters the workspace, and s
   assert.ok(!html().includes(i18n.t('projectAgent.workPanel.automationEmpty')));
   const errorChild = elements(view(true)).find(node => node.props.message === i18n.t('resources.readFailed'))!;
   (errorChild.props.retry as () => void)();
-  const openButton = elements(view(true)).find(node => node.type === 'button' && node.props.className === 'bot-work-panel-link')!;
-  (openButton.props.onClick as () => void)();
+  const panel = BotWorkPanel({ ...props, onOpenAutomations: () => { opened++; } });
+  const openButton = elements(panel).find(node => node.type === 'button'
+    && Array.isArray(node.props.children) && node.props.children.includes(i18n.t('projectAgent.workPanel.automationsAndWatches')))!;
+  (openButton.props.onClick as (event: { currentTarget: object }) => void)({ currentTarget: {} });
   assert.deepEqual([retries, opened], [1, 1]);
 });
 

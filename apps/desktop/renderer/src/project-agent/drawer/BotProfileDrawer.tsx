@@ -38,6 +38,7 @@ import type { BotInspect } from './agentProcess';
 import { BotCapabilitiesTab } from './BotCapabilitiesTab';
 import { BotSettingsTab } from './BotSettingsTab';
 import { MemoryTab } from './MemoryTab';
+import { BotRulesAndPermissions } from '../workspace/BotRulesAndPermissions';
 import { ObjectivesTab } from './ObjectivesTab';
 import { OverviewTab } from './OverviewTab';
 import { mergeTaskDetail } from '../state/taskDetailState';
@@ -85,6 +86,7 @@ export function BotProfileDrawer({
   onDeleted,
   onOpenConversation,
   onOpenAutomations,
+  onOpenRules,
   onOpenCapabilities,
   onOpenTask,
   taskContext,
@@ -112,6 +114,7 @@ export function BotProfileDrawer({
   readonly onDeleted: () => void;
   readonly onOpenConversation?: (conversationId: string) => void;
   readonly onOpenAutomations?: () => void;
+  readonly onOpenRules?: () => void;
   readonly onOpenCapabilities?: () => void;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly taskContext: TaskConversationContext | null;
@@ -490,7 +493,10 @@ export function BotProfileDrawer({
           i18n={i18n}
           onProfile={onProfile}
           onDeleted={onDeleted}
-        />
+        >
+          {visible && onOpenRules && <BotRulesAndPermissions workspaceId={workspaceId}
+            conversationId={profile.agentConversationId} i18n={i18n} onOpenGlobal={() => onOpenRules()} />}
+        </BotSettingsTab>
       ) : null}
       </div> : null}
       {locateSessionId ? <span className="bot-drawer-sr" data-locate-session={locateSessionId} /> : null}

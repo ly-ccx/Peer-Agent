@@ -1,8 +1,13 @@
 import { BrowserControls } from './BrowserControls';
-import type { BotListItem } from '@peer-agent/protocol';
-import { useCallback, useEffect, useState } from 'react';
+import { isGlobalBotProfile } from '@peer-agent/protocol';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import { useState } from 'react';
+import { MotionDetails } from '../../app/components/MotionDetails';
 import { clientApi } from '../../clientApi';
-import { vaultScopeLabel } from './vaultScopeLabel';
+import { useUnsavedChanges } from '../../ui/forms/UnsavedChanges';
+import { PeerIcon } from '../../ui/icons';
+import { MemoryTab } from '../drawer/MemoryTab';
+import { ApprovalRules } from './ApprovalRules';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
 
 const globalRules = async () => {
@@ -11,159 +16,96 @@ const globalRules = async () => {
   return result;
 };
 const templates = () =>
-  collectPages((cursor) => clientApi.projectAgentWorkspaceRequest('vault.templates.list', { cursor }));
-export function WorkspaceVault({
-  zh,
-  ruleId,
-  bots,
-}: {
-  zh: boolean;
-  ruleId?: string;
-  bots: readonly BotListItem[];
-}) {
+  collectPages(cursor => clientApi.projectAgentWorkspaceRequest('vault.templates.list', { cursor }));
+const botCatalog = async () => {
+  const result = await clientApi.projectAgentList();
+  if (!result.ok) throw new Error(result.code);
+  return result.items ?? [];
+};
+
+export function WorkspaceVault({ i18n, ruleId }: { i18n: I18nRuntime; ruleId?: string }) {
+  const zh = i18n.locale.startsWith('zh');
   const [profileOwner, setProfileOwner] = useState('');
-  const profileBot = bots.find(bot => bot.workspaceId === profileOwner);
-  const names = new Map(bots.map((bot) => [bot.workspaceId, bot.profile.displayName]));
-  const decisions = {
-    allow_always: zh ? '始终允许' : 'Always allow',
-    deny: zh ? '拒绝' : 'Deny',
-    ask_first: zh ? '每次询问' : 'Ask first',
-  };
-  const [revoked, setRevoked] = useState(Boolean(ruleId));
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const bots = useWorkspaceRead('bots', botCatalog);
+  const profileBot = bots.data?.find(bot => bot.workspaceId === profileOwner);
+  const globalBot = bots.data?.find(bot => isGlobalBotProfile(bot.profile));
+  const names = new Map(bots.data?.map(bot => [bot.workspaceId, bot.profile.displayName]));
   const [draft, setDraft] = useState<{ content: string; revision: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const global = useWorkspaceRead('global', globalRules, clientApi.onProjectAgentVaultChanged);
   const library = useWorkspaceRead('templates', templates, clientApi.onProjectAgentVaultChanged);
-  const ledger = useWorkspaceRead(
-    String(revoked),
-    useCallback(
-      () =>
-        collectPages((cursor) =>
-          clientApi.projectAgentWorkspaceRequest('vault.rules.list', { includeRevoked: revoked, cursor }),
-        ),
-      [revoked],
-    ),
-    clientApi.onProjectAgentVaultChanged,
-  );
-  useEffect(() => {
-    if (ruleId) document.getElementById('vault-rule-' + ruleId)?.scrollIntoView({ block: 'nearest' });
-  }, [ledger.data, ruleId]);
-  async function write(op: () => Promise<{ ok: true } | { ok: false; code: string }>, saved: () => void) {
+  async function saveRules() {
+    if (!draft || busy) return false;
     setBusy(true);
     setError('');
     try {
-      const result = await op();
+      const result = await clientApi.projectAgentWorkspaceRequest('vault.global_rules.set', {
+        content: draft.content,
+        expectedRevision: draft.revision,
+        operationId: crypto.randomUUID(),
+      });
       if (!result.ok) throw new Error(result.code);
-      saved();
+      setDraft(undefined);
+      global.refresh();
+      return true;
     } catch (e) {
       setError(String(e));
+      return false;
     } finally {
       setBusy(false);
     }
   }
+  useUnsavedChanges({ dirty: Boolean(draft), busy, save: saveRules, discard: () => setDraft(undefined) });
   return (
-    <article className="ws-paper">
-      <h2>{zh ? '规则与记忆账本' : 'Vault'}</h2>
+    <article className="ws-paper ws-settings-rules">
+      <h2>{i18n.t('workspace.vault')}</h2>
       <section>
-        <h3>{zh ? '浏览器' : 'Browser'}</h3>
-        <label>{zh ? '所属 Bot' : 'Profile owner'} <select value={profileOwner} onChange={e => setProfileOwner(e.target.value)}>
-          <option value="">{zh ? '选择 Bot' : 'Choose a Bot'}</option>
-          {bots.map(bot => <option value={bot.workspaceId} key={bot.workspaceId}>{bot.profile.displayName}</option>)}
-        </select></label>
-        {profileBot?.profile.agentConversationId && <BrowserControls key={profileOwner} workspaceId={profileOwner} conversationId={profileBot.profile.agentConversationId} zh={zh} />}
-      </section>
-      <section>
-        <h3>GLOBAL_RULES.md</h3>
+        <h3>{zh ? '全局规则' : 'Global rules'}</h3>
         {global.data && (
           <>
             <textarea
               aria-label="GLOBAL_RULES.md"
-              rows={7}
+              rows={4}
               value={draft?.content ?? global.data.content}
-              onChange={(e) =>
-                setDraft({ revision: draft?.revision ?? global.data!.revision, content: e.target.value })
-              }
+              disabled={busy}
+              onChange={e => setDraft({ revision: draft?.revision ?? global.data!.revision, content: e.target.value })}
             />
-            <button
-              disabled={!draft || busy}
-              onClick={() =>
-                draft &&
-                void write(
-                  () =>
-                    clientApi.projectAgentWorkspaceRequest('vault.global_rules.set', {
-                      content: draft.content,
-                      expectedRevision: draft.revision,
-                      operationId: crypto.randomUUID(),
-                    }),
-                  () => {
-                    setDraft(undefined);
-                    global.refresh();
-                  },
-                )
-              }
-            >
+            <button type="button" disabled={!draft || busy} onClick={() => void saveRules()}>
               {zh ? '保存规则' : 'Save rules'}
             </button>
           </>
         )}
+        {(error || global.error) && <p role="alert">{error || global.error}</p>}
+        {global.error && <button type="button" onClick={global.refresh}>{i18n.t('resources.retryRead')}</button>}
       </section>
+      <ApprovalRules zh={zh} names={names} ruleId={ruleId} />
       <section>
-        <h3>{zh ? '审批规则' : 'Approval rules'}</h3>
-        <label>
-          <input type="checkbox" checked={revoked} onChange={(e) => setRevoked(e.target.checked)} />{' '}
-          {zh ? '包含已撤销' : 'Include revoked'}
-        </label>
-        {ledger.data?.map((rule) => (
-          <div className="ws-line" key={rule.id} id={'vault-rule-' + rule.id}>
-            <span>
-              <b>
-                {rule.botScope.kind === 'global'
-                  ? zh
-                    ? '全局'
-                    : 'Global'
-                  : (names.get(rule.botScope.botId) ?? rule.botScope.botId)}
-              </b>{' '}
-              · {rule.capability}
-              <code>{vaultScopeLabel(rule.scopeConstraint, zh)}</code>
-            </span>
-            <span>{decisions[rule.decision]}</span>
-            {rule.revokedAt ? (
-              <small>{zh ? '已撤销' : 'Revoked'}</small>
-            ) : (
-              <button
-                disabled={busy}
-                onClick={() =>
-                  void write(
-                    () =>
-                      clientApi.projectAgentWorkspaceRequest('vault.rules.revoke', {
-                        ruleId: rule.id,
-                        expectedRevision: rule.revision,
-                        operationId: crypto.randomUUID(),
-                      }),
-                    ledger.refresh,
-                  )
-                }
-              >
-                {zh ? '撤销' : 'Revoke'}
-              </button>
-            )}
-          </div>
-        ))}
-        {ledger.data?.length === 0 && <p>{zh ? '暂无审批规则' : 'No approval rules'}</p>}
+        <h3>{zh ? '浏览器' : 'Browser'}</h3>
+        <label>{zh ? '所属机器人' : 'Profile owner'} <select value={profileOwner} onChange={e => setProfileOwner(e.target.value)}>
+          <option value="">{zh ? '选择机器人' : 'Choose a Bot'}</option>
+          {bots.data?.map(bot => <option value={bot.workspaceId} key={bot.workspaceId}>{bot.profile.displayName}</option>)}
+        </select></label>
+        {profileBot?.profile.agentConversationId && <BrowserControls key={profileOwner} workspaceId={profileOwner}
+          conversationId={profileBot.profile.agentConversationId} zh={zh} />}
+        {bots.error && <p role="alert">{bots.error} <button type="button" onClick={bots.refresh}>{i18n.t('resources.retryRead')}</button></p>}
       </section>
       <section>
         <h3>{zh ? '共享模板' : 'Shared templates'}</h3>
-        {library.data?.map((t) => (
-          <div className="ws-line" key={t.id}>
-            {t.title}
-            <small>{t.revision}</small>
+        {library.data?.map(template => (
+          <div className="ws-line" key={template.id}>
+            {template.title}
+            <small>{template.revision}</small>
           </div>
         ))}
+        {library.data?.length === 0 && <p>{zh ? '暂无共享模板' : 'No shared templates'}</p>}
+        {library.error && <p role="alert">{library.error} <button type="button" onClick={library.refresh}>{i18n.t('resources.retryRead')}</button></p>}
       </section>
-      {(error || global.error || ledger.error || library.error) && (
-        <p role="alert">{error || global.error || ledger.error || library.error}</p>
-      )}
+      {globalBot && <MotionDetails open={memoryOpen} onToggle={event => setMemoryOpen(event.currentTarget.open)}>
+        <summary><PeerIcon name="chevronRight" size={13} />{i18n.t('globalBot.memory.title')}</summary>
+        {memoryOpen && <MemoryTab key={globalBot.workspaceId} workspaceId={globalBot.workspaceId} global i18n={i18n} controlsInitiallyOpen />}
+      </MotionDetails>}
     </article>
   );
 }
