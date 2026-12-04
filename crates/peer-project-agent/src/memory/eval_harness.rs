@@ -426,6 +426,11 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
     let policy = policy::effective_memory_policy(home.path(), "ws");
     let topics = home.path().join("projects/ws/memory/topics");
     fs::create_dir_all(&topics).unwrap();
+    #[cfg(windows)]
+    // Sample a historical corpus outside the coarse timestamp window, even
+    // when the runner assigned the same timestamp to the bulk fixture writes.
+    // The same-tick test below explicitly exercises the opposite edge.
+    let historical_mtime = std::time::SystemTime::now() - Duration::from_secs(60);
     for n in 0..500 {
         let m = MemoryFrontmatter {
             id: format!("topic{n}"),
@@ -439,12 +444,20 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
             anchors: vec![],
             details: Default::default(),
         };
+        let file = topics.join(format!("{n}.md"));
         fs::write(
-            topics.join(format!("{n}.md")),
+            &file,
             MemoryMarkdown::encode(&m, &format!("组件 component{n} should use bounded retries"))
                 .unwrap(),
         )
         .unwrap();
+        #[cfg(windows)]
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(historical_mtime)
+            .unwrap();
     }
     let find = |n| {
         search::published(
@@ -468,7 +481,10 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
     }
     times.sort();
     let p95 = times[18];
-    eprintln!("G12 Published N=500 cold={cold:?} hot p95={p95:?}");
+    eprintln!(
+        "G12 Published N=500 cold={cold:?} hot p95={p95:?} min={:?} median={:?} max={:?}",
+        times[0], times[10], times[19]
+    );
     assert!(
         p95 < Duration::from_millis(50),
         "Published warm p95={p95:?}"

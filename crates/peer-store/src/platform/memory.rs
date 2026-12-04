@@ -11,7 +11,10 @@ type Result<T> = std::result::Result<T, Code>;
 
 pub(crate) struct MemoryDirectory {
     path: PathBuf,
+    #[cfg(unix)]
     file: File,
+    #[cfg(windows)]
+    identity: same_file::Handle,
     // Windows denies directory deletion while this chain is held. Unix uses
     // descriptor-relative operations and rechecks the name before publication.
     _parent: Option<Arc<MemoryDirectory>>,
@@ -70,7 +73,10 @@ impl MemoryDirectory {
         let file = open_directory(&path).map_err(safe_io)?;
         let result = Arc::new(Self {
             path,
+            #[cfg(unix)]
             file,
+            #[cfg(windows)]
+            identity: same_file::Handle::from_file(file).map_err(safe_io)?,
             _parent: None,
         });
         result.check_current()?;
@@ -118,7 +124,10 @@ impl MemoryDirectory {
         }
         let result = Arc::new(Self {
             path,
+            #[cfg(unix)]
             file,
+            #[cfg(windows)]
+            identity: same_file::Handle::from_file(file).map_err(safe_io)?,
             _parent: Some(self.clone()),
         });
         result.check_current()?;
@@ -199,10 +208,17 @@ impl MemoryDirectory {
 
     pub(crate) fn check_current(&self) -> Result<()> {
         let current = open_directory(&self.path).map_err(|_| Code::PathEscape)?;
-        if !plain_dir(&current.metadata().map_err(safe_io)?)
-            || MemoryFileKey::from_file(&self.file).map_err(safe_io)?
-                != MemoryFileKey::from_file(&current).map_err(safe_io)?
-        {
+        if !plain_dir(&current.metadata().map_err(safe_io)?) {
+            return Err(Code::PathEscape);
+        }
+        #[cfg(unix)]
+        let same = MemoryFileKey::from_file(&self.file).map_err(safe_io)?
+            == MemoryFileKey::from_file(&current).map_err(safe_io)?;
+        // Reuse the identity of our retained handle without querying or
+        // duplicating it on every Windows path check.
+        #[cfg(windows)]
+        let same = self.identity == same_file::Handle::from_file(current).map_err(safe_io)?;
+        if !same {
             return Err(Code::PathEscape);
         }
         Ok(())

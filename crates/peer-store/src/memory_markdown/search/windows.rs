@@ -81,25 +81,20 @@ pub(super) fn load(
     Ok(serde_json::from_slice(&payload).ok())
 }
 
-pub(super) fn scan(
-    store: &MemoryMarkdown<'_>,
-    previous: Option<&SourceManifest>,
-) -> WriteResult<Manifest> {
-    let started = now_ns();
+fn directory_ids(store: &MemoryMarkdown<'_>) -> WriteResult<[(u64, u64); 2]> {
     let directory_ids = [&store.directory, &store.topics]
         .map(|directory| crate::platform::physical_file_key(directory.path()));
     let [root_id, topics_id] = directory_ids;
-    let directory_ids = [
+    Ok([
         root_id.map_err(|_| Code::PathEscape)?,
         topics_id.map_err(|_| Code::PathEscape)?,
-    ];
-    let previous = previous.filter(|manifest| manifest.directory_ids == directory_ids);
-    let mut windows = SourceManifest {
-        scan_started_at: started,
-        directory_ids,
-        entries: BTreeMap::new(),
-    };
-    let mut reused_only = previous.is_some();
+    ])
+}
+
+fn visit_sources(
+    store: &MemoryMarkdown<'_>,
+    mut visit: impl FnMut(&crate::platform::MemoryDirectory, String, Stamp) -> WriteResult<()>,
+) -> WriteResult<()> {
     for (directory, guide) in [(&store.topics, false), (&store.directory, true)] {
         directory.check_current()?;
         for entry in fs::read_dir(directory.path()).map_err(|_| Code::StorageUnavailable)? {
@@ -122,38 +117,68 @@ pub(super) fn scan(
             if !metadata.is_file() || crate::platform::is_reparse_point(&metadata) {
                 return Err(Code::PathEscape);
             }
-            let stamp = Stamp::from(crate::files::from_metadata(&metadata));
-            let old = previous
-                .and_then(|manifest| manifest.entries.get(&name).map(|source| (manifest, source)));
-            let source = match old {
-                Some((manifest, source))
-                    if source.stamp == stamp
-                        && started >= manifest.scan_started_at
-                        && !stamp.is_racy(manifest.scan_started_at) =>
-                {
-                    source.clone()
-                }
-                _ => {
-                    reused_only = false;
-                    let Some((bytes, opened_stamp)) =
-                        directory.scan_bytes(&name, MAX_FILE_BYTES)?
-                    else {
-                        return Err(Code::RevisionConflict);
-                    };
-                    if stamp != Stamp::from(opened_stamp) || stamp.byte_len != bytes.len() as u64 {
-                        return Err(Code::RevisionConflict);
-                    }
-                    Source {
-                        stamp,
-                        sha256: MemoryRevision::from_bytes(&bytes),
-                        id: topic_id(&bytes),
-                    }
-                }
-            };
-            windows.entries.insert(name, source);
+            visit(
+                directory,
+                name,
+                Stamp::from(crate::files::from_metadata(&metadata)),
+            )?;
         }
         directory.check_current()?;
     }
+    Ok(())
+}
+
+fn read_observed(
+    directory: &crate::platform::MemoryDirectory,
+    name: &str,
+    stamp: &Stamp,
+) -> WriteResult<Vec<u8>> {
+    let (bytes, opened_stamp) = directory
+        .scan_bytes(name, MAX_FILE_BYTES)?
+        .ok_or(Code::RevisionConflict)?;
+    if *stamp != Stamp::from(opened_stamp) || stamp.byte_len != bytes.len() as u64 {
+        return Err(Code::RevisionConflict);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn scan(
+    store: &MemoryMarkdown<'_>,
+    previous: Option<&SourceManifest>,
+) -> WriteResult<Manifest> {
+    let started = now_ns();
+    let directory_ids = directory_ids(store)?;
+    let previous = previous.filter(|manifest| manifest.directory_ids == directory_ids);
+    let mut windows = SourceManifest {
+        scan_started_at: started,
+        directory_ids,
+        entries: BTreeMap::new(),
+    };
+    let mut reused_only = previous.is_some();
+    visit_sources(store, |directory, name, stamp| {
+        let old = previous
+            .and_then(|manifest| manifest.entries.get(&name).map(|source| (manifest, source)));
+        let source = match old {
+            Some((manifest, source))
+                if source.stamp == stamp
+                    && started >= manifest.scan_started_at
+                    && !stamp.is_racy(manifest.scan_started_at) =>
+            {
+                source.clone()
+            }
+            _ => {
+                reused_only = false;
+                let bytes = read_observed(directory, &name, &stamp)?;
+                Source {
+                    stamp,
+                    sha256: MemoryRevision::from_bytes(&bytes),
+                    id: topic_id(&bytes),
+                }
+            }
+        };
+        windows.entries.insert(name, source);
+        Ok(())
+    })?;
     if let Some(previous) = previous
         && reused_only
         && windows.entries.len() == previous.entries.len()
@@ -174,17 +199,45 @@ pub(super) fn confirm(
     store: &MemoryMarkdown<'_>,
     index: &TopicIndex,
     previous: Option<&SourceManifest>,
-    observed: Manifest,
+    mut observed: Manifest,
 ) -> WriteResult<Manifest> {
-    let confirmed = scan(store, Some(&observed.windows))?;
-    if confirmed.windows.directory_ids != observed.windows.directory_ids
-        || confirmed.windows.entries != observed.windows.entries
-    {
+    let started = now_ns();
+    if directory_ids(store)? != observed.windows.directory_ids {
         return Err(Code::RevisionConflict);
     }
-    if Some(&confirmed.windows) != previous {
+    let scan_started_at = observed.windows.scan_started_at;
+    let mut count = 0;
+    let mut rehashed = false;
+    // The second enumeration proves the first observation without rebuilding
+    // two maps or allocating a second copy of each stable topic hash and ID.
+    visit_sources(store, |directory, name, stamp| {
+        let source = observed
+            .windows
+            .entries
+            .get(&name)
+            .ok_or(Code::RevisionConflict)?;
+        if stamp != source.stamp {
+            return Err(Code::RevisionConflict);
+        }
+        if started < scan_started_at || stamp.is_racy(scan_started_at) {
+            let bytes = read_observed(directory, &name, &stamp)?;
+            if MemoryRevision::from_bytes(&bytes) != source.sha256 {
+                return Err(Code::RevisionConflict);
+            }
+            rehashed = true;
+        }
+        count += 1;
+        Ok(())
+    })?;
+    if count != observed.windows.entries.len() {
+        return Err(Code::RevisionConflict);
+    }
+    if rehashed {
+        observed.windows.scan_started_at = started;
+    }
+    if Some(&observed.windows) != previous {
         let payload =
-            serde_json::to_vec(&confirmed.windows).map_err(|_| Code::StorageUnavailable)?;
+            serde_json::to_vec(&observed.windows).map_err(|_| Code::StorageUnavailable)?;
         let mac = store
             .governance
             .topic_manifest_mac(&store.scope, &payload)
@@ -194,5 +247,5 @@ pub(super) fn confirm(
             .save_source_manifest(&payload, &mac)
             .map_err(|_| Code::StorageUnavailable)?;
     }
-    Ok(confirmed)
+    Ok(observed)
 }
