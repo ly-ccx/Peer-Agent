@@ -12,12 +12,11 @@ export function BotRulesAndPermissions({ workspaceId, conversationId, i18n, onOp
   const zh = i18n.locale.startsWith('zh');
   return (
     <section className="ws-bot-rules">
-      <h2>{i18n.t('workspace.vault')}</h2>
       <ApprovalRules zh={zh} workspaceId={workspaceId} />
       {conversationId && <BrowserControls workspaceId={workspaceId} conversationId={conversationId} zh={zh} />}
-      <button type="button" className="matter-text-button" onClick={onOpenGlobal}>
+      <button type="button" className="matter-text-button bot-permissions-global" onClick={onOpenGlobal}>
         {zh ? '管理全局规则与全部授权' : 'Manage global rules and all permissions'}
-        <PeerIcon name="arrowRight" size={14} />
+        <PeerIcon name="arrowUpRight" size={14} />
       </button>
     </section>
   );

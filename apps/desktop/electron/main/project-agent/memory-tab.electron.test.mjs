@@ -14,9 +14,14 @@ const bridge = `
   const listeners = new Set();
   const pending = [];
   let reads = 0;
+  let hasConflict = true;
   window.peerAgent = {
-    projectMemoryList({ workspaceId }) {
+    projectMemoryList({ workspaceId, status }) {
       if (workspaceId !== 'fixture-bot') throw Error('unexpected memory scope');
+      if (status === 'conflicted') return Promise.resolve({
+        ok: true, items: hasConflict ? [{ id: 'conflict', status: 'conflicted' }] : [],
+        policy: { useMemory: true },
+      });
       reads++;
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
     },
@@ -27,6 +32,7 @@ const bridge = `
   };
   window.memoryFixture = {
     state: () => ({ reads, listeners: listeners.size }),
+    resolveConflict: () => { hasConflict = false; listeners.forEach(listener => listener({ workspaceIds: ['fixture-bot'] })); },
     emit: () => listeners.forEach(listener => listener({ workspaceIds: ['fixture-bot'] })),
     complete(kind, text) {
       const request = pending.shift();
@@ -50,7 +56,7 @@ const renderer = `
   const workspaceId = 'fixture-bot';
   const noop = () => {};
   function Fixture() {
-    const [memory, setMemory] = useState({ tab: 'overview', open: true, sessionId: null });
+    const [memory, setMemory] = useState({ tab: 'general', open: true, sessionId: null });
     const triggerRef = useRef(null);
     return React.createElement(BotProfileDrawer, { workspaceId, i18n, isZh: false,
       profile: { workspaceId, displayName: 'Fixture Bot', avatar: { kind: 'generated', color: '#6474e5' } }, memory, onMemory: setMemory,
@@ -101,13 +107,15 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
     async function expectReadCount(reads) {
       await page.waitForFunction(expected => window.memoryFixture?.state().reads >= expected, reads, { timeout: 5000 })
         .catch(error => { throw new Error(`Expected ${reads} memory reads. Renderer errors: ${errors.join('\n')}`, { cause: error }); });
-      assert.deepEqual(await page.evaluate(() => window.memoryFixture.state()), { reads, listeners: 1 });
+      assert.deepEqual(await page.evaluate(() => window.memoryFixture.state()), { reads, listeners: reads === 1 || reads === 8 ? 1 : 2 });
     }
 
     await expectReadCount(1);
     await complete('ok');
     await saved.waitFor();
-    await page.getByRole('tab', { name: 'Memory', exact: true }).click();
+    const memoryTab = page.getByRole('tab', { name: 'Memory', exact: true });
+    await memoryTab.locator('.bot-drawer-tab-notice').waitFor();
+    await memoryTab.click();
     await expectReadCount(2);
     await complete('ok');
     await saved.waitFor();
@@ -142,11 +150,13 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
     await complete('readOnly', 'Read-only content');
     assert.equal(await page.getByText('Read-only content', { exact: true }).count(), 0);
 
-    await page.getByRole('tab', { name: 'Overview', exact: true }).click();
+    await page.getByRole('tab', { name: 'General', exact: true }).click();
     await expectReadCount(8);
     assert.equal(await saved.count(), 0);
     await complete('ok', 'Fresh responsibility');
     await page.getByText('Fresh responsibility', { exact: true }).waitFor();
+    await page.evaluate(() => window.memoryFixture.resolveConflict());
+    await memoryTab.locator('.bot-drawer-tab-notice').waitFor({ state: 'detached' });
     assert.deepEqual(errors, []);
   } finally {
     await app.close();

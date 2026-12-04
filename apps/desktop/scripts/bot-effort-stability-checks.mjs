@@ -3,7 +3,7 @@ import path from 'node:path';
 
 /** Real component + delayed/failing production IPC save in the disposable smoke host. */
 export async function checkEffortStability({ page, slider, strength, until, getBot, failNext, report, captureDirectory, highEffort, scope = 'settings' }) {
-  const feedback = page.locator(scope === 'settings' ? '.bot-settings-tab' : '.model-selection-popover[data-surface-state="open"]');
+  const feedback = page.locator(scope === 'settings' ? '.bot-brain-tab' : '.model-selection-popover[data-surface-state="open"]');
   const selector = scope === 'composer' ? '.bot-composer .model-selection-trigger' : '.bot-model-settings-row .model-selection-trigger';
   const sample = async (key, collectionDelayMs = 0, errorReceipt = false) => {
     // Establish the baseline after entry motion, before starting a save.

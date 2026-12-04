@@ -22,14 +22,14 @@ type PolicyProps = {
 export function BotApprovalFields({ profile, busy, i18n, onChange }: PolicyProps) {
   return <>
     <div className="bot-settings-row">
-      <span>{i18n.t('projectAgent.policy.planApproval')}</span>
+      <div>{i18n.t('projectAgent.policy.planApproval')}<p>{i18n.t('projectAgent.drawer.settings.planApprovalHint')}</p></div>
       <Dropdown value={profile.planApproval || 'never'} disabled={busy}
         ariaLabel={i18n.t('projectAgent.policy.planApproval')}
         options={(['never', 'writes', 'always'] as const).map(value => ({ value, label: i18n.t(`projectAgent.policy.planApproval.${value}`) }))}
         onChange={value => onChange({ planApproval: value as BotProfile['planApproval'] })} />
     </div>
     <div className="bot-settings-row">
-      <span>{i18n.t('projectAgent.drawer.acceptance')}</span>
+      <div>{i18n.t('projectAgent.drawer.acceptance')}<p>{i18n.t('projectAgent.drawer.settings.acceptanceHint')}</p></div>
       <Dropdown value={profile.acceptancePolicy || 'auto'} disabled={busy}
         ariaLabel={i18n.t('projectAgent.drawer.acceptance')}
         options={(['auto', 'confirm'] as const).map(value => ({ value, label: i18n.t(`projectAgent.policy.acceptance.${value}`) }))}
@@ -72,12 +72,14 @@ export function BotPolicyFields({ profile, models, views, busy, feedback, modelF
         onChange={setPolicy} />
     </div>;
   };
-  return <SettingsGroup className="bot-settings-section bot-policy-fields" title={i18n.t('projectAgent.policy.models')} description={i18n.t('projectAgent.policy.modelsHint')}>
-    {ROLES.slice(0, 3).map(roleField)}
+  return <>
+    <SettingsGroup className="bot-settings-section bot-policy-fields" title={i18n.t('projectAgent.policy.models')}>
+      {roleField('project_agent')}
+    </SettingsGroup>
     <MotionDetails className="bot-settings-disclosure bot-model-advanced">
       <summary>{i18n.t('projectAgent.drawer.settings.advancedModels')}<PeerIcon name="chevronDown" size={14} /></summary>
       <div className="bot-settings-disclosure-body">
-        {ROLES.slice(3).map(roleField)}
+        {ROLES.slice(1).map(roleField)}
         <div className="bot-settings-row">
           <span>{i18n.t('projectAgent.policy.scope')}</span>
           <Dropdown value={scopeIds ? 'restricted' : 'all'} disabled={busy || models.length === 0}
@@ -113,5 +115,5 @@ export function BotPolicyFields({ profile, models, views, busy, feedback, modelF
       </div>
     </MotionDetails>
     {feedback}
-  </SettingsGroup>;
+  </>;
 }

@@ -15,7 +15,7 @@ test('detail identity is scoped by Bot and domain ID, independently of labels an
 });
 
 test('the existing domain state selects Bot information, task, reply, evidence and process without executing anything', () => {
-  const memory = { open: true, tab: 'settings' as const, sessionId: null };
+  const memory = { open: true, tab: 'general' as const, sessionId: null };
   assert.equal(botDetailReference('A', memory, null).kind, 'bot');
   assert.deepEqual(botDetailReference('A', { ...memory, tab: 'tasks', sessionId: 'work' }, null), { workspaceId: 'A', kind: 'task', sessionId: 'work' });
   assert.equal(botDetailReference('A', memory, { replyId: 'reply', evidence: null, rounds: null }).kind, 'reply');

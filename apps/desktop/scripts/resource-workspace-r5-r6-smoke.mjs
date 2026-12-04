@@ -98,7 +98,7 @@ try {
   report.checks.push('R5-02 actual Git blob, immutable commit, nested same-commit navigation, separate live tab and missing history failure');
 
   await page.locator('button[data-profile-drawer]').click();
-  const slot = page.locator('.bot-drawer-body:visible'); await slot.getByRole('tab', { name: '设置', exact: true }).click();
+  const slot = page.locator('.bot-drawer-body:visible'); await slot.getByRole('tab', { name: '通用', exact: true }).click();
   const nameInput = slot.locator('.bot-settings-name-row input'); await nameInput.waitFor(); await until(() => nameInput.isEnabled(), Boolean, 'Bot name loaded');
   await nameInput.fill('尚未保存的名字'); const originalInput = await nameInput.elementHandle();
   await browseDirectory();
