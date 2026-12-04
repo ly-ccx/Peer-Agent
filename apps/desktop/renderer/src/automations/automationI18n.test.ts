@@ -38,3 +38,13 @@ test('App wires session isZh into Automation Center and visible copy stays centr
     assert.equal(center.includes(value), false, `AutomationCenter must not hard-code visible copy: ${value}`);
   }
 });
+
+test('automation and shared non-channel copy use Peer branding', async () => {
+  const automation = await readFile(new URL('./automationI18n.ts', import.meta.url), 'utf8');
+  const shared = await readFile(new URL('../../../../../packages/i18n/src/index.ts', import.meta.url), 'utf8');
+  const nonChannelCopy = shared.split('\n').filter(line => !/^\s*'(?:modelRouting\.fastUnsupported)'\s*:/.test(line)).join('\n');
+  const competitor = /\b(?:ChatGPT|OpenAI|Claude|Anthropic|Gemini|Grok|Copilot)\b/i;
+  assert.doesNotMatch(automation, competitor);
+  assert.doesNotMatch(nonChannelCopy, competitor);
+  assert.equal(automationCopy.zh.chatDraftTemplate, '帮我设置一个定时任务。请先说明 Peer 会如何运行，再问我想做什么、什么时候做。');
+});

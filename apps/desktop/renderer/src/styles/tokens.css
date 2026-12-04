@@ -83,6 +83,12 @@
  *  Peer Frost 主色：冷玻璃 + 石墨 + 冰湖青
  * ───────────────────────────────────────────────────────────── */
 :root {
+  --ui-tooltip-bg: #FCFCFC;
+  --ui-tooltip-fg: #1A1B1E;
+  --ui-tooltip-border: var(--chrome-hairline);
+  --graphite-muted: var(--graphite-soft);
+  /* Compatibility for the legacy direct-tool cards. */
+  --graphite-secondary: var(--graphite-muted);
   color-scheme: light;
   color: var(--za-text);
   background: var(--za-bg-0);
@@ -498,6 +504,9 @@
  *  红线：dark 不是 invert，独立调色，冰面/纸/凹槽三层关系单独验证
  * ───────────────────────────────────────────────────────────── */
 [data-theme="dark"] {
+  --ui-tooltip-bg: #222225;
+  --ui-tooltip-fg: #F2F3F5;
+  --ui-tooltip-border: var(--chrome-hairline-strong);
   --ui-surface-panel: var(--paper-sheet);
   --ui-matter-row-surface: var(--paper-raised);
   --ui-work-panel-border: rgba(255, 255, 255, 0.09);

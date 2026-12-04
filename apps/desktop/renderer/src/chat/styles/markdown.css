@@ -169,7 +169,9 @@
     cursor: pointer;
     z-index: 1;
   }
-  .markdown-content .code-block-wrapper:hover .code-copy-btn {
+  .markdown-content .code-block-wrapper:hover .code-copy-btn,
+  .markdown-content .code-copy-btn:focus-visible,
+  .markdown-content .code-copy-btn.failed {
     opacity: 1;
   }
   .markdown-content .code-copy-btn:hover {

@@ -269,3 +269,13 @@ describe('task-notification-policy helpers', () => {
     assert.equal(copy.body, '安装依赖');
   });
 });
+
+it('classic task notifications use the application locale, including untitled tasks', () => {
+  const copy = (status, waitingReason) => buildNotificationCopy({ status, waitingReason, locale: 'en-US' });
+  assert.deepEqual(copy('completed'), { title: 'Task completed', body: 'Untitled task' });
+  assert.equal(copy('failed').title, 'Task failed');
+  assert.equal(copy('interrupted').title, 'Task paused');
+  assert.equal(copy('waiting_user', 'permission').title, 'Permission needed');
+  assert.equal(copy('waiting_user', 'confirmation').title, 'Confirmation needed');
+  assert.equal(copy('waiting_user', 'input').title, 'Reply needed');
+});

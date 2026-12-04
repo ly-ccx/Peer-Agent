@@ -21,6 +21,36 @@
 .bot-attention-empty p { font-size: .8125rem; line-height: 1.6; }
 .bot-badge:is(button) { border: 0; padding: 0; cursor: pointer; font: inherit; font-size: .6875rem; }
 
-.bot-attention-item .bot-card-actions button { padding: 8px 12px; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control); background: var(--control-fill-hover); color: var(--graphite-base); font-size: .8125rem; line-height: 1.5; cursor: pointer; }
+.bot-attention-item .bot-card-actions button { display: inline-flex; align-items: center; gap: var(--space-1); padding: 8px 12px; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control); background: var(--control-fill-hover); color: var(--graphite-base); font-size: .8125rem; line-height: 1.5; cursor: pointer; }
 .bot-attention-item .bot-card-actions button:hover { background: var(--control-fill); }
 .bot-attention-item .bot-card-actions button:disabled { cursor: default; opacity: .55; }
+
+.bot-question-answer {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+}
+.bot-question-answer textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--ui-border-default);
+  border-radius: var(--ui-radius-control);
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font: inherit;
+  resize: vertical;
+}
+.bot-plan-approval-preview {
+  flex-basis: 100%;
+  color: var(--graphite-muted);
+  overflow-wrap: anywhere;
+}
+.bot-plan-approval-preview:empty {
+  display: none;
+}
+.bot-plan-approval-preview ol {
+  margin-block: var(--space-2);
+  padding-inline-start: var(--space-5);
+  list-style: decimal;
+}

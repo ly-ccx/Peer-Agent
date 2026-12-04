@@ -2575,7 +2575,7 @@ impl<'a> ClassicSession<'a> {
                             goal_status: self.goal_menu_status(),
                         };
                         if self.model_picker.open {
-                            match self.model_picker.handle_key(key) {
+                            match self.model_picker.handle_key(key, self.prefs.locale) {
                                 ModelPickerEvent::None => {}
                                 ModelPickerEvent::Close => {}
                                 ModelPickerEvent::Select {

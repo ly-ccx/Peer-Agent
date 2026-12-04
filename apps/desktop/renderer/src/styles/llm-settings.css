@@ -553,7 +553,7 @@
   border: 1px solid color-mix(in srgb, var(--state-success) 35%, var(--chrome-hairline));
   border-radius: var(--ui-radius-modal);
   background: var(--paper-sheet);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-popover);
 }
 .llm-oauth-code-content {
   display: grid;

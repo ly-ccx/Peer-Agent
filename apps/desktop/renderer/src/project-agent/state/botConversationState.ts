@@ -673,9 +673,8 @@ export function roundsForReply(messages: readonly BotChatMessage[], replyId: str
 
 export function quoteRefsFor(messageId: string, excerpt: string): string[] {
   const id = messageId.trim();
-  const text = excerpt.replace(/\s+/g, ' ').trim();
-  if (!id || !text) return [];
-  return [id, Array.from(text).slice(0, 240).join('')];
+  if (!id || !excerpt.trim()) return [];
+  return [id, excerpt];
 }
 
 export function showAgentThinking(

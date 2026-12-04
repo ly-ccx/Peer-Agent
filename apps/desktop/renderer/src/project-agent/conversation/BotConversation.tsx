@@ -48,6 +48,8 @@ export function BotConversation({
   onLocateSession,
   onOpenDocuments,
   onOpenAutomations,
+  wideWorkPanelPreference,
+  onWideWorkPanelPreference,
   onOpenProviders,
   hasModel = false,
   onModelConnected,
@@ -89,7 +91,9 @@ export function BotConversation({
   readonly onReplyPresenceChange?: (workspaceId: string, mood: BotAvatarMood | null) => void;
   readonly onLocateSession: (sessionId: string) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
-  readonly onOpenAutomations: (trigger: HTMLButtonElement) => void;
+  readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
+  readonly wideWorkPanelPreference?: boolean;
+  readonly onWideWorkPanelPreference?: (open: boolean) => void;
   readonly onOpenProviders?: () => void;
   readonly hasModel?: boolean;
   readonly onModelConnected?: () => Promise<void>;
@@ -229,6 +233,7 @@ export function BotConversation({
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
       obligationGrants={obligations.grants} onOpenDocuments={onOpenDocuments} onOpenAutomations={onOpenAutomations}
+      widePreference={wideWorkPanelPreference} onWidePreference={onWideWorkPanelPreference}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}
       onOpenBlocker={sessionId => {

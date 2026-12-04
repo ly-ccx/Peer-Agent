@@ -858,7 +858,7 @@ fn render_bot_list(frame: &mut Frame<'_>, area: Rect, view: &BotShellView<'_>) {
             }
             lines.push(Line::from(row1));
 
-            // Row 2: independent counts line (`  待处理 N    进行中 N`)
+            // Row 2: independent counts line.
             let count_style = if bot.needs_you > 0 {
                 Style::new().fg(palette.warning).bg(palette.background)
             } else if bot.running > 0 {
@@ -866,7 +866,11 @@ fn render_bot_list(frame: &mut Frame<'_>, area: Rect, view: &BotShellView<'_>) {
             } else {
                 Style::new().fg(palette.muted).bg(palette.background)
             };
-            let counts_line = format!("  待处理 {}    进行中 {}", bot.needs_you, bot.running);
+            let counts_line = if locale.is_zh() {
+                format!("  需要你 {}    进行中 {}", bot.needs_you, bot.running)
+            } else {
+                format!("  Needs you {}    Running {}", bot.needs_you, bot.running)
+            };
             lines.push(Line::styled(clip_bot_line(&counts_line, w), count_style));
 
             // Row 3: preview on its OWN clipped line (ADR 122 §1)
@@ -875,7 +879,14 @@ fn render_bot_list(frame: &mut Frame<'_>, area: Rect, view: &BotShellView<'_>) {
                 .as_deref()
                 .map(|p| clip_bot_line(p, w.saturating_sub(2)))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "暂无消息".to_owned());
+                .unwrap_or_else(|| {
+                    if locale.is_zh() {
+                        "暂无消息"
+                    } else {
+                        "No messages yet"
+                    }
+                    .to_owned()
+                });
             let preview_style = if bot.preview.is_some() {
                 Style::new().fg(palette.text_soft).bg(palette.background)
             } else {
@@ -3294,55 +3305,58 @@ mod tests {
 
         // 1. BotList page: title is "Peer", NO "F2 · 普通任务模式", NO host/client banner, `› ` caret selection.
         let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        term.draw(|f| {
-            render_bot_shell(
-                f,
-                BotShellView {
-                    screen: &BotScreen::BotList,
-                    coordination: None,
-                    palette: &DARK_PALETTE,
-                    scheme_id: 0,
-                    current_theme: ThemeMode::Dark,
-                    locale: TuiLocale::ZhCn,
-                    is_host: true,
-                    bots: &bots,
-                    selected_bot: 0,
-                    ascii: false,
-                    connect_model: false,
-                    active_bot_name: None,
-                    workspace_path: None,
-                    model_badge: "",
-                    effort_badge: "",
-                    is_running: false,
-                    lease_banner: Some("SHOULD NOT APPEAR ON LIST PAGE"),
-                    messages: &[],
-                    process: None,
-                    live_activity: None,
-                    tasks: &[],
-                    memory_policy: &[],
-                    memories: &[],
-                    objectives: &[],
-                    cards: &[],
-                    card_focus: false,
-                    selected_card: 0,
-                    selected_card_option: 0,
-                    slash_selected: 0,
-                    animation_frame: 0,
-                    anchor: &anchor,
-                    composer: &composer,
-                    draft_warning: None,
-                    notice: None,
-                    model_picker: &picker,
-                    approval: None,
-                    overlay: None,
-                    work_panel: None,
-                    frost: None,
-                    wordmark_elapsed_ms: None,
-                    wrap_cache: &mut cache,
-                },
-            );
-        })
-        .unwrap();
+        let mut draw_list = |term: &mut Terminal<TestBackend>, locale, bots: &[BotRowView]| {
+            term.draw(|f| {
+                render_bot_shell(
+                    f,
+                    BotShellView {
+                        screen: &BotScreen::BotList,
+                        coordination: None,
+                        palette: &DARK_PALETTE,
+                        scheme_id: 0,
+                        current_theme: ThemeMode::Dark,
+                        locale,
+                        is_host: true,
+                        bots,
+                        selected_bot: 0,
+                        ascii: false,
+                        connect_model: false,
+                        active_bot_name: None,
+                        workspace_path: None,
+                        model_badge: "",
+                        effort_badge: "",
+                        is_running: false,
+                        lease_banner: Some("SHOULD NOT APPEAR ON LIST PAGE"),
+                        messages: &[],
+                        process: None,
+                        live_activity: None,
+                        tasks: &[],
+                        memory_policy: &[],
+                        memories: &[],
+                        objectives: &[],
+                        cards: &[],
+                        card_focus: false,
+                        selected_card: 0,
+                        selected_card_option: 0,
+                        slash_selected: 0,
+                        animation_frame: 0,
+                        anchor: &anchor,
+                        composer: &composer,
+                        draft_warning: None,
+                        notice: None,
+                        model_picker: &picker,
+                        approval: None,
+                        overlay: None,
+                        work_panel: None,
+                        frost: None,
+                        wordmark_elapsed_ms: None,
+                        wrap_cache: &mut cache,
+                    },
+                );
+            })
+            .unwrap();
+        };
+        draw_list(&mut term, TuiLocale::ZhCn, &bots);
         let buf = term.backend().buffer().clone();
         let mut rendered = String::new();
         let mut skip_next = false;
@@ -3360,9 +3374,22 @@ mod tests {
         assert!(rendered.contains("Peer"));
         assert!(rendered.contains("› Peer-Agent"));
         assert!(rendered.contains("11-05 12:36"));
-        assert!(rendered.contains("待处理 2"));
+        assert!(rendered.contains("需要你 2"));
         assert!(!rendered.contains("F2 · 普通任务模式"));
         assert!(!rendered.contains("SHOULD NOT APPEAR ON LIST PAGE"));
+
+        let mut no_preview = bots.clone();
+        no_preview[0].preview = None;
+        draw_list(&mut term, TuiLocale::EnUs, &no_preview);
+        let english: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(english.contains("Needs you 2 Running 1"));
+        assert!(english.contains("No messages yet"));
 
         // 2. Conversation view: title is "Peer · Peer-Agent", draft warning does not hide composer.
         let msgs = vec![BotMessageView {

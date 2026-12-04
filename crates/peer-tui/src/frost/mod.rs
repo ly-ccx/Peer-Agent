@@ -203,7 +203,7 @@ pub enum FrostOverlay<'a> {
 }
 
 const FROST_COMMANDS: [(&str, &str, &str); 19] = [
-    ("/global-settings", "全局 Bot 设置", "Global bot settings"),
+    ("/global-settings", "全局助手设置", "Global assistant settings"),
     (
         "/bind",
         "绑定当前目录为项目 Bot",
@@ -227,13 +227,13 @@ const FROST_COMMANDS: [(&str, &str, &str); 19] = [
     ("/panel", "工作现场 · F4 / F6", "Work panel · F4 / F6"),
     ("/export", "导出 Markdown", "Export Markdown"),
     ("/pages", "Pages · 页面目录", "Pages"),
-    ("/routines", "Routines · 例程", "Routines"),
+    ("/routines", "自动任务", "Automated tasks"),
     (
         "/browser",
-        "Daemon 浏览器会话与审批",
-        "Daemon browser sessions and approvals",
+        "浏览器会话与审批",
+        "Browser sessions and approvals",
     ),
-    ("/vault", "Vault · 规则与模板", "Vault"),
+    ("/vault", "权限规则与模板", "Permission rules and templates"),
     ("/expand", "展开 / 回到分栏", "Expand / return to split"),
     ("/members", "管理群成员", "Manage group members"),
     ("/rules", "查看规则", "View rules"),

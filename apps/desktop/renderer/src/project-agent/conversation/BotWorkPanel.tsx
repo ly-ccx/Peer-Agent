@@ -38,7 +38,7 @@ interface BoardActions {
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
 export function BotWorkPanel({ workspaceId, global = false, suppressed = false, viewing = true, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
-  onOpenDocuments, onOpenAutomations, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
+  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly suppressed?: boolean;
   readonly viewing?: boolean;
@@ -54,7 +54,9 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   readonly conversationRequestId?: number;
   readonly onOpenMatter: (matter: Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { focusDecision?: boolean }) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
-  readonly onOpenAutomations: (trigger: HTMLButtonElement) => void;
+  readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
+  readonly widePreference?: boolean;
+  readonly onWidePreference?: (open: boolean) => void;
   readonly onRefreshWork: () => Promise<void>;
   readonly obligationGrants: readonly ObligationGrantView[];
   readonly children: ReactNode;
@@ -110,16 +112,15 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const groups = useMemo(() => workPanelGroups(matters.value, workIndex, cards, obligationGrants),
     [matters.value, workIndex, cards, obligationGrants]);
   const active = groups.needsYou.length > 0 || groups.doing.length > 0;
-  const previousActive = useRef(active);
-  useEffect(() => {
-    if (active && !previousActive.current) setChoices(current => ({ ...current, wide: undefined }));
-    previousActive.current = active;
-  }, [active]);
-  const open = !suppressed && (wide ? choices.wide ?? active : choices.compact === true);
+  const open = !suppressed && (wide ? widePreference ?? choices.wide ?? active : choices.compact === true);
+  const chooseOpen = (value: boolean) => {
+    if (wide && onWidePreference) onWidePreference(value);
+    else setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: value }));
+  };
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
     trigger.current?.focus({ preventScroll: true });
-    setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: false }));
+    chooseOpen(false);
   };
   const leave = (action: () => void) => {
     if (!wide) close();
@@ -202,7 +203,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     if (selectedMatterId || selectedSessionId) { anchor.navigated = true; return; }
     if (!anchor.navigated) return;
     if (!open) {
-      setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true }));
+      chooseOpen(true);
       return;
     }
     returning.current = null;
@@ -248,7 +249,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     title={i18n.t(open ? 'projectAgent.workPanel.close' : 'projectAgent.workPanel.open')}
     aria-expanded={open} aria-controls={id} data-needs-user={needsYou} onClick={() => {
       if (open) close();
-      else { explicitFocus.current = true; setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true })); }
+      else { explicitFocus.current = true; chooseOpen(true); }
     }}><PeerIcon name="listPanel" size={14} />{needsYou ? <span className="bot-work-panel-notice" aria-hidden="true" /> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
       data-motion-open={open} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
@@ -339,7 +340,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
 }
 
 function WorkPanelAutomations({ workspacePath, global, active, i18n, watches, onWatch, onOpen }: {
-  workspacePath: string | null; global: boolean; active: boolean; i18n: I18nRuntime; onOpen: (trigger: HTMLButtonElement) => void;
+  workspacePath: string | null; global: boolean; active: boolean; i18n: I18nRuntime; onOpen: (trigger: HTMLButtonElement, automationId: string) => void;
   watches: readonly ProjectObjectiveView[]; onWatch: (id: string) => void;
 }) {
   const [expanded, setExpanded] = useState<boolean>();
@@ -365,7 +366,7 @@ function WorkPanelAutomations({ workspacePath, global, active, i18n, watches, on
     {resource.error ? <ReadFailure message={i18n.t('resources.readFailed')} retry={() => void reload()} i18n={i18n} />
       : (global || workspacePath) && !resource.loaded ? <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>
       : resource.value?.length ? <ul className="bot-work-panel-tree">{resource.value.map(({ definition }) =>
-        <li key={definition.automationId}><button type="button" className="bot-work-panel-link" onClick={event => onOpen(event.currentTarget)} title={definition.name}>
+        <li key={definition.automationId}><button type="button" className="bot-work-panel-link" onClick={event => onOpen(event.currentTarget, definition.automationId)} title={definition.name}>
           <PeerIcon name="clock" size={14} /><span className="bot-work-panel-row-title">{definition.name}</span></button></li>)}</ul>
       : <p className="bot-work-panel-note">{i18n.t(global || workspacePath ? 'projectAgent.workPanel.automationEmpty' : 'projectAgent.workPanel.automationScope')}</p>}
     {activeWatches.map(watch => <button key={watch.objectiveId} type="button" className="bot-work-panel-link"

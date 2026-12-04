@@ -1,6 +1,7 @@
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
+import type { GoalTask } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useContext, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -18,6 +19,8 @@ import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
 import { DirectApprovalReview, ProjectCreationReview, projectCreationReview } from './DirectApprovalReview';
 import { ApprovalReceipt } from './ApprovalReceipt';
 import type { BotWorkIndex } from '../state/botWorkState';
+import { useResourceRead } from '../../ui/resources/useResourceState';
+import { useTaskReport } from '../state/useTaskReport';
 
 /**
  * 所有动作通过应用服务，由宿主校验状态与项目归属。
@@ -30,6 +33,7 @@ export function CardView({
   i18n,
   workIndex,
   onOpenWork,
+  previewPlan = false,
   onDone,
 }: {
   readonly actionsReady?: boolean;
@@ -39,6 +43,7 @@ export function CardView({
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
   readonly onOpenWork?: (sessionId: string) => void;
+  readonly previewPlan?: boolean;
   readonly onDone?: () => void;
 }) {
   const presence = useCardPresence(cards);
@@ -47,7 +52,7 @@ export function CardView({
     <div className="bot-cards">
       {presence.visible.map((card) => (
         <CardItem actionsReady={actionsReady} creating={creating?.has(card.cardId) ?? false} key={card.cardId} workspaceId={workspaceId} card={card} i18n={i18n}
-          workIndex={workIndex} onOpenWork={onOpenWork} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
+          workIndex={workIndex} onOpenWork={onOpenWork} previewPlan={previewPlan} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
       ))}
     </div>
   );
@@ -71,6 +76,7 @@ function CardItem({
   i18n,
   workIndex,
   onOpenWork,
+  previewPlan,
   onDone,
   onClosed,
 }: {
@@ -81,11 +87,14 @@ function CardItem({
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
   readonly onOpenWork?: (sessionId: string) => void;
+  readonly previewPlan: boolean;
   readonly onDone?: () => void;
   readonly onClosed: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [answer, setAnswer] = useState('');
+  const [fullPlan, setFullPlan] = useState(false);
   const [receipt, setReceipt] = useState<{ key: string; source: BotChatCard; card: BotChatCard } | null>(null);
   const [submitted, setSubmitted] = useState<string | null>(null);
   const [retired, setRetired] = useState<{ key: string; source: BotChatCard } | null>(null);
@@ -110,10 +119,28 @@ function CardItem({
   const workerApproval = card.kind === 'approval' && !directApproval && !!card.allowedDecisions;
   const reviewed = directApproval || workerApproval;
   const sessionId = card.refs?.sessionId;
-  const session = planApproval && sessionId ? workIndex?.byId.get(sessionId) : undefined;
+  const listedSession = planApproval && sessionId ? workIndex?.byId.get(sessionId) : undefined;
+  const planReport = useTaskReport(workspaceId, sessionId ?? null, previewPlan && planApproval && !resolved,
+    listedSession?.status, true, listedSession?.sourceRevision);
+  const session = planReport.detail ?? listedSession;
+  const workingPlan = session?.workingPlan;
+  const planId = previewPlan && session?.planId;
+  const planRead = useResourceRead(planId ? JSON.stringify([workspaceId, sessionId, planId, session.sourceRevision]) : null,
+    async () => {
+      if (!planId) return null;
+      const plan = await clientApi.goalPlansGet({ planId });
+      return plan?.planId === planId && plan.conversationId === sessionId ? plan : null;
+    }, Boolean(planId && !resolved));
+  const plan = planRead.value;
+  const zh = i18n.locale.startsWith('zh');
   const summary = planApproval ? card.content.trim() : '';
-  const planTitle = session?.title.trim() || (summary !== 'goal.plan' && summary !== '计划待批准' ? summary : '');
+  const planTitle = plan?.title.trim() || session?.title.trim() || (summary !== 'goal.plan' && summary !== '计划待批准' ? summary : '');
   const planLabel = i18n.t('projectAgent.chat.planApprovalPending');
+  const goal = plan?.goal || workingPlan?.summary || session?.summary;
+  const steps = plan?.tasks?.map(task => ({ title: task.title }))
+    ?? workingPlan?.steps ?? [];
+  const scope = [...new Set([plan?.targetWorkspacePath ?? session?.deliveryBinding?.executionRoot,
+    ...(plan?.boundaries?.inScope ?? [])].filter(Boolean))];
   const actions = card.actions?.filter(action => projectCreation ? ['allow', 'reject', 'cancel'].includes(action.id)
     : workerApproval ? (action.id === 'allow' && !!card.approvalReview && card.allowedDecisions?.includes('allow_once'))
       || (action.id === 'allow_task' && !!card.approvalReview && card.allowedDecisions?.includes('allow_task'))
@@ -142,6 +169,10 @@ function CardItem({
     } catch { setError(i18n.t('projectAgent.chat.cardsUnavailable')); }
   }
   const question = card.kind === 'question';
+  const freeAnswer = question && !submitInput ? actions?.find(action =>
+    action.id === 'answer' && action.channel === 'project-agent:submit-input' &&
+    !(typeof action.payload?.text === 'string' && action.payload.text.trim())) : undefined;
+  const decisionDisabled = !actionsReady || busy || waitingForFacts || resolved;
   const dismissal = useQuestionDismissal(question && resolved, onClosed, node =>
     node.closest('.bot-convo')?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)') ?? null);
   if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
@@ -159,13 +190,37 @@ function CardItem({
   const creationStatus = decisionState === 'approved' ? (creating ? 'creating' : 'approved')
     : decisionState === 'expired' || decisionState === 'cancelled' || decisionState === 'denied' ? decisionState
     : busy || waitingForFacts ? 'submitting' : 'awaiting';
+  function submitAction(action: BotChatCardAction, text: string) {
+    if (decisionDisabled || sending.current || (projectCreation && action.id === 'allow' && !creationReview)) return;
+    if (question && action.channel === 'project-agent:submit-input') dismissal.captureFocus();
+    sending.current = true;
+    setBusy(true);
+    setError('');
+    const answerTo = typeof action.payload?.answerTo === 'string' ? action.payload.answerTo : undefined;
+    const request = submitInput && action.channel === 'project-agent:submit-input'
+      ? submitInput(text, answerTo)
+      : runCardAction(workspaceId, { ...action, payload: { ...action.payload, text } }, projectCreation);
+    void request.then(result => {
+      const factualReceipt = approvalCardReceipt(workspaceId, sourceCard, result);
+      if (factualReceipt) setReceipt({ key, source: sourceCard, card: factualReceipt });
+      if (!result?.ok) {
+        setError(i18n.t(cardActionErrorKey(result?.code)));
+        if (action !== freeAnswer) void refreshFacts();
+        return;
+      }
+      if (!factualReceipt) { setSubmitted(key); void refreshFacts(); }
+      else onDone?.();
+    }).catch(() => setError(i18n.t('projectAgent.chat.actionFailed')))
+      .finally(() => { sending.current = false; setBusy(false); });
+  }
+
   const openWork = planApproval && sessionId && onOpenWork ? () => onOpenWork(sessionId) : undefined;
   const planHeading = planApproval ? <>
     <span className="bot-plan-approval-icon"><PeerIcon name="fileText" size={17} /></span>
     <span className="bot-plan-approval-copy">
       {planTitle ? <span className="bot-plan-approval-label">{planLabel}</span> : null}
       <strong className="bot-plan-approval-title">
-        <span>{planTitle || planLabel}</span>{openWork ? <PeerIcon name="chevronRight" size={13} /> : null}
+        <span>{planTitle || planLabel}</span>{openWork && !previewPlan ? <PeerIcon name="chevronRight" size={13} /> : null}
       </strong>
     </span>
   </> : null;
@@ -174,7 +229,7 @@ function CardItem({
       aria-label={planApproval ? [planLabel, planTitle].filter(Boolean).join(' · ') : undefined}
       className={`bot-card${card.kind === 'agent_stopped' ? ' bot-stopped-reply' : ''}${card.kind === 'agent_unavailable' ? ' bot-unavailable-reply' : ''}${question ? ' bot-question' : ''}${planApproval ? ' bot-plan-approval' : ''}${resolved ? ' is-resolved' : ''}${reviewed ? ' bot-direct-approval' : ''}${projectCreation ? ' bot-project-creation-approval' : ''}`} data-card-id={card.cardId} data-turn-id={directApproval ? card.refs?.turnId : undefined}>
       {planApproval ? (
-        openWork ? <button type="button" className="bot-plan-approval-heading bot-plan-approval-link" onClick={openWork}
+        openWork && !previewPlan ? <button type="button" className="bot-plan-approval-heading bot-plan-approval-link" onClick={openWork}
           title={i18n.t('projectAgent.chat.work.open')}>{planHeading}</button>
           : <div className="bot-plan-approval-heading">{planHeading}</div>
       ) : projectCreation ? <ProjectCreationReview review={creationReview} status={creationStatus} workspaceId={workspaceId} i18n={i18n} />
@@ -196,9 +251,41 @@ function CardItem({
         : card.kind === 'approval' && card.refs?.decisionReason === 'permission_policy_changed' ? <><p role="status">{i18n.t('projectAgent.access.changed')}</p><p>{card.content}</p></>
         : imageApproval ? <><p role="status">{i18n.t(imageNotice)}</p><p>{card.content}</p>{!resolved && card.refs?.deadlineAt ? <p className="bot-drawer-note">{i18n.t('projectAgent.chat.imageWaitLimit')}</p> : null}</>
         : <p>{card.kind === 'question' && card.cardId.startsWith('card:question:reply:') ? i18n.t('projectAgent.chat.chooseAnswer') : card.content}</p>}
-      {resolved && !question || !actions?.length ? null : (
+      {previewPlan && planApproval ? <div className="bot-plan-approval-preview">
+        {goal && goal !== planTitle ? <p>{goal}</p> : null}
+        {fullPlan && plan?.tasks?.length ? <ReviewPlanSteps tasks={plan.tasks} /> :
+          steps.length ? <ol>{(fullPlan ? steps : steps.slice(0, 3)).map((step, index) => <li key={index}>{step.title}</li>)}</ol> : null}
+        {scope.length ? <p>{zh ? '改动范围' : 'Change scope'} · {(fullPlan ? scope : scope.slice(0, 3)).join(' · ')}</p> : null}
+        {fullPlan && plan?.boundaries?.outOfScope?.length ? <p>{zh ? '范围之外' : 'Out of scope'} · {plan.boundaries.outOfScope.join(' · ')}</p> : null}
+        {fullPlan && plan?.successCriteria?.length ? <>
+          <strong>{zh ? '验收标准' : 'Success criteria'}</strong>
+          <ol>{plan.successCriteria.map(criterion => <li key={criterion.id}>{criterion.description}</li>)}</ol>
+        </> : null}
+      </div> : null}
+      {freeAnswer && !resolved ? <form className="bot-question-answer" onSubmit={event => {
+        event.preventDefault();
+        if (answer.trim()) submitAction(freeAnswer, answer);
+      }}>
+        <textarea aria-label={zh ? '你的回答' : 'Your answer'} placeholder={zh ? '输入你的回答…' : 'Write your answer…'}
+          value={answer} rows={2} disabled={decisionDisabled} onChange={event => setAnswer(event.target.value)}
+          onKeyDown={event => {
+            if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            if (answer.trim()) submitAction(freeAnswer, answer);
+          }} />
+        <button className="ui-button is-compact is-primary" type="submit" disabled={decisionDisabled || !answer.trim()}>
+          {zh ? '发送回答' : 'Send answer'}
+        </button>
+      </form> : null}
+      {resolved || !actions?.some(action => action !== freeAnswer) ? null : (
         <div className={planApproval ? 'bot-card-actions bot-plan-approval-actions' : 'bot-card-actions'}>
-          {actions.map((action, index) => (
+          {previewPlan && (openWork || plan || workingPlan) ? <button type="button"
+            aria-expanded={plan || workingPlan ? fullPlan : undefined}
+            onClick={() => { if (plan || workingPlan) setFullPlan(value => !value); else openWork?.(); }}>
+            {fullPlan ? (zh ? '收起完整计划' : 'Hide full plan') : (zh ? '查看完整计划' : 'View full plan')}
+            <PeerIcon name={plan || workingPlan ? 'chevronDown' : 'arrowUpRight'} size={13} />
+          </button> : null}
+          {actions.filter(action => action !== freeAnswer).map((action, index) => (
             <button
               key={`${action.id}-${index}`}
               type="button"
@@ -206,23 +293,7 @@ function CardItem({
               data-primary={projectCreation ? i18n.t(action.id === 'allow' ? 'globalBot.create.approve' : action.id === 'reject'
                 ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? 'true' : undefined}
               disabled={!actionsReady || busy || waitingForFacts || resolved || projectCreation && action.id === 'allow' && !creationReview}
-              onClick={() => {
-                if (!actionsReady || sending.current || waitingForFacts || resolved || projectCreation && action.id === 'allow' && !creationReview) return;
-                if (question && action.channel === 'project-agent:submit-input') dismissal.captureFocus();
-                sending.current = true;
-                setBusy(true); setError('');
-                const text = typeof action.payload?.text === 'string' ? action.payload.text : '';
-                const answerTo = typeof action.payload?.answerTo === 'string' ? action.payload.answerTo : undefined;
-                const request = submitInput && action.channel === 'project-agent:submit-input'
-                  ? submitInput(text, answerTo) : runCardAction(workspaceId, action, projectCreation);
-                void request.then(result => {
-                  const factualReceipt = approvalCardReceipt(workspaceId, sourceCard, result);
-                  if (factualReceipt) setReceipt({ key, source: sourceCard, card: factualReceipt });
-                  if (!result?.ok) { setError(i18n.t(cardActionErrorKey(result?.code))); void refreshFacts(); return; }
-                  if (!factualReceipt) { setSubmitted(key); void refreshFacts(); }
-                  else onDone?.();
-                }).catch(() => setError(i18n.t('projectAgent.chat.actionFailed'))).finally(() => { sending.current = false; setBusy(false); });
-              }}
+              onClick={() => submitAction(action, typeof action.payload?.text === 'string' ? action.payload.text : '')}
             >
               {projectCreation ? i18n.t(action.id === 'allow' ? 'globalBot.create.approve' : action.id === 'reject'
                 ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : reviewed && action.id === 'allow' ? i18n.t('projectAgent.direct.allowOnce') : actionLabel(action, i18n)}
@@ -234,6 +305,14 @@ function CardItem({
       {!resolved && error ? <p role="alert" className="bot-drawer-note">{error}</p> : null}
     </section>
   );
+}
+
+function ReviewPlanSteps({ tasks }: { tasks: readonly GoalTask[] }) {
+  return <ol>{tasks.map(task => <li key={task.taskId}>
+    {task.title}
+    {task.path?.length ? <ol>{task.path.map((step, index) => <li key={index}>{step}</li>)}</ol> : null}
+    {task.subtasks?.length ? <ReviewPlanSteps tasks={task.subtasks} /> : null}
+  </li>)}</ol>;
 }
 
 function actionLabel(action: BotChatCardAction, i18n: I18nRuntime): string {

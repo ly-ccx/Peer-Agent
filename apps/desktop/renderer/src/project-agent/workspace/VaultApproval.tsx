@@ -87,15 +87,24 @@ export function VaultApproval({
       setBusy(false);
     }
   }
-  if (receipt || card.resolvedState === 'resolved')
+  if (receipt || card.resolvedState === 'resolved') {
+    const state = receipt?.state ?? card.resolution?.state;
+    const ruleId = receipt?.ruleId;
+    const status = state === 'approved'
+      ? ruleId ? (zh ? '已允许（长期规则）' : 'Allowed by a standing rule') : i18n.t('projectAgent.chat.approvalReceipt.approved')
+      : state === 'denied' ? i18n.t('projectAgent.chat.approvalReceipt.denied')
+      : state === 'revoked' ? (zh ? '已撤销' : 'Revoked')
+      : state === 'expired' ? i18n.t('projectAgent.chat.approvalReceipt.expired')
+      : state === 'cancelled' ? i18n.t('projectAgent.chat.approvalReceipt.cancelled')
+      : i18n.t('projectAgent.chat.approvalReceipt.closed');
     return (
       <div className="ws-line" role="status">
-        {receipt?.state ?? card.resolution?.state}
-        {receipt?.ruleId && (
-          <button onClick={() => vault(receipt.ruleId!)}>{i18n.t('workspace.approval.openRule')}</button>
-        )}
+        <span><strong>{status}</strong>{scope ? <small>{i18n.t('workspace.approval.scope', { scope })}</small> : null}</span>
+        {ruleId ? <button type="button" onClick={() => vault(ruleId)}>{i18n.t('workspace.approval.openRule')}</button>
+          : state === 'approved' && approvalId ? <ApprovalRuleLink workspaceId={workspaceId} approvalId={approvalId} zh={zh} /> : null}
       </div>
     );
+  }
   return (
     <section className="bot-card bot-direct-approval" aria-busy={busy} data-card-id={card.cardId}>
       <DirectApprovalReview

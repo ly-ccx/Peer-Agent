@@ -447,7 +447,7 @@ test('引用回复时，范围外的停止显示为没有影响其他任务', ()
 });
 
 test('引用和思考状态', () => {
-  assert.deepEqual(quoteRefsFor(' reply-1 ', '  那一句  '), ['reply-1', '那一句']);
+  assert.deepEqual(quoteRefsFor(' reply-1 ', '  code\n    indented  '), ['reply-1', '  code\n    indented  ']);
   assert.deepEqual(quoteRefsFor('', '文字'), []);
   assert.equal(showAgentThinking([], true), true);
   assert.equal(showAgentThinking([{ inputId: 'a', text: 'x', quoteRefs: [], createdAt: '', state: 'sending' }], true), false);

@@ -24,6 +24,8 @@ const modules: Record<string, unknown> = {
   'react/jsx-runtime': jsx,
   '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
+  '../../ui/resources/useResourceState': { useResourceRead: () => ({}) },
+  '../state/useTaskReport': { useTaskReport: () => ({ detail: null }) },
   '../state/useInputRecovery': {}, '../../clientApi': {},
   '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: 'markdown' },
   '../../ui/icons': { PeerIcon: 'icon' },
@@ -45,7 +47,7 @@ function render(card: BotChatCard, workspaceId = 'w', result: unknown = {
   approval: { workspaceId: 'w', approvalId: 'a', state: 'approved' },
 }, actionsReady = true): Element {
   const factual = approvalCardReceipt('w', source, result);
-  states = [false, '', factual ? { key: `w:${cardDecisionKey(source)}`, source, card: factual } : null, null, null];
+  states = [false, '', '', false, factual ? { key: `w:${cardDecisionKey(source)}`, source, card: factual } : null, null, null];
   hook = 0;
   assert.ok(output.CardView);
   const list = output.CardView({ workspaceId, cards: [card], i18n, actionsReady });

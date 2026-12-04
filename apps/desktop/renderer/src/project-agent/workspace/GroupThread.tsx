@@ -10,6 +10,7 @@ import type {
   PageMatterRef,
 } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
+import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { clientApi } from '../../clientApi';
 import { useDirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { CardView } from '../conversation/CardView';
@@ -49,10 +50,12 @@ function MatterLink({
   target,
   zh,
   onOpen,
+  sourceName,
 }: {
   target: PageMatterRef;
   zh: boolean;
   onOpen: (ref: PageMatterRef) => void;
+  sourceName: (groupId?: string) => string;
 }) {
   const read = useCallback(async () => {
     const result = await clientApi.projectMatter({
@@ -64,13 +67,16 @@ function MatterLink({
     return result.matter;
   }, [target.workspaceId, target.matterId]);
   const state = useWorkspaceRead(target.matterId, read);
-  const origin = state.data?.source?.originKind;
+  const source = state.data?.source;
+  const origin = source?.originKind === 'group_chat'
+    ? sourceName('originGroupChatId' in source ? source.originGroupChatId : undefined)
+    : source ? (zh ? '机器人对话' : 'Bot conversation') : '';
   return (
     <div className="ws-line">
       <span>
         <PeerIcon name="fileText" className="inline-icon" size={14} />
         {zh ? '任务书' : 'Matter'} {state.data && '#' + state.data.number + ' · ' + state.data.title}
-        {origin && <small>originKind: {origin}</small>}
+        {origin && <small>{zh ? '来源' : 'From'} · {origin}</small>}
       </span>
       <button disabled={!state.data} onClick={() => onOpen(target)}>
         {zh ? '分栏打开' : 'Open in split'}
@@ -144,6 +150,8 @@ export function GroupThread({
   const state = useWorkspaceRead(id, read);
   const [earlier, setEarlier] = useState<GroupChatEvent[]>([]);
   const [cursor, setCursor] = useState<string | null>();
+  const draftRevision = useRef(0);
+  const acting = useRef(false);
   const [text, setText] = useState('');
   const [mentions, setMentions] = useState<GroupChatMention[]>([]);
   const [active, setActive] = useState(0);
@@ -158,6 +166,7 @@ export function GroupThread({
     ? group.effectiveMembers.filter((m) => m.name.toLowerCase().includes(match[1].toLowerCase()))
     : [];
   const change = (value: string) => {
+    draftRevision.current++;
     setMentions((current) => editMentions(text, value, current));
     setText(value);
     setActive(0);
@@ -168,6 +177,7 @@ export function GroupThread({
     if (!m || !match) return;
     const start = text.lastIndexOf('@'),
       token = '@' + m.name;
+    draftRevision.current++;
     setText(text.slice(0, start) + token + ' ');
     setMentions((current) => [
       ...current.filter((item) => item.end <= start),
@@ -176,7 +186,8 @@ export function GroupThread({
     input.current?.focus();
   };
   const act = async (fn: () => Promise<void>) => {
-    if (busy) return;
+    if (acting.current) return;
+    acting.current = true;
     setBusy(true);
     setError('');
     try {
@@ -186,12 +197,14 @@ export function GroupThread({
     } catch (e) {
       setError(String(e));
     } finally {
+      acting.current = false;
       setBusy(false);
     }
   };
   const send = () =>
     void act(async () => {
       if (!text.trim()) return;
+      const submittedRevision = draftRevision.current;
       const signature = JSON.stringify([id, text, mentions]);
       if (attempt.current?.signature !== signature) attempt.current = { signature, id: crypto.randomUUID() };
       const op = attempt.current.id;
@@ -210,8 +223,10 @@ export function GroupThread({
               mentions,
             });
       if (!result.ok) throw new Error(result.code);
-      setText('');
-      setMentions([]);
+      if (draftRevision.current === submittedRevision) {
+        setText('');
+        setMentions([]);
+      }
       attempt.current = undefined;
     });
   const more = cursor === undefined ? state.data?.nextBeforeCursor : cursor;
@@ -233,11 +248,10 @@ export function GroupThread({
     for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
   }, [state.data, initialMessage]);
-  const botName = (author: string | undefined) =>
+  const botName = (author: string | undefined, fallback = zh ? '群成员' : 'Group member') =>
     group.effectiveMembers.find((m) => m.botId === author)?.name ??
     bots.find((b) => b.workspaceId === author)?.profile.displayName ??
-    author ??
-    '';
+    fallback;
   const speaker =
     group.turnId &&
     rows.filter((row) => row.type === 'turn_state' && row.turnId === group.turnId).at(-1)?.payload.speakerBotId;
@@ -311,17 +325,27 @@ export function GroupThread({
                 target={{ workspaceId: p.workspaceId, matterId: p.matterId }}
                 zh={zh}
                 onOpen={onMatter}
+                sourceName={sourceId => sourceId === id ? group.meta.title
+                  : directory.chats.data?.find(chat => chat.meta.id === sourceId)?.meta.title
+                    ?? (zh ? '群聊' : 'Group conversation')}
               />
             );
-          if (row.type === 'handoff')
-            return (
-              <div key={row.eventId} className="ws-handoff">
-                ↳ group_handoff → {botName(String(p.targetBotId))} · {String(p.reason ?? '')}{' '}
-                {p.status === 'rejected' ? ' · rejected' : ''}
-              </div>
-            );
+          if (row.type === 'handoff') {
+            const target = botName(typeof p.targetBotId === 'string' ? p.targetBotId : undefined);
+            const request = zh ? `${author}请${target}接手` : `${author} asked ${target} to take over`;
+            const outcome = p.status === 'accepted' ? (zh ? '已接手' : 'Accepted')
+              : p.status === 'rejected' ? (zh ? '未接手' : 'Not accepted') : '';
+            const reason = typeof p.reason === 'string' ? p.reason.trim() : '';
+            return <div key={row.eventId} className="ws-handoff">
+              <PeerIcon name="arrowUpRight" size={13} />
+              <span>{request}{outcome && ` · ${outcome}`}{reason && ` (${reason})`}</span>
+            </div>;
+          }
           if (row.type === 'context_boundary')
-            return <small key={row.eventId}>/new · {new Date(row.at).toLocaleString()}</small>;
+            return <div key={row.eventId} className="ws-context-boundary" role="separator"
+              aria-label={zh ? '开启了新对话' : 'Started a new conversation'}>
+              <span>{zh ? '开启了新对话' : 'Started a new conversation'} · <time dateTime={row.at}>{new Date(row.at).toLocaleString(i18n.locale)}</time></span>
+            </div>;
           if (!(row.type === 'bot_message' || row.type === 'user_input') || typeof p.text !== 'string')
             return null;
           const sender = bots.find((bot) => bot.workspaceId === row.authorBotId);
@@ -346,9 +370,12 @@ export function GroupThread({
               <header>
                 {sender && <WorkspaceAvatar members={[sender]} />}
                 <b>{row.authorKind === 'user' ? (zh ? '你' : 'You') : author}</b>
-                <time>{new Date(row.at).toLocaleTimeString()}</time>
+                <time dateTime={row.at}>{new Date(row.at).toLocaleTimeString(i18n.locale, { hour: '2-digit', minute: '2-digit' })}</time>
               </header>
-              <div className="ws-bubble">{body(p.text, p.mentions)}</div>
+              <div className="ws-bubble">
+                {p.text.length <= 32_000 && (!Array.isArray(p.mentions) || !p.mentions.length || /[*_~`#[>]|^[-+]|^\d+\./m.test(p.text))
+                  ? <MarkdownMessage content={p.text} /> : body(p.text, p.mentions)}
+              </div>
               {row.messageId && (
                 <button
                   className="ws-save"
