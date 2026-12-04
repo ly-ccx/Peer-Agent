@@ -1330,7 +1330,22 @@
   letter-spacing: -0.03em;
 }
 
-.bot-main-head > .bot-avatar { width: 32px; height: 32px; flex-basis: 32px; }
+.bot-main-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 36px;
+  margin-inline-end: auto;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 0;
+  -webkit-app-region: no-drag;
+}
+
+.bot-main-identity > .bot-avatar { width: 32px; height: 32px; flex-basis: 32px; }
 
 .bot-main-title {
   flex: 1;

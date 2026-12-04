@@ -225,6 +225,7 @@ export function BotConversation({
     <BotWorkPanel suppressed={suppressWorkPanel} workspaceId={workspaceId} gitEnabled={!global} workIndex={workIndex} rows={conversation.rows} messages={conversation.messages}
       recovering={Boolean(conversation.runtimeRecovery)} headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
+      conversationRequestId={taskRequest?.id}
       obligationGrants={obligations.grants} onOpenAutomations={onOpenAutomations}
       onOpenObjective={onOpenManagement} onOpenTask={onLocateSession} onRefreshWork={onRefreshWork}
       onOpenCard={({ messageId, cardId }) => onTaskConversation({ messageId, cardId })}

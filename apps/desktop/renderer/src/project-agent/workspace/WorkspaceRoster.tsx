@@ -211,7 +211,7 @@ export function WorkspaceRoster({
           <>
             <span className="ws-pin-portrait">
               {avatar(entry, true)}
-              {entry.key === globalId ? <span className="ws-star">★</span> : point(entry)}
+              {entry.key === globalId ? <span className="ws-star"><PeerIcon name="star" size={11} /></span> : point(entry)}
             </span>
             <span className="ws-pin-name">{entry.name}</span>
           </>

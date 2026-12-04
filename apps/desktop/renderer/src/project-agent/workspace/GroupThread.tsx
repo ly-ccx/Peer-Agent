@@ -262,7 +262,7 @@ export function GroupThread({
           }
         >
           <WorkspaceAvatar members={bots} group={group} />
-          <b>{group.meta.title}</b> · {group.effectiveMembers.length} ▾
+          <b>{group.meta.title}</b> · {group.effectiveMembers.length} <PeerIcon name="chevronDown" size={12} />
         </button>
       </header>
       <div className="ws-member-strip">

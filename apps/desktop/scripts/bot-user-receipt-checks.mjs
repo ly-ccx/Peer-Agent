@@ -43,9 +43,19 @@ export async function checkBotUserReceipt({ page, until, report, captureDirector
     title, status: index === 2 ? 'completed' : 'cancelled', statusLabel: index === 2 ? '已完成' : '已取消',
     report: { summary: `${title}的记录已保留。` } }));
   const store = createConversationStore({ storeDir: path.join(home, 'conversations') });
-  store.appendMessage(bot.conversationId, { id: 'receipt-input', inputId: 'receipt-input', kind: 'user_input', role: 'user',
+  // A visible native reply may precede its durable stop. Each seed write must acquire its own fence.
+  const appendWhenIdle = message => until(() => {
+    try {
+      store.appendMessage(bot.conversationId, message);
+      return true;
+    } catch (error) {
+      if (error.message !== 'conversation_execution_busy') throw error;
+      return false;
+    }
+  }, Boolean);
+  await appendWhenIdle({ id: 'receipt-input', inputId: 'receipt-input', kind: 'user_input', role: 'user',
     content: '一并收尾：这两项也不再追验收，能关就关' });
-  store.appendMessage(bot.conversationId, { id: 'receipt-reply', kind: 'agent_reply', role: 'assistant',
+  await appendWhenIdle({ id: 'receipt-reply', kind: 'agent_reply', role: 'assistant',
     replyTo: ['receipt-input'], sources: sessions.map(session => session.sessionId),
     content: '收尾结果已经整理。三个关联任务的处理记录保留在回复详情中。' });
   const change = state => { writeFileSync(commandFile + '.next', JSON.stringify(state)); renameSync(commandFile + '.next', commandFile); };

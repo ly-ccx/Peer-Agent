@@ -983,9 +983,18 @@ export function BotListShell({
                 </>
               ) : (
                 <>
-                  <BotAvatar avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
-                    animate mood={openedAvatarMood} />
-                  <p className="bot-main-title">{opened.profile.displayName}</p>
+                  <button type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
+                    title={i18n.t('projectAgent.list.profile')} aria-expanded={currentDrawerMemory.open && !inspect}
+                    onClick={event => {
+                      drawerTriggerRef.current = event.currentTarget;
+                      setInspect(null);
+                      setDrawerMemory(current => current.open && !inspect && detailsVisible
+                        ? closeDrawer(current) : openDrawer(current, 'settings'));
+                    }}>
+                    <BotAvatar avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
+                      animate mood={openedAvatarMood} />
+                    <span className="bot-main-title">{opened.profile.displayName}</span>
+                  </button>
                   <BotCapabilitiesButton
                     mode="bot"
                     botName={opened.profile.displayName}

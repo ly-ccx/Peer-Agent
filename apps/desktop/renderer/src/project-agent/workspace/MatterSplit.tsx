@@ -86,7 +86,7 @@ export function MatterSplit({
       </header>
       {source?.originKind === 'group_chat' && source.validity === 'available' && (
         <button className="ws-origin" onClick={() => onOrigin(source.originGroupChatId, source.originMessageId)}>
-          {zh ? '返回群聊消息' : 'Return to group message'} →
+          {zh ? '返回群聊消息' : 'Return to group message'} <PeerIcon name="arrowRight" size={14} />
         </button>
       )}
       {evidence && (

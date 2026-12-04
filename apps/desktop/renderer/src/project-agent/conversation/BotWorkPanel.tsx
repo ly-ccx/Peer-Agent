@@ -37,7 +37,7 @@ interface BoardActions {
 }
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
-export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = false, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, onOpenMatter,
+export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = false, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
   onOpenAutomations, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly suppressed?: boolean;
@@ -50,6 +50,7 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   readonly i18n: I18nRuntime;
   readonly selectedMatterId: string | null;
   readonly selectedSessionId?: string | null;
+  readonly conversationRequestId?: number;
   readonly onOpenMatter: (matter: Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { focusDecision?: boolean }) => void;
   readonly onOpenAutomations: () => void;
   readonly onRefreshWork: () => Promise<void>;
@@ -109,10 +110,10 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   const active = groups.needsYou.length > 0 || groups.doing.length > 0;
   const previousActive = useRef(active);
   useEffect(() => {
-    if (active && !previousActive.current) setChoices({});
+    if (active && !previousActive.current) setChoices(current => ({ ...current, wide: undefined }));
     previousActive.current = active;
   }, [active]);
-  const open = !suppressed && (choices[wide ? 'wide' : 'compact'] ?? active);
+  const open = !suppressed && (wide ? choices.wide ?? active : choices.compact === true);
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   const close = () => {
     trigger.current?.focus({ preventScroll: true });
@@ -176,7 +177,7 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   const [outputsOpen, setOutputsOpen] = useState(false);
   const [lastSelected, setLastSelected] = useState<string | null>(null);
   const selectedId = selectedMatterId ? `matter:${selectedMatterId}` : selectedSessionId ? `session:${selectedSessionId}` : lastSelected;
-  const returning = useRef<{ id: string; top: number; navigated: boolean } | null>(null);
+  const returning = useRef<{ id: string; top: number; navigated: boolean; conversationRequestId?: number } | null>(null);
   const previous = useRef(new Map<string, string>());
   const [unread, setUnread] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => {
@@ -194,6 +195,8 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   useLayoutEffect(() => {
     const anchor = returning.current;
     if (!anchor) return;
+    // A follow-up or message link explicitly targets the conversation, including its focus.
+    if (anchor.conversationRequestId !== conversationRequestId) { returning.current = null; return; }
     if (selectedMatterId || selectedSessionId) { anchor.navigated = true; return; }
     if (!anchor.navigated) return;
     if (!open) {
@@ -207,13 +210,13 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
     const row = root.querySelector<HTMLElement>(`[data-work-row="${CSS.escape(anchor.id)}"]`);
     if (row?.getClientRects().length) row.focus({ preventScroll: true });
     else root.querySelector<HTMLElement>('.bot-work-panel-group-heading')?.focus({ preventScroll: true });
-  }, [selectedMatterId, selectedSessionId, open, wide]);
+  }, [selectedMatterId, selectedSessionId, conversationRequestId, open, wide]);
   const openRow = (row: WorkPanelRow) => {
     setLastSelected(row.id);
     setUnread(existing => new Set([...existing].filter(id => id !== row.id)));
     const { target } = row;
     if (target.kind === 'matter' || target.kind === 'task') {
-      returning.current = { id: row.id, top: scroll.current?.scrollTop ?? 0, navigated: false };
+      returning.current = { id: row.id, top: scroll.current?.scrollTop ?? 0, navigated: false, conversationRequestId };
     }
     leave(() => {
       switch (target.kind) {
@@ -310,7 +313,7 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
     <div className="bot-work-primary">
       {!selectedMatterId && !selectedSessionId && !suppressed && (matters.value?.needsYou.length || matters.value?.active.length) ? <div className="ws-matter-capsules">
         {[...matters.value!.needsYou,...matters.value!.active].map(matter => <button key={matter.matterId} className="matter-chip" onClick={() => onOpenMatter(matter)}>
-          <PeerIcon name="fileText" className="inline-icon" size={14} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> ›</button>)}
+          <PeerIcon name="fileText" className="inline-icon" size={14} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> <PeerIcon name="chevronRight" size={12} /></button>)}
       </div> : null}{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}

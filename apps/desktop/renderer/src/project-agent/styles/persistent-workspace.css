@@ -526,8 +526,15 @@
 }
 .ws-footer-version {
   display: flex;
-  gap: 4px;
+  min-width: 0;
+  gap: var(--space-1);
   align-items: center;
+}
+.ws-footer-version .bot-version-subtitle.is-downloading {
+  width: auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .bot-sidebar-utilbar .bot-new {
   height: 28px;

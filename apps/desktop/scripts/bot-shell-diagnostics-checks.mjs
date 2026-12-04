@@ -5,7 +5,12 @@ import path from 'node:path';
 /** Actual UI, preload, IPC and save adapter; the native destination is controlled in this isolated fixture. */
 export async function checkBotShellDiagnostics({ page, report, exportFile, fixture, artifactDirectory }) {
   const before = await page.evaluate(() => window.peerAgent.projectAgentDiagnostics({ action: 'read' }));
-  assert.equal(before.ok, true); assert.equal(before.report.bots.length, fixture.bots.length);
+  const catalog = await page.evaluate(() => window.peerAgent.projectAgentList());
+  const projects = catalog.items.filter(item => item.profile.kind !== 'global');
+  assert.deepEqual(projects.map(item => item.workspaceId).sort(), fixture.bots.map(bot => bot.workspaceId).sort());
+  assert.equal(catalog.items.length, projects.length + 1);
+  assert.equal(before.ok, true);
+  assert.equal(before.report.bots.length, catalog.items.length);
   const invalid = await page.evaluate(() => window.peerAgent.projectAgentDiagnostics({ action: 'export', filePath: '/untrusted/destination' }));
   assert.deepEqual(invalid, { ok: false, code: 'INVALID_INPUT' }); assert.equal(existsSync(exportFile), false);
   await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
@@ -15,7 +20,7 @@ export async function checkBotShellDiagnostics({ page, report, exportFile, fixtu
   await page.getByRole('button', { name: '导出 JSON', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '诊断已导出' }).waitFor();
   const saved = JSON.parse(readFileSync(exportFile, 'utf8')), body = JSON.stringify(saved);
-  assert.equal(saved.schemaVersion, 1); assert.equal(saved.bots.length, fixture.bots.length);
+  assert.equal(saved.schemaVersion, 1); assert.equal(saved.bots.length, catalog.items.length);
   assert.equal(saved.errors.length, 0); assert.ok(saved.bots.every(bot => bot.errors.length === 0));
   assert.ok(saved.bots.some(bot => bot.turns.some(turn => turn.outcome === 'done' && turn.durationMs >= 0)));
   assert.ok(saved.bots.every(bot => bot.inbox.events.length <= 200 && bot.turns.length <= 20 && bot.workspace === '.'));

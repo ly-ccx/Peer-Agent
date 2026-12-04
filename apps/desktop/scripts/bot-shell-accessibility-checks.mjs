@@ -21,7 +21,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   const focused = locator => locator.evaluate(node => node === document.activeElement);
   const list = page.getByRole('listbox', { name: 'Peer', exact: true });
   await list.focus(); assert.equal(await focused(list), true);
-  const rowIds = await page.locator('.bot-row').evaluateAll(rows => rows.map(row => row.id));
+  const rowIds = await list.getByRole('option').evaluateAll(rows => rows.map(row => row.id));
   await list.press('End'); assert.equal(await list.getAttribute('aria-activedescendant'), rowIds.at(-1));
   await list.press('Home'); assert.equal(await list.getAttribute('aria-activedescendant'), rowIds[0]);
   await list.press('ArrowDown'); assert.equal(await list.getAttribute('aria-activedescendant'), rowIds[1]);
@@ -51,8 +51,8 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   await tabs.getByRole('tab', { selected: true }).focus();
   assert.equal(await trigger.getAttribute('aria-label'), '机器人设置');
   assert.equal(await trigger.getAttribute('title'), '机器人设置');
-  assert.equal(await trigger.locator('svg').count(), 1);
-  assert.equal((await trigger.textContent()).trim(), '', 'compact header uses an accessible icon button');
+  assert.equal(await trigger.locator('.bot-avatar').count(), 1);
+  assert.equal(await trigger.locator('.bot-main-title').innerText(), 'project-000');
   assert.equal(await tabs.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true', 'Bot settings enters configuration directly');
   const header = await page.locator('.bot-main-head').evaluate(node => {
     const rect = node.getBoundingClientRect(), avatar = node.querySelector('.bot-avatar').getBoundingClientRect();

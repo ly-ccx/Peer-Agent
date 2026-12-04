@@ -118,6 +118,16 @@
   transform: translate(-50%, 0);
 }
 
+.bot-user .bot-message-action-icon:last-of-type::after {
+  left: auto;
+  right: 0;
+  transform: translateY(-2px);
+}
+
+.bot-user .bot-message-action-icon:last-of-type:is(:hover, :focus-visible, [data-failed="true"])::after {
+  transform: none;
+}
+
 .bot-message-action-icon[data-copied="true"]::after { content: none; }
 
 .bot-message-action-separator {
