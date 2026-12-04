@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatMessage } from '../state/botConversationState';
-import { readMemoryRecords, type MemoryRecord } from '../state/drawerState';
+import { readMemoryRecords } from '../state/drawerState';
 import { EvidenceList } from './EvidenceList';
 import '../styles/bot-reply-context.css';
 import type { BotAvatar as BotAvatarModel, ProjectAgentActivity } from '@peer-agent/protocol';
@@ -71,9 +71,9 @@ export function ReplyDetailsContext({ workspaceId, message, evidenceRefs = [], i
   return <div className="bot-reply-context-body">
       {children}
       {refs.length ? <EvidenceList refs={refs} i18n={i18n} onOpen={onOpenEvidence} /> : null}
-      {showMemory ? <>
-        <MemoryContext workspaceId={workspaceId} ids={message?.meta.memoryUsed ?? []} i18n={i18n} learned={false} />
-        <MemoryContext workspaceId={workspaceId} ids={message?.meta.memoryLearned ?? []} i18n={i18n} learned />
+      {hasMemoryRefs && (policy.loading || showMemory) ? <>
+        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={message?.meta.memoryUsed ?? []} i18n={i18n} learned={false} />
+        <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={message?.meta.memoryLearned ?? []} i18n={i18n} learned />
       </> : null}
       {verdicts.length || surfacing && surfacing in SURFACING ? <div className="bot-context-metadata">
         {verdicts.map((mark, index) => <span key={index}>{i18n.t(VERDICTS[mark.outcome as keyof typeof VERDICTS])}</span>)}
@@ -82,20 +82,27 @@ export function ReplyDetailsContext({ workspaceId, message, evidenceRefs = [], i
   </div>;
 }
 
-function MemoryContext({ workspaceId, ids, i18n, learned }: { readonly workspaceId: string; readonly ids: readonly string[]; readonly i18n: I18nRuntime; readonly learned: boolean }) {
+function MemoryContext({ workspaceId, ids, i18n, learned, admitted }: {
+  readonly workspaceId: string; readonly ids: readonly string[]; readonly i18n: I18nRuntime;
+  readonly learned: boolean; readonly admitted: boolean;
+}) {
   const [open, setOpen] = useState(false);
-  const [rows, setRows] = useState<readonly MemoryRecord[]>([]);
-  const [pending, setPending] = useState(false);
-  const [failed, setFailed] = useState(false);
-  if (!ids.length) return null;
-  return <div className="bot-memory-chip"><button type="button" aria-expanded={open} disabled={pending} onClick={() => {
-    if (open) { setOpen(false); return; }
-    setPending(true); setFailed(false);
-    void clientApi.projectMemoryList({ workspaceId, ids }).then(result => {
-      const records = readMemoryRecords(result?.items);
-      setRows(records.filter(item => ids.includes(item.id))); setOpen(true);
-    }).catch(() => { setFailed(true); setOpen(true); }).finally(() => setPending(false));
-  }}><PeerIcon name="fileText" size={13} />{i18n.t(learned ? 'projectAgent.chat.memoryLearned' : 'projectAgent.chat.memoryUsed', { count: ids.length })}<PeerIcon name={open ? 'chevronUp' : 'chevronDown'} size={12} /></button>
-    {open ? rows.length ? <ul>{rows.map(row => <li key={row.id}>{row.text}</li>)}</ul> : <p role={failed ? 'alert' : 'status'}>{i18n.t('projectAgent.chat.context.memoryUnavailable')}</p> : null}
+  if (!admitted || !ids.length) return null;
+  return <div className="bot-memory-chip"><button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    <PeerIcon name="fileText" size={13} />{i18n.t(learned ? 'projectAgent.chat.memoryLearned' : 'projectAgent.chat.memoryUsed', { count: ids.length })}
+    <PeerIcon name={open ? 'chevronUp' : 'chevronDown'} size={12} /></button>
+    {open && <MemoryRows workspaceId={workspaceId} ids={ids} i18n={i18n} />}
   </div>;
+}
+
+function MemoryRows({ workspaceId, ids, i18n }: {
+  readonly workspaceId: string; readonly ids: readonly string[]; readonly i18n: I18nRuntime;
+}) {
+  const rows = useResourceRead(JSON.stringify([workspaceId, ids]), async () => {
+    const result = await clientApi.projectMemoryList({ workspaceId, ids });
+    return readMemoryRecords(result?.items).filter(item => ids.includes(item.id));
+  });
+  if (rows.loading) return <p role="status">{i18n.t('projectAgent.background.loading')}</p>;
+  if (!rows.value?.length) return <p role={rows.error ? 'alert' : 'status'}>{i18n.t('projectAgent.chat.context.memoryUnavailable')}</p>;
+  return <ul>{rows.value.map(row => <li key={row.id}>{row.text}</li>)}</ul>;
 }

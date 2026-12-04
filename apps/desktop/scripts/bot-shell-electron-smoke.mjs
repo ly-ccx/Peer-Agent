@@ -832,7 +832,7 @@ const fullSuites = [
   }},
   { id: 'reply-and-streaming', run: async () => {
     await selectBotByName(page, 'project-000');
-    await checkBotShellReply({ page, until, report, captureDirectory: root });
+    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
     if (args.includes('--streaming')) {
       await checkNativeBotStreaming({ page, model, until, report, captureDirectory: root });
       await checkNativeBotRetry({ page, model, until, report, bot: fixture.bots[0], home, captureDirectory: root });
@@ -1163,7 +1163,7 @@ try {
       fixtureRows: historyFixtures, workspaceId: fixture.bots[0].workspaceId, home });
   } else if (focusedReplyQuote) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await checkBotShellReply({ page, until, report, captureDirectory: root });
+    await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
   } else if (args.includes('--selection-quote-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();

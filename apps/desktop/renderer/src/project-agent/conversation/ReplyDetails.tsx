@@ -32,7 +32,7 @@ export function ReplyDetails({ row, loading = false, workspaceId, botName, workI
       <span className="bot-reply-details-author">{botName}</span>
       {message?.createdAt ? <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleTimeString(i18n.locale, { hour: '2-digit', minute: '2-digit' })}</time> : null}
     </header>
-    <ReplyDetailsContext workspaceId={workspaceId} message={message} evidenceRefs={evidenceRefs} i18n={i18n} onOpenEvidence={onOpenEvidence}>
+    <ReplyDetailsContext key={message?.id ?? row.activity?.turnId} workspaceId={workspaceId} message={message} evidenceRefs={evidenceRefs} i18n={i18n} onOpenEvidence={onOpenEvidence}>
       {relatedTurns.length && onOpenRelatedReply ? <details className="bot-reply-related-turns">
         <summary><span>{i18n.t('projectAgent.chat.reply.related', { count: relatedTurns.length })}</span><PeerIcon name="chevronDown" size={12} /></summary>
         {relatedTurns.map((id, index) => <button type="button" key={id} onClick={() => onOpenRelatedReply(id)}>

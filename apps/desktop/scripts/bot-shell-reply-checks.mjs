@@ -35,7 +35,7 @@ async function selectReplyBody(page, reply) {
 }
 
 /** Production reply rendering and callbacks; no model, tool or Evidence claims. */
-export async function checkBotShellReply({ page, until, report, captureDirectory }) {
+export async function checkBotShellReply({ app, page, until, report, captureDirectory, workspaceId }) {
   const checks = report.replyInteraction = [];
   const reply = page.locator('#bot-msg-rc-message-9999');
   await scrollToBotMessage(page, reply);
@@ -174,8 +174,18 @@ export async function checkBotShellReply({ page, until, report, captureDirectory
 
   await openReplyDetails(page, reply);
   await page.locator('.bot-reply-details .bot-memory-chip button').click();
-  await page.locator('.bot-reply-details .bot-memory-chip li').waitFor();
-  assert.ok((await page.locator('.bot-reply-details .bot-memory-chip li').textContent()).includes('Synthetic memory 123'));
+  const memory = page.locator('.bot-reply-details .bot-memory-chip li');
+  await memory.waitFor();
+  const beforeRefresh = await memory.elementHandle();
+  // Invalidate the policy through the host notification. Access and contents still come from real IPC.
+  await app.evaluate(({ BrowserWindow }, { url, workspaceId }) => {
+    BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url).webContents
+      .send('project-agent:changed', { workspaceIds: [workspaceId], memoryPolicyChanged: true });
+  }, { url: page.url(), workspaceId });
+  await beforeRefresh.waitForElementState('hidden');
+  await beforeRefresh.dispose();
+  await memory.waitFor();
+  assert.ok((await memory.textContent()).includes('Synthetic memory 123'));
   assert.equal(await page.locator('.bot-reply-details .bot-memory-chip button').getAttribute('aria-expanded'), 'true');
   await page.locator('.bot-reply-details .bot-memory-chip button').click();
   assert.equal(await page.locator('.bot-reply-details .bot-memory-chip li').count(), 0);
