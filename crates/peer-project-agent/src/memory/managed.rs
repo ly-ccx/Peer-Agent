@@ -55,14 +55,28 @@ pub fn legacy_reply_rows(
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()
         .map_err(|_| ProjectError::code("invalid_reference"))?;
-    let governance = proposal::existing_governance(home).ok();
-    let matter = crate::matter::MatterService::new(home);
     let now = parse_iso_ms(&now_iso()).unwrap_or_default();
-    let mut rows = Vec::new();
-    for item in items {
-        let Some(r) = crate::matter::memory::legacy_ref(&item) else {
-            continue;
+    let items: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| crate::matter::memory::legacy_ref(&item).map(|r| (r, item)))
+        .collect();
+    let missing = |file: &str| {
+        std::fs::symlink_metadata(home.join("project-runtime").join(file))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let usage =
+        if items.is_empty() || missing("memory-governance.sqlite") && missing("memory-purge.key") {
+            None
+        } else {
+            let refs = items.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+            Some(
+                proposal::existing_governance(home)?
+                    .legacy_page_usage(&refs)
+                    .map_err(error)?,
+            )
         };
+    let mut rows = Vec::new();
+    for (r, item) in items {
         if wanted
             .as_ref()
             .is_some_and(|refs| !refs.contains(&r) || !super::is_effective_memory(&item, now))
@@ -70,15 +84,13 @@ pub fn legacy_reply_rows(
             continue;
         }
         if (wanted.is_some() || item.status == "active")
-            && matter.admits_memory(std::slice::from_ref(&r)).is_err()
+            && usage.as_ref().is_some_and(|facts| !facts.contains_key(&r))
         {
             continue;
         }
         let mut row = json!(item);
         row["revision"] = json!(r.revision);
-        if let Some(db) = &governance
-            && let Ok((uses, last, corrections)) = db.usage(&r)
-        {
+        if let Some(&(uses, last, corrections)) = usage.as_ref().and_then(|facts| facts.get(&r)) {
             row["useCount"] = json!(uses);
             if let Some(last) = last
                 .and_then(|t| {

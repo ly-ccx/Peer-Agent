@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use time::{Date, Duration as CivilDuration, format_description::well_known::Iso8601};
 
+type LegacyPageUsage = std::collections::BTreeMap<MemoryRef, (u64, Option<i64>, u64)>;
 type RetrievalUsage = std::collections::BTreeMap<(String, String), (u64, Option<i64>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,6 +542,61 @@ impl MemoryGovernance {
         scope: &MemoryScopeKey,
     ) -> Result<RetrievalUsage> {
         Ok(Self::with_existing_reader(root, |conn| read_usage(conn, scope))?.unwrap_or_default())
+    }
+
+    /// Read the management page in one SQLite snapshot. Reopening governance
+    /// and resolving the device key for every row can monopolize the host.
+    pub fn legacy_page_usage(&self, references: &[MemoryRef]) -> Result<LegacyPageUsage> {
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut usage = LegacyPageUsage::new();
+            let mut by_scope = std::collections::BTreeMap::new();
+            for r in references {
+                by_scope
+                    .entry(&r.scope_key)
+                    .or_insert_with(Vec::new)
+                    .push(r);
+            }
+            for (scope, refs) in by_scope {
+                let fenced = epoch(&tx, scope)? != 0;
+                let mut query = tx.prepare(
+                    "SELECT target_id, new_revision,
+                        COUNT(DISTINCT CASE WHEN kind!='user_corrected' THEN actor_ref END),
+                        MAX(CASE WHEN kind!='user_corrected' THEN occurred_ms END),
+                        COUNT(DISTINCT CASE WHEN kind='user_corrected' THEN actor_ref END)
+                    FROM audit_log WHERE scope_key=? AND state='committed'
+                    AND kind IN ('auto_injected','explicit_read','cited','user_corrected')
+                    GROUP BY target_id,new_revision",
+                )?;
+                let counted = query
+                    .query_map([scope.as_str()], |row| {
+                        Ok((
+                            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                            (
+                                row.get::<_, u64>(2)?,
+                                row.get::<_, Option<i64>>(3)?,
+                                row.get::<_, u64>(4)?,
+                            ),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+                for r in refs {
+                    if fenced
+                        && (super::identity_revoked(&tx, scope, &r.id)?
+                            || super::retired_legacy_revision(&tx, r)?
+                            || purged(&tx, scope, &self.purge_token(scope, &r.id))?)
+                    {
+                        continue;
+                    }
+                    let stats = counted
+                        .get(&(r.id.clone(), r.revision.as_str().into()))
+                        .copied()
+                        .unwrap_or_default();
+                    usage.insert(r.clone(), stats);
+                }
+            }
+            Ok(usage)
+        })
     }
 
     pub fn last_consolidation(&self, scope: &MemoryScopeKey) -> Result<Option<(i64, usize)>> {

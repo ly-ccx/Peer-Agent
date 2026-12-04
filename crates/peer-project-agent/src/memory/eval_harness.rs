@@ -535,3 +535,29 @@ fn purge_matches_typed_identity_and_preserves_unrelated_active_rows() {
         "Keep this rule"
     );
 }
+
+#[test]
+fn legacy_drawer_reads_ten_thousand_rows_with_governance_already_initialized() {
+    let home = tempfile::tempdir().unwrap();
+    let db = migration::open_memory_governance(home.path()).unwrap();
+    let rows = (0..10_000).map(|n| serde_json::from_value::<MemoryItem>(json!({
+        "id":format!("rc-memory-{n}"),"workspaceId":"ws","scope":"project","kind":"fact",
+        "text":format!("Synthetic memory {n}"),"status":"active","trust":"verified",
+        "sourceRefs":[format!("fixture-{n}")],"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"
+    })).unwrap()).collect::<Vec<_>>();
+    let reference = crate::matter::memory::legacy_ref(&rows[0]).unwrap();
+    db.record_attribution(&reference, "turn-one", "auto_injected", 100)
+        .unwrap();
+    db.record_attribution(&reference, "turn-one", "cited", 101)
+        .unwrap();
+    db.record_attribution(&reference, "turn-two", "user_corrected", 102)
+        .unwrap();
+    let start = Instant::now();
+    let page = managed::legacy_reply_rows(home.path(), rows, &json!({})).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(page.len(), 10_000);
+    assert_eq!(page[0]["useCount"], 1);
+    assert_eq!(page[0]["correctionCount"], 1);
+    eprintln!("Initialized Legacy drawer N=10000 elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "drawer took {elapsed:?}");
+}
