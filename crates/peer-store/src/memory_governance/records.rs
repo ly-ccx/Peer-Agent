@@ -243,25 +243,92 @@ impl MemoryGovernance {
 
     pub fn candidate(&self, scope: &MemoryScopeKey, id: &str) -> Result<Option<CandidateRecord>> {
         safe_id(id)?;
-        self.read(|conn| {
-            type CandidateRow = (u64, String, Option<String>, String, String, Option<Vec<u8>>, Vec<u8>, i64, i64);
-            let row: Option<CandidateRow> = conn.query_row(
+        self.read(|conn| self.read_candidate(conn, scope, id))
+    }
+
+    fn read_candidate(
+        &self,
+        conn: &Connection,
+        scope: &MemoryScopeKey,
+        id: &str,
+    ) -> DbResult<Option<CandidateRecord>> {
+        type CandidateRow = (
+            u64,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<Vec<u8>>,
+            Vec<u8>,
+            i64,
+            i64,
+        );
+        let row: Option<CandidateRow> = conn.query_row(
                 "SELECT revision,user_key,preference_key,channel,state,payload,source_refs,created_ms,updated_ms
                  FROM candidates WHERE scope_key=?1 AND candidate_id=?2",
                 params![scope.as_str(), id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
                     row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
             ).optional()?;
-            row.map(|(revision, user_key, preference_key, channel, state, payload, refs, created_ms, updated_ms)| {
+        row.map(
+            |(
+                revision,
+                user_key,
+                preference_key,
+                channel,
+                state,
+                payload,
+                refs,
+                created_ms,
+                updated_ms,
+            )| {
                 let refs: Vec<MemoryRef> = from_json(&refs)?;
                 self.check_sources(conn, scope, &refs)?;
                 Ok(CandidateRecord {
-                scope: scope.clone(), id: id.into(), revision, user_key, preference_key,
-                channel: CandidateChannel::try_from(channel)?,
-                state: serde_json::from_value(Value::String(state)).map_err(|_| Code::MemoryGovernanceUnavailable)?,
-                payload: payload.as_deref().map(from_json).transpose()?, refs,
-                created_ms, updated_ms,
-            })}).transpose()
+                    scope: scope.clone(),
+                    id: id.into(),
+                    revision,
+                    user_key,
+                    preference_key,
+                    channel: CandidateChannel::try_from(channel)?,
+                    state: serde_json::from_value(Value::String(state))
+                        .map_err(|_| Code::MemoryGovernanceUnavailable)?,
+                    payload: payload.as_deref().map(from_json).transpose()?,
+                    refs,
+                    created_ms,
+                    updated_ms,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    /// Count every reviewable candidate while materializing just the first page.
+    /// The count and rows use the same suppression and live source checks.
+    pub fn pending_review_page<T>(
+        &self,
+        scope: &MemoryScopeKey,
+        day: Date,
+        project: impl Fn(&CandidateRecord) -> Option<T>,
+    ) -> Result<(usize, Vec<T>)> {
+        let day = civil_day(day)?;
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut q = tx.prepare("SELECT candidate_id FROM candidates c WHERE scope_key=?1 AND state='pending'
+                AND NOT EXISTS(SELECT 1 FROM suppression s WHERE s.user_key=c.user_key AND s.preference_key=c.preference_key
+                    AND s.rejected_day<=?2 AND ?2<s.until_day) ORDER BY updated_ms,candidate_id")?;
+            let mut count = 0;
+            let mut page = Vec::new();
+            for id in q.query_map(params![scope.as_str(),day], |row| row.get::<_,String>(0))? {
+                let id = id?;
+                safe_id(&id)?;
+                if let Some(record) = self.read_candidate(&tx, scope, &id)?
+                    && let Some(row) = project(&record) {
+                    count += 1;
+                    if page.len() < 128 { page.push(row); }
+                }
+            }
+            Ok((count, page))
         })
     }
 

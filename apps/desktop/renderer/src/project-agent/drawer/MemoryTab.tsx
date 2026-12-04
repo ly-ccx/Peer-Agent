@@ -91,6 +91,7 @@ function MemoryScope({
     const candidates = result.policy.useMemory && (!result.policy.rootStatus.readOnly || managed)
       ? await clientApi.projectMemoryCandidatesList?.({ workspaceId })?.catch(() => undefined) : undefined;
     return { items: readMemoryRecords(result.items), policy: result.policy, managed,
+      pendingCount: candidates?.ok ? candidates.pendingCount ?? candidates.candidates?.length ?? 0 : 0,
       candidates: candidates?.ok ? candidates.candidates ?? [] : [] };
   });
   useEffect(() => clientApi.onProjectAgentChanged(event => {
@@ -152,7 +153,7 @@ function MemoryScope({
         resource.accept({
           policy: result.effective,
           managed: false,
-          candidates: [],
+          candidates: [], pendingCount: 0,
           items: result.effective.useMemory && !result.effective.rootStatus.readOnly
             ? snapshot?.items ?? [] : [],
         });
@@ -182,7 +183,7 @@ function MemoryScope({
         <div className="bot-memory-health">
           <span>{i18n.t('projectAgent.drawer.memory.health', {
             active: items.filter(item => item.status === 'active').length,
-            pending: resource.value?.candidates.length ?? 0,
+            pending: resource.value?.pendingCount ?? 0,
             conflicts: items.filter(item => item.status === 'conflicted').length,
           })}</span>
           <button type="button" className="ui-button" disabled={locked || !policy?.autoCurate || actions.get('consolidate').pending}

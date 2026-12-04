@@ -567,3 +567,35 @@ fn legacy_drawer_reads_ten_thousand_rows_with_governance_already_initialized() {
     eprintln!("Initialized Legacy drawer N=10000 elapsed={elapsed:?}");
     assert!(elapsed < Duration::from_secs(3), "drawer took {elapsed:?}");
 }
+
+#[test]
+fn health_count_includes_reviewable_candidates_beyond_the_first_page() {
+    use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
+    let home = tempfile::tempdir().unwrap();
+    let db = migration::open_memory_governance(home.path()).unwrap();
+    let scope = MemoryScopeKey::project("ws").unwrap();
+    for n in 0..131 {
+        let record = CandidateRecord {
+            scope: scope.clone(),
+            id: format!("proposal-{n}"),
+            revision: 1,
+            user_key: "local-user".into(),
+            preference_key: Some(format!("pref-{n}")),
+            channel: CandidateChannel::Preference,
+            state: if n == 130 {
+                CandidateState::Paused
+            } else {
+                CandidateState::Pending
+            },
+            payload: Some(json!({"sourceKind":"explicit_promotion","text":"Use short examples"})),
+            refs: vec![],
+            created_ms: n,
+            updated_ms: n,
+        };
+        db.save_candidate(&record, &|| false).unwrap();
+    }
+    let policy = policy::effective_memory_policy(home.path(), "ws");
+    let result = review::list(home.path(), &policy).unwrap();
+    assert_eq!(result["pendingCount"], 130);
+    assert_eq!(result["candidates"].as_array().unwrap().len(), 128);
+}

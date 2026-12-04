@@ -1192,7 +1192,7 @@ export interface BootstrapPreloadApi {
   readonly projectMemoryPolicy: (params: { readonly workspaceId: string }) => Promise<ProjectMemoryPolicyResult>;
   readonly projectMemoryList: (params: ProjectMemoryListRequest) => Promise<ProjectMemoryListResult>;
   readonly projectMemoryPin: (params: ProjectMemoryPinRequest) => Promise<ProjectMemoryItemResult>;
-  readonly projectMemoryCandidatesList: (params: {workspaceId: string}) => Promise<{ok: boolean; code?: string; candidates?: readonly MemoryReviewCandidate[]}>;
+  readonly projectMemoryCandidatesList: (params: {workspaceId: string}) => Promise<{ok: boolean; code?: string; pendingCount?: number; candidates?: readonly MemoryReviewCandidate[]}>;
   readonly projectMemoryCandidatesResolve: (params: {workspaceId: string; id: string; revision: number; choice: MemoryCandidateChoice}) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryProposeUndo: (params: MemoryLearnedRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryProposeRescope: (params: MemoryLearnedRequest & { target: 'global' }) => Promise<ProjectMemoryItemResult>;

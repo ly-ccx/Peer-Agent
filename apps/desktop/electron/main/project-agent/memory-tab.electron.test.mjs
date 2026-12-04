@@ -28,7 +28,7 @@ const bridge = `
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
     },
     async projectMemoryPurge(args) { window.purgeCalls.push(args); return {ok: true}; },
-    async projectMemoryCandidatesList() { return { ok: true, candidates }; },
+    async projectMemoryCandidatesList() { return { ok: true, pendingCount: candidates.length, candidates }; },
     async projectMemoryCandidatesResolve(args) {
       if (args.workspaceId !== 'fixture-bot' || args.id !== 'pref-1' || args.revision !== 3 || args.choice !== 'ignore') throw Error('unexpected candidate resolution');
       candidates = [];
