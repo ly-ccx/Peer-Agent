@@ -1,3 +1,4 @@
+import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { bindBrowserSelectionFeedback } from './browser-selection-feedback.mjs';
 import { randomUUID } from 'node:crypto';
 import { normalizeBrowserWindowCopyRequest, normalizeBrowserWindowUrl } from '@peer-agent/protocol';
@@ -64,7 +65,9 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
     try {
       const found = await resolveSource(sender, raw); if (!found) return fail('scope_denied');
       const win = winCreated = new BrowserWindow({ width: 1040, height: 780, minWidth: 480, minHeight: 400, show: false, title: 'Peer Browser',
-        webPreferences: { preload: preloadPath, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false } });
+        ...(silentElectronTest ? { paintWhenInitiallyHidden: true } : {}),
+        webPreferences: { preload: preloadPath, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false,
+          ...(silentElectronTest ? { backgroundThrottling: false } : {}) } });
       const view = new WebContentsView({ webPreferences: { session: found.source.session, sandbox: true,
         contextIsolation: true, nodeIntegration: false, webviewTag: false, backgroundThrottling: false } });
       r = { win, view, sourceSender: sender, sourceId: found.source.id, sourceTabId: found.request.browserTabId, owner: found.owner,
@@ -101,7 +104,9 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
         await Promise.race([win.loadURL(url.href), retired]);
       } finally { clearTimeout(timer); if (onClosed) win.removeListener('closed', onClosed); }
       if (disposed || r.closed || !alive(sender) || !(await getOwner(r.owner.conversationId))) throw Error('source_unavailable');
-      r.ready = true; win.show(); win.focus(); activate(r);
+      r.ready = true;
+      if (!handleElectronTestWindowReveal(win, true)) { win.show(); win.focus(); }
+      activate(r);
       void wc.loadURL(found.url).catch(error => { if (!r.closed && error?.code !== 'ERR_ABORTED' && error?.errno !== -3) { r.failure = 'page_load_failed'; publish(r); } });
       return { ok: true, state: snapshot(r) };
     } catch { if (r) cleanup(r); if (winCreated && !winCreated.isDestroyed()) winCreated.destroy(); return fail('source_unavailable'); }
@@ -136,7 +141,8 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
           requestId, identity: r.identity, conversationId: r.owner.conversationId, workspaceId: r.owner.workspaceId, browserTabId: r.sourceTabId, expiresAt: Date.now() + 3000 }));
         if (!binding(sender, payload.identity) || !['returned', 'source_tab_closed'].includes(status)) return fail(status === 'cancelled' ? 'cancelled' : 'source_unavailable');
         const target = BrowserWindow.fromWebContents(r.sourceSender); if (!target || target.isDestroyed()) return fail('source_unavailable');
-        if (target.isMinimized()) target.restore(); target.show(); target.focus(); return { ok: true, state: snapshot(r), returnStatus: status };
+        if (!handleElectronTestWindowReveal(target)) { if (target.isMinimized()) target.restore(); target.show(); target.focus(); }
+        return { ok: true, state: snapshot(r), returnStatus: status };
       }
       if (!alive(wc)) return fail('source_unavailable');
       if (payload.action === 'navigate') { const url = normalizeBrowserWindowUrl(payload.url); if (!url) return fail('invalid_request');
@@ -154,8 +160,8 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
       const r = [...records.values()].find(r => r.identity.windowId === entry.windowId && r.identity.generation === entry.generation && r.view.webContents.id === entry.webContentsId && r.ready && r.presented && !r.closed && !r.failure);
       if (!r || !alive(r.view.webContents) || r.win.isDestroyed() || !getOwner(conversationId)) throw Error('native_browser_unavailable');
       const focused = focus !== false && canFocus(conversationId);
-      if (focused) { if (r.win.isMinimized()) r.win.restore(); r.win.show(); r.win.focus(); }
-      return { status: 'already_active', sessionId: r.tabId, visible: !r.win.isMinimized() && r.win.isVisible(), focused, windowId: r.identity.windowId, generation: r.identity.generation };
+      if (focused && !handleElectronTestWindowReveal(r.win, true)) { if (r.win.isMinimized()) r.win.restore(); r.win.show(); r.win.focus(); }
+      return { status: 'already_active', sessionId: r.tabId, visible: !r.win.isMinimized() && r.win.isVisible(), focused: focused && !silentElectronTest, windowId: r.identity.windowId, generation: r.identity.generation };
     },
     dispose() { disposed = true; handoffs.dispose(); for (const r of [...records.values()]) { cleanup(r); if (!r.win.isDestroyed()) r.win.destroy(); } },
   };

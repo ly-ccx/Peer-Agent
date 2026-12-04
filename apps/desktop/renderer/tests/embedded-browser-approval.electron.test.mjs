@@ -11,7 +11,7 @@ test(
   'approved masked Goal capture and independently selected upload reach their original embedded target',
   { timeout: 90000 },
   async (t) => {
-    const { bots, seeded, home, model, launch } = await desktopFixture(t);
+    const { bots, seeded, home, model, launch } = await desktopFixture(t, { windowMode: 'inactive' });
     const workspaceId = bots[0];
     const { conversationId, path: workspace } = seeded.bots[0];
     const folder = path.join(home, 'goal-plans');

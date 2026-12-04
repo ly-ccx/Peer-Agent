@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowPath } from '../../../scripts/electron-test-launch.mjs';
 import { build } from 'vite';
 
 const desktop = fileURLToPath(new URL('../../../', import.meta.url));
@@ -80,11 +80,12 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
   const html = path.join(root, 'index.html');
   writeFileSync(html, `<!doctype html><html><meta charset="utf-8"><link rel="stylesheet" href="./style.css"><div id="root"></div><script>${bridge}</script><script src="./fixture.js"></script></html>`);
   const main = path.join(root, 'main.cjs');
-  writeFileSync(main, `const {app,BrowserWindow}=require('electron');
+  writeFileSync(main, `const {app,BrowserWindow}=require('electron');const {setupElectronFixtureWindows}=require(${JSON.stringify(electronTestWindowPath)});
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('userData', ${JSON.stringify(path.join(root, 'user-data'))});
-    app.whenReady().then(() => new BrowserWindow({ width: 920, height: 780, show: process.platform === 'linux',
+    app.whenReady().then(() => createWindow({ width: 920, height: 780, show: process.platform === 'linux',
       webPreferences: { backgroundThrottling: false } }).loadURL('about:blank'));`);
-  const app = await _electron.launch({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [main] });
+  const app = await launchElectronTest({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [main] });
   try {
     const page = await app.firstWindow();
     const errors = [];

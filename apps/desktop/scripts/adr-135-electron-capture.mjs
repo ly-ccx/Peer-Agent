@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { BOT_AVATAR_COLORS, BOT_AVATAR_SHAPES } from '@peer-agent/protocol';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 
@@ -99,7 +99,7 @@ const env = {
 };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.VITE_DEV_SERVER_URL;
-const electron = await _electron.launch({ args: [entry], env, cwd: desktop, timeout: 30000 });
+const electron = await launchElectronTest({ args: [entry], env, cwd: desktop, timeout: 30000 });
 electron.process().stderr?.on('data', chunk => process.stderr.write(chunk));
 let page;
 try {

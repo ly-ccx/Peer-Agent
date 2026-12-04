@@ -7,7 +7,7 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { createGoalPlanStore } from '@peer-agent/runtime-node';
@@ -92,7 +92,7 @@ try {
   const taskIndexBefore = readFileSync(taskIndexPath);
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_WORKSPACE_ROOT: project };
   delete env.ELECTRON_RUN_AS_NODE; delete env.VITE_DEV_SERVER_URL; delete env.PEER_KNOWLEDGE_ROOT;
-  app = await _electron.launch({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 });
+  app = await launchElectronTest({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 });
   handle = owned.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(async () => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 30000);

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 
@@ -51,7 +51,7 @@ const capture = async name => { await settle(); const target = path.join(root, `
 const launch = async () => {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_WORKSPACE_ROOT: project };
   delete env.ELECTRON_RUN_AS_NODE; delete env.VITE_DEV_SERVER_URL; delete env.PEER_KNOWLEDGE_ROOT;
-  app = await _electron.launch({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 });
+  app = await launchElectronTest({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 });
   handle = owned.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', chunk => logs.push(String(chunk)));
   page = await until(async () => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 'main window', 30000);

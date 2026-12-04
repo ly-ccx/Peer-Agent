@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowModule } from './electron-test-launch.mjs';
 import { build } from 'vite';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
@@ -65,12 +65,14 @@ function writeMain(dir, state) {
   const url = file => JSON.stringify(pathToFileURL(path.resolve(desktop, file)).href);
   writeFileSync(main, `
     import { app, BrowserWindow, ipcMain } from 'electron';
+    import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import path from 'node:path';
     import { createConversationStore } from ${url('../../packages/conversation-store/src/index.mjs')};
     import { createInputQueue } from ${url('../../packages/runtime-node/src/project-agent/input-queue.mjs')};
     import { createProjectAgentApplicationService } from ${url('electron/main/project-agent/project-agent-application-service.mjs')};
     import { createProjectAgentIpcRegistrations } from ${url('electron/main/ipc/register-project-agent-ipc.mjs')};
     const state = ${JSON.stringify(state)}, workspaceId = ${JSON.stringify(workspaceId)};
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('userData', path.join(state, 'electron'));
     app.whenReady().then(async () => {
     const store = createConversationStore({ storeDir: path.join(state, 'conversations') });
@@ -94,7 +96,7 @@ function writeMain(dir, state) {
     } } });
     registration.register(ipcMain);
     ipcMain.on('settings:get-sync', event => { event.returnValue = {}; });
-    const window = new BrowserWindow({ show: process.platform === 'linux', width: 1024, height: 768, webPreferences: {
+    const window = createWindow({ show: process.platform === 'linux', width: 1024, height: 768, webPreferences: {
       preload: ${JSON.stringify(path.join(desktop, 'electron/preload/preload.cjs'))},
       contextIsolation: true, sandbox: true, backgroundThrottling: false,
     } });
@@ -115,7 +117,7 @@ test('clipboard images survive a host restart and history previews load by diges
     output: { entryFileNames: 'fixture.js', format: 'iife', inlineDynamicImports: true } } } });
   writeFileSync(path.join(dir, 'index.html'), '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="fixture.js"></script>');
   const main = writeMain(dir, root);
-  const launch = (...args) => _electron.launch({ timeout: 12000, executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [main, ...args] });
+  const launch = (...args) => launchElectronTest({ timeout: 12000, executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [main, ...args] });
   const first = await launch();
   let submission;
   try {

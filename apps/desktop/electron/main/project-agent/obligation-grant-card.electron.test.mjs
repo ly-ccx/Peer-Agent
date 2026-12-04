@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest } from '../../../scripts/electron-test-launch.mjs';
 import { openWorkPanel } from '../../../scripts/bot-work-panel-checks.mjs';
 
 test('the authorization card stays in the Bot chat when the matter board is closed or showing outputs', { timeout: 90_000 }, async (t) => {
@@ -15,7 +15,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
   delete env.ELECTRON_RUN_AS_NODE;
   let app;
   t.after(async () => { try { await app?.close(); } finally { rmSync(home, { recursive: true, force: true }); } });
-  app = await electron.launch({
+  app = await launchElectronTest({
     args: [fileURLToPath(new URL('../../../scripts/obligation-grant-card-electron.mjs', import.meta.url))],
     env, timeout: 30_000,
   });
@@ -103,7 +103,7 @@ test('the authorization card stays in the Bot chat when the matter board is clos
 async function launch(home, mode) {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_OBLIGATION_CARD_MODE: mode };
   delete env.ELECTRON_RUN_AS_NODE;
-  return electron.launch({
+  return launchElectronTest({
     args: [fileURLToPath(new URL('../../../scripts/obligation-grant-card-electron.mjs', import.meta.url))],
     env, timeout: 30_000,
   });

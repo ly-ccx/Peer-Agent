@@ -9,6 +9,7 @@
  *   PEER_AGENT_PACKAGED_BIN=... PEER_AGENT_HOME=... node scripts/packaged-keepalive-cdp.mjs
  */
 import { spawn } from 'node:child_process';
+import { electronTestEnvironment } from './electron-test-launch.mjs';
 import { createServer } from 'node:http';
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -112,12 +113,12 @@ const child = spawn(binary, [
   '--disable-gpu',
   '--in-process-gpu',
 ], {
-  env: {
+  env: electronTestEnvironment({
     ...process.env,
     DISPLAY: process.env.DISPLAY || ':1',
     ELECTRON_DISABLE_SANDBOX: '1',
     PEER_AGENT_HOME: home,
-  },
+  }),
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 

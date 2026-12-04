@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { _electron as electron } from 'playwright-core';
+import { launchElectronTest } from '../../scripts/electron-test-launch.mjs';
 
 // Opt-in UI test: a display and the Desktop build are required. The default
 // suite still exercises real HTTP services in global-background-tasks.test.mjs.
@@ -30,7 +30,7 @@ test('isolated Electron: current production background panel via test entry stop
       finally { await new Promise((resolve) => probe.close(resolve)); }
     }
   });
-  app = await electron.launch({ args: [fileURLToPath(new URL('../../scripts/background-tasks-electron-fixture.mjs', import.meta.url))], env, timeout: 10_000 });
+  app = await launchElectronTest({ args: [fileURLToPath(new URL('../../scripts/background-tasks-electron-fixture.mjs', import.meta.url))], env, timeout: 10_000 });
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));

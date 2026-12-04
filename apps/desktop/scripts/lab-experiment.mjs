@@ -574,7 +574,7 @@ async function runExperiment(options) {
     ? injectIsolatedTitleCrop(isolation.isolated)
     : null;
 
-  const { _electron: electron } = await import('playwright-core');
+  const { launchElectronTest } = await import('./electron-test-launch.mjs');
   const env = {
     ...process.env,
     PEER_AGENT_HOME: labHome,
@@ -619,7 +619,7 @@ async function runExperiment(options) {
         + `先让它退出再重试。占用者：${(slot.live ?? []).join(' | ')}`,
       );
     }
-    app = await electron.launch({
+    app = await launchElectronTest({
       args: [desktopDir, `--user-data-dir=${userDataDir}`],
       cwd: isolation.launch.desktopDir,
       env,
@@ -721,7 +721,7 @@ async function probeLab(options) {
   const userDataDir = path.join(labHome, 'electron-user-data-experiment');
   seedIsolatedRendererDist(isolation.isolated.distDir);
 
-  const { _electron: electron } = await import('playwright-core');
+  const { launchElectronTest } = await import('./electron-test-launch.mjs');
   const env = {
     ...process.env,
     PEER_AGENT_HOME: labHome,
@@ -756,7 +756,7 @@ async function probeLab(options) {
       );
     }
     const startedAt = Date.now();
-    app = await electron.launch({
+    app = await launchElectronTest({
       args: [desktopDir, `--user-data-dir=${userDataDir}`],
       cwd: isolation.launch.desktopDir,
       env,

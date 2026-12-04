@@ -1,3 +1,4 @@
+import { electronTestWindowPath } from './electron-test-launch.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mkdirSync, writeFileSync, readdirSync } from 'node:fs';
@@ -229,11 +230,13 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   await page.locator('.markdown-local-image-lightbox').waitFor({ state: 'hidden' });
   const fixtureUrl = await buildLegacyComponentFixture({ captureDirectory, classicFixture });
   const componentWindow = app.waitForEvent('window');
-  await app.evaluate(({ BrowserWindow }, url) => {
-    const window = new BrowserWindow({ width: 1280, height: 900, show: true,
+  await app.evaluate(({ app, BrowserWindow }, { url, modulePath }) => {
+    const { setupElectronFixtureWindows } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
+    const window = createWindow({ width: 1280, height: 900, show: true,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
     void window.loadURL(url);
-  }, fixtureUrl);
+  }, { url: fixtureUrl, modulePath: electronTestWindowPath });
   page = await componentWindow;
   page.on('pageerror', error => report.pageErrors.push(error.message));
   const artifacts = page.locator('.task-artifacts-summary');

@@ -10,11 +10,10 @@ import { desktopFixture, until, wait } from './desktop-test-fixture.mjs';
 // independent grants for both exact origins. No browser command comes from the renderer.
 for (const offset of [0, 5])
   test('Electron guest coordinate verification, series ' + (offset / 5 + 1), { timeout: 120000 }, async (t) => {
-    const { model, seeded, bots, launch } = await desktopFixture(t, [
-      '--force-color-profile=srgb',
-      '--site-per-process',
-      '--force-device-scale-factor=2',
-    ]);
+    const { model, seeded, bots, launch } = await desktopFixture(t, {
+      args: ['--force-color-profile=srgb', '--site-per-process', '--force-device-scale-factor=2'],
+      windowMode: 'inactive',
+    });
     const { app, page } = await launch();
     await page.locator('[data-entry="bot:' + bots[0] + '"]').click();
     const api = (name, params) =>
@@ -184,7 +183,7 @@ test(
   'B11 live guest state survives switching, with URL-only cold recovery and no crash replay',
   { timeout: 95000 },
   async (t) => {
-    const fixture = await desktopFixture(t);
+    const fixture = await desktopFixture(t, { windowMode: 'inactive' });
     const workspaceId = fixture.bots[0];
     const responses = [];
     const site = createServer((req, res) => {
@@ -271,7 +270,7 @@ test(
   'B12/B21 native copy preserves its source and Design Mode admits only the original living draft',
   { timeout: 70000 },
   async (t) => {
-    const { model, bots, seeded, launch } = await desktopFixture(t);
+    const { model, bots, seeded, launch } = await desktopFixture(t, { windowMode: 'inactive' });
     const { page, app } = await launch();
     const [workspaceId, other] = bots;
     const conversationId = seeded.bots[0].conversationId;
@@ -418,7 +417,7 @@ test(
 );
 
 test('handback keeps the real Fetch supervisor and subsequent browser input alive', { timeout: 60000 }, async (t) => {
-  const { model, bots: [workspaceId], seeded, launch } = await desktopFixture(t);
+  const { model, bots: [workspaceId], seeded, launch } = await desktopFixture(t, { windowMode: 'inactive' });
   const { page, app } = await launch();
   await page.locator('[data-entry="bot:' + workspaceId + '"]').click();
   const seen = [];

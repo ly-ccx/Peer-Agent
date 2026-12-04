@@ -1,3 +1,4 @@
+import { electronTestWindowPath } from './electron-test-launch.mjs';
 import { openReplyDetails, closeReplyDetails, hoverBotReply, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -67,19 +68,22 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   assert.ok(density > 0);
   // Capture the actual view for hover states: surface capture temporarily drops
   // Chromium's :hover even while the pointer, layout and scroll remain unchanged.
-  const nativeView = await evaluateElectronMain(app, ({ app, BrowserWindow }, { url, viewport }) => {
+  const nativeView = await evaluateElectronMain(app, ({ app, BrowserWindow }, { url, viewport, modulePath }) => {
     const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === url);
     if (!window) throw Error('fixture window missing');
     const previous = window.getContentSize();
-    // Quick Chat can hide the main window. A native-view capture requires a
-    // visible, composited window; keep that precondition explicit.
-    app.show?.();
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
+    const { silentElectronTest } = process.getBuiltinModule('module').createRequire(modulePath)(modulePath);
+    // CI retains the original native window setup. The local fixture keeps
+    // its painted surface available without activating the OS window.
+    if (!silentElectronTest) {
+      app.show?.();
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+    }
     window.setContentSize(viewport.width, viewport.height);
     return { previous, size: window.getContentSize() };
-  }, { url: page.url(), viewport: entryViewport });
+  }, { url: page.url(), viewport: entryViewport, modulePath: electronTestWindowPath });
   nativeView.density = density;
   assert.deepEqual(nativeView.size, [entryViewport.width, entryViewport.height], 'native window matches the established CSS viewport');
   for (const theme of ['dark', 'light']) {

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowPath } from './electron-test-launch.mjs';
 import { build } from 'vite';
 const desktop=fileURLToPath(new URL('..',import.meta.url));
 const require=createRequire(new URL('../package.json',import.meta.url));
@@ -36,10 +36,30 @@ test('real work disclosure capture gives late trusted input its complete observa
     const css=readdirSync(path.join(output,'assets')).filter(n=>n.endsWith('.css')).map(n=>`<link rel="stylesheet" href="./assets/${n}">`).join('');
     writeFileSync(path.join(output,'index.html'),`<!doctype html><html data-theme="light" data-palette="frost"><meta charset="utf-8">${css}<body><div id="root"></div><script type="module" src="./fixture.js"></script></body></html>`);
     const launcher=path.join(root,'main.cjs');mkdirSync(path.join(root,'home'));
-    writeFileSync(launcher,`const{app,BrowserWindow}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root,'app-data'))});app.whenReady().then(async()=>{const win=new BrowserWindow({width:800,height:600,show:true,webPreferences:{contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});await win.loadFile(${JSON.stringify(path.join(output,'index.html'))})});app.on('window-all-closed',()=>app.quit());`);
-    app=await _electron.launch({executablePath:process.env.PEER_TEST_ELECTRON??require('electron'),args:[launcher],timeout:30000,
+    writeFileSync(launcher, `
+      const {app, BrowserWindow} = require('electron');
+      const {setupElectronFixtureWindows} = require(${JSON.stringify(electronTestWindowPath)});
+      const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
+      app.setPath('userData', ${JSON.stringify(path.join(root,'app-data'))});
+      app.whenReady().then(async () => {
+        const win = createWindow({
+          width: 800, height: 600, show: true,
+          webPreferences: {contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false},
+        });
+        await win.loadFile(${JSON.stringify(path.join(output,'index.html'))});
+      });
+      app.on('window-all-closed', () => app.quit());
+    `);
+    app=await launchElectronTest({executablePath:process.env.PEER_TEST_ELECTRON??require('electron'),args:[launcher],timeout:30000,
       env:{...process.env,HOME:path.join(root,'home'),PEER_AGENT_HOME:path.join(root,'home'),NODE_ENV:'production'}});
     page=await app.firstWindow();page.on('pageerror',e=>report.pageErrors.push(e.message));
+    const window=await app.browserWindow(page);
+    report.window=await window.evaluate(win=>({ visible:win.isVisible(), focused:win.isFocused() }));
+    const localSilent=process.env.CI!=='true'&&process.env.PEER_ELECTRON_SHOW_WINDOW!=='1';
+    if(localSilent) {
+      assert.deepEqual(report.window,{visible:false,focused:false});
+      if(process.platform==='darwin') assert.equal(await app.evaluate(({app})=>app.dock.isVisible()),false);
+    }
     await page.emulateMedia({reducedMotion:'no-preference'});
     const work=page.locator('.bot-work-row');await work.locator('summary').waitFor();
     await recordDisclosure(work,true,false,cap=>{report.cases.open=cap});
@@ -53,6 +73,7 @@ test('real work disclosure capture gives late trusted input its complete observa
     await recordDisclosure(work,false,false,cap=>{report.cases.close=cap});
     await work.locator('summary').focus();await page.keyboard.press('Tab');
     assert.equal(await work.locator('.bot-work-detail').evaluate(node=>node.contains(document.activeElement)),false);
+    assert.equal(await page.evaluate(()=>document.activeElement?.id),'after');
     await recordDisclosure(work,true,true,cap=>{report.cases.reverse=cap});
     await page.emulateMedia({reducedMotion:'reduce'});await work.locator('summary').focus();await page.keyboard.press('Enter');
     assert.equal(await work.getAttribute('open'),'');

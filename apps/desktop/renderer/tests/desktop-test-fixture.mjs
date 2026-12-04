@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from '../../scripts/electron-test-launch.mjs';
 import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
 import { createLlmConfigStore } from '../../electron/main/llm-config-store.mjs';
 import { seedBotShellHome } from '../../scripts/seed-bot-shell-home.mjs';
@@ -90,7 +90,7 @@ async function modelFixture(respondToStream) {
   };
 }
 
-export async function desktopFixture(t, args = [], respondToStream) {
+export async function desktopFixture(t, { args = [], respondToStream, windowMode } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'peer-workspace-'));
   const home = path.join(root, 'data');
   const chromium = path.join(root, 'chromium');
@@ -177,7 +177,7 @@ export async function desktopFixture(t, args = [], respondToStream) {
   );
   const errors = [];
   async function launch() {
-    app = await _electron.launch({ args: [...args, entry], cwd: desktop, env });
+    app = await launchElectronTest({ args: [...args, entry], cwd: desktop, env }, windowMode);
     const main = (w) => w.url().includes('/dist/index.html') && !new URL(w.url()).searchParams.has('window');
     page = app.windows().find(main) ?? (await app.waitForEvent('window', { predicate: main }));
     page.on('pageerror', (error) => errors.push(error.message));

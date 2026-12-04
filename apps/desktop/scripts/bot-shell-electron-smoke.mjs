@@ -51,7 +51,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
@@ -992,7 +992,7 @@ async function runL1Smoke() {
 }
 
 try {
-  app = await _electron.launch({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
+  app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
   handle = owned.register({ process: child, close: () => app.close() });
   if (workPanelAudit || l1Smoke) {
@@ -1030,6 +1030,10 @@ try {
   report.shellReadyMs = Date.now() - Date.parse(report.startedAt);
   await page.bringToFront();
   report.initialWindowState = await page.evaluate(() => ({ hidden: document.hidden, focused: document.hasFocus() }));
+  const nativeWindow = await app.browserWindow(page);
+  report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
+    visible: window.isVisible(), focused: window.isFocused(),
+  }));
   await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
   if (l1Smoke || mode.suites?.includes('catalog-scale')) {
     const ids = fixture.bots.map(bot => bot.workspaceId);

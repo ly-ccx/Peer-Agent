@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { metric } from './perf-project-agent.mjs';
@@ -53,7 +53,7 @@ try {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_WORKSPACE_ROOT: project, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1',
     PEER_CREDENTIAL_HELPER_PATH: valueOf('--helper-path') || process.env.PEER_CREDENTIAL_HELPER_PATH || path.join(source, 'target/debug/peer-credential-helper') };
   delete env.ELECTRON_RUN_AS_NODE;
-  const app = await _electron.launch({ args: [isolation.launch.desktopDir, `--user-data-dir=${path.join(root, 'chromium')}`], cwd: isolation.launch.desktopDir, env, timeout: 30000 });
+  const app = await launchElectronTest({ args: [isolation.launch.desktopDir, `--user-data-dir=${path.join(root, 'chromium')}`], cwd: isolation.launch.desktopDir, env, timeout: 30000 });
   handle = owned.register({ process: app.process(), close: () => app.close() });
   const page = await until(() => app.windows().find(window => window.url().includes('/dist/index.html') && !window.url().includes('window=')), Boolean, 60000);
   page.on('pageerror', error => report.pageErrors.push(error.message));

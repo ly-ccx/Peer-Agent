@@ -1,3 +1,4 @@
+import { setupElectronFixtureWindows } from '../electron/main/electron-test-window.cjs';
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { readPersistedObligationGrants } from '../../../packages/runtime-node/sr
 
 const home = process.env.PEER_AGENT_HOME;
 if (!home) throw new Error('Isolated test home required');
+const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
 app.setPath('userData', home);
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -149,7 +151,7 @@ app.whenReady().then(async () => {
       builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export function PeerIcon(){return null} export default ""', loader: 'js' }));
     } }],
   });
-  const win = new BrowserWindow({ width: 1280, height: 900, show: true, webPreferences: {
+  const win = createWindow({ width: 1280, height: 900, show: true, webPreferences: {
     preload: path.join(desktop, 'electron/preload/preload.cjs'), contextIsolation: true, nodeIntegration: false,
   } });
   windows = [win];

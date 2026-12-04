@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { CredentialHelperClient, createSubprocessCredentialTransport } from '@peer-agent/credential-helper';
 import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
@@ -161,7 +161,7 @@ async function launch(directories, width = 1440) {
   };
   for (const name of ['ELECTRON_RUN_AS_NODE', 'VITE_DEV_SERVER_URL', 'PEER_MODEL_API_KEY', 'PEER_MODEL_ID', 'PEER_MODEL_BASE_URL']) delete env[name];
   closing = false;
-  app = await _electron.launch({ args: [entry], env, cwd: desktop, timeout: 30_000 });
+  app = await launchElectronTest({ args: [entry], env, cwd: desktop, timeout: 30_000 });
   app.process().stderr?.on('data', chunk => process.stderr.write(chunk));
   const main = window => window.url().includes('/dist/index.html') && !new URL(window.url()).searchParams.has('window');
   page = app.windows().find(main) ?? await app.waitForEvent('window', { predicate: main, timeout: 30_000 });

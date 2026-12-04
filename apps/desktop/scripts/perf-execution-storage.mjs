@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { createPackage } from '@electron/asar';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowModule } from './electron-test-launch.mjs';
 import { createWorkCoordinationStore } from '../../../packages/runtime-node/dist/project-agent/work-coordination-store.mjs';
 import { createConversationStore } from '@peer-agent/conversation-store';
 const outputIndex=process.argv.indexOf('--output'), output=outputIndex<0?null:process.argv[outputIndex+1];
@@ -32,10 +32,19 @@ try{
  const pack=path.join(root,'pack');mkdirSync(pack);
  for(const name of ['conversation-store','protocol']){const dest=path.join(pack,'node_modules/@peer-agent',name);mkdirSync(dest,{recursive:true});cpSync(path.join(source,'packages',name,'dist'),path.join(dest,'dist'),{recursive:true});cpSync(path.join(source,'packages',name,'package.json'),path.join(dest,'package.json'));}
  writeFileSync(path.join(pack,'package.json'),JSON.stringify({type:'module',main:'main.mjs'}));
- writeFileSync(path.join(pack,'main.mjs'),"import {app} from 'electron'; import * as hooks from 'node:perf_hooks'; globalThis.perfHooks=hooks; import {createConversationStore} from '@peer-agent/conversation-store'; globalThis.perfStore=createConversationStore; app.whenReady().then(()=>{});");
+ writeFileSync(path.join(pack,'main.mjs'), `
+   import { app } from 'electron';
+   import * as hooks from 'node:perf_hooks';
+   import { createConversationStore } from '@peer-agent/conversation-store';
+   import { hideElectronTestDock } from ${JSON.stringify(electronTestWindowModule.href)};
+   hideElectronTestDock(app);
+   globalThis.perfHooks = hooks;
+   globalThis.perfStore = createConversationStore;
+   app.whenReady().then(() => {});
+ `);
  const archive=path.join(root,'perf.asar');await createPackage(pack,archive);
  const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
- app=await _electron.launch({args:[archive,'--user-data-dir='+path.join(root,'chromium')],env,timeout:30000});
+ app=await launchElectronTest({args:[archive,'--user-data-dir='+path.join(root,'chromium')],env,timeout:30000});
  report.electron=await app.evaluate(async({},{conversations,id})=>{
    const {monitorEventLoopDelay,performance}=globalThis.perfHooks;
    const store=globalThis.perfStore({storeDir:conversations}),samples=[],sync=[],gaps=[];

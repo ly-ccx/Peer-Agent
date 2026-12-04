@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest } from './electron-test-launch.mjs';
 import { seedBotShellHome } from './seed-bot-shell-home.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 const source = fileURLToPath(new URL('../../..', import.meta.url));
@@ -39,7 +39,7 @@ const shot = async name => { await until(() => page.evaluate(() => document.getA
 const open = async target => { await panel().getByRole('button', { name: '新标签页', exact: true }).click(); await page.locator('.resource-address input').fill(target); await page.locator('.resource-address input').press('Enter'); };
 try {
   const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_WORKSPACE_ROOT: project }; delete env.ELECTRON_RUN_AS_NODE; delete env.VITE_DEV_SERVER_URL; delete env.PEER_KNOWLEDGE_ROOT;
-  app = await _electron.launch({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 }); handle = registry.register({ process: app.process(), close: () => app.close() });
+  app = await launchElectronTest({ args: [entry], env, cwd: path.join(source, 'apps/desktop'), timeout: 30000 }); handle = registry.register({ process: app.process(), close: () => app.close() });
   for (const stream of [app.process().stdout, app.process().stderr]) stream.on('data', data => logs.push(String(data)));
   page = await until(async () => app.windows().find(w => w.url().includes('/dist/index.html') && !w.url().includes('window=')), Boolean, 'main window', 30000);
   page.setDefaultTimeout(15000); page.on('pageerror', error => report.pageErrors.push(error.message)); await page.setViewportSize({ width: 1600, height: 1000 }); await page.bringToFront();

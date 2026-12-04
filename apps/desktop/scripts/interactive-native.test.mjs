@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, renameSync, writeFileSync } from 
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _electron } from 'playwright-core';
+import { launchElectronTest, electronTestWindowModule } from './electron-test-launch.mjs';
 import { build } from 'vite';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url)), repo = path.resolve(desktop, '../..');
@@ -30,6 +30,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
   const mainFile = path.join(root, 'main.mjs'), location = pathToFileURL(path.join(output, 'index.html')).href;
   writeFileSync(mainFile, `
     import{app,BrowserWindow,ipcMain}from'electron';
+    import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
     import{createInteractiveResultStore,createInteractiveStateStore}from${JSON.stringify(href('packages/runtime-node/dist/interactive-results-public.js'))};
     import{createDesktopInteractiveApplication}from${JSON.stringify(href('apps/desktop/electron/main/interactive-results/application-service.mjs'))};
@@ -39,6 +40,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     import{registerIpcOwners}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-all.mjs'))};
     import{createResourceWindowIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-resource-window-ipc.mjs'))};
     import{createInteractiveResultsIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-interactive-results-ipc.mjs'))};
+    const createWindow = setupElectronFixtureWindows(app, BrowserWindow);
     app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});
     await app.whenReady();
     const resultStore=createInteractiveResultStore({rootDir:${JSON.stringify(path.join(root, 'project-runtime'))},assertCompatibility:()=>true});
@@ -47,16 +49,15 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     const draft={publication:{kind:'create'},title:'Native trial',textFallback:'Unverified saved model trial.',program,inputs:[]};
     const receipt=resultStore.commitPublication({owner,source:{conversationId:'worker',sessionId:'session',planId:'plan',executionEpoch:'epoch',toolCallId:'publication'},draft,content:await validateDraft(draft),provenance:[],dataLevel:'D3_private',grant:{toolCallId:'publication',grantId:'fixture-grant',granted:true}},()=>true);
     resultStore.markIndexed(receipt.callRef,receipt.indexEntry);
-    const windows=createTrustedWindowRegistry(),source=new BrowserWindow({show:false,webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false}});
+    const windows=createTrustedWindowRegistry(),source=createWindow({show:false,webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false}});
     await source.loadURL('data:text/html,<html><body>Isolated source</body></html>');
     windows.registerWindow({window:source,role:'main',allowedLocations:[${JSON.stringify(location)}]});
     let host,legacyWrites=0,fileReads=0;const resource={kind:'interactive',reference:receipt.reference};
     const interactive=createDesktopInteractiveApplication({getRole:sender=>windows.getRole(sender),getOwner:workspaceId=>workspaceId===owner.workspaceId?owner:null,getNativeBinding:sender=>host.interactiveBinding(sender),getRuntime:()=>runtime});
     const nativeWindows=[];
     function FixtureWindow(options) {
-      // An unmapped X11 window does not reliably produce screenshot frames.
-      const win=new BrowserWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
-      if (process.platform !== 'linux') win.show=()=>{};
+      const win=createWindow({...options,webPreferences:{...options.webPreferences,backgroundThrottling:false}});
+      if (process.env.CI === 'true' && process.platform !== 'linux' && process.env.PEER_ELECTRON_SHOW_WINDOW !== '1') win.show=()=>{};
       nativeWindows.push(win);return win;
     }
     FixtureWindow.fromWebContents=contents=>BrowserWindow.fromWebContents(contents);
@@ -73,7 +74,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
   `);
   const launcher = path.join(root, 'main.cjs');
   writeFileSync(launcher, `const{app}=require('electron');app.setPath('userData',${JSON.stringify(path.join(root, 'app-data'))});import('./main.mjs').catch(error=>{console.error(error);app.exit(1)});`);
-  const electron = await _electron.launch({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [launcher], timeout: 30_000, env: { ...process.env, NODE_ENV: 'production' } });
+  const electron = await launchElectronTest({ executablePath: process.env.PEER_TEST_ELECTRON ?? require('electron'), args: [launcher], timeout: 30_000, env: { ...process.env, NODE_ENV: 'production' } }, process.platform === 'linux' ? 'inactive' : 'hidden');
   const errors = [], external = [];
   try {
     await electron.firstWindow();
