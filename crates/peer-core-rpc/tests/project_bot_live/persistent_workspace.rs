@@ -191,15 +191,7 @@ impl WorkspaceModel {
                     let request = read_http_request(&mut socket).await;
                     let body: Value =
                         serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-                    // Memory extraction shares the turn's provider and may arrive
-                    // after completion, while the next foreground reply is queued.
-                    let is_memory_curator = body["messages"][0]["role"] == "user"
-                        && body["messages"][0]["content"]
-                            .as_str()
-                            .is_some_and(|text| text.starts_with("You are the memory curator."));
-                    if is_memory_curator {
-                        write_sse_reply(&mut socket, &sse_text_response(r#"{"candidates":[]}"#))
-                            .await;
+                    if reply_to_memory_curator(&mut socket, &body).await {
                         return;
                     }
                     let gate = held.lock().await.take();
@@ -1156,12 +1148,9 @@ async fn browser_direct_approval_shows_only_the_live_reviewed_origin() {
     );
     let model = tokio::spawn(async move {
         for first in [true, false] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut socket).await;
+            let (mut socket, request, body) = accept_foreground_model_request(&listener).await;
             assert!(!request.contains(PRIVATE));
             let reply = if first {
-                let body: Value =
-                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
                 assert!(
                     body["tools"]
                         .as_array()

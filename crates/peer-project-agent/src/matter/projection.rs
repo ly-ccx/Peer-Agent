@@ -264,6 +264,8 @@ impl MatterService {
                     activity::protected_history(doc),
                     policy.map(|p| p.revision),
                     memory.flatten().unwrap_or_default(),
+                    crate::coordination_log::coordination_head(&self.home, scope)
+                        .and_then(|head| head.get("erasureGeneration").cloned()),
                     crate::coordination_log::coordination_erasure_pending(&self.home, scope)
                 ])
                 .to_string()

@@ -248,6 +248,31 @@ async fn write_sse_reply(socket: &mut TcpStream, sse_body: &str) {
     let _ = socket.shutdown().await;
 }
 
+// The curator shares the same endpoint. Its request must leave the foreground
+// transcript, reply queue, and synchronization gates untouched.
+async fn reply_to_memory_curator(socket: &mut TcpStream, body: &Value) -> bool {
+    if body["messages"][0]["role"] == "user"
+        && body["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("You are the memory curator."))
+    {
+        write_sse_reply(socket, &sse_text_response(r#"{"candidates":[]}"#)).await;
+        return true;
+    }
+    false
+}
+
+async fn accept_foreground_model_request(listener: &TcpListener) -> (TcpStream, String, Value) {
+    loop {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut socket).await;
+        let body = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if !reply_to_memory_curator(&mut socket, &body).await {
+            return (socket, request, body);
+        }
+    }
+}
+
 async fn spawn_mock_sse_queue(
     responses: Vec<String>,
     fallback_text: &str,
@@ -279,6 +304,9 @@ async fn spawn_mock_sse_queue(
                         if let Some((_, body_str)) = req_text.split_once("\r\n\r\n")
                             && let Ok(parsed) = serde_json::from_str::<Value>(body_str)
                         {
+                            if reply_to_memory_curator(&mut socket, &parsed).await {
+                                return;
+                            }
                             rec.lock().await.push(parsed);
                         }
                         let body = q.lock().await.pop_front().unwrap_or(fb);

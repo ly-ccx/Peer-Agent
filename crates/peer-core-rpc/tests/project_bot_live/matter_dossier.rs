@@ -26,6 +26,9 @@ async fn dossier_model(
                     tokio::spawn(async move {
                         let request = read_http_request(&mut socket).await;
                         let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        if reply_to_memory_curator(&mut socket, &body).await {
+                            return;
+                        }
                         let reply = responder(&body);
                         eprintln!("dossier request {} tool outputs {:?} response {}", live_matter_context(&body).is_some(),
                             body["messages"].as_array().into_iter().flatten().filter(|message| message["role"] == "tool").collect::<Vec<_>>(),
@@ -707,6 +710,17 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     client.shutdown(handle).await;
+    let models = home
+        .path()
+        .join("project-runtime")
+        .join(scope)
+        .join(".read-models");
+    let pointer = models.join("coordination-current.json");
+    let accepted_pointer = fs::read(&pointer).unwrap();
+    let accepted_model: Value = serde_json::from_slice(&accepted_pointer).unwrap();
+    let accepted_db = models.join(accepted_model["file"].as_str().unwrap());
+    let accepted_index = fs::read(&accepted_db).unwrap();
+
     let (mut client, handle) =
         spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
     client
@@ -925,6 +939,36 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
             .contains("Recorded user decision")
     }));
     client.shutdown(handle).await;
+
+    // Recreate the publication gap using the real pre-close index and the
+    // post-close journal head. The published index already covers the answer.
+    assert_ne!(fs::read(&pointer).unwrap(), accepted_pointer);
+    fs::write(accepted_db, accepted_index).unwrap();
+    fs::write(pointer, accepted_pointer).unwrap();
+    let query = peer_protocol::CoordinationLogQuery {
+        workspace_id: scope.to_owned(),
+        session_id: None,
+        follow_up_epoch: None,
+        matter_id: Some(id.to_owned()),
+        before_cursor: None,
+        limit: None,
+    };
+    assert_eq!(
+        peer_project_agent::coordination_log(home.path(), &query)
+            .unwrap_err()
+            .code,
+        "coordination_read_recovering"
+    );
+    let detail = peer_project_agent::matter::MatterService::new(home.path())
+        .get(scope, id, &Default::default())
+        .unwrap();
+    let answered = detail["activityPage"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "decision_answered")
+        .unwrap();
+    assert_eq!(answered["payload"]["backfeedState"], "observed");
     stop.cancel();
 }
 
