@@ -27,7 +27,7 @@ try {
   const { bots } = seedBotShellHome({ home: data, scale: { bots: 2, messages: 2, inboxEvents: 0, memories: 0 } });
   const config = path.join(data, 'settings.json');
   const settings = JSON.parse(await readFile(config, 'utf8'));
-  await writeFile(config, JSON.stringify({ ...settings, locale: 'en-US', appearance: { mode: 'light', palette: 'default' }, projectAgent: { shell: 'bots', shellIntroDismissed: true } }));
+  await writeFile(config, JSON.stringify({ ...settings, locale: 'en-US', appearance: { mode: 'system', palette: 'default' }, projectAgent: { shell: 'bots', shellIntroDismissed: true } }));
   await writeFile(path.join(data, '.native-cli-fixture'), 'isolated');
   await writeFile(path.join(data, '.synthetic-vault-key'), Buffer.alloc(32, 46), { mode: 0o600 });
   const env = { ...process.env, TMPDIR: root, PEER_AGENT_HOME: data, PEER_WORKSPACE_ROOT: data, PEER_CORE_BINARY_PATH: core,
@@ -62,7 +62,9 @@ try {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
   const button = name => page.getByRole('button', { name, exact: true });
-  await button('Vault').click();
+  await page.locator('.bot-app-menu-button').click();
+  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await button('Rules & Permissions').click();
   const owner = page.getByLabel('Profile owner');
   const open = async bot => {
     await owner.selectOption(bot.workspaceId);
@@ -85,8 +87,10 @@ try {
   const panel = page.locator('.ws-browser-fields');
   const metrics = [];
   for (const [mode, name] of [['light', 'paper'], ['dark', 'obsidian']]) {
-    if (await page.locator('html').getAttribute('data-theme') !== mode) await page.locator('.bot-dock-theme').click();
+    await page.emulateMedia({ colorScheme: mode, reducedMotion: 'reduce' });
     await page.waitForFunction(m => document.documentElement.dataset.theme === m, mode);
+    await cdp.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
+    await panel.scrollIntoViewIfNeeded();
     const geometry = await panel.evaluate(el => {
       const measured = node => {
         const s = getComputedStyle(node);
@@ -106,6 +110,8 @@ try {
       return { theme: document.documentElement.dataset.theme, viewport: [innerWidth, innerHeight], panel: measured(el),
         toggle: measured(section.querySelector('button')), headings, expectedDanger, vault: measured(vault),
         vaultHorizontalOverflow: vault.scrollWidth - vault.clientWidth,
+        outerPageScrolls: getComputedStyle(vault.parentElement).overflowY === 'auto',
+        cardPadding: [getComputedStyle(el).paddingTop, getComputedStyle(el).paddingBottom],
         scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
         sections: Array.from(el.children, measured), controls: Array.from(el.querySelectorAll('button,input,select'), measured) };
     });
@@ -113,7 +119,9 @@ try {
     assert.ok(geometry.scrollWidth <= geometry.clientWidth && geometry.vaultHorizontalOverflow === 0, 'Vault overflows horizontally');
     assert.ok(geometry.scrollHeight <= geometry.clientHeight, 'Inline panel clips its contents');
     const card = geometry.panel.rect;
-    assert.ok(card.top - geometry.toggle.rect.bottom >= 8, 'Toggle needs space before the card');
+    assert.equal(card.top - geometry.toggle.rect.bottom, 12, 'Toggle needs 12px before the card');
+    assert.deepEqual(geometry.cardPadding, ['13px', '13px']);
+    assert.equal(geometry.outerPageScrolls, true);
     assert.deepEqual(geometry.headings.map(h => h.text), ['Current session', 'Named profiles', 'Connect a Chrome tab']);
     assert.ok(geometry.headings[0].rect.top - card.top >= 12, 'Current session must sit inside the border');
     assert.equal(new Set(geometry.headings.map(h => h.fontWeight)).size, 1);

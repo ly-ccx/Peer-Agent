@@ -172,9 +172,12 @@ function PageDetail({
   );
 }
 
-const listPages = () => collectPages((cursor) => clientApi.projectAgentWorkspaceRequest('page.list', { cursor }));
-export function WorkspacePages({ zh, onMatter }: { zh: boolean; onMatter: (ref: PageMatterRef) => void }) {
-  const list = useWorkspaceRead('pages', listPages, clientApi.onProjectAgentPageUpdated);
+export function WorkspacePages({ zh, botId, onMatter }: { zh: boolean; botId?: string; onMatter: (ref: PageMatterRef) => void }) {
+  const list = useWorkspaceRead(
+    botId ?? 'all',
+    useCallback(() => collectPages(cursor => clientApi.projectAgentWorkspaceRequest('page.list', { cursor, botId })), [botId]),
+    clientApi.onProjectAgentPageUpdated,
+  );
   const [filter, setFilter] = useState('all');
   const [selected, setSelected] = useState('');
   const [error, setError] = useState('');
@@ -204,7 +207,6 @@ export function WorkspacePages({ zh, onMatter }: { zh: boolean; onMatter: (ref: 
   }
   return (
     <article className="ws-paper">
-      <h2>{zh ? '文档与画布' : 'Pages'}</h2>
       <div className="ws-actions">
         <input
           type="search"

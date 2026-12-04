@@ -15,6 +15,7 @@ export const AVAILABLE_LOCALES = ['zh-CN', 'en-US'] as const satisfies readonly 
 
 export type TranslationKey =
   | PersistentWorkspaceKey
+  | 'workspace.scheduleDetails'
   | GlobalBotTranslationKey
   | WorkPanelTranslationKey
   | RecoveryTranslationKey
@@ -1764,6 +1765,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     ...resourcesZh,
     ...workPanelZh,
     ...persistentWorkspaceZh,
+    'workspace.pages': '产出与文档',
+    'workspace.routines': '自动化',
+    'workspace.scheduleDetails': '计划与守望详情',
+    'workspace.vault': '规则与授权',
+    'workspace.approval.allow_always': '始终允许',
+    'workspace.approval.openRule': '查看授权',
     ...globalBotZh,
     ...formsZh,
     ...recoveryZh,
@@ -3490,6 +3497,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     ...resourcesEn,
     ...workPanelEn,
     ...persistentWorkspaceEn,
+    'workspace.pages': 'Outputs and documents',
+    'workspace.routines': 'Automations',
+    'workspace.scheduleDetails': 'Schedules and watch details',
+    'workspace.vault': 'Rules & Permissions',
+    'workspace.approval.allow_always': 'Always allow',
+    'workspace.approval.openRule': 'View permission',
     ...globalBotEn,
     ...formsEn,
     ...recoveryEn,

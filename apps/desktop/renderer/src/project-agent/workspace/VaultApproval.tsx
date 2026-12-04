@@ -158,8 +158,8 @@ export function ApprovalRuleLink({
           ? '已撤销 · 查看规则'
           : 'Revoked · View rule'
         : zh
-          ? '去 Vault 撤销 →'
-          : 'Review in Vault →'}
+          ? '查看授权'
+          : 'View permission'}
     </button>
   ) : null;
 }

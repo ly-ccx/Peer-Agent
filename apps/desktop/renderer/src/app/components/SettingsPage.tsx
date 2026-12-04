@@ -5,6 +5,7 @@ import type { LocaleCode } from '@peer-agent/protocol';
 import { useState } from 'react';
 import { UnsavedChangesProvider, useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
 import { deferPanel } from './deferPanel';
+import { PeerIcon } from '../../ui/icons';
 const AppearancePanel = deferPanel(() => import('../../appearance/AppearancePanel').then(module => ({ default: module.AppearancePanel })));
 const ArchivedConversationsPanel = deferPanel(() => import('./ArchivedConversationsPanel').then(module => ({ default: module.ArchivedConversationsPanel })));
 const GeneralPanel = deferPanel(() => import('./GeneralPanel').then(module => ({ default: module.GeneralPanel })));
@@ -18,7 +19,9 @@ const UsageStatsPanel = deferPanel(() => import('../../settings/UsageStatsPanel'
 const ModelRoutingPanel = deferPanel(() => import('./settings/ModelRoutingPanel').then(module => ({ default: module.ModelRoutingPanel })));
 const DeveloperPanel = deferPanel(() => import('./settings/DeveloperPanel').then(module => ({ default: module.DeveloperPanel })));
 
-export type SettingsSection = 'general' | 'providers' | 'routing' | 'model' | 'instructions' | 'git' | 'developer' | 'shortcuts' | 'appearance' | 'updates' | 'archived' | 'usage' | 'remote';
+const WorkspaceVault = deferPanel(() => import('../../project-agent/workspace/WorkspaceVault').then(module => ({ default: module.WorkspaceVault })));
+
+export type SettingsSection = 'general' | 'providers' | 'routing' | 'model' | 'instructions' | 'git' | 'developer' | 'shortcuts' | 'appearance' | 'updates' | 'archived' | 'usage' | 'remote' | 'rules';
 // 注：model 仅为 deep-link 兼容别名，导航只展示「服务商」。
 // 注：skills/插件已提升为主侧栏一级页面，不再作为设置分区。
 type SettingsGroup = { readonly label: string; readonly items: ReadonlyArray<{ key: SettingsSection; label: string }>; readonly lowPriority?: boolean };
@@ -38,6 +41,7 @@ const SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'archived',
   'usage',
   'remote',
+  'rules',
 ]);
 
 function resolveSettingsSection(value: string | null | undefined): SettingsSection {
@@ -68,6 +72,7 @@ function SettingsPageContent({
   availableLocales,
   i18n,
   initialSection = 'general',
+  ruleId,
   onBack,
   onLocaleChanged,
   onReplyLanguageChanged,
@@ -80,6 +85,7 @@ function SettingsPageContent({
   readonly i18n: I18nRuntime;
   /** 打开设置页时落到的分区；首启连接服务应传 `providers`。 */
   readonly initialSection?: SettingsSection | null;
+  readonly ruleId?: string;
   readonly onBack: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
@@ -117,6 +123,10 @@ function SettingsPageContent({
     {
       label: isZh ? '连接' : 'Connectivity',
       items: [{ key: 'remote', label: isZh ? '远程访问' : 'Remote access' }],
+    },
+    {
+      label: isZh ? '安全' : 'Security',
+      items: [{ key: 'rules', label: i18n.t('workspace.vault') }],
     },
     { label: isZh ? '应用' : 'Application', items: [{ key: 'updates', label: isZh ? '更新与关于' : 'Updates & about' }] },
     {
@@ -169,8 +179,10 @@ function SettingsPageContent({
                     type="button"
                     className={`settings-nav-item ${section === item.key ? 'active' : ''}`}
                     aria-current={section === item.key ? 'page' : undefined}
+                    autoFocus={initialSection === 'rules' && item.key === 'rules'}
                     onClick={() => { if (section !== item.key) navigate(() => setSection(item.key)); }}
                   >
+                    {item.key === 'rules' && <PeerIcon name="shieldAlert" size={15} className="settings-nav-icon" />}
                     {item.label}
                   </button>
                 ))}
@@ -220,6 +232,8 @@ function SettingsPageContent({
           <ModelRoutingPanel i18n={i18n} />
         ) : section === 'usage' ? (
           <UsageStatsPanel i18n={i18n} />
+        ) : section === 'rules' ? (
+          <WorkspaceVault i18n={i18n} ruleId={ruleId} />
         ) : section === 'remote' ? (
           <RemoteAccessPanel i18n={i18n} />
         ) : (

@@ -11,7 +11,7 @@ import {
   type BotProfile,
   type BotProfileCommunicationStyle,
 } from '@peer-agent/protocol';
-import { memo, useEffect, useId, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { clientApi } from '../../clientApi';
 import { Dropdown } from '../../app/components/Dropdown';
 import { Switch } from '../../ui/boolean-controls/Switch';
@@ -45,6 +45,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   i18n,
   onProfile,
   onDeleted,
+  children,
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
@@ -52,6 +53,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   readonly i18n: I18nRuntime;
   readonly onProfile: (profile: BotProfile) => void;
   readonly onDeleted: () => void;
+  readonly children?: ReactNode;
 }) {
   const global = isGlobalBotProfile(profile);
   const nameId = useId();
@@ -200,6 +202,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
         </div>
       </MotionDetails>
       <FormFeedback i18n={i18n} saving={action.busy} saveError={action.error} committed={action.committed} onRetry={action.retry} />
+      {children}
       {!global ? <div className="bot-settings-danger">
         <button type="button" className="ui-button" disabled={busy} onClick={() => { void remove(); }}>
           {confirmDelete

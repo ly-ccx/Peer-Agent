@@ -293,7 +293,8 @@ function MainApp() {
     setActivePage('automations');
   }, []);
   useEffect(() => clientApi.onAutomationOpenRun(openAutomationRun), [openAutomationRun]);
-  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('general');
+  const [settingsRoute, setSettingsRoute] = useState<{ section: SettingsSection; ruleId?: string }>({ section: 'general' });
+  const settingsTrigger = useRef<HTMLElement | null>(null);
   const [conversationView, setConversationView] = useState<ConversationView>('active');
   // 窗口是否处于原生全屏。全屏时交通灯被系统隐藏,据此收掉顶部为其预留的留白。
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -570,9 +571,12 @@ function MainApp() {
     }
   }, []);
 
-  const openSettings = useCallback((section: SettingsSection = 'general') => {
+  const openSettings = useCallback((section: SettingsSection = 'general', ruleId?: string) => {
     requestSettingsNavigation(() => {
-      setCollectionDrawer(null); setSettingsInitialSection(section); setActivePage('settings');
+      setCollectionDrawer(null);
+      settingsTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setSettingsRoute({ section, ruleId });
+      setActivePage('settings');
     });
   }, []);
   // setupModelAutoOpened used to auto-open Settings once. First-run now stays
@@ -1018,14 +1022,11 @@ function MainApp() {
                   workspacePath={activeWorkspace ?? ''}
                   automationRunTarget={automationRunTarget}
                   onOpenSettings={() => openSettings('general')}
+                  onOpenRules={ruleId => openSettings('rules', ruleId)}
                   onOpenProviders={() => openSettings('providers')}
                   hasModel={providers.some(provider => provider.enabled !== false && provider.apiKeyConfigured
                     && !['draft', 'needs_attention', 'unavailable', 'disabled'].includes(provider.connectionState ?? ''))}
                   onModelConnected={refreshProviders}
-                  onOpenAutomations={() => {
-                    setCollectionDrawer(null);
-                    setActivePage('automations');
-                  }}
                   onOpenCapabilities={() => {
                     setCollectionDrawer(null);
                     setActivePage('tools');
@@ -1288,16 +1289,25 @@ function MainApp() {
           {activePage === 'settings' ? (
             <section className="app-page-layer app-settings-page is-active">
               <SettingsPage
-                key={`settings-${settingsInitialSection}`}
+                key={JSON.stringify(settingsRoute)}
                 availableLocales={availableLocales}
                 i18n={i18n}
-                initialSection={settingsInitialSection}
+                initialSection={settingsRoute.section}
+                ruleId={settingsRoute.ruleId}
                 onBack={() => {
                   setCollectionDrawer(null);
                   setActivePage('chat');
                   void refreshProviders();
                   void refreshSettings();
                   void refreshNewTaskShortcut();
+                  requestAnimationFrame(() => {
+                    const trigger = settingsTrigger.current;
+                    settingsTrigger.current = null;
+                    if (document.activeElement !== document.body) return;
+                    const destination = trigger?.isConnected && trigger.getClientRects().length
+                      ? trigger : document.querySelector<HTMLElement>('.bot-app-menu-button');
+                    destination?.focus({ preventScroll: true });
+                  });
                 }}
                 onLocaleChanged={refreshBootstrap}
                 onReplyLanguageChanged={setReplyLanguage}

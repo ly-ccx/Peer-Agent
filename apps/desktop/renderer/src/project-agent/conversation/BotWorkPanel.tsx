@@ -37,11 +37,12 @@ interface BoardActions {
 }
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
-export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = false, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
-  onOpenAutomations, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
+export function BotWorkPanel({ workspaceId, global = false, suppressed = false, viewing = true, workIndex, rows, messages, recovering, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
+  onOpenDocuments, onOpenAutomations, onRefreshWork, obligationGrants, children, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly suppressed?: boolean;
-  readonly gitEnabled?: boolean;
+  readonly viewing?: boolean;
+  readonly global?: boolean;
   readonly workIndex: BotWorkIndex;
   readonly rows: readonly ConversationDisplayRow[];
   readonly messages: readonly BotChatMessage[];
@@ -52,7 +53,8 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   readonly selectedSessionId?: string | null;
   readonly conversationRequestId?: number;
   readonly onOpenMatter: (matter: Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { focusDecision?: boolean }) => void;
-  readonly onOpenAutomations: () => void;
+  readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
+  readonly onOpenAutomations: (trigger: HTMLButtonElement) => void;
   readonly onRefreshWork: () => Promise<void>;
   readonly obligationGrants: readonly ObligationGrantView[];
   readonly children: ReactNode;
@@ -156,7 +158,7 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
       () => setPaintedMode(null), { preserveFinalFrame: true, preserveAnimationOnCancel: true });
     return motion.cancel;
   }, [wide, open, paintedMode]);
-  useInteractionLayer(open && !wide, { roots: [panel, scrim], trigger, restoreFocus: false, onClose: close });
+  useInteractionLayer(viewing && open && !wide, { roots: [panel, scrim], trigger, restoreFocus: false, onClose: close });
   const resources = useResourceWorkspace();
   const workspacePath = resources?.owner?.workspaceId === workspaceId && resources.ready ? resources.owner.path : null;
   const data = useBotWorkPanelData(workspaceId, workspacePath, open);
@@ -165,7 +167,7 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   const references = activity?.resourceReferences;
   const workRevision = JSON.stringify([recovering, Boolean(activity), [...workIndex.byId.values()]
     .map(session => [session.sessionId, session.status]).sort(([a], [b]) => a!.localeCompare(b!))]);
-  const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open && gitEnabled, workRevision, switchSlot);
+  const git = useBotWorkPanelGitStatus(workspaceId, workspacePath, open && !global, workRevision, switchSlot);
   const materials = useMemo(() => workPanelMaterialSections(workPanelMaterials(workspaceId, workIndex, data.items, messages,
     { resourceReferences: references })), [workspaceId, workIndex, data.items, messages, references]);
   const interactiveRefs = useMemo(() => workPanelInteractiveRefs(messages), [messages]);
@@ -278,6 +280,10 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
         {!waiting && !matters.error && workIndex.available && !Object.values(groups).some(group => group.length)
           ? <p className="bot-work-panel-note bot-work-panel-empty">{i18n.t('projectAgent.workPanel.empty')}</p> : null}
         <div className="bot-work-panel-foundation">
+          {onOpenDocuments && <button type="button" className="bot-work-panel-link"
+            onClick={event => onOpenDocuments(event.currentTarget)}>
+            <PeerIcon name="fileText" size={14} />{i18n.t('workspace.pages')}
+          </button>}
           <MotionDetails onToggle={event => setOutputsOpen(event.currentTarget.open)}><summary><PeerIcon name="chevronDown" size={12} />
             {i18n.t('projectAgent.workPanel.outputs')}{materials.outputs.length + interactiveRefs.length > 0
               ? <span className="bot-work-panel-group-count">{materials.outputs.length + interactiveRefs.length}</span> : null}</summary>
@@ -303,8 +309,12 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
             <BotWorkMaterials materials={materials.references} i18n={i18n} onOpenTask={value => leave(() => actions.onOpenTask(value))} />
             {!materials.references.length ? <p className="bot-work-panel-note">{i18n.t('projectAgent.workPanel.emptyReferences')}</p> : null}
           </MotionDetails>
-          <WorkPanelAutomations key={workspaceId} workspacePath={workspacePath} active={open} i18n={i18n} watches={objectives.items}
-            onWatch={id => leave(() => actions.onOpenObjective(id))} onOpen={() => leave(onOpenAutomations)} />
+          <button type="button" className="bot-work-panel-link" onClick={event => onOpenAutomations(event.currentTarget)}>
+            <PeerIcon name="clock" size={14} />{i18n.t('projectAgent.workPanel.automationsAndWatches')}
+          </button>
+          <WorkPanelAutomations key={workspaceId} workspacePath={workspacePath} global={global}
+            active={open} i18n={i18n} watches={objectives.items}
+            onWatch={id => leave(() => actions.onOpenObjective(id))} onOpen={onOpenAutomations} />
         </div>
       </div>
     </aside>;
@@ -328,16 +338,15 @@ export function BotWorkPanel({ workspaceId, gitEnabled = true, suppressed = fals
   </div>;
 }
 
-function WorkPanelAutomations({ workspacePath, active, i18n, watches, onWatch, onOpen }: {
-  workspacePath: string | null; active: boolean; i18n: I18nRuntime; onOpen: () => void;
+function WorkPanelAutomations({ workspacePath, global, active, i18n, watches, onWatch, onOpen }: {
+  workspacePath: string | null; global: boolean; active: boolean; i18n: I18nRuntime; onOpen: (trigger: HTMLButtonElement) => void;
   watches: readonly ProjectObjectiveView[]; onWatch: (id: string) => void;
 }) {
   const [expanded, setExpanded] = useState<boolean>();
-  const enabled = active && !!workspacePath;
-  const resource = useResourceRead(workspacePath, async () => {
-    if (!workspacePath) return [];
-    const items = await clientApi.automationsList({ workspacePath });
-    return items.filter(item => item.definition.workspacePath === workspacePath && item.definition.status !== 'archived');
+  const enabled = active && (global || !!workspacePath);
+  const resource = useResourceRead(global ? 'all-projects' : workspacePath, async () => {
+    const items = await clientApi.automationsList(global ? undefined : { workspacePath: workspacePath ?? undefined });
+    return items.filter(item => (global || item.definition.workspacePath === workspacePath) && item.definition.status !== 'archived');
   }, enabled);
   const { reload, snapshot } = resource;
   useEffect(() => {
@@ -352,18 +361,16 @@ function WorkPanelAutomations({ workspacePath, active, i18n, watches, onWatch, o
   return <MotionDetails className="bot-work-panel-automations"
     open={expanded ?? Boolean(resource.value?.length || activeWatches.length)}
     onToggle={event => { if (event.target === event.currentTarget) setExpanded(event.currentTarget.open); }}>
-    <summary><PeerIcon name="chevronDown" size={12} />{i18n.t('projectAgent.workPanel.automationsAndWatches')}</summary>
+    <summary><PeerIcon name="chevronDown" size={12} />{i18n.t('workspace.scheduleDetails')}</summary>
     {resource.error ? <ReadFailure message={i18n.t('resources.readFailed')} retry={() => void reload()} i18n={i18n} />
-      : workspacePath && !resource.loaded ? <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>
+      : (global || workspacePath) && !resource.loaded ? <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>
       : resource.value?.length ? <ul className="bot-work-panel-tree">{resource.value.map(({ definition }) =>
-        <li key={definition.automationId}><button type="button" className="bot-work-panel-link" onClick={onOpen} title={definition.name}>
+        <li key={definition.automationId}><button type="button" className="bot-work-panel-link" onClick={event => onOpen(event.currentTarget)} title={definition.name}>
           <PeerIcon name="clock" size={14} /><span className="bot-work-panel-row-title">{definition.name}</span></button></li>)}</ul>
-      : <p className="bot-work-panel-note">{i18n.t(workspacePath ? 'projectAgent.workPanel.automationEmpty' : 'projectAgent.workPanel.automationScope')}</p>}
+      : <p className="bot-work-panel-note">{i18n.t(global || workspacePath ? 'projectAgent.workPanel.automationEmpty' : 'projectAgent.workPanel.automationScope')}</p>}
     {activeWatches.map(watch => <button key={watch.objectiveId} type="button" className="bot-work-panel-link"
       onClick={() => onWatch(watch.objectiveId)}><PeerIcon name="clock" size={14} />{watch.title}</button>)}
     <p className="bot-work-panel-note">{i18n.t('projectAgent.workPanel.watchHint')}</p>
-    {!resource.value?.length ? <button type="button" className="bot-work-panel-link" onClick={onOpen}>
-      <PeerIcon name="clock" size={14} />{i18n.t('projectAgent.workPanel.openAutomations')}</button> : null}
   </MotionDetails>;
 }
 

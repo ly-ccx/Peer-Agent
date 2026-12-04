@@ -1,0 +1,57 @@
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import type { PageMatterRef } from '@peer-agent/protocol';
+import { isImeKey } from '../../chat/state/compositionGuard';
+import { PeerIcon } from '../../ui/icons';
+import { WorkspacePages } from './WorkspacePages';
+import { WorkspaceRoutines } from './WorkspaceRoutines';
+
+export type WorkDirectory = 'pages' | 'routines';
+
+export function WorkspaceWorkDirectory({
+  view, workspaceId, i18n, onBack, onMatter, targetName, renderSchedules, sidebarControl,
+}: {
+  view: WorkDirectory;
+  sidebarControl: ReactNode;
+  workspaceId?: string;
+  i18n: I18nRuntime;
+  onBack: () => void;
+  onMatter: (ref: PageMatterRef) => void;
+  targetName: (id: string) => string;
+  renderSchedules: (botId?: string) => ReactNode;
+}) {
+  const zh = i18n.locale.startsWith('zh');
+  const title = i18n.t(`workspace.${view}`);
+  const [all, setAll] = useState(!workspaceId);
+  const botId = all ? undefined : workspaceId;
+  const [managing, setManaging] = useState(false);
+  const goBack = () => { if (managing) setManaging(false); else onBack(); };
+  const back = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => back.current?.focus({ preventScroll: true }), [managing]);
+  return (
+    <section className="ws-work-directory motion-enter-fade" aria-label={title} onKeyDown={event => {
+      if (event.key !== 'Escape' || isImeKey(event.nativeEvent) || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      goBack();
+    }}>
+      <header className="bot-main-head">
+        {sidebarControl}
+        <button type="button" ref={back} className="bot-back" onClick={goBack}>
+          <PeerIcon name="arrowLeft" size={15} />{managing ? i18n.t('workspace.routines') : zh ? '返回工作现场' : 'Back to work panel'}
+        </button>
+        <h2>{title}</h2>
+        {!managing && <div className="ws-actions" role="group" aria-label={zh ? '项目范围' : 'Project scope'}>
+          {workspaceId && <button type="button" aria-pressed={!all} onClick={() => setAll(false)}>
+            {zh ? '当前项目' : 'Current project'}
+          </button>}
+          <button type="button" aria-pressed={all} onClick={() => setAll(true)}>
+            {zh ? '全部项目' : 'All projects'}
+          </button>
+        </div>}
+      </header>
+      {managing ? <div className="bot-main-page">{renderSchedules(botId)}</div> : view === 'pages' ? <WorkspacePages key={botId ?? 'all'} zh={zh} botId={botId} onMatter={onMatter} />
+        : <WorkspaceRoutines key={botId ?? 'all'} zh={zh} botId={botId} targetName={targetName} onManageSchedules={() => setManaging(true)} />}
+    </section>
+  );
+}

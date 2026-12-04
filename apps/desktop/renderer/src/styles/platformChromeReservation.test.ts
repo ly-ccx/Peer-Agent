@@ -150,7 +150,9 @@ test('a single visible Bot sidebar control handles manual and automatic collapse
   const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
   assert.match(botShell, /const sidebarExpandButton = nav\.sidebarCollapsed \|\| resources\?\.navigationCollapsed/);
   assert.match(botShell, /if \(resources\?\.navigationCollapsed\) resources\.close\(\);\s*setNav\(\(current\) => toggleSidebarCollapsed\(current, false\)\);/);
-  assert.equal((botShell.match(/\{sidebarExpandButton\}/g) ?? []).length, 2, 'conversation and non-conversation headers both expose the entry');
+  assert.match(botShell, /\{\(pageOverride \|\| !opened \|\| group\) && sidebarExpandButton/, 'the non-conversation header exposes the entry');
+  assert.match(botShell, /\{!visibleUtility && sidebarExpandButton\}/, 'the conversation entry is removed while its directory covers it');
+  assert.match(botShell, /sidebarControl=\{sidebarExpandButton\}/, 'the work directory header exposes the same entry');
   assert.match(layout, /getPropertyValue\('--peer-bot-list-width'\)/, 'measurement uses the preferred width even during manual collapse');
 });
 
