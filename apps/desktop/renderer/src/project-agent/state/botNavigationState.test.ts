@@ -182,7 +182,7 @@ test('the current task summary preserves separate verification and awaiting-repo
   const summary = summarizeActiveSessions(sessions, i18n);
   assert.equal(summary.total, 6);
   assert.equal(summary.leadTone, 'warn');
-  assert.deepEqual(summary.segments, ['待你决定 1', '核验未通过 1', '核验中 2', '待汇报 1']);
+  assert.deepEqual(summary.segments, ['待你决定 1', '核验未通过 1', '正在核对 2 项结果', '待汇报 1']);
   assert.equal(summarizeActiveSessions([sessions[3]], i18n).leadSpinning, false);
   assert.equal(summarizeActiveSessions([sessions[0]], i18n).leadSpinning, true);
   assert.deepEqual(summarizeActiveSessions([sessions[0], sessions[3]], createI18n('en-US')).segments,

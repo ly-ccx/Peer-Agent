@@ -197,7 +197,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
             <TaskVerification detail={session.verification} i18n={i18n} />
           ) : (
             <p className="bot-inspector-empty">
-              {isZh ? '当前尚未生成独立核验裁决。' : 'No independent verification verdict yet.'}
+              {isZh ? '还没有独立检查的结论。' : 'No independent verification verdict yet.'}
             </p>
           )
         ) : (

@@ -25,7 +25,7 @@ export function DocumentHistoryTools({ reference, path, confirmed, isZh, hidden 
       event.currentTarget.querySelector('summary')?.focus();
     }}>
     <summary title={isZh ? '查看 Git 历史版本' : 'Read a historical Git version'}>
-      <PeerIcon name="history" size={13} strokeWidth={1.5} />{isZh ? '历史' : 'History'}
+      <PeerIcon name="history" size={13} />{isZh ? '历史' : 'History'}
     </summary>
     <div className="resource-document-history-panel">
       {revision ? <>

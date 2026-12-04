@@ -261,9 +261,7 @@ export function GlobalWorkbenchPage({
                         onClick={() => onOpenPinnedConversation?.(conv.id, conv.workspacePath)}
                       >
                         <span className="gwb-pin-mark" aria-hidden="true">
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z" />
-                          </svg>
+                          <PeerIcon name="pin" size={12} />
                         </span>
                         <span className="gwb-run-copy">
                           <span className="gwb-run-title">{conv.title || '未命名会话'}</span>
@@ -492,19 +490,7 @@ function InboxRow({
 
 function ActionArrowIcon() {
   return (
-    <svg
-      className="gwb-btn-arrow"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M5 12h14M13 6l6 6-6 6" />
-    </svg>
+    <PeerIcon name="arrowRight" className="gwb-btn-arrow" />
   );
 }
 

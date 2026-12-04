@@ -1,3 +1,4 @@
+import { useDesktopI18n } from '../I18nContext';
 import { useState } from 'react';
 import type { LocalMcpServerUpsertRequest } from '@peer-agent/protocol';
 import { Overlay } from './Overlay';
@@ -33,6 +34,7 @@ export function McpConnectionEditor({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const i18n = useDesktopI18n();
   const [title, setTitle] = useState(name),
     [address, setAddress] = useState(endpoint);
   const [command, setCommand] = useState('');
@@ -60,30 +62,30 @@ export function McpConnectionEditor({
     }
   }
   return (
-    <Overlay ariaLabel="编辑连接" panelClassName="mcp-modal-card" onClose={onClose} onRequestClose={guard}>
+    <Overlay ariaLabel={i18n.t('mcp.edit')} panelClassName="mcp-modal-card" onClose={onClose} onRequestClose={guard}>
       {({ requestClose }) => (
         <>
           <header className="mcp-modal-header">
-            <h3>编辑连接</h3>
+            <h3>{i18n.t('mcp.edit')}</h3>
           </header>
           <fieldset className="ui-form-fields mcp-modal-body" disabled={busy}>
             <label>
-              名称
+              {i18n.t('mcp.name')}
               <input className="ui-input" value={title} onChange={(e) => setTitle(e.target.value)} />
             </label>
             {transport === 'stdio' ? (
               <label>
-                替换启动命令
+                {i18n.t('mcp.replaceCommand')}
                 <input
                   className="ui-input"
                   value={command}
-                  placeholder="留空保留原命令与参数"
+                  placeholder={i18n.t('mcp.keepCommand')}
                   onChange={(e) => setCommand(e.target.value)}
                 />
               </label>
             ) : (
               <label>
-                服务地址
+                {i18n.t('mcp.address')}
                 <input
                   className="ui-input"
                   value={address}
@@ -92,19 +94,19 @@ export function McpConnectionEditor({
                 />
               </label>
             )}
-            <p>已保存的凭证由本机保管。修改地址时请填写完整的新地址。</p>
+            <p>{i18n.t('mcp.editHint')}</p>
             {error && <p role="alert">{error}</p>}
           </fieldset>
           <footer className="mcp-modal-footer">
             <button className="ui-button" disabled={busy} onClick={requestClose}>
-              取消
+              {i18n.t('mcp.cancel')}
             </button>
             <button
               className="ui-button is-primary"
               disabled={busy || !title.trim() || (address !== endpoint && !address.trim())}
               onClick={() => void save()}
             >
-              保存连接
+              {i18n.t('mcp.save')}
             </button>
           </footer>
         </>

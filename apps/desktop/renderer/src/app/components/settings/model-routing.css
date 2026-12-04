@@ -298,8 +298,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border-radius: var(--ui-radius-detail);
   color: var(--graphite-soft);

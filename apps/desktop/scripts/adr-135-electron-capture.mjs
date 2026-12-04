@@ -157,7 +157,7 @@ try {
   await bot.click();
   const feed = page.locator('.bot-inline-worker-row');
   await feed.last().waitFor();
-  assert.deepEqual(await feed.locator('.bot-inline-worker-status').allTextContents(), ['执行中', '待你确认', '核验未通过']);
+  assert.deepEqual(await feed.locator('.bot-inline-worker-status').allTextContents(), ['执行中', '待你确认', '结果未通过检查']);
   assert.equal(await feed.locator('[data-executor-kind="peer"]').count(), 3);
   const alignment = await feed.first().evaluate(row => {
     const body = row.closest('.bot-continuous-reply').querySelector('.bot-reply-text');
@@ -167,7 +167,7 @@ try {
   });
   assert.deepEqual(alignment, [0, '0px', 'rgba(0, 0, 0, 0)']);
   await electron.evaluate(() => { globalThis.setADR135Status('verifying'); });
-  await feed.first().getByText('核验中', { exact: true }).waitFor();
+  await feed.first().getByText('正在核对结果', { exact: true }).waitFor();
   await electron.evaluate(() => { globalThis.setADR135Status('running'); });
   await feed.first().getByText('执行中').waitFor();
   await feed.first().hover();

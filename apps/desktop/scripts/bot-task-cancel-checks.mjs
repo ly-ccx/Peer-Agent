@@ -142,7 +142,7 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await agreement.getByRole('textbox', { name: '原因', exact: true }).fill('验证用户主动取消');
   await agreement.getByRole('button', { name: /确认\s*取消/ }).click();
   await agreement.locator('.matter-badge[data-status="cancelled"]').waitFor();
-  await page.locator('.ws-matter').getByRole('button', { name: '关闭手册', exact: true }).click();
+  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
   await openWorkPanel(page);
   await until(() => matterRow.evaluate(node => node.closest('[data-group]').dataset.group), group => group === 'closed');
   assert.equal(await firstRow.count(), 1);

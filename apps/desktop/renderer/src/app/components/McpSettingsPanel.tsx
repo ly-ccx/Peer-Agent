@@ -1,10 +1,11 @@
+import type { I18nRuntime } from '@peer-agent/i18n';
+import { useDesktopI18n } from '../I18nContext';
 import { McpConnectionEditor, publicEndpoint } from './McpConnectionEditor';
 import { readMcpCommandConfig } from './mcpCommandConfig';
 import { OverflowMenu } from './OverflowMenu';
 import { resolveBotMcpEnabled } from '@peer-agent/protocol';
 import './settings-controls.css';
 import './mcp-settings.css';
-import { createI18n } from '@peer-agent/i18n';
 import { useProviderFormGuard } from '../hooks/useProviderFormGuard';
 import { useResourceRead } from '../../ui/resources/useResourceState';
 import { ResourceFeedback } from '../../ui/resources/ResourceFeedback';
@@ -111,12 +112,12 @@ function transportLabel(transport?: McpTransportKind): string {
   return 'streamable HTTP';
 }
 
-function authLabel(auth?: McpServerView['auth']): string {
-  if (!auth?.mode || auth.mode === 'none') return '无认证';
+function authLabel(i18n: I18nRuntime, auth?: McpServerView['auth']): string {
+  if (!auth?.mode || auth.mode === 'none') return i18n.t('mcp.noAuth');
   if (auth.mode === 'http_bearer') return 'HTTP Bearer';
   if (auth.mode === 'http_header') return `HTTP Header${auth.headerName ? ` · ${auth.headerName}` : ''}`;
   if (auth.mode === 'stdio_env') return `stdio env${auth.envName ? ` · ${auth.envName}` : ''}`;
-  if (auth.mode === 'oauth2') return `OAuth 2.0${auth.oauth?.tokenStatus === 'available' ? ' · 已登录' : ' · 需要登录'}`;
+  if (auth.mode === 'oauth2') return `OAuth 2.0${auth.oauth?.tokenStatus === 'available' ? ' · '+i18n.t('mcp.signedInShort') : ' · '+i18n.t('mcp.needsSignIn')}`;
   return auth.mode;
 }
 
@@ -140,16 +141,16 @@ function isAuthRequiredMessage(message?: string | null): boolean {
   );
 }
 
-function endpointForServer(server?: McpServerView): string {
-  if (!server) return '未选择连接';
-  return server.transport === 'stdio' ? '本机命令行' : publicEndpoint(server.urlPreview || server.serverUrl) || '服务地址未提供';
+function endpointForServer(i18n: I18nRuntime, server?: McpServerView): string {
+  if (!server) return i18n.t('mcp.noneSelected');
+  return server.transport === 'stdio' ? i18n.t('mcp.command') : publicEndpoint(server.urlPreview || server.serverUrl) || i18n.t('mcp.noAddress');
 }
 
-function formatDateTime(value?: string | null): string {
+function formatDateTime(locale: string, value?: string | null): string {
   if (!value) return '—';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString('zh-CN', {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+  return date.toLocaleString(locale, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
 }
 
 type McpSettingsPanelProps = {
@@ -167,7 +168,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
     return { servers: servers as readonly McpServerView[], credentials: credentials as readonly McpCredentialView[] };
   });
   const servers = reader.value?.servers ?? [], credentials = reader.value?.credentials ?? [];
-  const i18n = useMemo(() => createI18n('zh-CN'), []);
+  const i18n = useDesktopI18n();
   const [displayName, setDisplayName] = useState('');
   const [transport, setTransport] = useState<McpTransportKind>('streamable_http');
   const [url, setUrl] = useState('');
@@ -214,25 +215,25 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
   const handleDeleteCredential = useCallback(async (credentialRef: string, label?: string) => {
     if (!credentialRef) return;
     const ok = await confirm({
-      title: '删除凭证',
-      message: `确认删除凭证「${label || credentialRef}」？此操作不可撤销。`,
-      confirmText: '删除',
+      title: i18n.t('mcp.removeCredential'),
+      message: i18n.t('mcp.confirmDelete', { label: label || credentialRef }),
+      confirmText: i18n.t('mcp.delete'),
       tone: 'danger',
     });
     if (!ok) return;
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus('正在删除凭证…');
+    setStatus(i18n.t('mcp.deleting'));
     try {
       await clientApi.mcpDeleteCredential({ credentialRef });
       await load();
-      setStatus('凭证已删除。');
+      setStatus(i18n.t('mcp.deleted'));
     } catch (error) {
-      setStatus(`删除凭证失败：${error instanceof Error ? error.message : String(error)}`);
+      setStatus(i18n.t('mcp.deleteFailed', { error: error instanceof Error ? error.message : String(error) }));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [confirm, load]);
+  }, [i18n, confirm, load]);
 
   useEffect(() => {
     if (transport === 'stdio' && (authMode === 'http_bearer' || authMode === 'http_header' || authMode === 'oauth2')) setAuthMode('none');
@@ -240,7 +241,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
   }, [authMode, transport]);
 
   const authModeOptions = useMemo<DropdownOption[]>(() => {
-    const options: DropdownOption[] = [{ value: 'none', label: '无认证' }];
+    const options: DropdownOption[] = [{ value: 'none', label: i18n.t('mcp.noAuth') }];
     if (transport !== 'stdio') {
       options.push({ value: 'http_bearer', label: 'HTTP Bearer token' });
       options.push({ value: 'http_header', label: 'HTTP custom header' });
@@ -249,7 +250,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
       options.push({ value: 'stdio_env', label: 'stdio env secret' });
     }
     return options;
-  }, [transport]);
+  }, [i18n, transport]);
 
   const selected = useMemo(
     () => (selectedId == null ? null : servers.find((server) => String(serverIdOf(server)) === String(selectedId)) ?? null),
@@ -323,7 +324,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
   const handleSave = useCallback(async () => {
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus('保存 MCP 连接中…');
+    setStatus(i18n.t('mcp.saving'));
     try {
       const args = argRows.map((item) => item.trim()).filter(Boolean);
       const env = envRows.reduce<Record<string, string>>((acc, row) => {
@@ -361,7 +362,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
             oauth: credential.oauth,
           };
         } else {
-          if (!credentialSecret.trim()) throw new Error('请填写 MCP 凭证。');
+          if (!credentialSecret.trim()) throw new Error(i18n.t('mcp.credentialRequired'));
           const credential = await clientApi.mcpPutCredential({
             label: credentialLabel.trim() || displayName.trim() || undefined,
             kind: authMode,
@@ -413,27 +414,27 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
         });
         setLastProbe(probe);
         if (probe.state !== 'connected') {
-          setStatus(probe.state === 'needs_auth' ? '服务要求身份验证，请展开高级连接选择认证方式。' : '未能连接服务，请修改地址或展开高级连接。');
+          setStatus(probe.state === 'needs_auth' ? i18n.t('mcp.authRequired') : i18n.t('mcp.unreachable'));
           if (probe.state === 'needs_auth') { setAuthMode('oauth2'); setShowAdvancedSettings(true); }
           await load(); return;
         }
         saved = probe.view ?? await clientApi.mcpUpsertServer(item) as McpServerView;
-        setStatus(`已连接，发现 ${probe.toolsCount} 个工具。`);
+        setStatus(i18n.t('mcp.foundTools', { count: probe.toolsCount }));
       } else {
         saved = await clientApi.mcpUpsertServer(item) as McpServerView;
         setLastProbe(null);
-        setStatus('MCP 连接已保存。同步工具后，机器人即可按权限请求使用。');
+        setStatus(i18n.t('mcp.saved'));
       }
       resetForm();
       setShowAddForm(false);
       await load();
       setSelectedId(serverIdOf(saved as McpServerView));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '保存 MCP 连接失败');
+      setStatus(error instanceof Error ? error.message : i18n.t('mcp.saveFailed'));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [credentials, lastProbe, argRows, authEnvName, authHeaderName, authMode, command, credentialLabel, credentialSecret, cwd, displayName, envRows, load, oauthAuthorizationServerUrl, oauthClientId, oauthClientSecret, oauthRedirectUrl, oauthScopes, resetForm, showAdvancedSettings, transport, url]);
+  }, [i18n, credentials, lastProbe, argRows, authEnvName, authHeaderName, authMode, command, credentialLabel, credentialSecret, cwd, displayName, envRows, load, oauthAuthorizationServerUrl, oauthClientId, oauthClientSecret, oauthRedirectUrl, oauthScopes, resetForm, showAdvancedSettings, transport, url]);
 
   const closeForm = () => { resetForm(); setShowAddForm(false); };
   const requestFormClose = useProviderFormGuard({ displayName, transport, url, command, argRows, envRows, cwd,
@@ -443,29 +444,29 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
   const runServerAction = useCallback(async (message: string, action: () => Promise<unknown>) => {
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus(`${message}中…`);
+    setStatus(i18n.t('mcp.actionPending', { action: message }));
     try {
       await action();
       await load();
-      setStatus(`${message}完成。`);
+      setStatus(i18n.t('mcp.actionDone', { action: message }));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : `${message}失败`);
+      setStatus(error instanceof Error ? error.message : i18n.t('mcp.actionFailed', { action: message }));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [load]);
+  }, [i18n, load]);
 
   const handleFinishOAuth = useCallback(async (server: McpServerView) => {
     const code = oauthAuthorizationCode.trim();
     if (!code) {
-      setStatus('请先粘贴 OAuth authorization code。');
+      setStatus(i18n.t('mcp.codeRequired'));
       return;
     }
-    await runServerAction('完成 OAuth 授权', async () => {
+    await runServerAction(i18n.t('mcp.finishAuth'), async () => {
       await clientApi.mcpFinishOAuth({ serverId: serverIdOf(server), authorizationCode: code });
       setOauthAuthorizationCode('');
     });
-  }, [oauthAuthorizationCode, runServerAction]);
+  }, [i18n, oauthAuthorizationCode, runServerAction]);
 
   // 已保存但探测到需认证的服务器：一键将其认证方式提升为 OAuth 2.0。
   // 授权服务器地址留空交后端自动发现；提升后展示“登录授权”按钮，
@@ -473,7 +474,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
   const handlePromoteToOAuth = useCallback(async (server: McpServerView) => {
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus('正在切换为 OAuth 2.0…');
+    setStatus(i18n.t('mcp.switchingAuth'));
     try {
       // 复用 server 已绑定的 credentialRef，避免每次点击都新建一条孤儿 oauth 凭证。
       const existingRef = server.auth?.credentialRef;
@@ -489,43 +490,43 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
         auth: { mode: 'oauth2', credentialRef: credential.credentialRef, oauth: credential.oauth },
       });
       await load();
-      setStatus('已切换为 OAuth 2.0，请点击“登录授权”完成登录。');
+      setStatus(i18n.t('mcp.switchedAuth'));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '切换为 OAuth 2.0 失败');
+      setStatus(error instanceof Error ? error.message : i18n.t('mcp.switchFailed'));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [load]);
+  }, [i18n, load]);
 
   const handleStartOAuth = useCallback(async (server: McpServerView) => {
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus('正在打开浏览器进行 OAuth 授权，请在浏览器中完成登录…');
+    setStatus(i18n.t('mcp.openingBrowser'));
     try {
       await clientApi.mcpStartOAuth({ serverId: serverIdOf(server) });
       setOauthAuthorizationCode('');
       await load();
-      setStatus('OAuth 授权完成，已刷新连接状态。');
+      setStatus(i18n.t('mcp.authorized'));
     } catch (error) {
       // 把后端归一化错误码翻译成用户可读提示，避免再退化成“无认证”。
       const raw = error instanceof Error ? error.message : String(error);
       const message = raw.includes('MCP_OAUTH_NOT_CONFIGURED')
-        ? '该服务未配置 OAuth 凭据，请先在高级设置中填写授权服务器 / Client 信息。'
+        ? i18n.t('mcp.missingOAuth')
         : raw.includes('MCP_OAUTH_UNSUPPORTED_TRANSPORT')
-          ? '当前仅支持 HTTP / Streamable HTTP 类型的 MCP 进行 OAuth 登录。'
+          ? i18n.t('mcp.httpOnly')
           : raw.includes('MCP_OAUTH_DISCOVERY_FAILED')
-            ? '无法按 MCP 授权规范发现授权服务器（服务端可能未提供元数据或不支持动态注册），请改用手动粘贴 code 方式或联系服务方。'
+            ? i18n.t('mcp.discoveryFailed')
             : raw.includes('MCP_OAUTH_NO_BROWSER')
-              ? '无法打开系统浏览器完成授权。'
+              ? i18n.t('mcp.browserFailed')
               : raw.includes('timed out')
-                ? 'OAuth 授权超时，请重试。'
+                ? i18n.t('mcp.authTimeout')
                 : raw;
       setManualCode(true);
-      setStatus(`OAuth 授权失败：${message}`);
+      setStatus(i18n.t('mcp.authFailed', { reason: message }));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [load]);
+  }, [i18n, load]);
 
   const refreshAll = useCallback(async () => {
     if (operation.current) return;
@@ -534,9 +535,9 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
     if (targets.length === 0) {
       try {
         const loaded = await load();
-        setStatus(loaded ? '暂无启用的 MCP 连接，已重读列表。' : '列表尚未读到最新内容，请重新读取。');
+        setStatus(loaded ? i18n.t('mcp.noEnabled') : i18n.t('mcp.listStale'));
       } catch (error) {
-        setStatus(error instanceof Error ? error.message : '刷新列表失败');
+        setStatus(error instanceof Error ? error.message : i18n.t('mcp.refreshFailed'));
       } finally {
         operation.current = false; setBusy(false);
       }
@@ -546,60 +547,60 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
     let done = 0;
     for (const server of targets) {
       const name = labelForServer(server);
-      setStatus(`刷新 Manifest 中…（${done + 1}/${targets.length}）${name}`);
+      setStatus(i18n.t('mcp.syncing', { current: done + 1, total: targets.length, name: name }));
       try {
         await clientApi.mcpRefreshManifest({ serverId: serverIdOf(server) });
       } catch (error) {
-        failures.push(`${name}：${error instanceof Error ? error.message : '刷新失败'}`);
+        failures.push(`${name}：${error instanceof Error ? error.message : i18n.t('mcp.syncFailed')}`);
       }
       done += 1;
     }
     try {
       await load();
     } catch (error) {
-      failures.push(error instanceof Error ? error.message : '重读列表失败');
+      failures.push(error instanceof Error ? error.message : i18n.t('mcp.reloadFailed'));
     }
     if (failures.length === 0) {
-      setStatus(`已刷新全部 ${targets.length} 个连接的 Manifest。`);
+      setStatus(i18n.t('mcp.allSynced', { count: targets.length }));
     } else if (failures.length === targets.length) {
-      setStatus(`刷新失败：${failures.join('；')}`);
+      setStatus(i18n.t('mcp.failedWithReason', { reason: failures.join(i18n.locale === 'zh-CN' ? '；' : '; ') }));
     } else {
-      setStatus(`已刷新 ${targets.length - failures.length}/${targets.length} 个连接，部分失败：${failures.join('；')}`);
+      setStatus(i18n.t('mcp.someFailed', { done: targets.length - failures.length, total: targets.length, errors: failures.join(i18n.locale === 'zh-CN' ? '；' : '; ') }));
     }
     operation.current = false; setBusy(false);
-  }, [load, servers]);
+  }, [i18n, load, servers]);
 
   const handleReadResource = useCallback(async (uri: string) => {
     if (!selected) return;
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus('读取 resource…');
+    setStatus(i18n.t('mcp.reading'));
     try {
       const result = await clientApi.mcpReadResource({ serverId: serverIdOf(selected), uri });
       setResourcePreview(JSON.stringify(result, null, 2));
-      setStatus('Resource 已读取；该内容不会自动进入 system prompt。');
+      setStatus(i18n.t('mcp.read'));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '读取 resource 失败');
+      setStatus(error instanceof Error ? error.message : i18n.t('mcp.readFailed'));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [selected]);
+  }, [i18n, selected]);
 
   const handleGetPrompt = useCallback(async (name: string) => {
     if (!selected) return;
     if (operation.current) return;
     operation.current = true; setBusy(true);
-    setStatus('获取 prompt…');
+    setStatus(i18n.t('mcp.gettingPrompt'));
     try {
       const result = await clientApi.mcpGetPrompt({ serverId: serverIdOf(selected), name, arguments: {} });
       setPromptPreview(JSON.stringify(result, null, 2));
-      setStatus('Prompt 已获取；该内容仅作为用户可见管理预览，不会提升为 system 指令。');
+      setStatus(i18n.t('mcp.gotPrompt'));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '获取 prompt 失败');
+      setStatus(error instanceof Error ? error.message : i18n.t('mcp.promptFailed'));
     } finally {
       operation.current = false; setBusy(false);
     }
-  }, [selected]);
+  }, [i18n, selected]);
 
   const selectedTools = (selected?.tools ?? []).filter(tool => toolNameOf(tool));
   const selectedResources = selected?.resources ?? [];
@@ -612,16 +613,16 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
         <div>
           {!embedded ? (
             <>
-              <h2>MCP 连接</h2>
-              <p>连接外部工具与资源。可用范围和每次执行仍由本机授权控制。</p>
+              <h2>{i18n.t('mcp.title')}</h2>
+              <p>{i18n.t('mcp.intro')}</p>
             </>
           ) : null}
         </div>
         <div className="mcp-hero__actions">
           <button type="button" className="ui-button" onClick={() => setShowAddForm(true)}>
-            添加连接
+            {i18n.t('mcp.add')}
           </button>
-          <button type="button" className="ui-button" onClick={() => void refreshAll()} disabled={busy}>{busy ? '刷新中…' : '刷新列表'}</button>
+          <button type="button" className="ui-button" onClick={() => void refreshAll()} disabled={busy}>{busy ? i18n.t('mcp.refreshing') : i18n.t('mcp.refresh')}</button>
         </div>
       </header>
 
@@ -634,19 +635,19 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
           onRequestClose={requestFormClose}
           closeOnBackdrop={!busy}
           onEscape={() => busy}
-          ariaLabel="添加连接"
+          ariaLabel={i18n.t('mcp.add')}
           panelClassName="mcp-modal-card"
         >
           {({ requestClose }) => <>
             <header className="mcp-modal-header">
               <div>
-                <h3>添加连接</h3>
-                <p>连接信息保存在本机，访问密钥由本机凭证库保护。</p>
+                <h3>{i18n.t('mcp.add')}</h3>
+                <p>{i18n.t('mcp.storage')}</p>
               </div>
               <button
                 type="button"
                 className="ui-button is-icon is-compact mcp-modal-close"
-                aria-label="关闭"
+                aria-label={i18n.t('mcp.close')}
                 onClick={requestClose}
                 disabled={busy}
               >
@@ -655,40 +656,40 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
             </header>
             <fieldset className="ui-form-fields mcp-modal-body" disabled={busy}>
             <div className="settings-grid settings-grid--two">
-            <ChoiceStrip kind="radio" label="连接来源" className="settings-grid__wide" value={pasteJson ? 'json' : transport === 'stdio' ? 'command' : 'address'}
-              options={[{value:'address',label:'服务地址'}, {value:'command',label:'本机命令行'}, {value:'json',label:'粘贴配置 JSON'}]}
+            <ChoiceStrip kind="radio" label={i18n.t('mcp.source')} className="settings-grid__wide" value={pasteJson ? 'json' : transport === 'stdio' ? 'command' : 'address'}
+              options={[{value:'address',label:i18n.t('mcp.address')}, {value:'command',label:i18n.t('mcp.command')}, {value:'json',label:i18n.t('mcp.pasteJson')}]}
               onChange={mode => { setPasteJson(mode === 'json'); setTransport(mode === 'address' ? 'streamable_http' : 'stdio'); setShowAdvancedSettings(mode !== 'address'); }} />
-            {pasteJson ? <div className="settings-grid__wide"><label>服务配置 JSON<textarea value={configJson} onChange={e => setConfigJson(e.target.value)} /></label>
+            {pasteJson ? <div className="settings-grid__wide"><label>{i18n.t('mcp.configJson')}<textarea value={configJson} onChange={e => setConfigJson(e.target.value)} /></label>
               <button type="button" className="ui-button" onClick={() => {
                 try { const value = readMcpCommandConfig(configJson); setCommand(value.command); setCwd(value.cwd);
                   setArgRows(value.args); setEnvRows(Object.entries(value.env).map(([key, value]) => ({key,value})));
-                  if (value.name) setDisplayName(value.name); setPasteJson(false); setStatus('请核对本机命令后保存。');
-                } catch { setStatus('配置暂时无法读取，请检查 JSON 格式及启动命令。'); }
-              }}>读取配置</button></div> : <>
+                  if (value.name) setDisplayName(value.name); setPasteJson(false); setStatus(i18n.t('mcp.checkCommand'));
+                } catch { setStatus(i18n.t('mcp.invalidJson')); }
+              }}>{i18n.t('mcp.readConfig')}</button></div> : <>
             <label>
-              名称
+              {i18n.t('mcp.name')}
               <input className="ui-input" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="filesystem / sentry / internal-tools" />
             </label>
             {transport !== 'stdio' ? (
               <label>
-                服务地址
+                {i18n.t('mcp.address')}
                 <input ref={urlInput} className="ui-input" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://mcp.example.com/mcp" />
               </label>
             ) : null}
             {transport !== 'stdio' && <div className="settings-grid__wide mcp-field">
-              {lastProbe && <button type="button" className="ui-button" onClick={() => urlInput.current?.focus()}>修改地址</button>}
+              {lastProbe && <button type="button" className="ui-button" onClick={() => urlInput.current?.focus()}>{i18n.t('mcp.changeAddress')}</button>}
               <button
                 type="button"
                 className="mcp-row__add"
                 onClick={() => setShowAdvancedSettings((value) => !value)}
               >
-                {showAdvancedSettings ? '收起高级连接' : '展开高级连接'}
+                {showAdvancedSettings ? i18n.t('mcp.hideAdvanced') : i18n.t('mcp.showAdvanced')}
               </button>
-              <small>默认使用 Streamable HTTP；保存时会自动检测连接与认证状态。</small>
+              <small>{i18n.t('mcp.probeHint')}</small>
             </div>}
             {showAdvancedSettings ? (
             <>
-            {transport !== 'stdio' ? <ChoiceStrip kind="radio" value={transport} label="服务协议"
+            {transport !== 'stdio' ? <ChoiceStrip kind="radio" value={transport} label={i18n.t('mcp.protocol')}
               options={[{value:'streamable_http',label:'Streamable HTTP'}, {value:'sse',label:'SSE'}]} onChange={setTransport} /> : <>
                 <label className="settings-grid__wide">
                   Command to launch
@@ -706,7 +707,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                       <button
                         type="button"
                         className="mcp-row__remove"
-                        aria-label="删除参数"
+                        aria-label={i18n.t('mcp.removeArg')}
                         onClick={() => removeArgRow(index)}
                       >
                         <PeerIcon name="close" size={12} />
@@ -714,7 +715,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                     </div>
                   ))}
                   <button type="button" className="ui-button mcp-row__add" onClick={addArgRow}>
-                    + 添加参数
+                    {i18n.t('mcp.addArg')}
                   </button>
                 </div>
                 <div className="settings-grid__wide mcp-field">
@@ -734,7 +735,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                       <button
                         type="button"
                         className="mcp-row__remove"
-                        aria-label="删除环境变量"
+                        aria-label={i18n.t('mcp.removeEnv')}
                         onClick={() => removeEnvRow(index)}
                       >
                         <PeerIcon name="close" size={12} />
@@ -742,50 +743,50 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                     </div>
                   ))}
                   <button type="button" className="ui-button mcp-row__add" onClick={addEnvRow}>
-                    + 添加环境变量
+                    {i18n.t('mcp.addEnv')}
                   </button>
                 </div>
                 <label className="settings-grid__wide">
                   Working directory
-                  <input className="ui-input" value={cwd} onChange={(event) => setCwd(event.target.value)} placeholder="~/code（可选）" />
+                  <input className="ui-input" value={cwd} onChange={(event) => setCwd(event.target.value)} placeholder={i18n.t('mcp.cwdHint')} />
                 </label>
               </>
             }
             <label>
-              认证方式
+              {i18n.t('mcp.authMethod')}
               <Dropdown
                 value={authMode}
                 options={authModeOptions}
                 onChange={(value) => setAuthMode(value as McpAuthMode)}
-                ariaLabel="认证方式"
+                ariaLabel={i18n.t('mcp.authMethod')}
               />
             </label>
             {authMode !== 'none' ? (
               <>
                 <label>
-                  凭证标签
+                  {i18n.t('mcp.credentialLabel')}
                   <input className="ui-input" value={credentialLabel} onChange={(event) => setCredentialLabel(event.target.value)} placeholder="prod token / staging key" />
                 </label>
                 {authMode === 'oauth2' ? (
                   <>
                     <label className="settings-grid__wide">
-                      Authorization Server URL（可选）
-                      <input className="ui-input" value={oauthAuthorizationServerUrl} onChange={(event) => setOauthAuthorizationServerUrl(event.target.value)} placeholder="通常留空自动发现，仅自动发现失败时手动填" />
+                      {i18n.t('mcp.authUrl')}
+                      <input className="ui-input" value={oauthAuthorizationServerUrl} onChange={(event) => setOauthAuthorizationServerUrl(event.target.value)} placeholder={i18n.t('mcp.authUrlHint')} />
                     </label>
                     <label>
                       Client ID
-                      <input className="ui-input" value={oauthClientId} onChange={(event) => setOauthClientId(event.target.value)} placeholder="可选；留空则尝试动态注册" />
+                      <input className="ui-input" value={oauthClientId} onChange={(event) => setOauthClientId(event.target.value)} placeholder={i18n.t('mcp.clientHint')} />
                     </label>
                     <label>
                       Client Secret
-                      <input className="ui-input" value={oauthClientSecret} onChange={(event) => setOauthClientSecret(event.target.value)} type="password" placeholder="可选；不会保存到 renderer" />
+                      <input className="ui-input" value={oauthClientSecret} onChange={(event) => setOauthClientSecret(event.target.value)} type="password" placeholder={i18n.t('mcp.secretOptional')} />
                     </label>
                     <label>
                       Scopes
-                      <input className="ui-input" value={oauthScopes} onChange={(event) => setOauthScopes(event.target.value)} placeholder="以空格或逗号分隔" />
+                      <input className="ui-input" value={oauthScopes} onChange={(event) => setOauthScopes(event.target.value)} placeholder={i18n.t('mcp.scopesHint')} />
                     </label>
                     <label className="settings-grid__wide">
-                      回调地址（应用固定，如认证服务器要求登记请复制加白名单）
+                      {i18n.t('mcp.callback')}
                       <div className="settings-readonly-field">
                         <input className="ui-input" value={oauthRedirectUrl} readOnly onFocus={(event) => event.currentTarget.select()} />
                         <button
@@ -794,11 +795,11 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                           onClick={async () => {
                             try {
                               if (!navigator.clipboard) throw Error('clipboard unavailable');
-                              await navigator.clipboard.writeText(oauthRedirectUrl); setStatus('已复制回调地址。');
-                            } catch { setStatus('复制未完成，可选中上方回调地址手动复制。'); }
+                              await navigator.clipboard.writeText(oauthRedirectUrl); setStatus(i18n.t('mcp.copied'));
+                            } catch { setStatus(i18n.t('mcp.copyFailed')); }
                           }}
                         >
-                          复制
+                          {i18n.t('mcp.copy')}
                         </button>
                       </div>
                     </label>
@@ -807,7 +808,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                   <>
                     <label>
                       Secret
-                      <input className="ui-input" value={credentialSecret} onChange={(event) => setCredentialSecret(event.target.value)} type="password" placeholder="不会保存到 renderer" />
+                      <input className="ui-input" value={credentialSecret} onChange={(event) => setCredentialSecret(event.target.value)} type="password" placeholder={i18n.t('mcp.secretHint')} />
                     </label>
                     {authMode === 'http_header' ? (
                       <label>
@@ -829,12 +830,12 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
             ) : null}
             </>}
             </div>
-            <p className="settings-muted">保存后检查连接与认证状态；访问密钥由本机凭证库保护。</p>
+            <p className="settings-muted">{i18n.t('mcp.saveHint')}</p>
             </fieldset>
             <div className="mcp-modal-footer">
               {status ? <p className="ui-form-feedback" role="status">{status}</p> : null}
-              <button type="button" className="ui-button mcp-modal-cancel" onClick={requestClose} disabled={busy}>取消</button>
-              <button type="button" className="ui-button mcp-modal-confirm" onClick={() => void handleSave()} disabled={busy || !canSave}>{showAdvancedSettings ? '保存连接' : '连接'}</button>
+              <button type="button" className="ui-button mcp-modal-cancel" onClick={requestClose} disabled={busy}>{i18n.t('mcp.cancel')}</button>
+              <button type="button" className="ui-button mcp-modal-confirm" onClick={() => void handleSave()} disabled={busy || !canSave}>{showAdvancedSettings ? i18n.t('mcp.save') : i18n.t('mcp.connect')}</button>
             </div>
           </>}
         </Overlay>
@@ -843,8 +844,8 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
       <div className="mcp-grid-wrap">
         {reader.loaded && servers.length === 0 ? (
           <div className="mcp-empty-state">
-            <strong>还没有 MCP 连接</strong>
-            <p>添加一个服务，查看机器人可以使用的工具。</p>
+            <strong>{i18n.t('mcp.empty')}</strong>
+            <p>{i18n.t('mcp.emptyHint')}</p>
           </div>
         ) : (
           <div className="skill-grid mcp-card-grid">
@@ -865,17 +866,17 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                     <div className="skill-card-title-row">
                       <strong className="skill-card-name">{labelForServer(server)}</strong>
                       <span className="skill-card-actions">
-                        {failed ? <span className="mcp-card-badge">连接未就绪</span> : null}
+                        {failed ? <span className="mcp-card-badge">{i18n.t('capabilities.connectionNotReady')}</span> : null}
                         <Switch
                           checked={server.enabled !== false}
                           disabled={busy}
-                          aria-label={`${labelForServer(server)} ${server.enabled !== false ? '已启用' : '已停用'}`}
+                          aria-label={`${labelForServer(server)} ${server.enabled !== false ? i18n.t('mcp.enabled') : i18n.t('mcp.disabled')}`}
                           onClick={(event) => event.stopPropagation()}
-                          onCheckedChange={(enabled) => { void runServerAction(enabled ? '启用连接' : '禁用连接', () => clientApi.mcpSetEnabled({ serverId: serverIdOf(server), enabled })); }}
+                          onCheckedChange={(enabled) => { void runServerAction(enabled ? i18n.t('mcp.enable') : i18n.t('mcp.disable'), () => clientApi.mcpSetEnabled({ serverId: serverIdOf(server), enabled })); }}
                         />
                       </span>
                     </div>
-                    <span className="skill-card-desc">{endpointForServer(server)}</span>
+                    <span className="skill-card-desc">{endpointForServer(i18n, server)}</span>
                   </div>
                 </div>
               );
@@ -887,7 +888,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
       {selected && !showAddForm ? (
         <Drawer
           onClose={() => setSelectedId(null)}
-          ariaLabel={`MCP 详情：${labelForServer(selected)}`}
+          ariaLabel={i18n.t('mcp.detail', { name: labelForServer(selected) })}
           panelClassName="mcp-drawer"
         >
           <div className="mcp-drawer-body">
@@ -896,17 +897,17 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                 <div>
                   <h3>{labelForServer(selected)}</h3>
                   <p><span className={`mcp-health mcp-health--${selected.enabled === false ? 'disabled' : selected.health?.status}`}>
-                    {selected.enabled === false ? '已停用' : selected.health?.status === 'ok' ? '已连接' : selected.health?.status === 'failed' ? '连接失败' : '需验证'}
-                  </span> · {selected.manifestUpdatedAt ? `最近同步 ${formatDateTime(selected.manifestUpdatedAt)}` : '尚未同步'}</p>
-                  <small>{roster.value ? `${roster.value.filter(bot => selected.enabled !== false && selected.health?.status === 'ok' && selected.policy?.trusted !== false
-                    && resolveBotMcpEnabled(bot.profile.capabilityPolicy, String(serverIdOf(selected)), true)).length} 个机器人可用` : '机器人范围暂未读到'}</small>
+                    {selected.enabled === false ? i18n.t('mcp.disabled') : selected.health?.status === 'ok' ? i18n.t('mcp.connected') : selected.health?.status === 'failed' ? i18n.t('mcp.failed') : i18n.t('mcp.verify')}
+                  </span> · {selected.manifestUpdatedAt ? i18n.t('mcp.lastSync', { date: formatDateTime(i18n.locale, selected.manifestUpdatedAt) }) : i18n.t('mcp.neverSynced')}</p>
+                  <small>{roster.value ? i18n.t('mcp.availableBots', { count: roster.value.filter(bot => selected.enabled !== false && selected.health?.status === 'ok' && selected.policy?.trusted !== false
+                    && resolveBotMcpEnabled(bot.profile.capabilityPolicy, String(serverIdOf(selected)), true)).length }) : i18n.t('mcp.unknownBots')}</small>
                 </div>
                 <div className="mcp-service-actions">
-                <button type="button" className="ui-button" disabled={busy} onClick={() => void runServerAction('同步工具', () => clientApi.mcpRefreshManifest({ serverId: serverIdOf(selected) }))}>同步工具</button>
-                <button type="button" className="ui-button" onClick={() => setEditing(true)}>编辑连接</button>
-                <OverflowMenu zh label="更多连接操作" items={[{key:'remove',label:'移除连接',danger:true,disabled:busy,onSelect:async () => {
-                  if (await confirm({title:'移除连接', message:`移除「${labelForServer(selected)}」后，机器人将无法使用此服务的工具。`, confirmText:'移除连接',tone:'danger'})) {
-                    await runServerAction('移除连接', () => clientApi.mcpUninstall({serverId: serverIdOf(selected)}));
+                <button type="button" className="ui-button" disabled={busy} onClick={() => void runServerAction(i18n.t('mcp.syncTools'), () => clientApi.mcpRefreshManifest({ serverId: serverIdOf(selected) }))}>{i18n.t('mcp.syncTools')}</button>
+                <button type="button" className="ui-button" onClick={() => setEditing(true)}>{i18n.t('mcp.edit')}</button>
+                <OverflowMenu zh={i18n.locale === 'zh-CN'} label={i18n.t('mcp.more')} items={[{key:'remove',label:i18n.t('mcp.remove'),danger:true,disabled:busy,onSelect:async () => {
+                  if (await confirm({title:i18n.t('mcp.remove'), message:i18n.t('mcp.confirmRemove', { name: labelForServer(selected) }), confirmText:i18n.t('mcp.remove'),tone:'danger'})) {
+                    await runServerAction(i18n.t('mcp.remove'), () => clientApi.mcpUninstall({serverId: serverIdOf(selected)}));
                   }
                 }}]} /></div>
               </header>
@@ -914,22 +915,22 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
               {(selected.auth?.mode === 'oauth2' || selectedNeedsAuth) && <div className="settings-actions settings-actions--wrap mcp-detail-actions">
                 {selected.auth?.mode === 'oauth2' ? (
                   <button type="button" className="ui-button" disabled={busy} onClick={() => void handleStartOAuth(selected)}>
-                    {selected.auth?.oauth?.tokenStatus === 'available' ? '重新认证' : '登录授权'}
+                    {selected.auth?.oauth?.tokenStatus === 'available' ? i18n.t('mcp.signInAgain') : i18n.t('mcp.signIn')}
                   </button>
                 ) : selectedNeedsAuth ? (
-                  <button type="button" className="ui-button" disabled={busy} onClick={() => void handlePromoteToOAuth(selected)}>进行身份验证</button>
+                  <button type="button" className="ui-button" disabled={busy} onClick={() => void handlePromoteToOAuth(selected)}>{i18n.t('mcp.authenticate')}</button>
                 ) : null}
               </div>}
 
               {selected.auth?.mode === 'oauth2' ? (
-                <div className="settings-inline-form mcp-oauth-finish"><button type="button" aria-expanded={manualCode} onClick={() => setManualCode(!manualCode)}>手动粘贴授权码</button>
+                <div className="settings-inline-form mcp-oauth-finish"><button type="button" aria-expanded={manualCode} onClick={() => setManualCode(!manualCode)}>{i18n.t('mcp.manual')}</button>
                   {manualCode && <>
-                  <p className="settings-help">推荐直接点击上方“{selected.auth?.oauth?.tokenStatus === 'available' ? '重新认证' : '登录授权'}”：会自动打开浏览器并完成回调换取 token，无需手动粘贴。access token 只会写入 main 进程凭证库。</p>
+                  <p className="settings-help">{i18n.t('mcp.oauthHelp', { action: selected.auth?.oauth?.tokenStatus === 'available' ? i18n.t('mcp.signInAgain') : i18n.t('mcp.signIn') })}</p>
                   <label>
-                    手动粘贴 authorization code（备用）
-                    <input className="ui-input" value={oauthAuthorizationCode} onChange={(event) => setOauthAuthorizationCode(event.target.value)} placeholder="若自动回调不可用，浏览器授权后粘贴 code" />
+                    {i18n.t('mcp.manualCode')}
+                    <input className="ui-input" value={oauthAuthorizationCode} onChange={(event) => setOauthAuthorizationCode(event.target.value)} placeholder={i18n.t('mcp.codeHint')} />
                   </label>
-                  <button type="button" className="ui-button" disabled={busy || !oauthAuthorizationCode.trim()} onClick={() => void handleFinishOAuth(selected)}>完成 OAuth 授权</button></>}
+                  <button type="button" className="ui-button" disabled={busy || !oauthAuthorizationCode.trim()} onClick={() => void handleFinishOAuth(selected)}>{i18n.t('mcp.finishAuth')}</button></>}
                 </div>
               ) : null}
 
@@ -937,8 +938,8 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
               <section className="mcp-manifest-section">
                 <header className="mcp-section-header">
                   <div>
-                    <h3>可见工具</h3>
-                    <p>开启后机器人才会看到并请求使用对应工具。</p>
+                    <h3>{i18n.t('mcp.tools')}</h3>
+                    <p>{i18n.t('mcp.toolsHint')}</p>
                   </div>
                 </header>
                 {selectedTools.length ? (
@@ -949,15 +950,15 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                         <li key={toolName}>
                           <div>
                             <strong>{toolName}</strong>
-                            <p>{tool.description || tool.toolDesc || '服务尚未提供工具说明。'}</p>
+                            <p>{tool.description || tool.toolDesc || i18n.t('mcp.toolMissing')}</p>
                           </div>
                           <div className="mcp-toggle">
 
                             <Switch
                               checked={tool.visible !== false}
                               disabled={busy}
-                              aria-label={`允许机器人看到 ${toolName}`}
-                              onCheckedChange={(visible) => void runServerAction('更新工具可见性', () => clientApi.mcpSetToolVisibility({
+                              aria-label={i18n.t('mcp.toolVisibility', { name: toolName })}
+                              onCheckedChange={(visible) => void runServerAction(i18n.t('mcp.setVisibility'), () => clientApi.mcpSetToolVisibility({
                                 serverId: serverIdOf(selected),
                                 toolName,
                                 visible,
@@ -968,12 +969,12 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                       );
                     })}
                   </ul>
-                ) : <p className="settings-empty">尚未发现工具，可尝试同步。</p>}
+                ) : <p className="settings-empty">{i18n.t('mcp.emptyTools')}</p>}
               </section>
 
-              <details><summary><PeerIcon name="chevronRight" size={14} />技术诊断</summary>
-                <button type="button" className="ui-button" disabled={busy} onClick={() => void runServerAction(selected.enabled === false ? '启用连接' : '禁用连接', () => clientApi.mcpSetEnabled({ serverId: serverIdOf(selected), enabled: selected.enabled === false }))}>{selected.enabled === false ? '启用' : '禁用'}</button>
-              <p>{endpointForServer(selected)}</p>
+              <details><summary><PeerIcon name="chevronRight" size={14} />{i18n.t('mcp.diagnostics')}</summary>
+                <button type="button" className="ui-button" disabled={busy} onClick={() => void runServerAction(selected.enabled === false ? i18n.t('mcp.enable') : i18n.t('mcp.disable'), () => clientApi.mcpSetEnabled({ serverId: serverIdOf(selected), enabled: selected.enabled === false }))}>{selected.enabled === false ? i18n.t('mcp.turnOn') : i18n.t('mcp.turnOff')}</button>
+              <p>{endpointForServer(i18n, selected)}</p>
               {selected.lastError && <p className="settings-warning">{selected.lastError}</p>}
               <dl className="mcp-detail-meta">
                 <div>
@@ -984,15 +985,15 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                   <dt>Auth</dt>
                   <dd>
                     {selected.auth?.mode === 'oauth2'
-                      ? authLabel(selected.auth)
+                      ? authLabel(i18n, selected.auth)
                       : selectedNeedsAuth
-                        ? '需要认证（请配置 OAuth）'
-                        : authLabel(selected.auth)}
+                        ? i18n.t('mcp.configureOAuth')
+                        : authLabel(i18n, selected.auth)}
                   </dd>
                 </div>
                 <div>
                   <dt>Manifest</dt>
-                  <dd>{formatDateTime(selected.manifestUpdatedAt)}</dd>
+                  <dd>{formatDateTime(i18n.locale, selected.manifestUpdatedAt)}</dd>
                 </div>
                 <div>
                   <dt>Tools</dt>
@@ -1010,8 +1011,8 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                   <section className="mcp-manifest-section mcp-drawer-credentials">
                     <header className="mcp-section-header">
                       <div>
-                        <h3>凭证</h3>
-                        <p>该连接绑定的凭证，只显示非密元数据。</p>
+                        <h3>{i18n.t('mcp.credentials')}</h3>
+                        <p>{i18n.t('mcp.credentialsHint')}</p>
                       </div>
                     </header>
                     <ul className="mcp-credential-list">
@@ -1019,16 +1020,16 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                         <li key={credential.credentialRef} className="mcp-credential-item">
                           <span className="mcp-credential-meta">
                             <strong>{credential.label || credential.credentialRef}</strong>
-                            <small>{credential.kind || credential.authMode || 'secret'}{credential.lastFour ? ` · ••••${credential.lastFour}` : ''}{credential.oauth ? ` · ${credential.oauth.tokenStatus === 'available' ? 'OAuth 已登录' : 'OAuth 未登录'}` : ''}</small>
+                            <small>{credential.kind || credential.authMode || 'secret'}{credential.lastFour ? ` · ••••${credential.lastFour}` : ''}{credential.oauth ? ` · ${credential.oauth.tokenStatus === 'available' ? i18n.t('mcp.signedIn') : i18n.t('mcp.signedOut')}` : ''}</small>
                           </span>
                           <button
                             type="button"
                             className="mcp-credential-delete"
                             disabled={busy}
-                            title="删除该凭证"
+                            title={i18n.t('mcp.deleteThis')}
                             onClick={() => { void handleDeleteCredential(credential.credentialRef, credential.label); }}
                           >
-                            删除
+                            {i18n.t('mcp.delete')}
                           </button>
                         </li>
                       ))}
@@ -1042,7 +1043,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                   <header className="mcp-section-header">
                     <div>
                       <h3>Resources</h3>
-                      <p>读取结果只作为用户可见预览。</p>
+                      <p>{i18n.t('mcp.resourcePreview')}</p>
                     </div>
                   </header>
                   {selectedResources.length ? (
@@ -1054,7 +1055,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                         </li>
                       ))}
                     </ul>
-                  ) : <p className="settings-empty">尚未发现 resources。</p>}
+                  ) : <p className="settings-empty">{i18n.t('mcp.emptyResources')}</p>}
                   {resourcePreview ? <pre className="mcp-preview">{resourcePreview}</pre> : null}
                 </section>
 
@@ -1062,7 +1063,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                   <header className="mcp-section-header">
                     <div>
                       <h3>Prompts</h3>
-                      <p>不会自动提升为 system 指令。</p>
+                      <p>{i18n.t('mcp.promptPreview')}</p>
                     </div>
                   </header>
                   {selectedPrompts.length ? (
@@ -1074,7 +1075,7 @@ export function McpSettingsPanel({ embedded = false, onServersCountChange }: Mcp
                         </li>
                       ))}
                     </ul>
-                  ) : <p className="settings-empty">尚未发现 prompts。</p>}
+                  ) : <p className="settings-empty">{i18n.t('mcp.emptyPrompts')}</p>}
                   {promptPreview ? <pre className="mcp-preview">{promptPreview}</pre> : null}
                 </section>
               </div>

@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { isImeKey } from '../state/compositionGuard';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -389,10 +390,7 @@ export function ConversationSearchPalette({
           }}
         >
           <div className="conversation-search-input-row">
-            <svg className="conversation-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="8" />
-              <path d="m21 21-4.3-4.3" />
-            </svg>
+            <PeerIcon name="search" size={16} className="conversation-search-icon" />
             <input
               ref={inputRef}
               className="conversation-search-input"

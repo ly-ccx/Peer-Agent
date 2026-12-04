@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { MotionSurface } from '../../../app/components/MotionSurface';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocalAccessLevel } from '@peer-agent/protocol';
@@ -222,11 +223,7 @@ export function ChatHeader({
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((v) => !v)}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="1" />
-              <circle cx="12" cy="5" r="1" />
-              <circle cx="12" cy="19" r="1" />
-            </svg>
+            <PeerIcon name="ellipsis" size={16} />
           </button>
           <MotionSurface>{menuOpen ? (
             <div className="chat-header-menu" role="menu">
@@ -265,10 +262,7 @@ export function ChatHeader({
             aria-expanded={taskMonitorOpen}
             onClick={onToggleTaskMonitor}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M9 6h11M9 12h11M9 18h11" />
-              <path d="m4 6 1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" />
-            </svg>
+            <PeerIcon name="listPanel" size={16} />
           </button>
         ) : null}
         {onFind ? (
@@ -279,10 +273,7 @@ export function ChatHeader({
             title={isZh ? '查找 (⌘F)' : 'Find (⌘F)'}
             onClick={onFind}
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="8" />
-              <path d="m21 21-4.3-4.3" />
-            </svg>
+            <PeerIcon name="search" size={15} />
           </button>
         ) : null}
         {workbench ? <WorkbenchToggle isZh={isZh} /> : null}
@@ -294,10 +285,7 @@ export function ChatHeader({
             title={isZh ? '关闭抽屉' : 'Close drawer'}
             onClick={onClose}
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M18 6 6 18" />
-              <path d="m6 6 12 12" />
-            </svg>
+            <PeerIcon name="close" size={14} />
           </button>
         ) : null}
       </div>

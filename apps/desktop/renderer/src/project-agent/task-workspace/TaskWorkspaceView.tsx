@@ -78,7 +78,7 @@ function formatFailureReason(code: string, isZh: boolean): string {
     verifier_timeout: '独立核验超时（5 分钟）',
     verifier_permission_denied: '核验会话触发了只读边界限制',
     verifier_report_invalid: '未能读取核验结论，请重新核验',
-    verifier_host_interrupted: '宿主重启导致核验中断',
+    verifier_host_interrupted: '执行端重启，结果检查已中断',
   };
   const knownEn: Record<string, string> = {
     tool_not_projected: 'The tool this task needs is unavailable',
@@ -370,8 +370,8 @@ function TaskWorkspace({
       } else {
         setFeedback({
           text: decision === 'approve'
-            ? (isZh ? '已批准该计划，宿主已同步状态。' : 'Plan approved and synced with host.')
-            : (isZh ? '已拒绝该计划，任务未启动并已记录回执。' : 'Plan rejected; receipt recorded.'),
+            ? (isZh ? '计划已批准，执行端已收到。' : 'Plan approved and synced with host.')
+            : (isZh ? '计划已拒绝。任务没有启动，决定已记录。' : 'Plan rejected; receipt recorded.'),
         });
         await Promise.all([onRefreshSessions(), loadApprovals()]);
         taskReport.refresh();

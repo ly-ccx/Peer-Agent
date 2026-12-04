@@ -133,8 +133,7 @@
 /* Use the conversation's width, so a scroll bar cannot shift the message
    column relative to the task line and composer. */
 .bot-thread-row,
-.bot-thread > .bot-live-status,
-.bot-thread > .bot-thinking-status {
+.bot-thread > .bot-live-status {
   align-self: flex-start;
   margin-inline-start: calc((100cqw - var(--bot-column-width)) / 2);
 }
@@ -1099,7 +1098,6 @@
 /* Replies, background work and the composer share one conversation column. */
 .bot-thread-row,
 .bot-thread > .bot-live-status,
-.bot-thread > .bot-thinking-status,
 .bot-composer,
 .bot-background-work {
   width: var(--bot-column-width);
@@ -1256,7 +1254,6 @@
   width: 100%;
 }
 
-.bot-live-tool,
 .bot-live-status {
   display: flex;
   align-items: center;
@@ -1267,26 +1264,6 @@
   line-height: 1.5;
 }
 
-.bot-thinking-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  margin: 0 0 4px;
-  color: var(--graphite-soft);
-  font-size: 13px;
-  line-height: 1.4;
-  --motion-enter-from: 6px;
-  animation: motion-enter-rise var(--za-motion-medium) var(--za-ease-out) both;
-}
-
-.bot-thinking-status .bot-avatar {
-  width: 22px;
-  height: 22px;
-  flex-basis: 22px;
-}
-
-.bot-thinking-status .bot-avatar-image[data-avatar-animated='true'][data-avatar-mood='thinking'],
 .bot-reply-context .bot-avatar-image[data-avatar-animated='true'][data-avatar-mood='thinking'] {
   animation: bot-thinking-hop 1.05s ease-in-out infinite;
 }
@@ -1349,9 +1326,6 @@
   .bot-agent-activity[data-agent-running='true'] .bot-agent-marker {
     mask-image: none;
   }
-  .bot-thinking-status,
-  .bot-thinking-status .bot-avatar,
-  .bot-thinking-status .bot-avatar svg,
   .bot-reply-context .bot-avatar,
   .bot-reply-context .bot-avatar svg,
   .bot-agent-marker,
@@ -1403,10 +1377,6 @@
   align-self: flex-start;
   margin: 0 0 4px;
   margin-inline-start: calc((100cqw - var(--bot-column-width)) / 2);
-}
-
-.bot-live-tool[data-status="error"] {
-  color: var(--graphite-base);
 }
 
 .bot-live-indicator {

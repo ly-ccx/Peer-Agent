@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { CopyButton } from '../../../ui/CopyButton';
 import { memo, useCallback, useMemo, useState } from 'react';
 import { useHighlightLanguages } from './useHighlightLanguages';
@@ -32,20 +33,7 @@ function HistoricalPreviewBlock({ content }: { readonly content: string }) {
         aria-expanded={hasPreview ? expanded : undefined}
       >
         {hasPreview ? (
-          <svg
-            className="historical-preview-chevron"
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="m9 18 6-6-6-6" />
-          </svg>
+          <PeerIcon name="chevronRight" size={12} className="historical-preview-chevron" />
         ) : null}
         <span className="historical-preview-label">历史长文本已压缩为预览</span>
         {originalChars ? <span className="historical-preview-meta">{Number(originalChars).toLocaleString()} chars</span> : null}

@@ -41,7 +41,7 @@ test('full registry retains the RC.47 CI check calls and inline assertions', () 
     'BotAttention', 'BotShellDiagnostics',
   ];
   assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
-  assert.equal([...registry.matchAll(/\bassert\./g)].length, 19);
+  assert.equal([...registry.matchAll(/\bassert\./g)].length, 23);
 });
 
 test('L2 also executes each original focus-only suite once', () => {

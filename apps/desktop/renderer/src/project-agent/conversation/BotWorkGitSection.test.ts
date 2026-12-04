@@ -49,13 +49,13 @@ function elements(node: ReactNode): Node[] {
 
 test('branch, detached and unborn summaries and porcelain labels are localized', () => {
   assert.equal(view.gitBranchLabel(status, i18n), 'feature/docs');
-  assert.equal(view.gitBranchLabel({ ...status, detached: true, branch: null }, i18n), '分离 HEAD · 1234abcd');
+  assert.equal(view.gitBranchLabel({ ...status, detached: true, branch: null }, i18n), '当前未处于分支上 · 1234abcd');
   assert.equal(view.gitBranchLabel({ ...status, unborn: true }, i18n), 'feature/docs（尚无提交）');
   assert.equal(view.gitChangeLabel(status, i18n), '4 处改动');
   assert.equal(view.gitChangeLabel({ ...status, changedCount: 0, clean: true }, i18n), '干净');
   assert.equal(view.gitChangeLabel({ ...status, changedCount: 0, clean: null }, i18n), '状态未确认');
   assert.equal(view.gitEntryLabel(status.entries[0]!, i18n).label, '未跟踪');
-  assert.equal(view.gitEntryLabel(status.entries[1]!, i18n).label, '索引 / 工作树：.D');
+  assert.equal(view.gitEntryLabel(status.entries[1]!, i18n).label, '暂存区 / 工作目录：.D');
   assert.equal(view.gitEntryLabel({ ...status.entries[1]!, index: 'U', worktree: 'U', conflicted: true }, i18n).label, '冲突');
 });
 

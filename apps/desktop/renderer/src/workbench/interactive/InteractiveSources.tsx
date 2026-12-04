@@ -20,7 +20,7 @@ export const InteractiveSourceIssues = memo(function InteractiveSourceIssues({ i
 }) {
   if (!issues?.length) return null;
   return <div className="interactive-notice">
-    <p>{isZh ? '打开时核对到以下来源状态。此结果继续使用已保存的快照。' : 'Source status at opening. This result still uses the saved snapshot.'}</p>
+    <p>{isZh ? '下面是打开时检查到的来源状态。这份结果仍显示上次保存的内容。' : 'Source status at opening. This result still uses the saved snapshot.'}</p>
     <ul>{issues.map(({ bindingId, status }) => <li key={bindingId}><strong>{bindingId}</strong> {sourceIssueLabels[status][isZh ? 0 : 1]}</li>)}</ul>
   </div>;
 });

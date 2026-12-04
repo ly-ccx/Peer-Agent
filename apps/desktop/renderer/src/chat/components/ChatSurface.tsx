@@ -2567,20 +2567,7 @@ export function ChatSurface({
           aria-label={isZh ? '滚动到底部' : 'Scroll to bottom'}
           title={isZh ? '滚动到底部' : 'Scroll to bottom'}
         >
-          <svg
-            aria-hidden="true"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <path d="M12 5v14" />
-            <path d="m19 12-7 7-7-7" />
-          </svg>
+          <PeerIcon name="arrowDown" size={18} />
         </button>
       ) : null}
 
@@ -2620,22 +2607,7 @@ export function ChatSurface({
         {streamError ? (
           <div className="chat-stream-error" role="alert">
             <span className="chat-stream-error-icon" aria-hidden="true">
-              <svg
-                className="peer-icon"
-                width={14}
-                height={14}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={2}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                focusable="false"
-              >
-                <circle cx="12" cy="12" r="10" />
-                <path d="M12 8v4" />
-                <path d="M12 16h.01" />
-              </svg>
+              <PeerIcon name="warning" size={14} className="peer-icon" />
             </span>
             <span className="chat-stream-error-text">
               {formatStreamErrorLabel(streamError, isZh)}

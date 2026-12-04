@@ -16,6 +16,6 @@ export function DraftDocumentPage({ tab, active, workspaceId, isZh }: { readonly
   return <section className="document-page resource-document" data-active={active} inert={!active} aria-hidden={!active}>
     {session ? <ResourceEditor key={`${session.workspaceId}:${session.draftId}`} session={session} active={active} isZh={isZh} onNewBase={value => { const draft = value.snapshot().view?.draft; if (draft) workspace?.openDraft(draft); }}
       onDiscarded={() => workbench.setDocumentSession(current => closeDocumentTab(current, tab.id))} />
-      : <p role={entry?.key === identity ? 'alert' : 'status'}>{entry?.key === identity ? (isZh ? '无法恢复这份本机草稿。请回到所属 Bot 的草稿列表重新打开。' : 'This local draft cannot be restored. Reopen it from its owning Bot’s drafts.') : (isZh ? '正在打开本机草稿…' : 'Opening local draft…')}</p>}
+      : <p role={entry?.key === identity ? 'alert' : 'status'}>{entry?.key === identity ? (isZh ? '无法恢复这份本机草稿。请从所属机器人的草稿列表重新打开。' : 'This local draft cannot be restored. Reopen it from its owning Bot’s drafts.') : (isZh ? '正在打开本机草稿…' : 'Opening local draft…')}</p>}
   </section>;
 }

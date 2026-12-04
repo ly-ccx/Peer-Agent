@@ -135,7 +135,7 @@ function friendlyTestError(error: string | undefined, locale: string): string {
   if (error?.startsWith('custom_header_protected:')) {
     const name = error.slice('custom_header_protected:'.length);
     return zh
-      ? `${name} 由渠道鉴权统一管理，不能放在自定义 Header`
+      ? `${name} 这项请求头由连接设置管理，无法在这里覆盖`
       : `${name} is managed by channel auth and cannot be set as a custom header`;
   }
   if (error?.startsWith('oauth_port_in_use:')) {
@@ -150,7 +150,7 @@ function friendlyTestError(error: string | undefined, locale: string): string {
     case 'oauth_session_expired':
       return zh ? '登录已过期，请重新登录' : 'Session expired — please re-login';
     case 'unsupported_auth_method':
-      return zh ? '该渠道不支持所选鉴权方式' : 'This channel does not support the selected auth method';
+      return zh ? '这项服务不支持所选的验证方式' : 'This channel does not support the selected auth method';
     default:
       return error || (zh ? '测试失败' : 'Test failed');
   }
@@ -1187,7 +1187,7 @@ export function LlmSettingsPanel({
 
           {canUseOAuth && !hideAuthPicker ? (
             <label>
-              <span>{i18n.locale === 'zh-CN' ? '鉴权方式' : 'Auth Method'}</span>
+              <span>{i18n.locale === 'zh-CN' ? '验证方式' : 'Auth Method'}</span>
               <div className="llm-radio-group">
                 <label>
                   <input type="radio" checked={form.authMethod === 'api_key'} onChange={() => setForm((prev) => ({ ...prev, authMethod: 'api_key' }))} />
@@ -1244,7 +1244,7 @@ export function LlmSettingsPanel({
                       : 'This is a subscription login connection. You can update the display name and save without Base URL or API Key.')
                     : form.authMethod === 'oauth_grok'
                       ? (i18n.locale === 'zh-CN'
-                        ? '点击登录将打开 Grok 官方设备授权页。按页面提示确认一次性验证码后，Peer Agent 会保存 Grok 官方登录态并拉取 Grok Build 模型。'
+                        ? '登录会打开 Grok 的设备授权页。确认一次性验证码后，Peer 会保存登录信息并读取 Grok Build 模型列表。'
                         : 'Click login to open the official Grok device authorization page. Confirm the one-time code to save your Grok Official session and load Grok Build models.')
                         : (i18n.locale === 'zh-CN'
                           ? '点击登录将打开浏览器完成 ChatGPT 订阅账号登录;登录成功后才会保存,登录失败或取消不会保存任何配置。登录后自动拉取可用模型(默认使用最新模型)。'

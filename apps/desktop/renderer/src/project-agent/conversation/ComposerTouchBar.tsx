@@ -43,7 +43,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
     const summaryText = [isZh ? `${summary.total} 个任务` : `${summary.total} ${summary.total === 1 ? 'task' : 'tasks'}`, ...summary.segments].join(' · ');
 
     return (
-      <div className="bot-touchbar-strip bot-touchbar-summary" role="toolbar" aria-label={isZh ? 'Bot 快捷栏' : 'Bot Touch Bar'}>
+      <div className="bot-touchbar-strip bot-touchbar-summary" role="toolbar" aria-label={isZh ? '机器人快捷操作' : 'Bot Touch Bar'}>
         <div className="bot-tb-left">
           <button
             ref={props.activeTriggerRef}
@@ -68,7 +68,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
             aria-expanded={props.trayMode === 'history'}
             onClick={() => props.onToggleTray('history')}
           >
-            <PeerIcon name="historyLog" size={13} strokeWidth={1.85} />
+            <PeerIcon name="historyLog" size={13} />
             <span>{isZh ? '历史任务' : 'History'}</span>
             {props.historyTotal > 0 ? <span className="bot-tb-count">{props.historyTotal}</span> : null}
             <PeerIcon name={props.trayMode === 'history' ? 'chevronDown' : 'chevronUp'} size={12} />

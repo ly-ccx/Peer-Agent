@@ -147,7 +147,7 @@ function BrowserSelection({ workspaceId, conversationId, zh, onOpenChat }: Props
         {custom && <label>{zh ? '秒（1–900）' : 'Seconds (1–900)'} <input type="number" min="1" max="900" value={Number.isFinite(ttl) ? ttl : ''} onChange={e => setTtl(e.target.valueAsNumber)} /></label>}
       </div>
     </section>
-    <details><summary><PeerIcon name="chevronRight" size={13} />{zh ? '高级路径与连接标识' : 'Advanced paths and connection IDs'}</summary>
+    <details data-browser-connection-diagnostics><summary><PeerIcon name="chevronRight" size={13} />{zh ? '高级路径与连接标识' : 'Advanced paths and connection IDs'}</summary>
       <label>DevToolsActivePort <input value={endpoint} onChange={e => { setEndpoint(e.target.value); discardDiscovery(); setInstance(undefined); }} /></label>
       <button disabled={!endpoint.trim()} onClick={() => void run({ action: 'discover', endpointFile: endpoint, discoveryId: crypto.randomUUID() })}>{zh ? '列出该实例标签页' : 'List tabs in this instance'}</button>
       {selected.map(row => <div key={row.selectionId}><code>selectionId {row.selectionId} · targetKind {row.details.targetKind} · {row.details.profile?.profileId || row.details.targetId}</code>

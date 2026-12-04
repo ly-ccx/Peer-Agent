@@ -120,33 +120,24 @@ function FileTreeIcon({ kind, open = false }: { readonly kind: FileVisualKind; r
 }
 
 function RefreshIcon() {
-  return <svg {...ICON_PROPS} viewBox="0 0 20 20"><path d="M15.8 7.1A6.25 6.25 0 1 0 16 12M15.8 7.1V3.8m0 3.3h-3.3" /></svg>;
+  return <PeerIcon name="refresh" />;
 }
 
 function NewFileIcon() {
   return (
-    <svg {...ICON_PROPS} viewBox="0 0 20 20">
-      <path d="M4 2.75h7l4 4v10.5H4z" />
-      <path d="M11 2.75v4h4M10 9.2v5.6M7.2 12h5.6" />
-    </svg>
+    <PeerIcon name="filePlus" />
   );
 }
 
 function NewFolderIcon() {
   return (
-    <svg {...ICON_PROPS} viewBox="0 0 20 20">
-      <path d="M2.75 5.8a1.5 1.5 0 0 1 1.5-1.5h3.4l1.55 1.75h6.55a1.5 1.5 0 0 1 1.5 1.5v6.65a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5V5.8Z" />
-      <path d="M10 9.2v5.6M7.2 12h5.6" />
-    </svg>
+    <PeerIcon name="folderPlus" />
   );
 }
 
 function SearchIcon() {
   return (
-    <svg {...ICON_PROPS} viewBox="0 0 20 20" className="workbench-files-filter-icon">
-      <circle cx="8.5" cy="8.5" r="4.25" />
-      <path d="M12.2 12.2 16 16" />
-    </svg>
+    <PeerIcon name="search" className="workbench-files-filter-icon" />
   );
 }
 

@@ -30,7 +30,7 @@ async function selectReplyBody(page, reply) {
     const range = document.createRange(); range.selectNodeContents(node);
     const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
     node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-    return selection.toString().replace(/\s+/g, ' ').trim();
+    return selection.toString().trim();
   });
 }
 
@@ -173,6 +173,9 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   checks.push('process action has hover and visible keyboard focus; Enter opens the existing process drawer');
 
   await openReplyDetails(page, reply);
+  const memoryPolicy = await page.evaluate(id => window.peerAgent.projectMemoryPolicy({ workspaceId: id }), workspaceId);
+  report.replyMemoryPolicy = memoryPolicy;
+  assert.equal(memoryPolicy.policy?.useMemory, true, 'the seeded memory must remain available to this reply');
   await page.locator('.bot-reply-details .bot-memory-chip button').click();
   const memory = page.locator('.bot-reply-details .bot-memory-chip li');
   await memory.waitFor();

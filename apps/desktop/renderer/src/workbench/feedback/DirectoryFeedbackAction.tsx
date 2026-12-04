@@ -32,7 +32,7 @@ export function DirectoryFeedbackAction({ reference, entries, selected, incomple
         if (live.current === key) pending.current = { key, feedback: row };
       }
       const result = await port.prepare(row);
-      if (live.current === key) setState({ key, busy: false, message: result.ok ? (isZh ? '已加入此 Bot 草稿，尚未发送。' : 'Added to this Bot’s draft; not sent.')
+      if (live.current === key) setState({ key, busy: false, message: result.ok ? (isZh ? '已加入这个机器人的草稿，尚未发送。' : 'Added to this Bot’s draft; not sent.')
         : feedbackPreparationFailureText(result.code, isZh) });
     } catch { if (live.current === key) setState({ key, busy: false, message: isZh ? '无法准备目录引用，可能超过大小限制。' : 'Unable to prepare the listing reference. It may exceed the size limit.' }); }
     finally { if (busy.current === key) busy.current = null; }

@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { useState } from 'react';
 import { formatDuration } from '../../state/format';
 import type { SkillToolView } from '../../state/skillToolView';
@@ -47,13 +48,9 @@ export function SkillCapsuleCard({
       <div className="skill-capsule-header">
         <span className="skill-capsule-icon" aria-hidden="true">
           {isRunning ? (
-            <svg className="skill-capsule-spinner-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-              <path d="M12 3a9 9 0 1 0 9 9" />
-            </svg>
+            <PeerIcon name="loader" size={14} className="skill-capsule-spinner-svg" />
           ) : (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z" />
-            </svg>
+            <PeerIcon name="star" size={14} />
           )}
         </span>
         <span className="skill-capsule-status">{statusLabel}</span>
@@ -65,21 +62,7 @@ export function SkillCapsuleCard({
           <span className="skill-capsule-duration">{formatDuration(durationMs)}</span>
         ) : null}
         {canExpand ? (
-          <svg
-            className="skill-capsule-expand"
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            style={expanded ? undefined : { transform: 'rotate(-90deg)' }}
-            aria-hidden="true"
-          >
-            <path d="m6 9 6 6 6-6" />
-          </svg>
+          <PeerIcon name="chevronDown" size={12} className="skill-capsule-expand" style={expanded ? undefined : { transform: 'rotate(-90deg)' }} />
         ) : null}
       </div>
       {expanded && result ? (

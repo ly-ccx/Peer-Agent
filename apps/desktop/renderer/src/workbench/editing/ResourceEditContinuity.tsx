@@ -30,7 +30,7 @@ function Continuity({ registry }: { readonly registry: ResourceEditRegistry }) {
     {closing ? <p>{registry.hasUnsafe() ? (isZh ? '草稿尚未安全保存，窗口已保留。完成输入或处理保存问题后再关闭或刷新。' : 'Drafts are not safely saved. This window is preserved. Finish input or resolve saving before closing or reloading.')
       : (isZh ? '草稿已保存，现在可以重新关闭或刷新。' : 'Drafts are saved. You can close or reload again.')}</p> : null}
     {unsafe.map(({ session }) => <details key={`${session.workspaceId}:${session.draftId}`}><summary><PeerIcon name="chevronRight" size={12} />{isZh ? '有未保存的草稿输入' : 'Unsaved draft input'} · {session.snapshot().view?.draft.target.reference.path ?? session.draftId}</summary>
-      <p>{isZh ? '回到原 Bot 的草稿处理保存问题；也可从这里选中复制保留输入。' : 'Return to the original Bot’s draft to resolve saving, or select and copy this input.'}</p>
+      <p>{isZh ? '请返回原机器人的草稿处理保存问题，也可以先在这里复制输入的内容。' : 'Return to the original Bot’s draft to resolve saving, or select and copy this input.'}</p>
       <textarea readOnly value={session.snapshot().text} aria-label={isZh ? '保留的未保存输入' : 'Preserved unsaved input'} />
       <button type="button" className="ui-button is-compact" onClick={() => void session.flush()}>{isZh ? '重试保存草稿' : 'Retry draft save'}</button>
     </details>)}

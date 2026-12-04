@@ -83,69 +83,45 @@ function tabLabel(tab: BrowserTabSession, untitled: string): string {
   return untitled;
 }
 
-const ICON_PROPS = {
-  width: 16,
-  height: 16,
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function IconBack() {
-  return <svg {...ICON_PROPS}><path d="m15 18-6-6 6-6" /></svg>;
+  return <PeerIcon name="chevronLeft" size={16} />;
 }
 
 function IconForward() {
-  return <svg {...ICON_PROPS}><path d="m9 18 6-6-6-6" /></svg>;
+  return <PeerIcon name="chevronRight" size={16} />;
 }
 
 function IconReload() {
-  return <svg {...ICON_PROPS}><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>;
+  return <PeerIcon name="refresh" size={16} />;
 }
 
 function IconStop() {
-  return <svg {...ICON_PROPS}><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>;
+  return <PeerIcon name="close" size={16} />;
 }
 
 function IconGo() {
-  return <svg {...ICON_PROPS}><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg>;
+  return <PeerIcon name="arrowRight" size={16} />;
 }
 
 function IconOpenExternal() {
   return (
-    <svg {...ICON_PROPS}>
-      <path d="M7 17 17 7" />
-      <path d="M8 7h9v9" />
-    </svg>
+    <PeerIcon name="externalLink" size={16} />
   );
 }
 
 function IconGlobe() {
   return (
-    <svg {...ICON_PROPS} width={14} height={14}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18" />
-      <path d="M12 3a14 14 0 0 1 0 18" />
-      <path d="M12 3a14 14 0 0 0 0 18" />
-    </svg>
+    <PeerIcon name="globe" size={14} />
   );
 }
 
 function IconPlus() {
-  return <svg {...ICON_PROPS}><path d="M12 5v14M5 12h14" /></svg>;
+  return <PeerIcon name="plus" size={16} />;
 }
 
 function IconMore() {
   return (
-    <svg {...ICON_PROPS}>
-      <circle cx="12" cy="5" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="19" r="1.2" fill="currentColor" stroke="none" />
-    </svg>
+    <PeerIcon name="ellipsis" size={16} />
   );
 }
 
@@ -402,7 +378,7 @@ export function BrowserView({
   const governed = !!phase && phase !== 'TargetClosed';
   const agentInput = governed && phase !== 'UserTakeover';
   const canTakeOver = phase === 'AgentRunning' || phase === 'waiting_user';
-  const phaseLabel = phase === 'AgentRunning' ? (isZh ? 'Bot 操作中' : 'Bot in control')
+  const phaseLabel = phase === 'AgentRunning' ? (isZh ? '机器人正在操作' : 'Bot in control')
     : phase === 'waiting_user' ? (isZh ? '需要你完成网站验证' : 'Site verification needs you')
     : phase === 'PauseAndDrain' ? (isZh ? '等待操作停稳' : 'Waiting for actions to settle')
     : phase === 'UserTakeover' ? (isZh ? '已停稳 · 你在操作' : 'Settled · You are in control')
@@ -471,12 +447,12 @@ export function BrowserView({
         <span role="status">{phaseLabel}</span>
         {(canTakeOver || phase === 'UserTakeover') && <button className="ui-button" type="button"
           onClick={() => void clientApi.browserControl({ tab: activeTab.id, action: canTakeOver ? 'takeover' : 'handback' })
-            .catch(() => setMenuNotice(isZh ? '未取得宿主回执' : 'No host receipt'))}>
-          {canTakeOver ? (isZh ? '接管' : 'Take over') : (isZh ? '交还 Bot' : 'Hand back to Bot')}
+            .catch(() => setMenuNotice(isZh ? '还没收到执行端的确认' : 'No host receipt'))}>
+          {canTakeOver ? (isZh ? '接管' : 'Take over') : (isZh ? '交还给机器人' : 'Hand back to Bot')}
         </button>}
         {phase === 'UserTakeover' && <button className="ui-button" type="button"
           onClick={() => void clientApi.browserControl({tab:activeTab.id, action:'pick'}).then(result => setMenuNotice(result.ok
-            ? (isZh ? '请点选网页元素' : 'Select an element on the page') : (isZh ? '此页面的选区已失效' : 'Selection is unavailable for this page'))).catch(() => setMenuNotice(isZh ? '宿主连接已中断' : 'Host disconnected'))}>
+            ? (isZh ? '请点选网页元素' : 'Select an element on the page') : (isZh ? '此页面的选区已失效' : 'Selection is unavailable for this page'))).catch(() => setMenuNotice(isZh ? '与执行端的连接已断开' : 'Host disconnected'))}>
           {isZh ? '设计拾取' : 'Design Mode'}
         </button>}
         {phase === 'UserTakeover' && <button className="ui-button browser-revoke-observation" type="button"
@@ -484,7 +460,7 @@ export function BrowserView({
             if (result.ok) window.dispatchEvent(new Event('browser-observation-revoked'));
             setMenuNotice(result.ok ? (isZh ? '本次观测授权已撤销' : 'Observation grant revoked')
               : (isZh ? '没有可撤销的本次观测' : 'No active observation grant'));
-          }).catch(() => setMenuNotice(isZh ? '未取得撤权回执' : 'No revocation receipt'))}>
+          }).catch(() => setMenuNotice(isZh ? '还没确认是否已撤销权限' : 'No revocation receipt'))}>
           {isZh ? '撤销观测授权' : 'Revoke observation'}
         </button>}
       </div>}

@@ -136,13 +136,13 @@ export function RequestChannelToggle({
 }) {
   return (
     <div className="reasoning-request-channel">
-      <span className="reasoning-request-channel-label">{isZh ? '请求通道' : 'Request channel'}</span>
+      <span className="reasoning-request-channel-label">{isZh ? '请求方式' : 'Request channel'}</span>
       <div className="reasoning-request-channel-options" role="radiogroup" onKeyDown={event => {
         if (isImeKey(event) || event.defaultPrevented) return;
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button')];
         const next = selectionNavigation(buttons.map(button => ({ disabled: button.disabled })), buttons.indexOf(event.target as HTMLButtonElement), event.key, 'horizontal', getComputedStyle(event.currentTarget).direction === 'rtl');
         if (next !== null) { event.preventDefault(); buttons[next]?.focus(); }
-      }} aria-label={isZh ? '请求通道' : 'Request channel'}>
+      }} aria-label={isZh ? '请求方式' : 'Request channel'}>
         <button type="button" className={!fastMode ? 'is-active' : ''} role="radio" aria-checked={!fastMode} tabIndex={!fastMode ? 0 : -1} disabled={disabled} onClick={() => onChange(false)}>
           {isZh ? '正常' : 'Normal'}
         </button>

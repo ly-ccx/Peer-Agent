@@ -18,7 +18,7 @@ import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMat
 
 type MatterDetailRead = ReturnType<typeof useMatterDetail>;
 type DecisionAnswer = { optionId: string; text?: never } | { optionId?: never; text: string };
-const actorLabels: Record<string, string> = { user: '你', main_bot: '主 Bot', host: '宿主', worker: '子 Agent' };
+const actorLabels: Record<string, string> = { user: '你', main_bot: '主机器人', host: '执行端', worker: '协作助手' };
 const activityLabels: Record<string, string> = {
   matter_created: '建立任务书', matter_delivered: '验收结项', matter_reopened: '重开任务书', matter_cancelled: '取消任务书',
   matter_comment: '静默备注', matter_thread_message: '会话消息', worker_coordination: '协同记录',
@@ -37,7 +37,7 @@ export function runSession(run: MatterRun, workIndex: BotWorkIndex): DrawerSessi
 export function matterRunRole(run: MatterRun, session: DrawerSession | undefined, isZh: boolean) {
   return session?.title || (run.executionMode === 'read_only_review'
     ? (isZh ? '审阅' : 'Review')
-    : (run.role === 'worker' ? (isZh ? '子 Agent' : 'Worker') : run.role));
+    : (run.role === 'worker' ? (isZh ? '协作助手' : 'Worker') : run.role));
 }
 
 export function matterRunModel(session: DrawerSession | undefined, isZh: boolean) {
@@ -254,7 +254,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
             {read.threadError ? <p>{isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({read.threadError})</p> : null}
             {remainingMessages.length ? <ol className="matter-timeline">
               {remainingMessages.map(message => <li key={message.id}><PeerIcon name={message.kind === 'agent_reply' ? 'agentOrbit' : 'userRound'} size={12} />
-                <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主 Bot' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
+                <div><strong>{message.kind === 'agent_reply' ? (isZh ? '主机器人' : 'Bot') : (isZh ? '你' : 'You')}</strong><p>{message.content}</p>
                   {message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])}
                     steps={message.directSteps} onOpenEvidence={ref => onEvidence(ref, message.turnId)} i18n={i18n} /> : null}
                   {message.pending ? <small>{i18n.t('projectAgent.chat.receivedWaiting')}</small> : null}</div>
@@ -267,7 +267,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
     {matter ? <form className="matter-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
       <div className="ws-actions" role="group" aria-label={isZh?'输入用途':'Compose as'}>
         {decision && <button type="button" aria-pressed={mode==='decision'} onClick={()=>setMode('decision')}>{isZh?'回答决定':'Answer decision'}</button>}
-        <button type="button" aria-pressed={mode==='message' || (!decision && mode==='decision')} onClick={()=>setMode('message')}>{isZh?'向主 Bot 发消息':'Message Bot'}</button>
+        <button type="button" aria-pressed={mode==='message' || (!decision && mode==='decision')} onClick={()=>setMode('message')}>{isZh?'给主机器人发消息':'Message Bot'}</button>
         <button type="button" aria-pressed={mode==='comment'} onClick={()=>setMode('comment')}>{isZh?'静默备注':'Silent comment'}</button>
       </div><label htmlFor={`matter-input-${matterId}`}>{isZh ? '发到' : 'Send to'} #{matter.number} · {matter.title}</label>
       {quote ? <p>#{quote.seq} {quote.body}<button type="button" className="matter-text-button"
@@ -279,7 +279,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
           onKeyDown={event => {
             if (event.key !== 'Enter' || event.shiftKey || composition.keyDown(event.nativeEvent)) return;
             event.preventDefault(); void send();
-          }} placeholder={mode==='comment' ? (isZh?'添加备注，不唤醒 Bot…':'Add a note without waking the Bot…') : decision && mode==='decision' ? (isZh ? '输入你的决定…' : 'Type your decision…') : (isZh ? '输入内容…' : 'Write a message…')} />
+          }} placeholder={mode==='comment' ? (isZh?'添加备注，机器人不会收到提醒…':'Add a note without waking the Bot…') : decision && mode==='decision' ? (isZh ? '输入你的决定…' : 'Type your decision…') : (isZh ? '输入内容…' : 'Write a message…')} />
         <button className="matter-ghost matter-keycap" type="submit" disabled={busy || !draft.trim()}>
           {isZh ? '发送' : 'Send'}
         </button>

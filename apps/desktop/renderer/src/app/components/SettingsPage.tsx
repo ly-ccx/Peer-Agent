@@ -162,18 +162,12 @@ function SettingsPageContent({
       <aside className="settings-nav" aria-label={i18n.t('app.settings')}>
         <header className="settings-nav-header">
           <button type="button" onClick={() => navigate(onBack)} aria-label={i18n.t('app.settings')}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M19 12H5" />
-              <path d="m12 19-7-7 7-7" />
-            </svg>
+            <PeerIcon name="back" size={18} />
             <strong>{i18n.t('app.settings')}</strong>
           </button>
         </header>
         <div className="settings-nav-search">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="7" />
-            <path d="m21 21-4.3-4.3" />
-          </svg>
+          <PeerIcon name="search" size={15} />
           <input
             type="search"
             value={query}

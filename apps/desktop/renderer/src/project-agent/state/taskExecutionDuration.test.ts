@@ -56,7 +56,7 @@ test('tooltip includes valid timestamps and meaningful queue wait, without infer
   const format = new Intl.DateTimeFormat(zh.locale, { dateStyle: 'medium', timeStyle: 'medium' });
   assert.equal(taskExecutionTitle(timing, zh), [
     `发起：${format.format(Date.parse(running.spawnedAt))}`,
-    `实际开跑：${format.format(Date.parse(running.startedAt))}`,
+    `开始处理：${format.format(Date.parse(running.startedAt))}`,
     `结束：${format.format(Date.parse(endedAt))}`,
     '排队等待：2 分 0 秒',
   ].join('\n'));

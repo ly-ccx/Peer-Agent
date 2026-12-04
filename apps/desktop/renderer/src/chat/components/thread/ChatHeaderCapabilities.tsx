@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { MotionSurface } from '../../../app/components/MotionSurface';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type {
@@ -340,22 +341,7 @@ export function ChatHeaderCapabilities({
         title={i18n.t('header.capabilities.title')}
         onClick={() => setOpen((v) => !v)}
       >
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="m12 3 8.5 5v8L12 21l-8.5-5V8Z" />
-          <path d="M12 12 3.5 8" />
-          <path d="m12 12 8.5-4" />
-          <path d="M12 12v9" />
-        </svg>
+        <PeerIcon name="package" size={14} />
         <span className="chat-header-cap-count">{total}</span>
       </button>
       <MotionSurface>{open ? (
@@ -383,20 +369,7 @@ export function ChatHeaderCapabilities({
                             aria-expanded={isExpanded}
                             onClick={() => toggleExpandedItem(service.id, setExpandedServices)}
                           >
-                            <svg
-                              className={`chat-header-cap-service-caret${isExpanded ? ' expanded' : ''}`}
-                              width="12"
-                              height="12"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="2.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              aria-hidden="true"
-                            >
-                              <path d="m9 18 6-6-6-6" />
-                            </svg>
+                            <PeerIcon name="chevronRight" size={12} className={`chat-header-cap-service-caret${isExpanded ? ' expanded' : ''}`} />
                             <span className={`chat-header-cap-dot tone-${service.tone}`} aria-hidden="true" />
                             <span className="chat-header-cap-service-name" title={service.name}>
                               {service.name}
@@ -436,20 +409,7 @@ export function ChatHeaderCapabilities({
                                 toggleExpandedItem(builtinGroup.key, setExpandedBuiltinGroups)
                               }
                             >
-                              <svg
-                                className={`chat-header-cap-service-caret${isExpanded ? ' expanded' : ''}`}
-                                width="12"
-                                height="12"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="2.5"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                aria-hidden="true"
-                              >
-                                <path d="m9 18 6-6-6-6" />
-                              </svg>
+                              <PeerIcon name="chevronRight" size={12} className={`chat-header-cap-service-caret${isExpanded ? ' expanded' : ''}`} />
                               <span className="chat-header-cap-service-name">
                                 {i18n.t(builtinGroup.labelKey)}
                               </span>
@@ -509,19 +469,7 @@ export function ChatHeaderCapabilities({
           {onOpenTools ? (
             <button type="button" className="chat-header-cap-manage" onClick={handleManage}>
               <span>{i18n.t('header.capabilities.manage')}</span>
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="m9 18 6-6-6-6" />
-              </svg>
+              <PeerIcon name="chevronRight" size={13} />
             </button>
           ) : null}
         </div>

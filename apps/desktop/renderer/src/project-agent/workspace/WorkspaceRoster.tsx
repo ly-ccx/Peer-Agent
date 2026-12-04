@@ -1,3 +1,4 @@
+import { useDesktopI18n } from '../../app/I18nContext';
 import { PeerIcon } from '../../ui/icons';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -52,6 +53,7 @@ export function WorkspaceRoster({
   zh: boolean;
   children: ReactNode;
 }) {
+  const i18n = useDesktopI18n();
   const [order, setOrder] = useState(() => parsePins(localStorage.getItem(PIN_ORDER_KEY)));
   useEffect(() => {
     const receive = (e: StorageEvent) => {
@@ -183,7 +185,7 @@ export function WorkspaceRoster({
         tabIndex={0}
         role={tile || entry.group ? 'option' : 'group'}
         aria-selected={tile || entry.group ? selected : undefined}
-        aria-label={entry.name + ' · ' + label(entry)}
+        aria-label={(tile && entry.key === globalId ? i18n.t('globalBot.row.pinned', { name: entry.name }) : entry.name) + ' · ' + label(entry)}
         onClick={tile || entry.group ? () => open(entry) : undefined}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;

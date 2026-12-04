@@ -1,7 +1,7 @@
-import { MotionSurface } from './MotionSurface';
-import { selectionNavigation } from './selectionNavigation';
-import { useInteractionLayer } from '../hooks/useInteractionLayer';
-import { isImeKey } from '../../chat/state/compositionGuard';
+import { MotionSurface } from '../../../renderer/src/app/components/MotionSurface';
+import { selectionNavigation } from '../../../renderer/src/app/components/selectionNavigation';
+import { useInteractionLayer } from '../../../renderer/src/app/hooks/useInteractionLayer';
+import { isImeKey } from '../../../renderer/src/chat/state/compositionGuard';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';

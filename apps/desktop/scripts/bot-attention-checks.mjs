@@ -47,7 +47,7 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   await page.keyboard.press('Escape'); await panel.waitFor({ state: 'detached' });
   assert.equal(await firstRow.locator('.bot-badge').evaluate(node => document.activeElement === node), true);
   await attentionNative('failRead');
-  const globalButton = page.locator('.bot-dock-actions').getByRole('button', { name: /^需要你 \d+$/ });
+  const globalButton = page.locator('.bot-dock-actions').getByRole('button', { name: /^待你处理 \d+ 项$/ });
   await globalButton.click(); await panel.waitFor();
   await panel.getByRole('alert').waitFor();
   await panel.getByRole('button', { name: '重新读取', exact: true }).click();

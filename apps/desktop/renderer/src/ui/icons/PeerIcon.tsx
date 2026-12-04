@@ -2,6 +2,23 @@ import type { ReactNode, SVGProps } from 'react';
 import lucideLicense from './LUCIDE-LICENSE?raw';
 
 export type PeerIconName =
+  | 'download'
+  | 'pin'
+  | 'package'
+  | 'trash'
+  | 'grip'
+  | 'wrench'
+  | 'calendar'
+  | 'home'
+  | 'pinFilled'
+  | 'restoreHistory'
+  | 'zoomOut'
+  | 'zoomIn'
+  | 'target'
+  | 'folderPlus'
+  | 'filePlus'
+  | 'monitor'
+  | 'play'
   | 'loader'
   | 'globe'
   | 'folder'
@@ -69,8 +86,25 @@ export type PeerIconName =
   | 'moon';
 
 const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
+  download: <><circle cx="12" cy="12" r="9" /><path d="M12 7v9" /><path d="m8.5 12.5 3.5 3.5 3.5-3.5" /></>,
+  pin: <path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z" />,
+  package: <><path d="M12 3 4 7v10l8 4 8-4V7l-8-4Z" /><path d="m4 7 8 4 8-4" /><path d="M12 11v10" /></>,
+  trash: <><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="m19 6-1 14H6L5 6" /><path d="M10 11v5M14 11v5" /></>,
+  grip: <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" />,
+  wrench: <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />,
+  calendar: <><path d="M8 2v3M16 2v3M4 9h16" /><rect x="3" y="4" width="18" height="17" rx="2" /><path d="m9 14 2 2 4-4" /></>,
+  home: <path d="M3 9.5 12 3l9 6.5V21a1 1 0 0 1-1 1h-5v-7h-6v7H4a1 1 0 0 1-1-1z" />,
+  pinFilled: <path fill="currentColor" d="M8 3a1 1 0 0 0-.99 1.14L7.8 9.7l-2.5 2.5A1 1 0 0 0 5 12.9V15a1 1 0 0 0 1 1h5v6a1 1 0 1 0 2 0v-6h5a1 1 0 0 0 1-1v-2.1a1 1 0 0 0-.3-.7l-2.5-2.5 1.79-5.56A1 1 0 0 0 17 3H8Z" />,
+  restoreHistory: <><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v6h6" /></>,
+  zoomIn: <><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /><line x1="11" y1="8" x2="11" y2="14" /><line x1="8" y1="11" x2="14" y2="11" /></>,
+  zoomOut: <><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /><line x1="8" y1="11" x2="14" y2="11" /></>,
+  target: <><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1.5" /></>,
+  folderPlus: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10H3zM9 13h6m-3-3v6" />,
+  filePlus: <path d="M5 3h9l5 5v13H5zM14 3v5h5M9 14h6m-3-3v6" />,
+  monitor: <><rect x="3" y="4" width="18" height="13" rx="1.5" /><path d="M8 21h8M12 17v4" /></>,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z" /></>,
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
+  play: <path d="m8 4 12 8-12 8z" />,
   loader: <path d="M20 12a8 8 0 1 1-5.5-7.6" />,
   back: (
     <>

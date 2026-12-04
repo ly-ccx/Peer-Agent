@@ -13,7 +13,7 @@ test('sidebar mounts the task tree under each workspace and does not jump on wor
   assert.match(source, /handleActivateWorkspace\(wsPath\)/);
   assert.doesNotMatch(source, /handleOpenWorkspaceHome\(ws\.path\)/);
   assert.match(source, /设为当前工作区/);
-  assert.match(source, /未归属/);
+  assert.match(source, /未归入项目/);
 });
 
 test('sidebar auto-opens active or focused workspace without accordion-collapsing other groups', async () => {

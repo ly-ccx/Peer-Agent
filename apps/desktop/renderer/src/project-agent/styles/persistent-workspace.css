@@ -557,7 +557,7 @@
 }
 
 .ws-point[data-state='working'] {
-  animation: motion-pulse-soft 1.8s var(--za-ease-standard) infinite;
+  animation: motion-pulse-soft var(--za-motion-attention-pulse) var(--za-ease-standard) infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .ws-point[data-state='working'] {

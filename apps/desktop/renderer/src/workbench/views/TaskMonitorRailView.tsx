@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { useEffect, useMemo, useState } from 'react';
 import { useMotionPresence } from '../../app/hooks/useMotionPresence.ts';
 import {
@@ -37,96 +38,56 @@ import type { DropdownOption } from '../../app/components/dropdownMenu';
  * - 产出复用任务总览投影（含治理 ref 过滤与上限截断），禁止放宽。
  */
 
-const ICON_PROPS = {
-  width: 14,
-  height: 14,
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function BranchIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <circle cx="6" cy="5" r="2.2" />
-      <circle cx="6" cy="19" r="2.2" />
-      <circle cx="18" cy="9" r="2.2" />
-      <path d="M6 7.2v9.6M8.2 5h5.3A2.5 2.5 0 0 1 16 7.5V9" />
-    </svg>
+    <PeerIcon name="gitBranch" size={14} />
   );
 }
 
 function FolderIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <path d="M3 7a2 2 0 0 1 2-2h3.6l1.8 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-    </svg>
+    <PeerIcon name="folder" size={14} />
   );
 }
 
 function DeviceIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <rect x="3" y="4" width="18" height="13" rx="1.5" />
-      <path d="M8 21h8M12 17v4" />
-    </svg>
+    <PeerIcon name="monitor" size={14} />
   );
 }
 
 function TerminalIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M7 9.5l3 2.5-3 2.5M12.5 15h4" />
-    </svg>
+    <PeerIcon name="terminal" size={14} />
   );
 }
 
 function HammerIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <path d="m14.5 5.5 4 4L21 7l-4.5-4.5-2 2z" />
-      <path d="m13 7-8.5 8.5a2.1 2.1 0 0 0 3 3L16 10" />
-    </svg>
+    <PeerIcon name="pencil" size={14} />
   );
 }
 
 function GlobeIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
-    </svg>
+    <PeerIcon name="globe" size={14} />
   );
 }
 
 function ArtifactIcon({ kind }: { readonly kind: 'code' | 'file' | 'image' }) {
   if (kind === 'image') {
     return (
-      <svg {...ICON_PROPS}>
-        <rect x="3" y="4" width="18" height="16" rx="2" />
-        <circle cx="8.5" cy="9.5" r="1.6" />
-        <path d="m21 16-5-5-9 9" />
-      </svg>
+      <PeerIcon name="image" size={14} />
     );
   }
   return (
-    <svg {...ICON_PROPS}>
-      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-      <path d="M14 3v5h5" />
-    </svg>
+    <PeerIcon name="fileText" size={14} />
   );
 }
 
 function CheckIcon() {
   return (
-    <svg {...ICON_PROPS}>
-      <path d="M20 6 9 17l-5-5" />
-    </svg>
+    <PeerIcon name="check" size={14} />
   );
 }
 
@@ -369,7 +330,7 @@ export function TaskMonitorRailView({
             aria-label={isZh ? '收起任务监控卡片' : 'Close task monitor'}
             onClick={onClose}
           >
-            <svg {...ICON_PROPS}><path d="M18 6 6 18M6 6l12 12" /></svg>
+            <PeerIcon name="close" size={14} />
           </button>
         </header>
         <div className="task-monitor-scroll">

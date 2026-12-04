@@ -24,9 +24,7 @@ export function BotProjectFolder({ path, pathExists, rebinding, feedback: rebind
       <div className="bot-overview-folder" data-missing={folderMissing ? 'true' : undefined}>
         <div className="bot-overview-folder-main">
           <span className="bot-overview-folder-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M3.5 7.5a2 2 0 0 1 2-2h4.1l2 2H18.5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
-            </svg>
+            <PeerIcon name="folder" />
           </span>
           <div className="bot-overview-folder-copy">
             <strong>{folderName}</strong>

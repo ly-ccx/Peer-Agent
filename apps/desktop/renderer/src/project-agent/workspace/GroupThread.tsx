@@ -482,7 +482,7 @@ export function GroupThread({
           onChange={e => { setCaret(e.target.selectionStart); change(e.target.value); }}
           placeholder={
             zh
-              ? '输入 @ 提及群内 Bot，或 /new 开启新对话…'
+              ? '输入 @ 提及群内机器人，或用 /new 开始新对话…'
               : 'Mention a member with @, or start a conversation with /new…'
           }
           onKeyDown={(e) => {

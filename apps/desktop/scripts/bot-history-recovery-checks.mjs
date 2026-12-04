@@ -77,7 +77,7 @@ export async function checkHistoryRecovery({ page, until, report, captureDirecto
     const fits = () => control.evaluate(element => element.scrollWidth <= element.clientWidth + 1);
     const retire = control.getByRole('button', { name: '保留成果并结束旧执行', exact: true });
     await capture('inspection');
-    await control.getByRole('button', { name: '保全历史并安全继续', exact: true }).click();
+    await control.getByRole('button', { name: '保留历史并继续', exact: true }).click();
     // Each historical work plus the stopped child task offers its own retire action.
     await until(() => retire.count(), count => count === historicalWorks.length + 1);
     await control.getByText(stoppedChildTitle, { exact: true }).waitFor();

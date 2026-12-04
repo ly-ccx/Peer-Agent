@@ -318,18 +318,7 @@ function SectionLink({
         </span>
       ) : null}
       <span className="task-overview-section-link__arrow" aria-hidden="true">
-        <svg
-          width="12"
-          height="12"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="m9 18 6-6-6-6" />
-        </svg>
+        <PeerIcon name="chevronRight" size={12} />
       </span>
     </button>
   );
@@ -1253,7 +1242,7 @@ function ResultCard({
   useShatterExitCollapse(phase, hostRef);
   const summary = item.planProgress
     ? `${item.planProgress.total} 项标准通过 · ${item.planProgress.completed} 项完成 · 无已知风险`
-    : 'Peer 已完成并带回 Evidence · 无已知风险';
+    : 'Peer 已完成任务并提供证据 · 暂无已知风险';
   const pct = progressPercent(item);
   const celebrating = phase === 'celebrating' || phase === 'exiting';
   const shattering = celebrating;

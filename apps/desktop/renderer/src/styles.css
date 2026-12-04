@@ -5,13 +5,10 @@
 @import "./ui/boolean-controls/boolean-controls.css";
 @import "./ui/icons/icons.css";
 @import "./styles/shell.css";
-@import "./styles/task-overview.css";
-@import "./styles/global-workbench.css";
+@import "./styles/workbench-controls.css";
 @import "./styles/card.css";
-@import "./styles/fallback.css";
 @import "./styles/composer.css";
 @import "./appearance/appearance.css";
-@import "./chat/styles/sidebar.css";
 @import "./chat/styles/thread.css";
 @import "./chat/styles/message.css";
 @import "./chat/styles/timeline.css";
@@ -24,7 +21,6 @@
 @import "./styles/tooltip.css";
 @import "./styles/confirm-dialog.css";
 @import "./chat/styles/chat-surface.css";
-@import "./styles/sidebar.css";
 @import "./styles/updater.css";
 @import "./styles/workbench.css";
 @import './styles/particle-shatter.css';

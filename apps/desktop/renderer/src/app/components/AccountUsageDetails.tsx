@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import type { ReactNode } from "react";
 import type { LlmSubscriptionQuota } from '@peer-agent/protocol';
 import { usageAuth, usageDimension, usageFailure, usageMoney, usageNumber, usagePeriod, usageScope, usageSource, usageTime, usageWindow, usageWindows } from './accountUsagePresentation';
@@ -25,7 +26,7 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget }: {
         {badge && <span className="account-usage-badge">{badge}</span>}
       </div>
       <button type="button" className="account-usage-refresh" disabled={loading} onClick={onRefresh} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 7A7 7 0 0 1 18 6l2 2M4 16l2 2a7 7 0 0 0 11.9-1" /></svg>
+        <PeerIcon name="refresh" size={14} />
         <span>{loading ? (zh ? '查询中…' : 'Loading…') : quota ? (zh ? '刷新' : 'Refresh') : (zh ? '查询' : 'Query')}</span>
       </button>
     </div>

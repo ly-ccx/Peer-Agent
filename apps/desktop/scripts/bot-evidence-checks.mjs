@@ -45,7 +45,7 @@ export async function checkBotEvidence({ page, until, report, captureDirectory, 
   const open = async index => {
     await list.locator('button').nth(index).click();
     await view.waitFor();
-    await view.locator('.bot-evidence-content, .bot-evidence-empty').waitFor();
+    await view.locator('.bot-evidence-content, .bot-evidence-empty, .bot-command-output').first().waitFor();
     assert.equal(await view.locator('details[open]').count(),0);
     assert.doesNotMatch(await view.innerText(), /tool-result:\/\/|NOT_FOUND|BODY_NOT_SAVED/);
   };
@@ -79,7 +79,7 @@ export async function checkBotEvidence({ page, until, report, captureDirectory, 
   assert.equal(await view.getAttribute('data-availability'),'not_found');
   assert.match(await view.innerText(),/这条来源记录未找到/);
   await restore(); await open(4);
-  assert.equal(await view.locator('.bot-evidence-content').innerText(),'回归通过：5 项检查完成。');
+  assert.equal(await view.locator('.bot-command-output[data-stream="stdout"] pre').innerText(),'回归通过：5 项检查完成。');
   await view.locator('summary').click();
   // Opening the native disclosure precedes its content-visibility commit.
   assert.match(await until(()=>view.innerText(),text=>/rc-evidence-4/.test(text)),/rc-evidence-4/);

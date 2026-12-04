@@ -14,7 +14,7 @@ function RetainedInput({ entry, isZh, registry }: { readonly entry: InteractiveE
     return <InteractiveOwnerRecovery session={session} isZh={isZh} onAbandoned={async () => { await abandonInteractiveLayout(entry.reference.owner); await registry.close(entry.reference); }} />;
   if (entry.uses || !state.dirty && !state.composing) return null;
   return <details><summary><PeerIcon name="chevronRight" size={12} />{session.content.title} · {isZh ? '有未保存条件' : 'Unsaved conditions'}</summary>
-    <p>{isZh ? '回到原 Bot 的交互结果继续处理，或复制保留的原始输入。保存中断输入不会改变已生效条件。' : 'Return to the original Bot’s result, or copy the preserved raw input. Saving interrupted input does not change effective conditions.'}</p>
+    <p>{isZh ? '可以回到原机器人的交互结果继续，也可以复制上次的输入。保存这些输入不会更改已生效的条件。' : 'Return to the original Bot’s result, or copy the preserved raw input. Saving interrupted input does not change effective conditions.'}</p>
     <textarea readOnly rows={Math.min(8, Math.max(3, Object.keys(session.content.stateSchema).length))} value={interactiveRecoveryText(session.content, state, isZh)} aria-label={isZh ? '保留的交互输入' : 'Preserved interactive input'} />
     <button type="button" className="ui-button is-compact" onClick={() => { session.preserveInterruptedComposition(); void session.flush().then(saved => { if (!saved) return session.recheckOwner(); }); }}>{isZh ? '保留中断输入并重试保存' : 'Preserve interrupted input and retry saving'}</button>
   </details>;
@@ -28,13 +28,13 @@ function LayoutRecovery({ session, isZh, onChecked }: { readonly session: Resour
     setBusy(true);
     try {
       if (await confirm({ title: isZh ? '放弃旧布局改动？' : 'Discard old layout changes?',
-        message: isZh ? '工作区已更换 Bot。可以放弃旧布局中尚未保存的标签顺序和读位。' : 'This workspace has a different Bot. You can discard unsaved tab order and reading positions from the old layout.',
+        message: isZh ? '工作区已更换机器人。可以舍弃旧布局中未保存的标签顺序和阅读位置。' : 'This workspace has a different Bot. You can discard unsaved tab order and reading positions from the old layout.',
         confirmText: isZh ? '放弃布局改动' : 'Discard layout changes', cancelText: isZh ? '保留' : 'Keep', tone: 'danger' })) {
         onChecked(await abandonInteractiveLayout(session.owner));
       }
     } finally { setBusy(false); }
   };
-  return <p>{isZh ? '旧 Bot 的布局改动无法保存。' : 'Layout changes for the previous Bot cannot be saved.'}
+  return <p>{isZh ? '无法为原机器人保存布局更改。' : 'Layout changes for the previous Bot cannot be saved.'}
     <button type="button" className="ui-button is-compact" disabled={busy} onClick={() => void abandon()}>{isZh ? '放弃旧布局改动' : 'Discard old layout changes'}</button></p>;
 }
 export function InteractiveContinuity() {

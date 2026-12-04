@@ -40,7 +40,6 @@
 .bot-column-top,
 .bot-search-frame,
 .bot-search,
-.bot-need-filter,
 .bot-list,
 .bot-app-menu,
 .bot-column-footer,
@@ -361,59 +360,11 @@
   outline: 0;
 }
 
-.bot-need-filter {
-  flex: 0 0 auto;
-  margin-right: 5px;
-  padding: 5px 8px;
-  color: var(--graphite-soft);
-  font: inherit;
-  font-size: 11px;
-  background: transparent;
-  border: 0;
-  border-radius: var(--ui-radius-control-compact);
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    color var(--za-motion-fast) var(--za-ease-standard),
-    background var(--za-motion-fast) var(--za-ease-standard),
-    border-color var(--za-motion-fast) var(--za-ease-standard);
-}
-
-.bot-need-filter.is-on {
-  color: var(--graphite-base);
-  background: var(--chrome-hover);
-  box-shadow: inset 0 0 0 1px var(--chrome-hairline);
-}
-
-.bot-need-filter:hover {
-  color: var(--graphite-base);
-  background: var(--chrome-hover);
-}
-
 .bot-list {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
-}
-
-.bot-list-scroll {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.bot-list-pinned {
-  flex: none;
-}
-
-.bot-list-pinned-divider {
-  height: 1px;
-  margin: 8px 0;
-  background: var(--chrome-hairline);
 }
 
 .bot-column .bot-list-project-entry {
@@ -1130,8 +1081,7 @@
 .bot-column-resizer:focus-visible,
 .bot-row:focus-visible,
 .bot-new:focus-visible,
-.bot-upgrade:focus-visible,
-.bot-need-filter:focus-visible {
+.bot-upgrade:focus-visible {
   outline: 2px solid var(--azure-seal);
   outline-offset: 1px;
 }

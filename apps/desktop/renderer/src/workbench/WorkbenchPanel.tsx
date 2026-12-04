@@ -36,29 +36,15 @@ interface TabDef {
   readonly icon: ReactElement;
 }
 
-const ICON_PROPS = {
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function MaximizeIcon() {
   return (
-    <svg width="16" height="16" {...ICON_PROPS}>
-      <path d="M9 3H3v6M15 3h6v6M9 21H3v-6M15 21h6v-6" />
-    </svg>
+    <PeerIcon name="maximize" size={16} />
   );
 }
 
 function RestoreIcon() {
   return (
-    <svg width="16" height="16" {...ICON_PROPS}>
-      <path d="M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6" />
-    </svg>
+    <PeerIcon name="restore" size={16} />
   );
 }
 
@@ -68,11 +54,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '计划',
     labelEn: 'Plan',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <circle cx="12" cy="12" r="9" />
-        <circle cx="12" cy="12" r="5" />
-        <circle cx="12" cy="12" r="1.5" />
-      </svg>
+      <PeerIcon name="target" size={15} />
     ),
   },
   {
@@ -80,12 +62,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '浏览器',
     labelEn: 'Browser',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <circle cx="12" cy="12" r="9" />
-        <path d="M3 12h18" />
-        <path d="M12 3a14 14 0 0 1 0 18" />
-        <path d="M12 3a14 14 0 0 0 0 18" />
-      </svg>
+      <PeerIcon name="globe" size={15} />
     ),
   },
   {
@@ -93,9 +70,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '文件',
     labelEn: 'Files',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-      </svg>
+      <PeerIcon name="folder" size={15} />
     ),
   },
   {
@@ -103,11 +78,7 @@ const TABS: readonly TabDef[] = [
     labelZh: '文档',
     labelEn: 'Documents',
     icon: (
-      <svg width="15" height="15" {...ICON_PROPS}>
-        <path d="M6 3h8l4 4v14H6z" />
-        <path d="M14 3v5h5" />
-        <path d="M9 13h6M9 17h6" />
-      </svg>
+      <PeerIcon name="fileText" size={15} />
     ),
   },
 ];

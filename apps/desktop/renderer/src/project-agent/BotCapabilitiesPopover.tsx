@@ -76,7 +76,7 @@ export function BotCapabilitiesButton({
         title={triggerTitle}
         onClick={() => setOpen((current) => !current)}
       >
-        <PeerIcon name="agentFacet" size={16} strokeWidth={1.75} />
+        <PeerIcon name="agentFacet" size={16} />
         {count > 0 ? <span className="bot-cap-trigger-count">{count}</span> : null}
         {!isInherited && capabilities.hasOverrides ? (
           <span className="bot-cap-override-dot" aria-hidden="true" />

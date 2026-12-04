@@ -80,7 +80,7 @@ export function SkillDetailDialog({
             <Switch
               checked={current.enabled}
               disabled={reader.loading || toggling || uninstalling}
-              aria-label="挂载到当前机器人"
+              aria-label="添加到当前机器人"
               onClick={(event) => event.stopPropagation()}
               onCheckedChange={async (enabled) => {
                 setToggling(true); setError(null);
@@ -96,7 +96,7 @@ export function SkillDetailDialog({
           </header>
 
           <div className="skill-detail-meta">
-            <span>{current.scope === 'workspace' ? '仅当前机器人可用' : '所有机器人均可挂载'}</span>
+            <span>{current.scope === 'workspace' ? '仅当前机器人可用' : '可添加到任意机器人'}</span>
             {detail?.sourcePath ? <code>{detail.sourcePath}</code> : null}
           </div>
 

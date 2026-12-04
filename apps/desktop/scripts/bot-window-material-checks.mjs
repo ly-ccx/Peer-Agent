@@ -51,7 +51,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
   const choose = async (theme, material, inspect = false) => {
     await openAppearance();
     await page.getByRole('radio', { name: theme === 'dark' ? '深色' : '浅色', exact: true }).click();
-    if (nativeGlass) await page.getByRole('group', { name: '窗口材质', exact: true }).getByRole('button', { name: material === 'glass' ? '毛玻璃' : '实色', exact: true }).click();
+    if (nativeGlass) await page.getByRole('radiogroup', { name: '窗口材质', exact: true }).getByRole('radio', { name: material === 'glass' ? '毛玻璃' : '实色', exact: true }).click();
     await until(() => page.evaluate(() => [document.documentElement.dataset.theme, document.documentElement.dataset.windowMaterial]),
       state => state[0] === theme && (!nativeGlass || state[1] === material));
     if (inspect) await inspectSettings(theme, material);
@@ -61,11 +61,11 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     await page.setViewportSize({ width: 1280, height: 860 });
     await openAppearance();
     if (nativeGlass) {
-      const controls = page.getByRole('group', { name: '窗口材质', exact: true });
+      const controls = page.getByRole('radiogroup', { name: '窗口材质', exact: true });
       for (const [label, value] of [['实色', 'solid'], ['毛玻璃', 'glass']]) {
-        const button = controls.getByRole('button', { name: label, exact: true });
+        const button = controls.getByRole('radio', { name: label, exact: true });
         await button.focus(); await button.press('Space');
-        await until(() => button.getAttribute('aria-pressed'), value => value === 'true');
+        await until(() => button.getAttribute('aria-checked'), value => value === 'true');
         await until(() => page.evaluate(() => window.peerAgent.getSettings()), settings => settings.appearance?.windowMaterial === value);
       }
     }
@@ -140,7 +140,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     if (!await page.locator('.app-settings-page').count()) await openAppearance();
     const originalMode = previous.appearance?.mode ?? 'system';
     await page.getByRole('radio', { name: ({ dark: '深色', light: '浅色', system: '跟随系统' })[originalMode], exact: true }).click();
-    if (nativeGlass) await page.getByRole('group', { name: '窗口材质', exact: true }).getByRole('button', {
+    if (nativeGlass) await page.getByRole('radiogroup', { name: '窗口材质', exact: true }).getByRole('radio', {
       name: previous.appearance?.windowMaterial === 'solid' ? '实色' : '毛玻璃', exact: true,
     }).click();
     await closeAppearance();

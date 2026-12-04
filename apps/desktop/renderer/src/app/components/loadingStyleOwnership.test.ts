@@ -18,5 +18,5 @@ test('MCP remains styled when mounted directly inside capabilities', () => {
   assert.match(read('./McpSettingsPanel.tsx'), /import '\.\/settings-controls\.css'/);
   assert.match(read('./mcp-settings.css'), /\.mcp-settings-layout/);
   assert.doesNotMatch(read('../../styles/settings-page.css'), /\.mcp-settings-layout/);
-  for (const component of ['SettingsPage', 'AppshotsPanel']) assert.match(read(`./${component}.tsx`), /import '\.\/settings-controls\.css'/);
+  assert.match(read('./SettingsPage.tsx'), /import '\.\/settings-controls\.css'/);
 });
