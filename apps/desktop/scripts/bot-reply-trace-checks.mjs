@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import { selectBotByName } from './bot-reply-details-checks.mjs';
 
 export function replyTraceHistory(workspacePath) {
@@ -26,7 +27,9 @@ export function replyTraceHistory(workspacePath) {
     tool('log', 'read_file', 56_300, 2_080,
       { path: '/Users/admin/.peer-agent/project-runtime/kxt/inbox.jsonl' }, { ok: true, lines: 40 }, { verb: 'read', targetSummary: '.peer-agent/project-runtime/kxt/inbox.jsonl' }),
     tool('fetch-fail', 'bash', 128_000, 400, { command: 'git fetch origin feat/workflow-run-mode' },
-      { ok: false, exitCode: 1, stderr: "fatal: couldn't find remote ref feat/workflow-run-mode" },
+      { ok: false, exitCode: 1, stderr: ["fatal: couldn't find remote ref feat/workflow-run-mode",
+        ...Array.from({ length: 16 }, (_, index) => `retry ${index + 1}: remote ref unavailable`),
+        'fetch failed after final retry'].join('\n') },
       { verb: 'bash', commandPreview: 'git fetch origin feat/workflow-run-mode', errorCode: 'exit 1' }),
     tool('status', 'bash', 132_000, 680,
       { command: 'git worktree list --porcelain && git status --short --branch && git for-each-ref --format="%(refname:short)" refs/heads refs/remotes/origin' },
@@ -53,20 +56,22 @@ export function replyTraceHistory(workspacePath) {
   ];
 }
 
-export async function checkReplyTrace({ page, report, captureDirectory }) {
+export async function auditReplyTrace({ page, report, captureDirectory }) {
   await page.setViewportSize({ width: 1280, height: 850 });
   await selectBotByName(page, 'project-000');
   const pure = page.locator('#bot-msg-trace-pure-reply');
+  const pureAction = pure.locator('.bot-message-action-details');
   const tool = page.locator('#bot-msg-trace-tool-reply');
   const inline = tool.locator('.bot-trace-inline');
   const details = page.locator('.bot-reply-details');
   const narrow = details.locator('.bot-trace-panel');
   const expand = narrow.getByRole('button', { name: '宽画布展开' });
   const wide = page.getByRole('dialog', { name: '回复 Trace 宽画布' });
+  const closeDetails = page.locator(BOT_DETAIL_CLOSE);
   const geometry = [];
   await inline.waitFor();
   assert.equal(await pure.locator('.bot-trace-inline, .bot-turn-process').count(), 0);
-  assert.equal(await pure.locator('.bot-message-action-details').count(), 1);
+  assert.equal(await pureAction.count(), 1);
   assert.match(await inline.textContent(), /7 步.*3m 13s.*3 处异常.*查看 Trace/);
   for (const theme of ['light', 'dark']) {
     await page.setViewportSize({ width: 1280, height: 850 });
@@ -75,25 +80,53 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
       document.documentElement.dataset.palette = 'frost';
     }, theme);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `l0-inline-${theme}.png`) });
-    const footer = await inline.evaluate(node => ({
-      scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, fontSize: getComputedStyle(node).fontSize,
-      height: node.getBoundingClientRect().height,
-    }));
+    const footer = await inline.evaluate(node => {
+      const css = getComputedStyle(node);
+      return {
+        scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, fontSize: css.fontSize,
+        height: node.getBoundingClientRect().height, focusVisible: node.matches(':focus-visible'),
+        outlineOffset: css.outlineOffset, paddingInline: css.paddingInlineStart,
+        marginInlineStart: css.marginInlineStart,
+      };
+    });
     assert.ok(footer.scrollWidth <= footer.clientWidth && footer.fontSize === '12px', JSON.stringify(footer));
+    assert.equal(footer.paddingInline, '6px');
+    assert.equal(footer.marginInlineStart, '-6px');
+    if (theme === 'dark') {
+      assert.equal(footer.focusVisible, true);
+      assert.equal(footer.outlineOffset, '0px');
+    }
     geometry.push({ theme, view: 'inline', ...footer });
-    await page.setViewportSize({ width: 1178, height: 850 });
+    await page.setViewportSize({ width: 1178, height: 920 });
     await inline.click();
     await narrow.waitFor();
     await page.waitForFunction(() => !document.querySelector('.resource-workspace')?.getAnimations().some(animation =>
       animation.playState === 'running' && Number.isFinite(animation.effect?.getComputedTiming().endTime)));
     await narrow.getByText('MATTER_REQUIRED', { exact: true }).click();
     await narrow.locator('.bot-trace-step[open] .bot-trace-preview[data-error="true"]').waitFor();
+    const block = narrow.locator('.bot-trace-step[open] .bot-trace-preview pre').last();
+    // Capture after native details and its content-height animation finish.
+    const preview = await inspectPreview(block);
+    assert.equal(preview.scrollHeight, preview.clientHeight);
+    await closeDetails.waitFor();
+    assert.equal(await narrow.locator('.bot-trace-close').count(), 0);
+    const header = await narrow.locator('.bot-trace-heading').evaluate(node => {
+      const selectors = ['.bot-trace-status > span', 'strong', '.bot-trace-heading-meta'];
+      return selectors.map(selector => {
+        const item = node.querySelector(selector);
+        return { text: item.textContent.trim(), scrollWidth: item.scrollWidth, clientWidth: item.clientWidth };
+      });
+    });
+    assert.deepEqual(header.map(item => item.text), ['有异常', 'project-000', '· 7 步 · 3m 13s']);
+    assert.ok(header.every(item => item.scrollWidth <= item.clientWidth), JSON.stringify(header));
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `narrow-${theme}.png`) });
-    geometry.push({ theme, view: 'narrow', ...await inspectTrace(narrow) });
+    geometry.push({ theme, view: 'narrow', header, preview, ...await inspectTrace(narrow) });
     await narrow.locator('.bot-trace-step[open] > summary').click();
+    await page.setViewportSize({ width: 1178, height: 850 });
     await expand.click();
     await wide.waitFor();
     assert.equal(await wide.getAttribute('aria-modal'), 'true');
+    assert.equal(await wide.locator('.bot-trace-close').count(), 1);
     assert.equal(await wide.getByRole('button', { name: 'DSH 全流' }).getAttribute('aria-pressed'), 'true');
     assert.equal(await wide.locator('.bot-trace-burst').count(), 0);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `wide-${theme}.png`) });
@@ -126,17 +159,53 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
   await narrow.getByRole('button', { name: '概要折叠' }).click();
   await narrow.locator('.bot-trace-burst > summary').click();
   await narrow.locator('.bot-trace-target').getByText('.peer-agent/project-runtime/kxt/inbox.jsonl', { exact: true }).waitFor();
+  const longStep = narrow.locator('[data-trace-key="tool:fetch-fail"]');
+  await longStep.locator('summary').click();
+  const longBlock = longStep.locator('.bot-trace-preview pre').last();
+  const longPreview = await inspectPreview(longBlock);
+  assert.ok(longPreview.scrollHeight > longPreview.clientHeight && longPreview.clientHeight <= 220, JSON.stringify(longPreview));
+  await longStep.locator('summary').click();
   await expand.click();
   await wide.waitFor();
   await page.mouse.click(35, 35);
   await wide.waitFor({ state: 'hidden' });
   await page.waitForFunction(node => node === document.activeElement, await expand.elementHandle());
-  report.replyTrace = { geometry, keyboard: true, failureFilter: true, waterfallFocus: true, legacyPath: true, backdrop: true };
-  // The diagnostic helper expects the hover-action focus contract. This audit
-  // exercised the additional persistent footer as the opener, so close from it.
-  await narrow.getByRole('button', { name: '关闭回复详情' }).click();
+  await closeDetails.click();
   await narrow.waitFor({ state: 'hidden' });
   await page.waitForFunction(node => node === document.activeElement, await inline.elementHandle());
+  await pureAction.focus();
+  await pureAction.press('Enter');
+  await details.waitFor();
+  assert.equal(await details.locator('.bot-trace-close').count(), 0);
+  await page.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
+  await page.waitForFunction(node => node === document.activeElement, await pureAction.elementHandle());
+  report.replyTrace = { geometry, longPreview, keyboard: true, outerClose: true, pureClose: true, failureFilter: true, waterfallFocus: true, legacyPath: true, backdrop: true };
+}
+
+async function inspectPreview(preview) {
+  const node = await preview.elementHandle();
+  await preview.page().waitForFunction(element => {
+    const step = element.closest('.bot-trace-step');
+    return step.open && element.getBoundingClientRect().bottom <= step.getBoundingClientRect().bottom
+      && !step.getAnimations({ subtree: true }).some(animation => animation.playState === 'running');
+  }, node);
+  const measured = await preview.evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const lastLine = [...range.getClientRects()].at(-1);
+    const style = getComputedStyle(element);
+    return {
+      scrollHeight: element.scrollHeight, clientHeight: element.clientHeight, overflow: style.overflowY, scrollTop: element.scrollTop,
+      scrollWidth: element.scrollWidth, clientWidth: element.clientWidth,
+      blockBottom: element.getBoundingClientRect().bottom, lastLineBottom: lastLine.bottom,
+      stepBottom: element.closest('.bot-trace-step').getBoundingClientRect().bottom,
+    };
+  });
+  assert.ok(measured.overflow === 'auto' && measured.blockBottom <= measured.stepBottom
+    && measured.lastLineBottom <= measured.blockBottom + 1 && measured.scrollWidth <= measured.clientWidth, JSON.stringify(measured));
+  return measured;
 }
 
 async function inspectTrace(panel) {

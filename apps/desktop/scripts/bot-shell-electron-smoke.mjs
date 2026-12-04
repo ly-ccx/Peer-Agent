@@ -29,7 +29,7 @@ import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
-import { checkReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
+import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
@@ -1062,6 +1062,8 @@ try {
   }
   if (l1Smoke) {
     await runL1Smoke();
+  } else if (replyTraceAudit) {
+    await auditReplyTrace({ page, report, captureDirectory: artifactDirectory ?? root });
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
     await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),
@@ -1142,8 +1144,6 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotMessageColors({ page, until, report, captureDirectory: root });
-  } else if (replyTraceAudit) {
-    await checkReplyTrace({ page, report, captureDirectory: artifactDirectory ?? root });
   } else if (args.includes('--chat-details-only')) {
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();

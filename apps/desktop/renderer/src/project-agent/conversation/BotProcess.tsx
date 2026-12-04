@@ -29,13 +29,12 @@ export function useTraceClock(running: boolean) {
   return now;
 }
 
-export function BotProcess({ row, botName, workspacePath, i18n, disclosure, onClose }: {
+export function BotProcess({ row, botName, workspacePath, i18n, disclosure }: {
   readonly row: Exclude<ConversationDisplayRow, { type: 'separator' }>;
   readonly botName: string;
   readonly workspacePath?: string;
   readonly i18n: I18nRuntime;
   readonly disclosure: ProcessDisclosure;
-  readonly onClose?: () => void;
 }) {
   const running = isActivityRunning(row.activity ?? null);
   const now = useTraceClock(running);
@@ -50,9 +49,9 @@ export function BotProcess({ row, botName, workspacePath, i18n, disclosure, onCl
       : trace.phase === 'error' || trace.steps.some(step => step.failed) ? i18n.t('projectAgent.trace.issues')
         : i18n.t('projectAgent.process.done');
   const panel = { trace, botName, running, status, i18n, disclosure, filter, setFilter, query, setQuery };
-  if (!hasProcess) return <TraceHeader {...panel} onClose={onClose} />;
+  if (!hasProcess) return <TraceHeader {...panel} />;
   return <>
-    <TracePanel {...panel} onExpand={() => setWide(true)} expandRef={trigger} onClose={onClose} />
+    <TracePanel {...panel} onExpand={() => setWide(true)} expandRef={trigger} />
     {wide ? <Overlay ariaLabel={i18n.t('projectAgent.trace.wideTitle')} panelClassName="bot-trace-dialog" backdropClassName="bot-trace-backdrop"
       restoreFocusRef={trigger} onClose={() => setWide(false)}>
       {({ requestClose }) => <TracePanel {...panel} wide onClose={requestClose} />}
@@ -93,7 +92,7 @@ function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, ex
       aria-label={i18n.t('projectAgent.trace.expand')} aria-haspopup="dialog" onClick={onExpand}>
       <PeerIcon name="maximize" size={13} />{i18n.t('projectAgent.trace.wide')}
     </button> : null}
-    {onClose ? <button type="button" className="bot-trace-close" aria-label={i18n.t(wide ? 'projectAgent.trace.closeWide' : 'projectAgent.trace.close')}
+    {onClose ? <button type="button" className="bot-trace-close" aria-label={i18n.t('projectAgent.trace.closeWide')}
       onClick={onClose}><PeerIcon name="close" size={15} /></button> : null}
   </header>;
 }

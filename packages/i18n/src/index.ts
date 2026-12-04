@@ -381,7 +381,6 @@ export type TranslationKey =
   | 'projectAgent.trace.expand'
   | 'projectAgent.trace.wide'
   | 'projectAgent.trace.wideTitle'
-  | 'projectAgent.trace.close'
   | 'projectAgent.trace.closeWide'
   | 'projectAgent.trace.facts'
   | 'projectAgent.trace.all'
@@ -2363,7 +2362,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.expand': '宽画布展开',
     'projectAgent.trace.wide': '宽画布',
     'projectAgent.trace.wideTitle': '回复 Trace 宽画布',
-    'projectAgent.trace.close': '关闭回复详情',
     'projectAgent.trace.closeWide': '关闭宽画布',
     'projectAgent.trace.facts': '按事实筛选',
     'projectAgent.trace.all': '全部 {count}',
@@ -4083,7 +4081,6 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.trace.expand': 'Expand Trace canvas',
     'projectAgent.trace.wide': 'Wide canvas',
     'projectAgent.trace.wideTitle': 'Wide reply Trace',
-    'projectAgent.trace.close': 'Close reply details',
     'projectAgent.trace.closeWide': 'Close wide canvas',
     'projectAgent.trace.facts': 'Filter by facts',
     'projectAgent.trace.all': 'All {count}',
