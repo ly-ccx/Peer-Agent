@@ -4643,6 +4643,10 @@ impl ProjectAgentRunner {
                 if completed_observation {
                     observed_projects = true;
                     provider_checkpoint = None;
+                    model_trace.suppress_narration();
+                    self.update_activity(opts.workspace_id, |act| {
+                        reply_trace::clear_model_text(&mut act.model_spans);
+                    });
                     if let Ok(mut state) = turn_state.lock() {
                         state.cross_project_observation = true;
                     }
@@ -5161,9 +5165,13 @@ impl ProjectAgentRunner {
                 if let Some(text) = opening {
                     push_public_update(&mut public_updates, &mut public_update_chars, &text);
                 }
-                // Keep the live turn stoppable through the handoff. The opening
-                // is rendered from the durable publicUpdates, not a second live draft.
-                self.set_activity_phase(opts.workspace_id, "thinking", Some(""), false);
+                // Once the slice yields, its public opening and Trace text
+                // belong to the durable process read, not the next live draft.
+                self.update_activity(opts.workspace_id, |act| {
+                    act.phase = "thinking".into();
+                    act.reply_text.clear();
+                    reply_trace::clear_model_text(&mut act.model_spans);
+                });
             } else {
                 let phase = match final_end {
                     TurnEndKind::UserStopped => "stopped",
@@ -5322,11 +5330,6 @@ impl ProjectAgentRunner {
             TurnEndKind::Yielded if cooperative_yield => "yielded",
             _ => "done",
         };
-        if observed_projects {
-            for span in &mut model_trace.spans {
-                span.text = None;
-            }
-        }
         let trace_summary = reply_trace::totals(&model_trace, &rounds_record, duration_ms);
         let mut diagnostic_timing = json!({
             "startedAt": now_str,

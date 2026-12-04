@@ -270,6 +270,7 @@ mod tests {
 pub(super) struct ModelTrace {
     pub(super) spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan>,
     text_bytes: usize,
+    narration_suppressed: bool,
 }
 
 impl ModelTrace {
@@ -286,9 +287,15 @@ impl ModelTrace {
         }
     }
 
+    pub(super) fn suppress_narration(&mut self) {
+        self.narration_suppressed = true;
+        clear_model_text(&mut self.spans);
+    }
+
     pub(super) fn narration(&mut self, index: usize, text: &str) {
         let available = 8_000usize.saturating_sub(self.text_bytes);
-        if available == 0 || super::has_literal_tool_call_syntax(text) {
+        if self.narration_suppressed || available == 0 || super::has_literal_tool_call_syntax(text)
+        {
             return;
         }
         let visible = super::parse_quiet_reply(text).leading_text;
@@ -301,6 +308,12 @@ impl ModelTrace {
             self.text_bytes += clipped.len();
             span.text = Some(clipped.to_owned());
         }
+    }
+}
+
+pub(super) fn clear_model_text(spans: &mut [peer_protocol::reply_trace::ReplyTraceModelSpan]) {
+    for span in spans {
+        span.text = None;
     }
 }
 
