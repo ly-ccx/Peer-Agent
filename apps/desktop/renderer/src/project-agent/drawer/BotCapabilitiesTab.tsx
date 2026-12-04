@@ -28,6 +28,8 @@ function DrawerMcpRow({
       <div className="bot-cap-row">
         <div className="bot-cap-row-main">
           <div className="bot-cap-row-title-line">
+            <span className="bot-cap-connection-dot" data-health={unhealthy || untrusted ? 'attention' : server.healthStatus}
+              title={!unhealthy && !untrusted && server.healthStatus === 'ok' ? i18n.t('projectAgent.capabilities.connected') : undefined} />
             <span className="bot-cap-row-name" title={server.name}>{server.name}</span>
             <span className="bot-cap-tag">
               {i18n.t('projectAgent.capabilities.toolsCount', { count: server.visibleToolsCount })}
@@ -92,10 +94,12 @@ export function BotCapabilitiesTab({
   capabilities,
   i18n,
   onOpenGlobalPlugins,
+  onOpenPermissions,
 }: {
   readonly capabilities: BotCapabilitiesState;
   readonly i18n: I18nRuntime;
   readonly onOpenGlobalPlugins?: () => void;
+  readonly onOpenPermissions: () => void;
 }) {
   useEffect(() => {
     void capabilities.refresh();
@@ -104,7 +108,6 @@ export function BotCapabilitiesTab({
   return (
     <div className="bot-drawer-tab bot-capabilities-tab">
       <div className="bot-cap-drawer-intro">
-        <p>{i18n.t('projectAgent.capabilities.subtitle')}</p>
         <div className="bot-cap-drawer-intro-actions">
           {capabilities.hasOverrides ? (
             <button
@@ -215,11 +218,8 @@ export function BotCapabilitiesTab({
         )}
       </SettingsGroup>
 
-      <SettingsGroup
-        className="bot-cap-drawer-group"
-        title={i18n.t('projectAgent.capabilities.group.builtin')}
-        description={i18n.t('projectAgent.capabilities.builtinHint')}
-      >
+      <SettingsGroup className="bot-cap-drawer-group bot-cap-builtins"
+        title={i18n.t('projectAgent.capabilities.group.builtin')}>
         <div className="bot-cap-drawer-builtins">
           {capabilities.builtins.map((item) => (
             <span key={item.key} className="bot-cap-builtin-pill">
@@ -227,6 +227,9 @@ export function BotCapabilitiesTab({
             </span>
           ))}
         </div>
+        <button type="button" className="bot-settings-link" onClick={onOpenPermissions}>
+          {i18n.t('projectAgent.drawer.settings.builtinsPermissions')}<PeerIcon name="arrowRight" size={14} />
+        </button>
       </SettingsGroup>
     </div>
   );

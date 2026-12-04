@@ -35,6 +35,8 @@ import { BotConversation } from './conversation/BotConversation';
 import type { CiteTaskRequest } from './conversation/BotConversationComposer';
 import { BotDocumentPreview } from './conversation/BotDocumentPreview';
 import { BotResourceButton, useResourceWorkspace, useBotResourceOwner, type BotResourceOwner } from '../workbench/ResourceWorkspaceContext';
+import { BotAccessPolicyScope } from './BotAccessControl';
+import type { DrawerRoute } from './state/drawerState';
 import { BotProfileDrawer } from './drawer/BotProfileDrawer';
 import type { BotInspect } from './drawer/agentProcess';
 import type { TaskConversationContext, TaskConversationRequest } from './state/taskConversationState';
@@ -115,7 +117,7 @@ export interface BotListShellProps {
     readonly workspaceId: string;
     readonly messageId: string | null;
     readonly sessionId?: string | null;
-    readonly drawerTab?: 'overview' | 'tasks' | 'objectives' | 'memory' | 'settings' | null;
+    readonly drawerTab?: DrawerRoute | null;
     readonly requestId: number;
   } | null;
 }
@@ -167,6 +169,15 @@ export function BotListShell({
   const taskTitleId = useId();
   const taskInspectorId = useId();
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
+  const drawerIdentityRef = useRef<HTMLButtonElement | null>(null);
+  const attachDrawerIdentity = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    // Global settings can detach and recreate the conversation header while its drawer is open.
+    if (drawerIdentityRef.current && drawerTriggerRef.current === drawerIdentityRef.current) {
+      drawerTriggerRef.current = button;
+    }
+    drawerIdentityRef.current = button;
+  }, []);
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
   const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
   const directory = useWorkspaceDirectory();
@@ -207,7 +218,7 @@ export function BotListShell({
     workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null; viewIdentity?: string;
   } | null>(null);
   const [meHistoryOpen, setMeHistoryOpen] = useState(false);
-  const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'overview', sessionId: null });
+  const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'general', sessionId: null });
   const drawerEntered = useRef(false);
   const replayDrawerEntrance = drawerMemory.open && !drawerEntered.current;
   useEffect(() => { drawerEntered.current = drawerMemory.open; }, [drawerMemory.open]);
@@ -480,7 +491,8 @@ export function BotListShell({
     }
     openBotView(workspaceId);
     if (notificationFocus.drawerTab && notificationFocus.drawerTab !== 'tasks') {
-      setDrawerMemory((current) => openDrawer(current, notificationFocus.drawerTab || 'overview'));
+      const tab = notificationFocus.drawerTab;
+      setDrawerMemory((current) => openDrawer(current, tab));
     }
   }, [openBotView, openTaskView, notificationFocus]);
 
@@ -701,7 +713,7 @@ export function BotListShell({
   ) : null;
 
   return (
-    <OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
+    <OpenVault.Provider value={onOpenRules}><BotSwitchScope.Provider value={switchView}><BotAccessPolicyScope workspaceId={opened?.workspaceId}><TaskCancellationProvider workspaceId={opened?.workspaceId ?? null} onRefresh={work.reload}>
     <div
       className={`bot-shell${nav.sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
       data-bot-shell="open"
@@ -969,7 +981,7 @@ export function BotListShell({
                     onAdjustOnBot={() => {
                       openBotView(opened.workspaceId);
                       setInspect(null);
-                      setDrawerMemory((current) => openDrawer(current, 'capabilities'));
+                      setDrawerMemory((current) => openDrawer(current, 'brain'));
                     }}
                   />
                   <button
@@ -989,13 +1001,13 @@ export function BotListShell({
                 </>
               ) : (
                 <>
-                  <button type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
+                  <button ref={attachDrawerIdentity} type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
                     title={i18n.t('projectAgent.list.profile')} aria-expanded={currentDrawerMemory.open && !inspect}
                     onClick={event => {
                       drawerTriggerRef.current = event.currentTarget;
                       setInspect(null);
                       setDrawerMemory(current => current.open && !inspect && detailsVisible
-                        ? closeDrawer(current) : openDrawer(current, 'settings'));
+                        ? closeDrawer(current) : openDrawer(current, 'general'));
                     }}>
                     <BotAvatar avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
                       animate mood={openedAvatarMood} />
@@ -1008,7 +1020,7 @@ export function BotListShell({
                     i18n={i18n}
                     onOpenDrawerCapabilities={() => {
                       setInspect(null);
-                      setDrawerMemory((current) => openDrawer(current, 'capabilities'));
+                      setDrawerMemory((current) => openDrawer(current, 'brain'));
                     }}
                     onOpenGlobalPlugins={onOpenCapabilities}
                   />
@@ -1085,7 +1097,7 @@ export function BotListShell({
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement) drawerTriggerRef.current = trigger;
                     setInspect(null);
-                    setDrawerMemory(current => ({ ...openDrawer(current, objectiveId ? 'objectives' : 'settings'), objectiveId }));
+                    setDrawerMemory(current => ({ ...openDrawer(current, objectiveId ? 'watch' : 'general'), objectiveId }));
                   }}
                   contextSessionId={activeTaskSessionId}
                   onTaskContext={setTaskContext}
@@ -1287,6 +1299,7 @@ export function BotListShell({
           onOpenConversation={onOpenConversation}
           onOpenAutomations={() => openDirectory('routines')}
           onOpenRules={onOpenRules}
+          onOpenSettings={onOpenSettings}
           onOpenCapabilities={onOpenCapabilities}
           onDeleted={handleBotDeleted}
         />
@@ -1355,6 +1368,6 @@ export function BotListShell({
         }}
       />
     </div>
-    </TaskCancellationProvider></BotSwitchScope.Provider></OpenVault.Provider>
+    </TaskCancellationProvider></BotAccessPolicyScope></BotSwitchScope.Provider></OpenVault.Provider>
   );
 }

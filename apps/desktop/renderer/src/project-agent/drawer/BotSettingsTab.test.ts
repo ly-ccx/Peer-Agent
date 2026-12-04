@@ -238,3 +238,11 @@ test('all standalone artwork uses the 48-unit view box and the sanctioned themed
     }
   }
 });
+
+test('General opens the workshop on demand and hands the initiating button to Overlay', () => {
+  const settings = readFileSync(new URL('./BotSettingsTab.tsx', import.meta.url), 'utf8');
+  assert.match(settings, /workshopTrigger\.current = button;\s*setWorkshopOpen\(true\)/);
+  assert.match(settings, /workshopOpen \? <Overlay[\s\S]*restoreFocusRef=\{workshopTrigger\}[\s\S]*<CatAvatarWorkshop/);
+  assert.match(settings, /onClose=\{\(\) => setWorkshopOpen\(false\)\}/);
+  assert.match(settings, /onClick=\{requestClose\}/);
+});

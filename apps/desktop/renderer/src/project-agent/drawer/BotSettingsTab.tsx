@@ -4,21 +4,22 @@ import { useEditableResource } from '../../ui/forms/useEditableResource';
 import { FormFeedback } from '../../ui/forms/FormFeedback';
 import { useSettingsAction } from '../../ui/forms/useSettingsAction';
 import { readBotDetails } from '../state/botDetails';
-import { BotModelFeedback } from '../BotModelFeedback';
+import { BotAvatar } from '../BotAvatar';
+import { Overlay } from '../../app/components/Overlay';
+import { BotProjectFolder, type BotProjectFolderBinding } from './BotProjectFolder';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import {
   isGlobalBotProfile,
   type BotProfile,
   type BotProfileCommunicationStyle,
 } from '@peer-agent/protocol';
-import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
 import { Dropdown } from '../../app/components/Dropdown';
 import { Switch } from '../../ui/boolean-controls/Switch';
 import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import { BotHostControl } from './BotHostControl';
-import type { BotModelsControlState } from '../state/useBotModels';
-import { BotApprovalFields, BotPolicyFields } from './BotPolicyFields';
+import { BotApprovalFields } from './BotPolicyFields';
 import { PeerIcon } from '../../ui/icons/PeerIcon';
 import { CatAvatarWorkshop } from './CatAvatarWorkshop';
 
@@ -41,19 +42,21 @@ function isCommunicationStyle(value: string): value is BotProfileCommunicationSt
 export const BotSettingsTab = memo(function BotSettingsTab({
   workspaceId,
   profile,
-  modelControls,
   i18n,
   onProfile,
   onDeleted,
-  children,
+  folder,
+  responsibility,
+  onOpenSettings,
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
-  readonly modelControls: BotModelsControlState;
   readonly i18n: I18nRuntime;
   readonly onProfile: (profile: BotProfile) => void;
   readonly onDeleted: () => void;
-  readonly children?: ReactNode;
+  readonly folder: BotProjectFolderBinding;
+  readonly responsibility?: string;
+  readonly onOpenSettings?: () => void;
 }) {
   const global = isGlobalBotProfile(profile);
   const nameId = useId();
@@ -76,6 +79,13 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   const otherBusy = action.busy || nameForm.saving || concurrencyForm.saving;
   const busy = otherBusy || avatarAction.busy;
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [workshopOpen, setWorkshopOpen] = useState(false);
+  const workshopTrigger = useRef<HTMLButtonElement>(null);
+  const customize = i18n.t('projectAgent.drawer.settings.customizeAvatar');
+  const openWorkshop = (button: HTMLButtonElement) => {
+    workshopTrigger.current = button;
+    setWorkshopOpen(true);
+  };
 
   const saveConcurrency = async (value: string) => { concurrencyForm.edit(value); await concurrencyForm.save(); };
   const saveName = nameForm.save;
@@ -106,7 +116,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   };
   async function remove() {
     if (busy) return;
-    if (profile.managed === true && !confirmDelete) { setConfirmDelete(true); return; }
+    if (!confirmDelete) { setConfirmDelete(true); return; }
     await action.run(async () => {
       const result = await clientApi.projectAgentDelete({ workspaceId, confirmManaged: profile.managed === true });
       if (!result.ok) throw Error(result.code || 'FAILED');
@@ -116,31 +126,50 @@ export const BotSettingsTab = memo(function BotSettingsTab({
 
   return (
     <div className="bot-drawer-tab bot-settings-tab">
-      <BotPolicyFields profile={profile} models={modelControls.models} views={modelControls.views} busy={busy || modelControls.busy} i18n={i18n}
-        modelFeedback={modelControls}
-        feedback={<BotModelFeedback state={modelControls} i18n={i18n} showSaving={false} />}
-        onChange={patch => patch.modelPolicy ? modelControls.save(patch.modelPolicy) : undefined} />
-      <SettingsGroup className="bot-settings-section bot-settings-identity" title={i18n.t('projectAgent.drawer.settings.appearance')}>
-        <div className="bot-settings-field">
-          <label htmlFor={nameId}>{i18n.t('projectAgent.drawer.settings.name')}</label>
+      <section className="bot-settings-hero" aria-label={i18n.t('projectAgent.drawer.settings.appearance')}>
+        <button type="button" className="bot-settings-hero-avatar" aria-label={i18n.t('projectAgent.drawer.settings.workshopTitle')} title={customize} aria-haspopup="dialog"
+          onClick={event => openWorkshop(event.currentTarget)}>
+          <BotAvatar avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
+          <span className="bot-settings-avatar-edit"><PeerIcon name="pencil" size={12} /></span>
+        </button>
+        <div className="bot-settings-hero-meta">
           <div className="bot-settings-name-row">
-            <input id={nameId} className="ui-input" value={name} disabled={!nameForm.loaded || nameForm.saving} aria-describedby={`${nameId}-status`} aria-invalid={nameForm.saveError || undefined} onChange={(event) => nameForm.edit(event.target.value)} />
-            <button type="button" className="ui-button is-primary" disabled={busy || !nameForm.loaded || !name.trim() || !nameForm.dirty} onClick={() => { void saveName(); }}>
-              {i18n.t('projectAgent.drawer.settings.save')}
+            <input id={nameId} className="ui-input" value={name} disabled={!nameForm.loaded || nameForm.saving}
+              aria-label={i18n.t('projectAgent.drawer.settings.name')} aria-describedby={`${nameId}-status`}
+              aria-invalid={nameForm.saveError || undefined} onChange={event => nameForm.edit(event.target.value)} />
+            {nameForm.dirty && <button type="button" className="ui-button" disabled={busy || !nameForm.loaded || !name.trim()}
+              onClick={() => { void saveName(); }}>{i18n.t('projectAgent.drawer.settings.save')}</button>}
+          </div>
+          <div className="bot-settings-hero-actions">
+            <span title={responsibility || i18n.t('projectAgent.drawer.botDescription')}>{i18n.t(global ? 'projectAgent.drawer.settings.peerIdentity' : 'projectAgent.drawer.settings.projectIdentity')}</span>
+            <button type="button" className="ui-button" aria-haspopup="dialog" onClick={event => openWorkshop(event.currentTarget)}>
+              {customize}<PeerIcon name="chevronRight" size={14} />
             </button>
           </div>
         </div>
-        <FormFeedback id={`${nameId}-status`} i18n={i18n} {...nameForm} onReload={nameForm.reload} onRetry={nameForm.save} />
+        {responsibility ? <p className="bot-settings-responsibility" title={responsibility}>{responsibility}</p> : null}
+        <FormFeedback id={`${nameId}-status`} i18n={i18n} {...nameForm} dirty={false} onReload={nameForm.reload} onRetry={nameForm.save} />
         {nameForm.dirty ? <p className="bot-drawer-note">{i18n.t('forms.retainedDraft')}</p> : null}
-      </SettingsGroup>
-      <CatAvatarWorkshop key={workspaceId} workspaceId={workspaceId} profile={profile} i18n={i18n}
-        busy={otherBusy} action={avatarAction} onProfile={onProfile} />
+      </section>
+      {workshopOpen ? <Overlay ariaLabel={i18n.t('projectAgent.drawer.settings.workshopTitle')}
+        panelClassName="bot-workshop-modal" backdropClassName="bot-workshop-backdrop" restoreFocusRef={workshopTrigger}
+        onClose={() => setWorkshopOpen(false)}>
+        {({ requestClose }) => <>
+          <header className="bot-workshop-heading">
+            <h2>{i18n.t('projectAgent.drawer.settings.workshopTitle')}</h2>
+            <button type="button" className="ui-button" onClick={requestClose}>{i18n.t('projectAgent.drawer.settings.workshopDone')}</button>
+          </header>
+          <CatAvatarWorkshop workspaceId={workspaceId} profile={profile} i18n={i18n}
+            busy={otherBusy} action={avatarAction} onProfile={onProfile} />
+        </>}
+      </Overlay> : null}
+      {!global ? <BotProjectFolder {...folder} i18n={i18n} /> : null}
       {global ? <SettingsGroup className="bot-settings-section" title={i18n.t('globalBot.settings.sidebar')}>
         <GlobalBotPreferenceRows i18n={i18n} drawer />
       </SettingsGroup> : null}
       <SettingsGroup className="bot-settings-section bot-settings-workflow" title={i18n.t('projectAgent.drawer.settings.workflow')}>
         <div className="bot-settings-row">
-          <span>{i18n.t('projectAgent.drawer.settings.communicationStyle')}</span>
+          <div>{i18n.t('projectAgent.drawer.settings.communicationStyle')}<p title={i18n.t('projectAgent.drawer.settings.communicationStyleHint')}>{i18n.t('projectAgent.drawer.settings.communicationStyleSummary')}</p></div>
           <Dropdown
             value={communicationStyle}
             disabled={busy}
@@ -149,9 +178,8 @@ export const BotSettingsTab = memo(function BotSettingsTab({
             onChange={(next) => { void saveCommunicationStyle(next); }}
           />
         </div>
-        <p className="bot-drawer-note">{i18n.t('projectAgent.drawer.settings.communicationStyleHint')}</p>
         <div className="bot-settings-row">
-          <span>{i18n.t('projectAgent.drawer.settings.proactivity')}</span>
+          <div>{i18n.t('projectAgent.drawer.settings.proactivity')}<p>{i18n.t('projectAgent.drawer.settings.proactivityHint')}</p></div>
           <Dropdown
             value={level}
             disabled={busy}
@@ -163,13 +191,12 @@ export const BotSettingsTab = memo(function BotSettingsTab({
         <BotApprovalFields profile={profile} busy={busy} i18n={i18n}
           onChange={patch => { void savePolicy(patch); }} />
         <div className="bot-settings-row bot-settings-toggle-row">
-          <label htmlFor="bot-auto-handoff">{i18n.t('projectAgent.drawer.settings.autoHandoff')}</label>
+          <div><label htmlFor="bot-auto-handoff">{i18n.t('projectAgent.drawer.settings.autoHandoff')}</label><p>{i18n.t('projectAgent.drawer.settings.autoHandoffHint')}</p></div>
           <Switch id="bot-auto-handoff" checked={profile.autoHandoffOnPolicyAccept === true} disabled={busy}
             onCheckedChange={value => { void savePolicy({ autoHandoffOnPolicyAccept: value }); }} />
         </div>
-        <p className="bot-drawer-note">{i18n.t('projectAgent.drawer.settings.autoHandoffHint')}</p>
         <div className="bot-settings-row">
-          <span>{i18n.t('projectAgent.drawer.settings.unknownOutcomePolicy')}</span>
+          <div>{i18n.t('projectAgent.drawer.settings.unknownOutcomePolicy')}<p title={i18n.t('projectAgent.drawer.settings.unknownOutcomePolicyHint')}>{i18n.t('projectAgent.drawer.settings.unknownOutcomeSummary')}</p></div>
           <Dropdown
             value={profile.unknownOutcomePolicy?.tier || 'ask'}
             disabled={busy}
@@ -181,7 +208,6 @@ export const BotSettingsTab = memo(function BotSettingsTab({
             onChange={(next) => { void saveUnknownOutcomePolicy(next); }}
           />
         </div>
-        <p className="bot-drawer-note">{i18n.t('projectAgent.drawer.settings.unknownOutcomePolicyHint')}</p>
       </SettingsGroup>
       <MotionDetails className="bot-settings-disclosure bot-runtime-settings">
         <summary>{i18n.t('projectAgent.drawer.settings.runtime')}<PeerIcon name="chevronDown" size={14} /></summary>
@@ -198,15 +224,21 @@ export const BotSettingsTab = memo(function BotSettingsTab({
             </div>
             <FormFeedback i18n={i18n} {...concurrencyForm} onReload={concurrencyForm.reload} onRetry={concurrencyForm.save} />
             <p className="bot-drawer-note">{i18n.t('projectAgent.drawer.settings.concurrencyHint')}</p>
+            {onOpenSettings ? <button type="button" className="bot-settings-link" onClick={onOpenSettings}>
+              {i18n.t('projectAgent.drawer.settings.openGlobal')}<PeerIcon name="arrowUpRight" size={14} />
+            </button> : null}
           </div>
         </div>
       </MotionDetails>
       <FormFeedback i18n={i18n} saving={action.busy} saveError={action.error} committed={action.committed} onRetry={action.retry} />
-      {children}
       {!global ? <div className="bot-settings-danger">
+        <span>{i18n.t('projectAgent.drawer.settings.removeHint')}</span>
+        {confirmDelete ? <button type="button" className="ui-button" onClick={() => setConfirmDelete(false)}>
+          {i18n.t('projectAgent.drawer.settings.cancelDelete')}
+        </button> : null}
         <button type="button" className="ui-button" disabled={busy} onClick={() => { void remove(); }}>
           {confirmDelete
-            ? i18n.t('projectAgent.drawer.settings.deleteConfirm')
+            ? i18n.t(profile.managed ? 'projectAgent.drawer.settings.deleteConfirm' : 'projectAgent.drawer.settings.confirmRemove')
             : profile.managed
               ? i18n.t('projectAgent.drawer.settings.deleteManaged')
               : i18n.t('projectAgent.drawer.settings.delete')}

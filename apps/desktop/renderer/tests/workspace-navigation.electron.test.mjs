@@ -44,7 +44,7 @@ test('work directories and permissions settings are available through the RC.51 
         documentOverflow: document.documentElement.scrollWidth - innerWidth,
         target: measured(el),
         overflowY: getComputedStyle(el.parentElement).overflowY,
-        headingVisible: el.querySelector('h2')?.getBoundingClientRect().top >=
+        headingVisible: el.querySelector('h2,h3')?.getBoundingClientRect().top >=
           (el.closest('.settings-content,.bot-drawer-body')?.getBoundingClientRect().top ?? 0),
         approvalFilterHeight: el.querySelector('.ws-approval-rules > label')?.getBoundingClientRect().height,
         footer: measured(document.querySelector('.bot-column-footer')),
@@ -202,8 +202,21 @@ test('work directories and permissions settings are available through the RC.51 
   await project(0).click();
   const profile = button('机器人设置');
   await profile.click();
-  const pane = page.getByRole('tabpanel', { name: '设置' });
-  await botRules.getByRole('heading', { name: '规则与授权' }).waitFor();
+  const permissions = page.getByRole('tab', { name: '权限与授权', exact: true });
+  await permissions.click();
+  const pane = page.getByRole('tabpanel', { name: '权限与授权' });
+  await botRules.getByRole('heading', { name: /^当前机器人长期批准/ }).waitFor();
+  const access = page.locator('.bot-composer .bot-access-picker .pa-dropdown-trigger');
+  const ask = pane.getByRole('radio', { name: '每次询问' });
+  const approve = pane.getByRole('radio', { name: '帮我批准' });
+  await until(() => approve.isEnabled(), 'the default access tier loads in the drawer');
+  await pane.getByText('帮我批准', { exact: true }).click();
+  await until(async () => await approve.isChecked() && (await access.innerText()).includes('帮我批准'),
+    'a drawer change immediately appears in the composer');
+  await access.click();
+  await page.getByRole('option', { name: /每次询问/ }).click();
+  await until(() => ask.isChecked(), 'a composer change immediately appears in the drawer');
+
   await botRules.getByRole('button', { name: '浏览器会话与配置' }).click();
   await botRules.getByText('项目研究', { exact: true }).waitFor();
   const ownRule = botRules.locator('.ws-line').filter({ hasText: browserOrigin });
@@ -230,6 +243,7 @@ test('work directories and permissions settings are available through the RC.51 
   await until(() => profile.evaluate(el => el === document.activeElement), 'restore focus to Bot identity');
   await project(1).click();
   await profile.click();
+  await permissions.click();
   await pane.locator('.ws-bot-rules').getByRole('button', { name: '浏览器会话与配置' }).click();
   await botRules.getByRole('status').filter({ hasText: '未连接' }).waitFor();
   assert.equal(await botRules.getByText('项目研究', { exact: true }).count(), 0);

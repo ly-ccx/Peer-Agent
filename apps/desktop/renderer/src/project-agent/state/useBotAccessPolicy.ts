@@ -11,6 +11,7 @@ export function useBotAccessPolicy(request: BotAccessPolicyReadRequest) {
   const [state, setState] = useState<AccessControlSnapshot & { identity: string }>({ identity: '', view: null, busy: false, error: false, loading: true });
   const control = useRef<ReturnType<typeof createBotAccessPolicyState> | null>(null);
   useEffect(() => {
+    if (!request.workspaceId && !request.conversationId) return;
     let selected = true;
     const isSelected = () => selected;
     const controller = createBotAccessPolicyState({ request,
