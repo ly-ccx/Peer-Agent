@@ -180,7 +180,11 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   await until(() => page.getByRole('button', { name: '免打扰开始时间：小时', exact: true }).textContent(), value => value?.trim() === '23');
   assert.equal((await page.getByRole('button', { name: '免打扰开始时间：分钟', exact: true }).textContent()).trim(), '15');
   checks.push('returning to General reads saved quiet hours instead of the initial bootstrap snapshot');
-  await choose('语言', 'English'); await page.getByRole('button', { name: 'Interface', exact: true }).waitFor();
+  await choose('语言', 'English');
+  const interfaceSetting = page.getByRole('button', { name: 'Interface', exact: true });
+  assert.equal(await interfaceSetting.count(), 0);
+  await page.locator('.settings-nav').getByRole('button', { name: 'Developer', exact: true }).click();
+  await interfaceSetting.waitFor();
   await page.locator('.settings-nav').getByRole('button', { name: 'Settings', exact: true }).click();
   await page.locator('.bot-shell').waitFor();
   const englishTrigger = page.getByRole('button', { name: 'Bot settings', exact: true });
