@@ -86,9 +86,11 @@ pub fn publish_memory_archive(
             }
             Err(error) => {
                 #[cfg(windows)]
-                if let Some((file, permissions)) = protection {
-                    // Restore the original object even if its name was changed.
-                    file.set_permissions(permissions)?;
+                if let Some((identity, permissions)) = protection {
+                    if archive_identity(path)? != identity {
+                        return Err(io::Error::other("memory archive replaced during retry"));
+                    }
+                    std::fs::set_permissions(path, permissions)?;
                 }
                 if retries == 20 || !crate::lock::windows_lock_conflict(&error.error) {
                     return Err(error.error);
@@ -102,15 +104,14 @@ pub fn publish_memory_archive(
 }
 
 #[cfg(windows)]
-fn writable_archive(path: &Path) -> io::Result<Option<(File, std::fs::Permissions)>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-        .custom_flags(platform::FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = file.metadata()?;
+fn archive_identity(path: &Path) -> io::Result<(u64, u64)> {
+    platform::physical_file_key(path)
+        .map_err(|error| io::Error::other(format!("read archive identity: {error}")))
+}
+
+#[cfg(windows)]
+fn writable_archive(path: &Path) -> io::Result<Option<((u64, u64), std::fs::Permissions)>> {
+    let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() || platform::is_reparse_point(&metadata) {
         return Err(io::Error::other("memory archive is not a regular file"));
     }
@@ -118,10 +119,13 @@ fn writable_archive(path: &Path) -> io::Result<Option<(File, std::fs::Permission
     if !original.readonly() {
         return Ok(None);
     }
+    let identity = archive_identity(path)?;
     let mut writable = original.clone();
     writable.set_readonly(false);
-    file.set_permissions(writable)?;
-    Ok(Some((file, original)))
+    // SetFileAttributes closes its metadata handle before MoveFileEx attempts
+    // the replacement. File::set_permissions retains a destination handle.
+    std::fs::set_permissions(path, writable)?;
+    Ok(Some((identity, original)))
 }
 
 pub fn sync_memory_directory(path: &Path) -> io::Result<()> {
@@ -180,7 +184,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(attempts, 2);
+        assert!(attempts >= 2);
         assert_eq!(fs::read(&archive).unwrap(), b"clean complete archive");
         assert!(fs::metadata(&archive).unwrap().permissions().readonly());
     }

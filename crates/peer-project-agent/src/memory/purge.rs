@@ -256,7 +256,9 @@ fn scrub_log(
             let dir = path.parent().ok_or_else(blocked)?;
             let mut draft = tempfile::NamedTempFile::new_in(dir).map_err(|_| blocked())?;
             draft.write_all(&bytes).map_err(|_| blocked())?;
-            publish_memory_archive(path, draft, validate).map_err(|_| blocked())?;
+            publish_memory_archive(path, draft, validate).map_err(|error| {
+                ProjectError::new("purge_blocked", format!("archive publication: {error}"))
+            })?;
         } else {
             atomic_write_guarded(path, &bytes, || validate().map_err(|_| blocked()))?;
         }
