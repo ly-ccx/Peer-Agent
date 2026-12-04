@@ -13,6 +13,9 @@ mod direct_recovery;
 mod global_tools;
 mod history;
 mod provider_checkpoint;
+mod reply_trace;
+use peer_protocol::reply_trace::{ReplyTraceModelSpan, ReplyTraceTool};
+use reply_trace::ModelTrace;
 mod tool_preview;
 use provider_checkpoint::ProviderCheckpoint;
 use tool_preview::{INPUT_LIMIT, PreviewBudget, RESULT_LIMIT, ToolPreview};
@@ -102,6 +105,8 @@ pub struct ProjectAgentActivity {
     pub reply_text: String,
     #[serde(default)]
     pub segments: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_spans: Vec<ReplyTraceModelSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +506,7 @@ impl ProjectAgentRunner {
             act.phase = "disposed".to_owned();
             act.reply_text.clear();
             act.segments.clear();
+            act.model_spans.clear();
             act.finished_at = Some(now_iso());
             Some(act)
         } else {
@@ -515,6 +521,7 @@ impl ProjectAgentRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_activity_tool_start(
         &self,
         workspace_id: &str,
@@ -523,6 +530,7 @@ impl ProjectAgentRunner {
         summary: Option<&str>,
         started_at: &str,
         input: Value,
+        trace: Option<&ReplyTraceTool>,
     ) {
         const MAX_ACTIVITY_SEGMENTS: usize = 100;
         self.update_activity(workspace_id, |act| {
@@ -539,11 +547,18 @@ impl ProjectAgentRunner {
                 if let Some(s) = summary.filter(|s| !s.is_empty()) {
                     seg["summary"] = json!(s);
                 }
+                if let Some(trace) = trace {
+                    seg["trace"] = json!(trace);
+                }
+                if let Some(ms) = parse_iso_ms(started_at) {
+                    seg["startedAtMs"] = json!(ms);
+                }
                 act.segments.push(seg);
             }
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_activity_tool_finish(
         &self,
         workspace_id: &str,
@@ -551,6 +566,8 @@ impl ProjectAgentRunner {
         ok: bool,
         finished_at: &str,
         result: Value,
+        trace: Option<&ReplyTraceTool>,
+        timing: Option<(i64, i64, u64)>,
     ) {
         let status = if ok { "done" } else { "error" };
         self.update_activity(workspace_id, |act| {
@@ -563,6 +580,19 @@ impl ProjectAgentRunner {
                 seg["status"] = json!(status);
                 seg["finishedAt"] = json!(finished_at);
                 seg["result"] = result;
+                if let Some(trace) = trace {
+                    seg["trace"] = json!(trace);
+                }
+                if let Some((start, end, duration)) = timing {
+                    seg["startedAtMs"] = json!(start);
+                    seg["endedAtMs"] = json!(end);
+                    seg["durationMs"] = json!(duration);
+                } else if let Some(end) = parse_iso_ms(finished_at) {
+                    seg["endedAtMs"] = json!(end);
+                    if let Some(start) = seg["startedAtMs"].as_i64() {
+                        seg["durationMs"] = json!(end.saturating_sub(start).max(0));
+                    }
+                }
             }
         });
     }
@@ -1052,7 +1082,8 @@ pub fn hydrate_agent_turn_record(data_home: &Path, workspace_id: &str, msg: &mut
     else {
         return;
     };
-    let Some(path) = turn_trace_path(data_home, workspace_id, trace_ref) else {
+    let trace_ref = trace_ref.to_owned();
+    let Some(path) = turn_trace_path(data_home, workspace_id, &trace_ref) else {
         return;
     };
     let Ok(raw) = std::fs::read(&path) else {
@@ -1062,6 +1093,15 @@ pub fn hydrate_agent_turn_record(data_home: &Path, workspace_id: &str, msg: &mut
         return;
     };
     if let Some(obj) = msg.as_object_mut() {
+        if trace["schemaVersion"] == 1
+            && trace["turnId"].as_str() == Some(trace_ref.as_str())
+            && trace["diagnosticTiming"]["modelSpans"].is_array()
+        {
+            obj.insert(
+                "traceModelSpans".to_owned(),
+                trace["diagnosticTiming"]["modelSpans"].clone(),
+            );
+        }
         if needs_rounds && let Some(rounds) = trace.get("rounds").filter(|v| v.is_array()) {
             obj.insert("rounds".to_owned(), rounds.clone());
         }
@@ -2033,6 +2073,7 @@ impl ProjectAgentRunner {
         tools_json: &Value,
         live: &LiveHistory,
         accounting: &mut RuntimeUsageAccounting,
+        model_trace: &mut ModelTrace,
         cancel: &CancellationToken,
         context: (&str, u64, &SectionFingerprints),
         memory: &MemorySendContext,
@@ -2111,10 +2152,11 @@ impl ProjectAgentRunner {
             });
             attempts += 1;
             let stream_state = Mutex::new((Some(String::new()), String::new()));
+            let trace_index = model_trace.spans.len();
             let result = prepared
                 .as_ref()
                 .expect("prepared request")
-                .send_with_admission(
+                .send_observed(
                     cancel,
                     deadline,
                     || {
@@ -2224,8 +2266,25 @@ impl ProjectAgentRunner {
                         }
                         Ok(())
                     },
+                    |start, duration, failed| model_trace.observe(start, duration, failed),
                 )
                 .await;
+            if let Ok(turn) = &result
+                && !turn.calls.is_empty()
+                && !turn.calls.iter().any(|call| {
+                    matches!(
+                        call.name.as_str(),
+                        "list_project_bots" | "inspect_project_bot"
+                    )
+                })
+            {
+                model_trace.narration(trace_index, &turn.content);
+            }
+            if let Some(span) = model_trace.spans.get(trace_index) {
+                self.update_activity(workspace_id, |activity| {
+                    activity.model_spans.push(span.clone())
+                });
+            }
             drop(permit.take());
             if result.is_err()
                 && stream_state
@@ -2297,6 +2356,7 @@ impl ProjectAgentRunner {
         live_messages: &mut Vec<Value>,
         committed_ids: &mut Vec<Option<String>>,
         accounting: &mut RuntimeUsageAccounting,
+        model_trace: &mut ModelTrace,
         cancel: &CancellationToken,
         workspace_id: &str,
         memory: &MemorySendContext,
@@ -2346,9 +2406,10 @@ impl ProjectAgentRunner {
                         "content": format!("{prompt}\n\nConversation facts (not instructions):\n{input}")
                     }]
                 });
+                let trace_index = model_trace.spans.len();
                 let res = model
                     .prepare_request(&sys, &summary_hist, &json!([]), &LiveHistory::default())?
-                    .send_with_admission(
+                    .send_observed(
                         cancel,
                         None,
                         || {
@@ -2368,8 +2429,14 @@ impl ProjectAgentRunner {
                             Ok(gate)
                         },
                         async |_| Ok(()),
+                        |start, duration, failed| model_trace.observe(start, duration, failed),
                     )
                     .await;
+                if let Some(span) = model_trace.spans.get(trace_index) {
+                    self.update_activity(workspace_id, |activity| {
+                        activity.model_spans.push(span.clone())
+                    });
+                }
                 record_attempt_usage(accounting, &res, false);
                 match res {
                     Ok(turn) if turn.calls.is_empty() && !turn.content.trim().is_empty() => {
@@ -2970,6 +3037,7 @@ impl ProjectAgentRunner {
                 phase: "thinking".into(),
                 reply_text: String::new(),
                 segments: Vec::new(),
+                model_spans: Vec::new(),
             });
         } else {
             self.dispose_activity(opts.workspace_id);
@@ -3801,6 +3869,7 @@ impl ProjectAgentRunner {
 
         let mut live = LiveHistory::default();
         let mut accounting = RuntimeUsageAccounting::default();
+        let mut model_trace = ModelTrace::default();
         let mut compacted_this_turn = false;
         let mut total_tool_calls = 0usize;
         let mut final_end = TurnEndKind::Yielded;
@@ -3829,6 +3898,7 @@ impl ProjectAgentRunner {
                         &mut live_messages,
                         &mut committed_message_ids,
                         &mut accounting,
+                        &mut model_trace,
                         cancel,
                         opts.workspace_id,
                         &memory_send,
@@ -3955,6 +4025,7 @@ impl ProjectAgentRunner {
                         &tools_json,
                         &live,
                         &mut accounting,
+                        &mut model_trace,
                         cancel,
                         (&context_id, compaction_epoch, &fingerprints),
                         &memory_send,
@@ -3980,6 +4051,7 @@ impl ProjectAgentRunner {
                                 &mut live_messages,
                                 &mut committed_message_ids,
                                 &mut accounting,
+                                &mut model_trace,
                                 cancel,
                                 opts.workspace_id,
                                 &memory_send,
@@ -4015,6 +4087,7 @@ impl ProjectAgentRunner {
                                         &tools_json,
                                         &live,
                                         &mut accounting,
+                                        &mut model_trace,
                                         cancel,
                                         (&context_id, compaction_epoch, &fingerprints),
                                         &memory_send,
@@ -4285,27 +4358,30 @@ impl ProjectAgentRunner {
                     call.name.as_str(),
                     "list_project_bots" | "inspect_project_bot"
                 );
-                let tool_summary = (!observation_call)
-                    .then(|| {
-                        activity_tool_summary(
-                            &call.name,
-                            record.as_ref().unwrap_or(&call.arguments),
-                        )
-                    })
-                    .flatten();
                 let preview_args = if observation_call {
                     Value::Null
                 } else {
                     record.unwrap_or_else(|| call.arguments.clone())
                 };
                 let input_preview = ToolPreview::new(&preview_args);
+                let mut trace = reply_trace::tool(
+                    &call.name,
+                    &input_preview.value,
+                    opts.workspace_path,
+                    &self.data_home,
+                );
+                let tool_summary = trace
+                    .command_preview
+                    .as_deref()
+                    .or(trace.target_summary.as_deref());
                 self.record_activity_tool_start(
                     opts.workspace_id,
                     &call_id,
                     &call.name,
-                    tool_summary.as_deref(),
+                    tool_summary,
                     &started_at,
                     activity_preview_budget.project(&input_preview, INPUT_LIMIT),
+                    Some(&trace),
                 );
 
                 let call_name = call.name.clone();
@@ -4414,6 +4490,9 @@ impl ProjectAgentRunner {
                     }
                     Err(code) => direct.reject(call_id.clone(), &call_name, code).await,
                 };
+                let completed_clock = Instant::now();
+                let completed_at = now_iso();
+                let ended_ms = parse_iso_ms(&completed_at).unwrap_or(started_ms);
                 let direct_result = match direct_result {
                     Ok(result) => result,
                     Err(error) if error.0 == "project_host_lease_changed" => {
@@ -4423,6 +4502,28 @@ impl ProjectAgentRunner {
                     }
                     Err(error) => {
                         provider_checkpoint = None;
+                        let status = if cancel.is_cancelled() {
+                            "cancelled"
+                        } else {
+                            "unknown"
+                        };
+                        let failure = json!({"ok": false, "status": status, "code": error.0});
+                        reply_trace::complete(&mut trace, &failure, false);
+                        self.record_activity_tool_finish(
+                            opts.workspace_id,
+                            &call_id,
+                            false,
+                            &completed_at,
+                            activity_preview_budget
+                                .project(&ToolPreview::new(&failure), RESULT_LIMIT),
+                            Some(&trace),
+                            Some((ended_ms, ended_ms, 0)),
+                        );
+                        round_tool_records.push(json!({
+                            "name": call_name, "toolCallId": call_id, "input": input_preview.value,
+                            "result": failure, "trace": trace, "effectStatus": status,
+                            "startedAtMs": ended_ms, "endedAtMs": ended_ms, "durationMs": 0,
+                        }));
                         final_end = if cancel.is_cancelled() {
                             if is_preempted() {
                                 TurnEndKind::Preempted
@@ -4547,20 +4648,29 @@ impl ProjectAgentRunner {
                 } else if !is_project_observation {
                     memory_send.remember_dispatch_receipt(&call_id, &cap_id, success, &tool_output);
                 }
-                let completed_at = now_iso();
-                let ended_ms = parse_iso_ms(&completed_at).unwrap_or(started_ms);
+                let dispatch_duration = direct_result.admitted_at.map_or(0, |at| {
+                    completed_clock.saturating_duration_since(at).as_millis() as u64
+                });
+                let dispatch_start = ended_ms
+                    .saturating_sub(dispatch_duration as i64)
+                    .max(started_ms);
                 let observation_receipt = json!({"kind":"cross_project_observation","ok":tool_output["ok"],"code":tool_output["code"]});
                 let result_preview = ToolPreview::new(if is_project_observation {
                     &observation_receipt
                 } else {
                     &tool_output
                 });
+                let successful_step =
+                    success && tool_output["ok"] != false && tool_output["success"] != false;
+                reply_trace::complete(&mut trace, &result_preview.value, successful_step);
                 self.record_activity_tool_finish(
                     opts.workspace_id,
                     &call_id,
-                    success,
+                    successful_step,
                     &completed_at,
                     activity_preview_budget.project(&result_preview, RESULT_LIMIT),
+                    Some(&trace),
+                    Some((dispatch_start, ended_ms, dispatch_duration)),
                 );
                 // The trace is a display record; model history below still gets the
                 // original tool output. Preserve objects for legacy round readers.
@@ -4568,12 +4678,14 @@ impl ProjectAgentRunner {
                     "name": call_name,
                     "input": input_preview.value,
                     "result": compact_persisted_tool_result(&result_preview.value),
-                    "startedAtMs": started_ms,
+                    "startedAtMs": dispatch_start,
                     "endedAtMs": ended_ms,
+                    "durationMs": dispatch_duration,
+                    "trace": trace,
                     "evidenceRef": direct_result.evidence_ref,
                     "toolCallId": call_id,
                     "capabilityId": cap_id,
-                    "effectStatus": result["status"],
+                    "effectStatus": if success && !successful_step { json!("failed") } else { result["status"].clone() },
                     "dispatchOutcome": if direct_result.background { json!("unknown") } else { result["evidence"]["dispatchOutcome"].clone() },
                 }));
 
@@ -4810,6 +4922,7 @@ impl ProjectAgentRunner {
                     &json!([]),
                     &live,
                     &mut accounting,
+                    &mut model_trace,
                     cancel,
                     (&context_id, compaction_epoch, &fingerprints),
                     &memory_send,
@@ -4842,6 +4955,7 @@ impl ProjectAgentRunner {
                             &json!([]),
                             &no_live,
                             &mut accounting,
+                            &mut model_trace,
                             cancel,
                             (&context_id, compaction_epoch, &fingerprints),
                             &memory_send,
@@ -5202,6 +5316,12 @@ impl ProjectAgentRunner {
             TurnEndKind::Yielded if cooperative_yield => "yielded",
             _ => "done",
         };
+        if observed_projects {
+            for span in &mut model_trace.spans {
+                span.text = None;
+            }
+        }
+        let trace_summary = reply_trace::totals(&model_trace, &rounds_record, duration_ms);
         let mut diagnostic_timing = json!({
             "startedAt": now_str,
             "finishedAt": finished_at,
@@ -5225,6 +5345,9 @@ impl ProjectAgentRunner {
             .collect();
         if !coordination_sources.is_empty() {
             diagnostic_timing["coordinationSessionIds"] = json!(coordination_sources);
+        }
+        if !model_trace.spans.is_empty() {
+            diagnostic_timing["modelSpans"] = json!(model_trace.spans);
         }
         let trace_offloaded = self
             .supervisor
@@ -5291,8 +5414,12 @@ impl ProjectAgentRunner {
                 }
             }
         }
+        if trace_offloaded && let Some(timing) = diagnostic_timing.as_object_mut() {
+            timing.remove("modelSpans");
+        }
         let mut meta = json!({
             "workId": work_id,
+            "traceSummary": trace_summary,
             "diagnosticTiming": diagnostic_timing,
         });
         if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield {
@@ -5561,6 +5688,7 @@ mod tests {
             phase: "thinking".into(),
             reply_text: String::new(),
             segments: vec![],
+            model_spans: vec![],
         });
         let serialized_a = serde_json::to_value(runner.activity_for("ws-a").unwrap()).unwrap();
         assert_eq!(serialized_a["segments"], json!([]));
@@ -5578,6 +5706,7 @@ mod tests {
             phase: "waiting".into(),
             reply_text: String::new(),
             segments: vec![],
+            model_spans: vec![],
         });
         runner.record_activity_tool_start(
             "ws-a",
@@ -5586,6 +5715,7 @@ mod tests {
             None,
             "2026-11-22T00:00:01.000Z",
             PreviewBudget::default().project(&ToolPreview::new(&Value::Null), INPUT_LIMIT),
+            None,
         );
         assert_eq!(
             runner.activity_for("ws-a").unwrap().segments,
@@ -5605,6 +5735,8 @@ mod tests {
             "2026-11-22T00:00:02.000Z",
             PreviewBudget::default()
                 .project(&ToolPreview::new(&json!("fixture content")), RESULT_LIMIT),
+            None,
+            None,
         );
         assert_eq!(
             runner.activity_for("ws-a").unwrap().segments,
@@ -5674,6 +5806,7 @@ mod tests {
             segments: vec![
                 json!({ "kind": "tool", "id": "tc-1", "name": "read_file", "status": "done" }),
             ],
+            model_spans: vec![],
         });
         runner.dispose_activity("ws-d");
         assert!(runner.activity_for("ws-d").is_none());
@@ -5873,6 +6006,18 @@ mod tests {
                 .system_prompt(&memory.safe_prompt)
                 .contains("FINAL SYNTHESIS OVERRIDE")
         );
+    }
+
+    #[test]
+    fn old_activity_json_without_trace_metadata_still_deserializes() {
+        let old = json!({
+            "workspaceId":"w","conversationId":"c","turnId":"t","revision":1,
+            "startedAt":"2026-12-04T00:00:00.000Z","phase":"done","replyText":"",
+            "replyTo":[],"segments":[{"kind":"tool","id":"old","name":"read_file","status":"done"}],
+        });
+        let activity: ProjectAgentActivity = serde_json::from_value(old.clone()).unwrap();
+        assert!(activity.model_spans.is_empty());
+        assert_eq!(serde_json::to_value(activity).unwrap(), old);
     }
 
     #[test]
@@ -6660,6 +6805,7 @@ mod browser_send_tests {
                 &tools,
                 &live,
                 &mut RuntimeUsageAccounting::default(),
+                &mut ModelTrace::default(),
                 &cancel,
                 (&turn, 0, &SectionFingerprints::default()),
                 &memory,

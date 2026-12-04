@@ -374,6 +374,40 @@ export type TranslationKey =
   | 'projectAgent.chat.you'
   | 'projectAgent.process.reply'
   | 'projectAgent.process.heading'
+  | 'projectAgent.trace.running'
+  | 'projectAgent.trace.issues'
+  | 'projectAgent.trace.issuesCount'
+  | 'projectAgent.trace.steps'
+  | 'projectAgent.trace.expand'
+  | 'projectAgent.trace.wide'
+  | 'projectAgent.trace.wideTitle'
+  | 'projectAgent.trace.close'
+  | 'projectAgent.trace.closeWide'
+  | 'projectAgent.trace.facts'
+  | 'projectAgent.trace.all'
+  | 'projectAgent.trace.failed'
+  | 'projectAgent.trace.commands'
+  | 'projectAgent.trace.thoughts'
+  | 'projectAgent.trace.search'
+  | 'projectAgent.trace.view'
+  | 'projectAgent.trace.summary'
+  | 'projectAgent.trace.full'
+  | 'projectAgent.trace.burst'
+  | 'projectAgent.trace.empty'
+  | 'projectAgent.trace.noSteps'
+  | 'projectAgent.trace.model'
+  | 'projectAgent.trace.tool'
+  | 'projectAgent.trace.modelRequest'
+  | 'projectAgent.trace.timing'
+  | 'projectAgent.trace.unmeasured'
+  | 'projectAgent.trace.insight'
+  | 'projectAgent.trace.modelUnknown'
+  | 'projectAgent.trace.partialTiming'
+  | 'projectAgent.trace.error'
+  | 'projectAgent.trace.matches'
+  | 'projectAgent.trace.open'
+  | 'projectAgent.trace.runningCommand'
+  | 'projectAgent.trace.runningTool'
   | 'projectAgent.process.steps'
   | 'projectAgent.process.sessions'
   | 'projectAgent.process.session'
@@ -2322,6 +2356,40 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.you': '你',
     'projectAgent.process.reply': '发送回复',
     'projectAgent.process.heading': '回复过程',
+    'projectAgent.trace.running': '运行中',
+    'projectAgent.trace.issues': '有异常',
+    'projectAgent.trace.issuesCount': '{count} 处异常',
+    'projectAgent.trace.steps': '{count} 步',
+    'projectAgent.trace.expand': '宽画布展开',
+    'projectAgent.trace.wide': '宽画布',
+    'projectAgent.trace.wideTitle': '回复 Trace 宽画布',
+    'projectAgent.trace.close': '关闭回复详情',
+    'projectAgent.trace.closeWide': '关闭宽画布',
+    'projectAgent.trace.facts': '按事实筛选',
+    'projectAgent.trace.all': '全部 {count}',
+    'projectAgent.trace.failed': '{count} 处失败',
+    'projectAgent.trace.commands': '{count} 条命令与调度',
+    'projectAgent.trace.thoughts': '{count} 段思考',
+    'projectAgent.trace.search': '搜索命令、文件、报错码…',
+    'projectAgent.trace.view': 'Trace 视图',
+    'projectAgent.trace.summary': '概要折叠',
+    'projectAgent.trace.full': 'DSH 全流',
+    'projectAgent.trace.burst': '只读排查了 {count} 处文件与源码符号',
+    'projectAgent.trace.empty': '没有匹配的步骤',
+    'projectAgent.trace.noSteps': '没有可展示的工具步骤',
+    'projectAgent.trace.model': '模型',
+    'projectAgent.trace.tool': '工具',
+    'projectAgent.trace.modelRequest': '模型请求',
+    'projectAgent.trace.timing': '回合耗时',
+    'projectAgent.trace.unmeasured': '无记录',
+    'projectAgent.trace.insight': '{percent}% 耗时在模型请求（{model}）',
+    'projectAgent.trace.modelUnknown': '这次回复没有模型分段计时。',
+    'projectAgent.trace.partialTiming': '仅显示已有耗时记录。',
+    'projectAgent.trace.error': '报错',
+    'projectAgent.trace.matches': '{count} 处命中',
+    'projectAgent.trace.open': '查看 Trace',
+    'projectAgent.trace.runningCommand': '正在执行 {target}',
+    'projectAgent.trace.runningTool': '正在执行 {tool} {target}',
     'projectAgent.process.steps': '{count} 个步骤',
     'projectAgent.process.sessions': '查询工作会话',
     'projectAgent.process.session': '查看工作会话',
@@ -4008,6 +4076,40 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.you': 'You',
     'projectAgent.process.reply': 'Send reply',
     'projectAgent.process.heading': 'Reply process',
+    'projectAgent.trace.running': 'Running',
+    'projectAgent.trace.issues': 'Issues',
+    'projectAgent.trace.issuesCount': '{count} issues',
+    'projectAgent.trace.steps': '{count} steps',
+    'projectAgent.trace.expand': 'Expand Trace canvas',
+    'projectAgent.trace.wide': 'Wide canvas',
+    'projectAgent.trace.wideTitle': 'Wide reply Trace',
+    'projectAgent.trace.close': 'Close reply details',
+    'projectAgent.trace.closeWide': 'Close wide canvas',
+    'projectAgent.trace.facts': 'Filter by facts',
+    'projectAgent.trace.all': 'All {count}',
+    'projectAgent.trace.failed': '{count} failures',
+    'projectAgent.trace.commands': '{count} commands & dispatches',
+    'projectAgent.trace.thoughts': '{count} public updates',
+    'projectAgent.trace.search': 'Search commands, files, errors…',
+    'projectAgent.trace.view': 'Trace view',
+    'projectAgent.trace.summary': 'Collapsed overview',
+    'projectAgent.trace.full': 'Full DSH trace',
+    'projectAgent.trace.burst': 'Explored {count} read-only targets',
+    'projectAgent.trace.empty': 'No matching steps',
+    'projectAgent.trace.noSteps': 'No tool steps to display',
+    'projectAgent.trace.model': 'Model',
+    'projectAgent.trace.tool': 'Tools',
+    'projectAgent.trace.modelRequest': 'Model request',
+    'projectAgent.trace.timing': 'Turn timing',
+    'projectAgent.trace.unmeasured': 'No data',
+    'projectAgent.trace.insight': 'Model requests took {percent}% ({model}).',
+    'projectAgent.trace.modelUnknown': 'Model timing was unrecorded for this reply.',
+    'projectAgent.trace.partialTiming': 'Only recorded timings are shown.',
+    'projectAgent.trace.error': 'Error',
+    'projectAgent.trace.matches': '{count} matches',
+    'projectAgent.trace.open': 'View Trace',
+    'projectAgent.trace.runningCommand': 'Running {target}',
+    'projectAgent.trace.runningTool': 'Running {tool} {target}',
     'projectAgent.process.steps': '{count} steps',
     'projectAgent.process.sessions': 'Find work sessions',
     'projectAgent.process.session': 'Read work session',

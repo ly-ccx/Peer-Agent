@@ -122,7 +122,7 @@ export function attachBotProcesses(rows: readonly ConversationRow[], messages: r
   return rows.filter(row => row.type !== 'message' || row.message.kind !== 'agent_turn'
     || row.message.id !== activity?.turnId || !isActivityRunning(activity)).map(row => {
     if (row.type !== 'message' || row.message.kind === 'user_input') return row;
-    const turn = row.message.turnId ? byTurn.get(row.message.turnId) : undefined;
+    const turn = row.message.kind === 'agent_turn' ? row.message : row.message.turnId ? byTurn.get(row.message.turnId) : undefined;
     const processRounds = turn?.rounds ?? legacy.get(row.message.id) ?? [];
     // Completed calls carry host clocks in history. Interrupted activity may also
     // contain a preparing call that never reached dispatch or persisted rounds.
@@ -134,7 +134,7 @@ export function attachBotProcesses(rows: readonly ConversationRow[], messages: r
       : live ? (live.segments ?? []).flatMap(segment => segment.kind === 'text' ? [segment] : []) : [];
     const first = row.message.turnId && !narrated.has(row.message.turnId);
     if (first) narrated.add(row.message.turnId!);
-    return { ...row, processRounds, ...(live ? { activity: live } : {}),
+    return { ...row, processRounds, ...(turn ? { processTurn: turn } : {}), ...(live ? { activity: live } : {}),
       // Raw public updates stay available to the process view even when narration leaves the reading column (ADR87 D6).
       processUpdates: updates,
       narration: eligible && first ? botNarration(updates, row.message.content) : [] };

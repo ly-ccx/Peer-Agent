@@ -49,7 +49,7 @@ test('the reading label uses typography tokens and a visible theme-aware sweep',
   assert.match(css, /\[data-theme="dark"\] \.bot-reading-shimmer\s*\{[^}]*--reading-sheen:\s*color-mix\(in srgb, var\(--graphite-base\) 30%, white\)/);
   assert.match(css, /\[data-theme="dark"\] \.bot-thread-empty\.is-reading \.bot-reading-shimmer\s*\{[^}]*--reading-ink:\s*var\(--graphite-fade\)/);
 
-  assert.match(css, /\.bot-reading-shimmer,\s*\n\s*\.bot-process-current\.is-running,[\s\S]*?animation:\s*none;/);
+  assert.match(css, /\.bot-reading-shimmer,\s*\n\s*\.bot-work-status\.is-running[\s\S]*?animation:\s*none;/);
   assert.match(css, /\.bot-reading-shimmer \{\s*background:\s*none;\s*-webkit-text-fill-color:\s*currentColor;\s*color:\s*var\(--reading-ink, var\(--graphite-soft\)\);\s*\}/);
   assert.match(css, /@media \(forced-colors: active\) \{\s*\.bot-reading-shimmer \{\s*background:\s*none;\s*-webkit-text-fill-color:\s*CanvasText;\s*color:\s*CanvasText;\s*animation:\s*none;\s*\}/);
 });

@@ -1801,6 +1801,28 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     assert_eq!(done.turn_id, turn_id);
     assert_eq!(done.phase, "done");
     assert!(done.finished_at.is_some());
+    assert_eq!(done.model_spans.len(), 2);
+    for span in &done.model_spans {
+        assert!(span.ended_at_ms >= span.started_at_ms);
+        assert!(span.text.is_none());
+    }
+    let detail = host.directory().read_conversation(
+        &entry.workspace_id,
+        &ReadConversationOptions {
+            process_for: Some(replies[0]["id"].as_str().unwrap().to_owned()),
+            ..Default::default()
+        },
+    );
+    let rows = detail["messages"]
+        .as_array()
+        .expect("reply process messages");
+    let process = rows
+        .iter()
+        .find(|row| row["kind"] == "agent_turn")
+        .expect("process record");
+    assert_eq!(process["traceModelSpans"].as_array().unwrap().len(), 2);
+    assert!(process["meta"]["traceSummary"]["modelDurationMs"].is_number());
+    assert!(!process.to_string().contains("PRIVATE_REASONING_MARKER"));
     while let Ok(activity) = activities.try_recv() {
         assert_safe(&activity);
     }

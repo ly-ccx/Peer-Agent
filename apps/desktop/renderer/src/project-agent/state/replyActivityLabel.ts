@@ -63,6 +63,14 @@ export function replyActivityLabel(
       if (tool.name === 'post_reply') {
         return i18n.t('projectAgent.chat.activity.responding');
       }
+      const target = tool.trace?.commandPreview || tool.trace?.targetSummary;
+      if (!preparing && target) {
+        return i18n.t(tool.trace?.verb === 'bash' ? 'projectAgent.trace.runningCommand' : 'projectAgent.trace.runningTool',
+          { tool: tool.trace?.verb || tool.name, target });
+      }
+      if (!preparing && operation === 'projectAgent.process.tool' && tool.name) {
+        return i18n.t('projectAgent.trace.runningCommand', { target: tool.name });
+      }
       if (operation === 'projectAgent.chat.toolLabel.read') {
         const name = fileName(tool.summary);
         if (name) return i18n.t(preparing ? 'projectAgent.chat.activity.prepareRead' : 'projectAgent.chat.activity.readFile', { name });

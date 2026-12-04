@@ -1364,15 +1364,11 @@
   .bot-agent-marker,
   .bot-thinking-status-label,
   .bot-reading-shimmer,
-  .bot-process-current.is-running,
-  .bot-tool-step-label.is-running,
   .bot-work-status.is-running {
     animation: none;
   }
 
   .bot-thinking-status-label,
-  .bot-process-current.is-running,
-  .bot-tool-step-label.is-running,
   .bot-work-status.is-running {
     background: none;
     -webkit-text-fill-color: currentColor;

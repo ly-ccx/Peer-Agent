@@ -524,10 +524,23 @@ impl PreparedRequest<'_> {
         cancel: &CancellationToken,
         retry_deadline: Option<tokio::time::Instant>,
         admit: impl Fn() -> Result<G, ModelError> + Sync,
+        publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
+    ) -> Result<ModelTurn, ModelError> {
+        Box::pin(self.send_observed(cancel, retry_deadline, admit, publish, |_, _, _| {})).await
+    }
+
+    /// Report the wall-clock start and monotonic duration of an admitted transport.
+    pub async fn send_observed<G>(
+        &self,
+        cancel: &CancellationToken,
+        retry_deadline: Option<tokio::time::Instant>,
+        admit: impl Fn() -> Result<G, ModelError> + Sync,
         mut publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
+        observed: impl FnOnce(i64, u64, bool),
     ) -> Result<ModelTurn, ModelError> {
         use ModelFailurePhase::{Connect, FirstByte, Headers, MidStream, Terminal};
 
+        let measurement = std::sync::OnceLock::new();
         let admit = || {
             let host = admit()?;
             let images = self
@@ -535,6 +548,12 @@ impl PreparedRequest<'_> {
                 .as_ref()
                 .map(|bound| bound.admit())
                 .transpose()?;
+            measurement.get_or_init(|| {
+                (
+                    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+                    std::time::Instant::now(),
+                )
+            });
             Ok((host, images))
         };
         let model = self.owner;
@@ -664,6 +683,13 @@ impl PreparedRequest<'_> {
             // Keep the streaming reader off the enclosing conversation future's stack.
             result = Box::pin(read) => result,
         };
+        if let Some((started_at, clock)) = measurement.get() {
+            observed(
+                *started_at,
+                clock.elapsed().as_millis() as u64,
+                result.is_err(),
+            );
+        }
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
         if let Some(decoder) = &stream {

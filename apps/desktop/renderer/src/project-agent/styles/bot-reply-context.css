@@ -23,9 +23,6 @@
 .bot-reply-context > button:focus-visible, .bot-work-row summary:focus-visible, .bot-work-detail button:focus-visible, .bot-background-work > summary:focus-visible { outline: 1px solid var(--azure-seal); outline-offset: -1px; border-radius: var(--ui-radius-control); }
 .bot-reply-details-slot { min-width: 0; }
 .bot-reply-details { padding: 2px 0 8px; min-width: 0; font-size: 12px; line-height: 1.45; }
-.bot-reply-details-header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
-.bot-reply-details-author { color: var(--graphite-base); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
-.bot-reply-details-header time { color: var(--graphite-soft); font-size: 11px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .bot-reply-details-note { margin: 0 0 16px; color: var(--graphite-mute); font-size: 11px; }
 .bot-reply-context-body { display: grid; gap: 12px; box-sizing: border-box; min-width: 0; }
 .bot-reply-context-body > * { min-width: 0; }

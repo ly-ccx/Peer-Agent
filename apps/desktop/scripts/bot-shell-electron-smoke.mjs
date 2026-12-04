@@ -29,6 +29,7 @@ import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
+import { checkReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
@@ -73,6 +74,7 @@ const updaterVisualAudit = args.includes('--updater-visual-audit');
 assert.ok(!updaterVisualAudit || (updaterOnly && artifactDirectory),
   '--updater-visual-audit requires --updater-only --output <report.json>');
 const workPanelAudit = args.includes('--work-panel-audit');
+const replyTraceAudit = args.includes('--reply-trace-audit');
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
@@ -104,7 +106,7 @@ const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale:
   : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
-  : workPanelAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
+  : workPanelAudit || replyTraceAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
@@ -114,6 +116,10 @@ if (l1Smoke) {
   const profileFile = path.join(home, 'projects', bot.workspaceId, 'profile.json');
   const profile = JSON.parse(readFileSync(profileFile, 'utf8'));
   writeFileSync(profileFile, JSON.stringify({ ...profile, avatar: { ...profile.avatar, color: '#61b68c' } }));
+}
+if (replyTraceAudit) {
+  const bot = fixture.bots[0];
+  writeBotShellHistory(home, bot.conversationId, replyTraceHistory(bot.path));
 }
 if (focusedInterruptedQueue) {
   const now = Date.now();
@@ -1136,6 +1142,8 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotMessageColors({ page, until, report, captureDirectory: root });
+  } else if (replyTraceAudit) {
+    await checkReplyTrace({ page, report, captureDirectory: artifactDirectory ?? root });
   } else if (args.includes('--chat-details-only')) {
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();

@@ -11,13 +11,28 @@ export function useReplyDetailsRow(workspaceId: string, id: string | null, fallb
   useEffect(() => {
     if (!id || live) return;
     let current = true;
-    setSnapshot({ key, loading: true });
-    void clientApi.projectAgentReadConversation({ workspaceId, processFor: id }).then(result => {
-      if (!current) return;
-      setSnapshot({ key, loading: false, row: replyDetailsFromPage(id, result) });
-    }).catch(() => { if (current) setSnapshot({ key, loading: false }); });
-    return () => { current = false; };
+    let request = 0;
+    setSnapshot(previous => previous?.key === key ? previous : { key, loading: true });
+    const read = async () => {
+      const sequence = ++request;
+      try {
+        const result = await clientApi.projectAgentReadConversation({ workspaceId, processFor: id });
+        if (!current || sequence !== request) return;
+        setSnapshot(previous => ({
+          key, loading: false, row: replyDetailsFromPage(id, result) ?? (previous?.key === key ? previous.row : undefined),
+        }));
+      } catch {
+        if (current && sequence === request) {
+          setSnapshot(previous => previous?.key === key ? { ...previous, loading: false } : { key, loading: false });
+        }
+      }
+    };
+    const unsubscribe = clientApi.onProjectAgentConversationChanged(event => {
+      if (event.workspaceIds.includes(workspaceId)) void read();
+    });
+    void read();
+    return () => { current = false; unsubscribe(); };
   }, [workspaceId, id, live, key]);
   return !id || live ? { row: fallback, loading: false }
-    : snapshot?.key === key ? snapshot : { row: undefined, loading: true };
+    : snapshot?.key === key ? { ...snapshot, row: snapshot.row ?? fallback } : { row: fallback, loading: !fallback };
 }

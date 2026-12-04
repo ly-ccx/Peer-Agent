@@ -1,105 +1,259 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { ProjectAgentActivity, ProjectAgentToolPreview } from '@peer-agent/protocol';
+import type { ProjectAgentToolPreview } from '@peer-agent/protocol';
+import { Overlay } from '../../app/components/Overlay';
 import { PeerIcon } from '../../ui/icons';
-import { agentProcessEntries, toolPresentation, toolPreviewText, toolStepStatus } from '../drawer/agentProcess';
-import type { BotToolRound } from '../state/botConversationState';
+import { toolPreviewText } from '../drawer/agentProcess';
+import type { ConversationDisplayRow } from '../state/botConversationState';
 import { isActivityRunning } from '../state/botActivityState';
-import { processSeconds, processDuration } from '../state/processDuration.ts';
+import { replyActivityLabel } from '../state/replyActivityLabel';
+import { replyTrace, traceDuration, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceStep } from '../state/replyTraceState';
 import '../styles/bot-process.css';
+import '../styles/bot-reply-trace.css';
 
 export interface ProcessDisclosure {
   readonly open: Readonly<Record<string, boolean>>;
   readonly toggle: (key: string, open: boolean) => void;
 }
 
-/** Presentation of actual TurnSink events or persisted rounds; no execution or retrieval. */
-export function BotProcess({ activity, rounds = [], narration = [], i18n, disclosure, outcome }: {
-  readonly activity?: ProjectAgentActivity;
-  readonly rounds?: readonly BotToolRound[];
-  /** Persisted public updates shown in the process when narration leaves the reading column (ADR87 D6). */
-  readonly narration?: readonly import('@peer-agent/protocol').ProjectAgentPublicUpdate[];
-  readonly i18n: I18nRuntime;
-  readonly disclosure?: ProcessDisclosure;
-  readonly outcome?: 'stopped' | 'error';
-}) {
-  const running = isActivityRunning(activity ?? null);
-  const [now, setNow] = useState(Date.now());
+const FILTERS = ['all', 'failure', 'command', 'thought'] as const;
+
+export function useTraceClock(running: boolean) {
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!running) return;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
-  }, [running, activity?.turnId]);
-  const publicText = (activity ? (activity.segments ?? []).flatMap(segment => segment.kind === 'text' ? [segment] : []) : narration)
-    .filter(segment => segment.text.trim());
-  const entries = activity ? (activity.segments ?? []).flatMap(segment => segment.kind === 'tool' ? [{
-    ...segment, ...toolPresentation(segment.name), input: segment.input, result: segment.result,
-  }] : []) : agentProcessEntries(rounds).filter(entry => entry.name !== 'post_reply').map((entry, index) => ({
-    ...entry,
-    id: String(index), receivedChars: undefined,
-    input: entry.inputPreview, result: entry.resultPreview,
-  }));
-  const current = [...entries].reverse().find(entry => ['preparing', 'running', 'awaiting_permission'].includes(entry.status));
-  const elapsed = activity ? processSeconds(activity.startedAt, activity.finishedAt, now) : null;
-  if (!entries.length && !running && !publicText.length) return null;  const label = current ? i18n.t(current.status === 'awaiting_permission' ? 'projectAgent.process.permissionTitle' : current.status === 'preparing' ? 'projectAgent.process.preparingTitle' : 'projectAgent.process.runningTitle', { tool: i18n.t(current.labelKey) }) : i18n.t(running
-    ? entries.length ? 'projectAgent.process.organizing' : 'projectAgent.process.preparingReply'
-    : (activity?.phase ?? outcome) === 'stopped' ? 'projectAgent.process.stopped'
-      : (activity?.phase ?? outcome) === 'error' ? 'projectAgent.process.failed' : 'projectAgent.process.done');
-  return <details className="bot-turn-process" data-running={running} open={disclosure?.open.main}
-    onToggle={event => disclosure?.toggle('main', event.currentTarget.open)}>
-    <summary className="bot-turn-process-heading">
-      <span className="bot-process-overview">
-        <span className="bot-process-caption">{i18n.t('projectAgent.process.heading')}
-          {entries.length ? <span className="bot-process-count">{i18n.t('projectAgent.process.steps', { count: entries.length })}</span> : null}
-        </span>
-        <span className={`bot-process-current${running && activity?.phase !== 'awaiting_permission' ? ' is-running' : ''}`}>{label}</span>
-        {current?.summary ? <span className="bot-process-target" title={current.summary}>{current.summary}</span> : null}
+  }, [running]);
+  return now;
+}
+
+export function BotProcess({ row, botName, workspacePath, i18n, disclosure, onClose }: {
+  readonly row: Exclude<ConversationDisplayRow, { type: 'separator' }>;
+  readonly botName: string;
+  readonly workspacePath?: string;
+  readonly i18n: I18nRuntime;
+  readonly disclosure: ProcessDisclosure;
+  readonly onClose?: () => void;
+}) {
+  const running = isActivityRunning(row.activity ?? null);
+  const now = useTraceClock(running);
+  const trace = replyTrace(row, now, workspacePath);
+  const hasProcess = running || trace.steps.length > 0 || Boolean(trace.phase);
+  const [wide, setWide] = useState(false);
+  const [filter, setFilter] = useState<TraceFilter>('all');
+  const [query, setQuery] = useState('');
+  const trigger = useRef<HTMLButtonElement>(null);
+  const status = running ? replyActivityLabel(row.activity, i18n) ?? i18n.t('projectAgent.trace.running')
+    : trace.phase === 'stopped' ? i18n.t('projectAgent.process.stopped')
+      : trace.phase === 'error' || trace.steps.some(step => step.failed) ? i18n.t('projectAgent.trace.issues')
+        : i18n.t('projectAgent.process.done');
+  const panel = { trace, botName, running, status, i18n, disclosure, filter, setFilter, query, setQuery };
+  if (!hasProcess) return <TraceHeader {...panel} onClose={onClose} />;
+  return <>
+    <TracePanel {...panel} onExpand={() => setWide(true)} expandRef={trigger} onClose={onClose} />
+    {wide ? <Overlay ariaLabel={i18n.t('projectAgent.trace.wideTitle')} panelClassName="bot-trace-dialog"
+      restoreFocusRef={trigger} onClose={() => setWide(false)}>
+      {({ requestClose }) => <TracePanel {...panel} wide onClose={requestClose} />}
+    </Overlay> : null}
+  </>;
+}
+
+interface TraceControls {
+  readonly trace: ReplyTrace;
+  readonly botName: string;
+  readonly running: boolean;
+  readonly status: string;
+  readonly i18n: I18nRuntime;
+  readonly disclosure: ProcessDisclosure;
+  readonly filter: TraceFilter;
+  readonly setFilter: (filter: TraceFilter) => void;
+  readonly query: string;
+  readonly setQuery: (query: string) => void;
+  readonly wide?: boolean;
+  readonly onExpand?: () => void;
+  readonly expandRef?: RefObject<HTMLButtonElement | null>;
+  readonly onClose?: () => void;
+}
+
+function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, expandRef, onClose }: TraceControls) {
+  const meta = [botName, trace.toolCount ? i18n.t('projectAgent.trace.steps', { count: trace.toolCount }) : '',
+    trace.total !== undefined ? traceDuration(trace.total) : ''].filter(Boolean).join(' · ');
+  const issue = trace.phase === 'error' || trace.phase === 'stopped' || trace.steps.some(step => step.failed);
+  return <header className="bot-trace-header">
+    <div className="bot-trace-heading">
+      <span className="bot-trace-status" data-state={issue ? 'issue' : running ? 'running' : 'done'} title={status}>
+        <TracePulse active={running} /><span>{status}</span>
       </span>
-      {elapsed !== null ? <span className="bot-process-elapsed" aria-hidden="true">{processDuration(elapsed, i18n)}</span> : null}
-      <PeerIcon name="chevronDown" size={12} />
-    </summary>
-    <div className="bot-turn-process-content">
-      {!entries.length ? publicText.map(segment => <p className="bot-process-narration-text" key={segment.id}>{segment.text}</p>) : null}
-      {!entries.length && !publicText.length ? <p className="bot-process-note">{i18n.t('projectAgent.process.awaitingContent')}</p> : null}
-      {entries.map((entry, index) => ({ entry, index })).reverse().map(({ entry, index }) => {
-        const active = ['preparing', 'running', 'awaiting_permission'].includes(entry.status);
-        const time = processSeconds(entry.startedAt, entry.finishedAt, now, !active);
-        const status = toolStepStatus(entry.status, entry.result, outcome);
-        return <details className="bot-tool-step" data-status={entry.status} key={entry.id} open={disclosure?.open[`step-${index}`]}
-          onToggle={event => { event.stopPropagation(); disclosure?.toggle(`step-${index}`, event.currentTarget.open); }}>
-          <summary>
-            <span className="bot-tool-step-icon"><PeerIcon name={entry.icon} size={13} /></span>
-            <span className="bot-tool-step-copy"><span className={`bot-tool-step-label${active && entry.status !== 'awaiting_permission' ? ' is-running' : ''}`}>{i18n.t(entry.labelKey)}</span>
-              {entry.summary ? <span className="bot-process-target" title={entry.summary}>{entry.summary}</span> : null}</span>
-            <span className="bot-tool-step-meta"><span className="bot-tool-step-status">{i18n.t(`projectAgent.process.${status}`)}</span>
-              {time !== null ? <span className="bot-process-elapsed" aria-hidden="true">{processDuration(time, i18n)}</span> : null}</span>
-            <PeerIcon name="chevronRight" size={12} />
+      <strong title={meta}>{meta}</strong>
+    </div>
+    {onExpand ? <button ref={expandRef} type="button" className="bot-trace-expand" title={i18n.t('projectAgent.trace.expand')}
+      aria-label={i18n.t('projectAgent.trace.expand')} aria-haspopup="dialog" onClick={onExpand}>
+      <PeerIcon name="maximize" size={13} />{i18n.t('projectAgent.trace.wide')}
+    </button> : null}
+    {onClose ? <button type="button" className="bot-trace-close" aria-label={i18n.t(wide ? 'projectAgent.trace.closeWide' : 'projectAgent.trace.close')}
+      onClick={onClose}><PeerIcon name="close" size={15} /></button> : null}
+  </header>;
+}
+
+export function TracePulse({ active }: { readonly active: boolean }) {
+  return <PeerIcon name="statusDot" size={8} className="bot-trace-dot" data-active={active} />;
+}
+
+function TracePanel(props: TraceControls) {
+  const { trace, i18n, filter, setFilter, query, setQuery, wide, disclosure } = props;
+  const [full, setFull] = useState(Boolean(wide));
+  const [selected, select] = useState<{ readonly id: string } | null>(null);
+  const stream = useRef<HTMLDivElement>(null);
+  const counts = FILTERS.map(f => visibleTraceSteps(trace.steps, f, '', null).length);
+  const visible = visibleTraceSteps(trace.steps, filter, query, selected?.id ?? null);
+  const rows = traceRows(visible, !full && filter === 'all' && !query.trim());
+  const selectStep = (id: string) => {
+    setFilter('all');
+    setQuery('');
+    setFull(true);
+    select({ id });
+  };
+  useLayoutEffect(() => {
+    if (!selected) return;
+    const step = stream.current?.querySelector<HTMLElement>(`[data-trace-key="${CSS.escape(selected.id)}"]`);
+    step?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    step?.querySelector('summary')?.focus({ preventScroll: true });
+  }, [selected]);
+  const labels = [
+    i18n.t('projectAgent.trace.all', { count: counts[0] }),
+    i18n.t('projectAgent.trace.failed', { count: counts[1] }),
+    i18n.t('projectAgent.trace.commands', { count: counts[2] }),
+    i18n.t('projectAgent.trace.thoughts', { count: counts[3] }),
+  ];
+  return <section className="bot-turn-process bot-trace-panel" aria-label={i18n.t('projectAgent.process.heading')}>
+    <TraceHeader {...props} />
+    <div className="bot-trace-body" ref={stream}>
+      {counts[0] ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
+        {FILTERS.map((item, index) => index === 0 || counts[index] > 0 ? <button type="button" key={item}
+          data-filter={item} aria-pressed={item === filter} onClick={() => { select(null); setFilter(item); }}>{labels[index]}</button> : null)}
+      </div> : null}
+      <TraceWaterfall trace={trace} i18n={i18n} selected={selected?.id} onSelect={selectStep} />
+      {counts[0] >= 4 || query ? <div className="bot-trace-toolbar">
+        <input type="search" value={query} aria-label={i18n.t('projectAgent.trace.search')} placeholder={i18n.t('projectAgent.trace.search')}
+          onChange={event => { select(null); setQuery(event.target.value); }} />
+        <div role="group" aria-label={i18n.t('projectAgent.trace.view')}>
+          <button type="button" aria-pressed={!full} onClick={() => { select(null); setFull(false); }}>{i18n.t('projectAgent.trace.summary')}</button>
+          <button type="button" aria-pressed={full} onClick={() => setFull(true)}>{i18n.t('projectAgent.trace.full')}</button>
+        </div>
+      </div> : null}
+      {rows.length ? <div className="bot-trace-stream">{rows.map(row => row.kind === 'burst'
+        ? <details key={row.id} className="bot-trace-burst" open={disclosure.open[row.id] ?? false}
+          onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(row.id, event.currentTarget.open); }}>
+          <summary className="bot-trace-row">
+            <span className="bot-trace-offset">{traceOffset(trace.started, row.steps[0].started)}</span>
+            <PeerIcon name="chevronDown" size={13} />
+            <span className="bot-trace-burst-label">{i18n.t('projectAgent.trace.burst', { count: row.steps.length })}</span>
+            <span className="bot-trace-duration">{row.steps.every(step => step.duration !== undefined)
+              ? traceDuration(row.steps.reduce((sum, step) => sum + (step.duration ?? 0), 0), true) : null}</span>
           </summary>
-          <div className="bot-tool-step-content">
-            {entry.receivedChars !== undefined && entry.status === 'preparing' ? <p className="bot-process-note">{i18n.t('projectAgent.process.receiving', { count: entry.receivedChars })}</p> : null}
-            {active ? <p className="bot-process-note">{i18n.t(entry.status === 'awaiting_permission' ? 'projectAgent.process.permissionNote' : entry.status === 'preparing' ? 'projectAgent.process.preparingNote' : 'projectAgent.process.runningNote')}</p> : null}
-            <Preview label={i18n.t('projectAgent.process.parameters')} value={entry.input} i18n={i18n} disclosure={disclosure} slot={`input-${index}`} />
-            <Preview label={i18n.t('projectAgent.process.output')} value={entry.result} i18n={i18n} disclosure={disclosure} slot={`result-${index}`} />
-            <details className="bot-tool-metadata" open={disclosure?.open[`metadata-${index}`]}
-              onToggle={event => { event.stopPropagation(); disclosure?.toggle(`metadata-${index}`, event.currentTarget.open); }}>
-              <summary><PeerIcon name="chevronRight" size={12} />{i18n.t('projectAgent.process.technical')}</summary><code>{entry.name}</code>
-            </details>
-          </div>
-        </details>;
-      })}
+          {row.steps.map(step => <TraceRow key={step.id} step={step} trace={trace} disclosure={disclosure} i18n={i18n} />)}
+        </details>
+        : <TraceRow key={row.id} step={row} trace={trace} disclosure={disclosure} i18n={i18n} picked={row.id === selected?.id} />)}</div>
+        : <p className="bot-trace-note">{i18n.t(filter !== 'all' || query ? 'projectAgent.trace.empty'
+          : props.running ? 'projectAgent.process.awaitingContent' : 'projectAgent.trace.noSteps')}</p>}
+    </div>
+  </section>;
+}
+
+function TraceWaterfall({ trace, i18n, selected, onSelect }: { readonly trace: ReplyTrace; readonly i18n: I18nRuntime;
+  readonly selected?: string; readonly onSelect: (id: string) => void }) {
+  const total = trace.total;
+  if (total === undefined && trace.modelTime === undefined && trace.toolTime === undefined) return null;
+  const start = trace.started;
+  const canPosition = start !== undefined && total !== undefined && total > 0;
+  const lanes = [
+    { kind: 'model', label: i18n.t('projectAgent.trace.model'), time: trace.modelTime, steps: trace.steps.filter(step => step.kind !== 'tool') },
+    { kind: 'tool', label: i18n.t('projectAgent.trace.tool'), time: trace.toolTime, steps: trace.steps.filter(step => step.kind === 'tool') },
+  ] as const;
+  const unknown = i18n.t('projectAgent.trace.unmeasured');
+  return <div className="bot-trace-waterfall" aria-label={i18n.t('projectAgent.trace.timing')}>
+    {canPosition ? <div className="bot-trace-axis"><span>0s</span><span>{traceDuration(total / 2)}</span><span>{traceDuration(total)}</span></div> : null}
+    {lanes.map(lane => <div className="bot-trace-lane" key={lane.kind}>
+      <span className="bot-trace-lane-label">{lane.label}<span>{lane.time === undefined ? unknown : traceDuration(lane.time, lane.time < 1_000)}</span></span>
+      <div className="bot-trace-track">{canPosition ? lane.steps.map((step, index) => {
+        if (step.started === undefined || step.ended === undefined || step.ended < start || step.started > start + total) return null;
+        const left = Math.max(0, (step.started - start) / total * 100);
+        const right = Math.min(100, (step.ended - start) / total * 100);
+        const caption = [step.kind === 'tool' ? step.name : lane.label, step.details?.errorCode ?? step.details?.commandPreview
+          ?? step.details?.targetSummary ?? step.text, step.duration === undefined ? '' : traceDuration(step.duration, true)].filter(Boolean).join(' · ');
+        return <button key={step.id} type="button" title={caption} aria-label={caption} aria-pressed={selected === step.id}
+          data-lane={lane.kind} data-alternate={index % 2 === 1} data-failed={Boolean(step.failed)}
+          className="bot-trace-segment" style={{ left: `min(${left}%, calc(100% - 4px))`, width: `${Math.max(0, right - left)}%` }}
+          onClick={() => onSelect(step.id)} />;
+      }) : null}</div>
+    </div>)}
+    <p className="bot-trace-insight">{total && trace.modelTime !== undefined && trace.modelTime <= total
+      ? i18n.t('projectAgent.trace.insight', { percent: Math.round(trace.modelTime / total * 100),
+        model: traceDuration(trace.modelTime, trace.modelTime < 1_000) })
+      : i18n.t(canPosition ? 'projectAgent.trace.modelUnknown' : 'projectAgent.trace.partialTiming')}
+      {trace.failures ? <> <span>{i18n.t('projectAgent.trace.failed', { count: trace.failures })}</span></> : null}
+    </p>
+  </div>;
+}
+
+function TraceRow({ step, trace, disclosure, i18n, picked }: { readonly step: TraceStep; readonly trace: ReplyTrace;
+  readonly disclosure: ProcessDisclosure; readonly i18n: I18nRuntime; readonly picked?: boolean }) {
+  const tool = step.kind === 'tool';
+  const display = step.details;
+  const text = display?.commandPreview || display?.targetSummary || step.text;
+  const failure = step.failed ? display?.errorCode || display?.errorSummary || i18n.t(
+    step.status ? `projectAgent.process.${step.status}` : 'projectAgent.process.failed') : undefined;
+  const icon = step.failed ? 'warning' : !tool ? 'brain' : display?.verb === 'browser' ? 'globe'
+    : ['read', 'write', 'edit', 'grep', 'glob'].includes(display?.verb ?? '') ? 'fileText' : 'terminal';
+  const title = tool ? [step.name, text, failure].filter(Boolean).join(' · ') : text || i18n.t('projectAgent.trace.modelRequest');
+  return <details className="bot-trace-step bot-tool-step" data-trace-key={step.id} data-kind={step.kind}
+    data-highlighted={Boolean(picked)} data-failed={Boolean(step.failed)} open={disclosure.open[step.id] ?? false}
+    onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(step.id, event.currentTarget.open); }}>
+    <summary className="bot-trace-row" title={title}>
+      <span className="bot-trace-offset">{traceOffset(trace.started, step.started)}</span>
+      <span className="bot-trace-icon"><PeerIcon name={icon} size={13} /></span>
+      <span className="bot-trace-line">
+        {tool ? <>
+          <code className="bot-trace-verb">{display?.verb ?? step.name}</code>
+          {text ? <code className="bot-trace-target">{text}</code> : null}
+        </> : <span className="bot-trace-thought">{title}</span>}
+        {failure ? <code className="bot-trace-error" title={failure}>{failure}</code>
+          : display?.matchCount !== undefined ? <span className="bot-trace-match">{i18n.t('projectAgent.trace.matches', { count: display.matchCount })}</span> : null}
+      </span>
+      <span className="bot-trace-duration">{step.duration === undefined ? null : traceDuration(step.duration, true)}</span>
+    </summary>
+    <div className="bot-trace-step-detail">
+      {tool ? <>
+        <code className="bot-trace-tool-name">{step.name}</code>
+        {text ? <pre>{text}</pre> : null}
+        {failure ? <TracePreview i18n={i18n} label={i18n.t('projectAgent.trace.error')}
+          text={[display?.errorCode || failure, display?.errorSummary].filter((value, index, all) => value && all.indexOf(value) === index).join('\n')} error /> : null}
+        <TracePreview i18n={i18n} label={i18n.t('projectAgent.process.parameters')} preview={step.input} />
+        <TracePreview i18n={i18n} label={i18n.t('projectAgent.process.output')} preview={step.output} />
+      </> : <pre>{title}</pre>}
     </div>
   </details>;
 }
 
-function Preview({ label, value, i18n, disclosure, slot }: { readonly label: string; readonly value?: ProjectAgentToolPreview; readonly i18n: I18nRuntime; readonly disclosure?: ProcessDisclosure; readonly slot: string }) {
-  if (!value) return null;
-  const text = toolPreviewText(value, {
-    empty: i18n.t('projectAgent.process.noOutput'),
-    limit: i18n.t('projectAgent.process.previewLimit'),
+function TracePreview({ label, preview, text, i18n, error }: { readonly label: string; readonly preview?: ProjectAgentToolPreview;
+  readonly text?: string; readonly i18n: I18nRuntime; readonly error?: boolean }) {
+  const content = text ?? toolPreviewText(preview, {
+    empty: i18n.t('projectAgent.process.noOutput'), limit: i18n.t('projectAgent.process.previewLimit'),
   });
-  return <details className="bot-tool-preview" open={disclosure?.open[slot]} onToggle={event => { event.stopPropagation(); disclosure?.toggle(slot, event.currentTarget.open); }}><summary><PeerIcon name="chevronRight" size={12} />{label}
-    {value.truncated ? <span>{i18n.t('projectAgent.process.truncated')}</span> : null}
-    {value.redacted ? <span>{i18n.t('projectAgent.process.redacted')}</span> : null}
-  </summary><pre tabIndex={0}>{text}</pre></details>;
+  const [feedback, setFeedback] = useState<'copied' | 'copyFailed'>();
+  if (!content) return null;
+  return <div className="bot-trace-preview" data-error={Boolean(error)}>
+    <div>
+      <span>{[label, preview?.redacted ? i18n.t('projectAgent.process.redacted') : '', preview?.truncated ? i18n.t('projectAgent.process.truncated') : ''].filter(Boolean).join(' · ')}</span>
+      <button type="button" title={i18n.t('projectAgent.chat.copyContent')} aria-label={i18n.t('projectAgent.chat.copyContent')}
+        onClick={async () => {
+          try { await navigator.clipboard.writeText(content); setFeedback('copied'); }
+          catch { setFeedback('copyFailed'); }
+        }}><PeerIcon name={feedback === 'copied' ? 'check' : 'copy'} size={13} /></button>
+    </div>
+    {feedback ? <span role="status">{i18n.t(`projectAgent.chat.${feedback}`)}</span> : null}
+    <pre tabIndex={0}>{content}</pre>
+  </div>;
 }
