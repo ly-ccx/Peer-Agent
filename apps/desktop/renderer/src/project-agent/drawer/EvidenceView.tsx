@@ -47,11 +47,15 @@ export function EvidenceView({ evidence: target, i18n, workspaceId: requestedOwn
   const state = evidence.availability ?? (evidence.ok ? 'available' : 'unavailable');
   const message = state === 'metadata_only' ? 'projectAgent.evidence.bodyMissing'
     : state === 'not_found' ? 'projectAgent.evidence.notFound' : 'projectAgent.evidence.readFailed';
-  let content = evidence.summary ?? '';
+  let streams: { stdout?: string; stderr?: string } | undefined;
+  const content = evidence.summary ?? '';
   if (evidence.kind === 'command') {
     try {
       const parsed = JSON.parse(content);
-      if (typeof parsed.stdout === 'string') content = [parsed.stdout, parsed.stderr].filter(Boolean).join('\n');
+      if (typeof parsed?.stdout === 'string' || typeof parsed?.stderr === 'string') streams = {
+        stdout: typeof parsed.stdout === 'string' ? parsed.stdout : undefined,
+        stderr: typeof parsed.stderr === 'string' ? parsed.stderr : undefined,
+      };
     } catch { /* Plain text snapshots remain readable. */ }
   }
   return <section className="bot-inspect bot-evidence-view" aria-label={label} data-availability={state}>
@@ -72,7 +76,9 @@ export function EvidenceView({ evidence: target, i18n, workspaceId: requestedOwn
         {capsule.preview && <img width={capsule.preview.width} height={capsule.preview.height} src={capsule.preview.dataUrl}
           alt={zh ? '授权观测时保存的脱敏截图' : 'Redacted screenshot from the authorized observation'} />}
       </figure>}
-      <div className="bot-evidence-content">{content || i18n.t('projectAgent.evidence.emptyOutput')}</div>
+      {streams && (streams.stdout || streams.stderr) ? (['stdout', 'stderr'] as const).map(key => streams[key] && <section key={key} className="bot-command-output" data-stream={key}>
+        <h4>{key === 'stdout' ? (zh ? '标准输出' : 'Standard output') : (zh ? '错误输出' : 'Error output')}</h4><pre>{streams[key]}</pre>
+      </section>) : <div className="bot-evidence-content">{(streams ? '' : content) || i18n.t('projectAgent.evidence.emptyOutput')}</div>}
     </> : resource.loaded ? <div className="bot-evidence-empty"><PeerIcon name="info" size={18} />
       <div><h4>{i18n.t(message)}</h4><p>{i18n.t(state === 'unavailable' ? 'projectAgent.evidence.tryLater' : 'projectAgent.evidence.cannotVerify')}</p></div></div> : null}
     {resource.loaded && !evidence.ok && !resource.error ? <button type="button" className="ui-button" disabled={resource.loading} onClick={() => void resource.reload()}>{i18n.t('resources.retryRead')}</button> : null}

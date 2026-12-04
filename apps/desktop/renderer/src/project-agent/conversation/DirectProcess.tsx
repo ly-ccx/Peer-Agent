@@ -1,3 +1,5 @@
+import { traceDuration } from '../state/replyTraceState';
+import '../styles/bot-reply-trace.css';
 import { conciergeStepTitle, type ConciergeStep } from '../state/globalConcierge';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useId, useState } from 'react';
@@ -14,10 +16,6 @@ const statusLabels = {
 // Rows can unmount when virtualized or when another Bot is opened.
 const expanded = new Set<string>();
 const MAX_OPEN_REPLIES = 256;
-
-function duration(ms: number, i18n: I18nRuntime) {
-  return i18n.t('projectAgent.direct.duration', { seconds: (ms / 1000).toFixed(ms < 100 ? 2 : 1) });
-}
 
 export function DirectProcess({ identity, steps, i18n, beforeToggle, onOpenEvidence }: {
   readonly identity: string;
@@ -42,9 +40,9 @@ export function DirectProcess({ identity, steps, i18n, beforeToggle, onOpenEvide
     i18n.t(steps.length === 1 ? 'projectAgent.direct.oneStep' : 'projectAgent.direct.steps', { count: steps.length }),
     [...counts].map(([action, count]) => i18n.t('projectAgent.direct.actionCount', { action, count }))
       .join(i18n.locale.startsWith('zh') ? '、' : ', '),
-    ...(timed ? [duration(elapsed, i18n)] : []),
+    ...(timed ? [traceDuration(elapsed)] : []),
   ].join(' · ');
-  return <div className="bot-direct-process">
+  return <div className="bot-direct-process bot-trace-panel">
     <button className="bot-direct-process-toggle" type="button" aria-expanded={open} aria-controls={id} title={summary}
       onClick={() => {
         beforeToggle?.();
@@ -59,19 +57,25 @@ export function DirectProcess({ identity, steps, i18n, beforeToggle, onOpenEvide
       <PeerIcon className="bot-direct-caret" name={open ? 'chevronDown' : 'chevronRight'} size={12} />
       <span className="bot-direct-process-summary">{summary}</span>
     </button>
-    <ul id={id} className="bot-direct-step-list" hidden={!open}>
-      {open ? steps.map(step => {
+    <div id={id} className="bot-trace-stream" hidden={!open}>
+      {open && steps.map(step => {
         const [icon, status] = statusLabels[step.status];
-        return <li key={step.toolCallId} className="bot-direct-step" data-status={step.status}>
-          <span className="bot-direct-step-status" role="img" aria-label={i18n.t(status)} title={i18n.t(status)}><PeerIcon name={icon} size={12} /></span>
-          <span className="bot-direct-step-label">{stepTitle(step, i18n)}</span>
-          {step.target ? <code className="bot-direct-step-target" title={step.target}>{step.target}</code> : null}
-          {step.durationMs === undefined ? null : <span className="bot-direct-step-duration">{duration(step.durationMs, i18n)}</span>}
-          {step.evidenceRef && onOpenEvidence ? <button className="ui-button is-compact" type="button"
-            onClick={() => onOpenEvidence(step.evidenceRef!)}>{i18n.t('projectAgent.chat.evidence')}</button> : null}
-        </li>;
-      }) : null}
-    </ul>
+        return <details key={step.toolCallId} className="bot-trace-step bot-tool-step" data-failed={step.status === 'failed'}>
+          <summary className="bot-trace-row">
+            <span className="bot-trace-offset"><PeerIcon name="chevronRight" size={12} /></span>
+            <span className="bot-trace-icon" role="img" aria-label={i18n.t(status)}><PeerIcon name={icon} size={13} /></span>
+            <span className="bot-trace-line"><span className="bot-trace-verb">{stepTitle(step, i18n)}</span>
+              {step.target && <code className="bot-trace-target">{step.target}</code>}
+            </span>
+            <span className="bot-trace-duration">{step.durationMs !== undefined && traceDuration(step.durationMs, true)}</span>
+          </summary>
+          <div className="bot-trace-step-detail"><code>{step.tool}</code><p>{i18n.t(status)}</p>
+            {step.target && <pre>{step.target}</pre>}
+            {step.evidenceRef && onOpenEvidence && <button type="button" className="ui-button is-compact" onClick={() => onOpenEvidence(step.evidenceRef!)}>{i18n.t('projectAgent.chat.evidence')}</button>}
+          </div>
+        </details>;
+      })}
+    </div>
   </div>;
 }
 

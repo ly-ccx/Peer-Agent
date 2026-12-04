@@ -1,3 +1,4 @@
+import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 /**
  * 档案抽屉的纯状态。打开、定位和布局不碰 IPC。
  * 设置写入由调用方只经已有 IPC 发出。
@@ -269,7 +270,8 @@ export function isTaskStatusSpinning(session: TaskStatusFacts): boolean {
 }
 
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
-  fallback = session.statusLabel || session.status): string {
+  fallback?: string): string {
+  const known = WORK_SESSION_STATUSES.find(status => status === session.status);
   if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
   if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
@@ -288,7 +290,7 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
     ? i18n.t(session.queueReason === 'dependency_failed'
       ? 'projectAgent.drawer.dependencyFailed' : 'projectAgent.drawer.queuedBehind',
       { tasks: session.queuedBehind.map(item => item.title).join(', ') })
-    : fallback;
+    : fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
 }
 
 function planInteger(value: unknown, minimum: number): value is number {

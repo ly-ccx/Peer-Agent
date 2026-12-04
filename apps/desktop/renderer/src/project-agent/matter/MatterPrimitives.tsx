@@ -1,3 +1,5 @@
+import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
+import type { I18nRuntime } from '@peer-agent/i18n';
 import type { MatterGit, MatterStatus, MatterSummary } from '@peer-agent/protocol';
 import { PeerIcon, type PeerIconName } from '../../ui/icons';
 
@@ -57,4 +59,14 @@ export function MatterLineage({ git, isZh }: { git?: MatterGit | null; isZh: boo
       <span className="matter-lineage-target"><PeerIcon name="arrowRight" size={12} /><span>{git?.taskBranch || missing} ({isolation})</span></span>
     </code>
   </span>;
+}
+
+const runLabels: Record<string, readonly [string, string]> = {
+  settled: ['已结束', 'Finished'], succeeded: ['已完成', 'Completed'], completed: ['已完成', 'Completed'],
+  waiting: ['等待中', 'Waiting'], unknown: ['结果待核对', 'Outcome unconfirmed'],
+};
+export function matterRunStatusLabel(status: string, i18n: I18nRuntime) {
+  const known = WORK_SESSION_STATUSES.find(value => value === status);
+  return known ? i18n.t(`projectAgent.chat.sessionState.${known}`)
+    : runLabels[status]?.[i18n.locale.startsWith('zh') ? 0 : 1] ?? (i18n.locale.startsWith('zh') ? '状态待确认' : 'Status unconfirmed');
 }

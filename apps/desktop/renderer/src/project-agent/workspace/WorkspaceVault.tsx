@@ -1,3 +1,4 @@
+import { EmptyState } from '../../ui/EmptyState';
 import { BrowserControls } from './BrowserControls';
 import { isGlobalBotProfile } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -23,7 +24,7 @@ const botCatalog = async () => {
   return result.items ?? [];
 };
 
-export function WorkspaceVault({ i18n, ruleId }: { i18n: I18nRuntime; ruleId?: string }) {
+export function WorkspaceVault({ i18n, ruleId, onOpenBot }: { onOpenBot: (workspaceId: string) => void; i18n: I18nRuntime; ruleId?: string }) {
   const zh = i18n.locale.startsWith('zh');
   const [profileOwner, setProfileOwner] = useState('');
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -88,7 +89,11 @@ export function WorkspaceVault({ i18n, ruleId }: { i18n: I18nRuntime; ruleId?: s
           {bots.data?.map(bot => <option value={bot.workspaceId} key={bot.workspaceId}>{bot.profile.displayName}</option>)}
         </select></label>
         {profileBot?.profile.agentConversationId && <BrowserControls key={profileOwner} workspaceId={profileOwner}
-          conversationId={profileBot.profile.agentConversationId} zh={zh} />}
+          conversationId={profileBot.profile.agentConversationId} zh={zh} onOpenChat={() => onOpenBot(profileOwner)} />}
+        {profileBot && !profileBot.profile.agentConversationId && <EmptyState kind="empty" zh={zh}
+          message={zh ? '尚未与该机器人开启对话' : 'You haven’t started a conversation with this bot yet.'}>
+          <button type="button" onClick={() => onOpenBot(profileOwner)}>{zh ? '开启对话' : 'Start conversation'}</button>
+        </EmptyState>}
         {bots.error && <p role="alert">{bots.error} <button type="button" onClick={bots.refresh}>{i18n.t('resources.retryRead')}</button></p>}
       </section>
       <section>

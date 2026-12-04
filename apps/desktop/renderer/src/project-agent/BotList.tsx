@@ -4,7 +4,7 @@ import type { BotListItem } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { formatBotListTime } from './state/botListState';
 import { botListKey } from './state/botListKeyboard';
-import { BotRow } from './BotRow';
+import { BotRow, BotRowActions } from './BotRow';
 import { BotSidebarTasks } from './BotSidebarTasks';
 import type { BotAvatarMood } from './state/botAvatarState';
 import type { DrawerSession } from './state/drawerState';
@@ -71,7 +71,7 @@ export function BotList({
     if (focusWithin.current) (neighbor ? container.current : createTrigger?.current)?.focus({ preventScroll: true });
   }, [items, currentHighlight, highlightedId, onHighlight, createTrigger]);
 
-  const renderGroup = (item: BotListItem) => {
+  const renderGroup = (item: BotListItem, tile = false) => {
     const live = item.workspaceId === openedId ? openedLiveSessions : null;
     const active = sidebarActiveSessionsOf(item, live);
     const hasTasks = active.items.length > 0;
@@ -79,7 +79,8 @@ export function BotList({
     const isBotViewSelected = item.workspaceId === openedId && !activeSessionId;
     return (
       <div key={item.workspaceId} className={`bot-group${expanded ? ' is-expanded' : ''}`}>
-        <BotRow
+        {tile ? <BotRowActions tile item={item} i18n={i18n} expanded={expanded} hasTasks={hasTasks}
+          onAttention={onAttention} onToggleExpand={onToggleExpand} /> : <BotRow
           item={item}
           avatarMood={avatarMoods?.get(item.workspaceId)}
           pinned={item.workspaceId === pinnedId}
@@ -92,7 +93,7 @@ export function BotList({
           onOpen={onOpen}
           onAttention={onAttention}
           onToggleExpand={onToggleExpand}
-        />
+        />}
         {expanded && onOpenTask ? (
           <BotSidebarTasks
             workspaceId={item.workspaceId}
@@ -148,7 +149,7 @@ export function BotList({
         <div className="bot-list-pinned-divider" aria-hidden="true" />
       </div> : null}
       <div className="bot-list-scroll">
-        {projects.map(renderGroup)}
+        {projects.map(item => renderGroup(item))}
         {onCreate ? <button className="bot-list-project-entry ui-button" type="button" onClick={onCreate}>
           {i18n.t('globalBot.createProject')}
         </button> : items.length === 0 ? <p className="bot-list-empty">{emptyLabel}</p> : null}

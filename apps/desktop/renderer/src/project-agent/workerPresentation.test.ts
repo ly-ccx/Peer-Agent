@@ -98,6 +98,7 @@ const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorki
   '../styles/task-working-plan-strip.css': {},
 });
 const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/TaskWorkspaceView')>('./task-workspace/TaskWorkspaceView.tsx', {
+  './taskFollowUpDraft': await import('./task-workspace/taskFollowUpDraft.ts'),
   '@peer-agent/protocol': protocol,
   '../../clientApi': { clientApi: {} },
   '../../ui/icons': icons,

@@ -1,3 +1,4 @@
+import { Checkbox } from '../../ui/boolean-controls/Checkbox';
 import { useState } from 'react';
 import { Dropdown } from '../../app/components/Dropdown';
 import { Overlay } from '../../app/components/Overlay';
@@ -107,8 +108,7 @@ export function CreateBranchDialog({
               }}
             />
             <label className="pa-confirm-check">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={push}
                 onChange={(event) => setPush(event.target.checked)}
               />

@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CopyButton } from '../../../ui/CopyButton';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { useHighlightLanguages } from './useHighlightLanguages';
 import { highlightClosedCode } from './codeHighlighter';
 import { renderInlineLines } from './InlineMarkdown';
@@ -64,40 +65,10 @@ function CopyableCodeBlock({ content, language, blockKey, highlightFence = true 
   readonly blockKey: string;
   readonly highlightFence?: boolean;
 }) {
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const reset = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(reset.current), []);
-  const handleCopy = async () => {
-    clearTimeout(reset.current);
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopyState('copied');
-      reset.current = setTimeout(() => setCopyState('idle'), 1500);
-    } catch {
-      setCopyState('failed');
-    }
-  };
   const zh = typeof document !== 'undefined' && document.documentElement.lang.startsWith('zh');
-  const copyLabel = zh ? '复制' : 'Copy';
-  const feedback = copyState === 'copied' ? (zh ? '已复制' : 'Copied')
-    : copyState === 'failed' ? (zh ? '复制失败' : 'Copy failed') : '';
-
   return (
     <div className="code-block-wrapper" key={blockKey}>
-      <button
-        type="button"
-        className={`code-copy-btn${copyState === 'idle' ? '' : ` ${copyState}`}`}
-        onClick={() => void handleCopy()}
-        aria-label={copyLabel} title={copyLabel}
-      >
-        {copyState !== 'idle' ? feedback : (
-          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-          </svg>
-        )}
-      </button>
-      <span className="sr-only" role="status">{feedback}</span>
+      <CopyButton text={content} zh={zh} className="code-copy-btn" />
       <pre>
         <CodeBlockContent content={content} language={language} highlightFence={highlightFence} />
       </pre>

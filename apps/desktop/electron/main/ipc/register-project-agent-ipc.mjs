@@ -79,6 +79,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
         ipc.handle('project-agent:global-preferences-update', (_event, payload) => projectAgent.globalPreferencesUpdate(payload));
       }
       if (typeof projectAgent.persistentWorkspaceRequest === 'function') {
+        ipc.handle('project-agent:resolve-chrome-endpoint', (event, mode) => projectAgent.resolveChromeEndpoint(mode, event.sender));
         ipc.handle('project-agent:prepare-page-canvas', (event, payload) => preparePageCanvas(event, payload, request => projectAgent.persistentWorkspaceRequest(request)));
         ipc.handle('project-agent:persistent-workspace', (_event, payload) => projectAgent.persistentWorkspaceRequest(payload));
       }

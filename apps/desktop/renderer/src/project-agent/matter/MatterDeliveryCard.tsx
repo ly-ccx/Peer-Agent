@@ -1,18 +1,20 @@
+import type { I18nRuntime } from '@peer-agent/i18n';
 import { useEffect, useState } from 'react';
 import type { MatterActivity } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import type { MatterTarget } from '../state/botNavigationState';
 import { MatterBadge, MatterTime } from './MatterPrimitives';
-import { MatterEvidence } from './MatterDetailView';
+import { MatterEvidence } from './MatterEvidence';
 import { matterDisplayTitle } from './matterState';
 
 export type MatterDeliveryAnchor = { matterId: string; activityId: string };
 
-export function MatterDeliveryCard({ workspaceId, anchor, isZh, onOpen, onEvidence }: {
-  workspaceId: string; anchor: MatterDeliveryAnchor; isZh: boolean;
+export function MatterDeliveryCard({ workspaceId, anchor, i18n, onOpen, onEvidence }: {
+  workspaceId: string; anchor: MatterDeliveryAnchor; i18n: I18nRuntime;
   onOpen: (matter: MatterTarget) => void; onEvidence?: (ref: string) => void;
 }) {
+  const isZh = i18n.locale.startsWith('zh');
   const { matterId, activityId } = anchor;
   const [card, setCard] = useState<{ target: MatterTarget; activity: MatterActivity } | null>(null);
   useEffect(() => {
@@ -57,6 +59,6 @@ export function MatterDeliveryCard({ workspaceId, anchor, isZh, onOpen, onEviden
       </button>
     </div>
     <p>{activity.body}</p>
-    <MatterEvidence refs={refs} onOpen={onEvidence} />
+    <MatterEvidence i18n={i18n} owner={target.title} refs={refs} onOpen={onEvidence} />
   </article>;
 }

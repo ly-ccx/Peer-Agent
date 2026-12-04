@@ -118,7 +118,7 @@ export function AppMenu({
           onClick={onToggle}
         >
           <PeerIcon className="bot-app-menu-icon" name="settings" size={18} />
-          <span>{i18n.t('projectAgent.list.settings')}</span>
+          <span>{i18n.locale.startsWith('zh') ? '应用菜单' : 'App menu'}</span>
         </button>
         {metadata ? (
           <div className="bot-app-menu-metadata" onPointerDown={() => { if (open) onClose(); }}>

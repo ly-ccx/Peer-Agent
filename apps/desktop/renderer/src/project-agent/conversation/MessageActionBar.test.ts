@@ -29,6 +29,10 @@ const source = ts.transpileModule(readFileSync(new URL('./MessageActionBar.tsx',
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
 
+const copySource = ts.transpileModule(readFileSync(new URL('../../ui/CopyButton.tsx', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+}).outputText;
+
 function mountBar(writeText: (text: string) => Promise<void>) {
   let feedback: string | undefined;
   let cleanup: (() => void) | undefined;
@@ -44,18 +48,22 @@ function mountBar(writeText: (text: string) => Promise<void>) {
       useEffect: (effect: () => () => void) => { cleanup ??= effect(); },
     },
     'react/jsx-runtime': jsxRuntime,
+    './icons': { PeerIcon: () => null },
     '../../ui/icons': { PeerIcon: () => null },
     '../styles/message-action-bar.css': {},
   };
-  const exports = {} as BarModule;
-  runInNewContext(source, {
-    exports,
+  const globals = {
     require: (id: string) => dependencies[id],
     navigator: { clipboard: { writeText } },
     window: { getSelection: () => null },
     setTimeout,
     clearTimeout,
-  });
+  };
+  const copyExports = {};
+  runInNewContext(copySource, { ...globals, exports: copyExports });
+  dependencies['../../ui/CopyButton'] = copyExports;
+  const exports = {} as BarModule;
+  runInNewContext(source, { ...globals, exports });
   const render = (props: Partial<Parameters<BarModule['MessageActionBar']>[0]> = {}) => {
     nextRef = 0;
     return exports.MessageActionBar({
@@ -72,6 +80,9 @@ function buttons(bar: Bar | null): Button[] {
     if (Array.isArray(node)) return node.flatMap(collect);
     if (!node || typeof node !== 'object' || !('props' in node)) return [];
     const element = node as Button;
+    if (typeof element.type === 'function' && element.type.name === 'CopyButton') {
+      return collect((element.type as (props: unknown) => unknown)(element.props));
+    }
     return element.type === 'button' ? [element] : collect(element.props.children);
   }
   return collect(bar?.props.children);
@@ -87,7 +98,7 @@ test('copy writes the full Markdown and reverts after exactly 1600ms', async (t)
   await settleClipboard();
   assert.deepEqual(writes, ['第一段\n\n**第二段**']);
   assert.equal(copy()['aria-label'], '已复制');
-  assert.equal(bar.render()?.props['data-pinned'], true);
+  assert.equal(copy()['data-copied'], true);
   t.mock.timers.tick(1599);
   assert.equal(copy()['data-copied'], true);
   t.mock.timers.tick(1);
@@ -114,7 +125,7 @@ test('clipboard rejection shows failed feedback and unmount discards a pending w
   pending.unmount();
   resolveWrite();
   await settleClipboard();
-  assert.equal(pending.render()?.props['data-pinned'], false);
+  assert.equal(buttons(pending.render())[0]!.props['data-copied'], false);
 });
 
 test('quote fires once and focuses the composer without scrolling', () => {

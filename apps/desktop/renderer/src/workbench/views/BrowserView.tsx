@@ -1,3 +1,4 @@
+import { useConfirm } from '../../app/components/ConfirmProvider';
 import { useResourceWorkspace } from '../ResourceWorkspaceContext';
 import { BrowserControls } from '../../project-agent/workspace/BrowserControls';
 import { browserFeedbackNoticeText } from '../feedback/browserFeedbackNotice';
@@ -184,6 +185,7 @@ export function BrowserView({
   );
   const activeTab = session.tabs.find((tab) => tab.id === session.activeTabId) ?? session.tabs[0];
   const activeRuntime = runtimeByTab[activeTab.id] ?? initialRuntime(activeTab);
+  const confirm = useConfirm();
   const [address, setAddress] = useState(() => displayUrl(activeRuntime.currentUrl));
   const editingRef = useRef(false);
   const composition = useRef(createCompositionGuard());
@@ -321,7 +323,7 @@ export function BrowserView({
           setMenuNotice(isZh ? '当前无有效站点可清除' : 'No active site to clear');
           return;
         }
-        if (!window.confirm(t.clearConfirm)) return;
+        if (!await confirm({ message: t.clearConfirm, tone: 'danger', confirmText: (isZh ? '清除' : 'Clear'), cancelText: isZh ? '取消' : 'Cancel' })) return;
         try {
           const res = await clientApi.clearBrowserSiteData(url);
           setMenuNotice(res?.ok ? t.clearOk : `${t.clearFail}${res?.error ? `: ${res.error}` : ''}`);

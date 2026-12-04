@@ -41,7 +41,7 @@ export const BotRow = memo(function BotRow({
   const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
     : item.preview.trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
-  const needsYou = item.state.needsYou;
+
   return (
     <div
       id={`bot-row-${item.workspaceId}`}
@@ -62,31 +62,25 @@ export const BotRow = memo(function BotRow({
       </span>
       <span className="bot-row-side">
         {timeLabel ? <span className="bot-row-time">{timeLabel}</span> : <span className="bot-row-time" />}
-        {global ? <PeerIcon className="bot-row-globe" name="globe" size={14} aria-hidden="true" /> : needsYou > 0 ? (
-          <button type="button" className="bot-badge" aria-label={i18n.t('projectAgent.list.needsYouBadge', { count: needsYou })}
-            onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); }}
-            onClick={event => { event.stopPropagation(); onAttention?.(item.workspaceId); }}>
-            {needsYou}
-            <span className="bot-sr">{i18n.t('projectAgent.list.needsYouBadge', { count: needsYou })}</span>
-          </button>
-        ) : item.state.unread > 0 ? (
-          <span className="bot-unread">
-            <span className="bot-sr">{i18n.t('projectAgent.list.unread')}</span>
-          </span>
-        ) : hasTasks ? (
-          <button
-            type="button"
-            className={`bot-expand-chevron${expanded ? ' is-open' : ''}`}
-            aria-label={expanded ? (isZh ? '收起任务' : 'Collapse tasks') : (isZh ? '展开任务' : 'Expand tasks')}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleExpand?.(item.workspaceId);
-            }}
-          >
-            <PeerIcon name="chevronRight" size={12} />
-          </button>
-        ) : null}
+        <BotRowActions item={item} i18n={i18n} expanded={expanded} hasTasks={hasTasks} onAttention={onAttention} onToggleExpand={onToggleExpand} />
+
       </span>
     </div>
   );
 });
+
+export function BotRowActions({ item, i18n, expanded, hasTasks, onAttention, onToggleExpand, tile }:
+  Pick<BotRowProps, 'item' | 'i18n' | 'expanded' | 'hasTasks' | 'onAttention' | 'onToggleExpand'> & { tile?: boolean }) {
+  const zh = i18n.locale.startsWith('zh');
+  const count = item.state.needsYou;
+  return <span className="bot-row-actions">
+    {count > 0 && <button type="button" className="bot-badge" aria-label={i18n.t('projectAgent.list.needsYouBadge', { count })}
+      title={i18n.t('projectAgent.list.needsYouBadge', { count })}
+      onClick={e => { e.stopPropagation(); onAttention?.(item.workspaceId); }}>{tile && (zh ? '待办 ' : 'To do ')}{count}</button>}
+    {!count && item.state.unread > 0 && <span className="bot-unread"><span className="bot-sr">{i18n.t('projectAgent.list.unread')}</span></span>}
+    {isGlobalBotProfile(item.profile) && !count && <PeerIcon className="bot-row-globe" name="globe" size={14} />}
+    {hasTasks && <button type="button" className={`bot-expand-chevron${expanded ? ' is-open' : ''}`} aria-expanded={expanded}
+      aria-label={expanded ? (zh ? '收起任务' : 'Collapse tasks') : (zh ? '展开任务' : 'Expand tasks')}
+      onClick={e => { e.stopPropagation(); onToggleExpand?.(item.workspaceId); }}><PeerIcon name="chevronRight" size={12} /></button>}
+  </span>;
+}

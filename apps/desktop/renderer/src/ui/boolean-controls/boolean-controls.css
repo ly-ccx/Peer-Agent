@@ -75,6 +75,7 @@
 }
 
 .peer-checkbox-box {
+  pointer-events: none;
   display: grid;
   width: 18px;
   height: 18px;

@@ -165,9 +165,11 @@ test('work directories and permissions settings are available through the RC.51 
   await settings.getByRole('combobox', { name: '所属机器人' }).selectOption({ label: names[0] });
   await button('浏览器会话与配置').click();
   await page.getByRole('status').filter({ hasText: '未连接' }).waitFor();
+  await rules.getByText('命名配置', { exact: true }).click();
   await settings.getByRole('textbox', { name: '新配置名称' }).fill('项目研究');
   await button('创建').click();
   await rules.getByText('项目研究', { exact: true }).waitFor();
+  await rules.getByText('命名配置', { exact: true }).click();
   const detail = await page.evaluate(workspaceId => window.peerAgent.projectAgentGet({ workspaceId }), bots[0]);
   const { profiles } = await request('browser.control', {
     workspaceId: bots[0], conversationId: detail.item.profile.agentConversationId, action: 'profiles',
@@ -218,7 +220,9 @@ test('work directories and permissions settings are available through the RC.51 
   await until(() => ask.isChecked(), 'a composer change immediately appears in the drawer');
 
   await botRules.getByRole('button', { name: '浏览器会话与配置' }).click();
+  await botRules.getByText('命名配置', { exact: true }).click();
   await botRules.getByText('项目研究', { exact: true }).waitFor();
+  await botRules.getByText('命名配置', { exact: true }).click();
   const ownRule = botRules.locator('.ws-line').filter({ hasText: browserOrigin });
   const otherRule = botRules.locator('.ws-line').filter({ hasText: otherProjectRule.scopeConstraint.pageId });
   await ownRule.waitFor();

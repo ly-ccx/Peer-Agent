@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { BrowserControlAction, BrowserSelectionView, BrowserTabChoice } from '@peer-agent/protocol';
+import { CopyButton } from '../../ui/CopyButton';
+import { EmptyState } from '../../ui/EmptyState';
+import { PeerIcon } from '../../ui/icons';
+import { inputRecoveryFor } from '../state/useInputRecovery';
 import './browser-controls.css';
 import { clientApi } from '../../clientApi';
-import { useWorkspaceRead } from './workspaceRead';
+import { useResourceRead } from '../../ui/resources/useResourceState';
 
-type Props = { workspaceId: string; conversationId: string; zh: boolean };
+type Props = { workspaceId: string; conversationId: string; zh: boolean; onOpenChat?: () => void };
 
 export function BrowserControls(props: Props) {
   const [open, setOpen] = useState(false);
@@ -16,7 +20,7 @@ export function BrowserControls(props: Props) {
   </section>;
 }
 
-function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
+function BrowserSelection({ workspaceId, conversationId, zh, onOpenChat }: Props) {
   const titleId = useId();
   const [name, setName] = useState('');
   const [endpoint, setEndpoint] = useState('');
@@ -24,6 +28,8 @@ function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
   const discovery = useRef<string | undefined>(undefined);
   const [instance, setInstance] = useState<{ id: string; tabs: readonly BrowserTabChoice[] }>();
   const [ttl, setTtl] = useState(300);
+  const [custom, setCustom] = useState(false);
+  const [notice, setNotice] = useState('');
   const [deleting, setDeleting] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -38,20 +44,20 @@ function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
     if (id) void request({ action: 'detach', selectionId: id }).catch(() => {});
   }, [request]);
   useEffect(() => discardDiscovery, [discardDiscovery]);
-  const read = useWorkspaceRead(JSON.stringify([workspaceId, conversationId]), useCallback(async () => {
+  const read = useResourceRead(JSON.stringify([workspaceId, conversationId]), useCallback(async () => {
     const [profiles, status] = await Promise.all([request({ action: 'profiles' }), request({ action: 'status' })]);
     return { observedAt: Date.now(), profiles: profiles.profiles ?? [], selections: status.selections ?? [], session: status.session };
   }, [request, workspaceId, conversationId]));
-  const { refresh } = read;
+  const { reload: refresh } = read;
   useEffect(() => {
-    const seconds = read.data?.selections.map(row => row.expiresInSeconds);
+    const seconds = read.value?.selections.map(row => row.expiresInSeconds);
     if (!seconds?.length) return;
     const timer = window.setTimeout(refresh, (Math.min(...seconds) + 1) * 1000);
     return () => window.clearTimeout(timer);
-  }, [read.data, refresh]);
+  }, [read.value, refresh]);
   async function run(action: BrowserControlAction) {
     setBusy(true);
-    setError('');
+    setError(''); setNotice('');
     if (action.action === 'discover') {
       discardDiscovery();
       discovery.current = action.discoveryId;
@@ -73,32 +79,82 @@ function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
       }
       if (action.action === 'delete_profile') setDeleting('');
       if (action.action === 'create_profile') setName('');
-      read.refresh();
+      read.reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   }
-  function selection(row: BrowserSelectionView) {
-    const expires = new Date((read.data?.observedAt ?? Date.now()) + row.expiresInSeconds * 1000);
-    return <div className="ws-browser-selection" key={row.selectionId}>
-      <span>{row.details.profile?.name ?? row.details.origin} · {row.details.targetKind}
-        <small>{zh ? '本次选择 ID' : 'Selection ID'} <code>{row.selectionId}</code></small>
-        <small>{row.details.profileCategory === 'external' ? (zh ? '外部 Chrome 配置' : 'External Chrome profile') : (zh ? '命名持久配置' : 'Named persistent profile')} · {zh ? '目标' : 'Target'} {row.details.targetId ?? row.details.profile?.profileId}</small>
-        <small>{zh ? '到期时间' : 'Expires at'} <time dateTime={expires.toISOString()}>{expires.toLocaleTimeString(zh ? 'zh-CN' : 'en-US')}</time></small>
-      </span>
-      {row.details.targetKind === 'explicit_attach' && <button className="ws-browser-danger" onClick={() => void run({ action: 'revoke', selectionId: row.selectionId })}>{zh ? '撤销并断开' : 'Revoke and disconnect'}</button>}
-    </div>;
+  async function connect(mode: 'auto' | 'pick') {
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const file = await clientApi.resolveChromeEndpoint(mode);
+      if (!file) {
+        if (mode === 'auto') setError(zh ? '未检测到连接文件。请启用 Chrome 远程调试，或选择文件。' : 'Connection file not found. Enable remote debugging in Chrome or choose a file.');
+        return;
+      }
+      setEndpoint(file);
+      await run({ action: 'discover', endpointFile: file, discoveryId: crypto.randomUUID() });
+    } catch { setError(zh ? '无法取得连接文件，请重试。' : 'Could not access the connection file. Try again.'); }
+    finally { setBusy(false); }
   }
+  async function cite(row: BrowserSelectionView) {
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const status = await request({ action: 'status' });
+      if (!status.selections?.some(selection => selection.selectionId === row.selectionId && selection.details.origin === row.details.origin)) {
+        setError(zh ? '共享已结束，请重新选择标签页。' : 'Sharing has ended. Select the tab again.');
+        void read.reload();
+        return;
+      }
+      const draft = inputRecoveryFor(workspaceId);
+      if (!draft.getSnapshot().ready && !await draft.load()) throw Error('DRAFT_UNAVAILABLE');
+      const text = draft.getSnapshot().draft.text;
+      const reference = zh ? `浏览器标签页：${row.details.origin}（${row.selectionId}）` : `Browser tab: ${row.details.origin} (${row.selectionId})`;
+      if (!text.includes(reference)) draft.edit({ text: [text, reference].filter(Boolean).join('\n') });
+      if (!await draft.flush()) throw Error('DRAFT_SAVE_FAILED');
+      setNotice(zh ? '已加入对话草稿，待你发送。' : 'Added to your conversation draft, ready to send.');
+      onOpenChat?.();
+    } catch { setError(zh ? '草稿暂时无法保存，请重试。' : 'Could not save the draft. Try again.'); }
+    finally { setBusy(false); }
+  }
+  const selected = read.value?.selections ?? [];
+  const external = selected.filter(row => row.details.targetKind === 'explicit_attach');
+  const tabs = instance?.tabs ?? [];
   return <fieldset className="ws-browser-fields" aria-labelledby={titleId} disabled={busy}>
-    <h4 id={titleId}>{zh ? '当前会话' : 'Current session'}</h4>
-    <div className="ws-browser-form"><p role="status">{read.data ? read.data.session?.targetKind ?? (zh ? '未连接' : 'Disconnected') : (zh ? '读取中…' : 'Loading…')}</p>
-    <button onClick={read.refresh}>{zh ? '刷新' : 'Refresh'}</button></div>
-    {read.data?.selections.length ? <p>{zh ? '在当前 Bot 对话中提供本次选择 ID，然后核对审批范围。' : 'Give the selection ID to this Bot in the current conversation, then review its approval request.'}</p> : null}
-    {read.data?.selections.map(selection)}
-    <h4>{zh ? '命名配置' : 'Named profiles'}</h4>
-    {read.data?.profiles.map(p => <div className="ws-line" key={p.profileId}>
+    <div className="ws-browser-title"><span className="ws-browser-emblem"><PeerIcon name="globe" size={18} /></span><h4 id={titleId}>{zh ? '连接我的 Chrome 浏览器' : 'Connect my Chrome browser'}</h4>
+      <small role="status" data-connected={!read.error && Boolean(external.length || instance)}>{read.error ? (zh ? '状态待确认' : 'Status unconfirmed') : external.length || instance ? (zh ? '已连接' : 'Connected') : read.value ? (zh ? '未连接' : 'Disconnected') : (zh ? '读取中…' : 'Loading…')}</small></div>
+    <section><h4>{zh ? '1. 连接浏览器' : '1. Connect browser'}</h4>
+      <p>{zh ? '在 Chrome 144+ 的 chrome://inspect/#remote-debugging 启用远程调试，并在 Chrome 中确认连接。' : 'Enable remote debugging at chrome://inspect/#remote-debugging in Chrome 144+, then confirm the connection in Chrome.'}</p>
+      <div className="ws-browser-form"><button onClick={() => void connect('auto')}>{zh ? '自动检测' : 'Auto-detect'}</button>
+        <button onClick={() => void connect('pick')}>{zh ? '选择文件' : 'Choose file'}</button></div>
+    </section>
+    <section><h4>{zh ? '2. 选择要共享的标签页' : '2. Choose a tab to share'}</h4>
+      {tabs.map((t, index) => <button key={t.targetId} className="ws-browser-tab" aria-pressed={tab === t.targetId} onClick={() => setTab(t.targetId)}>
+        <PeerIcon name="globe" size={16} /><span><strong>{new URL(t.origin).hostname}</strong><small>{t.origin}</small></span>
+        <small>{zh ? `标签 ${index + 1}` : `Tab ${index + 1}`}</small></button>)}
+      {external.map(row => <div className="ws-browser-selection" key={row.selectionId}>
+        <PeerIcon name="globe" size={16} /><span><strong>{row.details.origin ? new URL(row.details.origin).hostname : (zh ? '已共享标签' : 'Shared tab')}</strong><small>{row.details.origin}</small><small>{zh ? '到期时间' : 'Expires at'} {new Date((read.value?.observedAt ?? Date.now()) + row.expiresInSeconds * 1000).toLocaleTimeString(zh ? 'zh-CN' : 'en-US')}</small></span>
+        <button className="ws-browser-danger" onClick={() => void run({ action: 'revoke', selectionId: row.selectionId })}>{zh ? '撤销并断开' : 'Revoke and disconnect'}</button>
+      </div>)}
+      {!tabs.length && !external.length && <EmptyState kind="empty" zh={zh} message={instance ? (zh ? '此浏览器暂时没有可共享的标签页。' : 'No shareable tabs in this browser.') : (zh ? '连接后可在这里选择标签页。' : 'Connect to see available tabs.')} />}
+    </section>
+    <section><h4>{zh ? '3. 选择共享时长' : '3. Choose sharing duration'}</h4>
+      <div className="ws-browser-form">{[5, 10, 15].map(minutes => <button key={minutes} aria-pressed={!custom && ttl === minutes * 60}
+        onClick={() => { setCustom(false); setTtl(minutes * 60); }}>{minutes}{zh ? ' 分钟' : ' min'}</button>)}
+        <button aria-pressed={custom} onClick={() => setCustom(true)}>{zh ? '自定义' : 'Custom'}</button>
+        {custom && <label>{zh ? '秒（1–900）' : 'Seconds (1–900)'} <input type="number" min="1" max="900" value={Number.isFinite(ttl) ? ttl : ''} onChange={e => setTtl(e.target.valueAsNumber)} /></label>}
+      </div>
+    </section>
+    <details><summary><PeerIcon name="chevronRight" size={13} />{zh ? '高级路径与连接标识' : 'Advanced paths and connection IDs'}</summary>
+      <label>DevToolsActivePort <input value={endpoint} onChange={e => { setEndpoint(e.target.value); discardDiscovery(); setInstance(undefined); }} /></label>
+      <button disabled={!endpoint.trim()} onClick={() => void run({ action: 'discover', endpointFile: endpoint, discoveryId: crypto.randomUUID() })}>{zh ? '列出该实例标签页' : 'List tabs in this instance'}</button>
+      {selected.map(row => <div key={row.selectionId}><code>selectionId {row.selectionId} · targetKind {row.details.targetKind} · {row.details.profile?.profileId || row.details.targetId}</code>
+        <CopyButton text={row.selectionId} zh={zh} label={zh ? '复制选择 ID' : 'Copy selection ID'} /></div>)}
+    </details>
+    <details><summary><PeerIcon name="chevronRight" size={13} />{zh ? '命名配置' : 'Named profiles'}</summary>
+    {read.value?.profiles.map(p => <div className="ws-line" key={p.profileId}>
       <span>{p.name}</span>
       <button onClick={() => void run({ action: 'select_profile', profileId: p.profileId })}>{zh ? '选择' : 'Select'}</button>
       {deleting === p.profileId ? <>
@@ -108,18 +164,13 @@ function BrowserSelection({ workspaceId, conversationId, zh }: Props) {
     </div>)}
     <div className="ws-browser-form"><label>{zh ? '新配置名称' : 'New profile name'} <input value={name} maxLength={100} onChange={e => setName(e.target.value)} /></label>
     <button disabled={!name.trim()} onClick={() => void run({ action: 'create_profile', name })}>{zh ? '创建' : 'Create'}</button></div>
-    <h4>{zh ? '连接 Chrome 标签页' : 'Connect a Chrome tab'}</h4>
-    <p>{zh ? '在 Chrome 144+ 打开 chrome://inspect/#remote-debugging 并启用远程调试。输入该实例的 DevToolsActivePort 文件路径，然后在 Chrome 中确认连接。' : 'Enable remote debugging in Chrome 144+ at chrome://inspect/#remote-debugging. Enter the path to that instance’s DevToolsActivePort file, then review the connection in Chrome.'}</p>
-    <div className="ws-browser-form"><label>DevToolsActivePort <input value={endpoint} onChange={e => { setEndpoint(e.target.value); discardDiscovery(); setInstance(undefined); }} /></label>
-    <button disabled={!endpoint.trim()} onClick={() => void run({ action: 'discover', endpointFile: endpoint, discoveryId: crypto.randomUUID() })}>{zh ? '列出该实例标签页' : 'List tabs in this instance'}</button></div>
-    {instance && <>
-      <select aria-label={zh ? '目标标签页' : 'Target tab'} value={tab} onChange={e => setTab(e.target.value)}>
-        <option value="">{zh ? '选择标签页' : 'Choose a tab'}</option>
-        {instance.tabs.map(t => <option key={t.targetId} value={t.targetId}>{t.origin} · {t.targetId}</option>)}
-      </select>
-      <label>{zh ? '有效期（秒）' : 'Lifetime (seconds)'} <input type="number" min="1" max="900" value={ttl} onChange={e => setTtl(e.target.valueAsNumber)} /></label>
-      <button disabled={!tab || !Number.isInteger(ttl) || ttl < 1 || ttl > 900} onClick={() => void run({ action: 'attach', instanceId: instance.id, targetId: tab, ttlSeconds: ttl })}>{zh ? '选择本次目标' : 'Select for this session'}</button>
-    </>}
-    {(error || read.error) && <p role="alert">{error || read.error}</p>}
+      {selected.filter(row => row.details.profile).map(row => <small key={row.selectionId}>{row.details.profile?.name} · {zh ? '已选择' : 'Selected'}</small>)}
+    </details>
+    <div className="ws-browser-form ws-browser-actions"><button onClick={read.reload}>{zh ? '刷新' : 'Refresh'}</button>
+      {instance && <button disabled={!tab || !Number.isInteger(ttl) || ttl < 1 || ttl > 900} onClick={() => void run({ action: 'attach', instanceId: instance.id, targetId: tab, ttlSeconds: ttl })}>{zh ? '共享所选标签' : 'Share selected tab'}</button>}
+      {external.map(row => <button key={row.selectionId} className="ws-browser-primary" disabled={read.error} onClick={() => void cite(row)}>{zh ? '在当前对话引用此标签' : 'Reference tab in current chat'}{external.length > 1 && ` · ${row.details.origin}`}</button>)}
+    </div>
+    {notice && <p role="status">{notice}</p>}
+    {(error || read.error) && <p role="alert">{error || (zh ? '暂时无法读取连接状态，请刷新重试。' : 'Connection status unavailable. Refresh to try again.')}</p>}
   </fieldset>;
 }

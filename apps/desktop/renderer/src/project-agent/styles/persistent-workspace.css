@@ -289,7 +289,7 @@
 .ws-dialog h2 {
   font-size: 20px;
 }
-.ws-paper section {
+.ws-paper > section {
   margin-block: 20px;
 }
 .ws-paper button,
@@ -694,11 +694,8 @@
   gap: var(--space-2);
   align-self: flex-start;
 }
-.ws-bot-rules .ws-approval-rules input[type='checkbox'] {
-  flex: none;
-  width: auto;
-  padding: 0;
-}
+.ws-approval-rules .peer-checkbox { width: 24px; height: 24px; }
+
 .ws-bot-rules .ws-approval-rules .ws-line {
   font-size: var(--ui-font-control);
 }

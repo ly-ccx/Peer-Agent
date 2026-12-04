@@ -612,15 +612,12 @@
   align-items: flex-end;
 }
 
-.bot-row-side:has(.bot-unread) {
-  display: grid;
-  align-self: stretch;
-  grid-template-rows: 1fr 1fr;
-  align-items: center;
-  justify-items: end;
-  gap: 2px;
-}
-
+.bot-row-actions { display: inline-flex; align-items: center; justify-content: end; gap: 5px; min-width: 0; }
+.bot-row-actions:empty { display: none; }
+.ws-pin .bot-group { width: 100%; text-align: center; min-width: 0; }
+.ws-pin .bot-sidebar-tasks { text-align: start; padding-inline: 0; }
+.ws-pins:has(.ws-pin .bot-sidebar-tasks) .ws-pin:has(.bot-sidebar-tasks) { grid-column: 1 / -1; }
+.ws-pop { max-height: calc(100vh - 16px); overflow-y: auto; }
 .bot-row-time {
   font-size: 11px;
   color: var(--graphite-soft);

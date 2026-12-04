@@ -1289,6 +1289,7 @@ function MainApp() {
           {activePage === 'settings' ? (
             <section className="app-page-layer app-settings-page is-active">
               <SettingsPage
+                onOpenBot={workspaceId => { setActivePage('chat'); setBotNotificationFocus({ workspaceId, messageId: null, requestId: ++botNotificationRequestRef.current }); }}
                 key={JSON.stringify(settingsRoute)}
                 availableLocales={availableLocales}
                 i18n={i18n}

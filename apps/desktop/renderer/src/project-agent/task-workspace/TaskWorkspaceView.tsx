@@ -1,3 +1,4 @@
+import { useTaskFollowUpDraft } from './taskFollowUpDraft';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotProfile, InputDraftTaskRef, MatterRun, ModelRoutingMenuOption } from '@peer-agent/protocol';
@@ -5,7 +6,7 @@ import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { BotAccessControl } from '../BotAccessControl';
-import { formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
+import { readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
 import type { TaskReportRead } from '../state/taskDetailState';
 import { useTaskCancellation } from '../state/TaskCancellation';
 import { taskCancellationFocus } from '../state/taskCancellationFocus';
@@ -64,7 +65,7 @@ const INSPECTOR_PUSH_MIN = 960;
 
 function formatFailureReason(code: string, isZh: boolean): string {
   const knownZh: Record<string, string> = {
-    tool_not_projected: '所需工具能力未投影到该工作会话',
+    tool_not_projected: '此任务无法使用所需工具',
     WORKER_MODEL_UNAVAILABLE: '工作会话执行模型不可用',
     agent_loop_exhausted: '已达到单次执行的最大工具轮次上限',
     model_timeout: '模型响应超时',
@@ -76,11 +77,11 @@ function formatFailureReason(code: string, isZh: boolean): string {
     git_path_not_found: 'Git 查询路径不存在或无法读取',
     verifier_timeout: '独立核验超时（5 分钟）',
     verifier_permission_denied: '核验会话触发了只读边界限制',
-    verifier_report_invalid: '核验模型未返回合法的结构化核验结论',
+    verifier_report_invalid: '未能读取核验结论，请重新核验',
     verifier_host_interrupted: '宿主重启导致核验中断',
   };
   const knownEn: Record<string, string> = {
-    tool_not_projected: 'Required tool capability was not projected into this work session',
+    tool_not_projected: 'The tool this task needs is unavailable',
     WORKER_MODEL_UNAVAILABLE: 'Worker model is unavailable',
     agent_loop_exhausted: 'Reached the maximum tool-turn limit for this session',
     model_timeout: 'Model request timed out',
@@ -92,7 +93,7 @@ function formatFailureReason(code: string, isZh: boolean): string {
     git_path_not_found: 'Git query path does not exist or cannot be read',
     verifier_timeout: 'Independent verification timed out',
     verifier_permission_denied: 'Verifier attempted an action outside its read-only boundary',
-    verifier_report_invalid: 'Verifier did not return a valid structured report',
+    verifier_report_invalid: 'The verification result could not be read. Try verifying again.',
     verifier_host_interrupted: 'Verification interrupted by host restart',
   };
   const dict = isZh ? knownZh : knownEn;
@@ -115,6 +116,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   title,
   botDisplayName,
   answerTo,
+  epoch,
   model,
   i18n,
   isZh,
@@ -128,6 +130,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   readonly title: string;
   readonly botDisplayName: string;
   readonly answerTo?: string;
+  readonly epoch: number;
   readonly model: FrozenTaskModel | null;
   readonly i18n: I18nRuntime;
   readonly isZh: boolean;
@@ -136,15 +139,11 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   readonly cancelBusy?: boolean;
 }) {
   const operation = useRef(createMatterOperationIds());
-  const [followUpText, setFollowUpText] = useState('');
+  const draft = useTaskFollowUpDraft(JSON.stringify([workspaceId, matterId, sessionId, epoch]));
+  const followUpText = draft.text;
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [permissionSaving, setPermissionSaving] = useState(false);
   const composition = useCompositionGuard();
-
-  useEffect(() => {
-    setFollowUpText('');
-    setSendingFollowUp(false);
-  }, [sessionId]);
 
   const handleSendFollowUp = useCallback(async () => {
     const trimmed = followUpText.trim();
@@ -168,15 +167,17 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
         });
       } else {
         operation.current.clear();
-        setFollowUpText(current => current.trim() === trimmed ? '' : current);
+        draft.clearSubmitted(followUpText);
         onFeedback({
           text: isZh ? `已发送给 ${botDisplayName}` : `Sent to ${botDisplayName}`,
         });
       }
+    } catch {
+      onFeedback({ text: isZh ? '发送状态待确认。草稿已保留。' : 'Delivery is unconfirmed. Your draft was kept.', error: true });
     } finally {
       setSendingFollowUp(false);
     }
-  }, [followUpText, sendingFollowUp, answerTo, workspaceId, sessionId, isZh, botDisplayName, onFeedback]);
+  }, [draft, matterId, followUpText, sendingFollowUp, answerTo, workspaceId, sessionId, isZh, botDisplayName, onFeedback]);
 
   return (
     <form
@@ -192,7 +193,7 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
         disabled={sendingFollowUp}
         placeholder={isZh ? `围绕「${title}」追问或补充说明…` : `Ask a follow-up about "${title}"…`}
         aria-label={isZh ? '围绕当前任务追问' : 'Task follow-up'}
-        onChange={(e) => setFollowUpText(e.target.value)}
+        onChange={(e) => draft.edit(e.target.value)}
         onCompositionStart={(e) => composition.start(e.currentTarget)}
         onCompositionEnd={(e) => composition.end(e.currentTarget)}
         onKeyUp={(e) => composition.keyUp(e.nativeEvent)}
@@ -243,7 +244,12 @@ const TaskFollowUpComposer = memo(function TaskFollowUpComposer({
   );
 });
 
-export function TaskWorkspaceView({
+export function TaskWorkspaceView(props: TaskWorkspaceViewProps) {
+  const key = JSON.stringify([props.workspaceId, props.matterId, props.sessionId, props.session?.followUpEpoch]);
+  return <TaskWorkspace key={key} {...props} />;
+}
+
+function TaskWorkspace({
   matterRun,
   matterId,
   workspaceId,
@@ -272,6 +278,9 @@ export function TaskWorkspaceView({
   const rootRef = useRef<HTMLDivElement>(null);
   const [overlayInspector, setOverlayInspector] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<PendingTaskApproval | null>(null);
+  const [approvalUnreadable, setApprovalUnreadable] = useState(false);
+  const [verifyUnknown, setVerifyUnknown] = useState(false);
+  const readVersion = useRef(0);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [feedback, setFeedback] = useState<TaskFollowUpFeedback | null>(null);
@@ -313,21 +322,24 @@ export function TaskWorkspaceView({
   }, [sessionId]);
 
   const loadApprovals = useCallback(async () => {
+    const version = ++readVersion.current;
     try {
       const res = await clientApi.projectAgentListApprovals({ workspaceId });
+      if (version !== readVersion.current) return;
       if (!res?.ok || !Array.isArray(res.approvals)) {
-        setPendingApproval(null);
+        setApprovalUnreadable(true);
         return;
       }
       const match = (res.approvals as PendingTaskApproval[]).find((item) => {
         if (item.state && item.state !== 'open') return false;
-        if (item.sessionId && item.sessionId === sessionId) return true;
+        if (item.sessionId) return item.sessionId === sessionId;
         if (session?.planId && item.planId && item.planId === session.planId) return true;
         return false;
       });
+      setApprovalUnreadable(false);
       setPendingApproval(match ?? null);
     } catch {
-      setPendingApproval(null);
+      if (version === readVersion.current) setApprovalUnreadable(true);
     }
   }, [workspaceId, sessionId, session?.planId]);
 
@@ -364,6 +376,9 @@ export function TaskWorkspaceView({
         await Promise.all([onRefreshSessions(), loadApprovals()]);
         taskReport.refresh();
       }
+    } catch {
+      readVersion.current++;
+      setApprovalUnreadable(true);
     } finally {
       setApprovalBusy(false);
     }
@@ -392,6 +407,8 @@ export function TaskWorkspaceView({
         await onRefreshSessions();
         taskReport.refresh();
       }
+    } catch {
+      setVerifyUnknown(true);
     } finally {
       setVerifyBusy(false);
     }
@@ -450,7 +467,7 @@ export function TaskWorkspaceView({
   };
 
   const verificationNotice = !verifying && session.verification?.outcome === 'failed'
-    ? (session.verification.summary || (isZh ? '独立核验未通过，可展开核验查看详情或基于此重跑。' : 'Independent verification failed.'))
+    ? (session.verification.summary || (isZh ? '独立核验未通过，可展开核验查看详情或起草重跑请求。' : 'Independent verification failed.'))
     : '';
   const workingPlan = session.followUpEpoch === undefined || session.workingPlan?.epoch === session.followUpEpoch
     ? session.workingPlan : undefined;
@@ -479,17 +496,32 @@ export function TaskWorkspaceView({
           : <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
             i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />}
 
-        {pendingApproval ? (
-          <div className="bot-task-notice" data-tone="warn" role="status">
-            <PeerIcon name="warning" size={14} />
-            <span className="bot-task-notice-text">
-              {pendingApproval.summary || (isZh ? '需要你确认是否批准执行该计划（操作按钮在下方）。' : 'Plan approval required (actions below).')}
-            </span>
-            <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('coordination')}>
-              {isZh ? '核查边界' : 'Inspect scope'}
-            </button>
+        {(pendingApproval || approvalUnreadable) && <section className="bot-task-decision">
+          <strong><PeerIcon name="info" size={16} />{isZh ? '待你决定' : 'Your decision'}</strong>
+          {pendingApproval && <p>{pendingApproval.summary || (isZh ? '请确认是否执行该计划。' : 'Review this plan before it runs.')}</p>}
+          {approvalUnreadable && <p role="alert">{isZh ? '审批状态待确认，请重新读取。' : 'Approval status is unconfirmed. Read it again.'}</p>}
+          <div className="matter-actions">
+            {approvalUnreadable && <button type="button" className="ui-button" onClick={() => void loadApprovals()}>{isZh ? '重试' : 'Retry'}</button>}
+            {pendingApproval && <>
+              <button type="button" className="ui-button" onClick={() => onOpenInspectorTab('coordination')}>{isZh ? '查看范围' : 'View scope'}</button>
+              <button type="button" className="ui-button" disabled={approvalBusy || approvalUnreadable} onClick={() => void handleApprovalDecision('reject')}>{isZh ? '拒绝' : 'Reject'}</button>
+              <button type="button" className="ui-button is-primary" disabled={approvalBusy || approvalUnreadable} onClick={() => void handleApprovalDecision('approve')}>{isZh ? '批准计划' : 'Approve plan'}</button>
+            </>}
           </div>
-        ) : null}
+        </section>}
+        {verifyUnknown && <div className="bot-task-notice" role="alert">{isZh ? '核验状态待确认' : 'Verification status unconfirmed'}
+          <button type="button" className="ui-button" onClick={async () => {
+            try {
+              const result = await clientApi.projectAgentGetSession({ sessionId, detail: 'report' });
+              if (result?.ok && readDrawerSession(result.session)?.sessionId === sessionId) {
+                await onRefreshSessions();
+                taskReport.refresh();
+                setVerifyUnknown(false);
+              }
+            } catch { setVerifyUnknown(true); }
+          }}>{isZh ? '重读状态' : 'Refresh status'}</button></div>}
+        {!matterId && originMessageId && <button type="button" className="matter-text-button" onClick={handleBackFromScene}>
+          <PeerIcon name="back" size={14} />{isZh ? '回到发起消息' : 'Return to originating message'}</button>}
 
         <div className="bot-task-coordination-facts">
           <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
@@ -569,7 +601,7 @@ export function TaskWorkspaceView({
                   : session.status === 'queued'
                     ? (isZh ? '子任务已排队，等待启动执行会话…' : 'Task queued, waiting to start execution session…')
                     : session.status === 'failed'
-                      ? (isZh ? '任务在创建执行会话前已中止，可点击下方「基于此重跑」。' : 'Stopped before the execution session started. Use Re-run below.')
+                      ? (isZh ? '任务在创建执行会话前已中止，可点击下方「起草重跑请求」。' : 'Stopped before the execution session started. Draft a rerun request below.')
                       : session.status === 'starting' ? (isZh ? '正在启动执行会话…' : 'Starting execution session…')
                         : statusLabel}
               </p>
@@ -590,15 +622,10 @@ export function TaskWorkspaceView({
               {!showInlinePlan ? <ComposerTouchBar
                 kind="task"
                 session={session}
-                scopeOpen={inspectorTab === 'coordination'}
                 hasPendingApproval={Boolean(pendingApproval)}
-                approvalBusy={approvalBusy}
-                verifyBusy={verifyBusy}
+                verifyBusy={verifyBusy || verifyUnknown}
                 cancelBusy={cancelBusy}
                 i18n={i18n}
-                onOpenScope={() => onOpenInspectorTab('coordination')}
-                onApprove={pendingApproval ? () => void handleApprovalDecision('approve') : undefined}
-                onReject={pendingApproval ? () => void handleApprovalDecision('reject') : undefined}
                 onVerify={() => void handleReverify()}
                 onCancel={onCancel}
                 onCiteToBot={() => onCiteToBot(taskRefPayload)}
@@ -613,6 +640,7 @@ export function TaskWorkspaceView({
                 sessionId={sessionId}
                 title={title}
                 botDisplayName={profile.displayName}
+                epoch={session.followUpEpoch ?? 0}
                 answerTo={context?.question?.cardId}
                 model={model}
                 i18n={i18n}

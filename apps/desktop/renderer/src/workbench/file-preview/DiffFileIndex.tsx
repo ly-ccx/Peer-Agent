@@ -19,14 +19,18 @@ const HOVER_OPEN_MS = 180;
 function DiffFilePreviewPortal({
   active,
   isZh,
+  linkId,
   onKeep,
   onHide,
+  onOpen,
   onDismiss,
 }: {
   readonly active: ActiveDiffPreview | null;
   readonly isZh: boolean;
+  readonly linkId: string;
   readonly onKeep: () => void;
   readonly onHide: () => void;
+  readonly onOpen: (file: DiffFileGroup) => void;
   readonly onDismiss: () => void;
 }) {
   const previewRef = useRef<HTMLDivElement>(null);
@@ -77,6 +81,7 @@ function DiffFilePreviewPortal({
         maxWidth: availablePreviewSize({ width: window.innerWidth, height: window.innerHeight }).width,
         visibility: position ? 'visible' : 'hidden',
       }}
+      onFocus={onKeep} onBlur={onHide}
       onMouseEnter={onKeep}
       onMouseLeave={onHide}
     >
@@ -95,9 +100,9 @@ function DiffFilePreviewPortal({
         </div>
         <DiffLines lines={previewLines} />
         {hiddenCount > 0 ? (
-          <div className="diff-file-preview-more">
-            {isZh ? `还有 ${hiddenCount} 行` : `${hiddenCount} more lines`}
-          </div>
+          <button type="button" id={linkId} className="diff-file-preview-more" onClick={() => onOpen(active.file)}>
+            {isZh ? `打开完整差异（还有 ${hiddenCount} 行）` : `Open full diff (${hiddenCount} more lines)`}
+          </button>
         ) : null}
       </div>
     </div>) : null}</MotionSurface>,
@@ -193,6 +198,12 @@ export function DiffFileIndex({
                 onMouseEnter={(event) => showPreview(file, event.currentTarget)}
                 onMouseLeave={hidePreview}
                 onFocus={(event) => showPreview(file, event.currentTarget)}
+                onKeyDown={event => {
+                  if (event.key === 'Tab' && !event.shiftKey && active?.file === file) {
+                    const link = document.getElementById(panelId + '-more');
+                    if (link) { event.preventDefault(); link.focus(); }
+                  }
+                }}
                 onBlur={hidePreview}
               >
                 <FileKindIcon name={diffFileBaseName(file.path) || file.path} />
@@ -212,8 +223,10 @@ export function DiffFileIndex({
         <DiffLines lines={opened.lines} />
       </section> : selected ? <p role="status">{isZh ? '所选文件已不在当前差异中。' : 'The selected file is no longer in the current diff.'}</p> : null}
       <DiffFilePreviewPortal
+          linkId={panelId + '-more'}
           active={active}
           isZh={isZh}
+          onOpen={file => { dismissPreview(); setSelected(JSON.stringify([file.path, file.fromPath])); }}
           onKeep={keepPreview}
           onHide={hidePreview}
           onDismiss={dismissPreview}

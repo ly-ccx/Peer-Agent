@@ -1,5 +1,5 @@
 import { PeerIcon } from '../../ui/icons';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { isGlobalBotProfile, type BotListItem, type GroupChatView } from '@peer-agent/protocol';
 import type { Directory } from './workspaceDirectory';
@@ -45,7 +45,7 @@ export function WorkspaceRoster({
   children,
 }: WorkspaceRosterProps & {
   bots: readonly BotListItem[];
-  renderBot: (bot: BotListItem) => ReactNode;
+  renderBot: (bot: BotListItem, tile?: boolean) => ReactNode;
   onBot: (id: string) => void;
   openedId: string | null;
   pinnedId?: string;
@@ -78,25 +78,43 @@ export function WorkspaceRoster({
   const [collapsed, setCollapsed] = useState(false);
   const [error, setError] = useState('');
   const [popup, setPopup] = useState<{ key: string; menu: boolean; x: number; y: number }>();
+  const panel = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   const delay = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const clear = () => {
     clearTimeout(delay.current);
     setPopup(undefined);
   };
-  useEffect(() => {
-    const esc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') clear();
+  useLayoutEffect(() => {
+    const node = panel.current;
+    if (!node || !popup) return;
+    const position = () => {
+      const rect = node.getBoundingClientRect();
+      node.style.left = Math.max(8, Math.min(innerWidth - rect.width - 8, popup.x)) + 'px';
+      node.style.top = Math.max(8, Math.min(innerHeight - rect.height - 8, popup.y)) + 'px';
     };
-    window.addEventListener('keydown', esc);
-    window.addEventListener('scroll', clear, true);
-    window.addEventListener('resize', clear);
+    position();
+    if (popup.menu) node.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    const observer = new ResizeObserver(position);
+    observer.observe(node);
+    const outside = (e: PointerEvent) => { if (e.target instanceof Node && !node.contains(e.target)) clear(); };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { clear(); if (popup.menu) opener.current?.focus({ preventScroll: true }); }
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', escape);
+    window.addEventListener('resize', position);
+    const scroll = () => { if (!popup.menu) clear(); };
+    window.addEventListener('scroll', scroll, true);
     return () => {
-      clearTimeout(delay.current);
-      window.removeEventListener('keydown', esc);
-      window.removeEventListener('scroll', clear, true);
-      window.removeEventListener('resize', clear);
+      observer.disconnect();
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('keydown', escape);
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', scroll, true);
     };
-  }, []);
+  }, [popup]);
+  useEffect(() => () => clearTimeout(delay.current), []);
   const pop = (element: HTMLElement, key: string, menu: boolean) => {
     clearTimeout(delay.current);
     const rect = element.getBoundingClientRect();
@@ -104,10 +122,10 @@ export function WorkspaceRoster({
       setPopup({
         key,
         menu,
-        x: Math.max(8, Math.min(window.innerWidth - 276, rect.right + 6)),
-        y: Math.max(8, Math.min(window.innerHeight - 160, rect.top)),
+        x: rect.right + 6,
+        y: rect.top,
       });
-    if (menu) show();
+    if (menu) { opener.current = element; show(); }
     else delay.current = setTimeout(show, 200);
   };
   const laterClose = () => {
@@ -214,6 +232,7 @@ export function WorkspaceRoster({
               {entry.key === globalId ? <span className="ws-star"><PeerIcon name="star" size={11} /></span> : point(entry)}
             </span>
             <span className="ws-pin-name">{entry.name}</span>
+            {entry.bot && !isGlobalBotProfile(entry.bot.profile) && renderBot(entry.bot, true)}
           </>
         ) : entry.bot ? (
           <>
@@ -320,13 +339,23 @@ export function WorkspaceRoster({
         active &&
         createPortal(
           <div
+            ref={panel}
             className="ws-pop"
+            aria-label={active.name}
+            onKeyDown={event => {
+              if (!popup.menu || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+              const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled'));
+              const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+                : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+              event.preventDefault(); buttons[next]?.focus();
+            }}
             style={{ left: popup.x, top: popup.y }}
-            role={popup.menu ? 'dialog' : 'tooltip'}
+            role={popup.menu ? 'menu' : 'tooltip'}
             onPointerEnter={() => clearTimeout(delay.current)}
-            onPointerLeave={laterClose}
+            onPointerLeave={popup.menu ? undefined : laterClose}
           >
-            <button className="ws-preview" onClick={() => open(active)}>
+            <button role={popup.menu ? 'menuitem' : undefined} className="ws-preview" onClick={() => open(active)}>
               {avatar(active)}
               <b>{active.name}</b>
               <small>{label(active)}</small>
@@ -335,18 +364,18 @@ export function WorkspaceRoster({
             <time>{snapshot(active)?.updatedAt && new Date(snapshot(active)!.updatedAt).toLocaleString()}</time>
             {popup.menu && (
               <div className="ws-actions">
-                <button autoFocus onClick={() => save(active.key, !pinned)}>
+                <button role="menuitem" onClick={() => save(active.key, !pinned)}>
                   {pinned ? (zh ? '取消置顶' : 'Unpin') : zh ? '置顶到顶部大头像区' : 'Pin to top'}
                 </button>
                 {pinned && (
                   <>
-                    <button
+                    <button role="menuitem"
                       disabled={pins.indexOf(active.key) < 1}
                       onClick={() => save(active.key, true, pins[pins.indexOf(active.key) - 1])}
                     >
                       {zh ? '前移' : 'Earlier'}
                     </button>
-                    <button
+                    <button role="menuitem"
                       disabled={pins.at(-1) === active.key}
                       onClick={() => save(active.key, true, pins[pins.indexOf(active.key) + 2] ?? null)}
                     >

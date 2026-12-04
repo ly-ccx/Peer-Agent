@@ -32,7 +32,7 @@
 
 .bot-thread-row:is(:hover, :focus-within) .bot-message-actions,
 :is(.bot-user, .bot-reply):is(:hover, :focus-within) > .bot-message-actions,
-.bot-message-actions[data-pinned="true"] {
+.bot-message-actions:is([data-pinned="true"], :has([data-copied="true"], [data-failed="true"])) {
   opacity: 1;
   transform: none;
   pointer-events: auto;
