@@ -147,11 +147,21 @@ impl Fixture {
         global["scope"] = "user".into();
         global["kind"] = "preference".into();
         global.as_object_mut().unwrap().remove("workspaceId");
+        global["globalConfirmed"] = true.into();
         let mut inferred = global.clone();
         inferred["id"] = "global-inferred".into();
         inferred["trust"] = "inferred".into();
         inferred["confirmedCount"] = 5.into();
-        write_lines(&self.root.join("memory/items.jsonl"), &[global, inferred]);
+        let mut unconfirmed = global.clone();
+        unconfirmed["id"] = "global-unconfirmed".into();
+        unconfirmed
+            .as_object_mut()
+            .unwrap()
+            .remove("globalConfirmed");
+        write_lines(
+            &self.root.join("memory/items.jsonl"),
+            &[global, inferred, unconfirmed],
+        );
         for file in ["episodes.jsonl", "snapshots.jsonl", "candidates.jsonl"] {
             write_lines(
                 &self.project().join(file),
@@ -315,6 +325,7 @@ fn adr140_g08_full_project_and_global_byte_accounting() {
     let global = receipt(&governance, &MemoryScopeKey::global(), "items.jsonl");
     assert_eq!(global.lines[0].safe_status, SafeStatus::Active);
     assert_eq!(global.lines[1].safe_status, SafeStatus::NeedsReverify);
+    assert_eq!(global.lines[2].safe_status, SafeStatus::NeedsReverify);
     assert_eq!(receipt(&governance, &project, "profile.json").bytes, 23);
     assert!(governance.is_identity_revoked(&project, "lost").unwrap());
     assert!(governance.is_identity_revoked(&project, "old").unwrap());
