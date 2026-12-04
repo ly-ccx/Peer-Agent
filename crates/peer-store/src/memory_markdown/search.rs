@@ -241,22 +241,26 @@ impl MemoryMarkdown<'_> {
                 None
             };
             let mut changed = Vec::new();
+            let mut observations = Vec::new();
             for name in dirty {
                 let (id, revision) = &manifest[name];
                 if counts.get(id.as_str()) != Some(&1) {
                     removed.push(name.clone());
                     continue;
                 }
-                let projection = review
+                let plain = review
                     .as_ref()
                     .filter(|ids| !ids.contains(id))
-                    .and_then(|_| self.plain_index_entry(name, id, revision))
-                    .or_else(|| {
-                        admit(name).ok().map(|doc| {
-                            let body = doc.body().to_owned();
-                            (doc.metadata, body)
-                        })
-                    });
+                    .and_then(|_| self.plain_index_entry(name, id, revision));
+                if plain.is_some() {
+                    observations.push((name.as_str(), id.as_str(), revision));
+                }
+                let projection = plain.or_else(|| {
+                    admit(name).ok().map(|doc| {
+                        let body = doc.body().to_owned();
+                        (doc.metadata, body)
+                    })
+                });
                 if let Some((m, body)) = projection {
                     let mut paths = m.anchors.clone();
                     paths.extend(m.details.tags.clone());
@@ -268,6 +272,8 @@ impl MemoryMarkdown<'_> {
                     removed.push(name.clone());
                 }
             }
+            self.governance
+                .record_indexed_observations(&self.scope, &observations, now)?;
             let entries = changed
                 .iter()
                 .map(|(name, revision, m, body, paths)| {
