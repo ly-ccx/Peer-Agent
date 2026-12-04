@@ -188,106 +188,112 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   checks.push('Update, progress and install share the existing dialog and restore their footer focus on Escape');
 
   report.updaterPhaseScope = 'Renderer update phases are synthetic; production updater preferences use real IPC';
-  const fit = async (locale, theme, width, versionLabel, phase, restartLabel) => {
-    const layout = await footer.evaluate(node => {
+  const versionLabel = `v${initial.currentVersion}`;
+  const fit = async (locale, theme, width, phase) => {
+    const layouts = await footer.evaluate((node, { locale, width, phase }) => {
       const box = element => element?.getBoundingClientRect().toJSON() ?? null;
       const column = node.closest('.bot-column');
       const version = node.querySelector('.bot-version-subtitle');
       const upgrade = node.querySelector('.bot-upgrade');
-      return {
+      const measure = () => ({
         column: box(column), footer: box(node), settings: box(node.querySelector('.bot-settings-button')),
         spacer: box(node.querySelector('.bot-footer-spacer')), version: box(version), upgrade: box(upgrade),
         newBot: box(column.querySelector('.bot-new')), value: box(upgrade?.querySelector('.bot-upgrade-value')),
         viewport: innerHeight, versionLabel: version.textContent, versionClipped: version.scrollWidth > version.clientWidth,
         footerOverflow: node.scrollWidth > node.clientWidth,
-      };
-    });
-    (report.updaterLayouts ??= []).push({ locale, theme, width, phase, restartLabel, ...layout });
+      });
+      const layouts = [measure()];
+      if (width !== 240) return layouts;
+
+      // Keep the real controls and phase mounted while probing version text at the minimum width.
+      const versionText = version.firstChild;
+      const original = versionText.nodeValue;
+      const installText = phase === 'install' ? upgrade.firstChild : null;
+      const install = installText?.nodeValue;
+      try {
+        for (const candidate of ['v0.1.0', 'v0.1.0-rc.999']) {
+          versionText.nodeValue = candidate;
+          layouts.push(measure());
+        }
+        if (installText) {
+          installText.nodeValue = locale === 'zh-CN' ? '重启更新' : 'Restart';
+          layouts.push({ ...measure(), restartLabel: installText.nodeValue });
+        }
+      } finally {
+        versionText.nodeValue = original;
+        if (installText) installText.nodeValue = install;
+      }
+      return layouts;
+    }, { locale, width, phase });
+    assert.equal(layouts[0].versionLabel, versionLabel);
     const center = box => (box.top + box.bottom) / 2;
-    const boxes = [layout.settings, layout.version, layout.newBot, ...(layout.upgrade ? [layout.upgrade] : [])];
-    assert.equal(layout.footerOverflow, false, 'footer has no horizontal scroll overflow');
-    assert.equal(layout.versionClipped, false, JSON.stringify({ locale, theme, width, phase, versionLabel, layout }));
-    assert.equal(layout.versionLabel, versionLabel);
-    assert.ok(boxes.every(item => (
-      item.width > 0 && item.left >= layout.column.left && item.right <= layout.column.right
-      && item.top >= 0 && item.bottom <= layout.viewport
-    )), 'settings, version, update control and toolbar New stay inside the column');
-    assert.equal(layout.footer.width, layout.column.width, 'footer spans the column');
-    assert.equal(layout.footer.height, 44);
-    assert.equal(layout.settings.height, 30);
-    assert.ok(layout.spacer.width >= 6);
-    assert.ok(layout.newBot.height >= 24);
-    assert.ok(layout.settings.right + 6 <= layout.version.left + 0.01, 'settings and version are separated');
-    assert.ok(Math.abs(center(layout.settings) - center(layout.version)) <= 0.5);
-    if (phase === 'idle') assert.equal(layout.upgrade, null);
-    else {
-      assert.equal(layout.upgrade.height, 24);
-      assert.ok(layout.version.right <= layout.upgrade.left);
-      assert.ok(Math.abs(center(layout.version) - center(layout.upgrade)) <= 0.5);
-      if (layout.value) {
-        assert.ok(Math.abs((layout.value.left + layout.value.width / 2) - (layout.upgrade.left + layout.upgrade.width / 2)) <= 1);
+    for (const layout of layouts) {
+      (report.updaterLayouts ??= []).push({ locale, theme, width, phase, ...layout });
+      const boxes = [layout.settings, layout.version, layout.newBot, ...(layout.upgrade ? [layout.upgrade] : [])];
+      assert.equal(layout.footerOverflow, false, 'footer has no horizontal scroll overflow');
+      assert.equal(layout.versionClipped, false, JSON.stringify({ locale, theme, width, phase, layout }));
+      assert.ok(boxes.every(item => (
+        item.width > 0 && item.left >= layout.column.left && item.right <= layout.column.right
+        && item.top >= 0 && item.bottom <= layout.viewport
+      )), 'settings, version, update control and toolbar New stay inside the column');
+      assert.equal(layout.footer.width, layout.column.width, 'footer spans the column');
+      assert.equal(layout.footer.height, 44);
+      assert.equal(layout.settings.height, 30);
+      assert.ok(layout.spacer.width >= 6);
+      assert.ok(layout.newBot.height >= 24);
+      assert.ok(layout.settings.right + 6 <= layout.version.left + 0.01, 'settings and version are separated');
+      assert.ok(Math.abs(center(layout.settings) - center(layout.version)) <= 0.5);
+      if (phase === 'idle') assert.equal(layout.upgrade, null);
+      else {
+        assert.equal(layout.upgrade.height, 24);
+        assert.ok(layout.version.right <= layout.upgrade.left);
+        assert.ok(Math.abs(center(layout.version) - center(layout.upgrade)) <= 0.5);
+        if (layout.value) {
+          assert.ok(Math.abs((layout.value.left + layout.value.width / 2) - (layout.upgrade.left + layout.upgrade.width / 2)) <= 1);
+        }
       }
     }
   };
-  const setSnapshot = currentVersion => emitUpdaterEvent(null, {
-    operation: 'save-status-fixture', snapshot: currentVersion ? { currentVersion, phase: 'idle' } : null,
-  });
   for (const [locale, settingsLabel] of [['zh-CN', '设置'], ['en-US', 'Settings']]) {
-    await page.evaluate(locale => window.peerAgent.setLocale(locale), locale);
-    for (const [currentVersion, widths] of [
-      [initial.currentVersion, [240, 292, 360]], ['0.1.0', [240]], ['0.1.0-rc.999', [240]],
-    ]) {
-      await setSnapshot(currentVersion);
+    if (locale === 'en-US') {
+      await page.evaluate(locale => window.peerAgent.setLocale(locale), locale);
       await page.reload();
-      const versionLabel = `v${currentVersion}`;
-      await until(() => version.textContent(), label => label === versionLabel);
-      await footer.getByRole('button', { name: settingsLabel, exact: true }).waitFor();
-      for (const theme of ['light', 'dark']) {
-        await setBotTheme(page, theme);
-        for (const width of widths) {
-          await resize(width);
-          await emitUpdaterEvent(idleEvent);
-          await upgrade.waitFor({ state: 'detached' });
-          await fit(locale, theme, width, versionLabel, 'idle');
-          await emitUpdaterEvent(availableEvent);
-          await upgrade.waitFor();
-          assert.equal(await upgrade.textContent(), locale === 'zh-CN' ? '更新' : 'Update');
-          await fit(locale, theme, width, versionLabel, 'available');
-          await emitUpdaterEvent(connectUpdateFixture);
-          const tooltip = page.getByRole('tooltip').and(page.locator('.update-progress-tooltip'));
-          await upgrade.hover();
-          await until(() => tooltip.textContent(), text => text.includes('126.4 MB'));
-          await fit(locale, theme, width, versionLabel, 'connecting');
-          await emitUpdaterEvent(updateFixture);
-          await until(() => footer.locator('.bot-upgrade-value').textContent(), text => text === '38');
-          await fit(locale, theme, width, versionLabel, 'progress');
-          assert.match(await tooltip.textContent(), /48\.2 \/ 126\.4 MB · 6\.4 MB\/s/);
-          assert.ok(await tooltip.evaluate(node => {
-            const box = node.getBoundingClientRect();
-            return box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
-          }), 'Frost tooltip stays inside the viewport');
-          await page.mouse.move(1, 1);
-          await tooltip.waitFor({ state: 'detached' });
-          await emitUpdaterEvent(readyEvent);
-          await upgrade.and(footer.locator('.is-install')).waitFor();
-          assert.equal(await upgrade.textContent(), locale === 'zh-CN' ? '安装' : 'Install');
-          await fit(locale, theme, width, versionLabel, 'install');
-          if (width === 240 && currentVersion === '0.1.0-rc.999') {
-            const restartLabel = locale === 'zh-CN' ? '重启更新' : 'Restart';
-            const install = await upgrade.textContent();
-            await upgrade.evaluate((node, label) => { node.firstChild.nodeValue = label; }, restartLabel);
-            try {
-              await fit(locale, theme, width, versionLabel, 'install', restartLabel);
-            } finally {
-              await upgrade.evaluate((node, label) => { node.firstChild.nodeValue = label; }, install);
-            }
-          }
-        }
+    }
+    await footer.getByRole('button', { name: settingsLabel, exact: true }).waitFor();
+    for (const theme of ['light', 'dark']) {
+      await setBotTheme(page, theme);
+      for (const width of [240, 292, 360]) {
+        await resize(width);
+        await emitUpdaterEvent(idleEvent);
+        await upgrade.waitFor({ state: 'detached' });
+        await fit(locale, theme, width, 'idle');
+        await emitUpdaterEvent(availableEvent);
+        await upgrade.waitFor();
+        assert.equal(await upgrade.textContent(), locale === 'zh-CN' ? '更新' : 'Update');
+        await fit(locale, theme, width, 'available');
+        await emitUpdaterEvent(connectUpdateFixture);
+        const tooltip = page.getByRole('tooltip').and(page.locator('.update-progress-tooltip'));
+        await upgrade.hover();
+        await until(() => tooltip.textContent(), text => text.includes('126.4 MB'));
+        await fit(locale, theme, width, 'connecting');
+        await emitUpdaterEvent(updateFixture);
+        await until(() => footer.locator('.bot-upgrade-value').textContent(), text => text === '38');
+        await fit(locale, theme, width, 'progress');
+        assert.match(await tooltip.textContent(), /48\.2 \/ 126\.4 MB · 6\.4 MB\/s/);
+        assert.ok(await tooltip.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+        }), 'Frost tooltip stays inside the viewport');
+        await page.mouse.move(1, 1);
+        await tooltip.waitFor({ state: 'detached' });
+        await emitUpdaterEvent(readyEvent);
+        await upgrade.and(footer.locator('.is-install')).waitFor();
+        assert.equal(await upgrade.textContent(), locale === 'zh-CN' ? '安装' : 'Install');
+        await fit(locale, theme, width, 'install');
       }
     }
   }
   checks.push('idle, available, connecting, progress and install fit both locales and Frost themes down to 240px with stable and long RC versions');
-  await setSnapshot(null);
   await page.evaluate(() => window.peerAgent.setLocale('zh-CN'));
   await page.reload();
   await until(() => version.textContent(), label => label === `v${initial.currentVersion}`);

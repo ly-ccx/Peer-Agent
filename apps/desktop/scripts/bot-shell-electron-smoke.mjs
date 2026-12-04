@@ -899,6 +899,14 @@ const fullSuites = [
     };
     await captureShell('light', 'bot-shell-paper-light.png');
     await captureShell('dark', 'bot-shell-obsidian-dark.png');
+    if (workSurfaces) {
+      // Updater locale and appearance writes advance the settings fingerprint.
+      // Observe its Core policy generation before the drawer starts concurrent memory reads.
+      report.shellSettingsMemoryReadiness = await until(
+        () => page.evaluate(workspaceId => window.peerAgent.projectMemoryPolicy({ workspaceId }), fixture.bots[0].workspaceId),
+        result => result.ok && result.policy.useMemory,
+      );
+    }
     await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
     assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
     await page.screenshot({ path: path.join(root, 'bot-profile.png') });
