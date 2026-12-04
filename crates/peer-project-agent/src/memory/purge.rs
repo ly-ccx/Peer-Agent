@@ -6,11 +6,16 @@ use peer_protocol::memory::{MemoryErrorCode, MemoryPurgeCommand, MemoryRevision}
 use peer_store::{
     memory_markdown::MemoryMarkdown,
     memory_migration_io::{
-        MemoryMigrationLock, open_memory_source, protect_memory_file, sync_memory_directory,
+        MemoryMigrationLock, open_memory_source, protect_memory_file, publish_memory_archive,
+        sync_memory_directory,
     },
 };
 use serde_json::{Value, json};
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+};
 
 fn err(e: MemoryErrorCode) -> ProjectError {
     ProjectError::code(e.as_str())
@@ -235,18 +240,33 @@ fn scrub_log(
         }
         bytes.extend_from_slice(line.as_bytes());
     }
-    if bytes != raw.as_bytes() {
-        let original = MemoryRevision::from_bytes(raw.as_bytes());
-        atomic_write_guarded(path, &bytes, || {
-            let observed = fs::read(path).map_err(|_| blocked())?;
-            if MemoryRevision::from_bytes(&observed) != original {
-                return Err(blocked());
+    let changed = bytes != raw.as_bytes();
+    if changed {
+        let validate = || -> io::Result<()> {
+            let mut observed = Vec::new();
+            open_memory_source(path)?
+                .take(raw.len() as u64 + 1)
+                .read_to_end(&mut observed)?;
+            if observed != raw.as_bytes() {
+                return Err(io::Error::other("memory log changed during erasure"));
             }
             Ok(())
-        })?;
+        };
         if archive {
-            protect_memory_file(path).map_err(|_| blocked())?;
+            let dir = path.parent().ok_or_else(blocked)?;
+            let mut draft = tempfile::NamedTempFile::new_in(dir).map_err(|_| blocked())?;
+            draft.write_all(&bytes).map_err(|_| blocked())?;
+            publish_memory_archive(path, draft, validate).map_err(|error| {
+                ProjectError::new("purge_blocked", format!("archive publication: {error}"))
+            })?;
+        } else {
+            atomic_write_guarded(path, &bytes, || validate().map_err(|_| blocked()))?;
         }
+    } else if archive && path.try_exists().map_err(|_| blocked())? {
+        // A prior attempt may have published the clean bytes before protecting them.
+        protect_memory_file(path).map_err(|_| blocked())?;
+    }
+    if changed {
         sync_memory_directory(path.parent().ok_or_else(blocked)?).map_err(|_| blocked())?;
         if fs::read(path).map_err(|_| blocked())? != bytes {
             return Err(blocked());

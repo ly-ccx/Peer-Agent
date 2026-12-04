@@ -1,13 +1,22 @@
 """Exercise a real native Bot browser approval with private homes and an offline model."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 import time
 from tui_e2e_pty import MockModelServer, PtyRunner, matter_core
 
 
 def run(binary):
+    # Resolve before starting the PTY, whose isolated PATH cannot discover Chromium on Linux.
+    browser = os.environ.get('PEER_BROWSER_EXECUTABLE')
+    if not browser and sys.platform == 'linux':
+        names = ('chromium', 'chromium-browser', 'google-chrome', 'chrome-for-testing', 'chrome-headless-shell')
+        browser = next((path for name in names if (path := shutil.which(name))), None)
+        assert browser, 'Browser approval requires an installed Chromium or PEER_BROWSER_EXECUTABLE'
     with tempfile.TemporaryDirectory(prefix='peer-browser-pty-') as temp:
         root = Path(temp)
         project, home = root / 'review-project', root / 'data'
@@ -21,6 +30,8 @@ def run(binary):
         prompts = ['Deny browser session', 'Cancel browser session', 'Approve browser session']
         model = MockModelServer(requested_tools={p: ('browser_session', {'action': 'open', 'targetKind': 'managed_isolated'}) for p in prompts})
         env = {'PEER_MODEL_API_KEY': 'fixture', 'PEER_MODEL_BASE_URL': model.base_url, 'PEER_MODEL_ID': 'mock-pty-model'}
+        if browser:
+            env['PEER_BROWSER_EXECUTABLE'] = str(Path(browser).resolve(strict=True))
         tui = PtyRunner(binary, project, home, [], extra_env=env, size=(28, 100))
         path = home / 'project-runtime' / ws / 'approvals.jsonl'
 

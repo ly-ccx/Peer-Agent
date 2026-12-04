@@ -255,10 +255,19 @@ pub struct PolicyGate {
 
 impl PolicyGate {
     pub(crate) fn acquire(root: &Path) -> Result<Self, ProjectError> {
+        Self::acquire_mode(root, false)
+    }
+
+    fn acquire_mode(root: &Path, shared: bool) -> Result<Self, ProjectError> {
         let directory = device_directory(root, "project-runtime/memory-policy")?;
         let began = Instant::now();
+        let lock_directory = if shared {
+            MemoryMigrationLock::acquire_shared
+        } else {
+            MemoryMigrationLock::acquire
+        };
         let lock = loop {
-            match MemoryMigrationLock::acquire(&directory) {
+            match lock_directory(&directory) {
                 Ok(lock) => break lock,
                 Err(StoreError::LockBusy) if began.elapsed() < TIMEOUT => {
                     thread::sleep(Duration::from_millis(3));
@@ -275,6 +284,15 @@ impl PolicyGate {
     }
 
     pub(super) fn evaluate(&self, workspace: &str) -> Result<EffectiveMemoryPolicy, ProjectError> {
+        self.evaluate_mode(workspace, true)?
+            .ok_or_else(|| ProjectError::code("memory_policy_unavailable"))
+    }
+
+    fn evaluate_mode(
+        &self,
+        workspace: &str,
+        writable: bool,
+    ) -> Result<Option<EffectiveMemoryPolicy>, ProjectError> {
         if !valid_scope(workspace) {
             return Err(ProjectError::code("invalid_memory_scope"));
         }
@@ -314,6 +332,9 @@ impl PolicyGate {
         policy.policy_epoch = settings.epoch.max(project.epoch);
         policy.collection_since_ms = settings.changed_at_ms.max(project.changed_at_ms);
         if generations.epoch != before {
+            if !writable {
+                return Ok(None);
+            }
             let bytes = serde_json::to_vec(&generations)
                 .map_err(|_| ProjectError::code("memory_policy_unavailable"))?;
             if bytes.len() as u64 > LIMIT {
@@ -323,7 +344,7 @@ impl PolicyGate {
             peer_store::memory_migration_io::sync_memory_directory(&self.directory)
                 .map_err(|_| ProjectError::code("memory_policy_unavailable"))?;
         }
-        Ok(policy)
+        Ok(Some(policy))
     }
 
     pub(super) fn permits_legacy_read(&self, workspace: &str) -> bool {
@@ -344,6 +365,36 @@ impl PolicyGate {
         let gate = Self::acquire(root)?;
         let policy = gate.evaluate(workspace)?;
         Ok((gate, policy))
+    }
+
+    /// A stable generation lets management projections coexist while holding
+    /// the same barrier against policy writes. Only a new observation needs
+    /// the exclusive gate; re-evaluate under the shared guard before reading.
+    pub fn open_read(
+        root: &Path,
+        workspace: &str,
+    ) -> Result<(MemoryMigrationLock, EffectiveMemoryPolicy), ProjectError> {
+        let start = Instant::now();
+        loop {
+            let mut gate = Self::acquire_mode(root, true)?;
+            if let Some(policy) = gate.evaluate_mode(workspace, false)? {
+                return Ok((gate.lock, policy));
+            }
+            drop(gate.lock);
+            if start.elapsed() >= TIMEOUT {
+                return Err(ProjectError::code("memory_policy_unavailable"));
+            }
+            match MemoryMigrationLock::acquire(&gate.directory) {
+                Ok(lock) => {
+                    gate.lock = lock;
+                    gate.evaluate(workspace)?;
+                }
+                // A competing reader can publish the generation and already
+                // hold a shared guard. Go back through the shared read path.
+                Err(StoreError::LockBusy) => thread::sleep(Duration::from_millis(3)),
+                Err(_) => return Err(ProjectError::code("memory_policy_unavailable")),
+            }
+        }
     }
 }
 

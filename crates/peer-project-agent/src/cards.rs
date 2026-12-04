@@ -3124,7 +3124,11 @@ mod tests {
             .expect("completion_review card");
         assert_eq!(crv["content"], "Review Task");
         assert_eq!(crv["actions"][0]["id"], "confirm_completion");
-        fs::write(data_home.join("settings.json"), r#"{"schemaVersion":3,"locale":"en-US"}"#).unwrap();
+        fs::write(
+            data_home.join("settings.json"),
+            r#"{"schemaVersion":3,"locale":"en-US"}"#,
+        )
+        .unwrap();
         let english =
             project_workspace_cards(data_home, ws, &parent_msgs, "2026-11-22T00:00:00Z").unwrap();
         let handoff = english

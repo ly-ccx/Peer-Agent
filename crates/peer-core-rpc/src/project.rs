@@ -119,7 +119,7 @@ pub fn handle_memory_list(ctx: &ServerContext, params_val: Value) -> Result<Valu
         });
 
     let store = MemoryStore::new(&ctx.config.data_home);
-    let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
+    let Ok((_gate, policy)) = PolicyGate::open_read(&ctx.config.data_home, ws) else {
         return Ok(ok_fail("memory_policy_unavailable"));
     };
     if policy.use_memory

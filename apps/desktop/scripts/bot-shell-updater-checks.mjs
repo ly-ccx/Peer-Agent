@@ -105,8 +105,8 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   checks.push('footer upgrade icon opens the existing update modal and Escape closes it');
 
   report.updaterPhaseScope = 'Synthetic updater events verify renderer states only; no release download or install is performed';
-  const fit = async () => {
-    const layouts = await page.evaluate(() => {
+  const fit = async (locale, theme, phase) => {
+    const layouts = await page.evaluate(({ locale, phase }) => {
       const box = (rect) => rect ? {
         left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height,
       } : null;
@@ -142,17 +142,25 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
       const version = document.querySelector('.bot-version-subtitle .sidebar-version-text');
       if (!version) return [normal];
       const original = version.textContent;
+      const upgrade = document.querySelector('.ws-footer-version .bot-upgrade.is-install');
+      const installLabel = upgrade?.textContent;
       try {
         // Also measure a long candidate label independently of the current package.
         // Restore the text before capture and do not alter updater status or actions.
         version.textContent = 'v0.1.0-rc.999';
-        return [normal, { ...measure(), longVersionLabel: true }];
+        const layouts = [normal, { ...measure(), longVersionLabel: true }];
+        if (phase === 'install' && upgrade && Math.round(normal.column.right - normal.column.left) === 240) {
+          upgrade.textContent = locale === 'zh-CN' ? '重启更新' : 'Restart';
+          layouts.push({ ...measure(), longVersionLabel: true, restartLabel: upgrade.textContent });
+        }
+        return layouts;
       } finally {
         version.textContent = original;
+        if (upgrade && upgrade.textContent !== installLabel) upgrade.textContent = installLabel;
       }
-    });
+    }, { locale, phase });
     for (const layout of layouts) {
-      (report.updaterLayouts ??= []).push(layout);
+      (report.updaterLayouts ??= []).push({ locale, theme, phase, ...layout });
       const boxes = [layout.settings, layout.version, layout.upgrade, layout.plus, layout.actions];
       assert.equal(layout.scrollWidth <= layout.clientWidth + 1 && boxes.every(item =>
         item && item.width > 0 && item.left >= layout.column.left - 1 && item.right <= layout.column.right + 1
@@ -165,6 +173,9 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
       assert.ok(Math.abs((layout.upgrade.top + layout.upgrade.height / 2) - (layout.version.top + layout.version.height / 2)) <= 2,
         'version and upgrade align in the footer');
       assert.ok(layout.version.right <= layout.upgrade.left + 1, 'version subtitle does not overlap the upgrade control');
+      if (phase === 'install') {
+        assert.ok(layout.subtitleClientWidth >= 28, `version retains 28px beside the ${locale} install control`);
+      }
       if (layout.valueCenter != null) {
         assert.ok(Math.abs(layout.valueCenter - layout.upgradeCenter) <= 2, 'progress number stays centered in the ring');
       }
@@ -176,6 +187,7 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   for (const locale of ['zh-CN', 'en-US']) {
     await page.evaluate(locale => window.peerAgent.setLocale(locale), locale);
     await page.reload(); await badge.waitFor();
+    await footer.getByRole('button', { name: locale === 'zh-CN' ? '应用菜单' : 'App menu', exact: true }).waitFor();
     for (const theme of ['light', 'dark']) {
       await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
       for (const width of [240, 292, 360]) {
@@ -186,15 +198,15 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
           Math.round(document.querySelector('.bot-column')?.getBoundingClientRect().width) === expected
         ), width);
         await emitUpdaterEvent({ type: 'update-available', version: '0.1.0-rc.99' });
-        await footer.locator('.bot-upgrade svg').waitFor(); await fit();
+        await footer.locator('.bot-upgrade svg').waitFor(); await fit(locale, theme, 'available');
         if (captureDirectory && locale === 'zh-CN' && theme === 'dark' && width === 240) {
           await footer.screenshot({ path: path.join(captureDirectory, 'bot-footer-available-dark-narrow.png') });
         }
         await emitUpdaterEvent(connectUpdateFixture);
         await until(() => badge.textContent(), text => text?.includes('126.4 MB'));
-        await fit();
+        await fit(locale, theme, 'connecting');
         await emitUpdaterEvent(updateFixture);
-        await until(() => footer.locator('.bot-upgrade-value').textContent(), text => text === '38'); await fit();
+        await until(() => footer.locator('.bot-upgrade-value').textContent(), text => text === '38'); await fit(locale, theme, 'progress');
         await upgrade.hover();
         const tooltip = page.getByRole('tooltip').and(page.locator('.update-progress-tooltip'));
         await tooltip.waitFor();
@@ -209,9 +221,9 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
           await footer.screenshot({ path: path.join(captureDirectory, 'bot-footer-progress-dark-narrow.png') });
         }
         await emitUpdaterEvent({ type: 'update-downloaded', version: '0.1.0-rc.99' });
-        await footer.locator('.bot-upgrade.is-install').waitFor(); await fit();
-        if (captureDirectory && locale === 'zh-CN' && theme === 'dark' && width === 240) {
-          await footer.screenshot({ path: path.join(captureDirectory, 'bot-footer-install-dark-narrow.png') });
+        await footer.locator('.bot-upgrade.is-install').waitFor(); await fit(locale, theme, 'install');
+        if (captureDirectory && locale === 'zh-CN' && width === 240) {
+          await footer.screenshot({ path: path.join(captureDirectory, `bot-footer-install-${theme}-narrow.png`) });
         }
       }
     }

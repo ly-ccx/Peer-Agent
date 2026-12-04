@@ -3881,6 +3881,11 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
         "---\nid: default-handbook\ntitle: Shared handbook\nkind: decision\ntrust: stated\nstatus: active\npinned: false\nupdated_at: 2026-01-01T00:00:00Z\n---\nA shared managed index marker.",
     )
     .unwrap();
+    fs::write(
+        memory_dir.join("topics/shared-handbook.md"),
+        "---\nid: shared-handbook\ntitle: Shared handbook topic\nkind: decision\ntrust: stated\nstatus: active\npinned: false\nupdated_at: 2026-01-01T00:00:00Z\n---\nA private handbook topic body.",
+    )
+    .unwrap();
     let mut ids = Vec::new();
     for title in ["Alpha Matter", "Beta Matter"] {
         let matter = client.call("project.matter.create",json!({
@@ -4014,8 +4019,12 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             .iter()
             .all(|system| system.as_bytes() == systems[0].as_bytes())
     );
-    assert!(systems[0].contains("A shared managed index marker."));
+    assert!(systems[0].contains("Shared handbook topic"));
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
+    assert!(requests.iter().all(|request| {
+        !request.contains("A shared managed index marker.")
+            && !request.contains("A private handbook topic body.")
+    }));
     assert!(!requests[0].contains("exclusive goal"));
     assert!(requests[1].contains("Alpha Matter exclusive goal"));
     assert!(!requests[1].contains("Beta Matter exclusive goal"));

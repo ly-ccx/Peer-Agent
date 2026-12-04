@@ -206,7 +206,8 @@ pub(crate) fn published(
     {
         return Err(crate::ProjectError::code("memory_disabled"));
     }
-    let db = super::proposal::existing_governance(home)?;
+    let db = MemoryGovernance::open_for_retrieval(home, migration::read_purge_key(home)?)
+        .map_err(|e| crate::ProjectError::code(e.as_str()))?;
     let owner = crate::bot_memory_scope(home, &policy.workspace_id)?;
     let mut scopes = vec![owner.clone()];
     if project_only && owner.workspace_id().is_none() {

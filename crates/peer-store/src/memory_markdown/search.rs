@@ -8,40 +8,55 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+#[cfg(windows)]
+mod windows;
+
 const INDEX: &str = "topic-search.sqlite";
 
 #[derive(Default, PartialEq)]
 struct Manifest {
     topics: BTreeMap<String, (String, MemoryRevision)>,
+    #[cfg(unix)]
     files: BTreeMap<String, crate::files::FileIdentity>,
+    #[cfg(windows)]
+    windows: windows::SourceManifest,
 }
 
 // Only identity and version hints live here. Indexed text and bodies remain
 // owner-scoped. Every selected hit reopens the actual file and computes its SHA.
 static MANIFESTS: LazyLock<Mutex<BTreeMap<PathBuf, Manifest>>> = LazyLock::new(Mutex::default);
 
-fn precise(identity: &crate::files::FileIdentity) -> bool {
-    cfg!(unix) && identity.changed_ns % 1_000_000_000 != 0
+fn topic_id(bytes: &[u8]) -> Option<String> {
+    // Host-produced frontmatter starts with a JSON-quoted id. A second
+    // id would fail full parsing, so counting it here is conservative.
+    bytes
+        .strip_prefix(b"---\nid: ")
+        .and_then(|v| v.split(|c| *c == b'\n').next())
+        .and_then(|v| serde_json::from_slice::<String>(v).ok())
+        .or_else(|| parse(bytes).ok().map(|p| p.metadata.id))
 }
 
 impl MemoryMarkdown<'_> {
-    // Identity comes from current bytes, including a possible duplicate in
-    // MEMORY.md. The cache database never decides the uniqueness fence.
+    fn topic_directory(&self, name: &str) -> &crate::platform::MemoryDirectory {
+        if name == "MEMORY.md" {
+            &self.directory
+        } else {
+            &self.topics
+        }
+    }
+
+    #[cfg(unix)]
     fn topic_manifest(&self, previous: Option<&Manifest>) -> WriteResult<Manifest> {
         let mut observations = Manifest::default();
         for name in self
             .topic_filenames()?
             .into_iter()
-            .chain(std::iter::once("MEMORY.md".into()))
+            .chain(["MEMORY.md".into()])
         {
-            let dir = if name == "MEMORY.md" {
-                &self.directory
-            } else {
-                &self.topics
-            };
+            let dir = self.topic_directory(&name);
             if let Some(old) = previous
                 .and_then(|m| m.files.get(&name))
-                .filter(|stamp| precise(stamp))
+                .filter(|stamp| stamp.changed_ns % 1_000_000_000 != 0)
                 && crate::files::identity(&dir.path().join(&name))
                     .map_err(|_| Code::PathEscape)?
                     .as_ref()
@@ -56,58 +71,53 @@ impl MemoryMarkdown<'_> {
             let Some((bytes, stamp)) = dir.scan_bytes(&name, MAX_FILE_BYTES)? else {
                 continue;
             };
-            // Host-produced frontmatter starts with a JSON-quoted id. A
-            // second id would fail full parsing; treating it as a duplicate
-            // here is conservative. Other YAML uses the regular parser.
-            let id = bytes
-                .strip_prefix(b"---\nid: ")
-                .and_then(|v| v.split(|c| *c == b'\n').next())
-                .and_then(|v| serde_json::from_slice::<String>(v).ok())
-                .or_else(|| parse(&bytes).ok().map(|p| p.metadata.id));
-            observations.files.insert(name.clone(), stamp);
-            if let Some(id) = id {
+            if let Some(id) = topic_id(&bytes) {
                 observations
                     .topics
-                    .insert(name, (id, MemoryRevision::from_bytes(&bytes)));
+                    .insert(name.clone(), (id, MemoryRevision::from_bytes(&bytes)));
             }
+            observations.files.insert(name, stamp);
         }
         self.directory.check_current()?;
         self.topics.check_current()?;
         Ok(observations)
     }
-    // Each source has a known SHA. On Unix a precise inode
-    // change-time also detects timestamp-preserving replacement or modification
-    // between that scan and publication. Coarse clocks require a second hash.
-    fn manifest_current(&self, observed: &Manifest) -> WriteResult<bool> {
-        if !cfg!(unix)
-            || observed
-                .files
-                .values()
-                .any(|s| s.changed_ns % 1_000_000_000 == 0)
+
+    // Precise Unix ctime detects edits and replacement even when mtime is
+    // preserved. Coarse clocks require a second hash.
+    #[cfg(unix)]
+    fn confirm_manifest(&self, observed: &Manifest) -> WriteResult<()> {
+        if observed
+            .files
+            .values()
+            .any(|s| s.changed_ns % 1_000_000_000 == 0)
         {
-            return Ok(&self.topic_manifest(None)? == observed);
+            return if self.topic_manifest(None)? == *observed {
+                Ok(())
+            } else {
+                Err(Code::RevisionConflict)
+            };
         }
         let mut count = 0;
         for name in self
             .topic_filenames()?
             .into_iter()
-            .chain(std::iter::once("MEMORY.md".into()))
+            .chain(["MEMORY.md".into()])
         {
-            let dir = if name == "MEMORY.md" {
-                &self.directory
-            } else {
-                &self.topics
-            };
+            let dir = self.topic_directory(&name);
             let current =
                 crate::files::identity(&dir.path().join(&name)).map_err(|_| Code::PathEscape)?;
             if current.as_ref() != observed.files.get(&name) {
-                return Ok(false);
+                return Err(Code::RevisionConflict);
             }
             count += usize::from(current.is_some());
         }
         self.directory.check_current()?;
         self.topics.check_current()?;
-        Ok(count == observed.files.len())
+        if count != observed.files.len() {
+            return Err(Code::RevisionConflict);
+        }
+        Ok(())
     }
 
     // A plain project topic needs no historical trust promotion. Validate its
@@ -149,21 +159,23 @@ impl MemoryMarkdown<'_> {
     ) -> WriteResult<Vec<(f64, MemoryDocument)>> {
         let _guard = crate::platform::DirectoryGuard::lock_nonblocking(self.directory.path())
             .map_err(|_| Code::StorageUnavailable)?;
-        if self.directory.file_key(INDEX)?.is_none() && self.topic_filenames()?.is_empty() {
+        let index_exists = self.directory.file_key(INDEX)?.is_some();
+        if !index_exists && self.topic_filenames()?.is_empty() {
             return Ok(Vec::new());
         }
         let _connection = self.governance.hold_retrieval_connection()?;
         let epoch = self.governance.revocation_epoch(&self.scope)?;
-        let run = || {
+        let run = |index_exists: bool| {
             for name in [
-                INDEX,
                 "topic-search.sqlite-journal",
                 "topic-search.sqlite-wal",
                 "topic-search.sqlite-shm",
             ] {
                 self.directory.file_key(name)?;
             }
-            self.directory.create_empty_if_absent(INDEX)?;
+            if !index_exists {
+                self.directory.create_empty_if_absent(INDEX)?;
+            }
             let conn = Connection::open_with_flags(
                 self.directory.path().join(INDEX),
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -176,7 +188,15 @@ impl MemoryMarkdown<'_> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(owner);
+            #[cfg(unix)]
             let observed = self.topic_manifest(previous.as_ref())?;
+            #[cfg(windows)]
+            let previous = match previous {
+                Some(manifest) => Some(manifest.windows),
+                None => windows::load(self, &index)?,
+            };
+            #[cfg(windows)]
+            let observed = windows::scan(self, previous.as_ref())?;
             let manifest = &observed.topics;
             let current: BTreeSet<_> = manifest
                 .keys()
@@ -187,7 +207,7 @@ impl MemoryMarkdown<'_> {
                 *counts.entry(id.as_str()).or_insert(0usize) += 1;
             }
             let admit = |name: &str| {
-                let doc = self.inspect_unique(name, None, now, |id, revision| {
+                let doc = self.inspect_unique(name, None, now, true, |id, revision| {
                     if counts.get(id) != Some(&1) {
                         return Err(Code::DuplicateId);
                     }
@@ -304,9 +324,12 @@ impl MemoryMarkdown<'_> {
                     }
                 }
             }
-            if !hits.is_empty() && !self.manifest_current(&observed)? {
-                return Err(Code::RevisionConflict);
+            #[cfg(unix)]
+            if !hits.is_empty() {
+                self.confirm_manifest(&observed)?;
             }
+            #[cfg(windows)]
+            let observed = windows::confirm(self, &index, previous.as_ref(), observed)?;
             let mut cache = MANIFESTS.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 16 {
                 cache.pop_first();
@@ -314,10 +337,10 @@ impl MemoryMarkdown<'_> {
             cache.insert(owner.to_owned(), observed);
             Ok(hits)
         };
-        let hits = match run() {
+        let hits = match run(index_exists) {
             Err(Code::StorageUnavailable) => {
                 self.clear_topic_index()?;
-                run()?
+                run(false)?
             }
             other => other?,
         };

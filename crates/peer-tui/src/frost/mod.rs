@@ -203,7 +203,11 @@ pub enum FrostOverlay<'a> {
 }
 
 const FROST_COMMANDS: [(&str, &str, &str); 19] = [
-    ("/global-settings", "全局助手设置", "Global assistant settings"),
+    (
+        "/global-settings",
+        "全局助手设置",
+        "Global assistant settings",
+    ),
     (
         "/bind",
         "绑定当前目录为项目 Bot",

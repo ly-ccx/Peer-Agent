@@ -17,6 +17,7 @@ const bridge = `
   let candidates = [{ id: "pref-1", revision: 3, text: "Use short examples" }];
   let hasConflict = true;
   window.purgeCalls=[];
+  window.switchCalls=[];
   window.peerAgent = {
     projectMemoryList({ workspaceId, status }) {
       if (workspaceId !== 'fixture-bot') throw Error('unexpected memory scope');
@@ -28,6 +29,7 @@ const bridge = `
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
     },
     async projectMemoryPurge(args) { window.purgeCalls.push(args); return {ok: true}; },
+    async projectMemorySetSwitches(args) { window.switchCalls.push(args); return {ok: false}; },
     async projectMemoryCandidatesList() { return { ok: true, pendingCount: candidates.length, candidates }; },
     async projectMemoryCandidatesResolve(args) {
       if (args.workspaceId !== 'fixture-bot' || args.id !== 'pref-1' || args.revision !== 3 || args.choice !== 'ignore') throw Error('unexpected candidate resolution');
@@ -47,6 +49,7 @@ const bridge = `
       const request = pending.shift();
       if (!request) throw Error('missing memory request');
       if (kind === 'error') return request.reject(Error('fixture read failed'));
+      if (kind === 'unavailable') return request.resolve({ ok: false, code: 'memory_policy_unavailable' });
       request.resolve({ ok: true, items: [{ id: 'brief', kind: 'responsibility', scope: 'project', revision: 'a'.repeat(64), text }], policy: {
         useMemory: kind !== 'disabled', rootStatus: { readOnly: kind === 'readOnly' }, reasonCodes: [],
         autoCurate: true, globalEnabled: kind !== 'disabled', projectEnabled: true, policyEpoch: 1,
@@ -168,15 +171,25 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
     await expectReadCount(5);
     await complete('ok');
     await empty.waitFor();
+    const controls = page.locator('.bot-memory-controls');
+    if (await controls.getAttribute('open') === null) await controls.locator('summary').click();
+    const globalSwitch = controls.getByRole('switch').first();
+    await globalSwitch.focus();
     await emit();
     await expectReadCount(6);
-    await complete('error');
+    await complete('unavailable');
     await memoryList.waitFor({ state: 'detached' });
     await page.locator('.ui-form-feedback[role="alert"]').waitFor();
+    assert.equal(await globalSwitch.count(), 1, 'the global switch stays mounted during the failed refresh');
+    assert.equal(await globalSwitch.evaluate(node => node === document.activeElement), true);
+    assert.equal(await globalSwitch.getAttribute('aria-disabled'), 'true');
+    await page.keyboard.press('Space');
+    assert.deepEqual(await page.evaluate(() => window.switchCalls), []);
     await emit();
     await expectReadCount(7);
     assert.equal(await memoryList.count(), 0, 'failed data must stay hidden while retrying');
     await complete('readOnly', 'Read-only content');
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-disabled') === 'false');
     assert.equal(await page.getByText('Read-only content', { exact: true }).count(), 0);
 
     await page.getByRole('tab', { name: 'General', exact: true }).click();
@@ -198,6 +211,12 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
       {workspaceId: 'fixture-bot', id: 'brief', expectedRevision: 'a'.repeat(64), confirmed: true},
     ]);
     await complete('ok');
+    await saved.waitFor();
+    await emit();
+    await expectReadCount(12);
+    await complete('error');
+    await memoryList.waitFor({ state: 'detached' });
+    await page.locator('.ui-form-feedback[role="alert"]').waitFor();
     assert.deepEqual(errors, []);
   } finally {
     await app.close();

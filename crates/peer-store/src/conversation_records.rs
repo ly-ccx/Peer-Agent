@@ -229,6 +229,26 @@ fn message_id_value(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| (1..=200).contains(&id.len()))
 }
 
+#[cfg(windows)]
+pub(crate) type WindowsSourceKeys = [Option<(u64, u64)>; 2];
+
+// NTFS can reuse creation time on replacement. Keep physical IDs as an
+// in-memory witness alongside the portable conversation source revision.
+#[cfg(windows)]
+pub(crate) fn windows_source_keys(
+    body: &Path,
+    has_body: bool,
+    stream: &Path,
+    has_stream: bool,
+) -> Result<WindowsSourceKeys, StoreError> {
+    let observe = |path: &Path, present: bool| {
+        present
+            .then(|| crate::platform::physical_file_key(path))
+            .transpose()
+    };
+    Ok([observe(body, has_body)?, observe(stream, has_stream)?])
+}
+
 pub(crate) struct ConversationRecords<'a> {
     pub id: &'a str,
     pub index: PathBuf,
@@ -238,6 +258,8 @@ pub(crate) struct ConversationRecords<'a> {
     pub revision: u64,
     pub body_version: Option<files::FileIdentity>,
     pub stream_version: Option<files::FileIdentity>,
+    #[cfg(windows)]
+    windows_source_keys: WindowsSourceKeys,
     pub marker: Option<Value>,
     revalidate_target: bool,
 }
@@ -292,6 +314,13 @@ impl<'a> ConversationRecords<'a> {
         };
         let body_version = files::identity(&body)?;
         let stream_version = files::identity(&stream)?;
+        #[cfg(windows)]
+        let windows_source_keys = windows_source_keys(
+            &body,
+            body_version.is_some(),
+            &stream,
+            stream_version.is_some(),
+        )?;
         let marker = read_marker(&stream, id)?;
         let records = Self {
             id,
@@ -302,6 +331,8 @@ impl<'a> ConversationRecords<'a> {
             revision,
             body_version,
             stream_version,
+            #[cfg(windows)]
+            windows_source_keys,
             marker,
             revalidate_target: false,
         };
@@ -411,6 +442,17 @@ impl<'a> ConversationRecords<'a> {
         {
             return Err(StoreError::VersionChanged.log_storage_error("conversation", "body_stream"));
         }
+        #[cfg(windows)]
+        if windows_source_keys(
+            &self.body,
+            self.body_version.is_some(),
+            &self.stream,
+            self.stream_version.is_some(),
+        )? != self.windows_source_keys
+        {
+            return Err(StoreError::VersionChanged
+                .log_storage_error("conversation", "body_stream_identity"));
+        }
         Ok(())
     }
 
@@ -480,7 +522,7 @@ impl<'a> ConversationRecords<'a> {
     }
 
     pub fn snapshot(&self, messages: Vec<Value>) -> HistorySnapshot {
-        self.build_snapshot(
+        let snapshot = self.build_snapshot(
             self.revision,
             &self.row.metadata,
             self.row.digest,
@@ -489,7 +531,10 @@ impl<'a> ConversationRecords<'a> {
             self.stream_version.clone(),
             self.excluded().map(str::to_owned),
             messages,
-        )
+        );
+        #[cfg(windows)]
+        let snapshot = snapshot.with_windows_source_keys(self.windows_source_keys);
+        snapshot
     }
 
     pub fn published_snapshot(
@@ -503,16 +548,24 @@ impl<'a> ConversationRecords<'a> {
             .map(serde_json::from_slice::<Value>)
             .transpose()
             .map_err(|_| StoreError::HistoryCorrupt)?;
-        Ok(self.build_snapshot(
+        let index = files::identity(&self.index)?;
+        let body = files::identity(&self.body)?;
+        let stream = files::identity(&self.stream)?;
+        #[cfg(windows)]
+        let keys = windows_source_keys(&self.body, body.is_some(), &self.stream, stream.is_some())?;
+        let snapshot = self.build_snapshot(
             revision,
             published_meta.as_ref().unwrap_or(&self.row.metadata),
             encoded_meta.map_or(self.row.digest, digest),
-            files::identity(&self.index)?,
-            files::identity(&self.body)?,
-            files::identity(&self.stream)?,
+            index,
+            body,
+            stream,
             excluded,
             messages,
-        ))
+        );
+        #[cfg(windows)]
+        let snapshot = snapshot.with_windows_source_keys(keys);
+        Ok(snapshot)
     }
 
     #[allow(clippy::too_many_arguments)]

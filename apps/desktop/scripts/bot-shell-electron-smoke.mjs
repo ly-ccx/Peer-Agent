@@ -677,7 +677,7 @@ function warnPerfAdvisory(name, measurement) {
 let ranFullSuites = false;
 const fullSuites = [
   { id: 'updater', run: async () => {
-    await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory: root });
+    await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home, captureDirectory: artifactDirectory ?? root });
   }},
   { id: 'catalog-scale', run: async () => {
     assert.equal(readObserved('turns').length, 0, 'idle bots must not open model turns');

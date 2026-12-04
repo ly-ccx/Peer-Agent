@@ -354,18 +354,66 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
     assert_eq!(search("maintainer")[0]["reference"], json!(reference));
     assert_eq!(search("crates/worker/task.rs")[0]["id"], reference.id);
     let root = home.path().join("projects/ws/memory");
+    let file = root.join("topics").join(format!("{}.md", reference.id));
+    let previous_mtime = topic_mtime_for_same_tick_edit(&file);
     fs::write(root.join("topic-search.sqlite"), b"broken index").unwrap();
     assert_eq!(search("rotation")[0]["reference"], json!(reference));
-    let file = root.join("topics").join(format!("{}.md", reference.id));
     let edited = fs::read_to_string(&file)
         .unwrap()
-        .replace("rotation", "migration");
+        .replace("rotation", "revision");
     fs::write(&file, edited).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(previous_mtime)
+        .unwrap();
     assert!(search("rotation").is_empty());
     assert_ne!(
-        search("migration")[0]["revision"],
+        search("revision")[0]["revision"],
         reference.revision.as_str()
     );
+}
+
+fn topic_mtime_for_same_tick_edit(path: &Path) -> std::time::SystemTime {
+    #[cfg(windows)]
+    {
+        // Keep the fixture inside the racy window independent of runner speed.
+        // Windows does not expose ctime through stable standard-library metadata.
+        let mtime = std::time::SystemTime::now() + Duration::from_secs(30);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+#[test]
+fn memory_management_reads_share_the_policy_generation_without_admitting_stale_settings() {
+    use policy::PolicyGate;
+
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    fs::write(&settings, br#"{"memory":{"enabled":true}}"#).unwrap();
+    let (first, before) = PolicyGate::open_read(home.path(), "ws").unwrap();
+    let (second, parallel) = PolicyGate::open_read(home.path(), "ws").unwrap();
+    assert!(before.use_memory);
+    assert_eq!(parallel.policy_epoch, before.policy_epoch);
+    assert!(matches!(
+        peer_store::memory_migration_io::MemoryMigrationLock::acquire(
+            &home.path().join("project-runtime/memory-policy")
+        ),
+        Err(peer_store::StoreError::LockBusy)
+    ));
+    drop((first, second));
+
+    fs::write(&settings, br#"{"memory":{"enabled":false}}"#).unwrap();
+    let (_read, after) = PolicyGate::open_read(home.path(), "ws").unwrap();
+    assert!(!after.use_memory);
+    assert!(after.policy_epoch > before.policy_epoch);
 }
 
 #[test]
@@ -378,6 +426,11 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
     let policy = policy::effective_memory_policy(home.path(), "ws");
     let topics = home.path().join("projects/ws/memory/topics");
     fs::create_dir_all(&topics).unwrap();
+    #[cfg(windows)]
+    // Sample a historical corpus outside the coarse timestamp window, even
+    // when the runner assigned the same timestamp to the bulk fixture writes.
+    // The same-tick test below explicitly exercises the opposite edge.
+    let historical_mtime = std::time::SystemTime::now() - Duration::from_secs(60);
     for n in 0..500 {
         let m = MemoryFrontmatter {
             id: format!("topic{n}"),
@@ -391,12 +444,20 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
             anchors: vec![],
             details: Default::default(),
         };
+        let file = topics.join(format!("{n}.md"));
         fs::write(
-            topics.join(format!("{n}.md")),
+            &file,
             MemoryMarkdown::encode(&m, &format!("组件 component{n} should use bounded retries"))
                 .unwrap(),
         )
         .unwrap();
+        #[cfg(windows)]
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(historical_mtime)
+            .unwrap();
     }
     let find = |n| {
         search::published(
@@ -420,12 +481,37 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
     }
     times.sort();
     let p95 = times[18];
-    eprintln!("G12 Published N=500 cold={cold:?} hot p95={p95:?}");
+    eprintln!(
+        "G12 Published N=500 cold={cold:?} hot p95={p95:?} min={:?} median={:?} max={:?}",
+        times[0], times[10], times[19]
+    );
     assert!(
         p95 < Duration::from_millis(50),
         "Published warm p95={p95:?}"
     );
     assert!(cold < Duration::from_secs(10), "Published cold={cold:?}");
+
+    // Editing a non-hit to duplicate a hit's ID must invalidate the warm
+    // manifest even if filename, size and last-write time are preserved.
+    let other = topics.join("43.md");
+    let modified = topic_mtime_for_same_tick_edit(&other);
+    assert_eq!(find(42)[0]["id"], "topic42");
+    let original = fs::read_to_string(&other).unwrap();
+    fs::write(&other, original.replace("topic43", "topic42")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&other)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(find(42).is_empty());
+    fs::write(&other, &original).unwrap();
+    assert_eq!(find(42)[0]["id"], "topic42");
+    let duplicate = topics.join("another-topic.md");
+    fs::write(&duplicate, original.replace("topic43", "topic42")).unwrap();
+    assert!(find(42).is_empty());
+    fs::remove_file(duplicate).unwrap();
+    assert_eq!(find(42)[0]["id"], "topic42");
 }
 
 #[test]
@@ -449,6 +535,11 @@ fn g13_migrated_archive_guide_and_revoked_setting_are_erased() {
     .unwrap();
     let original: MemoryRef = serde_json::from_value(saved["learned"].clone()).unwrap();
     migration::migrate_rc46(home.path(), &|_| Ok(())).unwrap();
+    let archive = home
+        .path()
+        .join(format!("projects/{ws}/memory/_legacy/rc46/items.jsonl"));
+    assert!(fs::metadata(&archive).unwrap().permissions().readonly());
+    assert!(fs::read_to_string(&archive).unwrap().contains(text));
     let policy = policy::effective_memory_policy(home.path(), &ws);
     let db = migration::open_memory_governance(home.path()).unwrap();
     let source = peer_store::memory_markdown::MemoryMarkdown::open(
@@ -485,6 +576,7 @@ fn g13_migrated_archive_guide_and_revoked_setting_are_erased() {
     )
     .unwrap();
     assert!(source.stored_identity(&reference.id).unwrap().is_none());
+    assert!(fs::metadata(&archive).unwrap().permissions().readonly());
     fn scan(dir: &Path, needles: &[&str]) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();

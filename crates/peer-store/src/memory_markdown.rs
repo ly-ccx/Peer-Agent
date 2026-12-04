@@ -84,10 +84,10 @@ impl<'a> MemoryMarkdown<'a> {
         bound_project: Option<&Path>,
         governance: &'a MemoryGovernance,
     ) -> WriteResult<Self> {
-        if !governance.owns_root(data_root)? || credential_kind(scope.as_str()).is_some() {
+        let root = governance.bound_data_root(data_root)?;
+        if credential_kind(scope.as_str()).is_some() {
             return Err(Code::InvalidScope);
         }
-        let root = MemoryDirectory::root(data_root)?;
         let (directory, bound_project) = match (scope.workspace_id(), bound_project) {
             (Some(workspace), Some(bound_project)) => {
                 let project = root.child("projects", true)?.child(workspace, true)?;
@@ -140,7 +140,7 @@ impl<'a> MemoryMarkdown<'a> {
         known_id: Option<&str>,
         occurred_ms: i64,
     ) -> ReadResult<MemoryDocument> {
-        self.inspect_unique(filename, known_id, occurred_ms, |id, _| {
+        self.inspect_unique(filename, known_id, occurred_ms, false, |id, _| {
             self.check_unique(filename, id)
         })
     }
@@ -149,15 +149,24 @@ impl<'a> MemoryMarkdown<'a> {
         filename: &str,
         known_id: Option<&str>,
         occurred_ms: i64,
+        filename_in_manifest: bool,
         unique: impl Fn(&str, &MemoryRevision) -> WriteResult<()>,
     ) -> ReadResult<MemoryDocument> {
+        let read = |dir: &MemoryDirectory| {
+            if filename_in_manifest {
+                // Ranked retrieval verifies the exact name in the manifest
+                // before reading and confirms the directory set after admission.
+                dir.read(filename, MAX_FILE_BYTES)
+            } else {
+                self.read_file(dir, filename)
+            }
+        };
         let run = || -> ReadResult<MemoryDocument> {
             let dir = self.locate(filename).map_err(|code| self.health(code))?;
             self.governance
                 .check_recovered(&self.scope)
                 .map_err(|code| self.health(code))?;
-            let file = self
-                .read_file(dir, filename)
+            let file = read(dir)
                 .map_err(|code| self.health(code))?
                 .ok_or_else(|| self.health(Code::NotFound))?;
             let parsed = parse(&file.bytes).map_err(|error| self.format_health(error))?;
@@ -212,8 +221,12 @@ impl<'a> MemoryMarkdown<'a> {
             }
             // Recheck after duplicate scans and audit updates. A late change has
             // its own revision; this observation must not issue a current ref.
-            self.check_current_file(dir, filename, &file)
-                .map_err(|code| self.health(code))?;
+            let current = read(dir)
+                .map_err(|code| self.health(code))?
+                .ok_or_else(|| self.health(Code::RevisionConflict))?;
+            if current.key != file.key || current.bytes != file.bytes {
+                return Err(self.health(Code::RevisionConflict));
+            }
             self.governance
                 .check_recovered(&self.scope)
                 .map_err(|code| self.health(code))?;

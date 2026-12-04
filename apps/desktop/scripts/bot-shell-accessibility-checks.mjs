@@ -118,10 +118,32 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
     return node instanceof Element && node.closest('.bot-shell,.pa-overlay-panel');
   }).length);
   assert.equal(moving, 0);
-  await trigger.click(); await page.getByRole('tab', { name: '记忆', exact: true }).click();
+  await trigger.click();
+  const memoryTab = tabs.getByRole('tab', { name: '记忆', exact: true });
+  await memoryTab.click();
+  assert.equal(await memoryTab.getAttribute('aria-selected'), 'true');
+  assert.equal(await fixtureRow.getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator('.bot-drawer-pane').evaluate(node => getComputedStyle(node).animationName), 'none');
-  const memoryRows = page.locator('.bot-memory-list > li');
-  await until(() => memoryRows.count(), count => count === 50);
+  const memoryPanel = page.locator(BOT_DETAIL_SURFACE).locator('.bot-memory-tab');
+  await memoryPanel.waitFor();
+  const memoryRows = memoryPanel.locator('.bot-memory-list > li');
+  try {
+    await until(() => memoryRows.count(), count => count === 50);
+  } catch (error) {
+    report.memoryPaginationFailure = {
+      panel: await memoryPanel.innerText(),
+      rows: await memoryRows.count(),
+      core: await page.evaluate(async workspaceId => {
+        try {
+          const { ok, code, items, policy } = await window.peerAgent.projectMemoryList({ workspaceId, includeInactive: true });
+          return { ok, code, count: items?.length, policy };
+        } catch (cause) {
+          return { error: String(cause) };
+        }
+      }, fixtureBot.workspaceId),
+    };
+    throw error;
+  }
   const firstMemory = await memoryRows.first().locator('p').first().textContent();
   await page.getByRole('button', { name: '下一页', exact: true }).click();
   assert.equal(await memoryRows.count(), 50);

@@ -557,9 +557,16 @@
 }
 .ws-footer-version {
   display: flex;
+  flex: 1;
   min-width: 0;
   gap: var(--space-1);
   align-items: center;
+}
+.ws-footer-version .bot-brand {
+  min-width: calc(var(--space-6) + var(--space-1));
+}
+.ws-footer-version .bot-version-subtitle:not(.is-downloading) {
+  width: 100%;
 }
 .ws-footer-version .bot-version-subtitle.is-downloading {
   width: auto;

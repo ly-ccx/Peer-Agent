@@ -102,6 +102,11 @@ function MemoryScope({
   const [controlsOpen, setControlsOpen] = useState<boolean | undefined>(controlsInitiallyOpen);
   const policy = resource.value?.policy;
   const readFailed = resource.error || (resource.loaded && !resource.value);
+  const lastPolicy = useRef<EffectiveMemoryPolicy | null>(null);
+  useLayoutEffect(() => { if (policy) lastPolicy.current = policy; }, [policy]);
+  // Keep the focused control mounted across a failed refresh. Its last value
+  // is display-only until Core confirms policy again.
+  const controlsPolicy = policy ?? lastPolicy.current;
   const managed = resource.value?.managed === true;
   const canUse = !readFailed && policy?.useMemory === true && (!policy.rootStatus.readOnly || managed);
   const items = canUse ? resource.value?.items ?? [] : [];
@@ -139,7 +144,7 @@ function MemoryScope({
   const visible = page.items;
 
   function updateSwitch(patch: ProjectMemorySetSwitchesRequest['patch']) {
-    if (!policy) return;
+    if (!policy || readFailed) return;
     void actions.run('switches', async () => {
       setReceipt(null);
       const result = await clientApi.projectMemorySetSwitches({
@@ -360,14 +365,14 @@ function MemoryScope({
         }}>
         <summary id="bot-memory-policy-title"><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.drawer.memory.controls')}</summary>
         <section className="bot-memory-policy" aria-labelledby="bot-memory-policy-title">
-          {policy && !readFailed ? <>
+          {controlsPolicy ? <>
             <div className="bot-memory-settings-card" aria-busy={policyBusy}>
               {POLICY_CONTROLS.map(control => {
                 const botSwitch = global && control.key === 'projectEnabled';
                 const label = i18n.t(botSwitch ? 'globalBot.memory.botSwitch' : `projectAgent.drawer.memory.${control.label}`);
 
-                const flag = policy[control.raw];
-                const state = effectiveLabel(policy, control);
+                const flag = controlsPolicy[control.raw];
+                const state = effectiveLabel(controlsPolicy, control);
                 const descriptionId = `memory-policy-${control.key}`;
                 return <div className="bot-memory-setting-row" key={control.key}>
                   <div>
@@ -377,7 +382,7 @@ function MemoryScope({
                         ? 'globalBot.memory.botDisabled' : `projectAgent.drawer.memory.${state}`)}
                     </p>
                   </div>
-                  {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy}
+                  {flag == null ? null : <Switch checked={flag} aria-disabled={policyBusy || readFailed}
                     aria-label={label} aria-describedby={descriptionId}
                     onCheckedChange={checked => updateSwitch({ [control.key]: checked })} />}
                 </div>;
@@ -385,12 +390,12 @@ function MemoryScope({
             </div>
             <div className="bot-memory-policy-status" role="status">
               {policyBusy ? <p>{i18n.t('projectAgent.drawer.memory.applying')}</p>
-                : policy.policyEpoch > 0 ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
+                : policy?.policyEpoch ? <p>{i18n.t('projectAgent.drawer.memory.appliedVersion', { version: policy.policyEpoch })}</p> : null}
               {receipt?.ok === false ? <p>{i18n.t(partial
                 ? 'projectAgent.drawer.memory.partial'
                 : conflict ? 'projectAgent.drawer.memory.conflict' : 'projectAgent.drawer.memory.commitFailed')}</p> : null}
               {statusKeys.map(key => <p key={key}>{i18n.t(`projectAgent.drawer.memory.${key}`)}</p>)}
-              {!canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
+              {policy && !canUse && statusKeys.length === 0 ? <p>{i18n.t('projectAgent.drawer.memory.disabledNotice')}</p> : null}
             </div>
           </> : null}
           {actions.get('switches').error && !receipt?.effective

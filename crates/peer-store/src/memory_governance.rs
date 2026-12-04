@@ -94,6 +94,7 @@ pub struct MemoryGovernance {
     directory: std::sync::Arc<crate::platform::MemoryDirectory>,
     identity: crate::platform::MemoryFileKey,
     purge_key: [u8; 32],
+    retrieval_connection: Option<std::sync::Mutex<Connection>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,21 @@ impl From<Code> for OperationError {
 type DbResult<T> = std::result::Result<T, OperationError>;
 
 impl MemoryGovernance {
+    #[cfg(windows)]
+    pub(crate) fn topic_manifest_mac(
+        &self,
+        scope: &MemoryScopeKey,
+        payload: &[u8],
+    ) -> Hmac<Sha256> {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.purge_key).expect("HMAC accepts a 32-byte key");
+        mac.update(b"peer-memory-topic-manifest-v1\0");
+        mac.update(scope.as_str().as_bytes());
+        mac.update(b"\0");
+        mac.update(payload);
+        mac
+    }
+
     /// Read the existing workspace fence without provisioning a database or purge key.
     pub fn existing_revocation_epoch(
         data_root: &Path,
@@ -233,38 +249,81 @@ impl MemoryGovernance {
 
     /// Open or initialize the device database under the explicitly selected data root.
     pub fn open(data_root: &Path, purge_key: [u8; 32]) -> Result<Self> {
+        Self::open_mode(data_root, purge_key, false)
+    }
+
+    /// Use the existing store for one retrieval request. Retain the connection
+    /// through ranking, admission and display. Each operation still reads the
+    /// current database or commits its own transaction.
+    pub fn open_for_retrieval(data_root: &Path, purge_key: [u8; 32]) -> Result<Self> {
+        Self::open_mode(data_root, purge_key, true)
+    }
+
+    fn open_mode(data_root: &Path, purge_key: [u8; 32], retrieval: bool) -> Result<Self> {
         if purge_key == [0; 32] {
             return Err(Code::MemoryGovernanceUnavailable);
         }
-        let directory =
-            crate::platform::MemoryDirectory::root(data_root)?.child("project-runtime", true)?;
+        let directory = crate::platform::MemoryDirectory::root(data_root)?
+            .child("project-runtime", !retrieval)?;
         let path = directory.path().join(DB_NAME);
-        let _initialization = crate::platform::DirectoryGuard::lock_nonblocking(directory.path())
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?;
-        let initialized = directory
-            .create_empty_if_absent(DB_NAME)
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?;
-        let identity = directory
-            .file_key(DB_NAME)
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?
-            .ok_or(Code::MemoryGovernanceUnavailable)?;
-        let store = Self {
+        let _initialization = if retrieval {
+            None
+        } else {
+            Some(
+                crate::platform::DirectoryGuard::lock_nonblocking(directory.path())
+                    .map_err(|_| Code::MemoryGovernanceUnavailable)?,
+            )
+        };
+        let initialized = !retrieval
+            && directory
+                .create_empty_if_absent(DB_NAME)
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?;
+        let existing_identity = || {
+            directory
+                .file_key(DB_NAME)
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?
+                .ok_or(Code::MemoryGovernanceUnavailable)
+        };
+        #[cfg(unix)]
+        let identity = existing_identity()?;
+        #[cfg(windows)]
+        let identity = if retrieval {
+            // Hold the existing identity without FILE_SHARE_DELETE, like the
+            // directory chain. The DB and parent names stay bound for this request.
+            directory
+                .pin_file_key(DB_NAME)
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?
+        } else {
+            existing_identity()?
+        };
+        let mut store = Self {
             path,
             directory,
             identity,
             purge_key,
+            retrieval_connection: None,
         };
-        store.retry(&|| false, || {
-            let mut conn = store.connect()?;
+        let connection = store.retry(&|| false, || {
+            let mut conn = store.connect(cfg!(windows) && retrieval)?;
             let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
             if check != "ok" {
                 return Err(Code::MemoryGovernanceUnavailable.into());
             }
-            let wal: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+            let journal = if retrieval {
+                "PRAGMA journal_mode"
+            } else {
+                "PRAGMA journal_mode=WAL"
+            };
+            let wal: String = conn.query_row(journal, [], |row| row.get(0))?;
             if !wal.eq_ignore_ascii_case("wal") {
                 return Err(Code::MemoryGovernanceUnavailable.into());
             }
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let behavior = if retrieval {
+                TransactionBehavior::Deferred
+            } else {
+                TransactionBehavior::Immediate
+            };
+            let tx = conn.transaction_with_behavior(behavior)?;
             let version =
                 tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
             if version == 0 && initialized {
@@ -290,13 +349,16 @@ impl MemoryGovernance {
                 return Err(Code::MemoryGovernanceUnavailable.into());
             }
             tx.commit()?;
-            Ok(())
+            Ok(conn)
         })?;
         if initialized {
             store
                 .directory
                 .sync()
                 .map_err(|_| Code::MemoryGovernanceUnavailable)?;
+        }
+        if retrieval {
+            store.retrieval_connection = Some(std::sync::Mutex::new(connection));
         }
         Ok(store)
     }
@@ -317,7 +379,7 @@ impl MemoryGovernance {
         &self.path
     }
 
-    fn connect(&self) -> DbResult<Connection> {
+    fn check_binding(&self) -> DbResult<()> {
         self.directory
             .check_current()
             .map_err(|_| Code::MemoryGovernanceUnavailable)?;
@@ -330,6 +392,22 @@ impl MemoryGovernance {
         {
             return Err(Code::MemoryGovernanceUnavailable.into());
         }
+        Ok(())
+    }
+
+    fn connect(&self, pinned: bool) -> DbResult<Connection> {
+        let check = || -> DbResult<()> {
+            if pinned {
+                // The retained Windows handle excludes replacement. Still
+                // confirm the directory name before and after opening SQLite.
+                self.directory
+                    .check_current()
+                    .map_err(|_| Code::MemoryGovernanceUnavailable.into())
+            } else {
+                self.check_binding()
+            }
+        };
+        check()?;
         // Reject symlinks, junctions and non-files in the database's sidecar slots.
         for name in [
             "memory-governance.sqlite-wal",
@@ -347,19 +425,21 @@ impl MemoryGovernance {
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
-        self.directory
-            .check_current()
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?;
-        if self
-            .directory
-            .file_key(DB_NAME)
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?
-            .as_ref()
-            != Some(&self.identity)
-        {
-            return Err(Code::MemoryGovernanceUnavailable.into());
-        }
+        check()?;
         Ok(conn)
+    }
+
+    fn with_connection<T>(&self, work: impl FnOnce(&mut Connection) -> DbResult<T>) -> DbResult<T> {
+        if let Some(connection) = &self.retrieval_connection {
+            let mut conn = connection
+                .lock()
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?;
+            #[cfg(unix)]
+            self.check_binding()?;
+            work(&mut conn)
+        } else {
+            work(&mut self.connect(false)?)
+        }
     }
 
     fn retry<T>(
@@ -389,19 +469,20 @@ impl MemoryGovernance {
         mut work: impl FnMut(&Transaction<'_>) -> DbResult<T>,
     ) -> Result<T> {
         self.retry(cancelled, || {
-            let mut conn = self.connect()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let value = work(&tx)?;
-            if cancelled() {
-                return Err(Code::Cancelled.into());
-            }
-            tx.commit()?;
-            Ok(value)
+            self.with_connection(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let value = work(&tx)?;
+                if cancelled() {
+                    return Err(Code::Cancelled.into());
+                }
+                tx.commit()?;
+                Ok(value)
+            })
         })
     }
 
     fn read<T>(&self, mut work: impl FnMut(&Connection) -> DbResult<T>) -> Result<T> {
-        self.retry(&|| false, || work(&self.connect()?))
+        self.retry(&|| false, || self.with_connection(|conn| work(conn)))
     }
 
     pub fn revocation_epoch(&self, scope: &MemoryScopeKey) -> Result<u64> {
@@ -421,7 +502,7 @@ impl MemoryGovernance {
         identities: &[(MemoryScopeKey, String)],
     ) -> Result<CompatibilityPublication> {
         let connection = self.retry(&|| false, || {
-            let connection = self.connect()?;
+            let connection = self.connect(false)?;
             connection.execute_batch("BEGIN IMMEDIATE")?;
             for (scope, id) in identities {
                 self.admit_compatibility_identity(&connection, scope, id)?;
@@ -519,10 +600,15 @@ impl MemoryGovernance {
         self.read(|conn| admit_ref(conn, reference, &token))
     }
 
-    // Hold the WAL open across independent admission transactions within one
-    // lookup. Each check still opens and validates its own current connection.
-    pub(crate) fn hold_retrieval_connection(&self) -> Result<impl Drop> {
-        self.retry(&|| false, || self.connect())
+    // The request-scoped reader already holds the WAL open through admission.
+    pub(crate) fn hold_retrieval_connection(&self) -> Result<Option<Connection>> {
+        self.retry(&|| false, || {
+            if self.retrieval_connection.is_some() {
+                Ok(None)
+            } else {
+                self.connect(false).map(Some)
+            }
+        })
     }
 
     /// IDs whose trust depends on historical evidence must run full inspection
@@ -1129,6 +1215,13 @@ impl MemoryGovernance {
     pub fn owns_root(&self, data_root: &Path) -> Result<bool> {
         let path = std::fs::canonicalize(data_root).map_err(|_| Code::InvalidScope)?;
         Ok(self.directory.path().parent() == Some(&path))
+    }
+
+    pub(crate) fn bound_data_root(
+        &self,
+        data_root: &Path,
+    ) -> Result<std::sync::Arc<crate::platform::MemoryDirectory>> {
+        self.directory.bound_parent(data_root)
     }
 
     pub(crate) fn record_stage(&self, entry: &JournalEntry) -> Result<()> {

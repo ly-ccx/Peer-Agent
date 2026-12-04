@@ -303,12 +303,12 @@
 .bot-upgrade.is-install:hover {
   width: auto;
   height: 30px;
-  padding: 0 11px;
+  padding: 0 var(--space-2);
   border: 1px solid var(--chrome-keycap-border);
   border-radius: var(--ui-radius-pill);
   background: var(--chrome-keycap-bg);
   color: var(--chrome-keycap-fg);
-  font-size: 12px;
+  font-size: var(--ui-font-dense-label);
   font-weight: 600;
   white-space: nowrap;
   transform: none;
@@ -709,12 +709,11 @@
 .bot-column-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-1);
   flex: none;
   margin-top: 10px;
   margin-inline: calc(-1 * var(--bot-column-gutter));
-  padding: var(--space-2) calc(var(--bot-column-gutter) + var(--space-1)) 0;
+  padding: var(--space-2) var(--bot-column-gutter) 0;
 }
 
 .bot-dock-actions {
@@ -831,6 +830,11 @@
   border: 0;
   border-radius: var(--ui-radius-control);
   cursor: pointer;
+}
+
+.bot-column-footer .bot-app-menu-button {
+  gap: var(--space-1);
+  padding-inline: var(--space-1);
 }
 
 .bot-app-menu-button:hover,
