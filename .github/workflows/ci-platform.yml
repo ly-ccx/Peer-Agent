@@ -195,6 +195,9 @@ jobs:
             ${{ runner.temp }}/property-*.log
           if-no-files-found: ignore
       - name: Native CLI scoped validation
+        env:
+          CARGO_BUILD_JOBS: '4'
+          RUST_TEST_THREADS: '1'
         run: node scripts/native-cli/verify.mjs "$RUNNER_TEMP/native-cli"
       - name: Run ADR 140 G08 against the RC.46 release
         env:

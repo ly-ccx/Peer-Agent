@@ -7,6 +7,7 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 struct TestDaemon(Child);
@@ -218,20 +219,30 @@ fn native_matter_commands_resolve_by_number_and_deduplicate_comments() {
     );
     assert!(ok, "{retry}");
     assert_eq!(retry["inputId"], input);
-    let history = rpc(
-        &home,
-        "project.bot.readConversation",
-        json!({"workspaceId": entry.workspace_id, "matterId": id}),
-    );
-    assert_eq!(
-        history["messages"]
+    // Submit accepts the input before the project host commits its history row.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let history = rpc(
+            &home,
+            "project.bot.readConversation",
+            json!({"workspaceId": entry.workspace_id, "matterId": id}),
+        );
+        let count = history["messages"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["kind"] == "user_input" && m["content"] == "Review rollout")
-            .count(),
-        1
-    );
+            .count();
+        assert!(count <= 1, "the retry duplicated the input: {history}");
+        if count == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the input was not committed: {history}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let (ok, error) = command(&home, &project, &["open", "#1"]);
     assert!(!ok);
     assert_eq!(error["code"], "TTY_REQUIRED");

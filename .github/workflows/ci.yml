@@ -143,6 +143,8 @@ jobs:
     if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: '4'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -171,8 +173,6 @@ jobs:
 
       - name: Measure Windows Published memory and verify archive replacement
         shell: pwsh
-        env:
-          CARGO_BUILD_JOBS: '4'
         run: |
           cargo test --locked -p peer-store --lib memory_migration_io::tests -- --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -218,7 +218,9 @@ jobs:
         run: cargo build --locked -p peer-credential-helper --features test-fixtures --example vault-fixture
 
       - name: Run Windows Rust unit tests
-        run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib
+        # The full evaluation harness has already run serially above. In particular,
+        # shared runner load from the other tests distorts the Published latency gate.
+        run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib -- --skip memory::eval_harness
 
       - name: Run Windows cross-platform integration tests
         run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared --test classic_domains
