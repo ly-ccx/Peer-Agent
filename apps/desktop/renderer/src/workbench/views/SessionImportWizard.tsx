@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 /**
  * 站点会话导入向导（Cookie only）。
  * 不导入密码；不展示 Cookie value。
@@ -309,7 +310,7 @@ export function SessionImportWizard({
         includeSubdomains: true,
       });
       if (!res?.ok) {
-        setError(`${t.doneFail}${res?.error ? `: ${res.error}` : ''}`);
+        setError(res?.error || t.doneFail);
         setStep('confirm');
         onImported?.({ ok: false });
         return;
@@ -352,7 +353,13 @@ export function SessionImportWizard({
           </button>
         </header>
 
-        {error ? <div className="session-import-error">{error}</div> : null}
+        {error ? <div className="session-import-error" role="alert">
+          {/permission|denied|access|keychain|授权/i.test(error) ? (isZh ? '请检查磁盘访问权限与钥匙串授权后重试。' : 'Check disk access and keychain permissions, then retry.')
+            : /lock|busy/i.test(error) ? (isZh ? '来源浏览器正在使用数据，请退出浏览器后重试。' : 'Close the source browser and retry.')
+            : (isZh ? '暂时无法读取来源，请重试或选择其他来源。' : 'The source could not be read. Retry or choose another source.')}
+          <details><summary><PeerIcon name="chevronRight" size={14} />{isZh ? '诊断详情' : 'Diagnostics'}</summary><p>{error}</p></details>
+          {step === 'confirm' && <button onClick={() => { setError(null); setStep('sources'); }}>{isZh ? '换个来源' : 'Change source'}</button>}
+        </div> : null}
 
         {step === 'sources' || (step === 'sites' && !profileId) ? (
           <section className="session-import-body">
@@ -557,7 +564,7 @@ export function SessionImportWizard({
                 disabled={loading}
                 onClick={() => void runImport()}
               >
-                {loading ? t.importing : t.import}
+                {loading ? t.importing : error ? (isZh ? '重试导入' : 'Retry import') : t.import}
               </button>
             </footer>
           </section>

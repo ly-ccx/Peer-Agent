@@ -1,3 +1,5 @@
+import { OverflowMenu } from '../../app/components/OverflowMenu';
+import { Overlay } from '../../app/components/Overlay';
 import { editMentions, groupApprovalOwner } from './groupMessageState';
 import { PeerIcon } from '../../ui/icons';
 import { resolveCatTheme } from '../botCatParts';
@@ -78,9 +80,9 @@ function MatterLink({
         {zh ? '任务书' : 'Matter'} {state.data && '#' + state.data.number + ' · ' + state.data.title}
         {origin && <small>{zh ? '来源' : 'From'} · {origin}</small>}
       </span>
-      <button disabled={!state.data} onClick={() => onOpen(target)}>
+      {state.error ? <button onClick={state.refresh}>{zh ? '暂不可读 · 重试' : 'Unavailable · Retry'}</button> : state.data ? <button onClick={() => onOpen(target)}>
         {zh ? '分栏打开' : 'Open in split'}
-      </button>
+      </button> : <small>{zh ? '读取中…' : 'Loading…'}</small>}
     </div>
   );
 }
@@ -161,7 +163,10 @@ export function GroupThread({
   const [skill, setSkill] = useState<{ messageId: string; prompt: string; name: string }>();
   const input = useRef<HTMLTextAreaElement>(null);
   const attempt = useRef<{ signature: string; id: string } | undefined>(undefined);
-  const match = !dismiss && /(?:^|\s)@([^\s@]*)$/u.exec(text);
+  const [caret, setCaret] = useState(0);
+  const [showMembers, setShowMembers] = useState(false);
+  const [receipt, setReceipt] = useState('');
+  const match = !dismiss && /(?:^|\s)@([^\s@]*)$/u.exec(text.slice(0, caret));
   const candidates = match
     ? group.effectiveMembers.filter((m) => m.name.toLowerCase().includes(match[1].toLowerCase()))
     : [];
@@ -175,15 +180,23 @@ export function GroupThread({
   const mention = (index: number) => {
     const m = candidates[index];
     if (!m || !match) return;
-    const start = text.lastIndexOf('@'),
+    const start = caret - match[1].length - 1,
       token = '@' + m.name;
     draftRevision.current++;
-    setText(text.slice(0, start) + token + ' ');
-    setMentions((current) => [
-      ...current.filter((item) => item.end <= start),
+    const replacement = token + ' ';
+    const next = text.slice(0, start) + replacement + text.slice(caret);
+    const offset = start + replacement.length;
+    setText(next);
+    setCaret(offset);
+    setMentions(current => [
+      ...current.filter(item => item.end <= start),
       { botId: m.botId, start, end: start + token.length },
+      ...current.filter(item => item.start >= caret).map(item => ({
+        ...item, start: item.start + offset - caret, end: item.end + offset - caret,
+      })),
     ]);
     input.current?.focus();
+    requestAnimationFrame(() => input.current?.setSelectionRange(offset, offset));
   };
   const act = async (fn: () => Promise<void>) => {
     if (acting.current) return;
@@ -265,8 +278,17 @@ export function GroupThread({
   return (
     <div className="ws-thread">
       <header className="ws-group-top">
+        <WorkspaceAvatar members={bots} group={group} />
+        <div className="ws-group-heading">
+          <b>{group.meta.title}</b>
+          <button type="button" aria-expanded={showMembers} onClick={() => setShowMembers(!showMembers)}>
+            {group.effectiveMembers.length} {zh ? '位成员' : 'members'} <PeerIcon name="chevronDown" size={12} />
+          </button>
+          {group.effectiveMembers.filter(m => m.botId === speaker || directory.states?.get('bot:' + m.botId)?.state === 'needs_you')
+            .slice(0, 1).map(m => <small key={m.botId}>{m.name} · {memberStatus(m.botId)}</small>)}
+        </div>
         <button
-          disabled={busy}
+          aria-disabled={busy}
           onClick={() =>
             void act(async () => {
               const current = await clientApi.projectAgentWorkspaceRequest('group.chat.get', { groupChatId: id });
@@ -275,18 +297,17 @@ export function GroupThread({
             })
           }
         >
-          <WorkspaceAvatar members={bots} group={group} />
-          <b>{group.meta.title}</b> · {group.effectiveMembers.length} <PeerIcon name="chevronDown" size={12} />
+{zh ? '编辑群聊' : 'Edit group'}
         </button>
       </header>
-      <div className="ws-member-strip">
+      {showMembers && <div className="ws-member-strip">
         {group.effectiveMembers.map((m) => (
           <span key={m.botId}>
             <i className="ws-point" data-state={directory.states?.get('bot:' + m.botId)?.state} />
             {m.name} · {memberStatus(m.botId)}
           </span>
         ))}
-      </div>
+      </div>}
       <div
         className="ws-events"
         ref={stream}
@@ -313,6 +334,9 @@ export function GroupThread({
             {zh ? '较早消息' : 'Earlier messages'}
           </button>
         )}
+        {!state.error && !rows.length && <p role="status">{state.data
+          ? (zh ? '群聊已就绪，发条消息开始协作。' : 'Your group is ready. Send a message to begin.')
+          : (zh ? '正在读取群聊…' : 'Loading conversation…')}</p>}
         {rows.map((row) => {
           const p = row.payload;
           const author = botName(row.authorBotId);
@@ -377,18 +401,18 @@ export function GroupThread({
                   ? <MarkdownMessage content={p.text} /> : body(p.text, p.mentions)}
               </div>
               {row.messageId && (
-                <button
-                  className="ws-save"
-                  onClick={() => setSkill({ messageId: row.messageId!, prompt: String(p.text), name: '' })}
-                >
-                  {zh ? '存为 Skill' : 'Save as Skill'}
-                </button>
+                <OverflowMenu zh={zh} label={zh ? '消息操作' : 'Message actions'} items={[{
+                  key: 'skill', label: zh ? '存为技能' : 'Save as skill',
+                  onSelect: () => { setReceipt(''); setSkill({ messageId: row.messageId!, prompt: String(p.text), name: '' }); },
+                }]} />
               )}
             </div>
           );
         })}
       </div>
+      {receipt && <p role="status">{receipt}</p>}
       {skill && (
+        <Overlay panelClassName="ws-dialog" ariaLabel={zh ? '存为技能' : 'Save as skill'} onClose={() => setSkill(undefined)} onRequestClose={() => !busy}>
         <form
           className="ws-actions"
           onSubmit={(e) => {
@@ -403,10 +427,14 @@ export function GroupThread({
                 source: { groupChatId: id, messageId: skill.messageId },
               });
               if (!result.ok) throw new Error(result.code);
+              setReceipt(zh ? `已保存到协调者 ${botName(group.meta.coordinatorBotId)}` : `Saved to ${botName(group.meta.coordinatorBotId)}`);
               setSkill(undefined);
             });
           }}
         >
+          <h2>{zh ? '存为技能' : 'Save as skill'}</h2>
+          <p>{zh ? '保存到协调者' : 'Save to coordinator'} {botName(group.meta.coordinatorBotId)}</p>
+          {error && <p role="alert">{error}</p>}
           <input
             aria-label="Skill name"
             placeholder={zh ? '技能名称' : 'Skill name'}
@@ -418,9 +446,10 @@ export function GroupThread({
           <button type="button" onClick={() => setSkill(undefined)}>
             <PeerIcon name="close" size={14} />
           </button>
-        </form>
+        </form></Overlay>
       )}
-      {(error || state.error) && <p role="alert">{error || state.error}</p>}
+      {!skill && error && <p role="alert">{error}</p>}
+      {state.error && <p role="alert">{zh ? '群消息暂不可读' : 'Messages unavailable'} <button onClick={state.refresh}>{zh ? '重试' : 'Retry'}</button></p>}
       <form
         className="ws-composer"
         onSubmit={(e) => {
@@ -438,7 +467,8 @@ export function GroupThread({
                 key={m.botId}
                 onClick={() => mention(i)}
               >
-                @{m.name}
+                <WorkspaceAvatar members={bots.filter(bot => bot.workspaceId === m.botId)} />
+                @{m.name} <small>{m.botId === group.meta.coordinatorBotId ? (zh ? '协调者' : 'Coordinator') : (zh ? '成员' : 'Member')}</small>
               </button>
             ))}
           </div>
@@ -448,7 +478,8 @@ export function GroupThread({
           ref={input}
           rows={2}
           value={text}
-          onChange={(e) => change(e.target.value)}
+          onSelect={e => setCaret(e.currentTarget.selectionStart)}
+          onChange={e => { setCaret(e.target.selectionStart); change(e.target.value); }}
           placeholder={
             zh
               ? '输入 @ 提及群内 Bot，或 /new 开启新对话…'

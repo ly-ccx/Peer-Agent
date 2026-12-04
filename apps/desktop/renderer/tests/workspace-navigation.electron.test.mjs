@@ -61,7 +61,7 @@ test('work directories and permissions settings are available through the RC.51 
     assert.equal(metrics[name].documentOverflow, 0);
     assert.ok(metrics[name].target.scrollWidth <= metrics[name].target.clientWidth);
     if (metrics[name].browser) {
-      assert.equal(metrics[name].headingVisible, true);
+      assert.equal(metrics[name].headingVisible, true, JSON.stringify(metrics[name]));
       assert.ok(metrics[name].approvalFilterHeight <= 26, 'the approval history filter stays on one line');
       const browser = metrics[name].browser;
       assert.deepEqual(browser.padding, ['13px', '13px']);
@@ -127,8 +127,8 @@ test('work directories and permissions settings are available through the RC.51 
   await composer.fill('');
 
   await automationEntry.click();
-  const currentRoutine = page.getByRole('rowheader', { name: '当前项目自动化' });
-  const otherRoutine = page.getByRole('rowheader', { name: '其他项目自动化' });
+  const currentRoutine = page.locator('.ws-routine-name').filter({hasText:'当前项目自动化'});
+  const otherRoutine = page.locator('.ws-routine-name').filter({hasText:'其他项目自动化'});
   assert.equal(await scope('当前项目').getAttribute('aria-pressed'), 'true');
   await currentRoutine.waitFor();
   assert.equal(await otherRoutine.count(), 0);
@@ -156,7 +156,7 @@ test('work directories and permissions settings are available through the RC.51 
   await page.locator('.bot-app-menu-button').click();
   await page.getByRole('menuitem', { name: '设置', exact: true }).click();
   await button('规则与授权').click();
-  const editor = rules.getByRole('textbox', { name: 'GLOBAL_RULES.md' });
+  const editor = rules.getByRole('textbox', { name: '全局规则' });
   await editor.fill('交还工作时说明已核对的结果和待确认事项。');
   const saveRules = rules.getByRole('button', { name: '保存规则', exact: true });
   await saveRules.click();

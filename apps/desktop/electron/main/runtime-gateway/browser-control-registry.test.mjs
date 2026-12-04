@@ -138,7 +138,8 @@ test('waits for the requested conversation active target to register', async () 
   assert.equal(entry?.webContentsId, 21);
 });
 
-test('returns null when the requested conversation target does not register before timeout', async () => {
+test('returns null when the requested conversation target does not register before timeout', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
   registerBrowserWebContents({
     webContentsId: 11,
     conversationId: 'conversation-a',
@@ -146,10 +147,9 @@ test('returns null when the requested conversation target does not register befo
     active: true,
   });
 
-  assert.equal(
-    await waitForActiveBrowserEntry('conversation-b', { timeoutMs: 5 }),
-    null,
-  );
+  const pending = waitForActiveBrowserEntry('conversation-b', { timeoutMs: 5 });
+  t.mock.timers.tick(5);
+  assert.equal(await pending, null);
 });
 
 test('returns an already registered target without waiting', async () => {

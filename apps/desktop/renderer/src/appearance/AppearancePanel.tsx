@@ -1,3 +1,4 @@
+import { ChoiceStrip } from '../ui/forms/ChoiceStrip';
 import { useMemo } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { SettingsGroup } from '../ui/settings/SettingsGroup';
@@ -89,31 +90,17 @@ export function AppearancePanel({
         <div className="appearance-settings-list appearance-settings-card">
           {document.documentElement.dataset.os === 'darwin' ? <div className="appearance-settings-row">
             <div className="appearance-settings-row-meta"><span className="appearance-settings-row-title">{i18n.t('appearance.windowMaterial')}</span></div>
-            <div className="appearance-segmented appearance-segmented--two appearance-segmented--inline" role="group" aria-label={i18n.t('appearance.windowMaterial')}>
-              {(['glass', 'solid'] as const).map(material => <button key={material} type="button" aria-pressed={settings.windowMaterial === material}
-                className={settings.windowMaterial === material ? 'active' : undefined} onClick={() => setWindowMaterial(material)}>{i18n.t(`appearance.windowMaterial.${material}`)}</button>)}
-            </div>
+            <ChoiceStrip kind="radio" className="appearance-segmented appearance-segmented--inline" label={i18n.t('appearance.windowMaterial')}
+              value={settings.windowMaterial} onChange={setWindowMaterial}
+              options={(['glass', 'solid'] as const).map(value => ({value, label: i18n.t(`appearance.windowMaterial.${value}`)}))} />
           </div> : null}
           <div className="appearance-settings-row">
             <div className="appearance-settings-row-meta">
               <span className="appearance-settings-row-title">{i18n.t('appearance.fontScale')}</span>
             </div>
-            <div
-              className="appearance-segmented appearance-segmented--inline"
-              role="group"
-              aria-label={i18n.t('appearance.fontScale')}
-            >
-              {(['small', 'medium', 'large'] as const).map((scale) => (
-                <button
-                  key={scale}
-                  type="button"
-                  className={settings.fontScale === scale ? 'active' : undefined}
-                  onClick={() => setFontScale(scale)}
-                >
-                  {i18n.t(`appearance.fontScale.${scale}`)}
-                </button>
-              ))}
-            </div>
+            <ChoiceStrip kind="radio" className="appearance-segmented appearance-segmented--inline" label={i18n.t('appearance.fontScale')}
+              value={settings.fontScale} onChange={setFontScale}
+              options={(['small', 'medium', 'large'] as const).map(value => ({value, label: i18n.t(`appearance.fontScale.${value}`)}))} />
           </div>
 
           <div className="appearance-settings-row">
@@ -134,22 +121,9 @@ export function AppearancePanel({
             <div className="appearance-settings-row-meta">
               <span className="appearance-settings-row-title">{i18n.t('appearance.diffMarker')}</span>
             </div>
-            <div
-              className="appearance-segmented appearance-segmented--two appearance-segmented--inline"
-              role="group"
-              aria-label={i18n.t('appearance.diffMarker')}
-            >
-              {(['color', 'sign'] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  className={settings.diffMarkerMode === mode ? 'active' : undefined}
-                  onClick={() => setDiffMarkerMode(mode)}
-                >
-                  {i18n.t(`appearance.diffMarker.${mode}`)}
-                </button>
-              ))}
-            </div>
+            <ChoiceStrip kind="radio" className="appearance-segmented appearance-segmented--inline" label={i18n.t('appearance.diffMarker')}
+              value={settings.diffMarkerMode} onChange={setDiffMarkerMode}
+              options={(['color', 'sign'] as const).map(value => ({value, label: i18n.t(`appearance.diffMarker.${value}`)}))} />
           </div>
         </div>
       </SettingsGroup>

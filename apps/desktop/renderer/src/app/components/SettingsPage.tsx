@@ -137,10 +137,24 @@ function SettingsPageContent({
       lowPriority: true,
     },
   ];
-  // 搜索仅过滤左侧分区导航项（按 label 子串匹配），不做跨面板深搜。
+  const keywords: Record<SettingsSection, string> = {
+    general:'界面语言 回复语言 机器人 主动性 勿扰时段 每日摘要 交互结果 输入预测 建议 language reply quiet hours digest prediction',
+    appearance:'主题 外观 模式 亮色 深色 跟随系统 玻璃 透明 字号 代码字体 差异标记 theme dark light font size glass diff',
+    instructions:'系统指令 自定义指令 个人偏好 personalization instructions',
+    shortcuts:'应用内快捷键 新建任务 恢复默认 键盘 shortcut new task keyboard',
+    providers:'模型渠道 连接 服务商 API Key 登录 自定义兼容接口 上下文 推理 定价 成本 多模态 备用视觉 provider model connection vision reasoning',
+    model:'模型 model', routing:'默认模型 路由 角色 档位 回退 推理强度 模型参数 default routing fallback role tier',
+    usage:'模型用量 调用次数 总用量 缓存读写 估算费用 每日趋势 热力图 usage cost cache tokens',
+    git:'分支前缀 提交 合并 工作树 git branch prefix worktree',
+    developer:'高级 产品界面 经典界面 机器人界面 宿主 运行诊断 classic bot shell host diagnostic',
+    remote:'网关 远程访问 配对 设备 授权 连接状态 gateway device pairing remote access',
+    rules:'权限 全局规则 审批 已撤销 共享模板 浏览器 记忆 global rules permissions approvals browser templates',
+    updates:'更新与关于 当前版本 渠道 检查更新 反馈 发布说明 预览版 updates release notes version channel',
+    archived:'已归档会话 恢复 对话 归档 archived conversations restore',
+  };
   const normalizedQuery = query.trim().toLowerCase();
   const visibleGroups = groups
-    .map((group) => ({ ...group, items: group.items.filter((item) => !normalizedQuery || item.label.toLowerCase().includes(normalizedQuery)) }))
+    .map((group) => ({ ...group, items: group.items.filter((item) => !normalizedQuery || [group.label, item.label, keywords[item.key]].join(' ').toLowerCase().includes(normalizedQuery)) }))
     .filter((group) => group.items.length > 0);
 
   return (

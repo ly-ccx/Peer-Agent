@@ -28,6 +28,7 @@ function preloadSidebarLogos(): void {
 
 export interface BrandStartupLoaderProps {
   /** True once main shell session is ready to reveal through the cat silhouette. */
+  readonly locale?: string;
   readonly ready?: boolean;
   /** Called once the zoom-through reveal finishes or is interrupted. */
   readonly onRevealComplete?: () => void;
@@ -42,7 +43,7 @@ export interface BrandStartupLoaderProps {
  *   outward as a crisp vector cutout portal, revealing the live app through it.
  */
 export function BrandStartupLoader({
-  ready = false,
+  ready = false, locale = document.documentElement.lang,
   onRevealComplete,
 }: BrandStartupLoaderProps = {}) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -221,7 +222,7 @@ export function BrandStartupLoader({
       ref={stageRef}
       className="brand-startup-loader"
       role="status"
-      aria-label="Peer Agent is starting"
+      aria-label={locale.startsWith('zh') ? 'Peer Agent 正在启动' : 'Peer Agent is starting'}
     >
       <div
         ref={brandRef}
@@ -244,6 +245,7 @@ export function BrandStartupLoader({
         </svg>
       </div>
 
+      <small className="brand-startup-caption">{locale.startsWith('zh') ? '正在启动…' : 'Starting…'}</small>
       <svg
         ref={portalSvgRef}
         className="brand-startup-loader__portal"

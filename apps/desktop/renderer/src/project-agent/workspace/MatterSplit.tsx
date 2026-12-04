@@ -74,25 +74,25 @@ export function MatterSplit({
         ) : (
           <b>
             <PeerIcon name="fileText" className="inline-icon" size={14} />
-            {matter ? '#' + matter.number + ' ' + matter.title : zh ? '任务手册' : 'Matter'}
+            {matter ? '#' + matter.number + ' ' + matter.title : zh ? '任务书' : 'Matter'}
           </b>
         )}
         <button onClick={onFull}>
-          {full ? (zh ? '← 缩回右侧抽屉' : '← Return to split') : zh ? '全宽 ⤢' : 'Expand ⤢'}
+          {full ? (zh ? '分栏视图' : 'Split view') : zh ? '全宽视图' : 'Full width'}
         </button>
-        <button onClick={onClose} aria-label={zh ? '关闭手册' : 'Close dossier'}>
+        <button onClick={onClose} aria-label={zh ? '关闭任务书' : 'Close dossier'}>
           <PeerIcon name="close" size={14} />
         </button>
       </header>
       {source?.originKind === 'group_chat' && source.validity === 'available' && (
         <button className="ws-origin" onClick={() => onOrigin(source.originGroupChatId, source.originMessageId)}>
-          {zh ? '返回群聊消息' : 'Return to group message'} <PeerIcon name="arrowRight" size={14} />
+          {zh ? '查看群聊消息' : 'Return to group message'} <PeerIcon name="arrowRight" size={14} />
         </button>
       )}
       {evidence && (
         <section>
           <button className="matter-text-button" onClick={() => setEvidence(null)}>
-            {zh ? '返回任务手册' : 'Back to dossier'}
+            {zh ? '返回任务书' : 'Back to dossier'}
           </button>
           <EvidenceView evidence={evidence} task={evidence.task} workspaceId={target.workspaceId} i18n={i18n} />
         </section>

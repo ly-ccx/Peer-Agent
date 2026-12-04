@@ -16,8 +16,8 @@ const page = `<!doctype html>
 <p id="status" class="status" role="status">正在检查登录状态…</p>
 <section id="devices" class="devices" aria-label="设备列表"></section>
 <form id="pairing" class="panel" hidden><h2>添加设备</h2>
-<p class="panel-note">从本机 Peer 取得配对信息。当前开发版本需要挑战 ID 和一次性 Key，请勿转发。</p>
-<div class="field"><label for="challenge">挑战 ID</label><input id="challenge" required maxlength="128" autocomplete="off"></div>
+<p class="panel-note">复制本机 Peer 的配对信息，粘贴到下方即可绑定。</p>
+<div class="field"><label for="challenge">配对信息或挑战 ID</label><input id="challenge" required maxlength="128" autocomplete="off"></div>
 <div class="field"><label for="pairing-key">一次性 Key</label><input id="pairing-key" type="password" required maxlength="256" autocomplete="off"></div>
 <div class="actions"><button id="claim" type="submit" class="btn-primary">绑定设备</button></div>
 <p id="pairing-status" class="pairing-status" role="status"></p></form>
@@ -436,6 +436,15 @@ logout.addEventListener('click', async () => {
     setStatus('已退出当前登录。设备绑定与本机服务不受影响。');
   } catch { setStatus('退出未确认，请重试。', 'alert'); }
   finally { logout.disabled = false; refresh.disabled = false; }
+});
+challenge.addEventListener('paste', event => {
+  try {
+    const pasted = JSON.parse(event.clipboardData.getData('text'));
+    if (typeof pasted.challengeId !== 'string' || typeof pasted.pairingKey !== 'string') return;
+    event.preventDefault();
+    challenge.value = pasted.challengeId; pairingKey.value = pasted.pairingKey;
+    claim.focus();
+  } catch { /* Plain challenge IDs use the native paste action. */ }
 });
 pairing.addEventListener('submit', async event => {
   event.preventDefault();

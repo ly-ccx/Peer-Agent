@@ -92,6 +92,7 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [installOnly, setInstallOnly] = useState(false);
   const [installPending, setInstallPending] = useState(false);
 
   const categoryNameByKey = useMemo(() => {
@@ -189,7 +190,7 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
           </button>
         ))}
       </div>
-      <div className="skill-marketplace-sync" role="status"><span>{syncText}</span><span>当前结果 {result.total.toLocaleString()}</span></div>
+      {(syncing || result.sync.skipped > 0) && <div className="skill-marketplace-sync" role="status"><span>{syncText}</span><span>当前结果 {result.total.toLocaleString()}</span></div>}
       {error ? <p className="skill-marketplace-error" role="alert">{error}</p> : null}
       {loading ? <p className="skill-marketplace-empty">正在查询 skillhub 市场…</p> : null}
       {!loading && result.items.length === 0 ? <p className="skill-marketplace-empty">{syncing ? '正在刷新，请稍候…' : '没有匹配的 Skill。'}</p> : null}
@@ -197,7 +198,7 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
         {result.items.map((entry) => (
           <article className="skill-marketplace-card" key={entry.catalogId}>
             {/* 标题+描述合并为一个可点击区域，避免描述区单独 button 产生焦点条 */}
-            <button type="button" className="skill-marketplace-card-body" onClick={() => setSelected(entry)}>
+            <button type="button" className="skill-marketplace-card-body" aria-label={`查看详情 · ${entry.name}`} onClick={() => { setInstallOnly(false); setSelected(entry); }}>
               <span className="skill-marketplace-card-heading">
                 <SkillIcon name={entry.name} iconUrl={entry.iconUrl} />
                 <span>
@@ -206,6 +207,7 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                 </span>
               </span>
               <p>{entry.description || entry.descriptionOriginal || '暂无描述'}</p>
+              <small className="skill-marketplace-detail-link">查看详情</small>
             </button>
             <div className="skill-marketplace-card-footer">
               <span className="skill-marketplace-tags">
@@ -216,7 +218,7 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                 </em>
                 {entry.verified ? <em>已认证</em> : null}
               </span>
-              <button type="button" className="skill-marketplace-install" onClick={() => setSelected(entry)}>安装</button>
+              <button type="button" className="skill-marketplace-install" onClick={() => { setInstallOnly(true); setSelected(entry); }}>安装到…</button>
             </div>
           </article>
         ))}
@@ -246,12 +248,11 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
         <Overlay onClose={() => setSelected(null)} ariaLabel={selected.name} panelClassName="skill-marketplace-detail" onRequestClose={() => !installPending}>
           {({ requestClose }) => (<>
             <header className="skill-detail-header"><SkillIcon name={selected.name} iconUrl={selected.iconUrl} className="skill-avatar skill-detail-avatar" /><div className="skill-detail-heading"><div className="skill-detail-title-row"><h2>{selected.name}</h2><span className="skill-scope-badge">SkillHub</span></div><p>{selected.description || selected.descriptionOriginal}</p></div><button type="button" className="skill-detail-close" aria-label="关闭" onClick={requestClose}><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg></button></header>
-            <div className="skill-detail-meta"><span>{categoryLabel(selected.category)}</span><span>v{selected.version}</span><code>{selected.namespace}/{selected.slug}</code></div>
+            {!installOnly && <><div className="skill-detail-meta"><span>{categoryLabel(selected.category)}</span><span>v{selected.version}</span><code>{selected.namespace}/{selected.slug}</code></div>
             <div className="skill-detail-content">
-              <section className="skill-detail-when">
-                <h3>来源与完整性</h3>
+              <details className="skill-detail-when"><summary><PeerIcon name="chevronRight" size={14} />安全校验详情</summary>
                 <p>安装时按此 namespace、slug 和 version 下载，并验证 SkillHub Ed25519 平台签名、ZIP MD5 与 v1 内容哈希。</p>
-              </section>
+              </details>
               <div className="skill-marketplace-metrics" aria-label="市场统计">
                 <span className="skill-marketplace-metric">
                   <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -279,7 +280,9 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   <strong>{selected.stars.toLocaleString()}</strong>
                 </span>
                 </div>
-              <MarketplaceSkillInstall
+              </div></>}
+                <div className="skill-detail-content">
+                <MarketplaceSkillInstall
                 verb="验证并安装"
                 install={(destination) => clientApi.installSkillHubSkill({
                   ...destination,

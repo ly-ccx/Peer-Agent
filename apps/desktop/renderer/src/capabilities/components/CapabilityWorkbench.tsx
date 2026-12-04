@@ -19,8 +19,8 @@ import { McpSettingsPanel } from '../../app/components/McpSettingsPanel';
 import { SkillsPanel } from './SkillsPanel';
 
 const TAB_DESCRIPTIONS: Record<CapabilityWorkbenchTab, string> = {
-  skills: 'Skill 由云端 Agent 调度，描述任务编排、确认点和所需能力；本地 Skill 依赖客户端授权能力执行。',
-  mcp: 'MCP 是工具/资源/提示通信协议；云端 MCP 直连云 Agent，本地 MCP 通过客户端授权链调度。',
+  skills: '发现技能，分配给需要它的机器人。',
+  mcp: '连接外部工具与服务，选择机器人可使用的工具。',
 };
 
 function firstItemForTab(items: readonly CapabilityWorkbenchItem[], tab: CapabilityWorkbenchTab) {
@@ -69,7 +69,7 @@ export function CapabilityWorkbench({
               onClick={() => setSkillsUploadOpen(true)}
             >
               <PeerIcon name="plus" size={14} />
-              上传技能
+              从本地文件安装
             </button>
           )}
         </div>

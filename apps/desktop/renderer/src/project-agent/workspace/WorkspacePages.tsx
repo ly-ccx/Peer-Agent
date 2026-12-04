@@ -75,10 +75,9 @@ function PageDetail({
       [page.id, history, page.revision],
     ),
   );
-  const fallback = useCallback((why: string) => {
-    setError(why);
-    setSource(true);
-  }, []);
+  const [canvasFailed, setCanvasFailed] = useState(false);
+  const fallback = useCallback(() => setCanvasFailed(true), []);
+  useEffect(() => { setCanvasFailed(false); setSource(false); }, [revision]);
   const current = doc.data;
   async function restore() {
     if (!revision || busy) return;
@@ -118,17 +117,17 @@ function PageDetail({
         )}
       </header>
       {history && (
-        <div className="ws-actions">
+        <div className="ws-revisions">
           {versions.data?.map((v) => (
             <button
               key={v.revision}
-              aria-pressed={v.revision === revision}
+              aria-pressed={v.revision === (revision ?? page.revision)}
               onClick={() => setRevision(v.revision)}
             >
               v{v.revision} · {v.title}
             </button>
           ))}
-          {revision && revision !== page.revision && (
+          {revision && revision !== page.revision && current && 'version' in current && current.version.revision === revision && (
             <button disabled={busy} onClick={() => void restore()}>
               {zh ? '恢复此修订' : 'Restore revision'}
             </button>
@@ -144,18 +143,22 @@ function PageDetail({
               <button
                 aria-pressed={!source}
                 onClick={() => {
-                  setError('');
+                  setCanvasFailed(false);
                   setSource(false);
                 }}
               >
-                {zh ? '沙箱渲染' : 'Sandbox'}
+                {zh ? '预览' : 'Preview'}
               </button>
               <button aria-pressed={source} onClick={() => setSource(true)}>
-                {zh ? '源码' : 'Source'}
+                {zh ? '查看源码' : 'View source'}
               </button>
             </div>
             {source ? (
               <pre>{current.content}</pre>
+            ) : canvasFailed ? (
+              <EmptyState zh={zh} kind="unavailable" message={zh ? '预览暂不可用' : 'Preview unavailable'}>
+                <button onClick={() => setCanvasFailed(false)}>{zh ? '重试' : 'Retry'}</button>
+              </EmptyState>
             ) : (
               <Canvas
                 key={current.version.revision}
@@ -173,21 +176,22 @@ function PageDetail({
   );
 }
 
-export function WorkspacePages({ zh, botId, onMatter }: { zh: boolean; botId?: string; onMatter: (ref: PageMatterRef) => void }) {
+export function WorkspacePages({ zh, botId, initialPage, onMatter }: { initialPage?: string; zh: boolean; botId?: string; onMatter: (ref: PageMatterRef) => void }) {
   const list = useWorkspaceRead(
     botId ?? 'all',
     useCallback(() => collectPages(cursor => clientApi.projectAgentWorkspaceRequest('page.list', { cursor, botId })), [botId]),
     clientApi.onProjectAgentPageUpdated,
   );
   const [filter, setFilter] = useState('all');
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(initialPage ?? '');
   const [error, setError] = useState('');
+  const [pinned, setPinned] = useState(false);
   const [query, setQuery] = useState('');
   const rows =
     list.data?.filter(
       (p) =>
-        (filter === 'all' || p.kind === filter || p.format === filter || (filter === 'pinned' && p.pinned)) &&
-        p.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+        (filter === 'all' || p.kind === filter || p.format === filter) &&
+        (!pinned || p.pinned) && p.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
     ) ?? [];
   const page = rows.find((p) => p.id === selected);
   async function pin(page: PageRecord) {
@@ -222,13 +226,13 @@ export function WorkspacePages({ zh, botId, onMatter }: { zh: boolean; botId?: s
             ['markdown', 'Markdown'],
             ['html_canvas', 'HTML Canvas'],
             ['matter_dossier', zh ? '任务手册' : 'Matter'],
-            ['pinned', zh ? '已置顶' : 'Pinned'],
           ].map(([v, n]) => (
             <option key={v} value={v}>
               {n}
             </option>
           ))}
         </select>
+        <button aria-pressed={pinned} onClick={() => setPinned(!pinned)}>{zh ? '仅看已置顶' : 'Pinned only'}</button>
       </div>
       {rows.map((row) => (
         <div key={row.id} className="ws-line">
@@ -245,7 +249,7 @@ export function WorkspacePages({ zh, botId, onMatter }: { zh: boolean; botId?: s
       ))}
       {list.data && !list.error && !rows.length && <EmptyState zh={zh} kind={list.data.length ? 'filtered' : 'empty'}
         message={list.data.length ? undefined : (zh ? '尚无文档' : 'No documents yet')}>
-        {!!list.data.length && <button type="button" onClick={() => { setQuery(''); setFilter('all'); }}>{zh ? '清除筛选' : 'Clear filters'}</button>}
+        {!!list.data.length && <button type="button" onClick={() => { setQuery(''); setFilter('all'); setPinned(false); }}>{zh ? '清除筛选' : 'Clear filters'}</button>}
       </EmptyState>}
       {list.error && <EmptyState zh={zh} kind={/SCOPE_DENIED|PERMISSION_DENIED/i.test(list.error) ? 'restricted' : 'unavailable'}>
         <button type="button" onClick={list.refresh}>{zh ? '重试' : 'Retry'}</button>

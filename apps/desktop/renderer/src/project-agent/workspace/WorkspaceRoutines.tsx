@@ -1,9 +1,23 @@
+import { CopyButton } from '../../ui/CopyButton';
+import { runStatusLabel } from '../../automations/automationPresentation';
+import { routineCycle } from './routinePresentation';
+import { workPanelRelativeTime } from '../state/botWorkPanelState';
 import { Switch } from '../../ui/boolean-controls/Switch';
 import { useCallback, useState } from 'react';
 import type { Routine, RoutineRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
-function RunHistory({ routineId, zh }: { routineId: string; zh: boolean }) {
+function RunHistory({
+  routineId,
+  name,
+  zh,
+  onPage,
+}: {
+  routineId: string;
+  name: string;
+  zh: boolean;
+  onPage: (id: string) => void;
+}) {
   const state = useWorkspaceRead(
     routineId,
     useCallback(
@@ -27,15 +41,17 @@ function RunHistory({ routineId, zh }: { routineId: string; zh: boolean }) {
       {state.data?.map((run) => (
         <div className="ws-line" key={run.id}>
           <button onClick={() => setSelection(run)}>
-            {new Date(run.scheduledFor).toLocaleString()} · {run.status}
+            {name} · {workPanelRelativeTime(run.scheduledFor, Date.now(), zh)} ·{' '}
+            {runStatusLabel(run.status, zh ? 'zh' : 'en')}
           </button>
           {run.summary}
+          {run.pageId && <button onClick={() => onPage(run.pageId!)}>{zh ? '打开文档' : 'Open document'}</button>}
         </div>
       ))}
       {state.data?.length === 0 && <p>{zh ? '暂无运行记录' : 'No runs yet'}</p>}
       {detail.data && (
         <article className="ws-run-receipt">
-          <b>{detail.data.status}</b>
+          <b>{runStatusLabel(detail.data.status, zh ? 'zh' : 'en')}</b>
           <p>
             {detail.data.receipt?.summary ||
               detail.data.failureReason ||
@@ -45,21 +61,45 @@ function RunHistory({ routineId, zh }: { routineId: string; zh: boolean }) {
           <time>
             {new Date(detail.data.finishedAt ?? detail.data.startedAt ?? detail.data.createdAt).toLocaleString()}
           </time>
-          <code>{detail.data.runId}</code>
+          <CopyButton
+            text={detail.data.runId}
+            label={zh ? '复制运行信息' : 'Copy run information'}
+            zh={zh}
+            showLabel
+          />
         </article>
       )}
       {(state.error || detail.error) && <p role="alert">{state.error || detail.error}</p>}
     </section>
   );
 }
-export function WorkspaceRoutines({ zh, botId, targetName, onManageSchedules }: {
-  zh: boolean; botId?: string; targetName: (id: string) => string; onManageSchedules: () => void;
+export function WorkspaceRoutines({
+  zh,
+  botId,
+  targetName,
+  onManageSchedules,
+  onWatch,
+  onPage,
+}: {
+  zh: boolean;
+  botId?: string;
+  targetName: (id: string) => string;
+  onManageSchedules: (id?: string) => void;
+  onWatch: (botId: string, objectiveId: string) => void;
+  onPage: (id: string) => void;
 }) {
   const list = useWorkspaceRead(
     botId ?? 'all',
-    useCallback(() => collectPages(cursor => clientApi.projectAgentWorkspaceRequest('routine.list', {
-      cursor, ...(botId ? { targetKind: 'bot', targetId: botId } : {}),
-    })), [botId]),
+    useCallback(
+      () =>
+        collectPages((cursor) =>
+          clientApi.projectAgentWorkspaceRequest('routine.list', {
+            cursor,
+            ...(botId ? { targetKind: 'bot', targetId: botId } : {}),
+          }),
+        ),
+      [botId],
+    ),
     clientApi.onProjectAgentRoutineChanged,
   );
   const [history, setHistory] = useState('');
@@ -84,74 +124,81 @@ export function WorkspaceRoutines({ zh, botId, targetName, onManageSchedules }: 
   }
   return (
     <article className="ws-paper">
-      <button type="button" onClick={onManageSchedules}>{zh ? '管理计划' : 'Manage schedules'}</button>
-      {list.data && list.data.length > 0 && (
-        <div className="ws-table-scroll">
-          <table className="ws-routines">
-            <thead>
-              <tr>
-                {(zh
-                  ? ['自动化', '目标', '触发频率', '最近状态', '下次唤醒', '操作']
-                  : ['Automation', 'Target', 'Trigger', 'Latest status', 'Next wake', 'Actions']
-                ).map((label) => (
-                  <th key={label} scope="col">
-                    {label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {list.data.map((item) =>
-                'trigger' in item ? (
-                  <tr key={item.id}>
-                    <th scope="row">{item.name}</th>
-                    <td>{targetName(item.targetId)}</td>
-                    <td>
-                      {item.trigger.kind === 'cron'
-                        ? item.trigger.expression + ' ' + item.trigger.timezone
-                        : item.trigger.kind === 'interval_secs'
-                          ? item.trigger.seconds + ' s'
-                          : item.trigger.kind === 'manual'
-                            ? zh
-                              ? '手动'
-                              : 'Manual'
-                            : zh
-                              ? '事件'
-                              : 'Event'}
-                    </td>
-                    <td>{item.lastRunStatus ?? '—'}</td>
-                    <td>{item.nextRunAt ? new Date(item.nextRunAt).toLocaleString() : '—'}</td>
-                    <td>
-                      <div className="ws-actions">
-                        <Switch disabled={!!busy} checked={item.enabled}
-                          aria-label={zh ? `启用 ${item.name}` : `Enable ${item.name}`}
-                          onCheckedChange={() => void act(item, false)} />
-                        <button disabled={!!busy} onClick={() => void act(item, true)}>
-                          {zh ? '立即运行' : 'Run now'}
-                        </button>
-                        <button onClick={() => setHistory(item.id)}>{zh ? '历史' : 'History'}</button>
-                      </div>
-                    </td>
-                  </tr>
+      <button type="button" onClick={() => onManageSchedules()}>
+        {zh ? '管理计划' : 'Manage schedules'}
+      </button>
+      <div className="ws-routine-list">
+        {list.data?.map((item) => {
+          if (!('trigger' in item))
+            return (
+              <div className="ws-line" key={item.id}>
+                <b>{item.name}</b>
+                {item.sourceKind === 'project_watch' ? (
+                  <button onClick={() => onWatch(item.managementRef.workspaceId, item.managementRef.objectiveId)}>
+                    {zh ? '查看守望来源' : 'View watch source'}
+                  </button>
                 ) : (
-                  <tr key={item.id}>
-                    <th scope="row">{item.name}</th>
-                    <td colSpan={5}>
-                      {item.sourceKind === 'project_watch'
-                        ? zh
-                          ? 'Watch · 只读'
-                          : 'Watch · Read only'
-                        : item.diagnostic}
-                    </td>
-                  </tr>
-                ),
+                  <small>{zh ? '旧计划需迁移后才能编辑' : 'Migration required to edit this schedule'}</small>
+                )}
+              </div>
+            );
+          const status = item.activeRun?.status ?? item.latestRun?.status ?? item.lastRunStatus;
+          const expanded = history === item.id;
+          return (
+            <section key={item.id} className="ws-routine">
+              <div className="ws-routine-summary">
+                <button
+                  className="ws-routine-name"
+                  aria-expanded={expanded}
+                  onClick={() => setHistory(expanded ? '' : item.id)}
+                >
+                  <b>{item.name}</b>
+                  <small
+                    title={
+                      item.trigger.kind === 'cron'
+                        ? item.trigger.expression + ' · ' + item.trigger.timezone
+                        : undefined
+                    }
+                  >
+                    {routineCycle(item.trigger, zh)} · {targetName(item.targetId)}
+                  </small>
+                </button>
+                <span className={`automation-pill ${status ?? ''}`}>
+                  {status ? runStatusLabel(status, zh ? 'zh' : 'en') : zh ? '尚未运行' : 'No runs yet'}
+                </span>
+                <Switch
+                  disabled={!!busy}
+                  checked={item.enabled}
+                  aria-label={zh ? `启用 ${item.name}` : `Enable ${item.name}`}
+                  onCheckedChange={() => void act(item, false)}
+                />
+              </div>
+              {expanded && (
+                <div className="ws-routine-history">
+                  {item.trigger.kind === 'cron' && (
+                    <small>
+                      {item.trigger.expression} · {item.trigger.timezone}
+                    </small>
+                  )}
+                  {item.nextRunAt && (
+                    <p>
+                      {zh ? '下次运行' : 'Next run'} · {new Date(item.nextRunAt).toLocaleString()}
+                    </p>
+                  )}
+                  <button disabled={!!busy} onClick={() => void act(item, true)}>
+                    {zh ? '立即运行' : 'Run now'}
+                  </button>
+                  {item.sourceKind === 'legacy_automation' && (
+                    <button onClick={() => onManageSchedules(item.id)}>{zh ? '查看计划' : 'View schedule'}</button>
+                  )}
+                  <RunHistory routineId={item.id} name={item.name} zh={zh} onPage={onPage} />
+                </div>
               )}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {list.data?.length === 0 && <p>{zh ? '暂无自动化' : 'No automations'}</p>}
-      {history && <RunHistory key={history} routineId={history} zh={zh} />}
+            </section>
+          );
+        })}
+      </div>
+      {list.data?.length === 0 && <p>{zh ? '暂无自动任务' : 'No scheduled tasks yet'}</p>}
       {(error || list.error) && <p role="alert">{error || list.error}</p>}
     </article>
   );

@@ -13,16 +13,16 @@ export function GroupRowSummary({ group, zh }: { group: GroupChatView; zh: boole
     if (!result.ok) throw new Error(result.code);
     return [...result.events]
       .reverse()
-      .find((event) => ['bot_message', 'user_input', 'handoff'].includes(event.type));
+      .find((event) => ['bot_message', 'user_input', 'handoff'].includes(event.type)) ?? null;
   }, [group.meta.id, group.latestSeq]);
-  const { data } = useWorkspaceRead(group.meta.id, read);
+  const { data, error } = useWorkspaceRead(group.meta.id, read);
   const last = data?.payload;
   const summary = last && (data.type === 'handoff' ? last.reason : last.text);
   return (
     <>
       <span className="ws-copy">
         <b>{group.meta.title}</b>
-        <small>{typeof summary === 'string' ? summary : zh ? '还没有消息' : 'No messages yet'}</small>
+        <small>{error ? (zh ? '消息暂不可读' : 'Messages unavailable') : data === undefined ? (zh ? '读取中…' : 'Loading…') : typeof summary === 'string' ? summary : zh ? '还没有消息' : 'No messages yet'}</small>
       </span>
       <time>{formatBotListTime(data?.at ?? group.meta.updatedAt)}</time>
     </>

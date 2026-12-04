@@ -1,3 +1,4 @@
+import { getAutomationCopy } from '../automations/automationI18n';
 import { useWorkspaceDirectory } from './workspace/workspaceDirectory';
 import { WorkspaceWorkDirectory, type WorkDirectory } from './workspace/WorkspaceWorkDirectory';
 import { GroupEditor } from './workspace/GroupEditor';
@@ -194,6 +195,7 @@ export function BotListShell({
   const selectGroup = (id: string) => { onClosePage(); setGroupId(id); setUtility(null); setSplit(null); setSplitRun(false); setOriginMessage(undefined); };
   const [wideWorkPanelPreference, setWideWorkPanelPreference] = useState<boolean>();
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
+  const pendingWatch = useRef<{workspaceId: string; objectiveId: string} | undefined>(undefined);
   const [drawerLoadedFor, setDrawerLoadedFor] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [errorCode, setErrorCode] = useState('');
@@ -463,10 +465,13 @@ export function BotListShell({
   useEffect(() => {
     const workspaceId = opened?.workspaceId;
     if (!workspaceId) return;
-    setDrawerMemory(readDrawerMemory(workspaceId, {
+    const memory = readDrawerMemory(workspaceId, {
       get: (key) => localStorage.getItem(key),
       set: (key, value) => localStorage.setItem(key, value),
-    }));
+    });
+    const target = pendingWatch.current;
+    setDrawerMemory(target?.workspaceId === workspaceId ? { ...openDrawer(memory, 'watch'), objectiveId:target.objectiveId } : memory);
+    pendingWatch.current = undefined;
     setDrawerLoadedFor(workspaceId);
   }, [opened?.workspaceId]);
 
@@ -1050,7 +1055,7 @@ export function BotListShell({
                   <BotResourceButton isZh={isZh} />
                 </>
               )}
-              {splitRun && <button className="matter-ghost" onClick={() => { setSplitRun(false); setNav(current => navigateTo(current,{kind:'bot',workspaceId:opened.workspaceId})); }}>{isZh?'← 返回任务手册':'← Back to dossier'}</button>}
+              {splitRun && <button className="matter-ghost" onClick={() => { setSplitRun(false); setNav(current => navigateTo(current,{kind:'bot',workspaceId:opened.workspaceId})); }}>{isZh?'查看任务书':'View dossier'}</button>}
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
             </header>
             <BotDocumentPreview key={switchKey} workspaceId={opened.workspaceId} i18n={i18n}>
@@ -1157,7 +1162,7 @@ export function BotListShell({
           </div>
         ) : onboarding && list.globalUnavailable ? (
           <BotOnboarding
-            step={onboarding}
+            step={onboarding} onConnected={onModelConnected}
             i18n={i18n}
             onConnect={() => onOpenProviders?.()}
             onCreate={() => {
@@ -1261,9 +1266,15 @@ export function BotListShell({
           i18n={i18n}
           onBack={closeDirectory}
           onMatter={showMatter}
+          onWatch={(workspaceId, objectiveId) => {
+            if (opened.workspaceId !== workspaceId) pendingWatch.current = {workspaceId, objectiveId};
+            openBotView(workspaceId);
+            if (opened.workspaceId === workspaceId) setDrawerMemory(current => ({...openDrawer(current, 'watch'), objectiveId}));
+          }}
           targetName={id => list.catalog.find(bot => bot.workspaceId === id)?.profile.displayName
             ?? directory.chats.data?.find(chat => chat.meta.id === id)?.meta.title ?? id}
           renderSchedules={(botId, automationId) => <AutomationCenter isZh={isZh}
+            onCreateNew={() => { closeDirectory(); openTaskConversation({draft:getAutomationCopy(isZh).chatDraftTemplate}); }}
             initialAutomationId={automationId}
             defaultWorkspace={botId ? modelControls.path ?? '' : ''}
             onOpenConversation={onOpenConversation} />}

@@ -1574,7 +1574,7 @@ function MainApp() {
       {showStartupOverlay ? (
         <section key="startup-overlay" className={showMainShell ? 'startup-reveal-layer' : 'startup-surface'}>
           {!showMainShell && initError ? <ResourceFeedback i18n={i18n} loading={bootstrapLoading} error onReload={refreshBootstrap} /> : null}
-          {showStartupLoader ? <BrandStartupLoader ready={showMainShell} onRevealComplete={completeStartupReveal} /> : null}
+          {showStartupLoader ? <BrandStartupLoader ready={showMainShell} locale={i18n.locale} onRevealComplete={completeStartupReveal} /> : null}
         </section>
       ) : null}
 

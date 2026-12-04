@@ -59,7 +59,7 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
         <div className="general-setting-row">
           <div className="general-setting-copy">
             <h3>{i18n.t('updater.settings.currentVersion')}</h3>
-            <p>v{status?.currentVersion ?? '0.0.0'}</p>
+            <p>{status?.currentVersion ? `v${status.currentVersion}` : (i18n.locale.startsWith('zh') ? '正在读取版本…' : 'Reading version…')}</p>
           </div>
           <div className="general-language-select">
             {isReady ? (
@@ -124,7 +124,7 @@ export function UpdatesPanel({ i18n }: { readonly i18n: I18nRuntime }) {
           </div>
         </div>
 
-        {!status?.enabled ? (
+        {status?.enabled === false ? (
           <p className="general-setting-error">{i18n.t('updater.settings.disabledHint')}</p>
         ) : null}
       </SettingsGroup>

@@ -12,7 +12,8 @@ test('Automation list "New" jumps to chat new-task home via onCreateNew', async 
   ]);
 
   assert.match(center, /readonly onCreateNew\?: \(\) => void;/);
-  assert.match(center, /onCreateNew \? onCreateNew\(\) : openEditor\(\)/);
+  assert.match(center, /setCreateOptions\(false\); onCreateNew\(\)/);
+  assert.match(center, /setCreateOptions\(false\); openEditor\(\)/);
   assert.match(center, /copy\.newAutomation/);
   assert.match(center, /copy\.createAutomation/);
 

@@ -63,11 +63,12 @@ export function WorkspaceVault({ i18n, ruleId, onOpenBot }: { onOpenBot: (worksp
     <article className="ws-paper ws-settings-rules">
       <h2>{i18n.t('workspace.vault')}</h2>
       <section>
-        <h3>{zh ? '全局规则' : 'Global rules'}</h3>
+        <header className="ws-global-rule-heading"><h3>{zh ? '全局规则' : 'Global rules'}</h3>
+          <small>{zh ? '适用于本机所有项目机器人' : 'Applies to every project bot on this device'}</small></header>
         {global.data && (
           <>
             <textarea
-              aria-label="GLOBAL_RULES.md"
+              aria-label={zh ? '全局规则' : 'Global rules'}
               rows={4}
               value={draft?.content ?? global.data.content}
               disabled={busy}

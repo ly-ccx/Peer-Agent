@@ -1,9 +1,21 @@
+import { PeerIcon } from '../../ui/icons';
 import { Checkbox } from '../../ui/boolean-controls/Checkbox';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { VaultApprovalRule } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { vaultScopeLabel } from './vaultScopeLabel';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
+
+function describeOperation(capability: string, zh: boolean) {
+  const actions: Record<string, [string, string]> = {
+    read: ['读取内容', 'Read content'], observe: ['查看内容', 'Observe content'],
+    update: ['更新内容', 'Update content'], write: ['写入内容', 'Write content'],
+    exec: ['执行命令', 'Run commands'], create: ['创建内容', 'Create content'],
+    search: ['搜索', 'Search'], delete: ['删除内容', 'Delete content'],
+  };
+  const action = actions[capability.split('.').at(-1) ?? ''];
+  return action ? action[zh ? 0 : 1] : (zh ? '调用此能力' : 'Use this capability');
+}
 
 export function ApprovalRules({ zh, workspaceId, ruleId, names }: {
   zh: boolean;
@@ -74,13 +86,13 @@ export function ApprovalRules({ zh, workspaceId, ruleId, names }: {
       </label>
       {ledger.data?.map(rule => (
         <div className="ws-line" key={rule.id} id={workspaceId ? undefined : 'vault-rule-' + rule.id}>
-          <span>
-            {!workspaceId && <><b>{rule.botScope.kind === 'global' ? (zh ? '全局' : 'Global')
-              : names?.get(rule.botScope.botId) ?? rule.botScope.botId}</b>{' · '}</>}
-            {rule.capability}
-            <code>{vaultScopeLabel(rule.scopeConstraint, zh)}</code>
-          </span>
-          <span>{decisions[rule.decision]}</span>
+          <div>
+            <b>{rule.botScope.kind === 'global' ? (zh ? '所有机器人' : 'All bots') : names?.get(rule.botScope.botId) ?? (zh ? '项目机器人' : 'Project bot')}</b>
+            {' · '}<span>{vaultScopeLabel(rule.scopeConstraint, zh) ?? (zh ? '指定范围' : 'Specified scope')}</span>
+            {' · '}{decisions[rule.decision]} {describeOperation(rule.capability, zh)}
+            <details><summary><PeerIcon name="chevronRight" size={14} />{zh ? '规则详情' : 'Rule details'}</summary>
+              <code>{rule.capability} · {rule.botScope.kind === 'bot' && rule.botScope.botId} · {rule.id}</code></details>
+          </div>
           {rule.revokedAt ? <small>{zh ? '已撤销' : 'Revoked'}</small>
             : <button type="button" aria-disabled={pending} onClick={event => void revoke(rule, event.currentTarget)}>{zh ? '撤销' : 'Revoke'}</button>}
         </div>

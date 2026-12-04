@@ -1,3 +1,4 @@
+import type { LlmProviderConfigView } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
@@ -66,6 +67,33 @@ function intensityLevel(tokens: number, maxTokens: number): 0 | 1 | 2 | 3 | 4 {
   return 4;
 }
 
+const usageFields = [
+  ['input', 'inputTokens', 'inputPrice'], ['output', 'outputTokens', 'outputPrice'],
+  ['cacheRead', 'cacheReadTokens', 'cacheReadPrice'], ['cacheWrite', 'cacheWriteTokens', 'cacheWritePrice'],
+] as const;
+
+function UsageBreakdown({ row, i18n }: { row: UsageStatsGroupRow | UsageDayModelRow; i18n: I18nRuntime }) {
+  const zh = i18n.locale.startsWith('zh');
+  const [open, setOpen] = useState(false);
+  const [pricing, setPricing] = useState<LlmProviderConfigView>();
+  const modelId = 'modelProviderId' in row ? row.modelProviderId : row.model ? row.key : null;
+  useEffect(() => {
+    if (!open || !modelId) return;
+    let current = true;
+    void clientApi.llmListProviders().then(models => {
+      if (current) setPricing(models.find(model => model.id === modelId));
+    }).catch(() => { if (current) setPricing(undefined); });
+    return () => { current = false; };
+  }, [modelId, open]);
+  return <details onToggle={e => setOpen(e.currentTarget.open)}><summary><PeerIcon name="chevronRight" size={14} />{zh ? '用量明细' : 'Usage breakdown'}</summary>
+    {open && <dl>{usageFields.map(([label, key, price]) =>
+      <div key={key}><dt>{i18n.t(`settings.usage.col.${label}`)}</dt><dd>{formatCount(row[key])}
+        {pricing?.id === modelId && pricing?.[price] != null && <small> · {zh ? '当前单价' : 'Current rate'} ${pricing[price]} / 1M tokens</small>}
+      </dd></div>)}</dl>}
+    {row.estimatedCostUsd != null && row.totalTokens > 0 && <small>{zh ? '平均每百万 tokens' : 'Average per million tokens'} · {formatUsd(row.estimatedCostUsd * 1_000_000 / row.totalTokens)}</small>}
+  </details>;
+}
+
 function GroupTable({
   title,
   rows,
@@ -94,11 +122,8 @@ function GroupTable({
           <thead>
             <tr>
               <th>{nameHeader}</th>
-              <th>{i18n.t('settings.usage.col.conversations')}</th>
-              <th>{i18n.t('settings.usage.col.input')}</th>
-              <th>{i18n.t('settings.usage.col.output')}</th>
-              <th>{i18n.t('settings.usage.col.cacheRead')}</th>
-              <th>{i18n.t('settings.usage.col.cacheWrite')}</th>
+              <th>{i18n.t(rows.some(row => 'requestCount' in row) ? 'settings.usage.col.requests' : 'settings.usage.col.conversations')}</th>
+
               <th>{i18n.t('settings.usage.col.total')}</th>
               <th>{i18n.t('settings.usage.col.cost')}</th>
             </tr>
@@ -108,19 +133,13 @@ function GroupTable({
               <tr key={row.key}>
                 <td>
                   <div className="usage-stats-name">
-                    <strong>{row.label || row.model || row.key}</strong>
+                    <strong>{row.label || row.model || row.key}</strong><UsageBreakdown row={row} i18n={i18n}/>
                     {row.providerName && row.model ? (
                       <span className="usage-stats-sub">{row.providerName}</span>
                     ) : null}
                   </div>
                 </td>
-                <td>{formatCount(row.conversationCount)}</td>
-                <td title={formatCount(row.inputTokens)}>{formatTokenCount(row.inputTokens)}</td>
-                <td title={formatCount(row.outputTokens)}>{formatTokenCount(row.outputTokens)}</td>
-                <td title={formatCount(row.cacheReadTokens)}>{formatTokenCount(row.cacheReadTokens)}</td>
-                <td title={row.cacheWriteTokens > 0 ? formatCount(row.cacheWriteTokens) : undefined}>
-                  {row.cacheWriteTokens > 0 ? formatTokenCount(row.cacheWriteTokens) : '—'}
-                </td>
+                <td>{formatCount('requestCount' in row && typeof row.requestCount === 'number' ? row.requestCount : row.conversationCount)}</td>
                 <td title={formatCount(row.totalTokens)}>{formatTokenCount(row.totalTokens)}</td>
                 <td>{formatUsd(row.estimatedCostUsd)}</td>
               </tr>
@@ -616,10 +635,7 @@ function DayDetailPanel({
                       <tr>
                         <th>{i18n.t('settings.usage.col.model')}</th>
                         <th>{i18n.t('settings.usage.col.requests')}</th>
-                        <th>{i18n.t('settings.usage.col.input')}</th>
-                        <th>{i18n.t('settings.usage.col.output')}</th>
-                        <th>{i18n.t('settings.usage.col.cacheRead')}</th>
-                        <th>{i18n.t('settings.usage.col.cacheWrite')}</th>
+
                         <th>{i18n.t('settings.usage.col.total')}</th>
                         <th>{i18n.t('settings.usage.col.cost')}</th>
                       </tr>
@@ -629,15 +645,12 @@ function DayDetailPanel({
                         <tr key={model.key}>
                           <td>
                             <div className="usage-day-detail__model">
-                              <span>{model.label}</span>
+                              <span>{model.label}</span><UsageBreakdown row={model} i18n={i18n}/>
                               {model.providerName ? <small>{model.providerName}</small> : null}
                             </div>
                           </td>
                           <td>{formatCount(model.requestCount)}</td>
-                          <td>{formatTokenCount(model.inputTokens)}</td>
-                          <td>{formatTokenCount(model.outputTokens)}</td>
-                          <td>{formatTokenCount(model.cacheReadTokens)}</td>
-                          <td>{formatTokenCount(model.cacheWriteTokens)}</td>
+
                           <td>{formatTokenCount(model.totalTokens)}</td>
                           <td>{formatUsd(model.estimatedCostUsd)}</td>
                         </tr>
@@ -960,15 +973,15 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
           ) : null}
 
           <GroupTable
-            title={i18n.t('settings.usage.byProvider')}
-            rows={snapshot?.byProvider || []}
-            nameHeader={i18n.t('settings.usage.col.provider')}
-            i18n={i18n}
-          />
-          <GroupTable
             title={i18n.t('settings.usage.byModel')}
             rows={snapshot?.byModel || []}
             nameHeader={i18n.t('settings.usage.col.model')}
+            i18n={i18n}
+          />
+          <GroupTable
+            title={i18n.t('settings.usage.byProvider')}
+            rows={snapshot?.byProvider || []}
+            nameHeader={i18n.t('settings.usage.col.provider')}
             i18n={i18n}
           />
           {showByRole ? (

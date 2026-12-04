@@ -86,6 +86,7 @@ function ShortcutRow({
         <button
           type="button"
           className={`shortcut-recorder ${recording ? 'is-recording' : ''}`}
+          disabled={!status}
           onClick={onStartRecording}
           onKeyDown={(event) => {
             if (!recording) return;
@@ -109,14 +110,14 @@ function ShortcutRow({
             <span className="shortcut-recorder__prompt">加载中…</span>
           )}
         </button>
-        <span className={`shortcut-state ${status?.registered ? 'is-ok' : 'is-error'}`}>
+        <span className={`shortcut-state ${!status ? '' : status.registered ? 'is-ok' : 'is-error'}`}>
           <span className="shortcut-state__dot" aria-hidden="true" />
-          {status?.registered ? '可用' : '冲突'}
+          {!status ? '读取中…' : status.registered ? '可用' : '冲突'}
         </span>
         <button
           type="button"
           className="shortcut-reset"
-          disabled={status?.isDefault}
+          disabled={!status || status.isDefault}
           onClick={onReset}
         >
           恢复默认
@@ -132,7 +133,7 @@ export function ShortcutsPanel() {
   const [message, setMessage] = useState('');
 
   useEffect(() => {
-    void clientApi.getShortcutStatus().then(result => setStatus(result.newTask));
+    void clientApi.getShortcutStatus().then(result => setStatus(result.newTask)).catch(() => setMessage('暂时无法读取快捷键。'));
   }, []);
 
   const apply = async (accelerator: string) => {

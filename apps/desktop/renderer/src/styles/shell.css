@@ -550,3 +550,5 @@
   }
 
 }
+.brand-startup-caption { position: absolute; top: calc(50% + 72px); font-size: 12px; color: var(--graphite-soft); }
+.brand-startup-loader[data-revealing='true'] .brand-startup-caption { visibility: hidden; }
