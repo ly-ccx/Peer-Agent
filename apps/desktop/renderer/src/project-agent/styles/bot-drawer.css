@@ -374,21 +374,6 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   min-width: 0;
 }
 
-.bot-overview-tab {
-  gap: 24px;
-  padding-top: 6px;
-}
-
-.bot-overview-tab .bot-overview-section {
-  gap: 10px;
-  min-width: 0;
-}
-
-.bot-overview-tab h2 {
-  font-size: 13px;
-  font-weight: 600;
-}
-
 .bot-overview-folder {
   display: flex;
   flex-direction: column;
@@ -443,7 +428,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   white-space: nowrap;
 }
 
-.bot-overview-tab .bot-overview-folder button {
+.bot-settings-tab .bot-overview-folder button {
   display: inline-flex;
   align-self: flex-start;
   align-items: center;
@@ -479,13 +464,13 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   gap: 6px;
 }
 
-.bot-overview-tab .bot-overview-folder .bot-overview-folder-rebind.is-primary {
+.bot-settings-tab .bot-overview-folder .bot-overview-folder-rebind.is-primary {
   border-color: var(--chrome-keycap-border);
   background: var(--chrome-keycap-bg);
   color: var(--chrome-keycap-fg);
 }
 
-.bot-overview-tab .bot-overview-folder .bot-overview-folder-rebind.is-primary:hover:not(:disabled) {
+.bot-settings-tab .bot-overview-folder .bot-overview-folder-rebind.is-primary:hover:not(:disabled) {
   opacity: 0.9;
 }
 
@@ -503,90 +488,6 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   color: var(--state-success);
 }
 
-.bot-overview-heading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bot-overview-heading > span {
-  color: var(--graphite-fade);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.bot-overview-idle {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 15px 14px;
-  border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-panel);
-  background: var(--chrome-canvas);
-}
-
-.bot-overview-idle-dot {
-  flex: 0 0 7px;
-  width: 7px;
-  height: 7px;
-  border-radius: var(--ui-radius-circle);
-  background: var(--graphite-fade);
-}
-
-.bot-overview-sessions {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.bot-overview-tab .bot-overview-sessions button {
-  border-color: var(--chrome-hairline);
-  background: var(--chrome-canvas);
-}
-
-.bot-overview-tab .bot-overview-brief {
-  padding: 14px;
-  border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-panel);
-  background: var(--chrome-canvas);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.bot-overview-tab .bot-overview-details {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 20px;
-  padding: 15px 16px;
-  border: 1px solid var(--chrome-hairline);
-  border-radius: var(--ui-radius-panel);
-  background: var(--chrome-canvas);
-}
-
-.bot-overview-details > div {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.bot-overview-details span {
-  color: var(--graphite-fade);
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-.bot-overview-details strong {
-  overflow: hidden;
-  color: var(--graphite-base);
-  font-size: 13px;
-  font-weight: 560;
-  line-height: 1.4;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bot-tasks-tab,
 .bot-objectives-tab {
   gap: 24px;
   padding-top: 6px;
@@ -1107,7 +1008,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   cursor: default;
 }
 
-/* Sliding segmented selection: all five choices share the available width. */
+/* Sliding segmented selection: all four choices share the available width. */
 .bot-drawer-tabs.bot-drawer-segments {
   position: relative;
   isolation: isolate;
@@ -1198,11 +1099,6 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   :is(.bot-drawer-segments, .bot-segment-thumb, .bot-settings-name-row input, .bot-settings-name-row button) { corner-shape: var(--control-corner); }
 }
 
-.bot-overview-tab .bot-overview-identity { display: flex; flex-direction: row; gap: 14px; align-items: flex-start; padding-bottom: 6px; }
-.bot-overview-identity .bot-avatar { width: 44px; height: 44px; flex-shrink: 0; }
-.bot-overview-identity > div { min-width: 0; }
-.bot-overview-identity h2 { margin: 2px 0 7px; font-size: 16px; color: var(--graphite-base); }
-.bot-overview-identity p { margin: 0; color: var(--graphite-soft); font-size: 12px; line-height: 1.75; }
 .bot-drawer-chrome .bot-inspect-back { align-self: flex-start; border: 0; background: transparent; font-size: 12px; color: var(--graphite-soft); padding: 4px 0; cursor: pointer; }
 .bot-inspect-back:focus-visible, .bot-memory-controls > summary:focus-visible, .bot-memory-provenance > summary:focus-visible { outline: 2px solid var(--graphite-base); outline-offset: 3px; }
 .bot-memory-controls { border-top: 1px solid var(--chrome-hairline); padding-top: var(--space-3); }
@@ -1217,52 +1113,6 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 .bot-memory-provenance > summary { font-size: 11px; }
 .bot-memory-provenance p { margin: 6px 0; overflow-wrap: anywhere; }
 .bot-memory-provenance code { font-size: 10px; }
-
-.bot-overview-tab .bot-overview-details > div:last-child {
-  grid-column: 1 / -1;
-  padding: 12px 0 0;
-  border-top: 1px solid color-mix(in srgb, var(--graphite-base) 7%, transparent);
-}
-
-.bot-overview-tab .bot-overview-details .bot-overview-cap-link {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: calc(100% + 12px);
-  margin: 0 -6px -4px;
-  padding: 5px 6px;
-  border: 0;
-  border-radius: var(--ui-radius-control-compact);
-  background: transparent;
-  color: var(--graphite-base);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 560;
-  text-align: left;
-  cursor: pointer;
-}
-
-.bot-overview-tab .bot-overview-details .bot-overview-cap-link > span {
-  color: var(--graphite-base);
-  font-size: 13px;
-  font-weight: 560;
-}
-
-.bot-overview-tab .bot-overview-details .bot-overview-cap-link svg {
-  flex: none;
-  color: var(--graphite-fade);
-  transition: transform var(--za-motion-fast) var(--za-ease-standard);
-}
-
-.bot-overview-tab .bot-overview-details .bot-overview-cap-link:hover {
-  background: var(--chrome-hover);
-}
-
-.bot-overview-tab .bot-overview-details .bot-overview-cap-link:hover svg {
-  color: var(--graphite-base);
-  transform: translateX(2px);
-}
 
 .bot-inspect-technical > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
 .bot-inspect-technical > summary::-webkit-details-marker { display: none; }

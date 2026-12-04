@@ -21,12 +21,11 @@ import { EvidenceView } from './EvidenceView';
 import { PeerIcon } from '../../ui/icons';
 import {
   drawerLayout,
-  groupDrawerSessions,
   readMemoryItems,
   resizeDrawer,
   type DrawerMemory,
   type DrawerSession,
-  type DrawerTab,
+  type DrawerSettingsTab,
 } from '../state/drawerState';
 import { BotDrawerResizer } from './BotDrawerResizer';
 import { HistorySheet, type HistoryConversation } from '../HistorySheet';
@@ -40,29 +39,18 @@ import { BotSettingsTab } from './BotSettingsTab';
 import { MemoryTab } from './MemoryTab';
 import { BotRulesAndPermissions } from '../workspace/BotRulesAndPermissions';
 import { ObjectivesTab } from './ObjectivesTab';
-import { OverviewTab } from './OverviewTab';
+import { BotPolicyFields } from './BotPolicyFields';
+import { BotModelFeedback } from '../BotModelFeedback';
+import { BotAccessControl } from '../BotAccessControl';
 import { mergeTaskDetail } from '../state/taskDetailState';
 import { useTaskReport } from '../state/useTaskReport';
 import type { TaskConversationContext, TaskConversationRequest } from '../state/taskConversationState';
 import { ConversationSceneDrawer, SessionDetail } from './SessionDetail';
 import { TasksTab, type ClassicGoalRow } from './TasksTab';
 import '../styles/bot-drawer.css';
+import '../styles/bot-settings.css';
 
-const TABS: readonly {
-  id: DrawerTab;
-  key:
-    | 'projectAgent.drawer.tab.overview'
-    | 'projectAgent.drawer.tab.objectives'
-    | 'projectAgent.drawer.tab.capabilities'
-    | 'projectAgent.drawer.tab.memory'
-    | 'projectAgent.drawer.tab.settings';
-}[] = [
-  { id: 'overview', key: 'projectAgent.drawer.tab.overview' },
-  { id: 'objectives', key: 'projectAgent.drawer.tab.objectives' },
-  { id: 'capabilities', key: 'projectAgent.drawer.tab.capabilities' },
-  { id: 'memory', key: 'projectAgent.drawer.tab.memory' },
-  { id: 'settings', key: 'projectAgent.drawer.tab.settings' },
-];
+const TABS = ['general', 'brain', 'memory', 'permissions'] as const satisfies readonly DrawerSettingsTab[];
 
 export function BotProfileDrawer({
   workspaceId,
@@ -87,6 +75,7 @@ export function BotProfileDrawer({
   onOpenConversation,
   onOpenAutomations,
   onOpenRules,
+  onOpenSettings,
   onOpenCapabilities,
   onOpenTask,
   taskContext,
@@ -115,6 +104,7 @@ export function BotProfileDrawer({
   readonly onOpenConversation?: (conversationId: string) => void;
   readonly onOpenAutomations?: () => void;
   readonly onOpenRules?: () => void;
+  readonly onOpenSettings?: () => void;
   readonly onOpenCapabilities?: () => void;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly taskContext: TaskConversationContext | null;
@@ -133,9 +123,6 @@ export function BotProfileDrawer({
   const [pathExists, setPathExists] = useState(modelControls.pathExists);
   const [rebinding, setRebinding] = useState(false);
   const [rebindFeedback, setRebindFeedback] = useState<{ readonly kind: 'error' | 'success'; readonly message: string } | null>(null);
-  const modelRoute = modelControls.views.project_agent?.resolution;
-  const modelLabel = modelRoute?.ok
-    ? modelControls.models.find(model => model.id === modelRoute.selection.modelProviderId)?.label || modelRoute.selection.modelId : '';
   const [history, setHistory] = useState<readonly HistoryConversation[]>([]);
   const [goals, setGoals] = useState<readonly ClassicGoalRow[]>([]);
   const [historyId, setHistoryId] = useState<string | null>(null);
@@ -192,7 +179,16 @@ export function BotProfileDrawer({
         if (triggerRef.current) triggerRef.current.tabIndex = -1;
       }
     }
+    const opener = triggerRef.current;
+    const focusInDrawer = bodyRef.current?.contains(document.activeElement) || document.activeElement === document.body;
     onMemory({ ...memory, open: false });
+    if (opener && focusInDrawer) requestAnimationFrame(() => {
+      // The closing dock becomes inert before the next frame. Restore from the document only
+      // if focus has not already moved to a live control.
+      if (document.activeElement === document.body && opener.isConnected && !opener.closest('[inert]')) {
+        opener.focus({ preventScroll: true });
+      }
+    });
   };
   useBotDrawerFocus(!embedded && (independent || layout === 'push') && memory.open, bodyRef, triggerRef, close);
   const selected = sessions.find((session) => session.sessionId === memory.sessionId) ?? null;
@@ -254,20 +250,25 @@ export function BotProfileDrawer({
     setPathExists(modelControls.pathExists);
   }, [modelControls.path, modelControls.pathExists]);
 
-  const overviewVisible = visible && !inspect && memory.tab === 'overview';
-  const brief = useResourceRead(overviewVisible ? workspaceId : null, async () => {
-    let result;
-    try { result = await clientApi.projectMemoryList({ workspaceId }); }
-    catch { return ''; }
-    if (!result?.ok || result.policy?.useMemory !== true || result.policy.rootStatus.readOnly) return '';
+  const conflictsVisible = visible && !inspect;
+  const conflicts = useResourceRead(conflictsVisible ? workspaceId : null, async () => {
+    const result = await clientApi.projectMemoryList({ workspaceId, status: 'conflicted' });
+    return Boolean(result.ok && result.policy?.useMemory && result.items?.some(item => item.status === 'conflicted'));
+  }, conflictsVisible);
+  const generalVisible = conflictsVisible && memory.tab === 'general' && !isGlobalBotProfile(profile);
+  const responsibility = useResourceRead(generalVisible ? workspaceId : null, async () => {
+    const result = await clientApi.projectMemoryList({ workspaceId, kind: 'responsibility' });
+    if (!result.ok || !result.policy?.useMemory || result.policy.rootStatus.readOnly) return '';
     return readMemoryItems(result.items).find(item => item.kind === 'responsibility')?.text ?? '';
-  }, overviewVisible);
+  }, generalVisible);
   useEffect(() => {
-    if (!overviewVisible) return;
+    if (!conflictsVisible) return;
     return clientApi.onProjectAgentChanged(event => {
-      if (event.workspaceIds?.includes(workspaceId)) void brief.reload();
+      if (event.workspaceIds?.length && !event.workspaceIds.includes(workspaceId)) return;
+      void conflicts.reload();
+      if (generalVisible) void responsibility.reload();
     });
-  }, [overviewVisible, workspaceId, brief.reload]);
+  }, [conflictsVisible, generalVisible, workspaceId, conflicts.reload, responsibility.reload]);
 
   const handleRebindFolder = async () => {
     if (rebinding) return;
@@ -326,6 +327,11 @@ export function BotProfileDrawer({
 
   if (!embedded && !independent && (layout === 'cover' ? !memory.open : dockPhase === 'off')) return null;
 
+  const settingsTab = TABS.find(tab => tab === memory.tab);
+  const selectTab = (tab: DrawerSettingsTab) => {
+    if (tab !== memory.tab && bodyRef.current) bodyRef.current.scrollTop = 0;
+    onMemory({ ...memory, open: true, tab, sessionId: null, objectiveId: undefined });
+  };
   const body = (requestClose = close) => (
     <div className="bot-drawer-body" ref={bodyRef}>
       <div className="bot-detail-content" hidden={embedded && !!classicScene} inert={embedded && !!classicScene}>
@@ -347,12 +353,13 @@ export function BotProfileDrawer({
           </button>
         ) : !inspect ? (
           <div className="bot-drawer-bar">
-            <BotDrawerSegments
+            {memory.tab === 'watch' ? <h2 className="bot-drawer-watch-title">{i18n.t('projectAgent.drawer.watchDetail')}</h2> : <BotDrawerSegments
               workspaceId={workspaceId}
-              selected={memory.tab}
-              items={TABS.map(tab => ({ id: tab.id, label: i18n.t(tab.key) }))}
-              onChange={tab => onMemory({ ...memory, open: true, tab, sessionId: null })}
-            />
+              selected={settingsTab}
+              items={TABS.map(id => ({ id, label: i18n.t(`projectAgent.drawer.tab.${id}`),
+                notice: id === 'memory' && conflicts.value ? i18n.t('projectAgent.drawer.memory.status.conflicted') : undefined }))}
+              onChange={selectTab}
+            />}
             {!embedded ? (
               <button
                 type="button"
@@ -369,46 +376,7 @@ export function BotProfileDrawer({
       {inspect?.evidence ? <EvidenceView evidence={inspect.evidence} i18n={i18n} workspaceId={workspaceId} fromDetail={workspace?.detail?.target} /> : null}
       {inspect?.rounds ? <AgentProcessView rounds={inspect.rounds} i18n={i18n} /> : null}
       {inspect?.replyId ? <div className="bot-reply-details-slot" hidden={Boolean(inspect.evidence)} ref={onReplyDetailsTarget} /> : null}
-      {!inspect ? <div ref={paneRef} key={memory.tab} id={`bot-pane-${workspaceId}`} role="tabpanel" aria-labelledby={`bot-tab-${workspaceId}-${memory.tab}`} tabIndex={0} className={`bot-drawer-pane${paneSettled ? '' : ' motion-enter-fade'}`}>
-      {memory.tab === 'overview' ? (
-        <OverviewTab
-          path={path}
-          pathExists={pathExists}
-          profile={profile}
-          sessionsAvailable={sessionsAvailable}
-          onOpenTasks={() => {
-            const firstRunning = groupDrawerSessions(sessions).running[0];
-            if (onOpenTask && firstRunning) {
-              onMemory({ ...memory, open: false, sessionId: null });
-              onOpenTask(firstRunning.sessionId);
-              return;
-            }
-            onMemory({ open: true, tab: 'tasks', sessionId: null });
-          }}
-          brief={brief.value ?? ''}
-          running={groupDrawerSessions(sessions).running}
-          modelLabel={modelLabel}
-          mountedSkillCount={capabilities.mountedSkillCount}
-          mountedMcpCount={capabilities.mountedMcpCount}
-          onOpenCapabilities={() => onMemory({ ...memory, open: true, tab: 'capabilities', sessionId: null })}
-          i18n={i18n}
-          onReveal={() => {
-            if (!path) return;
-            void clientApi.openPath(path, path, { mode: 'reveal', target: 'self' });
-          }}
-          onRebind={() => { void handleRebindFolder(); }}
-          rebinding={rebinding}
-          rebindFeedback={rebindFeedback}
-          onOpenSession={(sessionId) => {
-            if (onOpenTask) {
-              onMemory({ ...memory, open: false, sessionId: null });
-              onOpenTask(sessionId);
-              return;
-            }
-            onMemory({ open: true, tab: 'tasks', sessionId });
-          }}
-        />
-      ) : null}
+      {!inspect ? <div ref={paneRef} key={memory.tab} id={`bot-pane-${workspaceId}`} role={settingsTab ? 'tabpanel' : undefined} aria-labelledby={settingsTab ? `bot-tab-${workspaceId}-${settingsTab}` : undefined} tabIndex={0} className={`bot-drawer-pane${paneSettled ? '' : ' motion-enter-fade'}`}>
       {memory.tab === 'tasks' && !sessionsAvailable ? <p role="status">{i18n.t('projectAgent.chat.work.unavailableHint')}</p> : null}
       {memory.tab === 'tasks' && sessionsAvailable && !taskDetail ? (
         <TasksTab
@@ -421,7 +389,7 @@ export function BotProfileDrawer({
               task: session.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined });
           }}
           sessions={sessions}
-          onOpenObjective={(objectiveId) => onMemory({...memory,tab:'objectives',sessionId:null,objectiveId})}
+          onOpenObjective={(objectiveId) => onMemory({...memory,tab:'watch',sessionId:null,objectiveId})}
           history={history}
           goals={goals}
           onResume={async (sessionId) => {
@@ -464,7 +432,7 @@ export function BotProfileDrawer({
           onConversation={onTaskConversation}
         />
       ) : null}
-      {memory.tab === 'objectives' ? (
+      {memory.tab === 'watch' ? (
         <ObjectivesTab key={workspaceId} workspaceId={workspaceId} workspacePath={path} i18n={i18n} selectedId={memory.objectiveId}
           onOpenSession={(sessionId) => {
             if (onOpenTask) {
@@ -475,28 +443,32 @@ export function BotProfileDrawer({
             onMemory({ ...memory, tab: 'tasks', sessionId });
           }} onOpenAutomations={onOpenAutomations} />
       ) : null}
-      {memory.tab === 'capabilities' ? (
-        <BotCapabilitiesTab
-          capabilities={capabilities}
-          i18n={i18n}
-          onOpenGlobalPlugins={onOpenCapabilities}
-        />
+      {memory.tab === 'brain' ? (
+        <div className="bot-drawer-tab bot-brain-tab">
+          <BotPolicyFields profile={profile} models={modelControls.models} views={modelControls.views} busy={modelControls.busy} i18n={i18n}
+            modelFeedback={modelControls}
+            feedback={<BotModelFeedback state={modelControls} i18n={i18n} showSaving={false} />}
+            onChange={patch => patch.modelPolicy ? modelControls.save(patch.modelPolicy) : undefined} />
+          <BotCapabilitiesTab capabilities={capabilities} i18n={i18n}
+            onOpenGlobalPlugins={onOpenCapabilities} onOpenPermissions={() => selectTab('permissions')} />
+        </div>
       ) : null}
       {memory.tab === 'memory' && visible ? (
-        <MemoryTab workspaceId={workspaceId} global={isGlobalBotProfile(profile)} i18n={i18n} />
+        <div className="bot-memory-pane"><MemoryTab workspaceId={workspaceId} global={isGlobalBotProfile(profile)} i18n={i18n} /></div>
       ) : null}
-      {memory.tab === 'settings' ? (
-        <BotSettingsTab
-          workspaceId={workspaceId}
-          profile={profile}
-          modelControls={modelControls}
-          i18n={i18n}
-          onProfile={onProfile}
-          onDeleted={onDeleted}
-        >
-          {visible && onOpenRules && <BotRulesAndPermissions workspaceId={workspaceId}
+      {memory.tab === 'permissions' && visible ? (
+        <div className="bot-drawer-tab bot-permissions-tab">
+          <BotAccessControl workspaceId={workspaceId} i18n={i18n} variant="segments" />
+          {onOpenRules && <BotRulesAndPermissions workspaceId={workspaceId}
             conversationId={profile.agentConversationId} i18n={i18n} onOpenGlobal={() => onOpenRules()} />}
-        </BotSettingsTab>
+        </div>
+      ) : null}
+      {memory.tab === 'general' ? (
+        <BotSettingsTab workspaceId={workspaceId} profile={profile} i18n={i18n}
+          onProfile={onProfile} onDeleted={onDeleted} onOpenSettings={onOpenSettings}
+          responsibility={responsibility.value || undefined}
+          folder={{ path, pathExists, rebinding, feedback: rebindFeedback, onRebind: handleRebindFolder,
+            onReveal: () => { if (path) void clientApi.openPath(path, path, { mode: 'reveal', target: 'self' }); } }} />
       ) : null}
       </div> : null}
       {locateSessionId ? <span className="bot-drawer-sr" data-locate-session={locateSessionId} /> : null}

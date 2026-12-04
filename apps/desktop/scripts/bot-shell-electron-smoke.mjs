@@ -879,7 +879,7 @@ const fullSuites = [
   { id: 'shell-settings', run: async () => {
     if (workSurfaces) await selectBotByName(page, path.basename(fixture.bots[0].path));
     await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
-    assert.equal(await page.getByRole('tab', { name: '设置', exact: true }).getAttribute('aria-selected'), 'true');
+    assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
     await page.screenshot({ path: path.join(root, 'bot-profile.png') });
     if (workSurfaces) await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore, open: true });
     await page.locator(BOT_DETAIL_CLOSE).click();

@@ -22,7 +22,7 @@ test('关闭抽屉时把焦点还给触发按钮', () => {
   assert.match(drawer, /restoreFocusRef=\{triggerRef\}/);
   assert.match(source('project-agent/drawer/useBotDrawerFocus.ts'), /useFocusScope\(body, active, \{ trap: false, restore: trigger/);
   assert.match(source('app/hooks/useFocusScope.ts'), /previous\?\.isConnected[\s\S]*previous\.focus\(\{ preventScroll: true \}\)/);
-  assert.match(source('project-agent/drawer/useBotDrawerFocus.ts'), /body\.current\?\.contains\(event\.target\)[\s\S]*close\.current\(\)/);
+  assert.match(source('project-agent/drawer/useBotDrawerFocus.ts'), /body\.current\?\.contains\(target\)[\s\S]*close\.current\(\)/);
   assert.match(drawer, /from '\.\.\/\.\.\/app\/components\/Drawer'/);
 });
 
@@ -75,4 +75,14 @@ test('档案抽屉与页签共用单行关闭栏，顶栏按钮跨页签直接�
   assert.match(shell, /aria-expanded=\{currentDrawerMemory\.open && !inspect\}/);
   assert.match(shell, /current\.open && !inspect && detailsVisible\s*\?\s*closeDrawer\(current\) : openDrawer\(current, 'tasks'\)/);
   assert.equal(/current\.tab === 'settings'/.test(shell), false);
+});
+
+test('settings segments expose four destinations while history and watches keep their detail entry points', () => {
+  const drawer = source('project-agent/drawer/BotProfileDrawer.tsx');
+  assert.match(drawer, /const TABS = \['general', 'brain', 'memory', 'permissions'\]/);
+  assert.match(drawer, /memory\.tab === 'tasks' && sessionsAvailable/);
+  assert.match(drawer, /memory\.tab === 'watch' \? \([\s\S]*<ObjectivesTab/);
+  assert.match(drawer, /memory\.tab === 'memory' && visible \? \([\s\S]*<MemoryTab/);
+  assert.match(drawer, /status: 'conflicted'/);
+  assert.match(drawer, /<BotAccessControl workspaceId=\{workspaceId\} i18n=\{i18n\} variant="segments"/);
 });

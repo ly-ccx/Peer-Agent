@@ -684,6 +684,27 @@ export type TranslationKey =
   | 'projectAgent.drawer.back'
   | 'projectAgent.drawer.sceneBack'
   | 'projectAgent.drawer.missing'
+  | 'projectAgent.drawer.tab.general'
+  | 'projectAgent.drawer.tab.brain'
+  | 'projectAgent.drawer.tab.permissions'
+  | 'projectAgent.drawer.watchDetail'
+  | 'projectAgent.access.default'
+  | 'projectAgent.drawer.settings.proactivityHint'
+  | 'projectAgent.drawer.settings.planApprovalHint'
+  | 'projectAgent.drawer.settings.acceptanceHint'
+  | 'projectAgent.drawer.settings.communicationStyleSummary'
+  | 'projectAgent.drawer.settings.unknownOutcomeSummary'
+  | 'projectAgent.drawer.settings.customizeAvatar'
+  | 'projectAgent.drawer.settings.workshopTitle'
+  | 'projectAgent.drawer.settings.workshopDone'
+  | 'projectAgent.drawer.settings.peerIdentity'
+  | 'projectAgent.drawer.settings.projectIdentity'
+  | 'projectAgent.drawer.settings.openGlobal'
+  | 'projectAgent.drawer.settings.removeHint'
+  | 'projectAgent.drawer.settings.confirmRemove'
+  | 'projectAgent.drawer.settings.cancelDelete'
+  | 'projectAgent.drawer.settings.builtinsPermissions'
+  | 'projectAgent.capabilities.connected'
   | 'projectAgent.drawer.tab.overview'
   | 'projectAgent.drawer.tab.tasks'
   | 'projectAgent.drawer.tab.objectives'
@@ -2690,6 +2711,27 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.back': '任务列表',
     'projectAgent.drawer.sceneBack': '返回详情',
     'projectAgent.drawer.missing': '还没有',
+    'projectAgent.drawer.tab.general': "通用",
+    'projectAgent.drawer.tab.brain': "大脑与能力",
+    'projectAgent.drawer.tab.permissions': "权限与授权",
+    'projectAgent.drawer.watchDetail': "计划与守望详情",
+    'projectAgent.access.default': "默认执行权限（与聊天底栏同步）",
+    'projectAgent.drawer.settings.proactivityHint': '调整进展与风险的提醒频率。',
+    'projectAgent.drawer.settings.planApprovalHint': '设置开工前需要确认的任务范围。',
+    'projectAgent.drawer.settings.acceptanceHint': '选择完成任务后的签收方式。',
+    'projectAgent.drawer.settings.communicationStyleSummary': '调整回复的详略程度与表达口吻。',
+    'projectAgent.drawer.settings.unknownOutcomeSummary': '由宿主核对证据后决定是否结束占用。',
+    'projectAgent.drawer.settings.customizeAvatar': "更换形象",
+    'projectAgent.drawer.settings.workshopTitle': "小猫形象工坊",
+    'projectAgent.drawer.settings.workshopDone': "完成",
+    'projectAgent.drawer.settings.peerIdentity': "全局机器人",
+    'projectAgent.drawer.settings.projectIdentity': "项目机器人",
+    'projectAgent.drawer.settings.openGlobal': "打开全局设置",
+    'projectAgent.drawer.settings.removeHint': "从工作空间移除此机器人",
+    'projectAgent.drawer.settings.confirmRemove': "确认删除",
+    'projectAgent.drawer.settings.cancelDelete': "取消",
+    'projectAgent.drawer.settings.builtinsPermissions': "由权限与授权控制",
+    'projectAgent.capabilities.connected': "已连接",
     'projectAgent.drawer.tab.overview': '概况',
     'projectAgent.drawer.tab.tasks': '任务',
     'projectAgent.drawer.tab.objectives': '目标',
@@ -4434,6 +4476,27 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.back': 'Back to tasks',
     'projectAgent.drawer.sceneBack': 'Back to details',
     'projectAgent.drawer.missing': 'None yet',
+    'projectAgent.drawer.tab.general': "General",
+    'projectAgent.drawer.tab.brain': "Brain & Tools",
+    'projectAgent.drawer.tab.permissions': "Permissions",
+    'projectAgent.drawer.watchDetail': "Plan and watch details",
+    'projectAgent.access.default': "Default access (synced with chat)",
+    'projectAgent.drawer.settings.proactivityHint': 'Adjust how often the bot surfaces progress and risks.',
+    'projectAgent.drawer.settings.planApprovalHint': 'Choose which tasks need plan approval before work begins.',
+    'projectAgent.drawer.settings.acceptanceHint': 'Choose how finished tasks are accepted.',
+    'projectAgent.drawer.settings.communicationStyleSummary': 'Adjust how detailed and formal replies are.',
+    'projectAgent.drawer.settings.unknownOutcomeSummary': 'Let the host verify evidence before releasing blocked work.',
+    'projectAgent.drawer.settings.customizeAvatar': "Customize avatar",
+    'projectAgent.drawer.settings.workshopTitle': "Cat avatar workshop",
+    'projectAgent.drawer.settings.workshopDone': "Done",
+    'projectAgent.drawer.settings.peerIdentity': "Global bot",
+    'projectAgent.drawer.settings.projectIdentity': "Project bot",
+    'projectAgent.drawer.settings.openGlobal': "Open global settings",
+    'projectAgent.drawer.settings.removeHint': "Remove this bot from the workspace",
+    'projectAgent.drawer.settings.confirmRemove': "Confirm removal",
+    'projectAgent.drawer.settings.cancelDelete': "Cancel",
+    'projectAgent.drawer.settings.builtinsPermissions': "Managed in Permissions",
+    'projectAgent.capabilities.connected': "Connected",
     'projectAgent.drawer.tab.overview': 'Overview',
     'projectAgent.drawer.tab.tasks': 'Tasks',
     'projectAgent.drawer.tab.objectives': 'Objectives',

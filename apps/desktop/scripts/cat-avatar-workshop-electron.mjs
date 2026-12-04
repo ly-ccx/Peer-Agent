@@ -28,6 +28,7 @@ function prepare(theme, locale) {
     appearance: { mode: theme, palette: 'default' },
     projectAgent: { shell: 'bots', shellIntroDismissed: true },
   }));
+  writeFileSync(path.join(home, '.native-cli-fixture'), 'isolated');
   writeFileSync(path.join(home, '.synthetic-vault-key'), Buffer.alloc(32, 46), { mode: 0o600 });
   const entry = path.join(top, 'entry.mjs');
   writeFileSync(entry, `
@@ -87,21 +88,27 @@ async function launch({ top, home, temp, entry }, scenario, callback) {
 }
 
 async function openWorkshop(page, { widthSteps = 3 } = {}) {
-  const peer = page.locator('.bot-row-global');
+  const peer = page.locator('[data-entry^="bot:"]').filter({ hasText: /^Peer$/ });
   await peer.waitFor();
-  const workspaceId = (await peer.getAttribute('id')).slice('bot-row-'.length);
-  if (!await peer.evaluate(node => node.classList.contains('is-open'))) await peer.click();
-  const toggle = page.locator('[data-profile-drawer]');
-  const workshop = page.locator('.bot-drawer-dock.is-open .bot-cat-studio');
+  const workspaceId = (await peer.getAttribute('data-entry')).slice('bot:'.length);
+  await page.locator('.bot-main-title').filter({ hasText: /^Peer$/ }).waitFor();
+  const toggle = page.getByRole('button', { name: /^(机器人设置|Bot settings)$/ });
+  const workshop = page.locator('.bot-workshop-modal .bot-cat-studio');
+  const customize = page.getByRole('button', { name: /^(更换形象|Customize avatar)$/ });
   if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
-  await workshop.waitFor();
+  await customize.waitFor();
+  assert.equal(await page.locator('.bot-settings-hero-avatar').count(), 1);
+  assert.equal(await page.locator('.bot-overview-folder').count(), 0);
   if (widthSteps !== null) {
     const resizer = page.locator('.bot-drawer-resizer');
     await resizer.press('Home');
     for (let step = 0; step < widthSteps; step++) await resizer.press('ArrowLeft');
   }
+  assert.equal(await workshop.count(), 0);
+  await customize.click();
+  await workshop.waitFor();
   await workshop.scrollIntoViewIfNeeded();
-  return { workspaceId, workshop };
+  return { workspaceId, workshop, customize };
 }
 
 const size = locator => locator.evaluate(node => {
@@ -132,7 +139,10 @@ async function runTheme(theme) {
   let file;
   let saved;
   await launch(dirs, theme, async (app, page) => {
-    const { workspaceId, workshop } = await openWorkshop(page);
+    const viewport = page.viewportSize();
+    const { workspaceId, workshop, customize } = await openWorkshop(page);
+    const compactDrawer = await size(page.locator('.bot-drawer-body'));
+    await page.setViewportSize({ width: 398, height: viewport.height });
     file = path.join(dirs.home, 'projects', workspaceId, 'profile.json');
     assert.deepEqual(readAvatar(file), { kind: 'generated', shape: 'star', color: '#6474e5', variant: 0, head: 'none', neck: 'moon', backdrop: true });
     assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
@@ -222,7 +232,8 @@ async function runTheme(theme) {
       selected: await size(workshop.getByTestId('avatar-coat-square')),
     };
     for (const node of [record.geometry.drawer, record.geometry.workshop]) assert.ok(node.scrollWidth <= node.clientWidth, JSON.stringify(node));
-    assert.equal(record.geometry.drawer.width, 368);
+    assert.equal(compactDrawer.width, 368);
+    assert.ok(record.geometry.workshop.width < 380);
     assert.ok(record.geometry.workshop.height <= 490);
     assert.deepEqual([record.geometry.hero.width, record.geometry.hero.height, record.geometry.hero.radius], [74, 74, '22px']);
     assert.deepEqual([record.geometry.coat.width, record.geometry.swatch.width, record.geometry.tabs.height, record.geometry.grid.gap], [40, 25, 36, '6px']);
@@ -260,6 +271,16 @@ async function runTheme(theme) {
     saved = readAvatar(file);
     assert.deepEqual(saved, { kind: 'generated', shape: 'square', color: '#55bac7', variant: 0, head: 'beret', neck: 'sweater', backdrop: true });
     record.persistence = { avatar: saved, failureRecovered: true };
+    await page.setViewportSize(viewport);
+    await page.keyboard.press('Escape');
+    await workshop.waitFor({ state: 'detached' });
+    assert.equal(await customize.evaluate(node => node === document.activeElement), true);
+    const avatar = page.getByRole('button', { name: '小猫形象工坊', exact: true });
+    await avatar.click();
+    await workshop.waitFor();
+    await page.locator('.bot-workshop-backdrop').click({ position: { x: 4, y: 4 } });
+    await workshop.waitFor({ state: 'detached' });
+    assert.equal(await avatar.evaluate(node => node === document.activeElement), true);
 
   });
 
@@ -290,8 +311,12 @@ try {
     const card = await size(workshop);
     assert.ok(drawer.scrollWidth <= drawer.clientWidth);
     assert.ok(card.scrollWidth <= card.clientWidth);
+    const modal = page.getByRole('dialog', { name: 'Cat avatar workshop' });
+    await modal.getByRole('button', { name: 'Done', exact: true }).click();
+    await modal.waitFor({ state: 'detached' });
     const resizer = page.locator('.bot-drawer-resizer');
     await resizer.press('End');
+    await page.getByRole('button', { name: 'Customize avatar', exact: true }).click();
     assert.equal((await size(workshop.locator('.bot-cat-hero-portrait'))).width, 84);
     assert.equal((await size(workshop.getByRole('button', { name: 'Mint green', exact: true }))).width, 28);
     measurements.scenarios.push({ theme: 'light', locale: 'en-US', drawer, card, standardPortrait: 84, standardSwatch: 28 });

@@ -38,7 +38,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.locator('.bot-work-panel .matter-icon-button').click();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  for (const name of ['概况', '目标', '能力', '记忆', '设置']) {
+  for (const name of ['通用', '记忆', '权限与授权', '大脑与能力']) {
     await page.getByRole('tab', { name, exact: true }).click();
     await page.locator('.bot-drawer-pane').waitFor();
   }
@@ -63,7 +63,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await checkEffortStability({ page, slider: page.getByRole('slider'), strength: compactPicker, until, getBot, failNext,
     report, captureDirectory, highEffort: model.reasoningEffortLevels.at(-1), scope: 'composer' });
   await page.keyboard.press('Escape');
-  assert.equal(await page.locator('.bot-settings-tab').isVisible(), true);
+  assert.equal(await page.locator('.bot-brain-tab').isVisible(), true);
   await page.locator('.model-selection-popover').waitFor({ state: 'detached' });
   await page.screenshot({ path: path.join(captureDirectory, 'surface-drawer-effort-wide.png') });
   await page.locator(BOT_DETAIL_CLOSE).click();
@@ -72,7 +72,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.setViewportSize({ width: 760, height: 860 });
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
   await page.locator(BOT_DETAIL_SURFACE).waitFor();
-  await page.getByRole('tab', { name: '设置', exact: true }).click();
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
   await page.screenshot({ path: path.join(captureDirectory, 'surface-drawer-narrow.png') });
   assert.equal(await page.locator(BOT_DETAIL_SURFACE).evaluate(panel => {
     const { left, right, top, bottom, width } = panel.getBoundingClientRect();
@@ -92,7 +92,7 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   assert.equal(await composer.inputValue(), 'SURFACE_MOTION_DRAFT');
   assert.deepEqual(report.pageErrors, []);
-  report.surfaceMotion = { settingsSections: sections, drawerTabs: 5, draftRetained: true, menuReversal: true,
+  report.surfaceMotion = { settingsSections: sections, drawerTabs: 4, draftRetained: true, menuReversal: true,
     keyboardAndFocus: true, disclosure: true, sideAndCompact: true, reducedMotion: true,
     effortSaveAndFailure: true, composerSaveWithDrawerOpen: true, noPageErrors: true };
   report.checks.push('surface motion: settings navigation, menu reversal, draft/focus, drawer tabs and native disclosure, delayed/failing effort with open drawer, side/compact resources and reduced motion');

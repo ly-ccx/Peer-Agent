@@ -362,7 +362,7 @@ async function concierge(theme, narrow = false) {
     await draft().fill('跳转回来继续写');
   }
 
-  await page.locator('[data-profile-drawer]').click();
+  await page.getByRole('button', { name: '机器人设置', exact: true }).click();
   const pin = page.getByRole('switch', { name: '在侧栏置顶', exact: true });
   const hide = page.getByRole('switch', { name: '在侧栏隐藏', exact: true });
   await pin.scrollIntoViewIfNeeded();

@@ -45,7 +45,10 @@ export function ApprovalRules({ zh, workspaceId, ruleId, names }: {
         operationId: crypto.randomUUID(),
       });
       if (!result.ok) throw new Error(result.code);
-      if (document.activeElement === trigger) historyFilter.current?.focus({ preventScroll: true });
+      // The vault notification can remove the revoked row before its receipt arrives.
+      if (document.activeElement === trigger || document.activeElement === document.body) {
+        historyFilter.current?.focus({ preventScroll: true });
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -61,7 +64,9 @@ export function ApprovalRules({ zh, workspaceId, ruleId, names }: {
   };
   return (
     <section className="ws-approval-rules">
-      <h3>{zh ? '审批规则' : 'Approval rules'}</h3>
+      <h3>{workspaceId
+        ? (zh ? '当前机器人长期批准' : 'This bot’s standing approvals')
+        : (zh ? '审批规则' : 'Approval rules')}{workspaceId && ledger.data ? ` · ${ledger.data.length}` : ''}</h3>
       <label>
         <input ref={historyFilter} type="checkbox" checked={revoked} onChange={e => setRevoked(e.target.checked)} />{' '}
         {zh ? '包含已撤销' : 'Include revoked'}

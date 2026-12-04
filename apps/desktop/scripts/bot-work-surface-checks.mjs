@@ -194,9 +194,9 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   assert.equal(await page.locator('.bot-composer textarea').isVisible(), true);
   checks.push('waiting work stays a factual status in reply and the work panel; named main bot owns follow-up, optional detail returns to main dialogue');
   report.delegatedWorkHandoff = { reply: true, workPanel: true, noDirectHandling: true, detailReturnsToBot: true, hintChecks };
-  // The detail visit remembers Tasks; restore Overview for the following evidence-return case.
+  // The detail visit remembers Tasks; restore General for the following evidence-return case.
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '概况', exact: true }).click();
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
   await page.locator(BOT_DETAIL_CLOSE).click();
   await openReplyDetails(page, reply);
   change([{ ...initial.sessions[0], status: 'result_ready' }]);
@@ -273,10 +273,10 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   checks.push('a reply detail closes to the conversation without scrolling after its opener is virtualized away');
   await scrollToBotMessage(page, reply);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '概况', exact: true }).click();
-  await page.locator('.bot-overview-identity').waitFor();
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
+  await page.locator('.bot-settings-hero').waitFor();
   assert.equal(await page.locator('.bot-process').count(), 0);
-  assert.match(await page.locator('.bot-overview-identity').innerText(), /负责这个项目的工作协调/);
+  assert.match(await page.locator('.bot-settings-hero-actions > span').getAttribute('title'), /负责这个项目的工作协调/);
   await page.locator('.bot-drawer-body').screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'bot-overview.png') });
   checks.push('evidence has its own detail view; returning shows bot identity and responsibility, with no execution log');
 
@@ -324,12 +324,12 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
 
   await openReplyDetails(page, reply);
   await context.waitFor();
-  assert.equal(await page.locator('.bot-memory-tab, .bot-overview-tab').count(), 0);
+  assert.equal(await page.locator('.bot-memory-tab, .bot-settings-tab').count(), 0);
   await closeReplyDetails(page);
   await page.getByRole('button', { name: '机器人设置', exact: true }).click();
-  await page.getByRole('tab', { name: '概况', exact: true }).click();
-  await page.locator('.bot-overview-identity').waitFor();
-  assert.equal(await page.getByRole('tab', { name: '概况', exact: true }).getAttribute('aria-selected'), 'true');
+  await page.getByRole('tab', { name: '通用', exact: true }).click();
+  await page.locator('.bot-settings-hero').waitFor();
+  assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator('.bot-turn-process').count(), 0);
   await until(() => page.locator(BOT_DETAIL_SURFACE).evaluate(node =>
     node.getBoundingClientRect().width > 0 && !node.getAnimations({ subtree: true }).some(animation =>
