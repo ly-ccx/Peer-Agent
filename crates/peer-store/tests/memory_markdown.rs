@@ -144,6 +144,7 @@ fn nine_keys_quoted_yaml_round_trip_timestamps_and_project_anchors() {
     let store = fixture.store();
     fs::write(fixture.root.path().join("bound/README.md"), "anchor").unwrap();
     let metadata = MemoryFrontmatter {
+        details: Default::default(),
         id: ID.into(),
         title: "'true': 文档".into(),
         kind: MemoryKind::Procedure,

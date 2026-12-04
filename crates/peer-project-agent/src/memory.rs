@@ -6,14 +6,22 @@
 //! JSONL is the canonical source of truth; the SQLite index is a disposable cache.
 
 pub mod admission;
+mod belief;
 pub mod conflict;
 pub mod curator;
 pub mod episodes;
 pub mod file_anchors;
+pub(crate) mod hot;
 pub mod index;
 pub mod maintenance;
+pub mod managed;
 pub mod migration;
+#[cfg(test)]
+mod phase_one_tests;
 pub mod policy;
+pub(crate) mod proposal;
+mod queue;
+pub mod review;
 mod search;
 pub(crate) use search::MemorySearch;
 pub mod snapshot;
@@ -129,13 +137,15 @@ pub fn is_effective_memory(item: &MemoryItem, at_ms: i64) -> bool {
     if item.status != "active" || item.needs_reverify == Some(true) {
         return false;
     }
-    if item.pinned || item.kind == "responsibility" {
-        return true;
-    }
-    if let Some(ref exp) = item.expires_at
-        && parse_iso_ms(exp).is_some_and(|ms| ms <= at_ms)
+    if item
+        .expires_at
+        .as_deref()
+        .is_some_and(|exp| expiry_ms(exp).is_none_or(|ms| ms <= at_ms))
     {
         return false;
+    }
+    if item.pinned || item.kind == "responsibility" {
+        return true;
     }
     if item.kind == "preference" && item.trust == "inferred" {
         let reference = item
@@ -151,10 +161,31 @@ pub fn is_effective_memory(item: &MemoryItem, at_ms: i64) -> bool {
     true
 }
 
+fn expiry_ms(exp: &str) -> Option<i64> {
+    parse_iso_ms(exp).or_else(|| {
+        Some(
+            time::Date::parse(exp, &time::format_description::well_known::Iso8601::DATE)
+                .ok()?
+                .midnight()
+                .assume_utc()
+                .unix_timestamp()
+                * 1000,
+        )
+    })
+}
+
 fn valid_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "fact" | "preference" | "decision" | "procedure" | "responsibility"
+        "fact"
+            | "preference"
+            | "decision"
+            | "procedure"
+            | "responsibility"
+            | "project_preference"
+            | "user_preference"
+            | "user_profile"
+            | "cross_project_rule"
     )
 }
 
@@ -194,7 +225,10 @@ fn normalize_item(mut item: MemoryItem) -> Option<MemoryItem> {
     }
     match item.scope.as_str() {
         "project" => {
-            if item.kind == "preference" {
+            if matches!(
+                item.kind.as_str(),
+                "preference" | "user_preference" | "user_profile" | "cross_project_rule"
+            ) {
                 return None;
             }
             if !item
@@ -206,7 +240,10 @@ fn normalize_item(mut item: MemoryItem) -> Option<MemoryItem> {
             }
         }
         "user" => {
-            if item.kind != "preference" {
+            if !matches!(
+                item.kind.as_str(),
+                "preference" | "user_preference" | "user_profile" | "cross_project_rule"
+            ) {
                 return None;
             }
             item.workspace_id = None;
@@ -340,22 +377,7 @@ impl AdmittedIndex {
             .into_iter()
             .filter(|row| is_effective_memory(row, now))
             .collect();
-        let expires = items
-            .iter()
-            .filter(|row| !row.pinned && row.kind != "responsibility")
-            .filter_map(|row| {
-                let inferred = (row.kind == "preference" && row.trust == "inferred")
-                    .then(|| parse_iso_ms(row.last_used_at.as_deref().unwrap_or(&row.created_at)))
-                    .flatten()
-                    .and_then(|at| at.checked_add(INFERRED_STALE_MS));
-                row.expires_at
-                    .as_deref()
-                    .and_then(parse_iso_ms)
-                    .into_iter()
-                    .chain(inferred)
-                    .min()
-            })
-            .min();
+        let expires = items.iter().filter_map(search::next_expiry).min();
         let index = MemoryIndex::in_memory()?;
         index.rebuild(&items)?;
         Ok(Self {
@@ -479,6 +501,13 @@ impl MemoryStore {
 
     /// Write a stated or verified memory item. Rejects secrets and `inferred` via tool path.
     pub fn write(&self, req: &WriteMemoryRequest<'_>) -> Result<MemoryItem, ProjectError> {
+        self.write_details(req, Map::new())
+    }
+    fn write_details(
+        &self,
+        req: &WriteMemoryRequest<'_>,
+        details: Map<String, Value>,
+    ) -> Result<MemoryItem, ProjectError> {
         let _writer = migration::legacy_write_guard(&self.data_home)?;
         if req.trust == "inferred" {
             return Err(ProjectError::code("INFERRED_NOT_ALLOWED"));
@@ -491,7 +520,7 @@ impl MemoryStore {
             .workspace_id
             .is_some_and(|id| is_global_bot(&self.data_home, id));
         let candidate = MemoryItem {
-            id: format!("mem-{}", uuid::Uuid::new_v4()),
+            id: peer_protocol::memory::new_memory_id(),
             scope: if global { "user" } else { req.scope }.to_owned(),
             kind: req.kind.to_owned(),
             text: req.text.to_owned(),
@@ -515,7 +544,7 @@ impl MemoryStore {
             superseded_by: None,
             maintenance_reason: None,
             conflicts_with: None,
-            extra: Map::new(),
+            extra: details,
         };
         let mut item =
             normalize_item(candidate).ok_or_else(|| ProjectError::code("INVALID_MEMORY"))?;
@@ -525,8 +554,44 @@ impl MemoryStore {
             _ => return Err(ProjectError::code("INVALID_MEMORY")),
         };
         let existing = self.fold_file(&file);
+        if let Some(same) = existing.iter().find(|old| {
+            old.status == "active"
+                && old.scope == item.scope
+                && old.kind == item.kind
+                && old.extra.get("applicability") == item.extra.get("applicability")
+                && old.topic_key == item.topic_key
+                && old.topic_value == item.topic_value
+                && old.text.trim().eq_ignore_ascii_case(item.text.trim())
+                && old.expires_at == item.expires_at
+                && old.file_anchors == item.file_anchors
+        }) {
+            let mut confirmed = same.clone();
+            if item
+                .source_refs
+                .iter()
+                .all(|reference| confirmed.source_refs.contains(reference))
+            {
+                return Ok(confirmed);
+            }
+            confirmed.confirmed_count = confirmed.confirmed_count.saturating_add(1);
+            for reference in item.source_refs {
+                if !confirmed.source_refs.contains(&reference)
+                    && confirmed.source_refs.len() < REF_COUNT_MAX
+                {
+                    confirmed.source_refs.push(reference);
+                }
+            }
+            self.append_item(&file, &confirmed)?;
+            return Ok(confirmed);
+        }
+        item.extra.insert(
+            "revision".into(),
+            serde_json::json!(peer_protocol::memory::MemoryRevision::from_bytes(
+                item.text.as_bytes()
+            )),
+        );
         let created_at = item.created_at.clone();
-        self.apply_conflict_decision(&file, &existing, &mut item, &created_at);
+        self.apply_conflict_decision(&file, &existing, &mut item, &created_at)?;
         self.append_item(&file, &item)?;
         if item.status == "active"
             && let Ok(idx_path) = self.index_file(item.workspace_id.as_deref())
@@ -537,27 +602,44 @@ impl MemoryStore {
         Ok(item)
     }
 
+    fn retire_version(&self, item: &MemoryItem, reason: &str) -> Result<(), ProjectError> {
+        let reference = crate::matter::memory::legacy_ref(item)
+            .ok_or_else(|| ProjectError::code("invalid_id"))?;
+        let db = migration::open_memory_governance(&self.data_home)?;
+        let op = crate::sha256_json(&serde_json::json!([reason, reference]));
+        db.retire_legacy_revision(
+            &reference,
+            &op,
+            parse_iso_ms(&now_iso()).unwrap_or_default(),
+        )
+        .map_err(|e| ProjectError::code(e.as_str()))?;
+        Ok(())
+    }
+
     fn apply_conflict_decision(
         &self,
         file: &Path,
         existing: &[MemoryItem],
         item: &mut MemoryItem,
         at: &str,
-    ) {
+    ) -> Result<(), ProjectError> {
         let dec = memory_conflict_decision(item, existing);
         if !dec.replace_ids.is_empty() {
+            item.extra
+                .insert("supersedes".into(), serde_json::json!(dec.replace_ids));
             let replace_set: std::collections::HashSet<&str> =
                 dec.replace_ids.iter().map(String::as_str).collect();
             for old in existing {
                 if !replace_set.contains(old.id.as_str()) {
                     continue;
                 }
+                self.retire_version(old, "superseded")?;
                 let mut superseded = old.clone();
                 superseded.status = "forgotten".to_owned();
                 superseded.superseded_by = Some(item.id.clone());
                 superseded.forget_reason = Some("superseded".to_owned());
                 superseded.updated_at = at.to_owned();
-                let _ = self.append_item(file, &superseded);
+                self.append_item(file, &superseded)?;
                 if let Ok(idx_path) = self.index_file(superseded.workspace_id.as_deref())
                     && let Ok(idx) = MemoryIndex::open(&idx_path)
                 {
@@ -573,6 +655,7 @@ impl MemoryStore {
                 if !conflict_set.contains(old.id.as_str()) {
                     continue;
                 }
+                self.retire_version(old, "conflict")?;
                 let mut flagged = old.clone();
                 let mut list = flagged.conflicts_with.clone().unwrap_or_default();
                 if !list.contains(&item.id) {
@@ -582,7 +665,7 @@ impl MemoryStore {
                 flagged.conflict_id = Some(conflict_id.clone());
                 flagged.status = "conflicted".to_owned();
                 flagged.updated_at = at.to_owned();
-                let _ = self.append_item(file, &flagged);
+                self.append_item(file, &flagged)?;
                 if let Ok(idx_path) = self.index_file(flagged.workspace_id.as_deref())
                     && let Ok(idx) = MemoryIndex::open(&idx_path)
                 {
@@ -593,6 +676,7 @@ impl MemoryStore {
             item.conflicts_with = Some(dec.conflict_ids);
             item.status = "conflicted".to_owned();
         }
+        Ok(())
     }
 
     pub fn get(&self, workspace_id: Option<&str>, id: &str) -> Option<MemoryItem> {
@@ -612,6 +696,13 @@ impl MemoryStore {
         &self,
         req: &WriteCuratedMemoryRequest<'_>,
     ) -> Result<MemoryItem, ProjectError> {
+        self.write_curated_with_details(req, None)
+    }
+    fn write_curated_with_details(
+        &self,
+        req: &WriteCuratedMemoryRequest<'_>,
+        condition: Option<Value>,
+    ) -> Result<MemoryItem, ProjectError> {
         let _writer = migration::legacy_write_guard(&self.data_home)?;
         if memory_secret_reason(req.text).is_some() {
             return Err(ProjectError::code("sensitive"));
@@ -621,7 +712,7 @@ impl MemoryStore {
             .workspace_id
             .is_some_and(|id| is_global_bot(&self.data_home, id));
         let candidate = MemoryItem {
-            id: format!("mem-{}", uuid::Uuid::new_v4()),
+            id: peer_protocol::memory::new_memory_id(),
             scope: if global { "user" } else { req.scope }.to_owned(),
             kind: req.kind.to_owned(),
             text: req.text.to_owned(),
@@ -655,8 +746,11 @@ impl MemoryStore {
             _ => return Err(ProjectError::code("INVALID_MEMORY")),
         };
 
+        if let Some(condition) = condition {
+            item.extra.insert("applicability".into(), condition);
+        }
         let existing = self.fold_file(&file);
-        self.apply_conflict_decision(&file, &existing, &mut item, &at);
+        self.apply_conflict_decision(&file, &existing, &mut item, &at)?;
 
         self.append_item(&file, &item)?;
         if item.status == "active"
@@ -923,7 +1017,7 @@ impl MemoryStore {
                     epoch,
                     &key,
                     rows,
-                    |row| &row.id,
+                    crate::matter::memory::legacy_ref,
                 ) else {
                     return Ok(vec![]);
                 };
@@ -1139,7 +1233,7 @@ impl MemoryStore {
         current.forget_reason = None;
         current.updated_at = at.clone();
         let existing = self.fold_file(&file);
-        self.apply_conflict_decision(&file, &existing, &mut current, &at);
+        self.apply_conflict_decision(&file, &existing, &mut current, &at)?;
         self.append_item(&file, &current)?;
         self.sync_index_item(Some(workspace_id), &current);
         Ok((current, false))
@@ -1189,7 +1283,7 @@ impl MemoryStore {
         Ok((current, false))
     }
 
-    /// Replace an active visible memory with a newly created `stated` item referencing `edit:<id>`.
+    /// Append a stated revision to the same identity, retaining the original source references.
     /// Returns `(new_item, revoked_id)`.
     pub fn revise_stated(
         &self,
@@ -1209,42 +1303,29 @@ impl MemoryStore {
         if current.status != "active" {
             return Err(ProjectError::code("NOT_FOUND"));
         }
-        let at = now_iso();
         let revoked_id = current.id.clone();
-        let mut forgotten = current.clone();
-        forgotten.status = "forgotten".to_owned();
-        forgotten.forget_reason = Some("edited".to_owned());
-        forgotten.updated_at = at.clone();
-        self.append_item(&file, &forgotten)?;
-        self.sync_index_item(Some(workspace_id), &forgotten);
+        if current.text == trimmed {
+            return Ok((current, revoked_id));
+        }
+        self.retire_version(&current, "edit")?;
 
-        let record = MemoryItem {
-            id: format!("mem-{}", uuid::Uuid::new_v4()),
-            scope: current.scope,
-            kind: current.kind,
-            text: trimmed.to_owned(),
-            trust: "stated".to_owned(),
-            source_refs: vec![format!("edit:{revoked_id}")],
-            pinned: current.pinned,
-            status: "active".to_owned(),
-            confirmed_count: 1,
-            created_at: at.clone(),
-            updated_at: at,
-            last_used_at: None,
-            workspace_id: current.workspace_id,
-            anchor_message_id: None,
-            forget_reason: None,
-            expires_at: None,
-            topic_key: None,
-            topic_value: None,
-            file_anchors: None,
-            needs_reverify: None,
-            conflict_id: None,
-            superseded_by: None,
-            maintenance_reason: None,
-            conflicts_with: None,
-            extra: Map::new(),
-        };
+        let mut record = current;
+        record.text = trimmed.to_owned();
+        record.updated_at = now_iso();
+        record.trust = "stated".into();
+        let edit = format!("edit:{}", record.id);
+        if !record.source_refs.contains(&edit) {
+            if record.source_refs.len() == REF_COUNT_MAX {
+                record.source_refs.remove(0);
+            }
+            record.source_refs.push(edit);
+        }
+        record.extra.insert(
+            "revision".into(),
+            serde_json::json!(peer_protocol::memory::MemoryRevision::from_bytes(
+                record.text.as_bytes()
+            )),
+        );
         self.append_item(&file, &record)?;
         self.sync_index_item(Some(workspace_id), &record);
         Ok((record, revoked_id))
@@ -1302,7 +1383,7 @@ mod tests {
                     epoch,
                     &migration::read_purge_key(dir.path()).unwrap(),
                     project,
-                    |row| &row.id,
+                    crate::matter::memory::legacy_ref,
                 )
                 .unwrap();
             }
@@ -1582,11 +1663,12 @@ mod tests {
             .unwrap();
         assert_eq!(revoked_id, item.id);
         assert_eq!(revised.trust, "stated");
-        assert_eq!(revised.source_refs, vec![format!("edit:{}", item.id)]);
         assert_eq!(
-            store.get(Some("ws-1"), &item.id).unwrap().status,
-            "forgotten"
+            revised.source_refs,
+            vec!["m-user".to_string(), format!("edit:{}", item.id)]
         );
+        assert_eq!(revised.id, item.id);
+        assert_eq!(store.get(Some("ws-1"), &item.id).unwrap().status, "active");
 
         // Seed a TS-shaped conflict pair (same timestamp -> conflicted) and resolve it.
         let project_file = store.project_file("ws-1").unwrap();

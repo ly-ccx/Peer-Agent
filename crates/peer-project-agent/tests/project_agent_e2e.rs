@@ -582,6 +582,59 @@ async fn stale_approval_recovery_and_lease_handoff() {
 }
 
 #[tokio::test]
+async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply() {
+    let home = tempdir().unwrap();
+    let path = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(path.path(), Some("MemoryBot")).unwrap();
+    let anchor = input_message_id("missed").unwrap();
+    host.submit_user_input(
+        &entry.workspace_id,
+        "missed",
+        "记住本项目文档使用中文",
+        None,
+    )
+    .unwrap();
+    let server = start_mock_server(vec![
+        Box::new(|_| sse_text("收到。")),
+        Box::new(move |req| {
+            assert!(req["tools"].as_array().is_none_or(Vec::is_empty));
+            sse_text(&json!({(anchor.clone()):{"kind":"project_preference","text":"本项目文档使用中文"}}).to_string())
+        }),
+    ]);
+    host.tick(
+        &entry.workspace_id,
+        &mock_model(&server.endpoint),
+        json!({}),
+        &mut AutoAllowPermission,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let items = host.memory().list(&MemoryFilter {
+        workspace_id: Some(&entry.workspace_id),
+        ..Default::default()
+    });
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "本项目文档使用中文");
+    let history = host
+        .conversations()
+        .read_committed(
+            profile.agent_conversation_id.as_deref().unwrap(),
+            None,
+            1024 * 1024,
+        )
+        .unwrap()
+        .history;
+    assert!(
+        history
+            .messages
+            .iter()
+            .any(|m| m["kind"] == "agent_reply" && m["meta"]["learned"][0]["id"] == items[0].id)
+    );
+}
+
+#[tokio::test]
 async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_and_evidence() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -594,7 +647,7 @@ async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_a
     host.submit_user_input(
         &entry.workspace_id,
         input_id,
-        "Remember our architecture and create a migration objective",
+        "Remember our architecture: 仓库采用 Rust 原生 Ratatui 架构. Create a migration objective.",
         None,
     )
     .unwrap();
@@ -2859,7 +2912,7 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
     host.submit_user_input(
         &entry.workspace_id,
         "in-wc-1",
-        "Check release checklist and deploy token sk-secret9876543210abcdef",
+        "Check release checklist and deploy token sk-secret9876543210abcdef. Always keep checklists concise",
         None,
     )
     .unwrap();
@@ -3019,7 +3072,8 @@ async fn working_context_notes_handoff_and_work_history_redaction_via_coordinati
         Box::new(|req| {
             let out = last_tool_result_json(req).expect("valid memory_remember output");
             assert_eq!(out["ok"], true);
-            assert_eq!(out["item"]["scope"], "user");
+            assert_eq!(out["item"]["scope"], "project");
+            assert_eq!(out["item"]["kind"], "project_preference");
             assert_eq!(out["item"]["trust"], "stated");
             sse_tool_call(
                 "wc-9",
@@ -4625,6 +4679,58 @@ async fn seven_phase_project_recovery_barrier_persists_recovery_json_and_re_runs
 }
 
 #[tokio::test]
+async fn governed_matter_queue_requires_evidence_quote_and_paraphrase_entailment() {
+    use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
+    let home = tempdir().unwrap();
+    let path = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (project, _) = host.bind_workspace(path.path(), Some("Curator")).unwrap();
+    let ws = &project.workspace_id;
+    let db = peer_project_agent::memory::migration::open_memory_governance(home.path()).unwrap();
+    let at = peer_project_agent::now_iso();
+    let scope = peer_protocol::memory::MemoryScopeKey::project(ws).unwrap();
+    let quote = "The project stores preferences in its own SQLite database.";
+    fs::create_dir_all(home.path().join("goal-plans")).unwrap();
+    fs::write(home.path().join("goal-plans/evidence-index.jsonl"),format!("{}\n",json!({"evidenceRef":"ev-db","createdAt":at,"workspaceId":ws,"sessionId":"s1","bodyPreview":{"kind":"observation","text":quote}}))).unwrap();
+    db.save_candidate(&CandidateRecord{scope:scope.clone(),id:"matter-verified".into(),revision:1,channel:CandidateChannel::Verification,state:CandidateState::Queued,user_key:"local-user".into(),preference_key:None,payload:Some(json!({"sourceKind":"matter_delivery","trust":"verified","sessionId":"s1","evidenceRefs":["ev-db"],"summary":"Storage verified"})),refs:vec![],created_ms:1,updated_ms:1},&||false).unwrap();
+    let server = start_mock_server(vec![
+        Box::new(move |_| {
+            sse_text(&json!({"candidates":[{"kind":"fact","trust":"verified","operation":"ADD","text":"Project preferences use SQLite.","quote":quote,"evidenceRefs":["ev-db"]},{"kind":"fact","trust":"verified","operation":"ADD","text":"The project uses MySQL.","quote":quote,"evidenceRefs":["ev-db"]}]}).to_string())
+        }),
+        Box::new(|req| {
+            assert!(req.to_string().contains("MySQL"));
+            sse_text(r#"{"entailed":[0]}"#)
+        }),
+    ]);
+    let outcome = host
+        .memory_curator()
+        .extract_due_with_model(
+            ws,
+            path.path(),
+            &at,
+            &mock_model(&server.endpoint),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.learned_ids.len(), 1, "{:?}", outcome.decisions);
+    assert_eq!(
+        host.memory()
+            .get(Some(ws), &outcome.learned_ids[0])
+            .unwrap()
+            .text,
+        "Project preferences use SQLite."
+    );
+    assert_eq!(
+        db.candidate(&scope, "matter-verified")
+            .unwrap()
+            .unwrap()
+            .state,
+        CandidateState::Accepted
+    );
+}
+
+#[tokio::test]
 async fn memory_curator_episode_admission_three_episode_preference_and_file_anchor_maintenance() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
@@ -4641,8 +4747,16 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
         "2026-11-20T09:30:00.000Z",
         "2026-11-20T09:50:00.000Z",
     ];
+    fs::create_dir_all(home.path().join("goal-plans")).unwrap();
+    let indexed:Vec<_>=timestamps.iter().enumerate().map(|(i,ts)|json!({"evidenceRef": format!("ev-ep-{}",i+1),"createdAt":ts,"workspaceId":ws_id,"bodyPreview":{"kind":"observation","text":"Connection pool defaults to 16 in src/db.rs"}}).to_string()).collect();
+    fs::write(
+        home.path().join("goal-plans/evidence-index.jsonl"),
+        indexed.join("\n") + "\n",
+    )
+    .unwrap();
     for (idx, ts) in timestamps.iter().enumerate() {
         let ep = MemoryEpisode {
+            memory_source_origin: peer_protocol::memory::MemorySourceOrigin::MatterDelivery,
             id: format!("ep-mem-{}", idx + 1),
             workspace_id: ws_id.clone(),
             anchor_message_id: format!("msg-mem-{}", idx + 1),
@@ -6493,7 +6607,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
     host.submit_user_input(
         &ws_id,
         input_id,
-        "Remember our preferred release cadence",
+        "Remember that we prefer this cadence: Prefer weekly Friday releases",
         None,
     )
     .unwrap();

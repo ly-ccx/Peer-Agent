@@ -38,7 +38,9 @@ pub fn memory_conflict_decision(
         if !matches!(other.status.as_str(), "active" | "conflicted") {
             continue;
         }
-        if other.scope != item.scope {
+        if other.scope != item.scope
+            || other.extra.get("applicability") != item.extra.get("applicability")
+        {
             continue;
         }
         if item.scope != "user" && other.workspace_id != item.workspace_id {

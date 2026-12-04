@@ -54,11 +54,11 @@ impl EffectiveMemoryPolicy {
     }
 
     pub fn allows_collection(&self) -> bool {
-        self.collect_episodes && !self.root_status.read_only
+        self.collect_episodes && super::proposal::available(self)
     }
 
     pub fn allows_curation(&self) -> bool {
-        self.auto_curate && !self.root_status.read_only
+        self.auto_curate && super::proposal::available(self)
     }
 
     pub fn admits_epoch(&self, epoch: u64) -> bool {

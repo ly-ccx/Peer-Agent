@@ -107,6 +107,21 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             Background,
             project::handle_profile_read_unknown_outcome_policy,
         ),
+        "memory.candidates.list" => (Background, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "list")
+        }),
+        "memory.candidates.resolve" => (Background, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "resolve")
+        }),
+        "memory.propose.undo" => (Background, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "undo")
+        }),
+        "memory.propose.rescope" => (Background, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "promote")
+        }),
+        "memory.learned.receipt" => (Background, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "receipt")
+        }),
         "project.memory.policy" => (Background, project::handle_memory_policy),
         "project.memory.governanceStatus" => (Background, project::handle_memory_governance_status),
         "project.memory.list" => (Background, project::handle_memory_list),

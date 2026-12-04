@@ -1,3 +1,4 @@
+import { MemoryCandidates } from './MemoryCandidates';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { EffectiveMemoryPolicy, ProjectMemorySetSwitchesRequest, ProjectMemorySetSwitchesResult } from '@peer-agent/protocol';
@@ -16,6 +17,10 @@ const KINDS = [
   { value: '', key: 'projectAgent.drawer.memory.filter.all' },
   { value: 'fact', key: 'projectAgent.drawer.memory.kind.fact' },
   { value: 'preference', key: 'projectAgent.drawer.memory.kind.preference' },
+  { value: 'project_preference', key: 'projectAgent.drawer.memory.kind.project_preference' },
+  { value: 'user_profile', key: 'projectAgent.drawer.memory.kind.user_profile' },
+  { value: 'user_preference', key: 'projectAgent.drawer.memory.kind.user_preference' },
+  { value: 'cross_project_rule', key: 'projectAgent.drawer.memory.kind.cross_project_rule' },
   { value: 'decision', key: 'projectAgent.drawer.memory.kind.decision' },
   { value: 'procedure', key: 'projectAgent.drawer.memory.kind.procedure' },
   { value: 'responsibility', key: 'projectAgent.drawer.memory.kind.responsibility' },
@@ -81,7 +86,11 @@ function MemoryScope({
     catch { return null; }
     // A confirmed failure supersedes the previous list, including during retry.
     if (!result?.ok || !result.items || !result.policy) return null;
-    return { items: readMemoryRecords(result.items), policy: result.policy };
+    const managed = result.managedTopics === true;
+    const candidates = result.policy.useMemory && (!result.policy.rootStatus.readOnly || managed)
+      ? await clientApi.projectMemoryCandidatesList?.({ workspaceId })?.catch(() => undefined) : undefined;
+    return { items: readMemoryRecords(result.items), policy: result.policy, managed,
+      candidates: candidates?.ok ? candidates.candidates ?? [] : [] };
   });
   useEffect(() => clientApi.onProjectAgentChanged(event => {
     if (event.workspaceIds?.includes(workspaceId)) void resource.reload();
@@ -91,7 +100,8 @@ function MemoryScope({
   const [controlsOpen, setControlsOpen] = useState<boolean | undefined>(controlsInitiallyOpen);
   const policy = resource.value?.policy;
   const readFailed = resource.error || (resource.loaded && !resource.value);
-  const canUse = !readFailed && policy?.useMemory === true && !policy.rootStatus.readOnly;
+  const managed = resource.value?.managed === true;
+  const canUse = !readFailed && policy?.useMemory === true && (!policy.rootStatus.readOnly || managed);
   const items = canUse ? resource.value?.items ?? [] : [];
   const [exported, setExported] = useState<string | null>(null);
   const memoryRoot = useRef<HTMLDivElement | null>(null);
@@ -139,6 +149,8 @@ function MemoryScope({
         || result.effective.policyEpoch >= snapshot.policy.policyEpoch)) {
         resource.accept({
           policy: result.effective,
+          managed: false,
+          candidates: [],
           items: result.effective.useMemory && !result.effective.rootStatus.readOnly
             ? snapshot?.items ?? [] : [],
         });
@@ -165,6 +177,7 @@ function MemoryScope({
           : policy?.projectEnabled === false ? <p role="status">{i18n.t('globalBot.memory.botDisabled')}</p> : null}
       </section> : null}
       {canUse ? <section className="bot-memory-section">
+        <MemoryCandidates candidates={resource.value?.candidates ?? []} workspaceId={workspaceId} global={global} i18n={i18n} onChanged={reload} />
         <h2>{i18n.t('projectAgent.drawer.memory.saved')}</h2>
         {!global ? <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p> : null}
         {resource.loaded && items.length === 0 ? (
@@ -229,7 +242,7 @@ function MemoryScope({
                         return { text: current.text };
                       }}
                       write={async draft => {
-                        const result = await clientApi.projectMemoryEdit({ workspaceId, id: item.id, text: draft.text });
+                        const result = await clientApi.projectMemoryEdit({ workspaceId, id: item.id, text: draft.text, expectedRevision: item.revision });
                         if (!result.ok || !result.item) throw Error(result.code);
                         void reload(); return { text: result.item.text };
                       }} onClose={closeEditor} onSaved={() => { if (editingRef.current === item.id) closeEditor(); }} />
@@ -242,12 +255,12 @@ function MemoryScope({
                   </MotionDetails>
                   <ResourceFeedback i18n={i18n} action={actions.get(item.id)} onReload={reload} />
                   <div className="bot-memory-item-actions" aria-busy={actions.get(item.id).pending}>
-                    {item.status === 'conflicted' ? <button type="button" disabled={locked || actions.get(item.id).pending || editingId === item.id} onClick={() => {
+                    {item.status === 'conflicted' ? <button type="button" disabled={locked || managed || actions.get(item.id).pending || editingId === item.id} onClick={() => {
                       void command(item.id, () => clientApi.projectMemoryRestore({ workspaceId, id: item.id, resolveConflict: true }));
                     }}>{i18n.t('projectAgent.drawer.memory.keepThis')}</button> : null}
                     {item.status === 'active' ? (
                       <button
-                        type="button" disabled={locked || actions.get(item.id).pending || editingId === item.id}
+                        type="button" disabled={locked || managed || actions.get(item.id).pending || editingId === item.id}
                         onClick={() => {
                           void command(item.id, () => clientApi.projectMemoryPin({
                             workspaceId,
@@ -261,7 +274,7 @@ function MemoryScope({
                     ) : null}
                     {item.status === 'forgotten' ? (
                       <button
-                        type="button" disabled={locked || actions.get(item.id).pending || editingId === item.id}
+                        type="button" disabled={locked || managed || actions.get(item.id).pending || editingId === item.id}
                         onClick={() => {
                           void command(item.id, () => clientApi.projectMemoryRestore({ workspaceId, id: item.id }));
                         }}
@@ -270,7 +283,7 @@ function MemoryScope({
                       </button>
                     ) : (
                       <button
-                        type="button" disabled={locked || actions.get(item.id).pending || editingId === item.id}
+                        type="button" disabled={locked || managed || actions.get(item.id).pending || editingId === item.id}
                         onClick={() => {
                           void command(item.id, () => clientApi.projectMemoryForget({ workspaceId, id: item.id }));
                         }}

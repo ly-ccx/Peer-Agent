@@ -150,7 +150,7 @@ impl MemorySearch {
                 epoch,
                 &key,
                 items,
-                |item| &item.id,
+                crate::matter::memory::legacy_ref,
             )
             .ok()?;
         }
@@ -180,8 +180,8 @@ impl MemorySearch {
     }
 }
 
-fn next_expiry(item: &MemoryItem) -> Option<i64> {
-    let explicit = item.expires_at.as_deref().and_then(parse_iso_ms);
+pub(super) fn next_expiry(item: &MemoryItem) -> Option<i64> {
+    let explicit = item.expires_at.as_deref().and_then(super::expiry_ms);
     let inferred = if !item.pinned && item.kind == "preference" && item.trust == "inferred" {
         parse_iso_ms(item.last_used_at.as_deref().unwrap_or(&item.created_at))
             .and_then(|at| at.checked_add(INFERRED_STALE_MS))
