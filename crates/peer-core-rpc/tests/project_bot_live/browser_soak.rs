@@ -197,6 +197,9 @@ async fn run_soak(rounds: usize) {
                     serving.spawn(async move{
                         let raw=read_http_request(&mut socket).await;
                         let body=raw.split_once("\r\n\r\n").and_then(|(_,s)|serde_json::from_str::<Value>(s).ok()).unwrap();
+                        if reply_to_memory_curator(&mut socket, &body).await {
+                            return;
+                        }
                         let response=model_response(&body,&state,&base).await;
                         write_sse_reply(&mut socket,&response).await;
                     });
@@ -433,13 +436,11 @@ async fn upload_choice_case(case: &str) {
     let model = tokio::spawn(async move {
         let mut profile = Value::Null;
         for step in 0..5 {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let raw = read_http_request(&mut socket).await;
+            let (mut socket, raw, body) = accept_foreground_model_request(&listener).await;
             assert!(
                 !raw.contains(NAME),
                 "private file name reached outbound model request"
             );
-            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
             let last = body["messages"]
                 .as_array()
                 .unwrap()

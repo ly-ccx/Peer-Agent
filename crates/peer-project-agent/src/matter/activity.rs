@@ -1,11 +1,15 @@
 //! Admission of source records into the Matter's transactional activity sequence.
 use super::*;
-use peer_protocol::{CoordinationExchangeItem, CoordinationLogQuery};
+use crate::ProjectError;
+use peer_protocol::{CoordinationExchangeItem, CoordinationLogPage, CoordinationLogQuery};
 use peer_store::ConversationStore;
 
 const THREAD: &str = "thread";
 const COORDINATION: &str = "coordination";
 const BATCH: usize = 100;
+
+type CoordinationLogReader =
+    fn(&Path, &CoordinationLogQuery) -> std::result::Result<CoordinationLogPage, ProjectError>;
 
 impl MatterService {
     pub(super) fn reconcile_active_activity(&self, scope: &str) -> Result<()> {
@@ -43,7 +47,7 @@ impl MatterService {
         }
         let threads = self.thread_activity(scope, id, thread_mark)?;
         let coordination = if has_runs {
-            self.coordination_activity(scope, id)?
+            self.coordination_activity(scope, id, crate::coordination_log)?
         } else {
             Vec::new()
         };
@@ -129,6 +133,7 @@ impl MatterService {
         &self,
         scope: &str,
         id: &str,
+        log: CoordinationLogReader,
     ) -> Result<Vec<CoordinationExchangeItem>> {
         let mut query = CoordinationLogQuery {
             workspace_id: scope.to_owned(),
@@ -140,7 +145,7 @@ impl MatterService {
         };
         let mut pages = Vec::new();
         loop {
-            let page = match crate::coordination_log(&self.home, &query) {
+            let page = match log(&self.home, &query) {
                 Ok(page) => page,
                 // A missing, revoked or replaced source cannot supply further admission.
                 Err(_) => return Ok(Vec::new()),
@@ -170,7 +175,11 @@ impl MatterService {
                         || row.payload["receiptId"].is_string())
         });
         let coordination = if permitted && needs_coordination {
-            self.coordination_activity(scope, id)?
+            self.coordination_activity(
+                scope,
+                id,
+                crate::coordination_log::published_matter_coordination_log,
+            )?
         } else {
             Vec::new()
         };
