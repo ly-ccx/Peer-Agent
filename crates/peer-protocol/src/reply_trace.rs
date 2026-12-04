@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct ReplyTraceTool {
     pub verb: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_summary: Option<String>,

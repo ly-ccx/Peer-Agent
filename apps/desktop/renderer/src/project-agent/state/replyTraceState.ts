@@ -144,9 +144,9 @@ function storedSteps(rounds: readonly BotToolRound[], workspacePath?: string, ou
       if (call.name === 'post_reply') continue;
       const output = preview(call.result, 4_000);
       const factual = call.dispatchOutcome === 'unknown' || call.effectStatus === 'unknown' ? 'unknown'
-        : call.effectStatus === 'success' ? 'done'
+        : call.trace?.status ?? (call.effectStatus === 'success' ? 'done'
           : call.effectStatus === 'cancelled' ? 'cancelled'
-            : call.effectStatus === 'failed' || call.effectStatus === 'denied' ? 'failed' : toolResultStatus(call.result);
+            : call.effectStatus === 'failed' || call.effectStatus === 'denied' ? 'failed' : toolResultStatus(call.result));
       const status = toolStepStatus(factual, output, outcome);
       const failed = isFailure(status);
       const input = preview(call.input, 2_000);
@@ -181,12 +181,13 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
     if (segment.kind !== 'tool' || segment.name === 'post_reply') continue;
     const id = `tool:${segment.id}`;
     if (toolIds.has(id)) continue;
-    const status = toolStepStatus(segment.status, segment.result, outcome);
+    const recorded = readTraceTool(segment.trace);
+    const status = toolStepStatus(recorded?.status ?? segment.status, segment.result, outcome);
     const failed = isFailure(status);
     const started = traceNumber(segment.startedAtMs) ?? traceClock(segment.startedAt);
     const ended = traceNumber(segment.endedAtMs) ?? traceClock(segment.finishedAt);
     const details = traceToolDetails(segment.name, previewValue(segment.input), previewValue(segment.result), failed,
-      workspacePath, readTraceTool(segment.trace));
+      workspacePath, recorded);
     tools.push({ id, kind: 'tool', name: segment.name, text: details.commandPreview || details.targetSummary || clean(segment.summary ?? ''),
       started, ended, duration: traceNumber(segment.durationMs) ?? durationBetween(started, ended),
       status, failed, details, input: segment.input, output: segment.result });

@@ -154,6 +154,7 @@ pub(super) fn tool(name: &str, args: &Value, workspace: &Path, data: &Path) -> R
 }
 
 pub(super) fn complete(trace: &mut ReplyTraceTool, output: &Value, successful: bool) {
+    trace.status = Some(if successful { "done" } else { "failed" }.into());
     let nested = output.get("output").filter(|v| v.is_object());
     let records = nested.into_iter().chain(std::iter::once(output));
     for row in records {
@@ -318,7 +319,7 @@ pub(super) fn totals(model: &ModelTrace, rounds: &[Value], duration: i64) -> Rep
         failed += usize::from(
             call["trace"]["errorCode"].is_string()
                 || call["trace"]["errorSummary"].is_string()
-                || call["effectStatus"] != "success"
+                || call["trace"]["status"] != "done"
                 || call["dispatchOutcome"] == "unknown",
         );
         tool_ms += call["durationMs"].as_u64().unwrap_or(0);

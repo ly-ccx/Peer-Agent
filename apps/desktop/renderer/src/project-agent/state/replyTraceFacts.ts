@@ -13,11 +13,11 @@ export function traceClock(value: string | undefined): number | undefined {
 }
 
 export function readTraceTool(value: unknown): ReplyTraceTool | undefined {
-  const { verb, commandPreview, targetSummary, errorCode, errorSummary, matchCount } = record(value);
+  const { verb, status, commandPreview, targetSummary, errorCode, errorSummary, matchCount } = record(value);
   const text = (v: unknown) => typeof v === 'string' && v.trim() ? v.slice(0, 160) : undefined;
   const name = text(verb);
   return name ? {
-    verb: name, commandPreview: text(commandPreview), targetSummary: text(targetSummary),
+    verb: name, status: (['done', 'failed', 'cancelled', 'unknown'] as const).find(value => status === value), commandPreview: text(commandPreview), targetSummary: text(targetSummary),
     errorCode: text(errorCode), errorSummary: text(errorSummary), matchCount: traceNumber(matchCount),
   } : undefined;
 }

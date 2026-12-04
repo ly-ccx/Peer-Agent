@@ -4509,6 +4509,7 @@ impl ProjectAgentRunner {
                         };
                         let failure = json!({"ok": false, "status": status, "code": error.0});
                         reply_trace::complete(&mut trace, &failure, false);
+                        trace.status = Some(status.into());
                         self.record_activity_tool_finish(
                             opts.workspace_id,
                             &call_id,
@@ -4521,7 +4522,7 @@ impl ProjectAgentRunner {
                         );
                         round_tool_records.push(json!({
                             "name": call_name, "toolCallId": call_id, "input": input_preview.value,
-                            "result": failure, "trace": trace, "effectStatus": status,
+                            "result": failure, "trace": trace,
                             "startedAtMs": ended_ms, "endedAtMs": ended_ms, "durationMs": 0,
                         }));
                         final_end = if cancel.is_cancelled() {
@@ -4663,6 +4664,11 @@ impl ProjectAgentRunner {
                 let successful_step =
                     success && tool_output["ok"] != false && tool_output["success"] != false;
                 reply_trace::complete(&mut trace, &result_preview.value, successful_step);
+                if direct_result.background || result["evidence"]["dispatchOutcome"] == "unknown" {
+                    trace.status = Some("unknown".into());
+                } else if result["status"] == "cancelled" {
+                    trace.status = Some("cancelled".into());
+                }
                 self.record_activity_tool_finish(
                     opts.workspace_id,
                     &call_id,
@@ -4685,7 +4691,7 @@ impl ProjectAgentRunner {
                     "evidenceRef": direct_result.evidence_ref,
                     "toolCallId": call_id,
                     "capabilityId": cap_id,
-                    "effectStatus": if success && !successful_step { json!("failed") } else { result["status"].clone() },
+                    "effectStatus": result["status"],
                     "dispatchOutcome": if direct_result.background { json!("unknown") } else { result["evidence"]["dispatchOutcome"].clone() },
                 }));
 

@@ -251,6 +251,7 @@ export interface ProjectAgentToolPreview {
 
 export interface ReplyTraceTool {
   readonly verb: string;
+  readonly status?: 'done' | 'failed' | 'cancelled' | 'unknown';
   readonly commandPreview?: string;
   readonly targetSummary?: string;
   readonly errorCode?: string;
