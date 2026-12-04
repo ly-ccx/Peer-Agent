@@ -17,6 +17,8 @@ import { useQuestionDismissal } from './useQuestionDismissal';
 import { useCardPresence } from './useCardPresence';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge';
 import { DirectApprovalReview, ProjectCreationReview, projectCreationReview } from './DirectApprovalReview';
+import { ApprovalCardFooter, allowOnceLabel, singleApprovalScope } from './ApprovalCardChrome';
+import { approvalPresentation } from './approvalPresentation';
 import { ApprovalReceipt } from './ApprovalReceipt';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { useResourceRead } from '../../ui/resources/useResourceState';
@@ -29,6 +31,7 @@ export function CardView({
   actionsReady = true,
   creating,
   workspaceId,
+  workspacePath,
   cards,
   i18n,
   workIndex,
@@ -39,6 +42,7 @@ export function CardView({
   readonly actionsReady?: boolean;
   readonly creating?: ReadonlySet<string>;
   readonly workspaceId: string;
+  readonly workspacePath?: string;
   readonly cards: readonly BotChatCard[];
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
@@ -51,7 +55,7 @@ export function CardView({
   return (
     <div className="bot-cards">
       {presence.visible.map((card) => (
-        <CardItem actionsReady={actionsReady} creating={creating?.has(card.cardId) ?? false} key={card.cardId} workspaceId={workspaceId} card={card} i18n={i18n}
+        <CardItem actionsReady={actionsReady} creating={creating?.has(card.cardId) ?? false} key={card.cardId} workspaceId={workspaceId} workspacePath={workspacePath} card={card} i18n={i18n}
           workIndex={workIndex} onOpenWork={onOpenWork} previewPlan={previewPlan} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
       ))}
     </div>
@@ -72,6 +76,7 @@ function CardItem({
   actionsReady,
   creating,
   workspaceId,
+  workspacePath,
   card: sourceCard,
   i18n,
   workIndex,
@@ -83,6 +88,7 @@ function CardItem({
   readonly actionsReady: boolean;
   readonly creating: boolean;
   readonly workspaceId: string;
+  readonly workspacePath?: string;
   readonly card: BotChatCard;
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
@@ -95,7 +101,7 @@ function CardItem({
   const [error, setError] = useState('');
   const [answer, setAnswer] = useState('');
   const [fullPlan, setFullPlan] = useState(false);
-  const [receipt, setReceipt] = useState<{ key: string; source: BotChatCard; card: BotChatCard } | null>(null);
+  const [receipt, setReceipt] = useState<{ key: string; source: BotChatCard; card: BotChatCard; once?: boolean } | null>(null);
   const [submitted, setSubmitted] = useState<string | null>(null);
   const [retired, setRetired] = useState<{ key: string; source: BotChatCard } | null>(null);
   const key = `${workspaceId}:${cardDecisionKey(sourceCard)}`;
@@ -177,14 +183,14 @@ function CardItem({
     node.closest('.bot-convo')?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)') ?? null);
   if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
   if (!projectCreation && directApproval && sourceCard.allowedDecisions && sourceCard.policyRevision != null) {
-    return <VaultApproval key={JSON.stringify([workspaceId,card.cardId,card.policyRevision,card.ruleScope])} card={card} workspaceId={workspaceId} ready={actionsReady} i18n={i18n} />;
+    return <VaultApproval key={JSON.stringify([workspaceId,card.cardId,card.policyRevision,card.ruleScope])} card={card} workspaceId={workspaceId} workspacePath={workspacePath} ready={actionsReady} i18n={i18n} />;
   }
   if (!projectCreation && (card.kind === 'approval' || planApproval) && resolved) {
-    const receipt = <ApprovalReceipt card={card} i18n={i18n} notice={imageApproval ? imageNotice : undefined}
-      planTitle={planApproval ? planTitle : undefined} />;
+    const outcome = <ApprovalReceipt card={card} i18n={i18n} notice={imageApproval ? imageNotice : undefined}
+      planTitle={planApproval ? planTitle : undefined} once={receipt?.key === key && receipt.once} />;
     return card.resolution?.state === 'approved' && card.refs?.approvalId && directApproval && card.refs.toolCallId
-      ? <>{receipt}<ApprovalRuleLink workspaceId={workspaceId} approvalId={card.refs.approvalId} zh={i18n.locale.startsWith('zh')} /></>
-      : receipt;
+      ? <>{outcome}<ApprovalRuleLink workspaceId={workspaceId} approvalId={card.refs.approvalId} zh={i18n.locale.startsWith('zh')} /></>
+      : outcome;
   }
   const decisionState = card.resolution?.state;
   const creationStatus = decisionState === 'approved' ? (creating ? 'creating' : 'approved')
@@ -202,7 +208,8 @@ function CardItem({
       : runCardAction(workspaceId, { ...action, payload: { ...action.payload, text } }, projectCreation);
     void request.then(result => {
       const factualReceipt = approvalCardReceipt(workspaceId, sourceCard, result);
-      if (factualReceipt) setReceipt({ key, source: sourceCard, card: factualReceipt });
+      if (factualReceipt) setReceipt({ key, source: sourceCard, card: factualReceipt,
+        once: reviewed && action.id === 'allow' });
       if (!result?.ok) {
         setError(i18n.t(cardActionErrorKey(result?.code)));
         if (action !== freeAnswer) void refreshFacts();
@@ -212,6 +219,41 @@ function CardItem({
       else onDone?.();
     }).catch(() => setError(i18n.t('projectAgent.chat.actionFailed')))
       .finally(() => { sending.current = false; setBusy(false); });
+  }
+
+  if (reviewed && !projectCreation) {
+    const capability = card.refs?.capabilityId ?? '';
+    const task = sessionId ? workIndex?.byId.get(sessionId) : undefined;
+    const review = approvalPresentation(capability, card.approvalReview ?? '', i18n, { worktreePath: task?.deliveryBinding?.worktreePath, workspacePath });
+    const taskTitle = task?.title || (workerApproval && card.content !== capability ? card.content : '');
+    const display = taskTitle ? { ...review, metadata: [...review.metadata, zh ? `任务：${taskTitle}` : `Task: ${taskTitle}`] } : review;
+    const highRisk = review.tone === 'danger';
+    // The list above is the host-supported set, including the deny-only recovery path.
+    const ordered = [...(actions ?? [])].sort((left, right) => approvalActionOrder(left.id) - approvalActionOrder(right.id));
+    const taskScope = ordered.some(action => action.id === 'allow_task');
+    const scope = taskScope ? (zh ? '可在本任务内重复放行' : 'Can be allowed for this task')
+      : ordered.some(action => action.id === 'allow') ? singleApprovalScope(zh, highRisk) : undefined;
+    return <section className="bot-card approval-card" data-tone={review.tone} data-card-id={card.cardId}
+      data-turn-id={directApproval ? card.refs?.turnId : undefined} aria-busy={busy}>
+      <DirectApprovalReview review={display} i18n={i18n}>
+        {workerApproval && !card.approvalReview && <>
+          <p>{i18n.t('projectAgent.direct.missingReview')}</p>
+          {sessionId && onOpenWork && <button className="approval-card-disclosure" type="button" onClick={() => onOpenWork(sessionId)}>
+            <PeerIcon name="arrowUpRight" size={12} />{i18n.t('projectAgent.chat.work.open')}
+          </button>}
+        </>}
+        {waitingForFacts && <p role="status">{i18n.t('projectAgent.chat.decisionUpdating')} <button type="button" onClick={() => void refreshFacts()}>{i18n.t('projectAgent.history.retry')}</button></p>}
+        {error && <p role="alert" className="bot-drawer-note">{error}</p>}
+      </DirectApprovalReview>
+      {ordered.length > 0 && <ApprovalCardFooter scope={scope}>
+        {ordered.map((action, index) => <button key={`${action.id}-${index}`} type="button" data-action={action.id}
+          data-variant={action.id === 'allow' ? 'primary' : action.id === 'reject' ? 'deny' : undefined}
+          disabled={decisionDisabled}
+          onClick={() => submitAction(action, typeof action.payload?.text === 'string' ? action.payload.text : '')}>
+          {action.id === 'allow' ? allowOnceLabel(zh, highRisk) : actionLabel(action, i18n)}
+        </button>)}
+      </ApprovalCardFooter>}
+    </section>;
   }
 
   const openWork = planApproval && sessionId && onOpenWork ? () => onOpenWork(sessionId) : undefined;
@@ -227,21 +269,12 @@ function CardItem({
   return (
     <section ref={dismissal.ref} aria-busy={busy} inert={question && resolved ? true : undefined} aria-hidden={question && resolved ? true : undefined}
       aria-label={planApproval ? [planLabel, planTitle].filter(Boolean).join(' · ') : undefined}
-      className={`bot-card${card.kind === 'agent_stopped' ? ' bot-stopped-reply' : ''}${card.kind === 'agent_unavailable' ? ' bot-unavailable-reply' : ''}${question ? ' bot-question' : ''}${planApproval ? ' bot-plan-approval' : ''}${resolved ? ' is-resolved' : ''}${reviewed ? ' bot-direct-approval' : ''}${projectCreation ? ' bot-project-creation-approval' : ''}`} data-card-id={card.cardId} data-turn-id={directApproval ? card.refs?.turnId : undefined}>
+      className={`bot-card${card.kind === 'agent_stopped' ? ' bot-stopped-reply' : ''}${card.kind === 'agent_unavailable' ? ' bot-unavailable-reply' : ''}${question ? ' bot-question' : ''}${planApproval ? ' bot-plan-approval' : ''}${resolved ? ' is-resolved' : ''}${projectCreation ? ' bot-direct-approval bot-project-creation-approval' : ''}`} data-card-id={card.cardId} data-turn-id={directApproval ? card.refs?.turnId : undefined}>
       {planApproval ? (
         openWork && !previewPlan ? <button type="button" className="bot-plan-approval-heading bot-plan-approval-link" onClick={openWork}
           title={i18n.t('projectAgent.chat.work.open')}>{planHeading}</button>
           : <div className="bot-plan-approval-heading">{planHeading}</div>
       ) : projectCreation ? <ProjectCreationReview review={creationReview} status={creationStatus} workspaceId={workspaceId} i18n={i18n} />
-        : reviewed && card.approvalReview ? <DirectApprovalReview capability={card.refs?.capabilityId ?? ''} raw={card.approvalReview} i18n={i18n}
-          title={workerApproval && card.content !== card.refs?.capabilityId ? card.content : undefined}
-          onceOnly={workerApproval && !card.allowedDecisions?.includes('allow_task')} />
-        : workerApproval ? <><strong>{card.content || i18n.t('projectAgent.direct.awaitingApproval')}</strong>
-          {card.content !== card.refs?.capabilityId ? <code className="bot-direct-capability">{card.refs?.capabilityId}</code> : null}
-          <p>{i18n.t('projectAgent.direct.missingReview')}</p>
-          {sessionId && onOpenWork ? <button className="bot-direct-raw-toggle" type="button" onClick={() => onOpenWork(sessionId)}>
-            <PeerIcon name="arrowUpRight" size={12} />{i18n.t('projectAgent.chat.work.open')}
-          </button> : null}</>
         : card.completionReview ? <CompletionReview title={card.content} review={card.completionReview} i18n={i18n} /> : card.kind === 'agent_stopped' ? <>
         {card.content ? <div className="bot-reply-body"><MarkdownMessage content={card.content} /></div> : null}
         <p className="bot-live-status"><PeerIcon name="stop" size={13} />{i18n.t('projectAgent.chat.stopped')}</p>
@@ -289,14 +322,14 @@ function CardItem({
             <button
               key={`${action.id}-${index}`}
               type="button"
-              data-action={reviewed ? action.id : undefined}
+              data-action={projectCreation ? action.id : undefined}
               data-primary={projectCreation ? i18n.t(action.id === 'allow' ? 'globalBot.create.approve' : action.id === 'reject'
                 ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? 'true' : undefined}
               disabled={!actionsReady || busy || waitingForFacts || resolved || projectCreation && action.id === 'allow' && !creationReview}
               onClick={() => submitAction(action, typeof action.payload?.text === 'string' ? action.payload.text : '')}
             >
               {projectCreation ? i18n.t(action.id === 'allow' ? 'globalBot.create.approve' : action.id === 'reject'
-                ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : reviewed && action.id === 'allow' ? i18n.t('projectAgent.direct.allowOnce') : actionLabel(action, i18n)}
+                ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : actionLabel(action, i18n)}
             </button>
           ))}
         </div>
@@ -313,6 +346,10 @@ function ReviewPlanSteps({ tasks }: { tasks: readonly GoalTask[] }) {
     {task.path?.length ? <ol>{task.path.map((step, index) => <li key={index}>{step}</li>)}</ol> : null}
     {task.subtasks?.length ? <ReviewPlanSteps tasks={task.subtasks} /> : null}
   </li>)}</ol>;
+}
+
+function approvalActionOrder(id: string) {
+  return id === 'reject' ? 0 : id === 'allow' ? 2 : 1;
 }
 
 function actionLabel(action: BotChatCardAction, i18n: I18nRuntime): string {

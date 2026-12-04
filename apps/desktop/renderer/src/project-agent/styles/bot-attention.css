@@ -8,10 +8,11 @@
 .bot-attention-group > h3 { display: flex; gap: 8px; align-items: center; color: var(--graphite-soft); font-size: .8125rem; margin: 0 0 12px; }
 .bot-attention-group > h3 span { font-variant-numeric: tabular-nums; }
 .bot-attention-item { padding: 16px; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-panel); background: var(--control-fill); overflow-wrap: anywhere; }
+.bot-attention-item:has(> .bot-cards > .approval-card) { padding: 0; border: 0; background: transparent; }
 .bot-attention-item + .bot-attention-item { margin-top: 12px; }
 .bot-attention-kind { margin: 0 0 6px; font-size: .6875rem; color: var(--graphite-soft); }
 .bot-attention-title { margin: 0; font-size: .875rem; line-height: 1.65; white-space: pre-wrap; }
-.bot-attention-item .bot-card { background: transparent; padding: 0; border: 0; margin-top: 12px; }
+.bot-attention-item .bot-card:not(.approval-card) { background: transparent; padding: 0; border: 0; margin-top: 12px; }
 .bot-attention-item .bot-cards { margin: 0; }
 .bot-attention-item .bot-card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .bot-attention-source { display: flex; align-items: center; gap: 5px; margin: 12px 0 0 auto; font-size: .75rem; color: var(--graphite-soft); }

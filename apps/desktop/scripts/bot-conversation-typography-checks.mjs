@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { mkdir } from 'node:fs/promises';
 
 /** Production message components with isolated conversation content. */
 export async function checkConversationTypography({ page, until, report, captureDirectory, send }) {
@@ -79,5 +80,71 @@ export async function checkConversationTypography({ page, until, report, capture
   }
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+  await checkApprovalCards({ page, send, viewport, theme, report });
   report.conversationTypography = { cases, keyboardDisclosure: true, truthfulApprovalStates: true };
+}
+
+async function checkApprovalCards({ page, send, viewport, theme, report }) {
+  const photos = process.env.PEER_APPROVAL_CARD_SHOTS;
+  const shell = {
+    cardId: 'typography-direct-shell', kind: 'approval', content: 'local.shell.exec', resolvedState: 'open',
+    refs: { capabilityId: 'local.shell.exec', turnId: 'fixture-turn', toolCallId: 'fixture-shell' },
+    allowedDecisions: ['allow_once', 'deny'], policyRevision: 'fixture-revision',
+    approvalReview: JSON.stringify({ tool: 'bash', arguments: {
+      command: 'pnpm --filter @peer-agent/desktop typecheck',
+      cwd: '/workspace/Peer-Agent',
+    }, riskLevel: 'L1_local_read', reasonCode: 'approval_required_no_os_sandbox' }, null, 2),
+  };
+  const worker = {
+    cardId: 'typography-worker-shell', kind: 'approval', content: '核对任务工作树', resolvedState: 'open',
+    refs: { capabilityId: 'local.shell.exec', sessionId: 'fixture-worker', toolCallId: 'worker-shell' },
+    allowedDecisions: ['allow_once', 'allow_task', 'deny'],
+    actions: [{ id: 'allow' }, { id: 'allow_task' }, { id: 'reject' }],
+    approvalReview: JSON.stringify({ tool: 'bash', arguments: {
+      command: 'git status --short\ngit diff --stat',
+      cwd: '/workspace/Peer-Agent/worktrees/review',
+    }, riskLevel: 'L1_local_read', reasonCode: 'local_approval_required' }, null, 2),
+  };
+  send([
+    { id: 'approval-fixture-user', role: 'user', kind: 'user_input', content: '先检查桌面端类型，再核对后台任务的工作树。' },
+    { id: 'approval-fixture-reply', role: 'assistant', kind: 'agent_reply', content: '两项检查已就绪，请确认要执行的命令。', cards: [] },
+    { id: 'approval-fixture-cards', role: 'assistant', kind: 'system_card', cards: [shell, worker] },
+  ]);
+  try {
+    await page.setViewportSize({ width: 1280, height: 970 });
+    const workPanel = page.locator('.bot-work-panel-toggle');
+    if (await workPanel.getAttribute('aria-expanded') === 'true') await workPanel.click();
+    const directCard = page.locator('[data-card-id="' + shell.cardId + '"]');
+    const workerCard = page.locator('[data-card-id="' + worker.cardId + '"]');
+    await directCard.waitFor();
+    await workerCard.waitFor();
+    for (const card of [directCard, workerCard]) {
+      assert.equal(await card.locator('.approval-card-title strong').innerText(), '运行本地终端命令');
+      assert.equal(await card.locator('.approval-card-icon').evaluate(node => node.getBoundingClientRect().width), 30);
+      assert.equal(await card.locator('pre').isVisible(), false);
+      assert.doesNotMatch(await card.innerText(), /local\.shell\.exec|仅支持本次/);
+    }
+    assert.match(await directCard.locator('.approval-card-title').innerText(), /无 OS 沙箱/);
+    assert.deepEqual(await directCard.locator('footer button').allTextContents(), ['拒绝', '仅这一次']);
+    assert.deepEqual(await workerCard.locator('footer button').allTextContents(), ['拒绝', '本任务重复此操作', '仅这一次']);
+    assert.equal(await workerCard.locator('.approval-card-target-value').textContent(), '$ git status --short\ngit diff --stat');
+    await workerCard.getByRole('button', { name: '参数', exact: true }).click();
+    const parameters = await workerCard.locator('pre').innerText();
+    assert.match(parameters, /^Capability: local\.shell\.exec/);
+    assert.deepEqual(JSON.parse(parameters.slice(parameters.indexOf('\n') + 1)), JSON.parse(worker.approvalReview));
+    if (photos) await mkdir(photos, { recursive: true });
+    for (const appearance of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
+      await workerCard.scrollIntoViewIfNeeded();
+      assert.equal(await directCard.evaluate(element => getComputedStyle(element).borderRadius), '14px');
+      const boxes = [await directCard.boundingBox(), await workerCard.boundingBox()];
+      assert.ok(boxes.every(box => box && box.y >= 0 && box.y + box.height <= 970));
+      await page.mouse.move(20, 100);
+      if (photos) await page.screenshot({ path: path.join(photos, 'shell-and-worker-' + appearance + '.png'), animations: 'disabled' });
+    }
+    report.approvalCards = { directShell: true, worker: true, originalReviewPreserved: true, themes: ['light', 'dark'] };
+  } finally {
+    await page.setViewportSize(viewport);
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+  }
 }

@@ -4,27 +4,32 @@ import type { BotApprovalDecision } from '@peer-agent/protocol';
 import { collectPages, useWorkspaceRead } from './workspaceRead';
 import { clientApi } from '../../clientApi';
 import type { BotChatCard } from '../state/botConversationState';
-import { browserApprovalReview, DirectApprovalReview } from '../conversation/DirectApprovalReview';
+import { browserApprovalNeedsFilePicker, DirectApprovalReview } from '../conversation/DirectApprovalReview';
 import { approvalCardReceipt } from '../state/cardDecisionReceipt';
 import { vaultScopeLabel } from './vaultScopeLabel';
+import { ApprovalCardFooter, allowOnceLabel, singleApprovalScope } from '../conversation/ApprovalCardChrome';
+import { ApprovalReceipt } from '../conversation/ApprovalReceipt';
+import { approvalPresentation } from '../conversation/approvalPresentation';
 import { readBotCards } from '../state/botConversationState';
 
 export const OpenVault = createContext<(id: string) => void>(() => {});
 export function VaultApproval({
   card,
   workspaceId,
+  workspacePath,
   i18n,
   ready,
 }: {
   card: BotChatCard;
   workspaceId: string;
+  workspacePath?: string;
   i18n: I18nRuntime;
   ready: boolean;
 }) {
   const zh = i18n.locale.startsWith('zh');
-  const browser = browserApprovalReview(card.approvalReview, card.refs?.capabilityId ?? card.content);
+  const capability = card.refs?.capabilityId ?? card.content;
   const scope = vaultScopeLabel(card.ruleScope, zh);
-  const [receipt, setReceipt] = useState<{ state: string; ruleId?: string }>();
+  const [receipt, setReceipt] = useState<{ state: string; ruleId?: string; once: boolean }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const pending = useRef<{ choice: BotApprovalDecision; operationId: string } | null>(null);
@@ -78,7 +83,7 @@ export function VaultApproval({
       }
       const actual = approvalCardReceipt(workspaceId, card, result);
       if (result.ruleId || actual?.resolution)
-        setReceipt({ state: actual?.resolution?.state ?? 'approved', ruleId: result.ruleId });
+        setReceipt({ state: actual?.resolution?.state ?? 'approved', ruleId: result.ruleId, once: choice === 'allow_once' });
       else throw new Error('AWAITING_DECISION_RECEIPT');
     } catch (e) {
       setError(String(e));
@@ -90,51 +95,45 @@ export function VaultApproval({
   if (receipt || card.resolvedState === 'resolved') {
     const state = receipt?.state ?? card.resolution?.state;
     const ruleId = receipt?.ruleId;
-    const status = state === 'approved'
-      ? ruleId ? (zh ? '已允许（长期规则）' : 'Allowed by a standing rule') : i18n.t('projectAgent.chat.approvalReceipt.approved')
-      : state === 'denied' ? i18n.t('projectAgent.chat.approvalReceipt.denied')
-      : state === 'revoked' ? (zh ? '已撤销' : 'Revoked')
-      : state === 'expired' ? i18n.t('projectAgent.chat.approvalReceipt.expired')
-      : state === 'cancelled' ? i18n.t('projectAgent.chat.approvalReceipt.cancelled')
-      : i18n.t('projectAgent.chat.approvalReceipt.closed');
-    return (
-      <div className="ws-line" role="status">
-        <span><strong>{status}</strong>{scope ? <small>{i18n.t('workspace.approval.scope', { scope })}</small> : null}</span>
-        {ruleId ? <button type="button" onClick={() => vault(ruleId)}>{i18n.t('workspace.approval.openRule')}</button>
-          : state === 'approved' && approvalId ? <ApprovalRuleLink workspaceId={workspaceId} approvalId={approvalId} zh={zh} /> : null}
-      </div>
-    );
+    const status = ruleId && state === 'approved' ? (zh ? '已允许（长期规则）' : 'Allowed by a standing rule')
+      : state === 'revoked' ? (zh ? '已撤销' : 'Revoked') : undefined;
+    return <>
+      <ApprovalReceipt card={state ? { ...card, resolution: { state } } : card} i18n={i18n}
+        status={status} once={receipt?.once} detail={scope && i18n.t('workspace.approval.scope', { scope })} />
+      {ruleId ? <button className="matter-text-button" type="button" onClick={() => vault(ruleId)}>{i18n.t('workspace.approval.openRule')}</button>
+        : state === 'approved' && approvalId ? <ApprovalRuleLink workspaceId={workspaceId} approvalId={approvalId} zh={zh} /> : null}
+    </>;
   }
+  const review = approvalPresentation(capability, card.approvalReview ?? '', i18n, { workspacePath });
+  const highRisk = review.tone === 'danger';
+  const always = card.allowedDecisions?.includes('allow_always');
+  const footerScope = scope && always ? <span className="ws-approval-scope">{i18n.t('workspace.approval.scope', { scope })}</span>
+    : card.allowedDecisions?.includes('allow_once') ? singleApprovalScope(zh, highRisk) : undefined;
   return (
-    <section className="bot-card bot-direct-approval" aria-busy={busy} data-card-id={card.cardId}>
-      <DirectApprovalReview
-        raw={card.approvalReview ?? ''}
-        capability={card.refs?.capabilityId ?? card.content}
-        i18n={i18n}
-        onceOnly={!card.allowedDecisions?.includes('allow_always')}
-      />
-      {scope && <small className="ws-approval-scope">{i18n.t('workspace.approval.scope', { scope })}</small>}
-      <div className="ws-actions">
-        {(['allow_once', 'allow_always', 'deny'] as const).filter(choice => card.allowedDecisions?.includes(choice)).map((choice) => (
+    <section className="bot-card approval-card" data-tone={review.tone} aria-busy={busy} data-card-id={card.cardId}>
+      <DirectApprovalReview review={review} i18n={i18n}>
+        {scope && !always && <small className="ws-approval-scope">{i18n.t('workspace.approval.scope', { scope })}</small>}
+        {busy && <small role="status">{zh ? '正在提交' : 'Submitting'}</small>}
+        {error && <p role="alert">{error}</p>}
+      </DirectApprovalReview>
+      <ApprovalCardFooter scope={footerScope}>
+        {(['deny', 'allow_always', 'allow_once'] as const).filter(choice => card.allowedDecisions?.includes(choice)).map(choice => (
           <button
             key={choice}
+            type="button"
             data-decision={choice}
-            disabled={
-              !ready ||
-              busy ||
-              (!!pending.current && pending.current.choice !== choice)
-            }
+            data-variant={choice === 'allow_once' ? 'primary' : choice === 'deny' ? 'deny' : undefined}
+            disabled={!ready || busy || (!!pending.current && pending.current.choice !== choice)}
             title={choice === 'allow_always' ? card.ruleBlockedReason : undefined}
             onClick={() => void decide(choice)}
           >
-            {choice === 'allow_once' && browser?.upload
-              ? (zh ? '选择文件并允许本次' : 'Choose file and allow once')
-                : i18n.t(`workspace.approval.${choice}`)}
+            {choice !== 'allow_once' ? i18n.t(`workspace.approval.${choice}`)
+              : browserApprovalNeedsFilePicker(card.approvalReview, capability)
+                ? (zh ? '选择文件并允许本次' : 'Choose file and allow once')
+                : allowOnceLabel(zh, highRisk)}
           </button>
         ))}
-      </div>
-      {busy && <small role="status">{zh ? '正在提交' : 'Submitting'}</small>}
-      {error && <p role="alert">{error}</p>}
+      </ApprovalCardFooter>
     </section>
   );
 }

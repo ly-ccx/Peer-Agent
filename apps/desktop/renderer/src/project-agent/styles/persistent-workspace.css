@@ -213,13 +213,9 @@
   font-size: 11px;
   color: var(--graphite-soft);
 }
-.ws-actions button[aria-pressed='true'],
-.ws-actions button[data-decision='allow_once'] {
+.ws-actions button[aria-pressed='true'] {
   background: var(--chrome-keycap-bg);
   color: var(--chrome-keycap-fg);
-}
-.ws-actions button[data-decision='deny'] {
-  color: var(--state-danger);
 }
 .ws-approval-scope {
   color: var(--graphite-soft);

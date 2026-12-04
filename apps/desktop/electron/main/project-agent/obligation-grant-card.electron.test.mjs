@@ -34,6 +34,11 @@ test('the authorization card stays in the Bot chat when the matter board is clos
     assert.equal(await four.getByText(title, { exact: true }).count(), 1);
   }
   assert.match(await four.innerText(), /确认只停止跟进/);
+  assert.equal(await four.evaluate(node => getComputedStyle(node).borderRadius), '14px');
+  assert.equal(await four.locator('.approval-card-icon').evaluate(node => node.getBoundingClientRect().width), 30);
+  assert.equal(await four.locator('.approval-card-scope').innerText(), '仅对这批任务生效');
+  assert.deepEqual(await four.locator('.approval-card-actions button').allTextContents(), ['拒绝', '确认']);
+  assert.equal(await four.locator('.approval-card-actions button:disabled').count(), 0);
   assert.match(await four.innerText(), /不会写入停止回执/);
   assert.match(await four.innerText(), /不会再出现在日常任务列表/);
   assert.equal(await page.getByText('待核实', { exact: false }).count(), 0);

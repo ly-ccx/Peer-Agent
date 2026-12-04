@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
+import { ApprovalCardFooter, ApprovalCardHeading } from './ApprovalCardChrome';
 import { clientApi } from '../../clientApi';
 import '../styles/obligation-grant-card.css';
 
@@ -65,6 +66,11 @@ export function ObligationGrantCard({ grant, submitting, blocked, i18n, onConfir
   const gaps = grant.items.flatMap(item => (item.gaps || []).map(gap => ({ sessionId: item.sessionId, gap })));
   const releases = grant.items.some(item => (item.actions || []).includes('close_claim'));
   const disabled = submitting || blocked != null;
+  const zh = i18n.locale.startsWith('zh');
+  const title = i18n.t('projectAgent.workPanel.obligationTitle', { count: grant.items.length });
+  const consequence = i18n.t(releases ? 'projectAgent.workPanel.obligationConsequenceRelease'
+    : 'projectAgent.workPanel.obligationConsequence');
+  const tone = releases ? 'danger' : 'warning';
   // ADR 127 §5.4: the in-card delegation entry appears only where host evidence is complete.
   const reconciled = grant.items.find(item => (item.actions || []).includes('close_claim')
     && item.unknownOutcome?.reconciliation?.eligible === true) || null;
@@ -78,38 +84,42 @@ export function ObligationGrantCard({ grant, submitting, blocked, i18n, onConfir
       setDelegation('done');
     } catch { setDelegation({ error: 'UNAVAILABLE' }); }
   }
-  return <article id={`obligation-grant-${grant.grantId}`} tabIndex={-1} className="obligation-grant-card" data-grant-id={grant.grantId} data-blocked={blocked ? 'true' : 'false'} aria-busy={submitting} aria-label={i18n.t('projectAgent.workPanel.obligationTitle', { count: grant.items.length })}>
-    <header>
-      <h3>{i18n.t('projectAgent.workPanel.obligationTitle', { count: grant.items.length })}</h3>
-      <button type="button" className="ui-button is-compact" aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}>{i18n.t(collapsed ? 'projectAgent.workPanel.obligationExpand' : 'projectAgent.workPanel.obligationCollapse')}</button>
-    </header>
-    {collapsed ? null : <ul>{grant.items.map(item => <li key={item.sessionId}>{itemLabel(item, i18n)}
-      {(item.actions || []).includes('close_claim') ? <span className="obligation-grant-release">{i18n.t('projectAgent.workPanel.obligationReleaseItem')}</span> : null}
-    </li>)}</ul>}
-    <p className="obligation-grant-consequence">{i18n.t(releases
-      ? 'projectAgent.workPanel.obligationConsequenceRelease'
-      : 'projectAgent.workPanel.obligationConsequence')}</p>
-    {reconciled ? <p className="obligation-grant-reconciliation" role="status">{i18n.t(reconciled.unknownOutcome!.reconciliation!.verdict === 'no_effect_observed'
-      ? 'projectAgent.workPanel.obligationVerdictNoEffect'
-      : 'projectAgent.workPanel.obligationVerdictObserved')}</p> : null}
-    {delegated ? <p className="obligation-grant-delegated" role="status">{i18n.t('projectAgent.workPanel.obligationDelegationDone')}</p>
-      : reconciled && workspaceId ? <div className="obligation-grant-delegation">
-        <button type="button" className="ui-button is-compact" disabled={delegation === 'pending'} onClick={() => { void delegate(); }}>
-          {i18n.t('projectAgent.workPanel.obligationDelegationAction')}
-        </button>
-        {typeof delegation === 'object' ? <p role="alert">{i18n.t('projectAgent.workPanel.obligationDelegationFailed')}<span className="obligation-grant-code">{delegation.error}</span></p> : null}
-      </div> : null}
-    {gaps.length ? <details className="obligation-grant-details">
-      <summary><PeerIcon name="chevronRight" size={12} />{i18n.t('projectAgent.workPanel.obligationDetails')}</summary>
-      <ul>{gaps.map(item => <li key={`${item.sessionId}:${item.gap}`}>{gapLabel(item.gap, i18n)}</li>)}</ul>
-    </details> : null}
-    {blocked ? <p className="obligation-grant-blocked" role="status">{i18n.t('projectAgent.workPanel.obligationBlocked')}<span className="obligation-grant-code">{blocked.code}</span></p> : null}
-    <div className="obligation-grant-actions">
-      <button type="button" className="ui-button is-primary is-compact" disabled={disabled} onClick={() => onConfirm(grant.grantId)}>{i18n.t(releases
-        ? 'projectAgent.workPanel.obligationConfirmRelease'
-        : 'projectAgent.workPanel.obligationConfirm')}</button>
-      <button type="button" className="ui-button is-compact" disabled={disabled} onClick={() => onReject(grant.grantId)}>{i18n.t('projectAgent.workPanel.obligationReject')}</button>
+  return <article id={`obligation-grant-${grant.grantId}`} tabIndex={-1} className="approval-card obligation-grant-card"
+    data-grant-id={grant.grantId} data-blocked={blocked ? 'true' : 'false'} data-tone={tone} aria-busy={submitting} aria-label={title}>
+    <div className="approval-card-main">
+      <ApprovalCardHeading title={title} icon="listPanel" tone={tone} subtitle={consequence}
+        control={<button type="button" className="approval-card-disclosure" aria-expanded={!collapsed}
+          onClick={() => setCollapsed(value => !value)}>
+          {i18n.t(collapsed ? 'projectAgent.workPanel.obligationExpand' : 'projectAgent.workPanel.obligationCollapse')}
+          <PeerIcon name={collapsed ? 'chevronDown' : 'chevronUp'} size={12} />
+        </button>} />
+      {!collapsed && <ul className="approval-card-target">{grant.items.map(item => <li key={item.sessionId}>{itemLabel(item, i18n)}
+        {(item.actions || []).includes('close_claim') ? <span className="obligation-grant-release">{i18n.t('projectAgent.workPanel.obligationReleaseItem')}</span> : null}
+      </li>)}</ul>}
+      {reconciled ? <p className="obligation-grant-reconciliation" role="status">{i18n.t(reconciled.unknownOutcome!.reconciliation!.verdict === 'no_effect_observed'
+        ? 'projectAgent.workPanel.obligationVerdictNoEffect'
+        : 'projectAgent.workPanel.obligationVerdictObserved')}</p> : null}
+      {delegated ? <p className="obligation-grant-delegated" role="status">{i18n.t('projectAgent.workPanel.obligationDelegationDone')}</p>
+        : reconciled && workspaceId ? <div className="obligation-grant-delegation">
+          <button type="button" className="ui-button is-compact" disabled={delegation === 'pending'} onClick={() => { void delegate(); }}>
+            {i18n.t('projectAgent.workPanel.obligationDelegationAction')}
+          </button>
+          {typeof delegation === 'object' ? <p role="alert">{i18n.t('projectAgent.workPanel.obligationDelegationFailed')}<span className="obligation-grant-code">{delegation.error}</span></p> : null}
+        </div> : null}
+      {gaps.length ? <details className="obligation-grant-details">
+        <summary><PeerIcon name="chevronRight" size={12} />{i18n.t('projectAgent.workPanel.obligationDetails')}</summary>
+        <ul>{gaps.map(item => <li key={`${item.sessionId}:${item.gap}`}>{gapLabel(item.gap, i18n)}</li>)}</ul>
+      </details> : null}
+      {blocked ? <p className="obligation-grant-blocked" role="status">{i18n.t('projectAgent.workPanel.obligationBlocked')}<span className="obligation-grant-code">{blocked.code}</span></p> : null}
     </div>
+    <ApprovalCardFooter scope={zh ? '仅对这批任务生效' : 'Applies only to these tasks'}>
+      <button type="button" data-variant="deny" disabled={disabled} onClick={() => onReject(grant.grantId)}>
+        {i18n.t('projectAgent.workPanel.obligationReject')}
+      </button>
+      <button type="button" data-variant="primary" disabled={disabled} onClick={() => onConfirm(grant.grantId)}>
+        {i18n.t(releases ? 'projectAgent.workPanel.obligationConfirmRelease' : 'projectAgent.workPanel.obligationConfirm')}
+      </button>
+    </ApprovalCardFooter>
   </article>;
 }
 

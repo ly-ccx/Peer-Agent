@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import { accessLevelTitle } from '../../chat/state/preferences.ts';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge.ts';
+import { approvalPresentation } from './approvalPresentation.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
 import type { BotChatCard } from '../state/botConversationState.ts';
 
@@ -34,6 +35,9 @@ const modules: Record<string, unknown> = {
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
   '../workspace/VaultApproval': { ApprovalRuleLink: 'rule-link', VaultApproval: 'vault-approval' },
+  './approvalPresentation': { approvalPresentation },
+  './ApprovalCardChrome': { ApprovalCardFooter: 'approval-footer', allowOnceLabel: (_: boolean, highRisk: boolean) => highRisk ? '确认并允许这一次' : '仅这一次',
+    singleApprovalScope: () => '仅本次操作生效' },
   './ApprovalReceipt': { ApprovalReceipt: 'receipt' },
   './DirectApprovalReview': { DirectApprovalReview: 'direct-review', ProjectCreationReview: 'creation-review',
     projectCreationReview: (review: string | undefined) => review ? { path: '/tmp/project' } : null },
@@ -111,7 +115,11 @@ test('worker approval uses the legacy decision route with only the host-supporte
   const worker: BotChatCard = {
     ...source, content: 'Check worktree', approvalReview: review, policyRevision: 'bot:w:c:2',
     refs: { approvalId: 'worker', sessionId: 'session', toolCallId: 'call', capabilityId: 'local.shell.exec' },
-    actions: ['allow', 'allow_task', 'reject'].map(id => ({ id })),
+    actions: [
+      { id: 'allow', channel: 'project-agent:decide-approval', payload: { approvalId: 'worker', decision: 'approve', duration: 'once' } },
+      { id: 'allow_task', channel: 'project-agent:decide-approval', payload: { approvalId: 'worker', decision: 'approve', duration: 'task' } },
+      { id: 'reject', channel: 'project-agent:decide-approval', payload: { approvalId: 'worker', decision: 'reject', duration: 'denied' } },
+    ],
     allowedDecisions: ['allow_once', 'deny'],
   };
   const tree = render(worker);
@@ -120,11 +128,20 @@ test('worker approval uses the legacy decision route with only the host-supporte
   assert.ok(serialized.includes('仅这一次'));
   assert.ok(serialized.includes('拒绝'));
   assert.ok(serialized.includes('direct-review'));
+  assert.ok(serialized.includes('运行本地终端命令'));
+  assert.ok(serialized.includes('无 OS 沙箱'));
+  assert.ok(serialized.includes('仅本次操作生效'));
+  assert.ok(serialized.indexOf('data-action":"reject"') < serialized.indexOf('data-action":"allow"'));
   assert.ok(serialized.includes('/task/worktree'));
   assert.ok(serialized.includes('L1_local_read'));
   assert.ok(serialized.includes('approval_required_no_os_sandbox'));
   assert.ok(!serialized.includes('vault-approval'));
   assert.ok(!serialized.includes('本任务重复此操作'));
+
+  const repeatable = render({ ...worker, allowedDecisions: ['allow_once', 'allow_task', 'deny'] });
+  assert.equal(buttons(repeatable), 3);
+  assert.match(JSON.stringify(repeatable), /本任务重复此操作/);
+  assert.doesNotMatch(JSON.stringify(repeatable), /仅本次操作生效/);
 
   const legacy = render({ ...worker, content: 'local.shell.exec', approvalReview: undefined, allowedDecisions: ['deny'] });
   assert.equal(buttons(legacy), 1);

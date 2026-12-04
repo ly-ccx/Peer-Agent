@@ -1,136 +1,49 @@
 import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
 import { BotAvatar } from '../BotAvatar';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { PeerIcon } from '../../ui/icons';
-import { directActionForCapability, directActionTitle } from '../state/botDirectSteps';
+import { ApprovalCardHeading } from './ApprovalCardChrome';
+import type { ApprovalPresentation } from './approvalPresentation';
 import '../styles/bot-direct-tools.css';
 
-function readReview(raw: string) {
-  try {
-    const review: unknown = JSON.parse(raw);
-    if (review && typeof review === 'object' && 'tool' in review && typeof review.tool === 'string') {
-      const args = 'arguments' in review && review.arguments && typeof review.arguments === 'object'
-        && !Array.isArray(review.arguments) ? Object.entries(review.arguments) : [];
-      const field = (key: string) => {
-        const value = (review as Record<string, unknown>)[key];
-        return typeof value === 'string' ? value : '';
-      };
-      return { tool: review.tool, args: new Map<string, unknown>(args), risk: field('riskLevel'),
-        reason: field('reason'), reasonCode: field('reasonCode'), targetPath: field('targetPath') };
-    }
-  } catch {
-    // The disclosure retains the complete review supplied by the host.
-  }
-  return { tool: '', args: new Map<string, unknown>(), risk: '', reason: '', reasonCode: '', targetPath: '' };
-}
-
-export function browserApprovalReview(raw: string | undefined, capability: string | undefined) {
-  if (!raw || !capability?.startsWith('local.browser.')) return null;
+export function browserApprovalNeedsFilePicker(raw: string | undefined, capability: string) {
+  if (!raw || capability !== 'local.browser.transfer') return false;
   try {
     const review = JSON.parse(raw);
-    const related = !!review.approvalScope?.browserOrigin;
-    const origin = typeof review.arguments?.origin === 'string' ? new URL(review.arguments.origin) : null;
-    const selection = review.approvalScope?.arguments?.userSelection;
-    return {
-      selection: selection && typeof selection.targetKind === 'string' ? {
-        kind: selection.targetKind as string,
-        external: selection.profileCategory === 'external',
-        target: String(selection.targetId ?? selection.profile?.name ?? ''),
-        origin: String(selection.origin ?? ''),
-        bot: String(selection.ownerBotId ?? ''),
-        conversation: String(selection.conversationId ?? ''),
-        ttl: Number(selection.ttlSeconds) || 0,
-        generation: Number(selection.connectionGeneration) || 0,
-      } : undefined,
-      action: typeof review.arguments?.action === 'string' ? review.arguments.action as string : '',
-      related,
-      origin: origin && ['https:', 'http:'].includes(origin.protocol) ? origin.origin : '',
-      upload: capability === 'local.browser.transfer' && review.arguments?.action === 'upload' && !related,
-    };
+    if (typeof review.arguments?.origin === 'string') new URL(review.arguments.origin);
+    return review.arguments?.action === 'upload' && !review.approvalScope?.browserOrigin;
   } catch {
-    return null;
+    return false;
   }
 }
 
-function humanReview(capability: string, raw: string, i18n: I18nRuntime) {
-  const action = directActionForCapability(capability);
-  const { tool, args, risk, reason, reasonCode, targetPath } = readReview(raw);
-  const text = (key: string) => {
-    const value = args.get(key);
-    return typeof value === 'string' ? value : '';
-  };
-  const path = targetPath || text('path');
-  const command = text('command');
-  const target = path || command.split('\n', 1)[0] || text('url') || text('query') || text('taskId') || tool;
-  const lines: string[] = [];
-  if (path) lines.push(i18n.t('projectAgent.direct.path', { value: path }));
-  if (action === 'write_file') {
-    lines.push(i18n.t('projectAgent.direct.writePreview', { value: text('content') }));
-  } else if (action === 'edit_file') {
-    lines.push(i18n.t('projectAgent.direct.editBefore', { value: text('old_string') }),
-      i18n.t('projectAgent.direct.editAfter', { value: text('new_string') }));
-  } else if (action === 'run_command') {
-    const directory = text('cwd');
-    lines.push(i18n.t('projectAgent.direct.command', { value: command }),
-      i18n.t('projectAgent.direct.directory', { value: directory ? `\n${directory}` : i18n.t('projectAgent.direct.defaultDirectory') }));
-  } else if (action === 'web_fetch' || action === 'web_search') {
-    if (target) lines.push(i18n.t('projectAgent.direct.target', { value: target }));
-  } else {
-    if (tool) lines.push(i18n.t('projectAgent.direct.tool', { value: tool }));
-    for (const [key, value] of [...args].filter(([key]) => key !== 'path').slice(0, 4)) {
-      lines.push(`${key} = ${typeof value === 'string' ? value : JSON.stringify(value)}`);
-    }
-  }
-  return { action, target: target === capability ? '' : target, preview: lines.join('\n'), risk, reason, reasonCode };
-}
-
-export function DirectApprovalReview({ capability, raw, i18n, title, onceOnly }: {
-  readonly capability: string; readonly raw: string; readonly i18n: I18nRuntime;
-  readonly title?: string; readonly onceOnly?: boolean;
+export function DirectApprovalReview({ review, i18n, children }: {
+  readonly review: ApprovalPresentation;
+  readonly i18n: I18nRuntime;
+  readonly children?: ReactNode;
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
-  const { action, target, preview, risk, reason, reasonCode } = humanReview(capability, raw, i18n);
-  const reasonText = reasonCode === 'approval_required_no_os_sandbox' ? i18n.t('projectAgent.direct.noOsSandbox')
-    : reasonCode === 'hook_ask' ? i18n.t('projectAgent.direct.hookAsk')
-    : reasonCode === 'ask_before_local' ? i18n.t('projectAgent.direct.askAccess') : reason;
-  const browser = browserApprovalReview(raw, capability);
-  const zh = i18n.locale.startsWith('zh');
-  return <>
-    <div className="bot-direct-approval-heading">
-      <div className="bot-direct-approval-title">
-        <span className="bot-direct-approval-dot" role="img" aria-label={i18n.t('projectAgent.direct.awaitingApproval')} />
-        <strong>{title || directActionTitle(action, i18n)}</strong>
-        {target ? <code className="bot-direct-target" title={target}>{target}</code> : null}
-      </div>
-      {capability ? <code className="bot-direct-capability">{capability}</code> : null}
-    </div>
-    {browser?.selection && <div className="ws-approval-scope">
-      <strong>{browser.selection.kind}</strong> · {browser.selection.external ? (zh ? '外部 Chrome 配置' : 'External Chrome profile') : (zh ? '命名持久配置' : 'Named persistent profile')} · {browser.selection.origin} · <code>{browser.selection.target}</code>
-      <p>Bot <code>{browser.selection.bot}</code> · {zh ? '会话' : 'Conversation'} <code>{browser.selection.conversation}</code></p>
-      {browser.selection.ttl > 0 && <p>{zh ? '有效期' : 'Lifetime'} {browser.selection.ttl}s · {zh ? '连接代次' : 'Connection generation'} {browser.selection.generation}</p>}
+  const { target, prefix, action, metadata, parameters } = review;
+  return <div className="approval-card-main">
+    <ApprovalCardHeading {...review} control={parameters && (
+      <button className="approval-card-disclosure" type="button" aria-controls={id} aria-expanded={open}
+        onClick={() => setOpen(value => !value)}>
+        {i18n.locale.startsWith('zh') ? '参数' : 'Parameters'}
+        <PeerIcon name={open ? 'chevronUp' : 'chevronDown'} size={12} />
+      </button>
+    )} />
+    {(target || metadata.some(Boolean)) && <div className="approval-card-target">
+      {(target || action) && <div className="approval-card-target-row">
+        {target && <code className="approval-card-target-value">{prefix && <span>{prefix}</span>}{target}</code>}
+        {action && <span className="approval-card-action-pill">{action}</span>}
+      </div>}
+      {metadata.some(Boolean) && <div className="approval-card-meta">{metadata.filter(Boolean).join(' · ')}</div>}
     </div>}
-    {browser?.action && ['local.browser.dialog', 'local.browser.transfer'].includes(capability)
-      && <p className="ws-approval-scope">{zh ? '本次操作' : 'Requested action'} <code>{browser.action}</code></p>}
-    {browser?.origin && <p className="ws-approval-scope">
-      {browser.related ? (zh ? '额外来源' : 'Additional origin') : (zh ? '主来源' : 'Primary origin')}
-      {' · '}<code>{browser.origin}</code>
-    </p>}
-    {preview ? <pre className="bot-direct-preview" tabIndex={0}>{preview}</pre> : null}
-    {risk || reasonText || onceOnly ? <div className="bot-approval-facts">
-      {risk ? <code className="bot-approval-risk">{i18n.t('projectAgent.direct.risk', { value: risk })}</code> : null}
-      {reasonText ? <p>{reasonText}</p> : null}
-      {onceOnly && reasonCode !== 'approval_required_no_os_sandbox'
-        ? <p>{i18n.t('projectAgent.direct.onceOnlyReason')}</p> : null}
-    </div> : null}
-    <button className="bot-direct-raw-toggle" type="button" aria-controls={id} aria-expanded={open}
-      onClick={() => setOpen(value => !value)}>
-      <PeerIcon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
-      {i18n.t(open ? 'projectAgent.direct.hideRaw' : 'projectAgent.direct.showRaw')}
-    </button>
-    <pre id={id} className="bot-card-approval-review" hidden={!open} tabIndex={0}>{open ? raw : null}</pre>
-  </>;
+    {parameters && <pre id={id} className="approval-card-parameters" hidden={!open} tabIndex={0}>{open ? parameters : null}</pre>}
+    {children}
+  </div>;
 }
 
 export function projectCreationReview(raw: string | undefined) {

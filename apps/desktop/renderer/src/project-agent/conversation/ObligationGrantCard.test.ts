@@ -17,14 +17,15 @@ function load(file: string, modules: Record<string, unknown> = {}) {
       if (id.endsWith('.css')) return {};
       if (id === '../../ui/icons') return { PeerIcon: 'icon' };
       if (id === '../../clientApi' && !(id in modules)) return { clientApi: { projectAgentSetUnknownOutcomePolicy: async () => ({ ok: false }) } };
+      if (id === './ApprovalCardChrome') return load('./ApprovalCardChrome.tsx');
       if (id in modules) return modules[id];
       throw Error(id);
     },
   });
   return exports;
 }
-const text = (node: any): string => Array.isArray(node) ? node.map(text).join(' ') : node && typeof node === 'object' ? text(node.props?.children) : typeof node === 'string' ? node : '';
-const i18n = { t: (key: string) => key };
+const text = (node: any): string => Array.isArray(node) ? node.map(text).join(' ') : node && typeof node === 'object' ? text(typeof node.type === 'function' ? node.type(node.props) : node.props?.children) : typeof node === 'string' ? node : '';
+const i18n = { locale: 'zh-CN', t: (key: string) => key };
 
 function grant(actions: string[]) {
   return { grantId: 'grant-1', status: 'pending', items: [{ sessionId: 'session-1', title: '旧任务', gaps: [], actions }] };

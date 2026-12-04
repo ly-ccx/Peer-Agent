@@ -33,8 +33,9 @@ export function useDirectToolApprovalCards(workspaceId: string, conversationId: 
   return cards.filter(card => card.refs?.conversationId === conversationId);
 }
 
-export function DirectToolApprovalCards({ workspaceId, conversationId, i18n, cards }: {
+export function DirectToolApprovalCards({ workspaceId, workspacePath, conversationId, i18n, cards }: {
   readonly workspaceId: string;
+  readonly workspacePath?: string;
   readonly conversationId: string;
   readonly i18n: I18nRuntime;
   readonly cards?: readonly BotChatCard[];
@@ -56,7 +57,7 @@ export function DirectToolApprovalCards({ workspaceId, conversationId, i18n, car
   return <>
     {history.scope === scope && history.observations.map(row => <BrowserEvidenceLink key={row.call} workspaceId={workspaceId}
       turnId={row.turn} toolCallId={row.call} isZh={i18n.locale.startsWith('zh')} />)}
-    <CardView workspaceId={workspaceId} cards={visible} i18n={i18n} />
+    <CardView workspaceId={workspaceId} workspacePath={workspacePath} cards={visible} i18n={i18n} />
   </>;
 
 }
