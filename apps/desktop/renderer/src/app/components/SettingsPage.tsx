@@ -74,6 +74,7 @@ function SettingsPageContent({
   initialSection = 'general',
   ruleId,
   onBack,
+  onOpenBot,
   onLocaleChanged,
   onReplyLanguageChanged,
   onSystemInstructionsChanged,
@@ -86,6 +87,7 @@ function SettingsPageContent({
   /** 打开设置页时落到的分区；首启连接服务应传 `providers`。 */
   readonly initialSection?: SettingsSection | null;
   readonly ruleId?: string;
+  readonly onOpenBot: (workspaceId: string) => void;
   readonly onBack: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
@@ -233,7 +235,7 @@ function SettingsPageContent({
         ) : section === 'usage' ? (
           <UsageStatsPanel i18n={i18n} />
         ) : section === 'rules' ? (
-          <WorkspaceVault i18n={i18n} ruleId={ruleId} />
+          <WorkspaceVault onOpenBot={id => navigate(() => onOpenBot(id))} i18n={i18n} ruleId={ruleId} />
         ) : section === 'remote' ? (
           <RemoteAccessPanel i18n={i18n} />
         ) : (

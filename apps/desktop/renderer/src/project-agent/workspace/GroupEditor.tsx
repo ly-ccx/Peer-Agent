@@ -1,3 +1,4 @@
+import { Checkbox } from '../../ui/boolean-controls/Checkbox';
 import { PeerIcon } from '../../ui/icons';
 import { useEffect, useRef, useState } from 'react';
 import type { BotListItem, GroupChatView } from '@peer-agent/protocol';
@@ -81,8 +82,7 @@ export function GroupEditor({
         </label>
         {bots.map((bot) => (
           <label className="ws-line" key={bot.workspaceId}>
-            <input
-              type="checkbox"
+            <Checkbox
               aria-label={bot.profile.displayName}
               checked={members.includes(bot.workspaceId)}
               disabled={!members.includes(bot.workspaceId) && members.length >= 6}

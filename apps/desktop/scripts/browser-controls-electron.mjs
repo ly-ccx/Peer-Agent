@@ -16,7 +16,9 @@ const output = path.resolve(process.argv[2]);
 const root = await mkdtemp(path.join(os.tmpdir(), 'peer-browser-controls-'));
 const data = path.join(root, 'data');
 const userData = path.join(root, 'electron');
-const externalProfile = path.join(root, 'external');
+const externalProfile = process.platform === 'darwin' ? path.join(root, 'Library/Application Support/Google/Chrome')
+  : process.platform === 'win32' ? path.join(root, 'AppData/Local/Google/Chrome/User Data')
+  : path.join(root, '.config/google-chrome');
 const endpointFile = path.join(externalProfile, 'DevToolsActivePort');
 const site = createServer((_req, res) => res.end('Peer Browser review fixture'));
 let app, chrome;
@@ -30,7 +32,7 @@ try {
   await writeFile(config, JSON.stringify({ ...settings, locale: 'en-US', appearance: { mode: 'system', palette: 'default' }, projectAgent: { shell: 'bots', shellIntroDismissed: true } }));
   await writeFile(path.join(data, '.native-cli-fixture'), 'isolated');
   await writeFile(path.join(data, '.synthetic-vault-key'), Buffer.alloc(32, 46), { mode: 0o600 });
-  const env = { ...process.env, TMPDIR: root, PEER_AGENT_HOME: data, PEER_WORKSPACE_ROOT: data, PEER_CORE_BINARY_PATH: core,
+  const env = { ...process.env, TMPDIR: root, LOCALAPPDATA: path.join(root, 'AppData/Local'), XDG_CONFIG_HOME: path.join(root, '.config'), PEER_AGENT_HOME: data, PEER_WORKSPACE_ROOT: data, PEER_CORE_BINARY_PATH: core,
     PEER_CREDENTIAL_HELPER_PATH: path.resolve(desktop, '../../target/debug/examples/vault-fixture'),
     PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1', PEER_CORE_ENGINE: 'rust', PEER_CORE_CLASSIC: '1', PEER_CORE_DAEMON: '1' };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'VITE_DEV_SERVER_URL', 'PEER_MODEL_API_KEY', 'PEER_MODEL_BASE_URL', 'PEER_MODEL_ID']) delete env[key];
@@ -72,18 +74,32 @@ try {
     await page.getByRole('status').filter({ hasText: 'Disconnected' }).waitFor();
   };
   await open(bots[0]);
+  const profiles = page.locator('summary').filter({ hasText: 'Named profiles' });
+  const advanced = page.locator('summary').filter({ hasText: 'Advanced paths' });
+  await profiles.click();
   await page.getByLabel('New profile name').fill('Research');
   await button('Create').click();
   await button('Select').click();
-  await page.getByText('Research · managed_isolated').waitFor();
+  await page.getByText('Research · Selected').waitFor();
+  await profiles.click();
+  assert.ok(!await page.getByLabel('DevToolsActivePort').isVisible());
+  const tab = page.locator('.ws-browser-tab').filter({ hasText: origin });
+  await button('Auto-detect').click();
+  await tab.waitFor();
+  // Exercise the real desktop picker route without opening an OS dialog during a silent test.
+  await app.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }); }, endpointFile);
+  await button('Choose file').click();
+  await tab.waitFor();
+  await advanced.click();
+  assert.equal(await page.getByLabel('DevToolsActivePort').inputValue(), endpointFile);
   await page.getByLabel('DevToolsActivePort').fill(endpointFile);
   await button('List tabs in this instance').click();
-  const picker = page.getByLabel('Target tab');
-  const option = picker.locator('option').filter({ hasText: origin });
-  await option.waitFor({ state: 'attached' });
-  await picker.selectOption(await option.getAttribute('value'));
-  await button('Select for this session').click();
-  await button('Revoke and disconnect').waitFor();
+  await tab.waitFor();
+  await advanced.click();
+  await tab.click();
+  await button('10 min').click();
+  await button('Share selected tab').click();
+  await button('Reference tab in current chat').waitFor();
   const panel = page.locator('.ws-browser-fields');
   const metrics = [];
   for (const [mode, name] of [['light', 'paper'], ['dark', 'obsidian']]) {
@@ -113,7 +129,7 @@ try {
         outerPageScrolls: getComputedStyle(vault.parentElement).overflowY === 'auto',
         cardPadding: [getComputedStyle(el).paddingTop, getComputedStyle(el).paddingBottom],
         scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
-        sections: Array.from(el.children, measured), controls: Array.from(el.querySelectorAll('button,input,select'), measured) };
+        sections: Array.from(el.children).filter(n => n.checkVisibility()).map(measured), controls: Array.from(el.querySelectorAll('button,input,select')).filter(n => n.checkVisibility()).map(measured) };
     });
     assert.deepEqual(geometry.viewport, [1440, 960]);
     assert.ok(geometry.scrollWidth <= geometry.clientWidth && geometry.vaultHorizontalOverflow === 0, 'Vault overflows horizontally');
@@ -122,7 +138,7 @@ try {
     assert.equal(card.top - geometry.toggle.rect.bottom, 12, 'Toggle needs 12px before the card');
     assert.deepEqual(geometry.cardPadding, ['13px', '13px']);
     assert.equal(geometry.outerPageScrolls, true);
-    assert.deepEqual(geometry.headings.map(h => h.text), ['Current session', 'Named profiles', 'Connect a Chrome tab']);
+    assert.deepEqual(geometry.headings.map(h => h.text), ['Connect my Chrome browser', '1. Connect browser', '2. Choose a tab to share', '3. Choose sharing duration']);
     assert.ok(geometry.headings[0].rect.top - card.top >= 12, 'Current session must sit inside the border');
     assert.equal(new Set(geometry.headings.map(h => h.fontWeight)).size, 1);
     for (const [index, section] of geometry.sections.entries()) {
@@ -136,19 +152,28 @@ try {
       assert.ok(r.top >= Math.max(0, geometry.vault.rect.top) && r.bottom <= Math.min(960, geometry.vault.rect.bottom),
         'Control clipped in capture: ' + control.text);
     }
-    for (const action of ['Delete', 'Revoke and disconnect']) {
+    for (const action of ['Revoke and disconnect']) {
       assert.equal(geometry.controls.find(c => c.text === action)?.color, geometry.expectedDanger, action);
     }
     metrics.push(geometry);
-    await page.screenshot({ path: path.join(output, name + '.png'), scale: 'css' });
+    await page.screenshot({ path: path.join(output, 'browser-connect-' + mode + '.png'), scale: 'css' });
   }
   await writeFile(path.join(output, 'dom-geometry.json'), JSON.stringify(metrics, null, 2));
+  await button('Reference tab in current chat').click();
+  await page.waitForFunction(() => Array.from(document.querySelectorAll('textarea')).some(el => el.value.includes('Browser tab:')));
+  await page.locator('.bot-app-menu-button').click();
+  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await button('Rules & Permissions').click();
+  await owner.selectOption(bots[0].workspaceId);
+  await button('Browser sessions and profiles').click();
   await button('Revoke and disconnect').click();
   await button('Revoke and disconnect').waitFor({ state: 'detached' });
   assert.equal(chrome.exitCode, null);
   await open(bots[1]);
+  await profiles.click();
   assert.equal(await button('Select').count(), 0);
   await open(bots[0]);
+  await profiles.click();
   await button('Delete').click();
   await button('Delete sign-in data and revoke grants').click();
   await button('Delete').waitFor({ state: 'detached' });

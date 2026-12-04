@@ -1,3 +1,4 @@
+import { Switch } from '../../ui/boolean-controls/Switch';
 import { useCallback, useState } from 'react';
 import type { Routine, RoutineRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -122,14 +123,9 @@ export function WorkspaceRoutines({ zh, botId, targetName, onManageSchedules }: 
                     <td>{item.nextRunAt ? new Date(item.nextRunAt).toLocaleString() : '—'}</td>
                     <td>
                       <div className="ws-actions">
-                        <button
-                          disabled={!!busy}
-                          role="switch"
-                          aria-checked={item.enabled}
-                          onClick={() => void act(item, false)}
-                        >
-                          {item.enabled ? (zh ? '已启用' : 'Enabled') : zh ? '已停用' : 'Disabled'}
-                        </button>
+                        <Switch disabled={!!busy} checked={item.enabled}
+                          aria-label={zh ? `启用 ${item.name}` : `Enable ${item.name}`}
+                          onCheckedChange={() => void act(item, false)} />
                         <button disabled={!!busy} onClick={() => void act(item, true)}>
                           {zh ? '立即运行' : 'Run now'}
                         </button>

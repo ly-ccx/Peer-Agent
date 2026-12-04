@@ -7,6 +7,7 @@ import {
 } from "@peer-agent/runtime-node/project-agent";
 import {createDesktopObjectiveWatchHost} from './objective-watch-host.mjs';
 import path from 'node:path';
+import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
 import { existsSync, readFileSync, statSync, watch } from 'node:fs';
 import { projectConversationHistory } from '@peer-agent/runtime-core';
 import { createBotSqliteAdapter, createSessionService } from '@peer-agent/conversation-store';
@@ -637,6 +638,7 @@ export function registerDesktopProjectAgent({
     approvals: approvalStore,
     readEvidenceBody,
     bindWorkspace: (sender) => workspace.addWorkspace(sender),
+    defaultChromeEndpoint,
     chooseUploadFile: async sender => {
       const parent = sender && BrowserWindow.fromWebContents(sender);
       if (!parent || parent.isDestroyed()) return null;

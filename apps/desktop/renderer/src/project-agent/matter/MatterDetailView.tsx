@@ -1,3 +1,5 @@
+import { MatterEvidence } from './MatterEvidence';
+import { CopyButton } from '../../ui/CopyButton';
 import { DirectProcess } from '../conversation/DirectProcess';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -11,7 +13,7 @@ import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
 import { TaskCancelButton } from '../state/TaskCancellation';
 import { canCancelTask, type BotWorkIndex } from '../state/botWorkState';
 import type { DrawerSession } from '../state/drawerState';
-import { MatterBadge, MatterLineage, MatterTime } from './MatterPrimitives';
+import { MatterBadge, matterRunStatusLabel, MatterTime } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
 
 type MatterDetailRead = ReturnType<typeof useMatterDetail>;
@@ -43,14 +45,14 @@ export function matterRunModel(session: DrawerSession | undefined, isZh: boolean
     session?.modelEffort || (isZh ? '强度缺失' : 'Effort unavailable')].join(' · ');
 }
 
-function runStatus(run: MatterRun, isZh: boolean) {
+function runStatus(run: MatterRun, i18n: I18nRuntime) {
+  const isZh = i18n.locale.startsWith('zh');
   if (run.state === 'running') return <MatterBadge status="in_progress" isZh={isZh} />;
   if (run.hostStatus === 'failed' || run.hostStatus === 'verification_failed') return <MatterBadge status="failed" isZh={isZh} />;
   if (run.hostStatus === 'cancelled') return <MatterBadge status="cancelled" isZh={isZh} />;
   if (run.state === 'waiting') return <MatterBadge status="waiting" isZh={isZh} />;
   if (run.state === 'queued') return <MatterBadge status="pending" isZh={isZh} />;
-  const labels: Record<string, string> = { blocked: '隔离受阻', settled: '已结算', unknown: '结果待核对', stopping: '停止中' };
-  return <span className="matter-badge">{isZh ? labels[run.state] ?? run.state : run.state}</span>;
+  return <span className="matter-badge">{matterRunStatusLabel(run.hostStatus || run.state, i18n)}</span>;
 }
 
 function references(activity: MatterActivity): string[] {
@@ -58,17 +60,11 @@ function references(activity: MatterActivity): string[] {
   return Array.isArray(value) ? [...new Set(value.filter((ref): ref is string => typeof ref === 'string'))] : [];
 }
 
-export function MatterEvidence({ refs, onOpen }: { refs: readonly string[]; onOpen?: (reference: string) => void }) {
-  return refs.length ? <div className="matter-actions">{refs.map((ref, index) => onOpen
-    ? <button type="button" key={ref} className="matter-chip" title={ref} onClick={() => onOpen(ref)}>Evidence {index + 1}</button>
-    : <span key={ref} className="matter-chip" title={ref}>Evidence {index + 1}</span>)}</div> : null;
-}
-
 type OpenMatterEvidence = (ref: string, turnId?: string, task?: { sessionId: string; planId: string; followUpEpoch: number }) => void;
 
-function ActivityRow({ activity, isZh, onEvidence, onQuote, onRun, steps }: {
+function ActivityRow({ activity, i18n, isZh, onEvidence, onQuote, onRun, steps }: {
   onRun?: () => void; steps?: import('react').ReactNode;
-  activity: MatterActivity; isZh: boolean; onEvidence: (ref: string) => void; onQuote: (activity: MatterActivity) => void;
+  activity: MatterActivity; i18n: I18nRuntime; isZh: boolean; onEvidence: (ref: string) => void; onQuote: (activity: MatterActivity) => void;
 }) {
   const kind = activity.kind === 'run_dispatched' && activity.payload.state === 'rejected' ? 'run_dispatch_rejected' : activity.kind;
   const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
@@ -78,7 +74,7 @@ function ActivityRow({ activity, isZh, onEvidence, onQuote, onRun, steps }: {
       {' · '}{label}{activity.body ? <p>{activity.body}</p> : null}
       {steps}
       {onRun && <button type="button" className="matter-text-button" onClick={onRun}>{isZh ? '进入执行现场' : 'Open run'} <PeerIcon name="chevronRight" size={12} /></button>}
-      <MatterEvidence refs={references(activity)} onOpen={onEvidence} />
+      <MatterEvidence i18n={i18n} owner={label} refs={references(activity)} onOpen={onEvidence} />
     </div>
     <div><MatterTime value={activity.createdAt} isZh={isZh} />
       {activity.body ? <button type="button" className="matter-text-button" onClick={() => onQuote(activity)}>{isZh ? '引用' : 'Quote'}</button> : null}</div>
@@ -195,11 +191,11 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
           <button className="matter-ghost" type="button" onClick={refresh}>{isZh ? '刷新' : 'Refresh'}</button>
         </div> : null}
         {detail && matter ? <>
-          <MatterAgreement matter={matter} git={matter.delivery?.git ?? detail.runs.find(run => run.git && !run.liveIsolationLost)?.git}
+          <MatterAgreement i18n={i18n} runs={detail.runs} matter={matter} git={matter.delivery?.git ?? detail.runs.find(run => run.git && !run.liveIsolationLost)?.git}
             isZh={isZh} busy={busy} change={change} reason={reason}
             onChange={setChange} onReason={setReason} onSubmit={() => void changeStatus()} onEvidence={onEvidence} />
           <section className="matter-section">
-            <div className="matter-caption"><span>{isZh ? '② 执行与依据' : '② Execution and evidence'}</span>
+            <div className="matter-caption"><span>{isZh ? '执行与依据' : 'Execution and evidence'}</span>
               {matter.waiting ? <span title={matter.waiting.source.ref}>{matter.waiting.reason}</span> : null}</div>
             {detail.runs.map(run => {
               const session = runSession(run, workIndex);
@@ -210,10 +206,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
                   onRun(run);
                 }}>
                   <span className="matter-run-head"><strong className="matter-role"><ExecutorIcon size={14} /><span>{matterRunRole(run, session, isZh)}</span></strong>
-                    {runStatus(run, isZh)}<span className="matter-chip">{matterRunModel(session, isZh)}</span>
+                    {runStatus(run, i18n)}{session?.modelLabel && <span className="matter-chip">{[session.modelLabel, session.modelEffort].filter(Boolean).join(' · ')}</span>}
                     <span className="matter-run-enter">{isZh ? '进入现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span></span>
-                  {!run.liveIsolationLost && (run.git?.repo || run.git?.taskBranch || run.git?.baseSha) && <MatterLineage git={run.git} isZh={isZh} />}
-                  <code className="matter-run-meta" title={run.sessionId}>{run.sessionId.slice(0, 8)} · epoch {run.followUpEpoch}</code>
+                  <small>{isZh ? `第 ${run.followUpEpoch + 1} 轮续办` : `Follow-up round ${run.followUpEpoch + 1}`}</small>
                 </button>
                 {session && canCancelTask(session.status, session.cancelable) ? <TaskCancelButton task={session} i18n={i18n} /> : null}
               </div>;
@@ -223,9 +218,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
               {isZh ? '加载更多执行轮次' : 'Load more runs'}</button> : null}
           </section>
           <section className="matter-section">
-            <div className="matter-caption"><span>{isZh ? '③ 协作与决定' : '③ Discussion and decisions'}</span></div>
+            <div className="matter-caption"><span>{isZh ? '协作与决定' : 'Discussion and decisions'}</span></div>
             {decision ? <div className="matter-decision" tabIndex={-1} ref={decisionCard}>
-              <div className="matter-caption"><span className="matter-badge" data-status="needsYou">Needs You · {isZh ? '快捷决策' : 'Quick decision'}</span>
+              <div className="matter-caption"><span className="matter-badge" data-status="needsYou">{isZh ? '待你决定' : 'Your decision'}</span>
                 <span>{isZh ? '点选或在下方回复' : 'Choose an option or reply below'}</span></div>
               <p>{decision.context}</p>
               <strong>{decision.question}</strong>
@@ -239,7 +234,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
                 const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
                 const run = detail.runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
                 const message = payload.sourceUnavailable ? undefined : read.messages.find(item => item.id === payload.messageId);
-                return <ActivityRow key={activity.activityId} activity={activity} isZh={isZh}
+                return <ActivityRow i18n={i18n} key={activity.activityId} activity={activity} isZh={isZh}
                   steps={message && message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])} steps={message.directSteps} onOpenEvidence={ref => onEvidence(ref, message.turnId)} i18n={i18n}/> : undefined}
                   onRun={run ? () => onRun(run) : undefined} onEvidence={ref => {
                     const turn = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
@@ -294,8 +289,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   </main>;
 }
 
-function MatterAgreement({ matter, git, isZh, busy, change, reason, onChange, onReason, onSubmit, onEvidence }: {
-  matter: Matter; git: MatterRun['git']; isZh: boolean; busy: boolean; change: 'reopen' | 'cancel' | null; reason: string;
+function MatterAgreement({ i18n, matter, runs, git, isZh, busy, change, reason, onChange, onReason, onSubmit, onEvidence }: {
+  i18n: I18nRuntime;
+  matter: Matter; runs: readonly MatterRun[]; git: MatterRun['git']; isZh: boolean; busy: boolean; change: 'reopen' | 'cancel' | null; reason: string;
   onChange: (value: 'reopen' | 'cancel' | null) => void; onReason: (value: string) => void; onSubmit: () => void;
   onEvidence: (ref: string) => void;
 }) {
@@ -304,16 +300,26 @@ function MatterAgreement({ matter, git, isZh, busy, change, reason, onChange, on
   const criteria = typeof matter.doneMeans === 'string' ? [{ id: 'done', text: matter.doneMeans, status: 'open' }] : matter.doneMeans;
   const deliveries = [...(matter.delivery ? [matter.delivery] : []), ...(matter.deliveryHistory ?? []).slice().reverse()];
   const deliverables=matter.deliverables ?? [];
-  const evidence=deliverables.filter(item=>item.kind==='evidence' && item.validity==='available');
-  return <section className="matter-section">
-    <div className="matter-caption"><span>{isZh ? '① 约定与产物' : '① Agreement and deliverables'}</span>
-      <code>briefRevision v{matter.briefRevision} · {matter.source?.originKind ?? matter.origin.kind}</code></div>
+  const round = runs.length ? Math.max(...runs.map(run => run.followUpEpoch)) + 1 : null;
+  const met = criteria.filter(row => row.status === 'met').length;
+  const evidenceLabels = new Map<string, string>();
+  for (const item of deliverables) {
+    const ref = item.sourceRef?.evidenceRef;
+    if (typeof ref === 'string' && item.validity === 'available' && item.label && (item.kind !== 'evidence' || !evidenceLabels.has(ref))) evidenceLabels.set(ref, item.label);
+  }
+  const technical = JSON.stringify({ matterId: matter.matterId, briefRevision: matter.briefRevision,
+    originKind: matter.source?.originKind ?? matter.origin.kind, git,
+    runs: runs.map(run => ({ sessionId: run.sessionId, followUpEpoch: run.followUpEpoch,
+      state: run.state, hostStatus: run.hostStatus, git: run.liveIsolationLost ? undefined : run.git })) }, null, 2);
+  return <section className="matter-section matter-overview">
     <div className="matter-heading">
-      <h2>{matterDisplayTitle(matter)}</h2>
+      <h2><PeerIcon name="fileText" size={18} />{matter.title}</h2>
       <div className="matter-actions"><MatterBadge status={matter.status} isZh={isZh} />
         {matter.needsYou ? <MatterBadge status="needsYou" isZh={isZh} /> : null}
         {action ? <button type="button" className="matter-ghost" disabled={busy} onClick={() => onChange(action)}>{actionLabel}</button> : null}</div>
     </div>
+    <p className="matter-progress">{[round && (isZh ? `第 ${round} 轮续办` : `Follow-up round ${round}`),
+      isZh ? `${criteria.length} 项验收标准已满足 ${met} 项` : `${met} of ${criteria.length} criteria met`].filter(Boolean).join(' · ')}</p>
     <p>{matter.goal}</p>
     {matter.constraints?.length ? <ul>{matter.constraints.map((constraint, index) => <li key={index}>{constraint}</li>)}</ul> : null}
     {matter.cancelReason ? <p>{matter.cancelReason}</p> : null}
@@ -324,17 +330,22 @@ function MatterAgreement({ matter, git, isZh, busy, change, reason, onChange, on
       <button type="button" className="matter-text-button" onClick={() => onChange(null)}>{isZh ? '返回' : 'Back'}</button>
     </form> : null}
     <ul className="matter-done" aria-label={isZh ? '完成标准' : 'Done means'}>{criteria.map(item => <li key={item.id}>
-      <span className="matter-badge" data-status={item.status === 'met' ? 'delivered' : item.status === 'waived' ? 'cancelled' : 'pending'}>{item.status || 'open'}</span>
-      {item.text}
+      <span className="matter-criterion-mark" data-status={item.status || 'open'}><PeerIcon name={item.status === 'met' ? 'check' : item.status === 'waived' ? 'minus' : 'circle'} size={14} /></span>
+      <span>{item.text}</span><small>{item.status === 'met' ? (isZh ? '已满足' : 'Met') : item.status === 'waived' ? (isZh ? '已豁免' : 'Waived') : (isZh ? '待完成' : 'Pending')}</small>
     </li>)}</ul>
-    <div className="matter-actions">{evidence.length>0 && <span className="matter-chip">{isZh?'证据':'Evidence'} · {evidence.length}</span>}
-      {deliverables.filter(item=>item.validity==='available').map(item => <span key={item.deliverableId} className="matter-chip" title={item.validity}>{item.kind} · {item.label}</span>)}</div>
-    {git && (git.repo || git.taskBranch || git.baseSha) && <MatterLineage git={git} isZh={isZh} />}
+    <div className="matter-actions">{deliverables.filter(item => item.validity === 'available' && !item.sourceRef?.evidenceRef).map(item =>
+      <span key={item.deliverableId} className="matter-evidence"><PeerIcon name="fileText" size={14} />{item.label}</span>)}</div>
+    {evidenceLabels.size > 0 && <MatterEvidence i18n={i18n} labels={evidenceLabels} refs={[...evidenceLabels.keys()].filter(ref => !deliveries.some(row => row.evidenceRefs?.includes(ref)))}
+      owner={matter.title} onOpen={onEvidence} />}
     {deliveries.map((delivery, index) => <div key={`${delivery.deliveredAt}:${index}`}>
       <p>{delivery.summary}</p>
-      <MatterEvidence refs={delivery.evidenceRefs ?? []} onOpen={onEvidence} />
+      <MatterEvidence i18n={i18n} owner={isZh ? '任务交付' : 'Task delivery'} labels={new Map<string, string>([...evidenceLabels, ...(delivery.artifacts ?? []).flatMap<[string, string]>(item =>
+        item.ref && (item.title || item.label || item.path) ? [[item.ref, item.title || item.label || item.path!]] : [])])} refs={delivery.evidenceRefs ?? []} onOpen={onEvidence} />
       {delivery.artifacts?.length ? <div className="matter-actions">{delivery.artifacts.map((item, index) =>
         <span key={item.ref || item.path || index} className="matter-chip">{item.title || item.label || item.path || item.ref || item.kind}</span>)}</div> : null}
     </div>)}
+    <details className="matter-technical"><summary><PeerIcon name="chevronRight" size={13} />{isZh ? '技术信息' : 'Technical information'}</summary>
+      <CopyButton text={technical} zh={isZh} showLabel /><pre>{technical}</pre>
+    </details>
   </section>;
 }

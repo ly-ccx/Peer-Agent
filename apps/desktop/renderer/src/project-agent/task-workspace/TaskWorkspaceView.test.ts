@@ -26,6 +26,7 @@ const lineage = loadComponent('./TaskBranchLineage.tsx', {
   'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-branch-lineage.css': {},
 });
 const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
+  '../../ui/CopyButton': { CopyButton: nothing },
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
   '../../app/hooks/useInteractionLayer': { useInteractionLayer: nothing },
   '../drawer/CoordinationDetails': { CoordinationDetails: nothing },
@@ -39,6 +40,7 @@ const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
   '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
 });
 const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
+  './taskFollowUpDraft': await import('./taskFollowUpDraft.ts'),
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
   '../../clientApi': { clientApi: {} },
   '../../app/hooks/useCompositionGuard': { useCompositionGuard: () => ({}) },

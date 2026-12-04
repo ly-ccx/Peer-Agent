@@ -1,3 +1,4 @@
+import { Checkbox } from '../../ui/boolean-controls/Checkbox';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { VaultApprovalRule } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -68,7 +69,7 @@ export function ApprovalRules({ zh, workspaceId, ruleId, names }: {
         ? (zh ? '当前机器人长期批准' : 'This bot’s standing approvals')
         : (zh ? '审批规则' : 'Approval rules')}{workspaceId && ledger.data ? ` · ${ledger.data.length}` : ''}</h3>
       <label>
-        <input ref={historyFilter} type="checkbox" checked={revoked} onChange={e => setRevoked(e.target.checked)} />{' '}
+        <Checkbox ref={historyFilter} checked={revoked} onChange={e => setRevoked(e.target.checked)} />{' '}
         {zh ? '包含已撤销' : 'Include revoked'}
       </label>
       {ledger.data?.map(rule => (

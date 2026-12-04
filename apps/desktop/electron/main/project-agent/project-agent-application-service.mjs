@@ -93,6 +93,7 @@ export function createProjectAgentApplicationService({
   bindWorkspace = null,
   chooseFolder = null,
   chooseUploadFile = null,
+  defaultChromeEndpoint = null,
   relinkWorkspace = null,
   syncReboundWorkspace = null,
   rememberWorkspace = null,
@@ -1644,6 +1645,11 @@ export function createProjectAgentApplicationService({
     ensureGlobal: () => globalBotRpc('projectBotEnsureGlobal'),
     globalPreferencesGet: () => globalBotRpc('projectBotGlobalPreferencesGet'),
     globalPreferencesUpdate: payload => globalBotRpc('projectBotGlobalPreferencesUpdate', payload),
+    resolveChromeEndpoint: async (mode, sender) => {
+      if (mode === 'auto') return await defaultChromeEndpoint?.() ?? null;
+      if (mode === 'pick') return await chooseUploadFile?.(sender) ?? null;
+      return null;
+    },
     persistentWorkspaceRequest: ({ method, params } = {}) => classicCoreBridge?.isAvailable?.()
       ? classicCoreBridge.persistentWorkspaceRequest(method, params) : { ok: false, code: 'RUNTIME_UNAVAILABLE' },
     botTeamsGet: () => globalBotRpc('botTeamsGet'),

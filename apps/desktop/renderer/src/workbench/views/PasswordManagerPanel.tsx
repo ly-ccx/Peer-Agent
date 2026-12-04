@@ -1,3 +1,4 @@
+import { useConfirm } from '../../app/components/ConfirmProvider';
 /**
  * Password manager Phase 1 UI：列表 / 增删改 / 揭示 / 填充当前页。
  * 列表不含 password 明文；reveal/fill 仅用户手势触发。
@@ -34,6 +35,7 @@ export function PasswordManagerPanel({
   onStatus,
 }: PasswordManagerPanelProps) {
   const [entries, setEntries] = useState<VaultEntry[]>([]);
+  const confirm = useConfirm();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
@@ -151,7 +153,7 @@ export function PasswordManagerPanel({
   };
 
   const onDelete = async (id: string) => {
-    if (!window.confirm(t.confirmDelete)) return;
+    if (!await confirm({ message: t.confirmDelete, tone: 'danger', confirmText: t.remove, cancelText: isZh ? '取消' : 'Cancel' })) return;
     const res = await clientApi.deletePasswordVaultEntry(id);
     if (!res?.ok) {
       setError(res?.error || 'delete_failed');

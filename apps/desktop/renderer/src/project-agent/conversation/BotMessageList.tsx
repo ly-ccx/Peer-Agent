@@ -249,7 +249,7 @@ export function BotMessageList({
           row.message.agentActivity ? <AgentActivityRow messageId={row.message.id} activity={row.message.agentActivity} workIndex={workIndex} i18n={i18n} onOpen={onLocateSession} /> : null
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (
           <MatterDeliveryCard workspaceId={workspaceId} anchor={row.message.cards[0].matterDelivery}
-            isZh={Boolean(i18n.locale?.startsWith('zh'))} onOpen={onOpenMatter} onEvidence={onOpenMatterEvidence} />
+            i18n={i18n} onOpen={onOpenMatter} onEvidence={onOpenMatterEvidence} />
         ) : row.message.kind === 'system_card' ? (
           <SystemCard
             actionsReady={actionsReady}

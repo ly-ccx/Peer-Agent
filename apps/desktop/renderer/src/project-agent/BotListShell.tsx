@@ -948,8 +948,8 @@ export function BotListShell({
                     <button
                       type="button"
                       className="bot-crumb-parent"
-                      aria-label={opened.profile.displayName}
-                      title={opened.profile.displayName}
+                      aria-label={isZh ? `返回机器人对话 · ${opened.profile.displayName}` : `Return to bot chat · ${opened.profile.displayName}`}
+                      title={isZh ? '返回机器人对话' : 'Return to bot chat'}
                       onClick={() => openBotView(opened.workspaceId)}
                     >
                       <BotAvatar

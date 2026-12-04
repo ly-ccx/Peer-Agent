@@ -141,6 +141,11 @@
 }
 
 .diff-file-preview-more {
+  cursor: pointer;
+  min-height: 28px;
+  background: var(--paper-sheet);
+  border: 0;
+  border-top: 1px solid var(--graphite-hairline);
   padding: 6px 10px 8px;
   font-size: var(--ui-font-caption);
   color: var(--graphite-fade);

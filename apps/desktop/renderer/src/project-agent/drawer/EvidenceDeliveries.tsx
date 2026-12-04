@@ -19,6 +19,7 @@ export function EvidenceDeliveries({ deliveries, isZh, fromDetail }: {
         data-document-preview-open={delivery.kind !== 'interactive' ? delivery.reference?.path : undefined}
         onClick={() => workspace?.openDelivery(delivery, { fromDetail, explicit: true })}>
         {delivery.kind === 'interactive' ? (isZh ? '打开交互结果' : 'Open interactive result') : (isZh ? '打开当前文件' : 'Open current file')}</button>
+      {!workspace?.ready && <p className="resource-source-label">{isZh ? '工作区尚未就绪' : 'The workspace is not ready yet'}</p>}
       {delivery.kind !== 'interactive' && !delivery.reference ? <p className="resource-source-label">{isZh ? '未保存可核对的文件位置。' : 'No verifiable file location was saved.'}</p> : null}
     </article>)}
   </MotionDetails>;

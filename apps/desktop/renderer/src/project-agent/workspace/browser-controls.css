@@ -62,3 +62,28 @@
 .ws-browser-fields .ws-browser-danger {
   color: var(--state-danger);
 }
+.ws-browser-fields { background: var(--paper-sheet); padding: 13px; }
+.ws-browser-title, .ws-browser-tab { display: flex; align-items: center; gap: 8px; }
+.ws-browser-fields h4 { margin: 0; font-size: 13px; }
+.ws-browser-title h4 { font-size: 16px; }
+.ws-browser-emblem { display: grid; place-items: center; width: 32px; height: 32px; flex: none;
+  color: var(--state-success); background: var(--state-success-soft); border-radius: var(--ui-radius-control); }
+.ws-browser-title > small { padding: 3px 8px; border-radius: var(--ui-radius-pill); background: var(--control-fill); }
+.ws-browser-title > small[data-connected="true"] { color: var(--state-success); background: var(--state-success-soft); }
+.ws-browser-title > small, .ws-browser-tab > small { margin-inline-start: auto; }
+.ws-browser-fields section, .ws-browser-fields details { padding-block: 6px; border-bottom: 1px solid var(--graphite-hairline); }
+.ws-browser-fields section p, .ws-browser-fields small { color: var(--graphite-soft); font-size: 12px; }
+.ws-browser-fields section h4 { margin-bottom: 8px; }
+.ws-browser-fields summary { display: flex; min-height: 24px; align-items: center; gap: 6px; cursor: pointer; color: var(--graphite-soft); font-size: 12px; }
+.ws-browser-fields .ws-browser-tab { width: 100%; text-align: start; padding: 6px 10px; margin-block: 4px; height: auto; }
+.ws-browser-fields button[aria-pressed="true"], .ws-browser-fields .ws-browser-primary { color: var(--paper-sheet); background: var(--graphite-base); }
+.ws-browser-fields button { min-height: 28px; }
+
+.ws-browser-fields .ws-browser-selection { justify-content: start; background: var(--paper-sunken); border-radius: var(--ui-radius-control-compact); padding: 8px; }
+.ws-browser-selection > button { margin-inline-start: auto; }
+.ws-browser-fields .ws-browser-form button[aria-pressed] { border-radius: var(--ui-radius-pill); }
+.ws-browser-fields summary svg { vertical-align: middle; margin-inline-end: 4px; }
+
+.ws-browser-fields details[open] > summary svg { transform: rotate(90deg); }
+.ws-browser-actions { justify-content: flex-end; padding-block-start: var(--space-2); }
+.ws-browser-fields .ws-browser-selection { border: 1px solid var(--azure-soft); }

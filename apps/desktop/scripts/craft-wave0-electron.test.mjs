@@ -1,16 +1,6 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build, transformWithEsbuild } from 'vite';
-import { electronTestWindowPath, launchElectronTest } from './electron-test-launch.mjs';
-
-const desktop = fileURLToPath(new URL('..', import.meta.url));
-const require = createRequire(new URL('../package.json', import.meta.url));
-const shots = process.env.PEER_CRAFT_SCREENSHOTS;
+import { openCraftFixture } from './craft-electron-fixture.mjs';
 
 const fixture = `
 import React, { useState } from 'react';
@@ -118,50 +108,8 @@ function installFixtureApi() {
   };
 }
 
-async function buildFixture(output) {
-  const id = '\0peer-craft-fixture.tsx';
-  await build({
-    root: desktop, configFile: path.join(desktop, 'vite.config.ts'), logLevel: 'error',
-    plugins: [{ name: 'peer-craft-fixture', enforce: 'pre',
-      resolveId(specifier, importer) {
-        if (specifier === id) return id;
-        if (importer === id && specifier.startsWith('./')) return path.resolve(desktop, specifier);
-      },
-      load(specifier) { if (specifier === id) return transformWithEsbuild(fixture, id, { loader: 'tsx', jsx: 'automatic' }); },
-    }],
-    build: { outDir: output, emptyOutDir: true, cssCodeSplit: false, rollupOptions: { input: id,
-      output: { entryFileNames: 'fixture.js' } } },
-  });
-  const css = (await readdir(path.join(output, 'assets'))).filter(name => name.endsWith('.css'))
-    .map(name => `<link rel="stylesheet" href="./assets/${name}">`).join('');
-  await writeFile(path.join(output, 'index.html'), `<!doctype html><html><meta charset="utf-8">${css}
-    <body><div id="root"></div><script>(${installFixtureApi.toString()})();</script><script type="module" src="./fixture.js"></script></body></html>`);
-}
-
 test('Wave 0 Electron regressions on the production renderer components', { timeout: 90_000 }, async t => {
-  const output = await mkdtemp(path.join(tmpdir(), 'peer-craft-'));
-  t.after(() => rm(output, { recursive: true, force: true }));
-  await buildFixture(output);
-  const launcher = path.join(output, 'main.cjs');
-  await writeFile(launcher, `const {app,BrowserWindow}=require('electron');
-    const createWindow=require(${JSON.stringify(electronTestWindowPath)}).setupElectronFixtureWindows(app,BrowserWindow);
-    app.setPath('userData',${JSON.stringify(path.join(output, 'profile'))});
-    app.whenReady().then(() => createWindow({ width: 1100, height: 760, webPreferences: { sandbox: true, contextIsolation: true } })
-      .loadFile(${JSON.stringify(path.join(output, 'index.html'))}));`);
-  const app = await launchElectronTest({ args: [launcher], executablePath: require('electron') });
-  t.after(() => app.close());
-  const page = await app.firstWindow();
-  page.setDefaultTimeout(8_000);
-  async function open(view, theme = 'light', lang = 'zh-CN') {
-    const url = pathToFileURL(path.join(output, 'index.html'));
-    url.search = new URLSearchParams({ view, theme, lang }).toString();
-    await page.goto(url.href);
-  }
-  async function capture(name) {
-    if (!shots) return;
-    await mkdir(shots, { recursive: true });
-    await page.screenshot({ path: path.join(shots, name), animations: 'disabled' });
-  }
+  const { page, open, capture } = await openCraftFixture(t, fixture, installFixtureApi);
 
   await t.test('attention renders and submits free text and offers the complete plan before approval', async () => {
     await open('attention');

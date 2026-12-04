@@ -28,9 +28,9 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   report.updaterFooterHeight = geometry.footer.height;
   checks.push('version is visible in the footer alongside the settings entry');
   const settingsTrigger = page.locator('.bot-app-menu-button');
-  assert.equal((await settingsTrigger.textContent()).trim(), '设置');
+  assert.equal((await settingsTrigger.textContent()).trim(), '应用菜单');
   await settingsTrigger.focus(); await settingsTrigger.press('Enter');
-  const menu = page.getByRole('menu', { name: '设置', exact: true });
+  const menu = page.getByRole('menu', { name: '应用菜单', exact: true });
   await menu.waitFor();
   const menuItems = menu.getByRole('menuitem');
   assert.equal(await menuItems.count(), 3);

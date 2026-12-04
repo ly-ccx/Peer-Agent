@@ -1,3 +1,4 @@
+import { CopyButton } from '../../ui/CopyButton';
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { ProjectAgentToolPreview } from '@peer-agent/protocol';
@@ -245,18 +246,12 @@ function TracePreview({ label, preview, text, i18n, error }: { readonly label: s
   const content = text ?? toolPreviewText(preview, {
     empty: i18n.t('projectAgent.process.noOutput'), limit: i18n.t('projectAgent.process.previewLimit'),
   });
-  const [feedback, setFeedback] = useState<'copied' | 'copyFailed'>();
   if (!content) return null;
   return <div className="bot-trace-preview" data-error={Boolean(error)}>
     <div>
       <span>{[label, preview?.redacted ? i18n.t('projectAgent.process.redacted') : '', preview?.truncated ? i18n.t('projectAgent.process.truncated') : ''].filter(Boolean).join(' · ')}</span>
-      <button type="button" title={i18n.t('projectAgent.chat.copyContent')} aria-label={i18n.t('projectAgent.chat.copyContent')}
-        onClick={async () => {
-          try { await navigator.clipboard.writeText(content); setFeedback('copied'); }
-          catch { setFeedback('copyFailed'); }
-        }}><PeerIcon name={feedback === 'copied' ? 'check' : 'copy'} size={13} /></button>
+      <CopyButton text={content} zh={i18n.locale.startsWith('zh')} label={i18n.t('projectAgent.chat.copyContent')} />
     </div>
-    {feedback ? <span role="status">{i18n.t(`projectAgent.chat.${feedback}`)}</span> : null}
     <pre tabIndex={0}>{content}</pre>
   </div>;
 }

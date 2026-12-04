@@ -460,7 +460,7 @@ export function BotProfileDrawer({
         <div className="bot-drawer-tab bot-permissions-tab">
           <BotAccessControl workspaceId={workspaceId} i18n={i18n} variant="segments" />
           {onOpenRules && <BotRulesAndPermissions workspaceId={workspaceId}
-            conversationId={profile.agentConversationId} i18n={i18n} onOpenGlobal={() => onOpenRules()} />}
+            conversationId={profile.agentConversationId} i18n={i18n} onOpenChat={close} onOpenGlobal={() => onOpenRules()} />}
         </div>
       ) : null}
       {memory.tab === 'general' ? (

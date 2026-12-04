@@ -1,3 +1,4 @@
+import { EmptyState } from '../../ui/EmptyState';
 import { useCallback, useEffect, useState } from 'react';
 import type { PageMatterRef, PageRecord } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -242,9 +243,15 @@ export function WorkspacePages({ zh, botId, onMatter }: { zh: boolean; botId?: s
           </button>
         </div>
       ))}
-      {list.data && !rows.length && <p>{zh ? '暂无匹配的文档' : 'No matching pages'}</p>}
+      {list.data && !list.error && !rows.length && <EmptyState zh={zh} kind={list.data.length ? 'filtered' : 'empty'}
+        message={list.data.length ? undefined : (zh ? '尚无文档' : 'No documents yet')}>
+        {!!list.data.length && <button type="button" onClick={() => { setQuery(''); setFilter('all'); }}>{zh ? '清除筛选' : 'Clear filters'}</button>}
+      </EmptyState>}
+      {list.error && <EmptyState zh={zh} kind={/SCOPE_DENIED|PERMISSION_DENIED/i.test(list.error) ? 'restricted' : 'unavailable'}>
+        <button type="button" onClick={list.refresh}>{zh ? '重试' : 'Retry'}</button>
+      </EmptyState>}
       {page && <PageDetail key={page.id} page={page} zh={zh} onMatter={onMatter} />}
-      {(list.error || error) && <p role="alert">{list.error || error}</p>}
+      {error && <p role="alert">{error}</p>}
     </article>
   );
 }
