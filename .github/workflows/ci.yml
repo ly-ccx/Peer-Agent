@@ -169,6 +169,15 @@ jobs:
       - name: Check workspace compilation on Windows MSVC
         run: cargo check --locked --workspace
 
+      - name: Measure Windows Published memory and verify archive replacement
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: '4'
+        run: |
+          cargo test --locked -p peer-project-agent --lib memory::eval_harness -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p peer-store --lib memory_migration_io::tests -- --nocapture --test-threads=1
+
       - name: Verify Windows JavaScript and Rust model lock recovery
         shell: pwsh
         run: |

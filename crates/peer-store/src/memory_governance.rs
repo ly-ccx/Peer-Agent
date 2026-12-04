@@ -124,6 +124,21 @@ impl From<Code> for OperationError {
 type DbResult<T> = std::result::Result<T, OperationError>;
 
 impl MemoryGovernance {
+    #[cfg(windows)]
+    pub(crate) fn topic_manifest_mac(
+        &self,
+        scope: &MemoryScopeKey,
+        payload: &[u8],
+    ) -> Hmac<Sha256> {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.purge_key).expect("HMAC accepts a 32-byte key");
+        mac.update(b"peer-memory-topic-manifest-v1\0");
+        mac.update(scope.as_str().as_bytes());
+        mac.update(b"\0");
+        mac.update(payload);
+        mac
+    }
+
     /// Read the existing workspace fence without provisioning a database or purge key.
     pub fn existing_revocation_epoch(
         data_root: &Path,

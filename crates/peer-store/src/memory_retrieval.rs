@@ -54,16 +54,47 @@ pub struct TopicIndex(Connection);
 
 impl TopicIndex {
     pub fn open(conn: Connection) -> Result<Self> {
-        conn.execute_batch("PRAGMA trusted_schema=OFF;
-        CREATE TABLE IF NOT EXISTS topics(key TEXT PRIMARY KEY,revision TEXT NOT NULL,importance INTEGER,trusted INTEGER,permanent INTEGER,last_used_ms INTEGER,uses INTEGER,project INTEGER);
-        CREATE VIRTUAL TABLE IF NOT EXISTS lexical USING fts5(title,paths,body, tokenize='unicode61');
-        CREATE TABLE IF NOT EXISTS affinity(path TEXT NOT NULL,topic INTEGER NOT NULL, PRIMARY KEY(path,topic));")?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        match conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? {
+            0 => conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS topics(key TEXT PRIMARY KEY,revision TEXT NOT NULL,importance INTEGER,trusted INTEGER,permanent INTEGER,last_used_ms INTEGER,uses INTEGER,project INTEGER);
+                CREATE VIRTUAL TABLE IF NOT EXISTS lexical USING fts5(title,paths,body, tokenize='unicode61');
+                CREATE TABLE IF NOT EXISTS affinity(path TEXT NOT NULL,topic INTEGER NOT NULL, PRIMARY KEY(path,topic));
+                CREATE TABLE IF NOT EXISTS source_manifest(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload BLOB NOT NULL, mac BLOB NOT NULL);
+                PRAGMA user_version=1;
+                COMMIT;")?,
+            1 => (),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        }
         Ok(Self(conn))
     }
 
     pub fn reset_schema(&mut self) -> Result<()> {
+        self.0.execute_batch(
+            "DROP TABLE lexical; DROP TABLE affinity; DROP TABLE topics;
+             DROP TABLE source_manifest; PRAGMA user_version=0;",
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn source_manifest(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        use rusqlite::OptionalExtension;
         self.0
-            .execute_batch("DROP TABLE lexical; DROP TABLE affinity; DROP TABLE topics;")
+            .query_row(
+                "SELECT payload,mac FROM source_manifest WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save_source_manifest(&self, payload: &[u8], mac: &[u8]) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO source_manifest (singleton,payload,mac) VALUES (1,?1,?2)",
+            params![payload, mac],
+        )?;
+        Ok(())
     }
 
     pub fn versions(&self) -> Result<BTreeMap<String, String>> {

@@ -354,10 +354,10 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
     assert_eq!(search("maintainer")[0]["reference"], json!(reference));
     assert_eq!(search("crates/worker/task.rs")[0]["id"], reference.id);
     let root = home.path().join("projects/ws/memory");
+    let file = root.join("topics").join(format!("{}.md", reference.id));
+    let previous_mtime = topic_mtime_for_same_tick_edit(&file);
     fs::write(root.join("topic-search.sqlite"), b"broken index").unwrap();
     assert_eq!(search("rotation")[0]["reference"], json!(reference));
-    let file = root.join("topics").join(format!("{}.md", reference.id));
-    let previous_mtime = fs::metadata(&file).unwrap().modified().unwrap();
     let edited = fs::read_to_string(&file)
         .unwrap()
         .replace("rotation", "revision");
@@ -373,6 +373,22 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
         search("revision")[0]["revision"],
         reference.revision.as_str()
     );
+}
+
+fn topic_mtime_for_same_tick_edit(path: &Path) -> std::time::SystemTime {
+    #[cfg(windows)]
+    {
+        // Keep the fixture inside the racy window independent of runner speed.
+        // Windows does not expose ctime through stable standard-library metadata.
+        let mtime = std::time::SystemTime::now() + Duration::from_secs(30);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+    fs::metadata(path).unwrap().modified().unwrap()
 }
 
 #[test]
@@ -462,7 +478,8 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
     // Editing a non-hit to duplicate a hit's ID must invalidate the warm
     // manifest even if filename, size and last-write time are preserved.
     let other = topics.join("43.md");
-    let modified = fs::metadata(&other).unwrap().modified().unwrap();
+    let modified = topic_mtime_for_same_tick_edit(&other);
+    assert_eq!(find(42)[0]["id"], "topic42");
     let original = fs::read_to_string(&other).unwrap();
     fs::write(&other, original.replace("topic43", "topic42")).unwrap();
     fs::File::options()
@@ -472,7 +489,12 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
         .set_modified(modified)
         .unwrap();
     assert!(find(42).is_empty());
-    fs::write(other, original).unwrap();
+    fs::write(&other, &original).unwrap();
+    assert_eq!(find(42)[0]["id"], "topic42");
+    let duplicate = topics.join("another-topic.md");
+    fs::write(&duplicate, original.replace("topic43", "topic42")).unwrap();
+    assert!(find(42).is_empty());
+    fs::remove_file(duplicate).unwrap();
     assert_eq!(find(42)[0]["id"], "topic42");
 }
 
