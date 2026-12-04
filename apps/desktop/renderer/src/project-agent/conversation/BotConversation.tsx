@@ -250,7 +250,7 @@ export function BotConversation({
       </button>, newConversationTarget) : null}
       {replyDetailsId && replyDetailsTarget ? createPortal(<BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
         fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}
-        workspaceId={workspaceId} botName={label} workIndex={workIndex} i18n={i18n}
+        workspaceId={workspaceId} botName={label} workspacePath={modelControls.path} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
         relatedTurns={relatedTurns} onOpenRelatedReply={id => onInspect?.({ replyId: id, fromReplyId: replyDetailsId, evidence: null, rounds: null })}
         onOpenEvidence={openEvidence} onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}

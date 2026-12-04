@@ -1,3 +1,4 @@
+import { readTraceModelSpans, readTraceSummary, readTraceTool, traceNumber } from './replyTraceFacts.ts';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
@@ -72,6 +73,7 @@ export { agentFailurePresentation } from './recoveryPresentation.ts';
 export interface BotChatMeta {
   readonly workId?: string;
   readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number };
+  readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
   readonly modelLabel?: string;
   readonly modelId?: string;
   readonly sessionStates?: readonly ReplySessionState[];
@@ -91,6 +93,11 @@ export interface BotToolCall {
   readonly evidenceRef?: string;
   readonly startedAtMs?: number;
   readonly endedAtMs?: number;
+  readonly durationMs?: number;
+  readonly toolCallId?: string;
+  readonly trace?: import('@peer-agent/protocol').ReplyTraceTool;
+  readonly effectStatus?: string;
+  readonly dispatchOutcome?: string;
 }
 
 export interface BotToolRound {
@@ -120,6 +127,7 @@ export interface BotChatMessage {
   readonly publicUpdates?: readonly import('@peer-agent/protocol').ProjectAgentPublicUpdate[];
   /** ADR87 D4 display contract version persisted on the agent_turn record; absent means legacy. */
   readonly displayContract?: number;
+  readonly traceModelSpans?: readonly import('@peer-agent/protocol').ReplyTraceModelSpan[];
   readonly answerTo?: string;
   readonly replyTo: readonly string[];
   readonly sources: readonly string[];
@@ -188,7 +196,7 @@ export function acknowledgeInput(pending: readonly PendingBotInput[], inputId: s
 
 export type ConversationRow =
   | { readonly type: 'separator'; readonly id: string; readonly at: string; readonly proactive: boolean; readonly digest?: boolean; readonly label: string }
-  | { readonly type: 'message'; readonly message: BotChatMessage; readonly activity?: import('@peer-agent/protocol').ProjectAgentActivity; readonly processRounds?: readonly BotToolRound[]; readonly processUpdates?: readonly import('./botNarrationState').BotNarrationSegment[]; readonly narration?: readonly import('./botNarrationState').BotNarrationSegment[] };
+  | { readonly type: 'message'; readonly message: BotChatMessage; readonly activity?: import('@peer-agent/protocol').ProjectAgentActivity; readonly processRounds?: readonly BotToolRound[]; readonly processTurn?: BotChatMessage; readonly processUpdates?: readonly import('./botNarrationState').BotNarrationSegment[]; readonly narration?: readonly import('./botNarrationState').BotNarrationSegment[] };
 
 export type ConversationDisplayRow = ConversationRow | { readonly type: 'activity'; readonly activity: import('@peer-agent/protocol').ProjectAgentActivity };
 
@@ -224,6 +232,8 @@ export function normalizeBotMessage(raw: Readonly<Record<string, unknown>> | nul
     ...(kind === 'agent_reply' && typeof raw.turnId === 'string' && Array.isArray(raw.directSteps)
       ? { directSteps: readDirectSteps(raw.directSteps) } : {}),
     ...(raw.turnKind === 'user' || raw.turnKind === 'wake' ? { turnKind: raw.turnKind } : {}),
+    ...(raw.kind === 'agent_turn' ? { traceModelSpans: readTraceModelSpans(raw.traceModelSpans
+      ?? (raw.meta as { diagnosticTiming?: { modelSpans?: unknown } } | undefined)?.diagnosticTiming?.modelSpans) } : {}),
     ...(Array.isArray(raw.publicUpdates) ? { publicUpdates: readPublicUpdates(raw.publicUpdates) } : {}),
     ...(typeof raw.displayContract === 'number' ? { displayContract: raw.displayContract } : {}),
     ...(readString(raw.answerTo) ? { answerTo: readString(raw.answerTo) } : {}),
@@ -723,6 +733,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
       ...(startedAt ? { startedAt } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
     } } : {}),
+    ...(record.traceSummary ? { traceSummary: readTraceSummary(record.traceSummary) } : {}),
     ...(modelLabel ? { modelLabel } : {}),
     ...(modelId ? { modelId } : {}),
     sources: readStringList(record.sources),
@@ -905,6 +916,9 @@ function readRounds(value: unknown): BotToolRound[] {
           ? raw.result as Record<string, unknown>
           : null;
         toolCalls.push({ name, input, result,
+          toolCallId: readString(raw.toolCallId) || undefined, trace: readTraceTool(raw.trace),
+          durationMs: traceNumber(raw.durationMs), effectStatus: readString(raw.effectStatus) || undefined,
+          dispatchOutcome: readString(raw.dispatchOutcome) || undefined,
           ...(typeof raw.evidenceRef === 'string' && raw.evidenceRef.startsWith('tool-result://')
             && raw.evidenceRef.length <= 512 ? { evidenceRef: raw.evidenceRef } : {}),
           ...(typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs) && raw.startedAtMs >= 0 && raw.startedAtMs <= 8.64e15 ? { startedAtMs: raw.startedAtMs } : {}),

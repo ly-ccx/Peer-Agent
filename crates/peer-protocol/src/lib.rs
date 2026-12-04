@@ -199,3 +199,5 @@ pub use conversation_execution::{
 
 pub mod memory;
 pub mod project_matter;
+
+pub mod reply_trace;

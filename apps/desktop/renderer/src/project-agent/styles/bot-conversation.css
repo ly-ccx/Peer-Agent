@@ -1289,25 +1289,6 @@
   }
 }
 
-.bot-thinking-status-label {
-  background: linear-gradient(
-    100deg,
-    var(--graphite-soft) 0%,
-    var(--graphite-soft) 36%,
-    var(--graphite-base) 50%,
-    var(--graphite-soft) 64%,
-    var(--graphite-soft) 100%
-  );
-  background-size: 220% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
-  --motion-shimmer-from: 100%;
-  --motion-shimmer-x: -120%;
-  animation: motion-shimmer 1.6s linear infinite;
-}
-
 /* Reading copy uses one sweep. The hero scales type; compact notes keep their own size.
    background-position percentages place that point of a 220% image on the same point of
    the text box. 110% parks the band just off the leading edge and -10% parks it just off
@@ -1362,17 +1343,11 @@
   .bot-reply-context .bot-avatar,
   .bot-reply-context .bot-avatar svg,
   .bot-agent-marker,
-  .bot-thinking-status-label,
   .bot-reading-shimmer,
-  .bot-process-current.is-running,
-  .bot-tool-step-label.is-running,
   .bot-work-status.is-running {
     animation: none;
   }
 
-  .bot-thinking-status-label,
-  .bot-process-current.is-running,
-  .bot-tool-step-label.is-running,
   .bot-work-status.is-running {
     background: none;
     -webkit-text-fill-color: currentColor;

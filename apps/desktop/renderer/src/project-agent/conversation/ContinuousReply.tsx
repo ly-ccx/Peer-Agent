@@ -15,7 +15,8 @@ import type { ReplyAnchor } from '../state/replyReferenceState';
 import { ReplyPresence } from './ReplyPresence';
 import { MessageActionBar, replyDetailsSummary } from './MessageActionBar';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
-import { DirectProcess } from './DirectProcess';
+import { traceFooter, traceDuration } from '../state/replyTraceState';
+import { PeerIcon } from '../../ui/icons';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
 
@@ -53,6 +54,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
   });
   const detailsId = running ? reply.activity?.turnId : message?.id ?? reply.activity?.turnId ?? reply.aliases.at(-1);
   const openDetails = detailsId && onOpenDetails ? () => onOpenDetails(detailsId) : undefined;
+  const trace = running ? undefined : traceFooter(reply);
   const cards = running ? [] : message?.cards.map(card => card.kind === 'agent_stopped'
     && cleanParagraphs.at(-1)?.text.trim() === card.content.trim() ? { ...card, content: '' } : card) ?? [];
   const inlineEvidenceRefs = !running && isAgentReply
@@ -75,9 +77,6 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       </div>
     </div>)}
     </div>
-    {!running ? reply.messages.filter(entry => entry.directSteps?.length).map(entry =>
-      <DirectProcess key={entry.id} identity={JSON.stringify([workspaceId, entry.turnId, entry.id])}
-        steps={entry.directSteps ?? []} i18n={i18n} beforeToggle={beforeProcessToggle} />) : null}
     <GlobalConciergeTurn reply={reply} workspaceId={workspaceId} i18n={i18n}
       beforeToggle={beforeProcessToggle} />
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
@@ -88,9 +87,21 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       : <MessageActionBar i18n={i18n} content={cleanMessageContent} latest={latest}
         onQuote={onQuote && isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined}
         details={openDetails ? {
-          summary: replyDetailsSummary(message, i18n.locale),
+          summary: trace ? '' : replyDetailsSummary(message, i18n.locale),
+          compact: Boolean(trace),
           expanded: detailsExpanded,
           onToggle: openDetails,
         } : undefined} />}
+    {trace && openDetails ? <button type="button" className="bot-trace-inline"
+      aria-expanded={detailsExpanded} onClick={event => {
+        event.currentTarget.focus({ preventScroll: true });
+        openDetails();
+      }}>
+      {trace.steps ? <span>{i18n.t('projectAgent.trace.steps', { count: trace.steps })}</span> : null}
+      {trace.totalDurationMs !== undefined ? <span>{trace.steps ? ' · ' : ''}{traceDuration(trace.totalDurationMs)}</span> : null}
+      {trace.failures ? <span className="bot-trace-inline-issue">{trace.steps || trace.totalDurationMs !== undefined ? ' · ' : ''}
+        {i18n.t('projectAgent.trace.issuesCount', { count: trace.failures })}</span> : null}
+      <span className="bot-trace-inline-link">{i18n.t('projectAgent.trace.open')}<PeerIcon name="chevronRight" size={12} /></span>
+    </button> : null}
   </article>;
 }

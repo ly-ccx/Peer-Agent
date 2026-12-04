@@ -29,10 +29,10 @@ export function withChatDetailClocks(messages) {
       ...round,
       toolCalls: round.toolCalls.map(call => {
         if (!Object.hasOwn(elapsed, call.name)) return call;
-        const { startedAtMs, endedAtMs, ...fields } = call;
+        const { startedAtMs, endedAtMs, durationMs, ...fields } = call;
         assert.equal(typeof startedAtMs, 'number');
         assert.ok(endedAtMs >= startedAtMs);
-        return elapsed[call.name] === null ? fields : { ...fields, startedAtMs, endedAtMs: startedAtMs + elapsed[call.name] };
+        return elapsed[call.name] === null ? fields : { ...fields, startedAtMs, endedAtMs: startedAtMs + elapsed[call.name], durationMs: elapsed[call.name] };
       }),
     })) };
   });
@@ -139,13 +139,14 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   await openReplyDetails(page, firstReply);
   report.replyDetailsEntry = { themes: entryChecks, keyboard: true, leftAligned: true, unifiedActivity: true };
   const timed = page.locator('.bot-turn-process');
-  if (!await timed.evaluate(node => node.open)) await timed.locator(':scope > summary').click();
-  await timed.locator('.bot-tool-step > summary .bot-process-elapsed').first().waitFor({ state: 'visible' });
-  const times = await timed.locator('.bot-tool-step > summary .bot-process-elapsed').allTextContents();
-  assert.deepEqual(await timed.locator('.bot-tool-step-label').allTextContents(), ['查看工作会话', '读取文件', '查询工作会话']);
-  assert.deepEqual(times, ['2 秒', '少于 1 秒']);
+  const readBurst = timed.locator('.bot-trace-burst > summary');
+  if (await readBurst.count()) await readBurst.click();
+  await timed.locator('.bot-trace-duration').filter({ hasText: '2.3s' }).waitFor({ state: 'visible' });
+  const times = await timed.locator('.bot-trace-step > summary .bot-trace-duration').allTextContents();
+  assert.deepEqual(await timed.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
+  assert.deepEqual(times, ['0.2s', '2.3s', '']);
   assert.doesNotMatch(await timed.innerText(), /(?:^|\s)0 秒/);
-  assert.equal(await timed.locator('.bot-tool-step').first().locator('.bot-process-elapsed').count(), 0);
+  assert.equal(await timed.locator('.bot-trace-step').last().locator('.bot-trace-duration').innerText(), '');
   const timingViewport = page.viewportSize();
   const timingTheme = await page.evaluate(() => document.documentElement.dataset.theme);
   for (const [width, theme] of [[1280, 'dark'], [760, 'light']]) {
@@ -155,15 +156,17 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
       .filter(animation => animation.playState === 'running'
         && Number.isFinite(animation.effect?.getComputedTiming().endTime)
         && animation.effect?.target?.checkVisibility()).length), count => count === 0, 5000);
-    await timed.locator('.bot-tool-step > summary .bot-process-elapsed').first().waitFor({ state: 'visible' });
+    await timed.locator('.bot-trace-step > summary .bot-trace-duration').first().waitFor({ state: 'visible' });
     assert.equal(await timed.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `process-timing-${theme}.png`) });
   }
   await page.setViewportSize(timingViewport);
   await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, timingTheme);
-  await timed.locator(':scope > summary').click();
-  await until(() => timed.evaluate(node => node.getBoundingClientRect().height
-    - node.querySelector(':scope > summary').getBoundingClientRect().height), height => height <= 2, 5000);
+  const step = timed.locator('.bot-trace-step').first();
+  await step.locator('summary').click();
+  await step.locator('.bot-trace-step-detail').waitFor({ state: 'visible' });
+  await step.locator('summary').click();
+  await step.locator('.bot-trace-step-detail').waitFor({ state: 'hidden' });
   report.replyDetailsEntry.collapsedHeight = true;
   report.processTiming = { subsecond: true, seconds: true, persisted: true, unknownHidden: true, narrowFits: true };
   await page.locator('.bot-reply-rounds > summary').click();

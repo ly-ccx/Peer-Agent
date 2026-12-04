@@ -19,7 +19,7 @@ export function MessageActionBar({ i18n, content, latest = false, onQuote, detai
   readonly content: string;
   readonly latest?: boolean;
   readonly onQuote?: () => void;
-  readonly details?: { readonly summary: string; readonly expanded: boolean; readonly onToggle: () => void };
+  readonly details?: { readonly summary: string; readonly compact?: boolean; readonly expanded: boolean; readonly onToggle: () => void };
 }) {
   const [feedback, setFeedback] = useState<'copied' | 'failed'>();
   const copyRequest = useRef(0);
@@ -79,7 +79,7 @@ export function MessageActionBar({ i18n, content, latest = false, onQuote, detai
           details.onToggle();
         }}>
         <PeerIcon name="info" size={14} />
-        <span>{details.summary || i18n.t('projectAgent.chat.detailsShort')}</span>
+        {details.compact ? null : <span>{details.summary || i18n.t('projectAgent.chat.detailsShort')}</span>}
       </button>
     </> : null}
     {canCopy ? <span className="bot-message-action-status" role="status">{copied ? copiedLabel : feedback === 'failed' ? failedLabel : ''}</span> : null}

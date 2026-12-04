@@ -29,6 +29,7 @@ import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
+import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
@@ -73,6 +74,7 @@ const updaterVisualAudit = args.includes('--updater-visual-audit');
 assert.ok(!updaterVisualAudit || (updaterOnly && artifactDirectory),
   '--updater-visual-audit requires --updater-only --output <report.json>');
 const workPanelAudit = args.includes('--work-panel-audit');
+const replyTraceAudit = args.includes('--reply-trace-audit');
 assert.ok(!workPanelAudit || artifactDirectory, '--work-panel-audit requires --output <report.json>');
 if (artifactDirectory) mkdirSync(artifactDirectory, { recursive: true });
 const root = mkdtempSync(path.join(os.tmpdir(), 'peer-bot-shell-smoke-'));
@@ -104,7 +106,7 @@ const fixture = seedBotShellHome({ home, ...((l1Smoke || updaterOnly) ? { scale:
   : historyMotionOnly || l2Shard && mode.index !== 1 ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : memoryPolicyOnly ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 150 } } : longHistoryRender ? { scale: { bots: 2, messages: 4000, inboxEvents: 0, memories: 0 } }
   : focusedQuickChat || focusedAttention || focusedCancellation || focusedTaskWorkspace ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 0 } }
-  : workPanelAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
+  : workPanelAudit || replyTraceAudit ? { scale: { bots: 3, messages: 60, inboxEvents: 0, memories: 0 } }
   : focusedReplyQuote || focusedWorkSurfaces ? { scale: { bots: 4, messages: 10000, inboxEvents: 0, memories: 10000 } }
   : recoveryOnly || focusedStreaming || focusedNativeWork || focusedInterruptedQueue || focusedClassicImage ? { scale: { bots: 3, messages: 10000, inboxEvents: 0, memories: 0 } }
   : l2Focused ? { scale: { bots: 5, messages: 10000, inboxEvents: 0, memories: 10000 } } : {}) });
@@ -114,6 +116,10 @@ if (l1Smoke) {
   const profileFile = path.join(home, 'projects', bot.workspaceId, 'profile.json');
   const profile = JSON.parse(readFileSync(profileFile, 'utf8'));
   writeFileSync(profileFile, JSON.stringify({ ...profile, avatar: { ...profile.avatar, color: '#61b68c' } }));
+}
+if (replyTraceAudit) {
+  const bot = fixture.bots[0];
+  writeBotShellHistory(home, bot.conversationId, replyTraceHistory(bot.path));
 }
 if (focusedInterruptedQueue) {
   const now = Date.now();
@@ -164,7 +170,7 @@ let botModelFixtures = [];
 }
 const fixtureConversation = path.join(home, 'conversations', fixture.bots[0].conversationId + '.jsonl');
 const seededMessages = readFileSync(fixtureConversation, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const interactionFixtures = !l1Smoke && !updaterOnly && !longHistoryRender && !workPanelAudit;
+const interactionFixtures = !l1Smoke && !updaterOnly && !longHistoryRender && !workPanelAudit && !replyTraceAudit;
 const longErrorText = '代理暂时不可用：HTTP 400: ' + JSON.stringify({ error: {
   message: 'The `content[].thinking` in the thinking mode must be passed back to the API.',
   type: 'invalid_request_error', request_id: 'c41b0061-ad0e-4e22-9c48-c0bf5568aa27',
@@ -1064,6 +1070,8 @@ try {
   }
   if (l1Smoke) {
     await runL1Smoke();
+  } else if (replyTraceAudit) {
+    await auditReplyTrace({ page, report, captureDirectory: artifactDirectory ?? root });
   } else if (workPanelAudit) {
     await selectBotByName(page, 'project-000');
     await auditWorkPanel({ page, app, report, directory: artifactDirectory, workspaceId: fixture.bots[0].workspaceId, selectEmptyBot: () => selectBotByName(page, 'project-001'),

@@ -185,6 +185,12 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   assert.deepEqual(replies[0].replyTo, [inputs[0].id]);
   assert.equal(wireRequests(model, STOP_INPUT).length, 2);
   await composer.fill('');
+  // Closing a dirty renderer can race Electron's beforeunload checkpoint.
+  // Read the persisted draft receipt before ending this isolated fixture.
+  await until(() => page.evaluate(async workspaceId => {
+    const draft = await window.peerAgent.projectAgentReadInputDraft({ workspaceId, surface: 'desktop' });
+    return draft?.ok && draft.snapshot.draft.text === '' && draft.snapshot.pending.length === 0;
+  }, bot.workspaceId), Boolean);
   report.nativeStop = { originalTurnId: original.turnId, replyId: replies[0].id, stoppedOnWire: true, draftPreserved: true, dispatches: 2 };
   report.checks.push('keyboard stop cancels the physical SSE request, preserves the draft and requires explicit retry of the original input');
 }

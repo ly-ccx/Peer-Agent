@@ -249,6 +249,33 @@ export interface ProjectAgentToolPreview {
   readonly redacted: boolean;
 }
 
+export interface ReplyTraceTool {
+  readonly verb: string;
+  readonly status?: 'done' | 'failed' | 'cancelled' | 'unknown';
+  readonly commandPreview?: string;
+  readonly targetSummary?: string;
+  readonly errorCode?: string;
+  readonly errorSummary?: string;
+  readonly matchCount?: number;
+}
+
+export interface ReplyTraceModelSpan {
+  readonly startedAtMs: number;
+  readonly endedAtMs: number;
+  readonly durationMs: number;
+  readonly failed?: boolean;
+  /** Public assistant commentary following host admission and redaction. */
+  readonly text?: string;
+}
+
+export interface ReplyTraceSummary {
+  readonly steps: number;
+  readonly failures: number;
+  readonly totalDurationMs?: number;
+  readonly modelDurationMs?: number;
+  readonly toolDurationMs?: number;
+}
+
 export interface ProjectAgentToolActivity {
   readonly kind: 'tool';
   readonly id: string;
@@ -256,6 +283,10 @@ export interface ProjectAgentToolActivity {
   readonly status: 'preparing' | 'running' | 'awaiting_permission' | 'done' | 'error' | 'stopped';
   readonly startedAt?: string;
   readonly finishedAt?: string;
+  readonly startedAtMs?: number;
+  readonly endedAtMs?: number;
+  readonly durationMs?: number;
+  readonly trace?: ReplyTraceTool;
   readonly summary?: string;
   readonly input?: ProjectAgentToolPreview;
   readonly result?: ProjectAgentToolPreview;
@@ -297,6 +328,7 @@ export interface ProjectAgentActivity {
   readonly finishedAt?: string;
   readonly modelSelection?: Pick<import('./model-routing.ts').RuntimeModelSelection, 'modelProviderId' | 'reasoningEffort'>;
   readonly replyTo: readonly string[];
+  readonly modelSpans?: readonly ReplyTraceModelSpan[];
   readonly phase: 'waiting' | 'thinking' | 'responding' | 'tool' | 'awaiting_permission' | 'settling' | 'done' | 'error' | 'stopped' | 'disposed';
   readonly replyText: string;
   /** A factual recovery event, cleared when the next provider event arrives. */

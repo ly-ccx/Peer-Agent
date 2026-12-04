@@ -757,16 +757,18 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
         .flat_map(|a| a["segments"].as_array().unwrap())
         .filter(|s| s["name"] == "read_file")
         .collect();
-    for (status, content) in [
-        ("done", "README fixture content"),
-        ("error", "start_line_out_of_range"),
+    for (status, target, content) in [
+        ("done", "README.md", "README fixture content"),
+        ("error", "README.md:100", "start_line_out_of_range"),
     ] {
         let settled = reads.iter().find(|s| s["status"] == status).unwrap();
         let running = reads
             .iter()
             .find(|s| s["status"] == "running" && s["id"] == settled["id"])
             .unwrap();
-        assert_eq!(running["summary"], "README.md");
+        assert_eq!(running["summary"], target);
+        assert_eq!(running["trace"]["verb"], "read");
+        assert_eq!(running["trace"]["targetSummary"], target);
         assert!(
             running["input"]["text"]
                 .as_str()
@@ -811,6 +813,8 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
     assert!(!success.to_string().contains("PRIVATE_"));
     assert_eq!(failure["result"]["error"], "start_line_out_of_range");
     assert_eq!(failure["result"]["ok"], false);
+    assert_eq!(failure["trace"]["errorCode"], "start_line_out_of_range");
+    assert_eq!(failure["trace"]["targetSummary"], "README.md:100");
     assert!(success["startedAtMs"].as_u64().unwrap() <= success["endedAtMs"].as_u64().unwrap());
 }
 
@@ -1801,6 +1805,28 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     assert_eq!(done.turn_id, turn_id);
     assert_eq!(done.phase, "done");
     assert!(done.finished_at.is_some());
+    assert_eq!(done.model_spans.len(), 2);
+    for span in &done.model_spans {
+        assert!(span.ended_at_ms >= span.started_at_ms);
+        assert!(span.text.is_none());
+    }
+    let detail = host.directory().read_conversation(
+        &entry.workspace_id,
+        &ReadConversationOptions {
+            process_for: Some(replies[0]["id"].as_str().unwrap().to_owned()),
+            ..Default::default()
+        },
+    );
+    let rows = detail["messages"]
+        .as_array()
+        .expect("reply process messages");
+    let process = rows
+        .iter()
+        .find(|row| row["kind"] == "agent_turn")
+        .expect("process record");
+    assert_eq!(process["traceModelSpans"].as_array().unwrap().len(), 2);
+    assert!(process["meta"]["traceSummary"]["modelDurationMs"].is_number());
+    assert!(!process.to_string().contains("PRIVATE_REASONING_MARKER"));
     while let Ok(activity) = activities.try_recv() {
         assert_safe(&activity);
     }
