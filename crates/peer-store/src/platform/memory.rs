@@ -17,7 +17,7 @@ pub(crate) struct MemoryDirectory {
     identity: same_file::Handle,
     // Windows denies directory deletion while this chain is held. Unix uses
     // descriptor-relative operations and rechecks the name before publication.
-    _parent: Option<Arc<MemoryDirectory>>,
+    parent: Option<Arc<MemoryDirectory>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -39,8 +39,19 @@ impl MemoryFileKey {
         }
         #[cfg(windows)]
         {
+            Self::from_open_file(file.try_clone()?)
+        }
+    }
+
+    fn from_open_file(file: File) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Self::from_file(&file)
+        }
+        #[cfg(windows)]
+        {
             Ok(Self {
-                handle: same_file::Handle::from_file(file.try_clone()?)?,
+                handle: same_file::Handle::from_file(file)?,
             })
         }
     }
@@ -58,6 +69,7 @@ impl MemoryFileKey {
 }
 
 pub(crate) struct MemoryFile {
+    #[cfg(unix)]
     _file: File,
     pub(crate) key: MemoryFileKey,
     pub(crate) bytes: Vec<u8>,
@@ -77,7 +89,7 @@ impl MemoryDirectory {
             file,
             #[cfg(windows)]
             identity: same_file::Handle::from_file(file).map_err(safe_io)?,
-            _parent: None,
+            parent: None,
         });
         result.check_current()?;
         Ok(result)
@@ -128,7 +140,7 @@ impl MemoryDirectory {
             file,
             #[cfg(windows)]
             identity: same_file::Handle::from_file(file).map_err(safe_io)?,
-            _parent: Some(self.clone()),
+            parent: Some(self.clone()),
         });
         result.check_current()?;
         // Reject a differently spelled path resolving to the same entry on
@@ -206,6 +218,20 @@ impl MemoryDirectory {
         &self.path
     }
 
+    pub(crate) fn bound_parent(&self, requested: &Path) -> Result<Arc<Self>> {
+        let parent = self.parent.as_ref().ok_or(Code::InvalidScope)?;
+        let canonical = fs::canonicalize(requested).map_err(|_| Code::InvalidScope)?;
+        if canonical != parent.path {
+            return Err(Code::InvalidScope);
+        }
+        if !requested.is_absolute()
+            || !plain_dir(&fs::symlink_metadata(requested).map_err(safe_io)?)
+        {
+            return Err(Code::PathEscape);
+        }
+        Ok(Arc::clone(parent))
+    }
+
     pub(crate) fn check_current(&self) -> Result<()> {
         let current = open_directory(&self.path).map_err(|_| Code::PathEscape)?;
         if !plain_dir(&current.metadata().map_err(safe_io)?) {
@@ -268,7 +294,7 @@ impl MemoryDirectory {
 
     pub(crate) fn file_key(&self, name: &str) -> Result<Option<MemoryFileKey>> {
         self.open_file(name)?
-            .map(|file| MemoryFileKey::from_file(&file).map_err(safe_io))
+            .map(|file| MemoryFileKey::from_open_file(file).map_err(safe_io))
             .transpose()
     }
 
@@ -286,7 +312,7 @@ impl MemoryDirectory {
         if !plain_file(&file.metadata().map_err(safe_io)?) {
             return Err(Code::PathEscape);
         }
-        MemoryFileKey::from_file(&file).map_err(safe_io)
+        MemoryFileKey::from_open_file(file).map_err(safe_io)
     }
 
     pub(crate) fn modification_time(&self, name: &str) -> Result<Option<std::time::SystemTime>> {
@@ -359,13 +385,17 @@ impl MemoryDirectory {
         if before.len() > max as u64 {
             return Err(Code::ParseWarning);
         }
-        let key = MemoryFileKey::from_file(&file).map_err(safe_io)?;
         let mut bytes = Vec::new();
         (&mut file)
             .take(max as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(safe_io)?;
         let after = file.metadata().map_err(safe_io)?;
+        #[cfg(unix)]
+        let key = MemoryFileKey::from_file(&file).map_err(safe_io)?;
+        // The Windows key retains this same read handle through admission.
+        #[cfg(windows)]
+        let key = MemoryFileKey::from_open_file(file).map_err(safe_io)?;
         self.check_current()?;
         if bytes.len() as u64 != before.len()
             || bytes.len() > max
@@ -375,6 +405,7 @@ impl MemoryDirectory {
             return Err(Code::RevisionConflict);
         }
         Ok(Some(MemoryFile {
+            #[cfg(unix)]
             _file: file,
             key,
             bytes,

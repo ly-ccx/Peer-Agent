@@ -159,12 +159,13 @@ impl MemoryMarkdown<'_> {
     ) -> WriteResult<Vec<(f64, MemoryDocument)>> {
         let _guard = crate::platform::DirectoryGuard::lock_nonblocking(self.directory.path())
             .map_err(|_| Code::StorageUnavailable)?;
-        if self.directory.file_key(INDEX)?.is_none() && self.topic_filenames()?.is_empty() {
+        let index_exists = self.directory.file_key(INDEX)?.is_some();
+        if !index_exists && self.topic_filenames()?.is_empty() {
             return Ok(Vec::new());
         }
         let _connection = self.governance.hold_retrieval_connection()?;
         let epoch = self.governance.revocation_epoch(&self.scope)?;
-        let run = || {
+        let run = |index_exists: bool| {
             for name in [
                 "topic-search.sqlite-journal",
                 "topic-search.sqlite-wal",
@@ -172,7 +173,7 @@ impl MemoryMarkdown<'_> {
             ] {
                 self.directory.file_key(name)?;
             }
-            if self.directory.file_key(INDEX)?.is_none() {
+            if !index_exists {
                 self.directory.create_empty_if_absent(INDEX)?;
             }
             let conn = Connection::open_with_flags(
@@ -336,10 +337,10 @@ impl MemoryMarkdown<'_> {
             cache.insert(owner.to_owned(), observed);
             Ok(hits)
         };
-        let hits = match run() {
+        let hits = match run(index_exists) {
             Err(Code::StorageUnavailable) => {
                 self.clear_topic_index()?;
-                run()?
+                run(false)?
             }
             other => other?,
         };

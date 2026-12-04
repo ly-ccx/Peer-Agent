@@ -278,21 +278,23 @@ impl MemoryGovernance {
             && directory
                 .create_empty_if_absent(DB_NAME)
                 .map_err(|_| Code::MemoryGovernanceUnavailable)?;
-        let identity = directory
-            .file_key(DB_NAME)
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?
-            .ok_or(Code::MemoryGovernanceUnavailable)?;
+        let existing_identity = || {
+            directory
+                .file_key(DB_NAME)
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?
+                .ok_or(Code::MemoryGovernanceUnavailable)
+        };
+        #[cfg(unix)]
+        let identity = existing_identity()?;
         #[cfg(windows)]
         let identity = if retrieval {
             // Hold the existing identity without FILE_SHARE_DELETE, like the
             // directory chain. The DB and parent names stay bound for this request.
-            let pinned = directory.pin_file_key(DB_NAME)?;
-            if pinned != identity {
-                return Err(Code::MemoryGovernanceUnavailable);
-            }
-            pinned
+            directory
+                .pin_file_key(DB_NAME)
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?
         } else {
-            identity
+            existing_identity()?
         };
         let mut store = Self {
             path,
@@ -302,7 +304,7 @@ impl MemoryGovernance {
             retrieval_connection: None,
         };
         let connection = store.retry(&|| false, || {
-            let mut conn = store.connect()?;
+            let mut conn = store.connect(cfg!(windows) && retrieval)?;
             let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
             if check != "ok" {
                 return Err(Code::MemoryGovernanceUnavailable.into());
@@ -393,8 +395,19 @@ impl MemoryGovernance {
         Ok(())
     }
 
-    fn connect(&self) -> DbResult<Connection> {
-        self.check_binding()?;
+    fn connect(&self, pinned: bool) -> DbResult<Connection> {
+        let check = || -> DbResult<()> {
+            if pinned {
+                // The retained Windows handle excludes replacement. Still
+                // confirm the directory name before and after opening SQLite.
+                self.directory
+                    .check_current()
+                    .map_err(|_| Code::MemoryGovernanceUnavailable.into())
+            } else {
+                self.check_binding()
+            }
+        };
+        check()?;
         // Reject symlinks, junctions and non-files in the database's sidecar slots.
         for name in [
             "memory-governance.sqlite-wal",
@@ -412,7 +425,7 @@ impl MemoryGovernance {
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
-        self.check_binding()?;
+        check()?;
         Ok(conn)
     }
 
@@ -425,7 +438,7 @@ impl MemoryGovernance {
             self.check_binding()?;
             work(&mut conn)
         } else {
-            work(&mut self.connect()?)
+            work(&mut self.connect(false)?)
         }
     }
 
@@ -489,7 +502,7 @@ impl MemoryGovernance {
         identities: &[(MemoryScopeKey, String)],
     ) -> Result<CompatibilityPublication> {
         let connection = self.retry(&|| false, || {
-            let connection = self.connect()?;
+            let connection = self.connect(false)?;
             connection.execute_batch("BEGIN IMMEDIATE")?;
             for (scope, id) in identities {
                 self.admit_compatibility_identity(&connection, scope, id)?;
@@ -593,7 +606,7 @@ impl MemoryGovernance {
             if self.retrieval_connection.is_some() {
                 Ok(None)
             } else {
-                self.connect().map(Some)
+                self.connect(false).map(Some)
             }
         })
     }
@@ -1202,6 +1215,13 @@ impl MemoryGovernance {
     pub fn owns_root(&self, data_root: &Path) -> Result<bool> {
         let path = std::fs::canonicalize(data_root).map_err(|_| Code::InvalidScope)?;
         Ok(self.directory.path().parent() == Some(&path))
+    }
+
+    pub(crate) fn bound_data_root(
+        &self,
+        data_root: &Path,
+    ) -> Result<std::sync::Arc<crate::platform::MemoryDirectory>> {
+        self.directory.bound_parent(data_root)
     }
 
     pub(crate) fn record_stage(&self, entry: &JournalEntry) -> Result<()> {

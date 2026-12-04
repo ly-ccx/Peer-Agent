@@ -84,10 +84,10 @@ impl<'a> MemoryMarkdown<'a> {
         bound_project: Option<&Path>,
         governance: &'a MemoryGovernance,
     ) -> WriteResult<Self> {
-        if !governance.owns_root(data_root)? || credential_kind(scope.as_str()).is_some() {
+        let root = governance.bound_data_root(data_root)?;
+        if credential_kind(scope.as_str()).is_some() {
             return Err(Code::InvalidScope);
         }
-        let root = MemoryDirectory::root(data_root)?;
         let (directory, bound_project) = match (scope.workspace_id(), bound_project) {
             (Some(workspace), Some(bound_project)) => {
                 let project = root.child("projects", true)?.child(workspace, true)?;
