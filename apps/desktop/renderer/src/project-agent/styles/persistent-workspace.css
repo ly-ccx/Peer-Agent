@@ -292,7 +292,7 @@
 .ws-paper > section {
   margin-block: 20px;
 }
-.ws-paper button,
+.ws-paper button:where(:not(.peer-switch)),
 .ws-bot-rules button:not(.matter-text-button),
 .ws-actions button,
 .ws-dialog button,
@@ -721,7 +721,7 @@
   display: flex;
   align-items: flex-start;
   gap: var(--space-1);
-  color: var(--graphite-muted);
+  color: var(--graphite-mute);
 }
 .ws-handoff svg {
   flex: none;
@@ -730,7 +730,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  color: var(--graphite-muted);
+  color: var(--graphite-mute);
   font-size: var(--ui-font-caption);
 }
 .ws-context-boundary::before,
@@ -740,3 +740,32 @@
   height: 1px;
   background: var(--chrome-hairline);
 }
+
+.ws-group-top { gap: 12px; }
+.ws-group-heading { display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; }
+.ws-group-heading b, .ws-group-heading small { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ws-group-heading button { flex: none; }
+.ws-group-heading > small { color: var(--graphite-soft); }
+
+.ws-dialog { overflow: auto; }
+.ws-dialog h2 { flex: 1; }
+.ws-revisions { display: grid; justify-items: stretch; gap: 4px; }
+.ws-revisions button { text-align: start; }
+.ws-revisions button[aria-pressed='true'] { background: var(--paper-base); font-weight: 600; }
+.ws-routine-list { margin-top: 16px; background: var(--paper-sheet); border-radius: var(--ui-radius-panel); }
+.ws-routine + .ws-routine { border-top: 1px solid var(--chrome-hairline); }
+.ws-routine-summary { display: flex; gap: 12px; align-items: center; padding: 14px 12px; }
+.ws-paper .ws-routine-name { display: grid; flex: 1; min-width: 0; gap: 5px; text-align: start; background: transparent; border: 0; }
+.ws-routine-name small, .ws-routine-history small { color: var(--graphite-soft); }
+.ws-routine-history { padding: 0 16px 16px; }
+
+.ws-global-rule-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2); }
+.ws-global-rule-heading small { color: var(--graphite-soft); }
+.ws-message[data-author='bot'] .pa-overflow-menu { left: 0; right: auto; }
+.ws-approval-rules .ws-line > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ws-approval-rules .ws-line details { display: inline-block; margin-inline-start: var(--space-2); font-size: var(--ui-font-caption); }
+.ws-approval-rules .ws-line summary { cursor: pointer; color: var(--graphite-soft); }
+.ws-dialog .ws-line > label { flex: 1; }
+.ws-dialog .ws-line > button[aria-pressed='true'] { background: var(--control-fill); border-color: transparent; }
+.ws-dialog footer { justify-content: flex-end; }
+.ws-dialog footer button[type='submit'] { background: var(--state-active-on); color: var(--paper-sheet); }

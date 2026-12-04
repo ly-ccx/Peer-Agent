@@ -1419,8 +1419,8 @@
 }
 
 .llm-capability-state.is-yes {
-  border-color: rgba(64, 145, 105, 0.36);
-  background: rgba(64, 145, 105, 0.09);
+  border-color: var(--state-success);
+  background: var(--state-success-soft);
   color: var(--state-success);
 }
 
@@ -1458,6 +1458,7 @@
   color: var(--azure-seal);
 }
 
+.llm-model-connection-badge.tone-good,
 .llm-metadata-state.is-complete {
   border-color: color-mix(in srgb, var(--state-success) 36%, transparent);
   background: var(--state-success-soft);
@@ -2435,3 +2436,10 @@
       0 0 0 6px color-mix(in srgb, var(--azure-seal) 12%, transparent);
   }
 }
+.bot-onboarding > .llm-provider-modal { width: min(460px, 100%); background: var(--paper-sheet); border-radius: var(--ui-radius-panel); margin: auto; }
+.llm-provider-modal [aria-invalid=true] { outline: 2px solid var(--state-danger); }
+.llm-provider-modal select { min-height: 38px; background: var(--paper-sheet); color: var(--graphite-base); border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-inset); }
+.model-presets.ui-choice-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.model-presets button { border-radius: var(--ui-radius-control); padding: 6px 10px; min-height: 32px; color: var(--graphite-soft); }
+.model-presets button[aria-checked='true'] { background: var(--state-active-on); color: var(--paper-sheet); }
+.llm-form .llm-advanced-toggle { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; text-decoration: none; }

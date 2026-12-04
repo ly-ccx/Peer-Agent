@@ -63,27 +63,11 @@ describe('aggregateGroupConnectionState', () => {
 });
 
 describe('modelConnectionBadge', () => {
-  it('marks unavailable models with a bad badge', () => {
-    assert.deepEqual(modelConnectionBadge('unavailable', true), {
-      text: '不可用',
-      tone: 'bad',
-    });
-  });
-
-  it('marks needs_attention models with a warn badge', () => {
-    assert.deepEqual(modelConnectionBadge('needs_attention', true), {
-      text: '需要操作',
-      tone: 'warn',
-    });
-  });
-
-  it('does not mark available models', () => {
-    assert.equal(modelConnectionBadge('available', true), null);
-  });
-
-  it('does not mark untested models', () => {
-    assert.equal(modelConnectionBadge(undefined, true), null);
-    assert.equal(modelConnectionBadge('pending_verification', true), null);
-    assert.equal(modelConnectionBadge('draft', true), null);
+  it('distinguishes readiness, failed connections and unverified models', () => {
+    assert.deepEqual(modelConnectionBadge('available', true), {text:'已就绪', tone:'good'});
+    assert.deepEqual(modelConnectionBadge('unavailable', true), {text:'连接失败', tone:'bad'});
+    for (const state of [undefined, 'draft', 'pending_verification', 'needs_attention'] as const)
+      assert.deepEqual(modelConnectionBadge(state, true), {text:'需验证', tone:'warn'});
+    assert.equal(modelConnectionBadge('disabled', false).text, 'Disabled');
   });
 });

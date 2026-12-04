@@ -886,6 +886,7 @@ const fullSuites = [
     report.checks.push('Bot settings opens configuration directly');
     await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
     if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
     await page.getByRole('option', { name: '经典界面', exact: true }).click();
     await page.locator('.bot-shell').waitFor({ state: 'detached' });
@@ -901,6 +902,7 @@ const fullSuites = [
     if (workSurfaces) await checkNativeClassicImage({ app, page, model, until, report, bot: fixture.bots[0], home });
     // Return through the same settings control, retaining persisted conversations.
     await page.locator('.app-sidebar').getByRole('button', { name: '设置', exact: true }).click();
+    await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
     await page.getByRole('option', { name: '机器人列表', exact: true }).click();
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();

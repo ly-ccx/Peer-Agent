@@ -1,3 +1,5 @@
+import { emptyForm, descriptorFor, defaultAuthMethod, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
+import { ManualModelConnection } from './ManualModelConnection';
 import './settings-section-header.css';
 import '../../styles/llm-settings.css';
 import { MotionSurface } from './MotionSurface';
@@ -16,7 +18,6 @@ import type {
   LlmProviderConfigView,
   LlmProviderTestResult, LlmSubscriptionQuota,
   LlmProviderType,
-  LlmReasoningParamStyle,
   LlmWireProtocol,
 } from '@peer-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -34,14 +35,13 @@ import { Dropdown } from './Dropdown';
 import { ModelCatalogDialog } from './ModelCatalogDialog';
 import { ModelSettingsDialog } from './ModelSettingsDialog';
 import { Overlay } from './Overlay';
-import { aggregateGroupConnectionState } from './llmConnectionStatus';
+import { aggregateGroupConnectionState, connectionRepairField } from './llmConnectionStatus';
 import {
   buildModelImportPatches,
   calculateModelSelectionChanges,
   formatReasoningEffortMap,
   metadataSourceFromList,
   modelMetadataPatch,
-  parseReasoningEffortMap,
 } from './llmModelConfiguration';
 import {
   availableOAuthMethods,
@@ -73,129 +73,7 @@ interface PendingProviderDraft extends Record<string, unknown> {
 }
 
 /** 表单打开来源：template 表示从服务目录卡片进入，应锁定渠道与鉴权。 */
-type FormLockSource = 'manual' | 'template' | 'edit' | 'add-model';
-
-interface FormState {
-  provider: LlmProviderType;
-  channelId: string;
-  wireOverride: LlmWireProtocol | '';
-  reasoningParamStyle: LlmReasoningParamStyle | '';
-  reasoningEffortMapText: string;
-  customHeadersText: string;
-  // ADR 28: 鉴权方式(api_key | oauth_chatgpt),与协议族正交。
-  authMethod: LlmAuthMethod;
-  name: string;
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  contextWindow: string;
-  maxOutputTokens: string;
-  inputPrice: string;
-  outputPrice: string;
-  cacheWritePrice: string;
-  cacheReadPrice: string;
-  supportsVision: boolean;
-  supportsReasoning: boolean;
-  supportsPromptCaching: boolean;
-}
-
-const PRESETS: Record<LlmProviderType, { baseUrl: string; model: string }> = {
-  openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o' },
-  anthropic: { baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-20250514' },
-};
-
-const FALLBACK_CHANNELS: readonly LlmChannelDescriptor[] = [
-  {
-    id: 'openai',
-    label: 'OpenAI 官方',
-    legacyProvider: 'openai',
-    defaultWire: 'openai-chat',
-    allowedWires: ['openai-chat', 'openai-responses'],
-    defaults: PRESETS.openai,
-    capabilities: { reasoning: { supported: true, paramStyle: 'openai-effort' }, promptCache: true, vision: true },
-    authMethods: { api_key: { wire: 'openai-chat' }, oauth_chatgpt: { wire: 'openai-responses' } },
-  },
-  {
-    id: 'anthropic',
-    label: 'Anthropic 官方',
-    legacyProvider: 'anthropic',
-    defaultWire: 'anthropic-messages',
-    allowedWires: ['anthropic-messages'],
-    defaults: PRESETS.anthropic,
-    capabilities: { reasoning: { supported: true, paramStyle: 'anthropic-enabled-budget' }, promptCache: true, vision: true },
-    authMethods: { api_key: { wire: 'anthropic-messages' } },
-  },
-  {
-    id: 'openai-compatible',
-    label: 'OpenAI 兼容',
-    legacyProvider: 'openai',
-    defaultWire: 'openai-chat',
-    allowedWires: ['openai-chat', 'openai-responses'],
-    defaults: PRESETS.openai,
-    capabilities: { reasoning: { supported: false, paramStyle: 'openai-effort' }, promptCache: false, vision: false },
-    authMethods: { api_key: { wire: 'openai-chat' } },
-  },
-  {
-    id: 'anthropic-compatible',
-    label: 'Anthropic 兼容',
-    legacyProvider: 'anthropic',
-    defaultWire: 'anthropic-messages',
-    allowedWires: ['anthropic-messages'],
-    defaults: PRESETS.anthropic,
-    capabilities: { reasoning: { supported: false, paramStyle: 'anthropic-enabled-budget' }, promptCache: false, vision: false },
-    authMethods: { api_key: { wire: 'anthropic-messages' } },
-  },
-  {
-    id: 'google-ai',
-    label: 'Google AI / Gemini',
-    legacyProvider: 'openai',
-    defaultWire: 'gemini',
-    allowedWires: ['gemini'],
-    defaults: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-pro' },
-    capabilities: { reasoning: { supported: false, paramStyle: 'none' }, promptCache: false, vision: true },
-    authMethods: {
-      api_key: { wire: 'gemini' },
-    },
-  },
-  {
-    id: 'grok',
-    label: 'Grok 官方',
-    legacyProvider: 'openai',
-    defaultWire: 'openai-responses',
-    allowedWires: ['openai-responses'],
-    defaults: { baseUrl: 'https://cli-chat-proxy.grok.com/v1', model: 'grok-4.5' },
-    capabilities: { reasoning: { supported: true, paramStyle: 'openai-effort' }, promptCache: false, vision: true },
-    authMethods: { oauth_grok: { wire: 'openai-responses' } },
-  },
-
-];
-
-function descriptorFor(channelId: string, channels: readonly LlmChannelDescriptor[]): LlmChannelDescriptor {
-  return channels.find((channel) => channel.id === channelId)
-    ?? channels.find((channel) => channel.id === 'openai-compatible')
-    ?? channels[0]
-    ?? FALLBACK_CHANNELS[2];
-}
-
-const PROTECTED_HEADER_NAMES = new Set([
-  'authorization',
-  'x-api-key',
-  'content-type',
-  'anthropic-version',
-  'openai-beta',
-  'x-goog-api-key',
-  'x-goog-user-project',
-  'chatgpt-account-id',
-  'x-xai-token-auth',
-  'x-grok-client-surface',
-  'x-grok-client-version',
-]);
-
-function defaultAuthMethod(channel: LlmChannelDescriptor): LlmAuthMethod {
-  if (channel.authMethods?.api_key) return 'api_key';
-  const [first] = Object.keys(channel.authMethods || {});
-  return (first || 'api_key') as LlmAuthMethod;
-}
+type FormLockSource = 'manual' | 'template' | 'edit';
 
 function oauthLabel(method: LlmAuthMethod, locale: string): string {
   const zh = locale === 'zh-CN';
@@ -220,26 +98,6 @@ function wireLabel(wire: string | undefined, locale: string): string {
   }
 }
 
-function reasoningStyleLabel(style: string | undefined, locale: string): string {
-  const zh = locale === 'zh-CN';
-  switch (style) {
-    case 'openai-effort':
-      return zh ? 'OpenAI reasoning_effort' : 'OpenAI reasoning_effort';
-    case 'qwen-enable':
-      return zh ? 'Qwen enable_thinking' : 'Qwen enable_thinking';
-    case 'anthropic-enabled-budget':
-      return zh ? 'Anthropic thinking budget_tokens' : 'Anthropic thinking budget_tokens';
-    case 'anthropic-adaptive-effort':
-      return zh ? 'Anthropic adaptive effort' : 'Anthropic adaptive effort';
-    case 'anthropic-output-effort':
-      return zh ? 'Anthropic output reasoning_effort' : 'Anthropic output reasoning_effort';
-    case 'none':
-      return zh ? '不发送推理参数' : 'Do not send reasoning parameters';
-    default:
-      return style || (zh ? '不发送推理参数' : 'Do not send reasoning parameters');
-  }
-}
-
 function formatModelTokenLimit(tokens: number): string {
   if (tokens > 0 && tokens % 1024 === 0 && tokens % 1000 !== 0) {
     return `${Math.floor(tokens / 1024)}K`;
@@ -251,29 +109,9 @@ function formatCustomHeaders(headers: Readonly<Record<string, string>> | undefin
   return Object.entries(headers || {}).map(([key, value]) => `${key}: ${value}`).join('\n');
 }
 
-function parseCustomHeaders(text: string): Record<string, string> | undefined {
-  const headers: Record<string, string> = {};
-  for (const rawLine of text.split('\n')) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const idx = line.indexOf(':');
-    if (idx <= 0) throw new Error('custom_header_invalid_line');
-    const key = line.slice(0, idx).trim();
-    const value = line.slice(idx + 1).trim();
-    if (!key || !value) throw new Error('custom_header_invalid_line');
-    const lowerKey = key.toLowerCase();
-    if (PROTECTED_HEADER_NAMES.has(lowerKey)) throw new Error(`custom_header_protected:${lowerKey}`);
-    headers[key] = value;
-  }
-  return Object.keys(headers).length ? headers : undefined;
-}
-
 function validateForm(
   form: FormState,
-  editingId: string | null,
   selectedChannel: LlmChannelDescriptor,
-  // B-2 组内加模型:凭证(apiKey/baseUrl)继承自组内首条,不要求用户重填。
-  isAddModel = false,
   existingApiKeyConfigured = false,
 ): string | null {
   if (!selectedChannel.id) return 'unknown_channel';
@@ -281,57 +119,14 @@ function validateForm(
     if (!selectedChannel.authMethods?.[form.authMethod]) return 'unsupported_auth_method';
     return null;
   }
-  if (!isAddModel && !form.baseUrl.trim()) return 'base_url_required';
-  if (isAddModel && !form.model.trim()) return 'model_required';
-  if (!isAddModel && !existingApiKeyConfigured && !form.apiKey.trim()) return 'api_key_required';
+  if (!form.baseUrl.trim()) return 'base_url_required';
+  if (!existingApiKeyConfigured && !form.apiKey.trim()) return 'api_key_required';
   try {
     parseCustomHeaders(form.customHeadersText);
-    if (isAddModel && form.supportsReasoning) parseReasoningEffortMap(form.reasoningEffortMapText);
   } catch (err: unknown) {
     return err instanceof Error ? err.message : 'custom_header_invalid_line';
   }
-  if (isAddModel) {
-    const numberFields = [
-      form.contextWindow,
-      form.maxOutputTokens,
-      form.inputPrice,
-      form.outputPrice,
-      form.cacheWritePrice,
-      form.cacheReadPrice,
-    ];
-    if (numberFields.some((value) => value.trim() && (!Number.isFinite(Number(value)) || Number(value) < 0))) {
-      return 'number_field_invalid';
-    }
-  }
   return null;
-}
-
-function emptyForm(channels: readonly LlmChannelDescriptor[] = FALLBACK_CHANNELS, channelId = 'openai-compatible'): FormState {
-  const channel = descriptorFor(channelId, channels);
-  const provider = channel.legacyProvider;
-  const authMethod = defaultAuthMethod(channel);
-  return {
-    provider,
-    channelId: channel.id,
-    wireOverride: '',
-    reasoningParamStyle: channel.capabilities?.reasoning?.paramStyle ?? '',
-    reasoningEffortMapText: '',
-    customHeadersText: '',
-    authMethod,
-    name: '',
-    baseUrl: channel.defaults.baseUrl,
-    model: channel.defaults.model,
-    apiKey: '',
-    contextWindow: '',
-    maxOutputTokens: '',
-    inputPrice: '',
-    outputPrice: '',
-    cacheWritePrice: '',
-    cacheReadPrice: '',
-    supportsVision: channel.capabilities?.vision ?? false,
-    supportsReasoning: channel.capabilities?.reasoning?.supported ?? false,
-    supportsPromptCaching: channel.capabilities?.promptCache ?? true,
-  };
 }
 
 // 把后端连通性测试的错误码映射为可读文案；未知码原样透传(便于排障)。
@@ -413,7 +208,7 @@ function connectionStatusLabel(
   zh: boolean,
 ): { text: string; tone: 'ok' | 'warn' | 'bad' | 'muted' } {
   if (provider.connectionState === 'available') {
-    return { text: zh ? '可用' : 'Available', tone: 'ok' };
+    return { text: zh ? '已就绪' : 'Ready', tone: 'ok' };
   }
   if (provider.connectionState === 'partial') {
     return { text: zh ? '部分可用' : 'Partial', tone: 'warn' };
@@ -422,7 +217,7 @@ function connectionStatusLabel(
     return { text: zh ? '需要操作' : 'Needs attention', tone: 'warn' };
   }
   if (provider.connectionState === 'unavailable') {
-    return { text: zh ? '不可用' : 'Unavailable', tone: 'bad' };
+    return { text: zh ? '连接失败' : 'Connection failed', tone: 'bad' };
   }
   if (provider.connectionState === 'disabled') {
     return { text: zh ? '已停用' : 'Disabled', tone: 'muted' };
@@ -439,10 +234,7 @@ function connectionStatusLabel(
     }
     return { text: zh ? '未登录' : 'Not signed in', tone: 'warn' };
   }
-  if (provider.apiKeyConfigured) {
-    return { text: zh ? '已配置' : 'Configured', tone: 'ok' };
-  }
-  return { text: zh ? '未配置' : 'Not configured', tone: 'muted' };
+  return { text: zh ? '需验证' : 'Needs verification', tone: 'warn' };
 }
 
 function accessMethodLabel(provider: LlmProviderConfigView, zh: boolean): string {
@@ -472,6 +264,7 @@ export function LlmSettingsPanel({
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogQuery, setCatalogQuery] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [manual, setManual] = useState<LlmProviderConfigView | 'new' | null>(null);
   const [showForm, setShowForm] = useState(false);
   /** 控制是否允许在表单内切换渠道/鉴权：template 来源锁定。 */
   const [formLockSource, setFormLockSource] = useState<FormLockSource>('manual');
@@ -495,7 +288,6 @@ export function LlmSettingsPanel({
     expiresAt: string;
   } | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
-  const [addModelGroupId, setAddModelGroupId] = useState<string | null>(null);
   const [budgetGroup, setBudgetGroup] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(new Set());
   const [removingGroupId, setRemovingGroupId] = useState<string | null>(null);
@@ -504,6 +296,7 @@ export function LlmSettingsPanel({
   const [pendingProviderDraft, setPendingProviderDraft] = useState<PendingProviderDraft | null>(null);
   const [catalogResult, setCatalogResult] = useState<LlmModelListResult>({ success: true, models: [] });
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [repairField, setRepairField] = useState<ReturnType<typeof connectionRepairField>>();
   const [modelSettingsId, setModelSettingsId] = useState<string | null>(null);
   const [highlightGroupId, setHighlightGroupId] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
@@ -652,7 +445,6 @@ export function LlmSettingsPanel({
 
   const openAddFromTemplate = (template: LlmServiceTemplateDescriptor) => {
     setEditingId(null);
-    setAddModelGroupId(null);
 
     // 保持服务目录在背景；仅打开配置 Modal，并锁定模板的渠道与鉴权。
     setFormLockSource('template');
@@ -676,28 +468,6 @@ export function LlmSettingsPanel({
     setShowForm(true);
   };
 
-  // B-2 给某个已有 provider 组「加模型」：预填该组的凭证/协议字段(只读展示用),
-  // 只让用户填模型名与模型级参数;apiKey 留空(继承组内首条)。
-  const openAddModel = (group: LlmProviderConfigView) => {
-    setEditingId(null);
-    setAddModelGroupId(group.groupId ?? group.id);
-    setFormLockSource('add-model');
-    setShowAdvancedFields(false);
-    const channel = descriptorFor(group.channelId || (group.provider === 'anthropic' ? 'anthropic' : 'openai-compatible'), channels);
-    setForm({
-      ...emptyForm(channels, group.channelId || channel.id),
-      provider: group.provider,
-      channelId: group.channelId || channel.id,
-      wireOverride: group.wireOverride ?? '',
-      authMethod: group.authMethod ?? 'api_key',
-      baseUrl: group.baseUrl,
-      name: group.name,
-      model: '',
-      apiKey: '',
-    });
-    setShowForm(true);
-  };
-
   const toggleGroup = (groupId: string) => {
     setBudgetGroup(groupId);
     setExpandedGroups((prev) => {
@@ -708,9 +478,9 @@ export function LlmSettingsPanel({
     });
   };
 
-  const openEdit = (p: LlmProviderConfigView) => {
+  const openEdit = (p: LlmProviderConfigView, field?: ReturnType<typeof connectionRepairField>) => {
+    setRepairField(field);
     setEditingId(p.id);
-    setAddModelGroupId(null);
 
     setFormLockSource('edit');
     setShowAdvancedFields(false);
@@ -743,7 +513,7 @@ export function LlmSettingsPanel({
   };
 
   const closeProviderForm = () => {
-    setShowForm(false); setEditingId(null); setAddModelGroupId(null);
+    setShowForm(false); setEditingId(null); setRepairField(undefined);
     setFormLockSource('manual'); setShowAdvancedFields(false);
     setForm(emptyForm(channels));
   };
@@ -755,13 +525,6 @@ export function LlmSettingsPanel({
     setFormError(null);
     try {
       const customHeaders = parseCustomHeaders(form.customHeadersText);
-      const reasoningEffortMap = form.supportsReasoning ? parseReasoningEffortMap(form.reasoningEffortMapText) : undefined;
-      const ctxWin = form.contextWindow ? Number(form.contextWindow) : undefined;
-      const maxOut = form.maxOutputTokens ? Number(form.maxOutputTokens) : undefined;
-      const inPrice = form.inputPrice ? Number(form.inputPrice) : undefined;
-      const outPrice = form.outputPrice ? Number(form.outputPrice) : undefined;
-      const cwPrice = form.cacheWritePrice ? Number(form.cacheWritePrice) : undefined;
-      const crPrice = form.cacheReadPrice ? Number(form.cacheReadPrice) : undefined;
       if (editingId) {
         const edited = providers.find((provider) => provider.id === editingId);
         const groupId = edited?.groupId ?? editingId;
@@ -797,28 +560,7 @@ export function LlmSettingsPanel({
           baseUrl: form.baseUrl,
           apiKey: form.apiKey,
         } as PendingProviderDraft;
-        if (addModelGroupId) {
-          // 手动新增只写模型字段；连接信息与密钥由组内记录继承。
-          await clientApi.llmAddModel({
-            groupId: addModelGroupId,
-            name: form.name,
-            model: form.model,
-            contextWindow: ctxWin,
-            maxOutputTokens: maxOut,
-            inputPrice: inPrice,
-            outputPrice: outPrice,
-            cacheWritePrice: cwPrice,
-            cacheReadPrice: crPrice,
-            pricingSource: [inPrice, outPrice, cwPrice, crPrice].some(value => value !== undefined) ? 'manual' : undefined,
-            supportsVision: form.supportsVision,
-            supportsReasoning: form.supportsReasoning,
-            supportsPromptCaching: form.supportsPromptCaching,
-            reasoningParamStyle: form.reasoningParamStyle || undefined,
-            reasoningEffortMap,
-            metadataSource: 'manual',
-            metadataSyncedAt: new Date().toISOString(),
-          });
-        } else if (isOAuthMethod(form.authMethod)) {
+        if (isOAuthMethod(form.authMethod)) {
           // 订阅链路必须先登录、成功后才落盘；失败或取消不留空记录。
           await handleOAuthLogin({ draft });
           return;
@@ -832,7 +574,6 @@ export function LlmSettingsPanel({
       }
       setShowForm(false);
       setEditingId(null);
-      setAddModelGroupId(null);
 
       await refresh();
     } catch (err: unknown) {
@@ -867,7 +608,7 @@ export function LlmSettingsPanel({
     setRemovingGroupId(groupId);
     try {
       await clientApi.llmRemoveGroup({ groupId });
-      if (showForm) { setShowForm(false); setEditingId(null); setAddModelGroupId(null); }
+      if (showForm) { setShowForm(false); setEditingId(null); }
       await refresh();
     } finally {
       setRemovingGroupId(null);
@@ -1072,8 +813,7 @@ export function LlmSettingsPanel({
       }
       setShowForm(false);
       setEditingId(null);
-      setAddModelGroupId(null);
-      setFormLockSource('manual');
+        setFormLockSource('manual');
       setShowAdvancedFields(false);
       await refresh();
       // 从服务目录进入的订阅登录成功后，回到已连接列表
@@ -1093,11 +833,10 @@ export function LlmSettingsPanel({
   const oauthMethods = availableOAuthMethods(selectedChannel);
   const canUseOAuth = oauthMethods.length > 0;
   const canChooseWire = !isOAuthMethod(form.authMethod) && selectedChannel.allowedWires.length > 1;
-  const isAddModel = Boolean(addModelGroupId);
   /** 从服务目录卡片进入：锁定渠道与鉴权，不允许在 Modal 内二次选择。 */
   const templateLocked = formLockSource === 'template';
-  const hideChannelPicker = templateLocked || formLockSource === 'edit' || formLockSource === 'add-model';
-  const hideAuthPicker = templateLocked || formLockSource === 'edit' || formLockSource === 'add-model' || Boolean(editingId);
+  const hideChannelPicker = templateLocked || formLockSource === 'edit';
+  const hideAuthPicker = templateLocked || formLockSource === 'edit' || Boolean(editingId);
   const activeTemplate = templateLocked
     ? serviceTemplates.find((item) => item.channelId === form.channelId && item.authMethod === form.authMethod)
     : undefined;
@@ -1108,9 +847,7 @@ export function LlmSettingsPanel({
   const editingProvider = editingId ? providers.find((provider) => provider.id === editingId) : undefined;
   const formValidationError = validateForm(
     form,
-    editingId,
     selectedChannel,
-    isAddModel,
     editingProvider?.authMethod === 'api_key' && editingProvider.apiKeyConfigured,
   );
   const canSubmit = !saving && !oauthBusyId;
@@ -1129,9 +866,6 @@ export function LlmSettingsPanel({
       return { groupId: gid, head: models[0], models };
     });
   })();
-  const reasoningStyles: readonly LlmReasoningParamStyle[] = selectedChannel.legacyProvider === 'anthropic'
-    ? ['anthropic-enabled-budget', 'anthropic-adaptive-effort', 'anthropic-output-effort', 'none']
-    : ['openai-effort', 'qwen-enable', 'none'];
 
   return (
     <div className="llm-settings-panel">
@@ -1150,10 +884,12 @@ export function LlmSettingsPanel({
           <h1>{i18n.locale === 'zh-CN' ? '服务商' : 'Providers'}</h1>
           <p>{i18n.locale === 'zh-CN' ? '管理机器人使用的服务与模型。' : 'Manage the services and models your bots use.'}</p>
         </div>
+        <div className="settings-actions">
+          <button type="button" className="ui-button is-primary" onClick={() => setManual('new')}>{i18n.locale.startsWith('zh') ? '手动添加模型' : 'Add model manually'}</button>
         {!catalogOpen ? <button type="button" className="llm-add-channel-btn" onClick={openAdd}>
           <PeerIcon name="plus" size={16} />
           {i18n.locale === 'zh-CN' ? '添加服务' : 'Add service'}
-        </button> : null}
+        </button> : null}</div>
       </header>
 
             <MotionSurface kind="fade">{catalogOpen ? (
@@ -1332,7 +1068,7 @@ export function LlmSettingsPanel({
                         {i18n.locale === 'zh-CN' ? '获取模型列表' : 'Get models'}
                       </button>
                       {!isOAuthMethod(head.authMethod) ? (
-                        <button type="button" onClick={() => openAddModel(head)}>
+                        <button type="button" onClick={() => setManual(head)}>
                           {i18n.locale === 'zh-CN' ? '手动新增' : 'Add manually'}
                         </button>
                       ) : null}
@@ -1350,7 +1086,13 @@ export function LlmSettingsPanel({
                         onSetDefault={() => void handleSetDefault(p.id)}
                         onTest={() => void handleTest(p.id)}
                         onDuplicate={() => void handleDuplicateModel(p.id)}
-                        onEdit={() => setModelSettingsId(p.id)}
+                        onRepair={connectionRepairField(testResults[p.id]?.errorCategory) ? () => {
+                          const field = connectionRepairField(testResults[p.id]?.errorCategory);
+                          if (field === 'model') { setRepairField(field); setModelSettingsId(p.id); }
+                          else if (isOAuthMethod(p.authMethod) && field === 'apiKey') void handleOAuthLogin({id:p.id});
+                          else openEdit(p, field);
+                        } : undefined}
+                        onEdit={() => { setRepairField(undefined); setModelSettingsId(p.id); }}
                         onDelete={() => void handleDelete(p.id)}
                       />
                     ))}
@@ -1386,9 +1128,7 @@ export function LlmSettingsPanel({
           closeOnBackdrop={!saving && !oauthBusyId}
           ariaLabel={editingId
             ? (i18n.locale === 'zh-CN' ? '编辑连接' : 'Edit Connection')
-            : isAddModel
-              ? (i18n.locale === 'zh-CN' ? '添加模型' : 'Add Model')
-              : (i18n.locale === 'zh-CN'
+            : (i18n.locale === 'zh-CN'
                 ? `连接 ${activeTemplate?.title || selectedChannel.label || form.name || '服务'}`
                 : `Connect ${activeTemplate?.title || selectedChannel.label || form.name || 'service'}`)}
           panelClassName="pa-overlay-panel llm-provider-modal"
@@ -1406,9 +1146,7 @@ export function LlmSettingsPanel({
                 <div>
                   <h3>{editingId
                     ? (i18n.locale === 'zh-CN' ? '编辑连接' : 'Edit Connection')
-                    : isAddModel
-                      ? (i18n.locale === 'zh-CN' ? `给 ${form.name} 加模型` : `Add model to ${form.name}`)
-                      : (i18n.locale === 'zh-CN'
+                    : (i18n.locale === 'zh-CN'
                         ? `连接 ${activeTemplate?.title || selectedChannel.label || form.name || '服务'}`
                         : `Connect ${activeTemplate?.title || selectedChannel.label || form.name || 'service'}`)}</h3>
                   {templateLocked && activeTemplate ? (
@@ -1431,7 +1169,6 @@ export function LlmSettingsPanel({
             </header>
             <fieldset className="llm-form llm-modal-body ui-form-fields" disabled={saving || Boolean(oauthBusyId)}>
 
-          {!isAddModel && (
           <>
           {!hideChannelPicker ? (
           <label>
@@ -1526,7 +1263,7 @@ export function LlmSettingsPanel({
 
               <label>
                 <span>API Key</span>
-                <input type="password" value={form.apiKey} placeholder={editingId ? (i18n.locale === 'zh-CN' ? '留空则不修改' : 'Leave empty to keep') : ''} onChange={(e) => setForm((prev) => ({ ...prev, apiKey: e.target.value }))} />
+                <input type="password" data-overlay-autofocus={repairField === 'apiKey' || undefined} aria-invalid={repairField === 'apiKey' && !form.apiKey} value={form.apiKey} placeholder={editingId ? (i18n.locale === 'zh-CN' ? '留空则不修改' : 'Leave empty to keep') : ''} onChange={(e) => setForm((prev) => ({ ...prev, apiKey: e.target.value }))} />
               </label>
 
               {collapseOfficialAdvanced ? (
@@ -1543,6 +1280,7 @@ export function LlmSettingsPanel({
                   </button>
                   <div
                     className={`llm-advanced-panel${showAdvancedFields ? ' is-open' : ''}`}
+                    inert={!showAdvancedFields}
                     aria-hidden={!showAdvancedFields}
                   >
                     <div className="llm-advanced-panel-inner">
@@ -1567,7 +1305,7 @@ export function LlmSettingsPanel({
                         ) : null}
                         <label>
                           <span>Base URL</span>
-                          <input value={form.baseUrl} onChange={(e) => setForm((prev) => ({ ...prev, baseUrl: e.target.value }))} />
+                          <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'} value={form.baseUrl} onChange={(e) => { setRepairField(undefined); setForm((prev) => ({ ...prev, baseUrl: e.target.value })); }} />
                           {hideBaseUrlByDefault ? (
                             <small className="llm-field-hint">
                               {i18n.locale === 'zh-CN' ? '官方默认端点，通常无需修改。' : 'Official default endpoint; usually no need to change.'}
@@ -1581,132 +1319,12 @@ export function LlmSettingsPanel({
               ) : (
                 <label>
                   <span>Base URL</span>
-                  <input value={form.baseUrl} onChange={(e) => setForm((prev) => ({ ...prev, baseUrl: e.target.value }))} />
+                  <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'} value={form.baseUrl} onChange={(e) => { setRepairField(undefined); setForm((prev) => ({ ...prev, baseUrl: e.target.value })); }} />
                 </label>
               )}
             </>
           )}
           </>
-          )}
-
-          {isAddModel && !isOAuthMethod(form.authMethod) ? (
-          <>
-          <label>
-            <span>{i18n.locale === 'zh-CN' ? '模型名称' : 'Model'}</span>
-            <input value={form.model} onChange={(e) => setForm((prev) => ({ ...prev, model: e.target.value }))} />
-          </label>
-
-          <div className="llm-token-row">
-            <label>
-              <span>{i18n.locale === 'zh-CN' ? '上下文窗口' : 'Context Window'}</span>
-              <input type="number" value={form.contextWindow} placeholder={i18n.locale === 'zh-CN' ? '如 200000' : 'e.g. 200000'} onChange={(e) => setForm((prev) => ({ ...prev, contextWindow: e.target.value }))} />
-            </label>
-            <label>
-              <span>{i18n.locale === 'zh-CN' ? '最大输出 tokens' : 'Max Output Tokens'}</span>
-              <input type="number" value={form.maxOutputTokens} placeholder={i18n.locale === 'zh-CN' ? '如 8192' : 'e.g. 8192'} onChange={(e) => setForm((prev) => ({ ...prev, maxOutputTokens: e.target.value }))} />
-            </label>
-          </div>
-
-          <div className="llm-price-group">
-            <span className="llm-price-group-label">{i18n.locale === 'zh-CN' ? '定价（$/百万 tokens）' : 'Pricing ($/M tokens)'}</span>
-            <div className="llm-price-row">
-              <label className="llm-price-field">
-                <span>{i18n.locale === 'zh-CN' ? '输入' : 'Input'}</span>
-                <input type="number" step="0.01" value={form.inputPrice} placeholder="0.00" onChange={(e) => setForm((prev) => ({ ...prev, inputPrice: e.target.value }))} />
-              </label>
-              <label className="llm-price-field">
-                <span>{i18n.locale === 'zh-CN' ? '输出' : 'Output'}</span>
-                <input type="number" step="0.01" value={form.outputPrice} placeholder="0.00" onChange={(e) => setForm((prev) => ({ ...prev, outputPrice: e.target.value }))} />
-              </label>
-            </div>
-            <div className="llm-price-row">
-              <label className="llm-price-field">
-                <span>{i18n.locale === 'zh-CN' ? '缓存写入' : 'Cache Write'}</span>
-                <input type="number" step="0.01" value={form.cacheWritePrice} placeholder="0.00" onChange={(e) => setForm((prev) => ({ ...prev, cacheWritePrice: e.target.value }))} />
-              </label>
-              <label className="llm-price-field">
-                <span>{i18n.locale === 'zh-CN' ? '缓存读取' : 'Cache Read'}</span>
-                <input type="number" step="0.01" value={form.cacheReadPrice} placeholder="0.00" onChange={(e) => setForm((prev) => ({ ...prev, cacheReadPrice: e.target.value }))} />
-              </label>
-            </div>
-          </div>
-
-          <div className="llm-vision-toggle">
-            <span>{i18n.locale === 'zh-CN' ? '支持多模态（图像输入）' : 'Multimodal (image input) support'}</span>
-            <Switch
-              checked={form.supportsVision}
-              onCheckedChange={(checked) => setForm((prev) => ({ ...prev, supportsVision: checked }))}
-              aria-label={i18n.locale === 'zh-CN' ? '支持多模态（图像输入）' : 'Multimodal (image input) support'}
-            />
-          </div>
-
-          <div className="llm-vision-toggle">
-            <span>{i18n.locale === 'zh-CN' ? '支持原生推理参数（reasoning/thinking）' : 'Native reasoning/thinking parameters'}</span>
-            <Switch
-              checked={form.supportsReasoning}
-              onCheckedChange={(checked) => setForm((prev) => ({
-                ...prev,
-                supportsReasoning: checked,
-                reasoningEffortMapText: checked ? prev.reasoningEffortMapText : '',
-              }))}
-              aria-label={i18n.locale === 'zh-CN' ? '支持原生推理参数' : 'Native reasoning parameters'}
-            />
-          </div>
-
-          {form.supportsReasoning ? (
-            <>
-              <label>
-                <span>{i18n.locale === 'zh-CN' ? '推理参数方言' : 'Reasoning Param Style'}</span>
-                <Dropdown
-                  value={form.reasoningParamStyle || selectedChannel.capabilities?.reasoning?.paramStyle || 'none'}
-                  ariaLabel={i18n.locale === 'zh-CN' ? '选择推理参数方言' : 'Select reasoning parameter style'}
-                  options={reasoningStyles.map((style) => ({ value: style, label: reasoningStyleLabel(style, i18n.locale) }))}
-                  onChange={(style) => setForm((prev) => ({ ...prev, reasoningParamStyle: style as LlmReasoningParamStyle }))}
-                />
-              </label>
-
-              <label>
-                <span>{i18n.locale === 'zh-CN' ? '思考强度映射' : 'Reasoning Effort Map'}</span>
-                <textarea
-                  value={form.reasoningEffortMapText}
-                  rows={4}
-                  placeholder={'{\n  "minimal": "high",\n  "low": "high",\n  "medium": "high",\n  "high": "high",\n  "xhigh": "max"\n}'}
-                  onChange={(e) => setForm((prev) => ({ ...prev, reasoningEffortMapText: e.target.value }))}
-                />
-                <small className="llm-field-hint">
-                  {i18n.locale === 'zh-CN'
-                    ? '可选。把统一思考档位映射成当前网关真正接受的值；default 会优先匹配 default，其次匹配 medium。'
-                    : 'Optional. Maps Peer Agent effort levels to values accepted by this gateway; default checks default first, then medium.'}
-                </small>
-              </label>
-            </>
-          ) : null}
-
-          <div className="llm-vision-toggle">
-            <span>{i18n.locale === 'zh-CN' ? '启用 Prompt 缓存（仅当网关真正复用缓存时开启，否则纯增成本）' : 'Enable prompt caching (only if the gateway actually reuses cache; otherwise pure cost)'}</span>
-            <Switch
-              checked={form.supportsPromptCaching}
-              onCheckedChange={(checked) => setForm((prev) => ({ ...prev, supportsPromptCaching: checked }))}
-              aria-label={i18n.locale === 'zh-CN' ? '启用 Prompt 缓存' : 'Enable prompt caching'}
-            />
-          </div>
-
-          <label>
-            <span>{i18n.locale === 'zh-CN' ? '自定义 Header' : 'Custom Headers'}</span>
-            <textarea
-              value={form.customHeadersText}
-              rows={3}
-              placeholder={'X-Request-Source: peer-agent\nX-Gateway-Project: default'}
-              onChange={(e) => setForm((prev) => ({ ...prev, customHeadersText: e.target.value }))}
-            />
-            <small className="llm-field-hint">
-              {i18n.locale === 'zh-CN'
-                ? '每行一条 Header。Authorization、x-api-key、Content-Type 等鉴权与协议 Header 由渠道接管。'
-                : 'One header per line. Authorization, x-api-key, Content-Type, and protocol headers are managed by the channel.'}
-            </small>
-          </label>
-          </>
-          ) : null}
 
           {formError ? <p className="llm-form-error" role="alert">{friendlyTestError(formError, i18n.locale)}</p> : null}
             </fieldset>
@@ -1730,7 +1348,7 @@ export function LlmSettingsPanel({
                 ? (i18n.locale === 'zh-CN' ? '处理中…' : 'Working…')
                 : (isOAuthMethod(form.authMethod) && !editingId
                     ? subscriptionLoginLabel(form.authMethod, i18n.locale === 'zh-CN')
-                    : (!editingId && !isAddModel && form.authMethod === 'api_key'
+                    : (!editingId && form.authMethod === 'api_key'
                       ? (i18n.locale === 'zh-CN' ? '下一步：选择模型' : 'Next: choose models')
                       : (i18n.locale === 'zh-CN' ? '保存' : 'Save')))}
             </button>
@@ -1740,6 +1358,14 @@ export function LlmSettingsPanel({
         </Overlay>
       ) : null}
 
+      {manual && <ManualModelConnection i18n={i18n} channels={channels} group={manual === 'new' ? undefined : manual}
+        onLogin={channelId => {
+          const template = serviceTemplates.find(t => t.channelId === channelId && isOAuthMethod(t.authMethod));
+          setManual(null);
+          if (template) openAddFromTemplate(template);
+          else openAdd();
+        }}
+        onClose={() => setManual(null)} onSaved={async () => { setManual(null); closeCatalog(); await refresh(); }} />}
       {pendingProviderDraft ? (
         <ModelCatalogDialog
           pendingCreation
@@ -1795,8 +1421,9 @@ export function LlmSettingsPanel({
           <ModelSettingsDialog
             i18n={i18n}
             model={target}
+            repairModel={repairField === 'model'}
             onSave={(patch) => handleSaveModelSettings(target.id, patch)}
-            onClose={() => setModelSettingsId(null)}
+            onClose={() => { setModelSettingsId(null); setRepairField(undefined); }}
           />
         );
       })() : null}

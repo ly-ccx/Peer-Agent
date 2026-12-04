@@ -1,3 +1,5 @@
+import { CopyButton } from '../ui/CopyButton';
+import { workPanelRelativeTime } from '../project-agent/state/botWorkPanelState';
 import './automations.css';
 import { MotionDetails } from '../app/components/MotionDetails';
 import type {
@@ -66,6 +68,7 @@ export function AutomationCenter({ isZh, defaultWorkspace, initialAutomationId, 
   const [tab, setTab] = useState<DetailTab>('overview');
   const [draft, setDraftState] = useState(() => blankDraft(defaultWorkspace));
   const [editing, setEditing] = useState<AutomationDefinition | null>(null);
+  const [createOptions, setCreateOptions] = useState(false);
   const [query, setQuery] = useState('');
   const i18n = useMemo(() => createI18n(locale), [locale]);
   const resources = useAutomationResources(selectedId, selectedRun?.runId ?? initialRunTarget?.runId ?? null);
@@ -172,7 +175,12 @@ export function AutomationCenter({ isZh, defaultWorkspace, initialAutomationId, 
 
   if (view === 'editor') return <>{feedback}
     {staleEditor && currentDefinition ? <div className="automation-alert" role="status"><p>{i18n.t('resources.staleDraft')}</p>
-      <MotionDetails className="ui-saved-value"><summary><PeerIcon name="chevronRight" size={14} />{i18n.t('forms.savedValue')}</summary><pre>{JSON.stringify(draftFromDefinition(currentDefinition), null, 2)}</pre></MotionDetails>
+      <MotionDetails className="ui-saved-value"><summary><PeerIcon name="chevronRight" size={14} />{i18n.t('forms.savedValue')}</summary><Review label={copy.name} value={currentDefinition.name}/><Review label={copy.instructions} value={currentDefinition.prompt}/>
+        <Review label={copy.workspace} value={currentDefinition.workspacePath}/><Review label={copy.schedule} value={scheduleLabel(currentDefinition.schedule, locale)}/>
+        <Review label={copy.timezone} value={currentDefinition.schedule.timezone}/>
+        <Review label={copy.access} value={currentDefinition.grant.preset === 'observe' ? copy.observe : copy.workInWorkspace}/>
+        <Review label={copy.notifySuccess} value={currentDefinition.notifications.succeeded ? copy.enabled : copy.disabled}/>
+        <Review label={copy.notifySuccessOnlyOnChange} value={currentDefinition.notifications.succeededOnlyOnChange ? copy.enabled : copy.disabled}/></MotionDetails>
       <button type="button" className="ui-button" disabled={busy || bootstrap.loading || bootstrap.error} onClick={() => {
         setEditing(currentDefinition); automationEditorDrafts.retain(editorKey, draft, currentDefinition);
       }}>{i18n.t('resources.reviewedVersion')}</button></div> : null}
@@ -205,9 +213,15 @@ export function AutomationCenter({ isZh, defaultWorkspace, initialAutomationId, 
         <button className="automation-button secondary" disabled={busy || !bootstrap.loaded || bootstrap.error || (action.error && !reviewedAfterError)} onClick={() => void runAction(async () => { await clientApi.automationsSetRuntimePaused({ paused: !globallyPaused }); })}>
           <Icon name={globallyPaused ? 'play' : 'pause'} />{globallyPaused ? copy.resumeAll : copy.pauseAll}
         </button>
-        <button className="automation-button primary" disabled={busy} onClick={() => (onCreateNew ? onCreateNew() : openEditor())}><Icon name="plus" />{copy.newAutomation}</button>
+        {items.length > 0 && <button className="automation-button primary" disabled={busy} onClick={() => setCreateOptions(true)}><Icon name="plus" />{copy.newAutomation}</button>}
       </div>
     </header>
+    {createOptions && <Overlay ariaLabel={copy.newAutomation} panelClassName="ws-dialog" onClose={() => setCreateOptions(false)}>
+      <h2>{copy.newAutomation}</h2>
+      <div className="ws-actions">{onCreateNew && <button className="ui-button is-primary" onClick={() => { setCreateOptions(false); onCreateNew(); }}>
+        {isZh ? '用对话描述一个自动化' : 'Describe an automation in chat'}</button>}
+        <button className="ui-button" onClick={() => { setCreateOptions(false); openEditor(); }}>{isZh ? '手动设置' : 'Set up manually'}</button></div>
+    </Overlay>}
     {feedback}
     {globallyPaused ? <div className="automation-runtime-banner">{copy.pausedBanner}</div> : null}
     {bootstrap.loaded ? <div className="automation-metrics modern">
@@ -221,7 +235,7 @@ export function AutomationCenter({ isZh, defaultWorkspace, initialAutomationId, 
       {loading && !bootstrap.loaded ? <div className="automation-empty modern">{copy.loading}</div> : !bootstrap.loaded || (bootstrap.error && !items.length) ? null : visible.length === 0 ? <div className="automation-empty modern">
         <div className="automation-empty-icon"><PeerIcon name="repeat" size={22} /></div><h2>{items.length ? copy.noMatches : copy.emptyTitle}</h2>
         <p>{items.length ? copy.tryAnotherSearch : copy.emptyDetail}</p>
-        {!items.length ? <button className="automation-button primary" disabled={busy} onClick={() => (onCreateNew ? onCreateNew() : openEditor())}><Icon name="plus" />{copy.createAutomation}</button> : null}
+        {!items.length ? <button className="automation-button primary" disabled={busy} onClick={() => setCreateOptions(true)}><Icon name="plus" />{copy.createAutomation}</button> : null}
       </div> : <div className="automation-list">{visible.map((summary) => <button key={summary.definition.automationId} className="automation-list-row" disabled={busy} onClick={() => void openDefinition(summary.definition.automationId)}>
         <span className={`automation-status-dot ${summary.needsAttention ? 'attention' : summary.activeRun ? 'running' : summary.definition.status}`} />
         <span className="automation-list-main"><strong>{summary.definition.name}</strong><small>{definitionSubtitle(summary.definition, locale)}</small></span>
@@ -722,9 +736,9 @@ function AutomationDetail({ copy, locale, summary, runs, runsAvailable, tab, set
 
 function RunsTable({ copy, locale, runs, onOpen }: { copy: AutomationCopy; locale: AutomationLocale; runs: readonly AutomationRun[]; onOpen: (run: AutomationRun) => void }) {
   if (!runs.length) return <div className="automation-empty compact modern"><h2>{copy.noRuns}</h2><p>{copy.runNowOrWait}</p></div>;
-  return <div className="automation-runs"><div className="automation-run-head"><span>{copy.status}</span><span>{copy.triggered}</span><span>{copy.started}</span><span>{copy.duration}</span><span>{copy.result}</span><span /></div>{runs.map((run) => {
+  return <div className="automation-runs"><div className="automation-run-head"><span>{copy.status}</span><span>{copy.name}</span><span>{copy.started}</span><span>{copy.duration}</span><span>{copy.result}</span><span /></div>{runs.map((run) => {
     const duration = run.startedAt && run.finishedAt ? copy.seconds(Math.max(1, Math.round((Date.parse(run.finishedAt) - Date.parse(run.startedAt)) / 1000))) : '—';
-    return <button key={run.runId} className="automation-run-row" onClick={() => onOpen(run)}><span className={`automation-pill ${runNeedsAttention(run) ? 'attention' : run.status}`}>{runStatusLabel(run.status, locale)}</span><span>{run.triggerSource}</span><span>{formatDateTime(run.startedAt ?? run.createdAt, locale)}</span><span>{duration}</span><span className="automation-run-summary">{run.receipt?.summary ?? run.failureReason ?? run.blockedReason ?? '—'}</span><span className="automation-chevron" aria-hidden="true"><Icon name="chevronRight" /></span></button>;
+    return <button key={run.runId} className="automation-run-row" onClick={() => onOpen(run)}><span className={`automation-pill ${runNeedsAttention(run) ? 'attention' : run.status}`}>{runStatusLabel(run.status, locale)}</span><span>{run.snapshot.name}</span><span title={formatDateTime(run.startedAt ?? run.createdAt, locale)}>{workPanelRelativeTime(run.startedAt ?? run.createdAt, Date.now(), locale === 'zh')}</span><span>{duration}</span><span className="automation-run-summary">{run.receipt?.summary ?? run.failureReason ?? run.blockedReason ?? '—'}</span><span className="automation-chevron" aria-hidden="true"><Icon name="chevronRight" /></span></button>;
   })}</div>;
 }
 
@@ -733,7 +747,7 @@ function RunReceipt({ copy, locale, run, busy, onBack, onRetry, onCancel, onConv
 }) {
   const receipt = run.receipt;
   return <section className="automation-center motion-enter-rise" data-automation-view="run"><PageBack onClick={onBack} label={copy.runs} />
-    <header className="automation-detail-header"><div className="automation-detail-heading"><div className="automation-detail-title"><h1>{run.snapshot.name}</h1></div><div className="automation-detail-meta"><span className={`automation-pill ${runNeedsAttention(run) ? 'attention' : run.status}`}>{runStatusLabel(run.status, locale)}</span><p className="automation-detail-subtitle">{copy.run} {run.runId.slice(0, 12)} · {formatDateTime(run.createdAt, locale)}</p></div></div>
+    <header className="automation-detail-header"><div className="automation-detail-heading"><div className="automation-detail-title"><h1>{run.snapshot.name}</h1></div><div className="automation-detail-meta"><span className={`automation-pill ${runNeedsAttention(run) ? 'attention' : run.status}`}>{runStatusLabel(run.status, locale)}</span><p className="automation-detail-subtitle">{formatDateTime(run.createdAt, locale)} · <CopyButton text={run.runId} label={locale === 'zh' ? '复制运行信息' : 'Copy run information'} zh={locale === 'zh'} showLabel/></p></div></div>
       <div className="automation-header-actions">{!terminalRun(run.status) ? <button className="automation-button secondary" disabled={busy} onClick={onCancel}>{copy.cancel}</button> : null}<button className="automation-button secondary" disabled={busy} onClick={onRetry}>{copy.runAgain}</button>{run.conversationId && onConversation ? <button className="automation-button primary" onClick={() => onConversation(run.conversationId!)}>{copy.openConversation}</button> : null}</div>
     </header>
     {runNeedsAttention(run) ? <div className="automation-alert attention"><strong>{copy.needsAttention}</strong><span>{receipt?.error ?? run.failureReason ?? run.blockedReason ?? copy.openToContinue}</span></div> : null}

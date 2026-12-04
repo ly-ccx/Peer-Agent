@@ -50,11 +50,13 @@ function sourceLabel(source: LlmProviderConfigView['metadataSource'], zh: boolea
 export function ModelSettingsDialog({
   i18n,
   model,
+  repairModel,
   onSave,
   onClose,
 }: {
   readonly i18n: I18nRuntime;
   readonly model: LlmProviderConfigView;
+  readonly repairModel?: boolean;
   readonly onSave: (patch: Record<string, unknown>) => Promise<void>;
   readonly onClose: () => void;
 }) {
@@ -150,6 +152,8 @@ export function ModelSettingsDialog({
                 <label>
                   <span>Model ID</span>
                   <input
+                    data-overlay-autofocus={repairModel || undefined}
+                    aria-invalid={Boolean(repairModel && form.modelId === model.model)}
                     value={form.modelId}
                     placeholder={zh ? 'API 模型名（同渠道唯一）' : 'API model id (unique in channel)'}
                     onChange={(event) => setForm((current) => ({ ...current, modelId: event.target.value }))}

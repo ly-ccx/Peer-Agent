@@ -181,7 +181,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     true,
   );
   await button('新建群聊').click();
-  const dialog = page.locator('dialog.ws-dialog');
+  const dialog = page.locator('.ws-dialog[role=dialog]');
   await dialog.locator('input:not([type=checkbox])').fill('RC.51 联调群');
   const members = dialog.locator('input[type=checkbox]');
   await dialog.getByRole('checkbox', { name: new RegExp(names[0]) }).check();
@@ -189,11 +189,11 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await dialog.getByRole('checkbox', { name: new RegExp(names[1]) }).check();
   await dialog.getByRole('button', { name: '保存' }).click();
   await dialog.waitFor({ state: 'hidden' });
-  await page.locator('.ws-group-top button').click();
+  await button('编辑群聊').click();
   await members.first().waitFor();
   assert.equal(await members.count(), 6);
   for (const input of await members.all()) await input.check();
-  await dialog.locator('select').selectOption(bots[0]);
+  await dialog.locator('.ws-line').filter({ has: dialog.page().getByRole('checkbox', { name: names[0], exact: true }) }).getByRole('button').click();
   await dialog.getByRole('button', { name: '保存' }).click();
   await dialog.waitFor({ state: 'hidden' });
   const group = await until(
@@ -201,7 +201,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     'six members',
   );
   const groupId = group.meta.id;
-  await page.locator('.ws-group-top button').click();
+  await button('编辑群聊').click();
   for (const id of [peer.slice(4), ...bots.slice(3)])
     await dialog
       .getByRole('checkbox', { name: new RegExp(id === peer.slice(4) ? 'Peer' : names[bots.indexOf(id)]) })
@@ -302,7 +302,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     '已建立联调任务书。',
   );
   await page.locator('.ws-composer textarea').fill('@peer');
-  await page.getByRole('option', { name: '@peer-dev' }).click();
+  await page.getByRole('option', { name: /@peer-dev/ }).click();
   await page.locator('.ws-composer textarea').press('End');
   await page.locator('.ws-composer textarea').pressSequentially('review');
   await page.locator('.ws-composer textarea').press('Enter');
@@ -370,7 +370,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
       return matches;
     });
     assert.ok(styled, mode + ' approval actions use the Frost keycap and danger tokens');
-    await shot(name, ['.ws-member-strip', '.ws-handoff', '.ws-owner .ws-actions button', '.ws-matter>header']);
+    await shot(name, ['.ws-group-heading', '.ws-handoff', '.ws-owner .ws-actions button', '.ws-matter>header']);
   }
   await button('始终允许').click();
   const rule = await until(
@@ -382,7 +382,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await theme('dark');
   await button('查看授权').click();
   assert.equal(
-    await page.getByRole('textbox', { name: 'GLOBAL_RULES.md' }).evaluate((el) => getComputedStyle(el).resize),
+    await page.getByRole('textbox', { name: '全局规则' }).evaluate((el) => getComputedStyle(el).resize),
     'none',
   );
   await shot('08b-vault-rule-before-revoke-obsidian', ['#vault-rule-' + rule.id, '.ws-settings-rules .ws-line button']);
@@ -459,7 +459,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     true,
   );
   await button('分栏打开').click();
-  await button('全宽 ⤢').click();
+  await button('全宽视图').click();
   await theme('light');
   await page.locator('.matter-decision button').first().waitFor();
   assert.equal(await page.locator('.matter-decision button').count(), 5);
@@ -470,7 +470,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     '.ws-matter>header',
   ]);
   await page.locator('.matter-run-open').click();
-  await button('← 返回任务手册').waitFor();
+  await button('查看任务书').waitFor();
   await until(
     async () => (await page.locator('.matter-breadcrumbs').innerText()).includes('RC.51'),
     'run breadcrumb',
@@ -478,7 +478,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await page.locator('.bot-task-workspace').waitFor();
   await shot('07b-matter-child-run-paper', ['.matter-breadcrumbs', '.bot-task-workspace']);
   assert.ok(run.sessionId && Number.isInteger(run.followUpEpoch));
-  await button('← 返回任务手册').click();
+  await button('查看任务书').click();
   await page.locator('.matter-decision button').nth(4).click();
   await until(
     async () => (await dossier()).activityPage.items.some((e) => e.kind === 'decision_answered'),
@@ -494,8 +494,8 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
       ),
     'silent comment',
   );
-  await button('← 缩回右侧抽屉').click();
-  await button('返回群聊消息').click();
+  await button('分栏视图').click();
+  await button('查看群聊消息').click();
   await send('/new');
   await until(
     async () => (await groupWindow()).events.some((e) => e.type === 'context_boundary'),
@@ -545,7 +545,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   assert.deepEqual(await canvasSize((width) => width === initial.container), initial);
   t.diagnostic('Canvas widths ' + JSON.stringify({ initial, expanded }));
   await shot('08-pages-canvas-and-vault-obsidian', ['.ws-canvas']);
-  await button('源码').click();
+  await button('查看源码').click();
   assert.match(await page.locator('.ws-document pre').innerText(), /联调流程/);
   await button('修订历史').click();
   await page.getByRole('button', { name: /^v1 ·/ }).click();
@@ -572,9 +572,9 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await button('返回工作现场').click();
   await button('自动化与守望').click();
   assert.equal(await button('当前项目').getAttribute('aria-pressed'), 'true');
-  assert.equal(await page.getByRole('rowheader', { name: '联调日报' }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /联调日报/ }).filter({has: page.locator('b')}).count(), 0);
   await button('全部项目').click();
-  await page.getByRole('rowheader', { name: '联调日报' }).waitFor();
+  await page.getByRole('button', { name: /联调日报/ }).filter({has: page.locator('b')}).waitFor();
   await page.getByRole('switch').click();
   await until(
     async () => (await rpc('routine.list')).items.find((row) => row.id === routine.id)?.enabled === false,
@@ -582,6 +582,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   );
   await page.getByRole('switch', { checked: false }).click();
   await page.getByRole('switch', { checked: true }).waitFor();
+  await page.locator('.ws-routine-name').filter({hasText:'联调日报'}).click();
   await button('立即运行').click();
   await page.getByRole('heading', { name: '运行历史' }).waitFor();
   const history = await until(
@@ -590,10 +591,12 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   );
   await page.locator('.ws-paper section .ws-line button').first().click();
   await page.locator('.ws-run-receipt').waitFor();
-  assert.match(await page.locator('.ws-run-receipt').innerText(), new RegExp(history.id));
+  await button('复制运行信息').click();
+  await until(async () => (await app.evaluate(({clipboard}) => clipboard.readText())) === history.id, 'copied run ID');
   const skillName = 'release-handoff';
   await entryRow('group:' + groupId).click();
-  await page.locator('.ws-message[data-author="bot"] .ws-save').first().click();
+  await page.locator('.ws-message[data-author="bot"] [aria-label="消息操作"]').first().click();
+  await page.getByRole('menuitem', {name:'存为技能'}).click();
   await page.getByRole('textbox', { name: 'Skill name' }).fill(skillName);
   await button('保存').click();
   await page.getByRole('textbox', { name: 'Skill name' }).waitFor({ state: 'hidden' });
@@ -606,13 +609,15 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await button('停止').click();
   await ready();
   assert.ok((await groupWindow()).events.some((e) => e.type === 'turn_state' && e.payload.state === 'cancelled'));
-  await page.locator('.ws-group-top button').click();
-  const editDialog = page.locator('dialog.ws-dialog');
+  await button('编辑群聊').click();
+  const editDialog = page.locator('.ws-dialog[role=dialog]');
   await editDialog.locator('input:not([type=checkbox])').fill('交付记录');
   await editDialog.getByRole('button', { name: '保存' }).click();
   await editDialog.waitFor({ state: 'hidden' });
-  await page.locator('.ws-group-top button').click();
-  await button('归档群聊').click();
+  await button('编辑群聊').click();
+  await button('管理群聊').click();
+  await page.getByRole('menuitem', {name:'归档群聊'}).click();
+  await button('归档').click();
   await until(async () => !(await pins()).includes('group:' + groupId), 'archived group removed from pins');
   assert.deepEqual(errors, []);
 });

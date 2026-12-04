@@ -130,7 +130,7 @@ export function ModelRoutingPanel({ i18n }: { readonly i18n: I18nRuntime }) {
     <div className="settings-panel model-routing-panel">
       <header className="model-routing-header">
         <h2>{i18n.t('modelRouting.title')}</h2>
-        <p>{i18n.t('modelRouting.description')}</p>
+        <p>{i18n.locale.startsWith('zh') ? '按工作角色选择默认档位。首选模型不可用时，会依次尝试该档位的回退模型。' : 'Choose a default tier for each role. If the first model is unavailable, the next model in that tier is tried.'}</p>
       </header>
       {options.length === 1 ? <p className="model-routing-banner">{i18n.t('modelRouting.singleModel')}</p> : null}
       {options.length === 0 ? <p className="model-routing-banner">{i18n.t('modelRouting.noModel')}</p> : null}

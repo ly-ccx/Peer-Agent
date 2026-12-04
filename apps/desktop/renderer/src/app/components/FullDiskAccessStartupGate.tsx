@@ -310,7 +310,7 @@ export function FullDiskAccessStartupGate({
               </span>
             </button>
 
-            <button
+            {!settingsOpened && <button
               type="button"
               className="fda-complete-in-settings"
               disabled={openingSettings}
@@ -319,15 +319,9 @@ export function FullDiskAccessStartupGate({
               {openingSettings
                 ? (isZh ? '打开中…' : 'Opening…')
                 : (isZh ? '在系统设置中完成' : 'Complete in System Settings')}
-            </button>
+            </button>}
 
           </div>
-
-          <ol className="fda-startup-steps">
-            <li>{isZh ? '点「在系统设置中完成」，打开「完全磁盘访问」' : 'Click “Complete in System Settings” to open Full Disk Access'}</li>
-            <li>{isZh ? '把上方 LOGO 拖进列表并打开开关（列表不会自动出现）' : 'Drag the logo into the list and enable it (never auto-appears)'}</li>
-            <li>{isZh ? '回到 Peer Agent：会自动重检；也可点下方按钮' : 'Return here: we re-check automatically, or click below'}</li>
-          </ol>
 
           {settingsOpened ? (
             <p className="session-import-hint">
@@ -337,6 +331,7 @@ export function FullDiskAccessStartupGate({
             </p>
           ) : null}
 
+          <details><summary><PeerIcon name="chevronRight" size={14} />{isZh ? '诊断详情' : 'Diagnostics'}</summary>
           {snapshot?.guidance?.fullDiskAccess ? (
             <p className="session-import-hint">{snapshot.guidance.fullDiskAccess}</p>
           ) : null}
@@ -351,16 +346,16 @@ export function FullDiskAccessStartupGate({
                 <p>{check.detail}</p>
               </li>
             ))}
-          </ul>
+          </ul></details>
 
           {error ? <div className="session-import-error">{error}</div> : null}
 
           <div className="fda-startup-actions">
-            <button type="button" className="updater-btn" disabled={loading} onClick={() => void runCheck()}>
+            {settingsOpened && <button type="button" className="updater-btn" disabled={loading} onClick={() => void runCheck()}>
               {loading
                 ? (isZh ? '检测中…' : 'Checking…')
                 : (isZh ? '我已授权，重新检测' : 'I’ve granted access — re-check')}
-            </button>
+            </button>}
             <button type="button" className="updater-btn ghost" onClick={requestClose}>
               {isZh ? '稍后' : 'Later'}
             </button>
