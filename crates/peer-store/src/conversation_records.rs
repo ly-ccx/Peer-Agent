@@ -548,6 +548,7 @@ impl<'a> ConversationRecords<'a> {
             .map(serde_json::from_slice::<Value>)
             .transpose()
             .map_err(|_| StoreError::HistoryCorrupt)?;
+        let index = files::identity(&self.index)?;
         let body = files::identity(&self.body)?;
         let stream = files::identity(&self.stream)?;
         #[cfg(windows)]
@@ -556,7 +557,7 @@ impl<'a> ConversationRecords<'a> {
             revision,
             published_meta.as_ref().unwrap_or(&self.row.metadata),
             encoded_meta.map_or(self.row.digest, digest),
-            files::identity(&self.index)?,
+            index,
             body,
             stream,
             excluded,
