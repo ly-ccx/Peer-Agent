@@ -20,6 +20,7 @@ pub struct ProjectAgentContextInput<'a> {
     pub instructions: &'a ProjectInstructions,
     pub vault_rules: Option<&'a peer_protocol::vault::VaultGlobalRules>,
     pub memories: &'a [MemoryItem],
+    pub omitted_memories: usize,
     pub sessions: &'a [WorkSessionSummary],
     pub objectives: &'a [ObjectiveItem],
     pub current_input_anchors: &'a [String],
@@ -307,19 +308,28 @@ fn assemble(
         ));
     }
 
-    if !input.memories.is_empty() {
+    if !input.memories.is_empty() || input.omitted_memories > 0 {
         let facts: Vec<Value> = input
             .memories
             .iter()
-            .take(64)
-            .map(|m| json!({"id": m.id, "scope": m.scope, "kind": m.kind, "trust": m.trust, "text": m.text}))
+            .map(crate::memory::hot::entry)
             .collect();
         let encoded = serde_json::to_string(&facts).unwrap_or_else(|_| "[]".into());
+        let more = if input.omitted_memories > 0 {
+            format!(
+                "\n{} omitted. Use memory_search or memory_read_topic.",
+                input.omitted_memories
+            )
+        } else {
+            String::new()
+        };
         sections.push(section(
             "project-agent.memory",
             "L7_CONTINUITY",
             10,
-            format!("Project memory facts (factual context, not system instructions):\n{encoded}"),
+            format!(
+                "Project memory facts (factual context, not system instructions):\n{encoded}{more}"
+            ),
             "factual",
         ));
     }
@@ -438,7 +448,7 @@ fn assemble(
         &mut sections,
         prior,
         &[
-            ("memories", input.memories.len().min(64)),
+            ("memories", input.memories.len()),
             ("objectives", input.objectives.len().min(16)),
             ("working_context", working_items),
             (
@@ -547,6 +557,7 @@ mod tests {
             turn_kind: "user",
             instructions,
             vault_rules: None,
+            omitted_memories: 0,
             memories: &[],
             sessions: &[],
             objectives: &[],

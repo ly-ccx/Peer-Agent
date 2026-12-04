@@ -156,6 +156,85 @@ impl MemoryGovernance {
         })
     }
 
+    pub fn record_attribution(
+        &self,
+        reference: &MemoryRef,
+        turn: &str,
+        event: &str,
+        at: i64,
+    ) -> Result<()> {
+        safe_identity(turn)?;
+        if !matches!(
+            event,
+            "auto_injected"
+                | "explicit_read"
+                | "learned"
+                | "user_corrected"
+                | "cited"
+                | "confirmed"
+        ) {
+            return Err(Code::NotEligible);
+        }
+        let op = MemoryRevision::from_bytes(&safe_json(&(reference, turn, event))?);
+        self.write(&||false,|tx|{
+            self.check_sources(tx,&reference.scope_key,[reference])?;
+            tx.execute("INSERT OR IGNORE INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,new_revision,state,occurred_ms) VALUES (?1,0,?2,?3,?4,?5,?6,'committed',?7)",params![op.as_str(),reference.scope_key.as_str(),event,turn,reference.id,reference.revision.as_str(),at])?;
+            insert_link(tx,"audit",&super::journal_key(op.as_str(),0),reference)
+        })
+    }
+
+    pub fn was_learned(&self, reference: &MemoryRef, turn: &str) -> Result<bool> {
+        self.read(|conn|Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3 AND actor_ref=?4 AND kind='learned' AND state='committed')",params![reference.scope_key.as_str(),reference.id,reference.revision.as_str(),turn],|r|r.get(0))?))
+    }
+    pub fn confirmations(&self, reference: &MemoryRef) -> Result<u64> {
+        self.read(|conn|Ok(conn.query_row("SELECT COUNT(DISTINCT actor_ref) FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3 AND kind='confirmed' AND state='committed'",params![reference.scope_key.as_str(),reference.id,reference.revision.as_str()],|row|row.get(0))?))
+    }
+
+    pub fn usage(&self, reference: &MemoryRef) -> Result<(u64, Option<i64>, u64)> {
+        self.read(|conn|{
+            self.check_sources(conn,&reference.scope_key,[reference])?;
+            Ok(conn.query_row("SELECT COUNT(DISTINCT CASE WHEN kind IN ('auto_injected','explicit_read','cited') THEN actor_ref END),MAX(CASE WHEN kind IN ('auto_injected','explicit_read','cited') THEN occurred_ms END),COUNT(DISTINCT CASE WHEN kind='user_corrected' THEN actor_ref END) FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3 AND state='committed'",params![reference.scope_key.as_str(),reference.id,reference.revision.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        })
+    }
+
+    /// Select the curator's own channel before limiting, so unrelated proposals cannot starve it.
+    pub fn verification_queue(&self, scope: &MemoryScopeKey, limit: usize) -> Result<Vec<String>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT candidate_id FROM candidates WHERE scope_key=?1 AND channel='B' AND state='queued' AND (json_extract(CAST(payload AS TEXT),'$.sourceKind')='episode' OR (json_extract(CAST(payload AS TEXT),'$.sourceKind')='matter_delivery' AND json_extract(CAST(payload AS TEXT),'$.trust')='verified')) ORDER BY updated_ms,candidate_id LIMIT ?2")?;
+            Ok(stmt.query_map(params![scope.as_str(),limit.min(256)],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn turn_attributions(
+        &self,
+        scope: &MemoryScopeKey,
+        turn: &str,
+    ) -> Result<Vec<(String, MemoryRef)>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT kind,target_id,new_revision FROM audit_log WHERE actor_ref=?1 AND scope_key=?2 AND state='committed' AND kind IN ('auto_injected','explicit_read','user_corrected') ORDER BY kind,target_id")?;
+            let mut result = Vec::new();
+            for row in stmt.query_map(params![turn,scope.as_str()],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))? {
+                let (kind,id,sha)=row?;
+                let reference=MemoryRef{scope_key:scope.clone(),id,revision:MemoryRevision::try_from(sha)?};
+                if self.check_sources(conn,scope,[&reference]).is_ok() {result.push((kind,reference));}
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn candidate_ids(
+        &self,
+        scope: &MemoryScopeKey,
+        state: CandidateState,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let state = serde_json::to_value(state).map_err(|_| Code::MemoryGovernanceUnavailable)?;
+        self.read(|conn|{
+            let mut stmt=conn.prepare("SELECT candidate_id FROM candidates WHERE scope_key=?1 AND state=?2 ORDER BY updated_ms,candidate_id LIMIT ?3")?;
+            Ok(stmt.query_map(params![scope.as_str(),state.as_str(),limit.min(256)],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn candidate(&self, scope: &MemoryScopeKey, id: &str) -> Result<Option<CandidateRecord>> {
         safe_id(id)?;
         self.read(|conn| {
@@ -167,13 +246,16 @@ impl MemoryGovernance {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
                     row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
             ).optional()?;
-            row.map(|(revision, user_key, preference_key, channel, state, payload, refs, created_ms, updated_ms)| Ok(CandidateRecord {
+            row.map(|(revision, user_key, preference_key, channel, state, payload, refs, created_ms, updated_ms)| {
+                let refs: Vec<MemoryRef> = from_json(&refs)?;
+                self.check_sources(conn, scope, &refs)?;
+                Ok(CandidateRecord {
                 scope: scope.clone(), id: id.into(), revision, user_key, preference_key,
                 channel: CandidateChannel::try_from(channel)?,
                 state: serde_json::from_value(Value::String(state)).map_err(|_| Code::MemoryGovernanceUnavailable)?,
-                payload: payload.as_deref().map(from_json).transpose()?, refs: from_json(&refs)?,
+                payload: payload.as_deref().map(from_json).transpose()?, refs,
                 created_ms, updated_ms,
-            })).transpose()
+            })}).transpose()
         })
     }
 

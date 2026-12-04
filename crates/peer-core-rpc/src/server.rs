@@ -1258,7 +1258,9 @@ impl ServerContext {
                 | "project.memory.edit"
         ) {
             let status = memory_root_status(&self.config.data_home);
-            if status != MemoryRootStatus::Legacy {
+            if status != MemoryRootStatus::Legacy
+                && !(method == "project.memory.edit" && status == MemoryRootStatus::Published)
+            {
                 let mut error = RpcError::invalid_request("Memory writes are unavailable");
                 error.data = Some(serde_json::json!({ "code": status.code(), "readOnly": true }));
                 return Err(error);

@@ -184,6 +184,7 @@ impl MemoryGovernance {
                 let key = purge_token(purge_key, scope, &reference.id);
                 let is_revoked = if legacy_identities {
                     identity_revoked(&tx, scope, &reference.id)?
+                        || retired_legacy_revision(&tx, reference)?
                 } else {
                     revoked(&tx, reference)?
                 };
@@ -204,7 +205,7 @@ impl MemoryGovernance {
         expected_epoch: u64,
         purge_key: &[u8; 32],
         rows: Vec<T>,
-        id: impl Fn(&T) -> &str,
+        reference: impl Fn(&T) -> Option<MemoryRef>,
     ) -> Result<Vec<T>> {
         Self::with_existing_reader(data_root, |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -213,9 +214,13 @@ impl MemoryGovernance {
             }
             let mut keep = Vec::new();
             for row in rows {
-                let id = id(&row);
-                if !identity_revoked(&tx, scope, id)?
-                    && !purged(&tx, scope, &purge_token(purge_key, scope, id))?
+                let Some(r) = reference(&row) else {
+                    continue;
+                };
+                if &r.scope_key == scope
+                    && !identity_revoked(&tx, scope, &r.id)?
+                    && !retired_legacy_revision(&tx, &r)?
+                    && !purged(&tx, scope, &purge_token(purge_key, scope, &r.id))?
                 {
                     keep.push(row);
                 }
@@ -445,6 +450,22 @@ impl MemoryGovernance {
         self.read(|conn| revoked(conn, reference))
     }
 
+    /// A host revision retires these specific Legacy bytes while all prior
+    /// identity-wide revocation and purge fences remain authoritative.
+    pub fn retire_legacy_revision(
+        &self,
+        reference: &MemoryRef,
+        operation: &str,
+        at: i64,
+    ) -> Result<()> {
+        safe_id(operation)?;
+        safe_id(&reference.id)?;
+        self.write(&||false, |tx|{
+            let inserted=tx.execute("INSERT OR IGNORE INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,new_revision,state,occurred_ms) VALUES (?1,0,?2,'legacy_revision_retired','local_memory',?3,?4,'committed',?5)",params![operation,reference.scope_key.as_str(),reference.id,reference.revision.as_str(),at])?;
+            if inserted==1 {advance_epoch(tx,&reference.scope_key)?;}
+            insert_link(tx,"audit",&journal_key(operation,0),reference)
+        })
+    }
     pub fn revoke(
         &self,
         reference: &MemoryRef,
@@ -761,6 +782,9 @@ pub struct CompatibilityPublication {
     _connection: Connection,
 }
 
+fn retired_legacy_revision(conn: &Connection, r: &MemoryRef) -> DbResult<bool> {
+    Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM audit_log WHERE kind='legacy_revision_retired' AND scope_key=?1 AND target_id=?2 AND new_revision=?3 AND state='committed')")?.query_row(params![r.scope_key.as_str(),r.id,r.revision.as_str()],|row|row.get(0))?)
+}
 fn revoked(conn: &Connection, reference: &MemoryRef) -> DbResult<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM revoked_versions WHERE scope_key=?1 AND id=?2 AND revision=?3)",

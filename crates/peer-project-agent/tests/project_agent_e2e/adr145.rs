@@ -23,6 +23,8 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "list_pages",
         "list_sessions",
         "memory_search",
+        "memory_propose",
+        "memory_read_topic",
         "post_reply",
         "read_file",
         "read_matter",

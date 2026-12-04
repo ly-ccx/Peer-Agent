@@ -1,3 +1,4 @@
+import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
 import { readTraceModelSpans, readTraceSummary, readTraceTool, traceNumber } from './replyTraceFacts.ts';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
@@ -80,6 +81,10 @@ export interface BotChatMeta {
   readonly replyTo?: readonly string[];
   readonly sources?: readonly string[];
   readonly memoryUsed?: readonly string[];
+  readonly learned?: readonly MemoryRef[];
+  readonly autoInjected?: readonly MemoryRef[];
+  readonly explicitRead?: readonly MemoryRef[];
+  readonly userCorrected?: readonly MemoryRef[];
   readonly memoryLearned?: readonly string[];
   readonly evidenceRefs?: readonly string[];
   readonly surfacing?: string;
@@ -714,6 +719,11 @@ export function formatConversationSeparator(
   return when;
 }
 
+function readMemoryRefs(value: unknown): MemoryRef[] {
+  return Array.isArray(value) ? value.filter((ref): ref is MemoryRef =>
+    typeof ref?.id === 'string' && isMemoryScopeKey(ref.scopeKey) && isMemoryRevision(ref.revision)) : [];
+}
+
 function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const hasMeta = raw.meta !== null && typeof raw.meta === 'object' && !Array.isArray(raw.meta);
   const record = hasMeta ? raw.meta as Record<string, unknown> : {};
@@ -745,6 +755,10 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
         ? [{sessionId: state.sessionId, status}] : [];
     }) : [],
     memoryUsed: readStringList(record.memoryUsed),
+    learned: readMemoryRefs(record.learned),
+    autoInjected: readMemoryRefs(record.auto_injected),
+    explicitRead: readMemoryRefs(record.explicit_read),
+    userCorrected: readMemoryRefs(record.user_corrected),
     memoryLearned: readStringList(record.memoryLearned),
     evidenceRefs: readStringList(record.evidenceRefs),
     ...(surfacing ? { surfacing } : {}),

@@ -12,6 +12,7 @@ import { BotSelectionQuote } from './BotSelectionQuote';
 import { CardView } from './CardView';
 import { ReplyAnchors } from './ReplyAnchors';
 import type { ReplyAnchor } from '../state/replyReferenceState';
+import { LearnedMemoryChip } from './ReplyContext';
 import { ReplyPresence } from './ReplyPresence';
 import { MessageActionBar, replyDetailsSummary } from './MessageActionBar';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
@@ -83,6 +84,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
     <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
     {onQuote && isAgentReply && cleanMessageContent.trim() ? <BotSelectionQuote root={body} label={i18n.t('projectAgent.chat.quote')} onQuote={excerpt => onQuote(message.id, excerpt)} /> : null}
+    {message?.turnId && message.meta.learned?.map(reference => <LearnedMemoryChip key={reference.id} workspaceId={workspaceId} turnId={message.turnId!} reference={reference} i18n={i18n} />)}
     {running || !message ? <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails} />
       : <MessageActionBar i18n={i18n} content={cleanMessageContent} latest={latest}
         onQuote={onQuote && isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined}

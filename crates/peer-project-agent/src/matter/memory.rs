@@ -32,7 +32,15 @@ impl MatterService {
         let denied = || MatterError::Rejected("MEMORY_REFERENCE_UNAVAILABLE");
         let path = self.home.join("project-runtime/memory-governance.sqlite");
         match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(
+                        self.home.join("project-runtime/memory-purge.key"),
+                    )
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(denied()),
         }
@@ -68,9 +76,24 @@ pub(crate) fn managed_prompt_indexes(
     workspace_path: &Path,
     now_ms: i64,
 ) -> Vec<ManagedPromptIndex> {
+    budgeted_prompt_indexes(home, workspace, workspace_path, now_ms, None)
+}
+
+pub(crate) fn budgeted_prompt_indexes(
+    home: &Path,
+    workspace: &str,
+    workspace_path: &Path,
+    now_ms: i64,
+    window: Option<u64>,
+) -> Vec<ManagedPromptIndex> {
     use crate::memory::migration::{MemoryRootStatus, memory_root_status, open_memory_governance};
     use peer_store::memory_markdown::MemoryMarkdown;
     if memory_root_status(home) != MemoryRootStatus::Published {
+        return Vec::new();
+    }
+    if !std::fs::symlink_metadata(home.join("project-runtime/memory-governance.sqlite"))
+        .is_ok_and(|m| m.is_file())
+    {
         return Vec::new();
     }
     let Ok(governance) = open_memory_governance(home) else {
@@ -88,38 +111,84 @@ pub(crate) fn managed_prompt_indexes(
         .into_iter()
         .filter_map(|(scope, path)| {
             let source = MemoryMarkdown::open(home, scope, path, &governance).ok()?;
-            let index = source.admit("MEMORY.md", None, now_ms).ok()?;
+            let guide = match source.admit("MEMORY.md", None, now_ms) {
+                Ok(doc) => Some(doc.reference),
+                Err(e) if e.code == peer_protocol::memory::MemoryErrorCode::NotFound => None,
+                Err(_) => return None,
+            };
             let mut refs = Vec::new();
-            let text = index
-                .body()
-                .lines()
-                .take(80)
-                .filter(|line| {
-                    let Some((_, link)) = line.split_once("](topics/") else {
-                        return true;
-                    };
-                    let Some((filename, _)) = link.split_once(')') else {
-                        return false;
-                    };
-                    if refs.len() >= 20 {
-                        return false;
+            let mut topics: Vec<_> = source
+                .topic_filenames()
+                .ok()?
+                .into_iter()
+                .filter_map(|name| {
+                    let doc = source.admit(&name, None, now_ms).ok()?;
+                    let m = doc.metadata;
+                    let global = doc.reference.scope_key.workspace_id().is_none();
+                    if global
+                        && m.kind.as_str() != "user_profile"
+                        && !(m.pinned
+                            && matches!(m.kind.as_str(), "preference" | "user_preference"))
+                    {
+                        return None;
                     }
-                    match source.admit(filename, None, now_ms) {
-                        Ok(document) => {
-                            refs.push(document.reference);
-                            true
-                        }
-                        Err(_) => false,
-                    }
+                    Some((m, doc.reference))
                 })
-                .collect::<Vec<_>>()
-                .join("\n")
-                .chars()
-                .take(4000)
                 .collect();
-            refs.push(index.reference.clone());
+            topics.sort_by_cached_key(|(m, r)| {
+                (
+                    m.kind.as_str() != "responsibility",
+                    !m.pinned,
+                    std::cmp::Reverse(m.details.importance.unwrap_or(3)),
+                    std::cmp::Reverse(crate::parse_iso_ms(&m.updated_at)),
+                    r.id.clone(),
+                )
+            });
+            // A workspace created after migration can already own topics before its first guide.
+            let index = guide.or_else(|| topics.first().map(|(_, r)| r.clone()))?;
+            let total = topics.len();
+            let mut text = String::new();
+            let mut remaining =
+                crate::memory::hot::pool_bytes(window, index.scope_key.workspace_id().is_none())
+                    .saturating_sub(128 + serde_json::to_string(&index).ok()?.len());
+            for (m, r) in topics {
+                let line = format!("{} {}\n", r.id, m.title);
+                let bytes = json!(&line)
+                    .to_string()
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e")
+                    .len();
+                if bytes > remaining {
+                    continue;
+                }
+                remaining -= bytes;
+                text.push_str(&line);
+                refs.push(r);
+            }
+            if total > refs.len() {
+                text.push_str(&format!(
+                    "{} omitted. Use memory_search or memory_read_topic.",
+                    total - refs.len()
+                ));
+            }
+            if refs.is_empty() && total == 0 {
+                return None;
+            }
+            if json!([&index, &text])
+                .to_string()
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
+                .len()
+                + 60
+                > crate::memory::hot::pool_bytes(window, index.scope_key.workspace_id().is_none())
+            {
+                return None;
+            }
+            if !refs.contains(&index) {
+                refs.push(index.clone());
+            }
             Some(ManagedPromptIndex {
-                index: (index.reference, text),
+                index: (index, text),
                 refs,
             })
         })
@@ -195,7 +264,7 @@ impl MatterService {
             return Ok(true);
         }
         let policy = crate::memory::policy::effective_memory_policy(&self.home, scope);
-        if !policy.use_memory {
+        if !policy.allows_collection() {
             return Ok(true);
         }
         let key = crate::bot_memory_scope(&self.home, scope).map_err(|_| invalid())?;
@@ -219,7 +288,7 @@ impl MatterService {
             scope:key, id, revision:1, user_key:"local-user".into(), preference_key:None,
             channel:CandidateChannel::Verification, state:CandidateState::Queued,
             payload:Some(json!({
-                "sourceKind":"matter_delivery","matterId":intent.matter_id,"activityId":intent.activity_id,
+                "sourceKind":"matter_delivery","policyEpoch":policy.policy_epoch,"matterId":intent.matter_id,"activityId":intent.activity_id,
                 "trust":payload["trust"],"summary":payload["summary"], "evidenceRefs":payload["evidenceRefs"],
                 "sessionId":payload["sessionId"], "followUpEpoch":payload["followUpEpoch"],
                 "briefRevision":payload["briefRevision"], "targetVersion":payload["targetVersion"],

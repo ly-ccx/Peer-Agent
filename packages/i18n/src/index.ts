@@ -456,6 +456,8 @@ export type TranslationKey =
   | 'projectAgent.process.result'
   | 'projectAgent.process.empty'
   | 'projectAgent.chat.openProcess'
+  | 'projectAgent.chat.memoryAutoInjected'
+  | 'projectAgent.chat.memoryUserCorrected'
   | 'projectAgent.chat.memoryUsed'
   | 'projectAgent.chat.memoryLearned'
   | 'projectAgent.chat.digest'
@@ -886,6 +888,16 @@ export type TranslationKey =
   | 'projectAgent.drawer.memory.filter.all'
   | 'projectAgent.drawer.memory.kind.fact'
   | 'projectAgent.drawer.memory.kind.preference'
+  | 'projectAgent.drawer.memory.review.pending'
+  | 'projectAgent.drawer.memory.review.project'
+  | 'projectAgent.drawer.memory.review.global'
+  | 'projectAgent.drawer.memory.review.ignore'
+  | 'projectAgent.drawer.memory.review.learned'
+  | 'projectAgent.drawer.memory.review.undo'
+  | 'projectAgent.drawer.memory.kind.project_preference'
+  | 'projectAgent.drawer.memory.kind.user_profile'
+  | 'projectAgent.drawer.memory.kind.user_preference'
+  | 'projectAgent.drawer.memory.kind.cross_project_rule'
   | 'projectAgent.drawer.memory.kind.decision'
   | 'projectAgent.drawer.memory.kind.procedure'
   | 'projectAgent.drawer.memory.kind.responsibility'
@@ -2450,6 +2462,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.process.result': '返回记录（最多显示 12,000 字符）',
     'projectAgent.process.empty': '本轮没有可用的过程记录',
     'projectAgent.chat.openProcess': '查看过程',
+    'projectAgent.chat.memoryAutoInjected': '自动载入 {count} 条记忆',
+    'projectAgent.chat.memoryUserCorrected': '已纠正 {count} 条记忆',
     'projectAgent.chat.memoryUsed': '参考了 {count} 条记忆',
     'projectAgent.chat.memoryLearned': '新记住 {count} 条',
     'projectAgent.chat.digest': '今日小结',
@@ -2880,6 +2894,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.memory.filter.all': '全部',
     'projectAgent.drawer.memory.kind.fact': '事实',
     'projectAgent.drawer.memory.kind.preference': '偏好',
+    'projectAgent.drawer.memory.review.pending': '待你确认',
+    'projectAgent.drawer.memory.review.project': '仅本项目',
+    'projectAgent.drawer.memory.review.global': '全局生效',
+    'projectAgent.drawer.memory.review.ignore': '30 天忽略',
+    'projectAgent.drawer.memory.review.learned': '刚记住',
+    'projectAgent.drawer.memory.review.undo': '撤销',
+    'projectAgent.drawer.memory.kind.project_preference': '项目偏好',
+    'projectAgent.drawer.memory.kind.user_profile': '用户背景',
+    'projectAgent.drawer.memory.kind.user_preference': '用户偏好',
+    'projectAgent.drawer.memory.kind.cross_project_rule': '跨项目约定',
     'projectAgent.drawer.memory.kind.decision': '决定',
     'projectAgent.drawer.memory.kind.procedure': '流程',
     'projectAgent.drawer.memory.kind.responsibility': '职责',
@@ -4182,6 +4206,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.process.result': 'Returned record (up to 12,000 characters)',
     'projectAgent.process.empty': 'No process record is available for this turn',
     'projectAgent.chat.openProcess': 'View process',
+    'projectAgent.chat.memoryAutoInjected': 'Automatically loaded {count} memories',
+    'projectAgent.chat.memoryUserCorrected': 'Corrected {count} memories',
     'projectAgent.chat.memoryUsed': 'Used {count} memories',
     'projectAgent.chat.memoryLearned': 'Remembered {count} new',
     'projectAgent.chat.digest': 'Daily digest',
@@ -4612,6 +4638,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.memory.filter.all': 'All',
     'projectAgent.drawer.memory.kind.fact': 'Fact',
     'projectAgent.drawer.memory.kind.preference': 'Preference',
+    'projectAgent.drawer.memory.review.pending': 'Awaiting your confirmation',
+    'projectAgent.drawer.memory.review.project': 'This project only',
+    'projectAgent.drawer.memory.review.global': 'All projects',
+    'projectAgent.drawer.memory.review.ignore': 'Ignore for 30 days',
+    'projectAgent.drawer.memory.review.learned': 'Just learned',
+    'projectAgent.drawer.memory.review.undo': 'Undo',
+    'projectAgent.drawer.memory.kind.project_preference': 'Project preference',
+    'projectAgent.drawer.memory.kind.user_profile': 'User profile',
+    'projectAgent.drawer.memory.kind.user_preference': 'User preference',
+    'projectAgent.drawer.memory.kind.cross_project_rule': 'Cross-project rule',
     'projectAgent.drawer.memory.kind.decision': 'Decision',
     'projectAgent.drawer.memory.kind.procedure': 'Procedure',
     'projectAgent.drawer.memory.kind.responsibility': 'Responsibility',

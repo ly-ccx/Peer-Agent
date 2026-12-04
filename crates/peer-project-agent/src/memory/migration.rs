@@ -200,6 +200,14 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
         key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         write_new(&path, &key)?;
+    } else if MemoryGovernance::existing_revocation_epoch(
+        root,
+        &peer_protocol::memory::MemoryScopeKey::global(),
+    )
+    .map_err(governance_error)?
+    .is_none()
+    {
+        return Err(failure("memory_governance_unavailable"));
     }
     MemoryGovernance::open(root, read_purge_key(root)?).map_err(governance_error)
 }

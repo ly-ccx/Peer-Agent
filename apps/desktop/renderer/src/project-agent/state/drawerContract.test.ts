@@ -28,10 +28,13 @@ test('关闭抽屉时把焦点还给触发按钮', () => {
 
 test('记忆页动作和回复芯片都经记忆 IPC', () => {
   const page = source('project-agent/drawer/MemoryTab.tsx');
-  const calls = [...page.matchAll(/clientApi\.(\w+)/g)].map((match) => match[1]);
+  const candidates = source('project-agent/drawer/MemoryCandidates.tsx');
+  const calls = [...(page + candidates).matchAll(/clientApi\.(\w+)/g)].map((match) => match[1]);
   assert.deepEqual([...new Set(calls)].sort(), [
     'onProjectAgentChanged',
     'openPath',
+    'projectMemoryCandidatesList',
+    'projectMemoryCandidatesResolve',
     'projectMemoryEdit',
     'projectMemoryExport',
     'projectMemoryForget',
@@ -44,6 +47,9 @@ test('记忆页动作和回复芯片都经记忆 IPC', () => {
   assert.equal(page.includes('child_process'), false);
   const bubble = source('project-agent/conversation/ReplyContext.tsx');
   assert.match(bubble, /projectMemoryList/);
+  assert.match(bubble, /projectMemoryLearnedReceipt/);
+  assert.match(bubble, /projectMemoryProposeUndo/);
+  assert.match(bubble, /projectMemoryProposeRescope/);
   assert.match(bubble, /aria-expanded/);
   assert.equal(bubble.includes('<span>{i18n.t(\'projectAgent.chat.memoryUsed\''), false);
 });

@@ -41,6 +41,10 @@ pub struct ProjectInput {
     pub workspace_id: String,
     #[serde(default, skip_serializing_if = "ConversationThreadTarget::is_main")]
     pub thread_target: ConversationThreadTarget,
+    #[serde(default)]
+    pub memory_proposal_epoch: Option<u64>,
+    #[serde(default)]
+    pub memory_source_origin: peer_protocol::memory::MemorySourceOrigin,
     pub surface: String,
     pub text: String,
     #[serde(default)]
@@ -93,6 +97,7 @@ impl ProjectInput {
             "kind": "user_input",
             "inputId": self.input_id,
             "surface": self.surface,
+            "memorySourceOrigin": self.memory_source_origin,
             "content": self.conversation_text(),
             "createdAt": self.created_at,
         });
@@ -425,6 +430,14 @@ impl InputQueue {
             let row = ProjectInput {
                 input_id: input_id.to_owned(),
                 workspace_id: ws.to_owned(),
+                memory_proposal_epoch: source_gate.as_ref().and_then(|(_, p)| {
+                    crate::memory::proposal::available(p).then_some(p.policy_epoch)
+                }),
+                memory_source_origin: if target.is_main() {
+                    peer_protocol::memory::MemorySourceOrigin::DirectUserChat
+                } else {
+                    peer_protocol::memory::MemorySourceOrigin::MatterDelivery
+                },
                 thread_target: target,
                 surface: request.surface.to_owned(),
                 text: request.text.to_owned(),

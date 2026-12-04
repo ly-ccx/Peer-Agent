@@ -16,7 +16,7 @@ function harness(ports) {
   assert.deepEqual([...handlers.keys()], [
     'project-memory:list', 'project-memory:policy', 'project-memory:pin',
     'project-memory:forget', 'project-memory:restore', 'project-memory:edit',
-    'project-memory:export', 'project-memory:set-switches',
+    'project-memory:export', 'project-memory:candidates-list', 'project-memory:candidates-resolve', 'project-memory:propose-undo', 'project-memory:propose-rescope', 'project-memory:learned-receipt', 'project-memory:set-switches',
   ]);
   return (action, args) => handlers.get(`project-memory:${action}`)({}, args);
 }

@@ -450,6 +450,7 @@ impl<'a> Inventory<'a> {
                 mapping.target_filename = Some(filename);
             }
             let guide = MemoryFrontmatter {
+                details: Default::default(),
                 id: format!(
                     "guide-{}",
                     &MemoryRevision::from_bytes(operation.as_bytes()).as_str()[..24]
@@ -841,7 +842,12 @@ pub(super) fn item_scope_matches(item: &MemoryItem, scope: &MemoryScopeKey) -> b
     if let Some(workspace) = scope.workspace_id() {
         item.scope == "project" && item.workspace_id.as_deref() == Some(workspace)
     } else {
-        item.scope == "user" && item.workspace_id.is_none() && item.kind == "preference"
+        item.scope == "user"
+            && item.workspace_id.is_none()
+            && matches!(
+                item.kind.as_str(),
+                "preference" | "user_profile" | "user_preference" | "cross_project_rule"
+            )
     }
 }
 
@@ -861,6 +867,10 @@ fn classify_item(item: &MemoryItem, scope: &MemoryScopeKey) -> SafeStatus {
         "conflicted" => SafeStatus::Conflicted,
         "active"
             if item.needs_reverify == Some(true)
+                || (item.scope == "user"
+                    && item.kind == "preference"
+                    && item.extra.get("globalConfirmed")
+                        != Some(&serde_json::Value::Bool(true)))
                 || item.trust != "stated"
                 || item.source_refs.is_empty() =>
         {
@@ -927,6 +937,33 @@ fn topic(item: &MemoryItem, status: SafeStatus) -> Option<(String, MemoryFrontma
     anchors.sort();
     anchors.dedup();
     let metadata = MemoryFrontmatter {
+        details: peer_store::memory_markdown::MemoryDetails {
+            importance: item
+                .extra
+                .get("importance")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (1..=5).contains(n)),
+            applicability: item
+                .extra
+                .get("applicability")
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            created_at: normalized_timestamp(&item.created_at),
+            last_used_at: item.last_used_at.as_deref().and_then(normalized_timestamp),
+            use_count: item.extra.get("useCount").and_then(Value::as_u64),
+            correction_count: item.extra.get("correctionCount").and_then(Value::as_u64),
+            supersedes: item
+                .extra
+                .get("supersedes")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            sources: item
+                .extra
+                .get("sources")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            ..Default::default()
+        },
         id: item.id.clone(),
         title: title.into(),
         kind,

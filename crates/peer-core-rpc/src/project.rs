@@ -42,6 +42,39 @@ fn trimmed_workspace_id(obj: &Map<String, Value>) -> Result<&str, Value> {
 // project.memory.*
 // ---------------------------------------------------------------------------
 
+pub fn handle_memory_governance_action(
+    ctx: &ServerContext,
+    params: Value,
+    action: &str,
+) -> Result<Value, RpcError> {
+    use peer_project_agent::memory::review;
+    let Some(ws) = params["workspaceId"]
+        .as_str()
+        .filter(|ws| is_valid_workspace_id(ws))
+    else {
+        return Ok(ok_fail("INVALID_WORKSPACE"));
+    };
+    let root = &ctx.config.data_home;
+    let Ok((_gate, policy)) = PolicyGate::open(root, ws) else {
+        return Ok(ok_fail("memory_disabled"));
+    };
+    if action == "list" {
+        return Ok(review::list(root, &policy).unwrap_or_else(memory_fail));
+    }
+    let Some(project) = ctx.project_host.host().registry().get(ws).ok().flatten() else {
+        return Ok(ok_fail("INVALID_WORKSPACE"));
+    };
+    let path = std::path::Path::new(&project.real_path);
+    let result = match action {
+        "resolve" => review::resolve(root, path, &policy, &params),
+        "undo" => review::undo(root, path, &policy, &params),
+        "receipt" => review::learned_receipt(root, path, &policy, &params),
+        "promote" => review::promote(root, path, &policy, &params),
+        _ => return Ok(ok_fail("invalid_input")),
+    };
+    Ok(result.unwrap_or_else(memory_fail))
+}
+
 pub fn handle_memory_list(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let params = if params_val.is_null() {
         Value::Object(Map::new())
@@ -78,11 +111,28 @@ pub fn handle_memory_list(ctx: &ServerContext, params_val: Value) -> Result<Valu
         });
 
     let store = MemoryStore::new(&ctx.config.data_home);
-    let gate = PolicyGate::open(&ctx.config.data_home, ws).ok();
-    let policy = gate
-        .as_ref()
-        .map(|(_, policy)| policy.clone())
-        .unwrap_or_else(|| ctx.project_host.host().memory_policy(ws));
+    let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
+        return Ok(ok_fail("memory_policy_unavailable"));
+    };
+    if policy.use_memory
+        && policy.root_status.status
+            == peer_project_agent::memory::migration::MemoryRootStatus::Published.code()
+    {
+        let Some(project) = ctx.project_host.host().registry().get(ws).ok().flatten() else {
+            return Ok(ok_fail("INVALID_WORKSPACE"));
+        };
+        return Ok(
+            match peer_project_agent::memory::managed::records(
+                &ctx.config.data_home,
+                std::path::Path::new(&project.real_path),
+                &policy,
+                &params,
+            ) {
+                Ok(rows) => json!({"ok":true,"items":rows,"policy":policy,"managedTopics":true}),
+                Err(error) => memory_fail(error),
+            },
+        );
+    }
     let items: Vec<_> = if policy.allows_legacy_read() {
         store
             .list(&MemoryFilter {
@@ -103,6 +153,14 @@ pub fn handle_memory_list(ctx: &ServerContext, params_val: Value) -> Result<Valu
         Vec::new()
     };
 
+    let items = match peer_project_agent::memory::managed::legacy_reply_rows(
+        &ctx.config.data_home,
+        items,
+        &params,
+    ) {
+        Ok(rows) => rows,
+        Err(error) => return Ok(memory_fail(error)),
+    };
     Ok(json!({
         "ok": true,
         "items": items,
@@ -232,6 +290,21 @@ pub fn handle_memory_edit(ctx: &ServerContext, params_val: Value) -> Result<Valu
     let Ok((_gate, policy)) = PolicyGate::open(&ctx.config.data_home, ws) else {
         return Ok(ctx.project_host.host().memory_policy(ws).rejection());
     };
+    if policy.use_memory
+        && policy.root_status.status
+            == peer_project_agent::memory::migration::MemoryRootStatus::Published.code()
+    {
+        let Some(project) = ctx.project_host.host().registry().get(ws).ok().flatten() else {
+            return Ok(ok_fail("INVALID_WORKSPACE"));
+        };
+        return Ok(peer_project_agent::memory::managed::edit(
+            &ctx.config.data_home,
+            std::path::Path::new(&project.real_path),
+            &policy,
+            &params_val,
+        )
+        .unwrap_or_else(memory_fail));
+    }
     if !policy.allows_legacy_read() {
         return Ok(policy.rejection());
     }
@@ -241,6 +314,16 @@ pub fn handle_memory_edit(ctx: &ServerContext, params_val: Value) -> Result<Valu
     let Some(text) = obj.get("text").and_then(Value::as_str) else {
         return Ok(ok_fail("INVALID_INPUT"));
     };
+    if let Some(expected) = obj.get("expectedRevision").and_then(Value::as_str)
+        && !MemoryStore::new(&ctx.config.data_home)
+            .get(Some(ws), id)
+            .is_some_and(|i| {
+                peer_protocol::memory::MemoryRevision::from_bytes(i.text.as_bytes()).as_str()
+                    == expected
+            })
+    {
+        return Ok(ok_fail("REVISION_CONFLICT"));
+    }
     match MemoryStore::new(&ctx.config.data_home).revise_stated(ws, id, text) {
         Ok((item, revoked_id)) => Ok(json!({
             "ok": true,

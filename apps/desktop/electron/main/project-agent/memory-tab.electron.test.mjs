@@ -14,11 +14,18 @@ const bridge = `
   const listeners = new Set();
   const pending = [];
   let reads = 0;
+  let candidates = [{ id: "pref-1", revision: 3, text: "Use short examples" }];
   window.peerAgent = {
     projectMemoryList({ workspaceId }) {
       if (workspaceId !== 'fixture-bot') throw Error('unexpected memory scope');
       reads++;
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    },
+    async projectMemoryCandidatesList() { return { ok: true, candidates }; },
+    async projectMemoryCandidatesResolve(args) {
+      if (args.workspaceId !== 'fixture-bot' || args.id !== 'pref-1' || args.revision !== 3 || args.choice !== 'ignore') throw Error('unexpected candidate resolution');
+      candidates = [];
+      return { ok: true };
     },
     onProjectAgentChanged(listener) {
       listeners.add(listener);
@@ -111,10 +118,13 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
     await expectReadCount(2);
     await complete('ok');
     await saved.waitFor();
-    await emit();
+    const pending = page.getByText('Use short examples', { exact: true });
+    await pending.waitFor();
+    await page.getByRole('button', { name: 'Ignore for 30 days' }).click();
     await expectReadCount(3);
     assert.equal(await saved.isVisible(), true, 'the previous list remains visible while revalidating');
     await complete('ok');
+    await pending.waitFor({state: 'detached'});
 
     await page.getByRole('button', { name: 'Status', exact: true }).click();
     await page.getByRole('option', { name: 'Revoked', exact: true }).click();

@@ -51,6 +51,11 @@ export function createProjectMemoryService({
   return {
     policy: (payload) => request('projectMemoryPolicy', payload),
     list,
+    candidatesList: (payload) => request('projectMemoryCandidatesList', payload),
+    candidatesResolve: (payload) => request('projectMemoryCandidatesResolve', payload, true),
+    proposeUndo: (payload) => request('projectMemoryProposeUndo', payload, true),
+    proposeRescope: (payload) => request('projectMemoryProposeRescope', payload, true),
+    learnedReceipt: (payload) => request('projectMemoryLearnedReceipt', payload),
     pin: (payload) => request('projectMemoryPin', payload, true),
     forget: (payload) => request('projectMemoryForget', payload, true),
     restore: (payload) => request('projectMemoryRestore', payload, true),

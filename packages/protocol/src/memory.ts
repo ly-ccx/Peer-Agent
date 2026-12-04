@@ -4,7 +4,7 @@
 
 import type { MessageDisposition } from './delegation.ts';
 
-export type MemoryKind = 'fact' | 'preference' | 'decision' | 'procedure' | 'responsibility';
+export type MemoryKind = 'fact' | 'preference' | 'decision' | 'procedure' | 'responsibility' | 'project_preference' | 'user_preference' | 'user_profile' | 'cross_project_rule';
 
 export type MemoryTrust = 'verified' | 'stated' | 'inferred';
 
@@ -118,7 +118,16 @@ export interface MemorySnapshot {
 }
 
 /** 记忆页跨进程载荷。渲染层不读存储。 */
+export type MemorySourceOrigin = 'direct_user_chat' | 'group_chat' | 'daemon_routine' | 'matter_delivery' | 'external_tool_output' | 'unknown';
+
 export interface ProjectMemoryRecord extends MemoryValidityFields {
+  readonly revision?: MemoryRevision;
+  readonly importance?: 1 | 2 | 3 | 4 | 5;
+  readonly applicability?: { readonly condition?: string; readonly paths?: readonly string[] };
+  readonly supersedes?: readonly string[];
+  readonly sources?: readonly { readonly kind: string; readonly ref: string; readonly quote: string }[];
+  readonly useCount?: number;
+  readonly correctionCount?: number;
   readonly id: string;
   readonly scope: 'project' | 'user';
   readonly workspaceId?: string;
@@ -165,9 +174,11 @@ export interface ProjectMemoryListRequest {
   readonly trust?: MemoryTrust;
   readonly status?: LegacyMemoryStatus;
   readonly ids?: readonly string[];
+  readonly references?: readonly MemoryRef[];
 }
 
 export interface ProjectMemoryListResult {
+  readonly managedTopics?: boolean;
   readonly ok: boolean;
   readonly code?: string;
   readonly items?: readonly ProjectMemoryRecord[];
@@ -193,6 +204,7 @@ export interface ProjectMemoryRestoreRequest {
 }
 
 export interface ProjectMemoryEditRequest {
+  readonly expectedRevision?: string;
   readonly workspaceId: string;
   readonly id: string;
   readonly text: string;
@@ -276,4 +288,16 @@ export function assessMemoryCandidate(
     return { ok: true };
   }
   return { ok: false, reason: 'inactive' };
+}
+
+export interface MemoryReviewCandidate {
+  readonly id: string;
+  readonly revision: number;
+  readonly text: string;
+}
+export type MemoryCandidateChoice = 'project' | 'global' | 'ignore';
+export interface MemoryLearnedRequest {
+  readonly workspaceId: string;
+  readonly turnId: string;
+  readonly reference: MemoryRef;
 }

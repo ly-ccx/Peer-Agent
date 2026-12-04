@@ -1954,6 +1954,9 @@ impl ModelRequestShape {
 }
 
 struct MemorySendContext {
+    workspace_path: std::path::PathBuf,
+    turn_id: String,
+    explicit_refs: Vec<peer_protocol::memory::MemoryRef>,
     epoch: u64,
     initially_allowed: bool,
     lease_epoch: Option<String>,
@@ -1972,14 +1975,22 @@ struct MemorySendContext {
 }
 
 impl MemorySendContext {
+    fn sources_current(&self, home: &Path, workspace: &str) -> bool {
+        crate::memory::proposal::refs_current(
+            home,
+            workspace,
+            &self.workspace_path,
+            &self.memory_refs,
+        ) && crate::matter::MatterService::new(home)
+            .admits_memory(&self.memory_refs)
+            .is_ok()
+    }
     fn is_current(&self, home: &Path, workspace: &str) -> bool {
         self.initially_allowed && !self.memory_anchors_revoked && {
             let policy = crate::memory::policy::effective_memory_policy(home, workspace);
             policy.use_memory
                 && policy.policy_epoch == self.epoch
-                && crate::matter::MatterService::new(home)
-                    .admits_memory(&self.memory_refs)
-                    .is_ok()
+                && self.sources_current(home, workspace)
         }
     }
 
@@ -2004,6 +2015,28 @@ impl MemorySendContext {
         success: bool,
         output: &Value,
     ) {
+        if success
+            && matches!(
+                capability,
+                "local.memory.search" | "local.memory.read_topic"
+            )
+        {
+            let refs: Vec<peer_protocol::memory::MemoryRef> =
+                serde_json::from_value(output["refs"].clone()).unwrap_or_else(|_| {
+                    serde_json::from_value(output["reference"].clone())
+                        .ok()
+                        .into_iter()
+                        .collect()
+                });
+            for r in refs {
+                if !self.memory_refs.contains(&r) {
+                    self.memory_refs.push(r.clone());
+                }
+                if !self.explicit_refs.contains(&r) {
+                    self.explicit_refs.push(r);
+                }
+            }
+        }
         if capability != "local.delegation.spawn_session" || !success {
             return;
         }
@@ -2193,9 +2226,7 @@ impl ProjectAgentRunner {
                                 .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
                         if !current.use_memory
                             || current.policy_epoch != memory.epoch
-                            || crate::matter::MatterService::new(&self.data_home)
-                                .admits_memory(&memory.memory_refs)
-                                .is_err()
+                            || !memory.sources_current(&self.data_home, workspace_id)
                         {
                             return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
                         }
@@ -2320,6 +2351,21 @@ impl ProjectAgentRunner {
                         .memory_free_attempt
                         .store(!use_memory, Ordering::Relaxed);
                     if use_memory {
+                        if !memory.memory_refs.is_empty()
+                            && let Ok(db) =
+                                crate::memory::migration::open_memory_governance(&self.data_home)
+                        {
+                            let now = crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+                            for reference in &memory.memory_refs {
+                                let event = if memory.explicit_refs.contains(reference) {
+                                    "explicit_read"
+                                } else {
+                                    "auto_injected"
+                                };
+                                let _ =
+                                    db.record_attribution(reference, &memory.turn_id, event, now);
+                            }
+                        }
                         self.context_tracker
                             .commit(context.0, context.1, context.2.clone());
                     }
@@ -2420,9 +2466,7 @@ impl ProjectAgentRunner {
                             .map_err(|_| ModelError::new(MEMORY_ADMISSION_CHANGED))?;
                             if !policy.use_memory
                                 || policy.policy_epoch != memory.epoch
-                                || crate::matter::MatterService::new(&self.data_home)
-                                    .admits_memory(&memory.memory_refs)
-                                    .is_err()
+                                || !memory.sources_current(&self.data_home, workspace_id)
                             {
                                 return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
                             }
@@ -3056,19 +3100,22 @@ impl ProjectAgentRunner {
         let initial_memory =
             crate::memory::policy::effective_memory_policy(&self.data_home, opts.workspace_id);
         let memory_epoch = initial_memory.policy_epoch;
+        let window = model.context_window();
         let managed_indexes = if initial_memory.use_memory {
             let home = self.data_home.clone();
             let workspace = opts.workspace_id.to_owned();
             let path = opts.workspace_path.to_owned();
             read_context("managed_memory", move || {
-                crate::matter::memory::managed_prompt_indexes(&home, &workspace, &path, now_ms)
+                crate::matter::memory::budgeted_prompt_indexes(
+                    &home, &workspace, &path, now_ms, window,
+                )
             })
             .await
             .unwrap_or_default()
         } else {
             Vec::new()
         };
-        let memory_enabled = initial_memory.allows_legacy_read() || !managed_indexes.is_empty();
+        let memory_enabled = crate::memory::proposal::available(&initial_memory);
         let mut unreported_anchor_sessions = Vec::new();
         for s in &sessions {
             if s.status != "result_ready" {
@@ -3227,7 +3274,8 @@ impl ProjectAgentRunner {
                 }
             }),
         );
-        let memories = memories.unwrap_or_default();
+        let (memories, omitted_memories) =
+            crate::memory::hot::select(memories.unwrap_or_default(), window);
         let objectives = match objectives {
             Some(Ok(items)) => items,
             Some(Err(error)) => {
@@ -3478,6 +3526,7 @@ impl ProjectAgentRunner {
                     turn_kind: opts.kind,
                     instructions: &instructions,
                     vault_rules: vault_rules.as_ref(),
+                    omitted_memories: if include_memory { omitted_memories } else { 0 },
                     memories: if include_memory { &memories } else { &[] },
                     sessions: if group_context { &[] } else { &sessions },
                     objectives: if group_context { &[] } else { &objectives },
@@ -3510,7 +3559,6 @@ impl ProjectAgentRunner {
             .chain(
                 memories
                     .iter()
-                    .take(64)
                     .filter_map(crate::matter::memory::legacy_ref),
             )
             .collect();
@@ -3543,6 +3591,9 @@ impl ProjectAgentRunner {
             .replace('<', "\\u003c")
             .replace('>', "\\u003e");
         let mut memory_send = MemorySendContext {
+            workspace_path: opts.workspace_path.into(),
+            turn_id: turn_id.clone(),
+            explicit_refs: vec![],
             epoch: memory_epoch,
             initially_allowed: memory_enabled,
             lease_epoch: self.coordination.lease_epoch(opts.workspace_id),
@@ -3597,6 +3648,27 @@ impl ProjectAgentRunner {
             wake_reports: Arc::new(wake_reports),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
+            memory_inputs: opts
+                .user_inputs
+                .iter()
+                .filter(|i| {
+                    i.memory_proposal_epoch == Some(memory_epoch)
+                        && i.memory_source_origin
+                            == peer_protocol::memory::MemorySourceOrigin::DirectUserChat
+                        && i.thread_target.is_main()
+                        && i.attachments.as_ref().is_none_or(Vec::is_empty)
+                        && i.quote_refs.is_empty()
+                        && i.history_ref.is_none()
+                        && isolated.is_none()
+                        && thread.is_none()
+                })
+                .filter_map(|i| Some((crate::input_message_id(&i.input_id).ok()?, i.text.clone())))
+                .collect(),
+            learned_refs: Vec::new(),
+            learned_anchors: HashSet::new(),
+            micro_attempted: false,
+            micro_proposals: Default::default(),
+            memory_epoch: Some(memory_epoch),
             memory_learned: vec![],
             memory_used: vec![],
             holds_lease: opts.holds_lease,
@@ -3759,7 +3831,10 @@ impl ProjectAgentRunner {
                 capabilities.retain(|id| {
                     !matches!(
                         id.as_str(),
-                        "local.memory.write" | "local.memory.remember" | "local.memory.forget"
+                        "local.memory.write"
+                            | "local.memory.propose"
+                            | "local.memory.remember"
+                            | "local.memory.forget"
                     )
                 });
             }
@@ -4201,6 +4276,13 @@ impl ProjectAgentRunner {
                         self.record_turn_failure(&failure_ctx, "unsupported_tool_response", cancel);
                     break;
                 }
+                crate::memory::proposal::extract_missed(
+                    &self.data_home,
+                    &turn_state,
+                    model,
+                    cancel,
+                )
+                .await;
                 let delivery = match turn_state.lock() {
                     Ok(mut state) => commit_natural_reply(
                         &self.data_home,
@@ -4385,6 +4467,15 @@ impl ProjectAgentRunner {
                 );
 
                 let call_name = call.name.clone();
+                if call_name == "post_reply" {
+                    crate::memory::proposal::extract_missed(
+                        &self.data_home,
+                        &turn_state,
+                        model,
+                        cancel,
+                    )
+                    .await;
+                }
                 if let Some(arguments) = rejected_arguments {
                     call.arguments = arguments;
                 }
@@ -4573,11 +4664,12 @@ impl ProjectAgentRunner {
                         "local.file.write" | "local.file.edit" | "local.shell.exec"
                     ) || cap_id.starts_with("local.mcp."))
                 {
-                    let refreshed = crate::matter::memory::managed_prompt_indexes(
+                    let refreshed = crate::matter::memory::budgeted_prompt_indexes(
                         &self.data_home,
                         opts.workspace_id,
                         opts.workspace_path,
                         parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                        window,
                     );
                     let indexes_match = managed_indexes.iter().all(|index| {
                         refreshed.iter().any(|current| {
@@ -4586,7 +4678,6 @@ impl ProjectAgentRunner {
                     });
                     let file_anchors_match = memories
                         .iter()
-                        .take(64)
                         .filter_map(|memory| memory.file_anchors.as_deref())
                         .flatten()
                         .all(|prior| {
@@ -5523,6 +5614,7 @@ impl ProjectAgentRunner {
         }
 
         if thread.is_none()
+            && isolated.is_none()
             && !observed_projects
             && !matches!(
                 final_end,
@@ -5539,7 +5631,7 @@ impl ProjectAgentRunner {
                 opts.wake_events,
                 memory_epoch,
                 &finished_at,
-                current_input_anchors.last().map(String::as_str),
+                opts.conversation_id,
             );
         }
 
@@ -5983,6 +6075,9 @@ mod tests {
     #[test]
     fn synthesis_retry_filters_tool_provenance_before_flattening() {
         let memory = MemorySendContext {
+            workspace_path: Default::default(),
+            turn_id: "turn".into(),
+            explicit_refs: vec![],
             epoch: 1,
             initially_allowed: true,
             lease_epoch: None,
@@ -6789,6 +6884,9 @@ mod browser_send_tests {
             assert!(server.requests.lock().unwrap().is_empty());
         }
         let memory = MemorySendContext {
+            workspace_path: Default::default(),
+            turn_id: "turn".into(),
+            explicit_refs: vec![],
             epoch: 0,
             initially_allowed: false,
             lease_epoch: None,

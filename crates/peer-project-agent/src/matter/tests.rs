@@ -261,10 +261,21 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     assert_eq!(candidate.state, CandidateState::Queued);
     assert_eq!(
         candidate.payload.unwrap(),
-        json!({"sourceKind":"matter_delivery","matterId":id,
+        json!({"sourceKind":"matter_delivery","policyEpoch":crate::memory::policy::effective_memory_policy(home.path(),scope).policy_epoch,"matterId":id,
             "activityId":delivered.receipt["activityId"],"trust":"verified",
             "summary":"Compatibility verified","evidenceRefs":[evidence_ref],
             "sessionId":"run-id","followUpEpoch":1,"briefRevision":1,"targetVersion":at})
+    );
+
+    let pending = crate::memory::MemoryCurator::new(home.path())
+        .episodes()
+        .next_unextracted(scope)
+        .unwrap();
+    assert!(pending.project_only);
+    assert_eq!(pending.evidence_refs, vec![evidence_ref]);
+    assert!(
+        pending.evidence_texts.is_empty(),
+        "an index-only reference cannot supply a quotation"
     );
 
     service

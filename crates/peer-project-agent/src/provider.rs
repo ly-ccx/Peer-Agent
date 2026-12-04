@@ -9,7 +9,7 @@ use crate::{
     INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_INSPECT_TOOL, InteractiveResultStore, MemoryFilter,
     MemoryStore, MessageSessionRequest, ObjectiveActions, ObjectiveStore, ProjectError,
     SessionSupervisor, SpawnCriterion, SpawnSessionRequest, UpdateObjectiveRequest,
-    UserAnchorCandidate, WriteMemoryRequest,
+    UserAnchorCandidate,
     acceptance::verdict_ref_for,
     memory_secret_reason, objective_action_card_id,
     objectives::{CreateObjectiveRequest, ObjectiveBudget, ObjectiveMilestone},
@@ -71,6 +71,12 @@ pub struct TurnExecutionState {
     pub activated_packs: Vec<String>,
     pub(crate) mounted_tools: Vec<MountedTool>,
     pub(crate) requested_mounted_tools: Vec<String>,
+    pub(crate) memory_inputs: std::collections::BTreeMap<String, String>,
+    pub(crate) learned_anchors: HashSet<String>,
+    pub(crate) micro_attempted: bool,
+    pub(crate) micro_proposals: std::collections::BTreeMap<String, Value>,
+    pub(crate) memory_epoch: Option<u64>,
+    pub(crate) learned_refs: Vec<Value>,
     pub memory_learned: Vec<String>,
     pub memory_used: Vec<String>,
     pub holds_lease: bool,
@@ -713,25 +719,6 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                 }),
             ),
             Self::manifest(
-                "memory_remember",
-                "local.memory.remember",
-                "Record a typed durable fact or user preference without overriding runtime-owned metadata.",
-                json!({
-                    "type": "object",
-                    "required": ["text", "kind"],
-                    "properties": {
-                        "text": {"type": "string", "maxLength": 2000},
-                        "kind": {"type": "string", "enum": ["fact", "preference", "decision", "procedure", "responsibility"]},
-                        "anchorMessageId": {"type": "string"},
-                        "pinned": {"type": "boolean"},
-                        "expiresAt": {"type": "string"},
-                        "topicKey": {"type": "string", "maxLength": 120},
-                        "topicValue": {"type": "string", "maxLength": 200}
-                    },
-                    "additionalProperties": false
-                }),
-            ),
-            Self::manifest(
                 "read_work_notes",
                 "local.continuity.read_notes",
                 "Read scoped working-context notes persisted in the Coordination V2 journal.",
@@ -936,6 +923,36 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                 }),
             ),
         ];
+        for (name, capability) in [
+            ("memory_propose", "local.memory.propose"),
+            ("memory_remember", "local.memory.remember"),
+        ] {
+            manifests.push(Self::manifest(
+                name,
+                capability,
+                "Propose a reusable memory grounded in a verbatim clause from the current user message. Preferences in this project stay local.",
+                json!({
+                    "type": "object",
+                    "required": ["text", "kind"],
+                    "properties": {
+                        "text": {"type": "string", "maxLength": 2000},
+                        "kind": {"type": "string", "enum": ["fact", "preference", "decision", "procedure", "responsibility", "project_preference", "user_profile", "user_preference", "cross_project_rule"]},
+                        "anchorMessageId": {"type": "string"},
+                        "pinned": {"type": "boolean"},
+                        "expiresAt": {"type": "string"},
+                        "topicKey": {"type": "string", "maxLength": 120},
+                        "topicValue": {"type": "string", "maxLength": 200},
+                        "scope": {"type":"string","enum":["project","global"]},
+                        "importance": {"type":"integer","minimum":1,"maximum":5},
+                        "applicability":{"type":"object","properties":{"condition":{"type":"string","maxLength":300},"paths":{"type":"array","maxItems":16,"items":{"type":"string"}}},"additionalProperties":false},
+                        "operation":{"type":"string","enum":["ADD","NOOP","UPDATE","SUPERSEDE","CONFLICT"]},
+                        "targetId":{"type":"string"},"expectedRevision":{"type":"string"}
+                    },
+                    "additionalProperties": false
+                }),
+            ));
+        }
+        manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
         manifests.extend(crate::matter::tools::manifests());
         manifests
     }
@@ -1124,9 +1141,21 @@ impl PreparedProjectEffect {
         {
             return Err(ProjectError::code("LEASE_REQUIRED").into());
         }
-        if !admission
-            .1
-            .admits_epoch(self.memory_epoch.unwrap_or(admission.1.policy_epoch))
+        let available = if matches!(
+            self.capability.as_str(),
+            "local.memory.propose"
+                | "local.memory.remember"
+                | "local.memory.read_topic"
+                | "local.memory.search"
+        ) {
+            crate::memory::proposal::available(&admission.1)
+        } else {
+            admission.1.allows_legacy_read()
+        };
+        if !available
+            || self
+                .memory_epoch
+                .is_some_and(|epoch| epoch != admission.1.policy_epoch)
         {
             return Err(rejection(admission.1));
         }
@@ -1275,6 +1304,90 @@ pub(crate) enum ReplyOrigin {
     Natural,
     DispatchReceipt,
     FailureNotice,
+}
+
+fn remember_proposal(home: &Path, state: &mut TurnExecutionState, anchor: &str, output: &Value) {
+    if output["ok"] == true {
+        state.learned_anchors.insert(anchor.into());
+    }
+    if let Some(id) = output["learned"]["id"].as_str() {
+        let Ok(reference) = serde_json::from_value(output["learned"].clone()) else {
+            return;
+        };
+        let Ok(db) = crate::memory::migration::open_memory_governance(home) else {
+            return;
+        };
+        if db
+            .record_attribution(
+                &reference,
+                &state.turn_id,
+                "learned",
+                crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default(),
+            )
+            .is_err()
+        {
+            return;
+        }
+        if output["userCorrected"] == true {
+            let _ = db.record_attribution(
+                &reference,
+                &state.turn_id,
+                "user_corrected",
+                crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default(),
+            );
+        }
+        if !state.memory_learned.iter().any(|known| known == id) {
+            state.memory_learned.push(id.into());
+            state.learned_refs.push(output["learned"].clone());
+        }
+    }
+}
+
+fn capture_explicit_requests(home: &Path, state: &mut TurnExecutionState) {
+    use crate::memory::{policy::PolicyGate, proposal};
+    if state.cross_project_observation || state.memory_epoch.is_none() {
+        return;
+    }
+    let pending: Vec<_> = state
+        .memory_inputs
+        .iter()
+        .filter(|(id, _)| !state.learned_anchors.contains(*id))
+        .filter_map(|(id, text)| {
+            Some((
+                id.clone(),
+                text.clone(),
+                proposal::explicit_clause(text)?.to_owned(),
+            ))
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let Ok((_gate, policy)) = PolicyGate::open(home, &state.workspace_id) else {
+        return;
+    };
+    if Some(policy.policy_epoch) != state.memory_epoch || !proposal::available(&policy) {
+        return;
+    }
+    for (id, input, text) in pending {
+        let kind = if crate::memory::is_global_bot(home, &state.workspace_id) {
+            "user_preference"
+        } else {
+            "project_preference"
+        };
+        let args = state
+            .micro_proposals
+            .remove(&id)
+            .unwrap_or_else(|| json!({"kind":kind,"text":text}));
+        if args.is_null() {
+            continue;
+        }
+        if let Ok(result) =
+            proposal::propose(home, &state.workspace_path, &policy, &id, &input, &args)
+        {
+            remember_proposal(home, state, &id, &result);
+        }
+    }
 }
 
 pub(crate) fn commit_composed_reply(
@@ -1643,6 +1756,47 @@ pub(crate) fn commit_composed_reply(
     let at = crate::now_iso();
     let mut msg = composed.message;
     msg["createdAt"] = json!(at);
+    if !fallback {
+        capture_explicit_requests(data_home, state);
+    }
+    if state.memory_epoch.is_some()
+        && !state.cross_project_observation
+        && let Ok((_gate, policy)) =
+            crate::memory::policy::PolicyGate::open(data_home, &state.workspace_id)
+        && Some(policy.policy_epoch) == state.memory_epoch
+        && crate::memory::proposal::available(&policy)
+        && let Ok(scope) = crate::bot_memory_scope(data_home, &state.workspace_id)
+        && let Ok(db) = crate::memory::proposal::existing_governance(data_home)
+    {
+        let global = scope
+            .workspace_id()
+            .map(|_| peer_protocol::memory::MemoryScopeKey::global());
+        for scope in std::iter::once(scope).chain(global) {
+            if let Ok(events) = db.turn_attributions(&scope, &state.turn_id) {
+                for (kind, reference) in events {
+                    if crate::memory::proposal::refs_current(
+                        data_home,
+                        &state.workspace_id,
+                        &state.workspace_path,
+                        std::slice::from_ref(&reference),
+                    ) {
+                        let values = msg["meta"]
+                            .as_object_mut()
+                            .expect("composed reply metadata")
+                            .entry(kind)
+                            .or_insert_with(|| json!([]));
+                        if let Some(refs) = values.as_array_mut() {
+                            refs.push(json!(reference));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !state.learned_refs.is_empty() {
+        msg["meta"]["memoryLearned"] = json!(state.memory_learned);
+        msg["meta"]["learned"] = json!(state.learned_refs);
+    }
     if state.cross_project_observation {
         msg["meta"]["crossProjectObservation"] = json!(true);
         msg["memorySourceAdmission"] = json!("blocked");
@@ -3456,6 +3610,24 @@ fn execute_project_capability(
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
             let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+            let policy = &memory_policy
+                .ok_or_else(|| ProjectError::code("memory_disabled"))?
+                .1;
+            if !policy.allows_legacy_read() {
+                let rows = crate::memory::managed::records(
+                    data_home,
+                    &state.workspace_path,
+                    policy,
+                    args,
+                )?;
+                let refs = crate::memory::managed::refs(&rows);
+                for r in &refs {
+                    if !state.memory_used.contains(&r.id) {
+                        state.memory_used.push(r.id.clone());
+                    }
+                }
+                return Ok(json!({"ok":true,"items":rows,"refs":refs}));
+            }
             let hits = MemoryStore::new(data_home).search_admitted(
                 memory_policy
                     .filter(|(_, p)| p.workspace_id == state.workspace_id)
@@ -3468,41 +3640,9 @@ fn execute_project_capability(
                     state.memory_used.push(h.id.clone());
                 }
             }
-            Ok(json!({ "ok": true, "items": hits }))
-        }
-        "local.memory.write" => {
-            let scope = args["scope"]
-                .as_str()
-                .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            let kind = args["kind"]
-                .as_str()
-                .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            let text = args["text"]
-                .as_str()
-                .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            let source_refs: Vec<String> = args["sourceRefs"]
-                .as_array()
-                .ok_or_else(|| ProjectError::code("invalid_input"))?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            let item = MemoryStore::new(data_home).write(&WriteMemoryRequest {
-                scope,
-                workspace_id: (scope == "project").then_some(state.workspace_id.as_str()),
-                kind,
-                text,
-                trust: "stated",
-                source_refs,
-                pinned: args["pinned"].as_bool().unwrap_or(false),
-                anchor_message_id: args["anchorMessageId"].as_str(),
-                expires_at: None,
-                topic_key: None,
-                topic_value: None,
-                file_anchors: None,
-            })?;
-            state.memory_learned.push(item.id.clone());
-            Ok(json!({ "ok": true, "item": item }))
+            Ok(
+                json!({ "ok": true, "items": hits,"refs":hits.iter().filter_map(crate::matter::memory::legacy_ref).collect::<Vec<_>>() }),
+            )
         }
         "local.memory.forget" => {
             let scope = args["scope"]
@@ -3511,6 +3651,9 @@ fn execute_project_capability(
             let id = args["id"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("invalid_input"))?;
+            if (scope == "user") != crate::memory::is_global_bot(data_home, &state.workspace_id) {
+                return Err(ProjectError::code("invalid_scope").into());
+            }
             let reason = args["reason"].as_str();
             let item = MemoryStore::new(data_home).forget(
                 scope,
@@ -3520,72 +3663,60 @@ fn execute_project_capability(
             )?;
             Ok(json!({ "ok": true, "item": item }))
         }
-        "local.memory.remember" => {
-            if let Some(obj) = args.as_object() {
-                for forbidden in [
-                    "trust",
-                    "status",
-                    "sourceRefs",
-                    "scope",
-                    "workspaceId",
-                    "fileAnchors",
-                    "needsReverify",
-                    "conflictId",
-                    "conflictsWith",
-                    "supersededBy",
-                ] {
-                    if obj.contains_key(forbidden) {
-                        return Err(ProjectError::code("invalid_input").into());
-                    }
-                }
+        "local.memory.read_topic" => {
+            let policy = &memory_policy
+                .ok_or_else(|| ProjectError::code("memory_disabled"))?
+                .1;
+            let output = crate::memory::proposal::read_topic(
+                data_home,
+                &state.workspace_path,
+                policy,
+                args["topic_id"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
+                args["revision"].as_str(),
+                args["offset"].as_u64().unwrap_or(0) as usize,
+            )?;
+            if let Some(id) = output["reference"]["id"].as_str()
+                && !state.memory_used.iter().any(|s| s == id)
+            {
+                state.memory_used.push(id.into());
             }
-            let kind = args["kind"]
-                .as_str()
-                .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            let text = args["text"]
-                .as_str()
-                .ok_or_else(|| ProjectError::code("invalid_input"))?;
-            let scope = if kind == "preference" {
-                "user"
-            } else {
-                "project"
-            };
-            let anchor_owned = args["anchorMessageId"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|raw| {
-                    resolve_anchors_for_state(&[raw.to_owned()], &state)
-                        .map(|v| v.into_iter().next().unwrap_or_default())
-                })
-                .transpose()?
-                .or_else(|| state.current_input_anchors.first().cloned())
-                .or_else(|| {
-                    state
-                        .user_anchor_candidates
-                        .last()
-                        .map(|c| c.message_id.clone())
-                });
-            let source_refs = anchor_owned
-                .clone()
-                .map(|a| vec![a])
-                .unwrap_or_else(|| vec![format!("turn:{}", state.turn_id)]);
-            let item = MemoryStore::new(data_home).write(&WriteMemoryRequest {
-                scope,
-                workspace_id: (scope == "project").then_some(state.workspace_id.as_str()),
-                kind,
-                text,
-                trust: "stated",
-                source_refs,
-                pinned: args["pinned"].as_bool().unwrap_or(false),
-                anchor_message_id: anchor_owned.as_deref(),
-                expires_at: args["expiresAt"].as_str(),
-                topic_key: args["topicKey"].as_str(),
-                topic_value: args["topicValue"].as_str(),
-                file_anchors: None,
-            })?;
-            state.memory_learned.push(item.id.clone());
-            Ok(json!({ "ok": true, "item": item }))
+            Ok(output)
+        }
+        "local.memory.write" | "local.memory.remember" | "local.memory.propose" => {
+            if state.cross_project_observation {
+                return Err(ProjectError::code("source_not_admitted").into());
+            }
+            let anchor = match args["anchorMessageId"].as_str() {
+                Some(raw) => resolve_anchors_for_state(&[raw.into()], &state)?
+                    .into_iter()
+                    .next(),
+                None => state.current_input_anchors.last().cloned(),
+            }
+            .ok_or_else(|| ProjectError::code("current_user_required"))?;
+            let input = state
+                .memory_inputs
+                .get(&anchor)
+                .ok_or_else(|| ProjectError::code("source_not_admitted"))?;
+            let policy = &memory_policy
+                .ok_or_else(|| ProjectError::code("memory_disabled"))?
+                .1;
+            if let Some(id) = args["targetId"].as_str()
+                && !state.memory_used.iter().any(|seen| seen == id)
+            {
+                return Err(ProjectError::code("target_not_read").into());
+            }
+            let output = crate::memory::proposal::propose(
+                data_home,
+                &state.workspace_path,
+                policy,
+                &anchor,
+                input,
+                args,
+            )?;
+            remember_proposal(data_home, &mut state, &anchor, &output);
+            Ok(output)
         }
         "local.memory.list" => {
             let items = MemoryStore::new(data_home).list(&MemoryFilter {

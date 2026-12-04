@@ -1253,6 +1253,25 @@ export function createClassicCoreBridge({
     return requireClient().request('project.memory.pin', params || {});
   }
 
+  async function projectMemoryCandidatesList(params = {}) {
+    return requireClient().request('memory.candidates.list', params);
+  }
+
+  async function projectMemoryCandidatesResolve(params = {}) {
+    return requireClient().request('memory.candidates.resolve', params);
+  }
+
+  async function projectMemoryProposeUndo(params = {}) {
+    return requireClient().request('memory.propose.undo', params);
+  }
+  async function projectMemoryProposeRescope(params = {}) {
+    return requireClient().request('memory.propose.rescope', params);
+  }
+
+  async function projectMemoryLearnedReceipt(params = {}) {
+    return requireClient().request('memory.learned.receipt', params);
+  }
+
   async function projectMemoryForget(params = {}) {
     return requireClient().request('project.memory.forget', params || {});
   }
@@ -1681,6 +1700,11 @@ export function createClassicCoreBridge({
     projectMemoryPolicy,
     projectMemoryList,
     projectMemoryPin,
+    projectMemoryCandidatesList,
+    projectMemoryCandidatesResolve,
+    projectMemoryProposeUndo,
+    projectMemoryProposeRescope,
+    projectMemoryLearnedReceipt,
     projectMemoryForget,
     projectMemoryRestore,
     projectMemoryEdit,

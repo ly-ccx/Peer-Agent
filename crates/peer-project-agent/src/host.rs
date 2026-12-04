@@ -289,10 +289,11 @@ impl NativeProjectHost {
             .get(workspace)?
             .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
         let at = now_iso();
-        let role = if turn.context.background {
-            "routine_run"
+        use peer_protocol::memory::MemorySourceOrigin;
+        let (role, origin) = if turn.context.background {
+            ("routine_run", MemorySourceOrigin::DaemonRoutine)
         } else {
-            "group_speaker"
+            ("group_speaker", MemorySourceOrigin::GroupChat)
         };
         self.conversations.create_project_conversation(
             &NewProjectConversation {
@@ -309,7 +310,7 @@ impl NativeProjectHost {
             None,
         )?;
         let input: ProjectInput = serde_json::from_value(json!({
-            "inputId":turn.input_id,"workspaceId":workspace,"surface":role,
+            "inputId":turn.input_id,"workspaceId":workspace,"surface":role, "memorySourceOrigin":origin,
             "text":turn.text,"createdAt":at,"attachments":turn.attachments,
         }))
         .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
@@ -317,7 +318,7 @@ impl NativeProjectHost {
             conversation,
             &json!({
                 "id": crate::input_message_id(turn.input_id)?, "role":"user","kind":"user_input",
-                "content":turn.text,"createdAt":at,"attachments":input.attachments,
+                "content":turn.text,"memorySourceOrigin":origin,"createdAt":at,"attachments":input.attachments,
             }),
             &at,
             None,
