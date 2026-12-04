@@ -26,6 +26,8 @@ pub(crate) struct ExecutionSource {
     strict: String,
     metadata: std::sync::Arc<Value>,
     body_stream: String,
+    #[cfg(windows)]
+    windows_source_keys: Option<crate::conversation_records::WindowsSourceKeys>,
 }
 
 fn same_other_fields(a: &Value, b: &Value, owned: &[&str]) -> bool {
@@ -48,6 +50,8 @@ impl ExecutionSource {
             strict: strict.into(),
             metadata: std::sync::Arc::new(metadata.clone()),
             body_stream: files::fingerprint(files),
+            #[cfg(windows)]
+            windows_source_keys: None,
         }
     }
 
@@ -158,8 +162,21 @@ pub struct BrowserHistoryPrefix {
 }
 
 impl HistorySnapshot {
+    #[cfg(windows)]
+    pub(crate) fn with_windows_source_keys(
+        mut self,
+        keys: crate::conversation_records::WindowsSourceKeys,
+    ) -> Self {
+        self.execution.windows_source_keys = Some(keys);
+        self
+    }
+
     /// Check this later observation against a previously admitted source.
     pub fn same_execution_source(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if self.execution.windows_source_keys != other.execution.windows_source_keys {
+            return false;
+        }
         self.history.conversation_id == other.history.conversation_id
             && self.history.content_revision == other.history.content_revision
             && self.execution.strict == self.source_revision
@@ -998,8 +1015,15 @@ mod browser_source_tests {
         fs::write(&body, message.replace("first", "other")).unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
         let snapshot = store.read_execution_history("turn").unwrap();
+        let modified = fs::metadata(&body).unwrap().modified().unwrap();
         fs::rename(&body, store.directory.join("old.jsonl")).unwrap();
         fs::write(&body, &message).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         assert!(!store.browser_source_matches(&snapshot).unwrap());
         let replacement = store.read_execution_history("turn").unwrap();
         fs::write(
