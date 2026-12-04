@@ -17,17 +17,20 @@ const summaryEvents = new Set([
   'Page.frameDetached',
 ]);
 
-function eventParams(method, p) {
+const fetchSettlements = new Set(['Fetch.continueRequest', 'Fetch.failRequest', 'Fetch.continueWithAuth']);
+
+function eventParams(method, p, fetchEpoch) {
   if (summaryEvents.has(method)) return {};
   if (method === 'Page.javascriptDialogOpening') return { type: p.type, url: p.url };
   if (method === 'Page.frameNavigated') {
     const { id, parentId, loaderId, url } = p.frame;
     return { frame: { id, parentId, loaderId, url } };
   }
-  if (method === 'Fetch.requestPaused')
-    return { requestId: p.requestId, request: { url: p.request.url, method: p.request.method } };
-  if (method === 'Fetch.authRequired')
-    return { requestId: p.requestId, authChallenge: { source: p.authChallenge.source } };
+  if (method === 'Fetch.requestPaused' || method === 'Fetch.authRequired') {
+    const requestId = typeof p.requestId === 'string' ? `${fetchEpoch}:${p.requestId}` : p.requestId;
+    if (method === 'Fetch.authRequired') return { requestId, authChallenge: { source: p.authChallenge.source } };
+    return { requestId, request: { url: p.request.url, method: p.request.method } };
+  }
   if (['Network.requestWillBeSent', 'Network.loadingFinished', 'Network.loadingFailed'].includes(method))
     return { requestId: p.requestId };
   if (method === 'Log.entryAdded' && p.entry.level === 'error') return { entry: { level: 'error' } };
@@ -135,7 +138,7 @@ export function createEmbeddedBrowserHost({
       if (!r.sessions.delete(params.sessionId)) return;
       push(r, method, { sessionId: params.sessionId }, parent);
     } else {
-      const fields = eventParams(method, params);
+      const fields = eventParams(method, params, r.fetchEpoch);
       if (fields) push(r, method, fields, parent);
     }
   }
@@ -171,6 +174,7 @@ export function createEmbeddedBrowserHost({
       profile: o.stagingProfile,
       closed: false,
       phase: 'AgentRunning',
+      fetchEpoch: 0,
       sessions: new Map(),
       events: [],
       seq: 0,
@@ -359,8 +363,19 @@ export function createEmbeddedBrowserHost({
     );
   }
   async function command(r, sessionId, payload, signal) {
-    const { method, params, targetId } = payload;
-    if (!sessionId || targetId !== r.sessions.get(sessionId)?.targetId) throw Error('STALE');
+    const { method, targetId } = payload;
+    let params = payload.params;
+    const session = r.sessions.get(sessionId);
+    if (!session || targetId !== session.targetId) throw Error('STALE');
+    const settlement = fetchSettlements.has(method);
+    if (settlement) {
+      // The supervisor echoes the opaque ID. A reply queued before Fetch.disable
+      // must never be delivered into the next interception on the same guest.
+      const prefix = r.fetchEpoch + ':';
+      if (typeof params?.requestId !== 'string') throw Error('UNSUPPORTED');
+      if (!params.requestId.startsWith(prefix)) throw Error('PAUSED');
+      params = { ...params, requestId: params.requestId.slice(prefix.length) };
+    }
     const valid =
       method === 'DOM.setFileInputFiles' ? await fileAllowed(r, params) : allowedGuestCommand(method, params);
     if (!valid) throw Error('UNSUPPORTED');
@@ -387,7 +402,8 @@ export function createEmbeddedBrowserHost({
       r.phase === 'waiting_user' &&
       method === 'Fetch.continueWithAuth' &&
       params.authChallengeResponse?.response === 'CancelAuth';
-    if (r.phase !== 'AgentRunning' && !observationOnly && !declineAuth) throw Error('PAUSED');
+    const reobserveSettlement = r.phase === 'ForceReobserve' && settlement;
+    if (r.phase !== 'AgentRunning' && !observationOnly && !reobserveSettlement && !declineAuth) throw Error('PAUSED');
     if (
       method === 'Page.navigate' ||
       method.startsWith('Input.') ||
@@ -565,6 +581,7 @@ export function createEmbeddedBrowserHost({
       }
       if (action === 'handback' && r.phase === 'UserTakeover') {
         r.picker?.invalidate();
+        r.fetchEpoch++;
         r.phase = 'ForceReobserve';
         r.observation = null;
         push(r, 'Peer.forceReobserve', {}, r.lease.generation);

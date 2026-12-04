@@ -148,10 +148,13 @@ proptest! {
         let dir = tempfile::tempdir().unwrap();
         let store = MatterStore::new(dir.path());
         let ids = ["first", "second"];
-        for id in ids {
-            let doc = json!({"revision":1,"briefRevision":1,"status":"pending","title":id,"goal":"goal","doneMeans":"done","origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,"cancelSettling":false,"deliveryHistory":[],"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT});
-            store.write("scope", |tx| tx.create(id, doc)).unwrap();
-        }
+        store.write("scope", |tx| {
+            for id in ids {
+                let doc = json!({"revision":1,"briefRevision":1,"status":"pending","title":id,"goal":"goal","doneMeans":"done","origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,"cancelSettling":false,"deliveryHistory":[],"createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT});
+                tx.create(id, doc)?;
+            }
+            Ok::<_, MatterStoreError>(())
+        }).unwrap();
         let id = ids[selected];
         let req = json!({"id":id,"title":title});
         let updated = store

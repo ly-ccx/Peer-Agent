@@ -416,3 +416,113 @@ test(
     }
   },
 );
+
+test('handback keeps the real Fetch supervisor and subsequent browser input alive', { timeout: 60000 }, async (t) => {
+  const { model, bots: [workspaceId], seeded, launch } = await desktopFixture(t);
+  const { page, app } = await launch();
+  await page.locator('[data-entry="bot:' + workspaceId + '"]').click();
+  const seen = [];
+  const site = createServer((req, res) => {
+    seen.push(req.url);
+    res.setHeader('Content-Type', 'text/html;charset=utf-8');
+    res.end('<title>Handback</title><button onclick="window.clicked=true">Resume test</button>');
+  });
+  await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
+  t.after(() => site.close());
+  const origin = 'http://127.0.0.1:' + site.address().port;
+  const api = (method, input) => page.evaluate(([m, p]) => window.peerAgent[m](p), [method, input]);
+  const result = (req) => {
+    const tool = req.messages.findLast((m) => m.role === 'tool');
+    assert.ok(tool, 'expected a structured browser tool result');
+    const receipt = JSON.parse(tool.content);
+    assert.ok(!receipt.error && receipt.status !== 'failed', JSON.stringify(receipt));
+    return receipt;
+  };
+  let profileId;
+  let clicked = false;
+  model.responses.push(
+    { name: 'browser_session', args: { action: 'open', targetKind: 'embedded_workbench' } },
+    (req) => {
+      profileId = result(req).profileId;
+      return { name: 'browser_navigate', args: { url: origin + '/', profileId, localPreview: true } };
+    },
+    async () => {
+      await until(() => seen.includes('/'), 'approved navigation');
+      return { name: 'browser_session', args: { action: 'pause' } };
+    },
+    async () => {
+      await page.locator('.browser-control-bar[data-phase="UserTakeover"]').waitFor();
+      await page.getByRole('button', { name: '交还 Bot' }).click();
+      await page.locator('.browser-control-bar[data-phase="ForceReobserve"]').waitFor();
+      const rejected = await app.evaluate(async ({ webContents }) => {
+        const guest = webContents.getAllWebContents().find((wc) => wc.getType() === 'webview');
+        // The previous tool's grant has ended. A denied poll must settle even
+        // before the next observeBegin, while the Core action gate is closed.
+        return guest.executeJavaScript("fetch('/expired', {signal:AbortSignal.timeout(3000)}).then(()=>'sent', e=>e.name)");
+      });
+      assert.equal(rejected, 'TypeError', 'the expired grant blocks the poll before observation begins');
+      await app.evaluate(({ webContents }) => {
+        const guest = webContents.getAllWebContents().find((wc) => wc.getType() === 'webview');
+        const send = guest.debugger.sendCommand.bind(guest.debugger);
+        // Synchronize the fixture page with a live observation grant. The real
+        // debugger, Rust supervisor and origin checks still handle each request.
+        guest.debugger.sendCommand = async (method, ...args) => {
+          if (method === 'Page.getFrameTree') {
+            guest.debugger.sendCommand = send;
+            await guest.executeJavaScript(`Promise.all([
+              fetch('/allowed', {signal:AbortSignal.timeout(3000)}).then(r=>r.status, e=>e.name),
+              fetch(location.origin.replace('127.0.0.1','localhost') + '/forbidden',
+                {mode:'no-cors', signal:AbortSignal.timeout(3000)}).then(()=>'sent', e=>e.name)
+            ]).then(r=>window.pollResults=r)`);
+          }
+          return send(method, ...args);
+        };
+      });
+      return { name: 'browser_observe', args: { origin, profileId, localPreview: true } };
+    },
+    async (req) => {
+      const receipt = result(req);
+      const obs = typeof receipt.summary === 'string' ? JSON.parse(receipt.summary) : receipt;
+      assert.match(obs.text, /Resume test/);
+      const polls = await app.evaluate(({ webContents }) =>
+        webContents.getAllWebContents().find((wc) => wc.getType() === 'webview').executeJavaScript('window.pollResults'));
+      assert.deepEqual(polls, [200, 'TypeError']);
+      assert.deepEqual(seen.filter((url) => ['/allowed', '/expired', '/forbidden'].includes(url)), ['/allowed']);
+      await page.locator('.browser-control-bar[data-phase="AgentRunning"]').waitFor();
+      return { name: 'browser_observe', args: { origin, profileId, localPreview: true } };
+    },
+    (req) => {
+      const receipt = result(req);
+      const obs = typeof receipt.summary === 'string' ? JSON.parse(receipt.summary) : receipt;
+      const ref = obs.text.split('\n').find((line) => line.includes('Resume test'))?.match(/@e\d+/)?.[0];
+      assert.ok(ref, obs.text);
+      return { name: 'browser_interact', args: {
+        action: 'click', profileId, origin, localPreview: true, snapshotRev: obs.snapshotRev, ref,
+      } };
+    },
+    async (req) => {
+      result(req);
+      clicked = await app.evaluate(({ webContents }) =>
+        webContents.getAllWebContents().find((wc) => wc.getType() === 'webview').executeJavaScript('window.clicked'));
+      return 'Finished.';
+    },
+  );
+  assert.ok((await api('projectAgentSubmitInput', {
+    workspaceId, inputId: randomUUID(), surface: 'desktop', text: 'Check the local handback fixture.',
+  })).ok);
+  const approved = new Set();
+  await until(async () => {
+    if (model.errors.length) throw model.errors[0];
+    const cards = await api('projectAgentListApprovals', {
+      workspaceId, conversationId: seeded.bots[0].conversationId, directTurn: true,
+    });
+    for (const card of cards.directCards ?? []) {
+      if (!card.allowedDecisions || approved.has(card.refs.approvalId)) continue;
+      approved.add(card.refs.approvalId);
+      assert.ok((await api('projectAgentDecideApproval', {
+        workspaceId, approvalId: card.refs.approvalId, decision: 'approve', duration: 'once',
+      })).ok);
+    }
+    return clicked;
+  }, 'click using the fresh observation', 45000);
+});
