@@ -72,7 +72,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
         tiles: [...document.querySelectorAll('.ws-pin-portrait')].filter((el) => el.closest('.ws-pins')).map(rect),
         textOverflow: [
           ...document.querySelectorAll(
-            '.ws-pin-name,.ws-group-top b,.ws-copy b,.ws-owner .ws-actions button,.ws-matter>header>b,.matter-decision button,.ws-bubble,.ws-member-strip span',
+            '.ws-pin-name,.ws-group-top b,.ws-copy b,.ws-owner .approval-card-actions button,.ws-matter>header>b,.matter-decision button,.ws-bubble,.ws-member-strip span',
           ),
         ]
           .filter((el) => {
@@ -357,7 +357,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
     const styled = await owner.evaluate((el) => {
       const probe = document.createElement('span');
       probe.style.cssText =
-        'color:var(--chrome-keycap-fg);background:var(--chrome-keycap-bg);border-color:var(--state-danger)';
+        'color:var(--chrome-keycap-fg);background:var(--chrome-keycap-bg);border-color:var(--graphite-base)';
       el.append(probe);
       const tokens = getComputedStyle(probe);
       const allow = getComputedStyle(el.querySelector('[data-decision="allow_once"]'));
@@ -369,8 +369,20 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
       probe.remove();
       return matches;
     });
-    assert.ok(styled, mode + ' approval actions use the Frost keycap and danger tokens');
-    await shot(name, ['.ws-group-heading', '.ws-handoff', '.ws-owner .ws-actions button', '.ws-matter>header']);
+    assert.ok(styled, mode + ' approval actions use the Frost keycap and neutral deny tokens');
+    const deny = owner.locator('[data-decision="deny"]');
+    await deny.hover();
+    assert.ok(await deny.evaluate((el) => {
+      const probe = document.createElement('span');
+      probe.style.cssText = 'color:var(--state-danger);background:var(--state-danger-soft)';
+      el.after(probe);
+      const normal = getComputedStyle(probe);
+      const hovered = getComputedStyle(el);
+      const matches = hovered.color === normal.color && hovered.backgroundColor === normal.backgroundColor;
+      probe.remove();
+      return matches;
+    }), mode + ' decline shows the danger token on hover');
+    await shot(name, ['.ws-group-heading', '.ws-handoff', '.ws-owner .approval-card-actions button', '.ws-matter>header']);
   }
   await button('始终允许').click();
   const rule = await until(
@@ -400,7 +412,8 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   await ready();
   assert.equal((await rpc('vault.rules.list')).items.length, 0);
   await requestApproval();
-  await button('允许一次').click();
+  await button('仅这一次').click();
+  await page.locator('.ws-owner').last().getByText('已允许这一次', { exact: true }).waitFor();
   await ready();
   assert.equal((await rpc('vault.rules.list')).items.length, 0);
   const dossier = () => api('projectMatter', { method: 'get', ...target });

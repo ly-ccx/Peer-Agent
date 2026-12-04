@@ -157,8 +157,9 @@ app.whenReady().then(async () => {
   windows = [win];
   const tokens = readFileSync(path.join(desktop, 'renderer/src/styles/tokens.css'), 'utf8');
   const forms = readFileSync(path.join(desktop, 'renderer/src/ui/forms/forms.css'), 'utf8');
+  const approvalCss = readFileSync(path.join(desktop, 'renderer/src/project-agent/styles/approval-card.css'), 'utf8');
   const cardCss = readFileSync(path.join(desktop, 'renderer/src/project-agent/styles/obligation-grant-card.css'), 'utf8');
-  const html = `<html data-theme="light"><meta charset="utf-8"><style>${tokens}${forms}${cardCss} body{margin:0;background:var(--paper-base);color:var(--graphite-base);font-family:sans-serif} .bot-convo{--bot-column-width:min(50rem,calc(100% - 3rem));--bot-column-gutter:1.5rem;display:flex;flex-direction:column;min-height:100vh}</style><body><div id="root"></div><script>${result.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`;
+  const html = `<html data-theme="light"><meta charset="utf-8"><style>${tokens}${forms}${approvalCss}${cardCss} body{margin:0;background:var(--paper-base);color:var(--graphite-base);font-family:sans-serif} .bot-convo{--bot-column-width:min(50rem,calc(100% - 3rem));--bot-column-gutter:1.5rem;display:flex;flex-direction:column;min-height:100vh}</style><body><div id="root"></div><script>${result.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script></body></html>`;
   const pageFile = path.join(home, 'obligation-card.html');
   writeFileSync(pageFile, html);
   await win.loadFile(pageFile);

@@ -313,7 +313,7 @@ export function BotConversation({
             }} />
           ) : undefined}
           trailing={viewing && !taskWorkspace && !matterPane && profile.agentConversationId ? <div className="bot-direct-approval-lane">
-            <DirectToolApprovalCards workspaceId={workspaceId} cards={tailCards} conversationId={profile.agentConversationId} i18n={i18n} />
+            <DirectToolApprovalCards workspaceId={workspaceId} workspacePath={modelControls.path} cards={tailCards} conversationId={profile.agentConversationId} i18n={i18n} />
           </div> : null}
           i18n={i18n}
           onJump={(messageId) => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }}
