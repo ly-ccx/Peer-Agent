@@ -191,6 +191,17 @@ impl WorkspaceModel {
                     let request = read_http_request(&mut socket).await;
                     let body: Value =
                         serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    // Memory extraction shares the turn's provider and may arrive
+                    // after completion, while the next foreground reply is queued.
+                    let is_memory_curator = body["messages"][0]["role"] == "user"
+                        && body["messages"][0]["content"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("You are the memory curator."));
+                    if is_memory_curator {
+                        write_sse_reply(&mut socket, &sse_text_response(r#"{"candidates":[]}"#))
+                            .await;
+                        return;
+                    }
                     let gate = held.lock().await.take();
                     recorded.lock().await.push(body);
                     let reply = queued
