@@ -69,6 +69,7 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
   assert.equal(await pure.locator('.bot-message-action-details').count(), 1);
   assert.match(await inline.textContent(), /7 步.*3m 13s.*3 处异常.*查看 Trace/);
   for (const theme of ['light', 'dark']) {
+    await page.setViewportSize({ width: 1280, height: 850 });
     await page.evaluate(theme => {
       document.documentElement.dataset.theme = theme;
       document.documentElement.dataset.palette = 'frost';
@@ -80,11 +81,11 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
     }));
     assert.ok(footer.scrollWidth <= footer.clientWidth && footer.fontSize === '12px', JSON.stringify(footer));
     geometry.push({ theme, view: 'inline', ...footer });
+    await page.setViewportSize({ width: 1178, height: 850 });
     await inline.click();
     await narrow.waitFor();
-    const resizer = page.getByRole('separator', { name: '拖拽调整工作台宽度' });
-    const width = (await narrow.boundingBox()).width;
-    for (let i = 0; i < Math.round((width - 340) / 16); i += 1) await resizer.press('ArrowRight');
+    await page.waitForFunction(() => !document.querySelector('.resource-workspace')?.getAnimations().some(animation =>
+      animation.playState === 'running' && Number.isFinite(animation.effect?.getComputedTiming().endTime)));
     await narrow.getByText('MATTER_REQUIRED', { exact: true }).click();
     await narrow.locator('.bot-trace-step[open] .bot-trace-preview[data-error="true"]').waitFor();
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `narrow-${theme}.png`) });

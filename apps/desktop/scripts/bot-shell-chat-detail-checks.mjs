@@ -142,7 +142,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   const readBurst = timed.locator('.bot-trace-burst > summary');
   if (await readBurst.count()) await readBurst.click();
   await timed.locator('.bot-trace-duration').filter({ hasText: '2.3s' }).waitFor({ state: 'visible' });
-  const times = await timed.locator('.bot-trace-duration').allTextContents();
+  const times = await timed.locator('.bot-trace-step > summary .bot-trace-duration').allTextContents();
   assert.deepEqual(await timed.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
   assert.deepEqual(times, ['0.2s', '2.3s', '']);
   assert.doesNotMatch(await timed.innerText(), /(?:^|\s)0 秒/);
