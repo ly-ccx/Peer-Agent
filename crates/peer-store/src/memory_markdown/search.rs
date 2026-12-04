@@ -16,6 +16,11 @@ struct Manifest {
     files: BTreeMap<String, crate::files::FileIdentity>,
 }
 
+struct TopicObservation {
+    topic: Option<(String, MemoryRevision)>,
+    stamp: crate::files::FileIdentity,
+}
+
 // Only identity and version hints live here. Indexed text and bodies remain
 // owner-scoped. Every selected hit reopens the actual file and computes its SHA.
 static MANIFESTS: LazyLock<Mutex<BTreeMap<PathBuf, Manifest>>> = LazyLock::new(Mutex::default);
@@ -25,56 +30,97 @@ fn precise(identity: &crate::files::FileIdentity) -> bool {
 }
 
 impl MemoryMarkdown<'_> {
+    fn observe_topic(
+        &self,
+        name: &str,
+        previous: Option<&Manifest>,
+    ) -> WriteResult<Option<TopicObservation>> {
+        let dir = if name == "MEMORY.md" {
+            &self.directory
+        } else {
+            &self.topics
+        };
+        if let Some(old) = previous
+            .and_then(|m| m.files.get(name))
+            .filter(|stamp| precise(stamp))
+            && crate::files::identity(&dir.path().join(name))
+                .map_err(|_| Code::PathEscape)?
+                .as_ref()
+                == Some(old)
+        {
+            return Ok(Some(TopicObservation {
+                topic: previous.and_then(|m| m.topics.get(name)).cloned(),
+                stamp: old.clone(),
+            }));
+        }
+        let Some((bytes, stamp)) = dir.scan_bytes(name, MAX_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        // Host-produced frontmatter starts with a JSON-quoted id. A second
+        // id would fail full parsing, so counting it here is conservative.
+        let id = bytes
+            .strip_prefix(b"---\nid: ")
+            .and_then(|v| v.split(|c| *c == b'\n').next())
+            .and_then(|v| serde_json::from_slice::<String>(v).ok())
+            .or_else(|| parse(&bytes).ok().map(|p| p.metadata.id));
+        Ok(Some(TopicObservation {
+            topic: id.map(|id| (id, MemoryRevision::from_bytes(&bytes))),
+            stamp,
+        }))
+    }
+
     // Identity comes from current bytes, including a possible duplicate in
     // MEMORY.md. The cache database never decides the uniqueness fence.
     fn topic_manifest(&self, previous: Option<&Manifest>) -> WriteResult<Manifest> {
-        let mut observations = Manifest::default();
-        for name in self
-            .topic_filenames()?
-            .into_iter()
-            .chain(std::iter::once("MEMORY.md".into()))
-        {
-            let dir = if name == "MEMORY.md" {
-                &self.directory
-            } else {
-                &self.topics
-            };
-            if let Some(old) = previous
-                .and_then(|m| m.files.get(&name))
-                .filter(|stamp| precise(stamp))
-                && crate::files::identity(&dir.path().join(&name))
-                    .map_err(|_| Code::PathEscape)?
-                    .as_ref()
-                    == Some(old)
-            {
-                if let Some(topic) = previous.and_then(|m| m.topics.get(&name)) {
-                    observations.topics.insert(name.clone(), topic.clone());
-                }
-                observations.files.insert(name, old.clone());
-                continue;
-            }
-            let Some((bytes, stamp)) = dir.scan_bytes(&name, MAX_FILE_BYTES)? else {
-                continue;
-            };
-            // Host-produced frontmatter starts with a JSON-quoted id. A
-            // second id would fail full parsing; treating it as a duplicate
-            // here is conservative. Other YAML uses the regular parser.
-            let id = bytes
-                .strip_prefix(b"---\nid: ")
-                .and_then(|v| v.split(|c| *c == b'\n').next())
-                .and_then(|v| serde_json::from_slice::<String>(v).ok())
-                .or_else(|| parse(&bytes).ok().map(|p| p.metadata.id));
-            observations.files.insert(name.clone(), stamp);
-            if let Some(id) = id {
-                observations
-                    .topics
-                    .insert(name, (id, MemoryRevision::from_bytes(&bytes)));
-            }
-        }
+        let mut names = self.topic_filenames()?;
+        names.push("MEMORY.md".into());
+        let observations = collect_topics(&names, |name| self.observe_topic(name, previous))?;
         self.directory.check_current()?;
         self.topics.check_current()?;
         Ok(observations)
     }
+}
+
+fn collect_topics(
+    names: &[String],
+    observe: impl Fn(&str) -> WriteResult<Option<TopicObservation>> + Sync,
+) -> WriteResult<Manifest> {
+    let scan = |names: &[String]| {
+        let mut observations = Manifest::default();
+        for name in names {
+            if let Some(observed) = observe(name)? {
+                if let Some(topic) = observed.topic {
+                    observations.topics.insert(name.clone(), topic);
+                }
+                observations.files.insert(name.clone(), observed.stamp);
+            }
+        }
+        Ok(observations)
+    };
+    #[cfg(windows)]
+    if names.len() >= 64 {
+        // Windows' stable metadata exposes creation time, so it cannot prove
+        // that an equal-length edit preserved mtime. Overlap the bounded reads
+        // without replacing either SHA fence with weaker metadata.
+        const IO_WORKERS: usize = 12;
+        return std::thread::scope(|scope| {
+            let scans: Vec<_> = names
+                .chunks(names.len().div_ceil(IO_WORKERS))
+                .map(|chunk| scope.spawn(|| scan(chunk)))
+                .collect();
+            let mut manifest = Manifest::default();
+            for scan in scans {
+                let mut result = scan.join().map_err(|_| Code::StorageUnavailable)??;
+                manifest.topics.append(&mut result.topics);
+                manifest.files.append(&mut result.files);
+            }
+            Ok(manifest)
+        });
+    }
+    scan(names)
+}
+
+impl MemoryMarkdown<'_> {
     // Each source has a known SHA. On Unix a precise inode
     // change-time also detects timestamp-preserving replacement or modification
     // between that scan and publication. Coarse clocks require a second hash.

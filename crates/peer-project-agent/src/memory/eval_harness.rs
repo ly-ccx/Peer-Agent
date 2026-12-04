@@ -357,15 +357,47 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
     fs::write(root.join("topic-search.sqlite"), b"broken index").unwrap();
     assert_eq!(search("rotation")[0]["reference"], json!(reference));
     let file = root.join("topics").join(format!("{}.md", reference.id));
+    let previous_mtime = fs::metadata(&file).unwrap().modified().unwrap();
     let edited = fs::read_to_string(&file)
         .unwrap()
-        .replace("rotation", "migration");
+        .replace("rotation", "revision");
     fs::write(&file, edited).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(previous_mtime)
+        .unwrap();
     assert!(search("rotation").is_empty());
     assert_ne!(
-        search("migration")[0]["revision"],
+        search("revision")[0]["revision"],
         reference.revision.as_str()
     );
+}
+
+#[test]
+fn memory_management_reads_share_the_policy_generation_without_admitting_stale_settings() {
+    use policy::PolicyGate;
+
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    fs::write(&settings, br#"{"memory":{"enabled":true}}"#).unwrap();
+    let (first, before) = PolicyGate::open_read(home.path(), "ws").unwrap();
+    let (second, parallel) = PolicyGate::open_read(home.path(), "ws").unwrap();
+    assert!(before.use_memory);
+    assert_eq!(parallel.policy_epoch, before.policy_epoch);
+    assert!(matches!(
+        peer_store::memory_migration_io::MemoryMigrationLock::acquire(
+            &home.path().join("project-runtime/memory-policy")
+        ),
+        Err(peer_store::StoreError::LockBusy)
+    ));
+    drop((first, second));
+
+    fs::write(&settings, br#"{"memory":{"enabled":false}}"#).unwrap();
+    let (_read, after) = PolicyGate::open_read(home.path(), "ws").unwrap();
+    assert!(!after.use_memory);
+    assert!(after.policy_epoch > before.policy_epoch);
 }
 
 #[test]
@@ -426,6 +458,22 @@ fn published_500_topics_cold_rebuild_and_hot_lookup() {
         "Published warm p95={p95:?}"
     );
     assert!(cold < Duration::from_secs(10), "Published cold={cold:?}");
+
+    // Editing a non-hit to duplicate a hit's ID must invalidate the warm
+    // manifest even if filename, size and last-write time are preserved.
+    let other = topics.join("43.md");
+    let modified = fs::metadata(&other).unwrap().modified().unwrap();
+    let original = fs::read_to_string(&other).unwrap();
+    fs::write(&other, original.replace("topic43", "topic42")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&other)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(find(42).is_empty());
+    fs::write(other, original).unwrap();
+    assert_eq!(find(42)[0]["id"], "topic42");
 }
 
 #[test]
@@ -449,6 +497,11 @@ fn g13_migrated_archive_guide_and_revoked_setting_are_erased() {
     .unwrap();
     let original: MemoryRef = serde_json::from_value(saved["learned"].clone()).unwrap();
     migration::migrate_rc46(home.path(), &|_| Ok(())).unwrap();
+    let archive = home
+        .path()
+        .join(format!("projects/{ws}/memory/_legacy/rc46/items.jsonl"));
+    assert!(fs::metadata(&archive).unwrap().permissions().readonly());
+    assert!(fs::read_to_string(&archive).unwrap().contains(text));
     let policy = policy::effective_memory_policy(home.path(), &ws);
     let db = migration::open_memory_governance(home.path()).unwrap();
     let source = peer_store::memory_markdown::MemoryMarkdown::open(
@@ -485,6 +538,7 @@ fn g13_migrated_archive_guide_and_revoked_setting_are_erased() {
     )
     .unwrap();
     assert!(source.stored_identity(&reference.id).unwrap().is_none());
+    assert!(fs::metadata(&archive).unwrap().permissions().readonly());
     fn scan(dir: &Path, needles: &[&str]) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();

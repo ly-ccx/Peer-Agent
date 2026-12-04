@@ -9,7 +9,7 @@ impl MemoryMigrationLock {
         platform::DirectoryGuard::lock_nonblocking(directory).map(Self)
     }
 
-    pub fn acquire_writer(directory: &Path) -> Result<Self, StoreError> {
+    pub fn acquire_shared(directory: &Path) -> Result<Self, StoreError> {
         platform::DirectoryGuard::lock_shared_nonblocking(directory).map(Self)
     }
 
@@ -65,6 +65,65 @@ pub fn protect_memory_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Publish a synced, same-directory replacement for a protected migration archive.
+/// The caller owns the migration lock and revalidates the expected bytes before each attempt.
+pub fn publish_memory_archive(
+    path: &Path,
+    mut draft: tempfile::NamedTempFile,
+    mut validate: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    draft.as_file().sync_all()?;
+    let mut retries = 0;
+    loop {
+        validate()?;
+        #[cfg(windows)]
+        let protection = writable_archive(path)?;
+        match draft.persist(path) {
+            Ok(file) => {
+                drop(file);
+                protect_memory_file(path)?;
+                return Ok(());
+            }
+            Err(error) => {
+                #[cfg(windows)]
+                if let Some((file, permissions)) = protection {
+                    // Restore the original object even if its name was changed.
+                    file.set_permissions(permissions)?;
+                }
+                if retries == 20 || !crate::lock::windows_lock_conflict(&error.error) {
+                    return Err(error.error);
+                }
+                draft = error.file;
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn writable_archive(path: &Path) -> io::Result<Option<(File, std::fs::Permissions)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(platform::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || platform::is_reparse_point(&metadata) {
+        return Err(io::Error::other("memory archive is not a regular file"));
+    }
+    let original = metadata.permissions();
+    if !original.readonly() {
+        return Ok(None);
+    }
+    let mut writable = original.clone();
+    writable.set_readonly(false);
+    file.set_permissions(writable)?;
+    Ok(Some((file, original)))
+}
+
 pub fn sync_memory_directory(path: &Path) -> io::Result<()> {
     platform::sync_dir(path)
 }
@@ -87,5 +146,42 @@ pub fn memory_sources_distinct(first: &Path, second: &Path) -> io::Result<bool> 
     #[cfg(windows)]
     {
         Ok(same_file::Handle::from_file(first)? != same_file::Handle::from_file(second)?)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+
+    #[test]
+    fn protected_archive_replacement_rechecks_after_a_sharing_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("items.jsonl");
+        fs::write(&archive, b"old complete archive").unwrap();
+        protect_memory_file(&archive).unwrap();
+        let mut blocking_reader = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                .open(&archive)
+                .unwrap(),
+        );
+        let mut draft = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        draft.write_all(b"clean complete archive").unwrap();
+        let mut attempts = 0;
+        publish_memory_archive(&archive, draft, || {
+            attempts += 1;
+            assert_eq!(fs::read(&archive).unwrap(), b"old complete archive");
+            assert!(fs::metadata(&archive).unwrap().permissions().readonly());
+            if attempts == 2 {
+                drop(blocking_reader.take());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read(&archive).unwrap(), b"clean complete archive");
+        assert!(fs::metadata(&archive).unwrap().permissions().readonly());
     }
 }

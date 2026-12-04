@@ -266,11 +266,37 @@ impl MemoryDirectory {
         name: &str,
         max: usize,
     ) -> Result<Option<(Vec<u8>, crate::files::FileIdentity)>> {
-        let Some(file) = self.open_file(name)? else {
+        #[cfg(unix)]
+        let entry = self.open_file(name)?;
+        #[cfg(windows)]
+        let entry = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // The directory chain is held without share-delete. Validate the
+            // entry on the opened no-follow handle, avoiding a separate path stat.
+            match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    super::FILE_FLAG_OPEN_REPARSE_POINT | super::FILE_FLAG_BACKUP_SEMANTICS,
+                )
+                .open(self.path.join(name))
+            {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(safe_io(error)),
+            }
+        };
+        let Some(file) = entry else {
             return Ok(None);
         };
-        let stamp = crate::files::from_metadata(&file.metadata().map_err(safe_io)?);
-        let mut bytes = Vec::new();
+        let metadata = file.metadata().map_err(safe_io)?;
+        if !plain_file(&metadata) {
+            return Err(Code::PathEscape);
+        }
+        let stamp = crate::files::from_metadata(&metadata);
+        if stamp.size > max as u64 {
+            return Err(Code::ParseWarning);
+        }
+        let mut bytes = Vec::with_capacity(stamp.size as usize + 1);
         file.take(max as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(safe_io)?;

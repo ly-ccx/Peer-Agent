@@ -747,16 +747,28 @@ mod tests {
             picker.handle_key(key(KeyCode::Enter), TuiLocale::ZhCn),
             ModelPickerEvent::None
         );
-        assert_eq!(picker.error.as_deref(), Some("当前模型不可用，已保留原配置。"));
+        assert_eq!(
+            picker.error.as_deref(),
+            Some("当前模型不可用，已保留原配置。")
+        );
         assert_eq!(
             picker.handle_key(key(KeyCode::Enter), TuiLocale::EnUs),
             ModelPickerEvent::None
         );
-        assert_eq!(picker.error.as_deref(), Some("Model unavailable. Your settings were kept."));
+        assert_eq!(
+            picker.error.as_deref(),
+            Some("Model unavailable. Your settings were kept.")
+        );
 
         // Move up, Tab effort to "high", Enter commits
-        assert_eq!(picker.handle_key(key(KeyCode::Up), TuiLocale::ZhCn), ModelPickerEvent::None);
-        assert_eq!(picker.handle_key(key(KeyCode::Tab), TuiLocale::ZhCn), ModelPickerEvent::None);
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Up), TuiLocale::ZhCn),
+            ModelPickerEvent::None
+        );
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Tab), TuiLocale::ZhCn),
+            ModelPickerEvent::None
+        );
         assert_eq!(
             picker.handle_key(key(KeyCode::Enter), TuiLocale::ZhCn),
             ModelPickerEvent::Select {
@@ -937,7 +949,10 @@ mod tests {
                 effort: Some("high".into()),
             }
         );
-        assert_eq!(picker.handle_key(key(KeyCode::Esc), TuiLocale::ZhCn), ModelPickerEvent::None);
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Esc), TuiLocale::ZhCn),
+            ModelPickerEvent::None
+        );
         assert!(picker.open);
         assert!(picker.query.is_empty());
         assert_eq!(

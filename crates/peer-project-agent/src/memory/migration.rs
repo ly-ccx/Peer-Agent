@@ -172,7 +172,7 @@ pub(super) fn legacy_write_guard(root: &Path) -> Result<MemoryMigrationLock> {
     }
     check(root)?;
     let directory = device_directory(root, UPGRADE_LOCK)?;
-    let lock = MemoryMigrationLock::acquire_writer(&directory)?;
+    let lock = MemoryMigrationLock::acquire_shared(&directory)?;
     check(root)?;
     lock.check(&directory)?;
     Ok(lock)
