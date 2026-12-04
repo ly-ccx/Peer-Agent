@@ -42,7 +42,7 @@ try {
   const origin = 'http://127.0.0.1:' + site.address().port;
   assert.ok(process.env.PEER_BROWSER_EXECUTABLE, 'set the controlled external Chrome executable');
   chrome = spawn(process.env.PEER_BROWSER_EXECUTABLE, [
-    '--user-data-dir=' + externalProfile, '--remote-debugging-port=0', '--headless=new', '--disable-background-networking',
+    '--user-data-dir=' + externalProfile, '--remote-debugging-port=0', '--headless=new', '--disable-background-networking', '--disable-breakpad',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-first-run', '--no-default-browser-check', origin,
   ], { env, stdio: 'ignore' });
   const deadline = Date.now() + 15000;
@@ -163,8 +163,13 @@ try {
   }
   if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
     const exited = once(chrome, 'exit');
-    chrome.kill('SIGTERM');
-    await exited;
+    const watchdog = setTimeout(() => chrome.kill('SIGKILL'), 3000);
+    try {
+      chrome.kill('SIGTERM');
+      await exited;
+    } finally {
+      clearTimeout(watchdog);
+    }
   }
   site.closeAllConnections();
   site.close();

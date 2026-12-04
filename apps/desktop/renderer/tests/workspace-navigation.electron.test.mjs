@@ -46,6 +46,7 @@ test('work directories and permissions settings are available through the RC.51 
         overflowY: getComputedStyle(el.parentElement).overflowY,
         headingVisible: el.querySelector('h2')?.getBoundingClientRect().top >=
           (el.closest('.settings-content,.bot-drawer-body')?.getBoundingClientRect().top ?? 0),
+        approvalFilterHeight: el.querySelector('.ws-approval-rules > label')?.getBoundingClientRect().height,
         footer: measured(document.querySelector('.bot-column-footer')),
         browser: browser && {
           ...measured(browser),
@@ -61,6 +62,7 @@ test('work directories and permissions settings are available through the RC.51 
     assert.ok(metrics[name].target.scrollWidth <= metrics[name].target.clientWidth);
     if (metrics[name].browser) {
       assert.equal(metrics[name].headingVisible, true);
+      assert.ok(metrics[name].approvalFilterHeight <= 26, 'the approval history filter stays on one line');
       const browser = metrics[name].browser;
       assert.deepEqual(browser.padding, ['13px', '13px']);
       assert.equal(browser.gap, 12);
@@ -74,17 +76,19 @@ test('work directories and permissions settings are available through the RC.51 
       await writeFile(path.join(output, 'geometry.json'), JSON.stringify(metrics, null, 2));
     }
   }
-  const projectRules = [];
+  let otherProjectRule;
   for (const [i, title] of ['当前项目文档', '其他项目文档'].entries()) {
     const { record } = await request('page.create', {
       operationId: randomUUID(), ownerBotId: bots[i], title, format: 'markdown', content: title,
     });
-    const { rule } = await request('vault.rules.upsert', {
-      operationId: randomUUID(),
-      rule: { botScope: { kind: 'bot', botId: bots[i] }, capability: 'local.page.update',
-        scopeConstraint: { kind: 'page_id', pageId: record.id }, decision: 'allow_always' },
-    });
-    projectRules.push(rule);
+    if (i === 1) {
+      const { rule } = await request('vault.rules.upsert', {
+        operationId: randomUUID(),
+        rule: { botScope: { kind: 'bot', botId: bots[i] }, capability: 'local.page.update',
+          scopeConstraint: { kind: 'page_id', pageId: record.id }, decision: 'allow_always' },
+      });
+      otherProjectRule = rule;
+    }
     await request('routine.create', {
       operationId: randomUUID(),
       definition: { name: title.replace('文档', '自动化'), prompt: '检查本项目进展', targetKind: 'bot', targetId: bots[i],
@@ -161,7 +165,21 @@ test('work directories and permissions settings are available through the RC.51 
   await settings.getByRole('textbox', { name: '新配置名称' }).fill('项目研究');
   await button('创建').click();
   await rules.getByText('项目研究', { exact: true }).waitFor();
-  for (const rule of projectRules) await rules.locator('#vault-rule-' + rule.id).waitFor();
+  const detail = await page.evaluate(workspaceId => window.peerAgent.projectAgentGet({ workspaceId }), bots[0]);
+  const { profiles } = await request('browser.control', {
+    workspaceId: bots[0], conversationId: detail.item.profile.agentConversationId, action: 'profiles',
+  });
+  const profileId = profiles.find(profile => profile.name === '项目研究').profileId;
+  const browserOrigin = 'https://research.example.test:443';
+  const { rule: browserRule } = await request('vault.rules.upsert', {
+    operationId: randomUUID(),
+    rule: { botScope: { kind: 'bot', botId: bots[0] }, capability: 'local.browser.observe',
+      scopeConstraint: { kind: 'browser_origin', scheme: 'https', host: 'research.example.test', port: 443,
+        targetKind: 'managed_isolated', profileId }, decision: 'allow_always' },
+  });
+  await rules.locator('#vault-rule-' + otherProjectRule.id).waitFor();
+  const globalRule = rules.locator('#vault-rule-' + browserRule.id);
+  await globalRule.getByText('网站 · ' + browserOrigin + ' · 配置 ' + profileId, { exact: true }).waitFor();
   for (const mode of ['light', 'dark']) {
     await theme(mode);
     await settings.evaluate(el => { el.scrollTop = 0; });
@@ -185,8 +203,8 @@ test('work directories and permissions settings are available through the RC.51 
   await botRules.getByRole('heading', { name: '规则与授权' }).waitFor();
   await botRules.getByRole('button', { name: '浏览器会话与配置' }).click();
   await botRules.getByText('项目研究', { exact: true }).waitFor();
-  const ownRule = botRules.locator('.ws-line').filter({ hasText: projectRules[0].scopeConstraint.pageId });
-  const otherRule = botRules.locator('.ws-line').filter({ hasText: projectRules[1].scopeConstraint.pageId });
+  const ownRule = botRules.locator('.ws-line').filter({ hasText: browserOrigin });
+  const otherRule = botRules.locator('.ws-line').filter({ hasText: otherProjectRule.scopeConstraint.pageId });
   await ownRule.waitFor();
   assert.equal(await otherRule.count(), 0);
   for (const mode of ['light', 'dark']) {
@@ -203,8 +221,8 @@ test('work directories and permissions settings are available through the RC.51 
   await ownRule.getByRole('button', { name: '撤销', exact: true }).click();
   await ownRule.waitFor({ state: 'detached' });
   const { items } = await request('vault.rules.list', { includeRevoked: true });
-  assert.ok(items.find(rule => rule.id === projectRules[0].id)?.revokedAt);
-  assert.equal(items.find(rule => rule.id === projectRules[1].id)?.revokedAt, undefined);
+  assert.ok(items.find(rule => rule.id === browserRule.id)?.revokedAt);
+  assert.equal(items.find(rule => rule.id === otherProjectRule.id)?.revokedAt, undefined);
   await page.keyboard.press('Escape');
   await until(() => profile.evaluate(el => el === document.activeElement), 'restore focus to Bot identity');
   await project(1).click();
