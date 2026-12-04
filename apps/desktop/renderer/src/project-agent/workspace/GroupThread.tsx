@@ -162,10 +162,18 @@ export function GroupThread({
   const [error, setError] = useState('');
   const [skill, setSkill] = useState<{ messageId: string; prompt: string; name: string }>();
   const input = useRef<HTMLTextAreaElement>(null);
+  const mentionCaret = useRef<number | null>(null);
   const attempt = useRef<{ signature: string; id: string } | undefined>(undefined);
   const [caret, setCaret] = useState(0);
   const [showMembers, setShowMembers] = useState(false);
   const [receipt, setReceipt] = useState('');
+  useLayoutEffect(() => {
+    const offset = mentionCaret.current;
+    if (offset === null) return;
+    mentionCaret.current = null;
+    input.current?.focus();
+    input.current?.setSelectionRange(offset, offset);
+  }, [text]);
   const match = !dismiss && /(?:^|\s)@([^\s@]*)$/u.exec(text.slice(0, caret));
   const candidates = match
     ? group.effectiveMembers.filter((m) => m.name.toLowerCase().includes(match[1].toLowerCase()))
@@ -186,6 +194,7 @@ export function GroupThread({
     const replacement = token + ' ';
     const next = text.slice(0, start) + replacement + text.slice(caret);
     const offset = start + replacement.length;
+    mentionCaret.current = offset;
     setText(next);
     setCaret(offset);
     setMentions(current => [
@@ -195,8 +204,6 @@ export function GroupThread({
         ...item, start: item.start + offset - caret, end: item.end + offset - caret,
       })),
     ]);
-    input.current?.focus();
-    requestAnimationFrame(() => input.current?.setSelectionRange(offset, offset));
   };
   const act = async (fn: () => Promise<void>) => {
     if (acting.current) return;
