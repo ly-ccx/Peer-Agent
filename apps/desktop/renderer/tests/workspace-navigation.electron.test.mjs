@@ -104,7 +104,7 @@ test('work directories and permissions settings are available through the RC.51 
   assert.equal(await footer.locator('.ws-footer-version').count(), 1);
   assert.equal(await footer.locator('.bot-dock-theme').count(), 1);
   const docEntry = work.getByRole('button', { name: '产出与文档', exact: true });
-  const automationEntry = work.getByRole('button', { name: '自动化与守望', exact: true });
+  const automationEntry = work.getByRole('button', { name: '自动任务与事件提醒', exact: true });
   await docEntry.waitFor();
   await automationEntry.waitFor();
   for (const mode of ['light', 'dark']) {

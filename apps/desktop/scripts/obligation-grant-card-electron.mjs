@@ -146,9 +146,8 @@ app.whenReady().then(async () => {
     define: { 'process.env.NODE_ENV': '"production"' },
     loader: { '.css': 'empty', '.png': 'dataurl', '.jpg': 'dataurl', '.svg': 'dataurl', '.gif': 'dataurl', '.webp': 'dataurl' },
     plugins: [{ name: 'stub-assets', setup(builder) {
-      builder.onResolve({ filter: /\/ui\/icons$/ }, () => ({ path: 'icons', namespace: 'stub' }));
       builder.onResolve({ filter: /\?raw$/ }, () => ({ path: 'raw', namespace: 'stub' }));
-      builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export function PeerIcon(){return null} export default ""', loader: 'js' }));
+      builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default ""', loader: 'js' }));
     } }],
   });
   const win = createWindow({ width: 1280, height: 900, show: true, webPreferences: {

@@ -2,7 +2,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { useEffect, useState } from 'react';
 import type { MatterActivity } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
-import { PeerIcon } from '../../ui/icons';
+import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import type { MatterTarget } from '../state/botNavigationState';
 import { MatterBadge, MatterTime } from './MatterPrimitives';
 import { MatterEvidence } from './MatterEvidence';
@@ -53,7 +53,7 @@ export function MatterDeliveryCard({ workspaceId, anchor, i18n, onOpen, onEviden
   return <article className="matter-delivery" data-matter-delivery={`${matterId}:${activityId}`}>
     <div className="matter-caption"><MatterTime value={activity.createdAt} isZh={isZh} /></div>
     <div className="matter-heading">
-      <div className="matter-row-head"><MatterBadge status="delivered" isZh={isZh} /><strong>{matterDisplayTitle(target)}</strong></div>
+      <div className="matter-row-head"><CraftedObjectIcon kind="matter" /><MatterBadge status="delivered" isZh={isZh} /><strong>{matterDisplayTitle(target)}</strong></div>
       <button type="button" className="matter-ghost" onClick={() => onOpen(target)}>
         {isZh ? '查看任务书' : 'View Matter'} #{target.number} <PeerIcon name="arrowRight" size={12} />
       </button>

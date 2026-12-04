@@ -765,3 +765,6 @@
 .ws-dialog .ws-line > button[aria-pressed='true'] { background: var(--control-fill); border-color: transparent; }
 .ws-dialog footer { justify-content: flex-end; }
 .ws-dialog footer button[type='submit'] { background: var(--state-active-on); color: var(--paper-sheet); }
+
+.ws-page-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; text-align: start; }
+.ws-page-title span { overflow-wrap: anywhere; }
