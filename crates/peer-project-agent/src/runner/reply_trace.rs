@@ -17,23 +17,50 @@ fn clean(text: &str) -> Option<String> {
     (!redacted.is_empty() && memory_secret_reason(&redacted).is_none()).then_some(redacted)
 }
 
+fn has_absolute_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+fn trace_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let drive_path = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    if has_absolute_drive(drive_path) {
+        return format!(
+            "{}{}",
+            drive_path[..1].to_ascii_uppercase(),
+            &drive_path[1..]
+        );
+    }
+    normalized
+}
+
+fn relative_to<'a>(path: &'a str, root: &Path) -> Option<&'a str> {
+    let root = trace_path(root.to_str()?);
+    // Trace arguments can use a path syntax unrelated to the host OS.
+    let is_absolute = |s: &str| s.starts_with('/') || has_absolute_drive(s);
+    if !is_absolute(&root) || !is_absolute(path) {
+        return None;
+    }
+    let root = root.trim_end_matches('/');
+    let suffix = path.strip_prefix(root)?;
+    if suffix.is_empty() {
+        Some(suffix)
+    } else {
+        suffix
+            .strip_prefix('/')
+            .map(|tail| tail.trim_start_matches('/'))
+    }
+}
+
 fn relative(path: &str, workspace: &Path, data: &Path) -> String {
-    let input = Path::new(path);
-    if data.is_absolute()
-        && let Ok(relative) = input.strip_prefix(data)
-    {
-        return format!(".peer-agent/{}", relative.display());
+    let normalized = trace_path(path);
+    if let Some(relative) = relative_to(&normalized, data) {
+        return format!(".peer-agent/{relative}");
     }
-    if workspace.is_absolute()
-        && let Ok(relative) = input.strip_prefix(workspace)
-    {
-        return if relative.as_os_str().is_empty() {
-            ".".into()
-        } else {
-            relative.display().to_string()
-        };
+    if let Some(relative) = relative_to(&normalized, workspace) {
+        return if relative.is_empty() { "." } else { relative }.to_owned();
     }
-    path.split_once("/.peer-agent/").map_or_else(
+    normalized.split_once("/.peer-agent/").map_or_else(
         || path.to_owned(),
         |(_, tail)| format!(".peer-agent/{tail}"),
     )
@@ -213,6 +240,50 @@ pub(super) fn complete(trace: &mut ReplyTraceTool, output: &Value, successful: b
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn trace_paths_are_relative_across_host_path_syntaxes() {
+        let cases = [
+            ("/repo/x", "/repo/x/crates/lib.rs:412", "crates/lib.rs:412"),
+            (
+                r"C:\repo\x",
+                r"C:\repo\x\crates\lib.rs:412",
+                "crates/lib.rs:412",
+            ),
+            (
+                r"C:/repo\x/",
+                r"c:\repo/x\crates/lib.rs:412",
+                "crates/lib.rs:412",
+            ),
+            (
+                r"\\?\C:\repo\x",
+                r"C:\repo\x\crates\lib.rs:412",
+                "crates/lib.rs:412",
+            ),
+            ("/repo/x", r"/repo\x/crates\lib.rs:412", "crates/lib.rs:412"),
+            ("/repo/x", "/repo/xyz/lib.rs:412", "/repo/xyz/lib.rs:412"),
+            (
+                r"C:\repo\x",
+                r"D:\repo\x\lib.rs:412",
+                r"D:\repo\x\lib.rs:412",
+            ),
+            ("C:/", "C:/lib.rs:412", "lib.rs:412"),
+            ("C:/", "C:", "C:"),
+            ("repo/x", "repo/x/crates/lib.rs", "repo/x/crates/lib.rs"),
+            ("/repo/x", "/repo/x", "."),
+        ];
+        for (root, path, expected) in cases {
+            assert_eq!(relative(path, Path::new(root), Path::new("")), expected);
+        }
+        assert_eq!(
+            relative(
+                r"C:\repo\x\.peer-agent\logs/trace.jsonl",
+                Path::new("C:/repo/x"),
+                Path::new("C:/repo/x/.peer-agent"),
+            ),
+            ".peer-agent/logs/trace.jsonl",
+        );
+    }
 
     #[test]
     fn extracts_commands_paths_and_structured_errors_after_redaction() {

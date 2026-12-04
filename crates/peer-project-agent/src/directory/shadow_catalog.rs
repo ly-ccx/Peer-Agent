@@ -76,6 +76,11 @@ fn shadow_directory_catalog_and_registry() {
     let cold = t.elapsed();
     assert_eq!(first, oracle);
     assert_eq!(DIRECTORY_BODY_ROWS.get(), 24000);
+    // Independent catalog passes must not age or evict these verified histories.
+    let other_home = tempfile::tempdir().unwrap();
+    let other = BotDirectory::new(other_home.path());
+    assert!(other.project_rows(&sessions).is_empty());
+    assert!(other.project_rows(&sessions).is_empty());
     DIRECTORY_BODY_ROWS.set(0);
     let t = Instant::now();
     let second = fast();

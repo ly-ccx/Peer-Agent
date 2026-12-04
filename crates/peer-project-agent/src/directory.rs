@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 const PREVIEW_MAX: usize = 80;
@@ -971,12 +971,16 @@ impl DirectoryFacts {
     }
 }
 
+type DirectoryHistories =
+    crate::search_cache::SearchSourceCache<(String, String), [SourceRevision; 2], DirectoryFacts>;
+
 pub struct BotDirectory {
     data_home: PathBuf,
     profiles: BotProfileStore,
     registry: ProjectRegistry,
     conversations: ConversationStore,
     approvals: ApprovalStore,
+    histories: Mutex<DirectoryHistories>,
 }
 
 fn retry_version_changed<T>(
@@ -1018,6 +1022,7 @@ impl BotDirectory {
             registry: ProjectRegistry::new(&home),
             conversations: ConversationStore::new(&home),
             approvals: ApprovalStore::new(&home),
+            histories: Mutex::new(DirectoryHistories::new(32 * 1024 * 1024)),
             data_home: home,
         }
     }
@@ -2149,14 +2154,9 @@ impl BotDirectory {
         &self,
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
     ) -> Vec<BotRowProjection> {
-        type Histories = crate::search_cache::SearchSourceCache<
-            (PathBuf, String, String),
-            [SourceRevision; 2],
-            DirectoryFacts,
-        >;
-        static HISTORIES: OnceLock<Mutex<Histories>> = OnceLock::new();
-        let histories = HISTORIES.get_or_init(|| Mutex::new(Histories::new(32 * 1024 * 1024)));
-        let cache = || histories.lock().unwrap_or_else(|e| e.into_inner());
+        // Cache aging describes one complete catalog pass. Concurrent reads of
+        // this directory share the pass lock, and other directories own their caches.
+        let mut cache = self.histories.lock().unwrap_or_else(|e| e.into_inner());
         let index = self.conversations.full_history_index().ok();
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let mut rows = Vec::new();
@@ -2168,12 +2168,12 @@ impl BotDirectory {
                 continue;
             }
             let id = profile.agent_conversation_id.as_deref().unwrap_or("");
-            let key = (self.data_home.clone(), workspace.clone(), id.to_owned());
+            let key = (workspace.clone(), id.to_owned());
             let stamp = index
                 .as_ref()
                 .filter(|i| i.contains(id))
                 .and_then(|_| self.conversations.history_body_revision(id).ok());
-            let cached = stamp.as_ref().and_then(|s| cache().get(&key, s, |_| true));
+            let cached = stamp.as_ref().and_then(|s| cache.get(&key, s, |_| true));
             let facts = cached.unwrap_or_else(|| {
                 let indexed = index
                     .as_ref()
@@ -2200,7 +2200,7 @@ impl BotDirectory {
                             .sum::<usize>()
                             .saturating_mul(16)
                     };
-                    cache().insert(
+                    cache.insert(
                         key,
                         stamp,
                         Arc::clone(&facts),
@@ -2218,7 +2218,7 @@ impl BotDirectory {
                 Some(&facts.row),
             ));
         }
-        cache().finish_pass();
+        cache.finish_pass();
         rows
     }
 
