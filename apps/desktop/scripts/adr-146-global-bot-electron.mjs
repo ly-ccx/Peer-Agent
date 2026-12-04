@@ -376,9 +376,7 @@ async function concierge(theme, narrow = false) {
   await globalRow().waitFor({ state: 'detached' });
   assert.equal(await pin.isDisabled(), true);
   assert.equal(await draft().inputValue(), '跳转回来继续写');
-  await page.locator('.bot-app-menu-button').click();
-  const menu = page.locator('.bot-app-menu-menu');
-  await menu.getByRole('menuitem').first().click();
+  await page.locator('.bot-settings-button').click();
   const restore = page.getByRole('switch', { name: '在侧栏显示全局助手', exact: true });
   await restore.scrollIntoViewIfNeeded();
   await restore.click();

@@ -97,3 +97,9 @@ test('explicit catalog performance flags override the environment in every mode'
   }
   assert.deepEqual(parseSmokeMode(['--no-enforce-catalog-perf', '--output', 'report.json']).args, ['--output', 'report.json']);
 });
+
+test('pnpm separator is accepted before strict smoke arguments', () => {
+  const args = ['--l2-shard', '4/4', '--no-enforce-catalog-perf'];
+  assert.deepEqual(parseSmokeMode(['--', ...args]), parseSmokeMode(args));
+  assert.throws(() => parseSmokeMode(['--', ...args, '--recovery-only']));
+});

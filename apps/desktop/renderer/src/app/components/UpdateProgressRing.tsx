@@ -1,7 +1,7 @@
 import type { UpdaterDownloadStage } from '@peer-agent/protocol';
 
 const geometry = {
-  md: { diameter: 28, radius: 11.5, strokeWidth: 2.75 },
+  md: { diameter: 24, radius: 10, strokeWidth: 2.5 },
   sm: { diameter: 16, radius: 6.25, strokeWidth: 2 },
   xs: { diameter: 14, radius: 5.25, strokeWidth: 2 },
 } as const;

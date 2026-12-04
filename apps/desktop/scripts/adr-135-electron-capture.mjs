@@ -1,3 +1,4 @@
+import { setBotTheme } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -139,7 +140,7 @@ try {
   await page.locator('.conversation-search').waitFor({ state: 'hidden' });
 
   const theme = async (value) => {
-    if (await page.locator('html').getAttribute('data-theme') !== value) await page.locator('.bot-dock-theme').click();
+    if (await page.locator('html').getAttribute('data-theme') !== value) await setBotTheme(page, value);
     await page.locator(`html[data-theme="${value}"]`).waitFor({ state: 'attached' });
   };
   const shot = async (surface, scheme) => {

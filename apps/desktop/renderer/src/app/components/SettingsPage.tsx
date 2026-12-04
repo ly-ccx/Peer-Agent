@@ -4,6 +4,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocaleCode } from '@peer-agent/protocol';
 import { useState } from 'react';
 import { UnsavedChangesProvider, useGuardedNavigation } from '../../ui/forms/UnsavedChanges';
+import { Overlay } from './Overlay';
 import { deferPanel } from './deferPanel';
 import { PeerIcon } from '../../ui/icons';
 const AppearancePanel = deferPanel(() => import('../../appearance/AppearancePanel').then(module => ({ default: module.AppearancePanel })));
@@ -75,6 +76,8 @@ function SettingsPageContent({
   ruleId,
   onBack,
   onOpenBot,
+  onOpenHistory,
+  onOpenCapabilities,
   onLocaleChanged,
   onReplyLanguageChanged,
   onSystemInstructionsChanged,
@@ -89,6 +92,8 @@ function SettingsPageContent({
   readonly ruleId?: string;
   readonly onOpenBot: (workspaceId: string) => void;
   readonly onBack: () => void;
+  readonly onOpenHistory?: () => void;
+  readonly onOpenCapabilities?: () => void;
   readonly onLocaleChanged: () => Promise<void> | void;
   readonly onReplyLanguageChanged?: (replyLanguage: string) => void;
   readonly onSystemInstructionsChanged?: (value: string) => void;
@@ -138,8 +143,8 @@ function SettingsPageContent({
     },
   ];
   const keywords: Record<SettingsSection, string> = {
-    general:'界面语言 回复语言 机器人 主动性 勿扰时段 每日摘要 交互结果 输入预测 建议 language reply quiet hours digest prediction',
-    appearance:'主题 外观 模式 亮色 深色 跟随系统 玻璃 透明 字号 代码字体 差异标记 theme dark light font size glass diff',
+    general:'外观 主题 浅色 深色 跟随系统 theme appearance light dark system 界面语言 回复语言 机器人 主动性 勿扰时段 每日摘要 交互结果 输入预测 建议 language reply quiet hours digest prediction',
+    appearance:'外观 玻璃 透明 字号 代码字体 差异标记 appearance font size glass diff',
     instructions:'系统指令 自定义指令 个人偏好 personalization instructions',
     shortcuts:'应用内快捷键 新建任务 恢复默认 键盘 shortcut new task keyboard',
     providers:'模型渠道 连接 服务商 API Key 登录 自定义兼容接口 上下文 推理 定价 成本 多模态 备用视觉 provider model connection vision reasoning',
@@ -161,7 +166,7 @@ function SettingsPageContent({
     <div className="settings-page">
       <aside className="settings-nav" aria-label={i18n.t('app.settings')}>
         <header className="settings-nav-header">
-          <button type="button" onClick={() => navigate(onBack)} aria-label={i18n.t('app.settings')}>
+          <button type="button" onClick={() => navigate(onBack)} aria-label={i18n.t('app.settings')} data-overlay-autofocus>
             <PeerIcon name="back" size={18} />
             <strong>{i18n.t('app.settings')}</strong>
           </button>
@@ -199,6 +204,16 @@ function SettingsPageContent({
               </section>
             ))
           )}
+          {!normalizedQuery && (onOpenHistory || onOpenCapabilities) ? (
+            <section className="settings-nav-group">
+              {onOpenHistory ? <button type="button" className="settings-nav-item" onClick={() => navigate(onOpenHistory)}>
+                {i18n.t('projectAgent.list.history')}
+              </button> : null}
+              {onOpenCapabilities ? <button type="button" className="settings-nav-item" onClick={() => navigate(onOpenCapabilities)}>
+                {i18n.t('projectAgent.list.capabilities')}
+              </button> : null}
+            </section>
+          ) : null}
         </nav>
       </aside>
 
@@ -254,6 +269,27 @@ function SettingsPageContent({
   );
 }
 
-export function SettingsPage(props: Parameters<typeof SettingsPageContent>[0]) {
-  return <UnsavedChangesProvider i18n={props.i18n}><SettingsPageContent {...props} /></UnsavedChangesProvider>;
+type SettingsPageProps = Parameters<typeof SettingsPageContent>[0];
+
+function SettingsDialog(props: SettingsPageProps) {
+  const navigate = useGuardedNavigation();
+  return (
+    <Overlay
+      ariaLabel={props.i18n.t('app.settings')}
+      panelClassName="app-settings-page"
+      backdropClassName="settings-backdrop"
+      closeOnBackdrop={false}
+      onClose={props.onBack}
+      onEscape={requestClose => {
+        navigate(requestClose);
+        return true;
+      }}
+    >
+      {({ requestClose }) => <SettingsPageContent {...props} onBack={requestClose} />}
+    </Overlay>
+  );
+}
+
+export function SettingsPage(props: SettingsPageProps) {
+  return <UnsavedChangesProvider i18n={props.i18n}><SettingsDialog {...props} /></UnsavedChangesProvider>;
 }

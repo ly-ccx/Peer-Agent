@@ -47,6 +47,7 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
   const button = page.locator('.ws-footer-version .bot-upgrade');
   const tooltip = page.getByRole('tooltip').and(page.locator('.update-progress-tooltip'));
   const ring = page.locator('.bot-upgrade .update-progress-ring');
+  const version = await page.locator('.bot-version-subtitle').textContent();
   const resizer = page.locator('.bot-column-resizer');
   const theme = (value) => page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, value);
   const settle = (percent) => until(() => ring.getAttribute('data-percent'), value => Number(value) === percent);
@@ -116,18 +117,19 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
     const measurement = await page.evaluate(readRing);
     assert.equal(measurement.strokeLinecap, 'round');
     assert.equal(measurement.fill, 'none');
-    assert.equal(measurement.width, '28');
-    assert.equal(measurement.transform, 'rotate(-90 14 14)');
-    assert.ok(Math.abs(measurement.dashOffset - 2 * Math.PI * 11.5 * 0.62) < 0.00001);
+    assert.equal(measurement.width, '24');
+    assert.equal(measurement.transform, 'rotate(-90 12 12)');
+    assert.ok(Math.abs(measurement.dashOffset - 2 * Math.PI * 10 * 0.62) < 0.00001);
     assert.equal(measurement.backgroundImage, 'none');
-    assert.equal(measurement.subtitle.text, '48.2 / 126.4 MB');
+    assert.equal(measurement.subtitle.text, version);
     assert.ok(measurement.subtitle.scrollWidth <= measurement.subtitle.clientWidth);
     assert.ok(measurement.tooltip.portal);
     assert.equal(measurement.tooltip.pointerEvents, 'none');
     assert.match(measurement.tooltip.text, /48\.2 \/ 126\.4 MB · 6\.4 MB\/s/);
     assert.match(measurement.tooltip.text, /剩余约 12 秒 · 点击查看详情/);
     assert.ok(measurement.tooltip.left >= 0 && measurement.tooltip.right <= measurement.viewport.width
-      && measurement.tooltip.top >= measurement.button.bottom && measurement.tooltip.bottom <= measurement.viewport.height);
+      && measurement.tooltip.top >= 0 && measurement.tooltip.bottom <= measurement.viewport.height
+      && (measurement.tooltip.top >= measurement.button.bottom || measurement.tooltip.bottom <= measurement.button.top));
     audit.theme[appearance] = measurement;
     audit.screenshots.push(await screenshot(name));
     await page.mouse.move(1, 1);
@@ -150,8 +152,7 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
   } });
 
   await theme('dark');
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await page.getByRole('button', { name: '更新与关于', exact: true }).click();
   const inline = page.locator('.updater-inline-progress');
   await inline.waitFor();
@@ -163,8 +164,8 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
   await theme('light');
   await resizer.press('Home');
   await page.waitForFunction(() => Math.round(document.querySelector('.bot-column')?.getBoundingClientRect().width) === 240);
-  await page.locator('.bot-new').focus();
-  await page.keyboard.press('Shift+Tab');
+  await page.locator('.bot-settings-button').focus();
+  await page.keyboard.press('Tab');
   await tooltip.waitFor();
   assert.equal(await button.evaluate(node => document.activeElement === node), true);
   assert.ok(await button.getAttribute('aria-describedby'));
@@ -173,13 +174,14 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
   assert.equal(Math.round(column.width), 240);
   assert.ok(narrow.subtitle.scrollWidth <= narrow.subtitle.clientWidth);
   assert.ok(narrow.tooltip.left >= 0 && narrow.tooltip.right <= narrow.viewport.width);
-  assert.ok(narrow.tooltip.top >= narrow.button.bottom && narrow.tooltip.bottom <= narrow.viewport.height);
+  assert.ok(narrow.tooltip.top >= 0 && narrow.tooltip.bottom <= narrow.viewport.height
+    && (narrow.tooltip.top >= narrow.button.bottom || narrow.tooltip.bottom <= narrow.button.top));
   audit.narrow = { ...narrow, columnWidth: column.width, keyboardFocus: true };
   await tooltip.evaluate(async node => { await Promise.all(node.getAnimations().map(animation => animation.finished)); });
   audit.screenshots.push(await screenshot('05-ring-closeup-240px.png', { clip: {
-    x: 0, y: Math.max(0, Math.floor(narrow.button.top) - 16),
+    x: 0, y: Math.max(0, Math.floor(Math.min(narrow.tooltip.top, narrow.button.top)) - 12),
     width: Math.ceil(Math.max(column.width, narrow.tooltip.right) + 12),
-    height: Math.ceil(narrow.tooltip.bottom - narrow.button.top + 28),
+    height: Math.ceil(Math.max(narrow.tooltip.bottom, narrow.button.bottom) - Math.min(narrow.tooltip.top, narrow.button.top) + 24),
   } }));
   await page.keyboard.press('Escape');
   await tooltip.waitFor({ state: 'detached' });
@@ -208,11 +210,12 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
   const verification = await page.evaluate(readRing);
   assert.equal(verification.displayed, 100);
   assert.equal(verification.dashOffset, 0);
-  assert.equal(verification.subtitle.text, '正在校验安装包…');
+  assert.equal(verification.subtitle.text, version);
+  assert.equal(await button.getAttribute('aria-label'), '正在校验安装包…');
   assert.equal(await ring.locator('.update-progress-ring-arc').evaluate(node => getComputedStyle(node).animationName), 'none');
   await emitUpdaterEvent(connectUpdateFixture);
   await setProgress({ totalBytes: undefined, percent: 0, bytesPerSecond: undefined });
-  await until(() => page.locator('.bot-version-subtitle').textContent(), text => text === '已下载 48.2 MB');
+  await until(() => button.getAttribute('aria-label'), text => text === '已下载 48.2 MB');
   assert.equal(await page.locator('.bot-upgrade-value').count(), 0, 'unknown total must not imply zero percent');
   audit.unknownTotal = await page.evaluate(readRing);
   audit.reducedMotion = { directJump: jumps, verificationPulseDisabled: true };
@@ -221,7 +224,11 @@ export async function auditUpdaterProgress({ page, emitUpdaterEvent, until, repo
 
   await page.reload();
   await settle(38);
-  assert.equal((await page.evaluate(readRing)).subtitle.text, '48.2 / 126.4 MB');
+  assert.equal((await page.evaluate(readRing)).subtitle.text, version);
+  await button.hover();
+  await tooltip.waitFor();
+  assert.match(await tooltip.textContent(), /48\.2 \/ 126\.4 MB · 6\.4 MB\/s/);
+  await page.mouse.move(1, 1);
   audit.reloadRestoredTelemetry = true;
   await emitUpdaterEvent(null, { operation: 'save-status-fixture', snapshot: null });
   await emitUpdaterEvent({ type: 'update-downloaded', version: release.version });

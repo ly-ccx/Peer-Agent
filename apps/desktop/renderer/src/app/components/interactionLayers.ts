@@ -39,7 +39,7 @@ export function createInteractionLayers() {
 }
 
 export const interactionLayers = createInteractionLayers();
-const inertBefore = new Map<HTMLElement, boolean>();
+const inertByBoundary = new Set<HTMLElement>();
 let observer: MutationObserver | null = null;
 
 /** Native inert also hides background controls from accessibility navigation. */
@@ -51,11 +51,14 @@ export function synchronizeModalBoundary() {
     if (!(child instanceof HTMLElement) || ['SCRIPT', 'STYLE', 'LINK'].includes(child.tagName)) continue;
     if (!allowed.some(root => child.contains(root))) blocked.add(child);
   }
-  for (const [node, hadInert] of inertBefore) if (!blocked.has(node)) {
-    node.toggleAttribute('inert', hadInert); inertBefore.delete(node);
+  for (const node of inertByBoundary) if (!blocked.has(node)) {
+    node.removeAttribute('inert');
+    inertByBoundary.delete(node);
   }
   for (const node of blocked) {
-    if (!inertBefore.has(node)) inertBefore.set(node, node.hasAttribute('inert'));
+    // An exiting surface owns its own inert attribute until it reopens.
+    if (node.hasAttribute('inert')) continue;
+    inertByBoundary.add(node);
     node.setAttribute('inert', '');
   }
   if (modal && !observer && typeof MutationObserver !== 'undefined') {

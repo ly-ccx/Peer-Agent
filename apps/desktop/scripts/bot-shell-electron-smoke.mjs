@@ -642,8 +642,7 @@ async function checkRetiredQuickChat({ legacySettings = false } = {}) {
     assert.equal(Object.hasOwn(shortcuts, 'quickChat'), false);
     assert.equal(shortcuts.newTask, 'CommandOrControl+T');
     report.quickChatRetirement.legacySettingsIgnored = true;
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await checkQuickChatShortcutSettingsAbsent({ page, report });
   }
   report.checks.push('former Quick Chat accelerator is released and no floating window is created');
@@ -900,13 +899,21 @@ const fullSuites = [
     };
     await captureShell('light', 'bot-shell-paper-light.png');
     await captureShell('dark', 'bot-shell-obsidian-dark.png');
+    if (workSurfaces) {
+      // Updater locale and appearance writes advance the settings fingerprint.
+      // Observe its Core policy generation before the drawer starts concurrent memory reads.
+      report.shellSettingsMemoryReadiness = await until(
+        () => page.evaluate(workspaceId => window.peerAgent.projectMemoryPolicy({ workspaceId }), fixture.bots[0].workspaceId),
+        result => result.ok && result.policy.useMemory,
+      );
+    }
     await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
     assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
     await page.screenshot({ path: path.join(root, 'bot-profile.png') });
     if (workSurfaces) await checkBotMemoryPolicy({ page, until, report, captureDirectory: artifactDirectory || root, home, bot: fixture.bots[0], nativeCore, open: true });
     await page.locator(BOT_DETAIL_CLOSE).click();
     report.checks.push('Bot settings opens configuration directly');
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
     await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
@@ -1139,8 +1146,7 @@ try {
   } else if (args.includes('--image-permission-only')) {
     throw Error('The retained Bot image permission checks require the A-level native view_image migration. Use --native-classic-image-only for the current Classic authorization path.');
   } else if (sharedUiOnly) {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).click();
     await page.getByRole('button', { name: '刷新诊断', exact: true }).click();
     await page.locator('.project-diagnostics__summary').waitFor();
@@ -1193,8 +1199,7 @@ try {
     await page.locator('.bot-composer textarea').waitFor();
     await checkBotChatDetails({ page, app, until, report, captureDirectory: root, conversationFile: fixtureConversation });
   } else if (args.includes('--fallback-vision-only')) {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
   } else if (updaterOnly) {
     await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home,

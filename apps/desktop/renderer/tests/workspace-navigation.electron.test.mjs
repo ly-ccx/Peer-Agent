@@ -100,9 +100,9 @@ test('work directories and permissions settings are available through the RC.51 
   await work.getByRole('heading', { name: '工作现场' }).waitFor();
   assert.equal(await page.locator('.ws-utils').count(), 0);
   const footer = page.locator('.bot-column-footer');
-  assert.equal(await footer.locator('.bot-app-menu-button').count(), 1);
+  assert.equal(await footer.locator('.bot-settings-button').count(), 1);
   assert.equal(await footer.locator('.ws-footer-version').count(), 1);
-  assert.equal(await footer.locator('.bot-dock-theme').count(), 1);
+  assert.equal(await footer.getByRole('button').count(), 1, 'the idle footer exposes only Settings');
   const docEntry = work.getByRole('button', { name: '产出与文档', exact: true });
   const automationEntry = work.getByRole('button', { name: '自动任务与事件提醒', exact: true });
   await docEntry.waitFor();
@@ -153,8 +153,7 @@ test('work directories and permissions settings are available through the RC.51 
   // Include the complete ledger and browser card in the settings evidence.
   // The separate browser controls regression verifies scrolling at 960px.
   await page.setViewportSize({ width: 1440, height: 1080 });
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await button('规则与授权').click();
   const editor = rules.getByRole('textbox', { name: '全局规则' });
   await editor.fill('交还工作时说明已核对的结果和待确认事项。');

@@ -39,7 +39,7 @@ export async function checkBotImageLifecycle({ page, until, report, captureDirec
     if (scenario === 'ALLOW' || scenario === 'TASK') {
       await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `image-live-wait-${scenario === 'TASK' ? '760-light' : '1280-dark'}.png`) });
       if (scenario === 'ALLOW') {
-        await page.locator('.bot-dock-needs').click();
+        await page.locator('.bot-sidebar-attention').click();
         const attention = page.getByRole('dialog', { name: '需要你处理', exact: true }); await attention.waitFor();
         const permission = attention.locator(`[data-attention-id="card:approval:${approvalId}"]`);
         await permission.waitFor();

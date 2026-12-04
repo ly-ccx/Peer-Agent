@@ -59,8 +59,8 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
     await until(() => page.evaluate(() => window.peerAgent.projectAgentListHistory({ unscoped: true })), result => mode === 'unavailable' ? !result.ok : mode === 'empty' ? result.history?.length === 0 : result.history?.length === 48);
   };
   const openHistory = async () => {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '历史对话', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
+    await page.locator('.settings-nav').getByRole('button', { name: '历史对话', exact: true }).click();
     await page.locator('.bot-history-sheet').waitFor();
     await until(() => page.locator('.bot-history-sheet').evaluate(node => node.getAnimations().filter(animation => animation.playState === 'running').length), count => count === 0);
   };
@@ -117,7 +117,7 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   await sheet.screenshot({ path: path.join(captureDirectory, 'history-narrow-large.png') });
   await page.evaluate(font => { document.documentElement.style.fontSize = font; }, font); await page.setViewportSize(viewport);
   await closeHistory();
-  assert.equal(await page.locator('.bot-app-menu-button').evaluate(node => node === document.activeElement), true);
+  assert.equal(await page.locator('.bot-settings-button').evaluate(node => node === document.activeElement), true);
   await changeHistory('unavailable'); await openHistory();
   await until(() => sheet.locator('.bot-history-empty').innerText(), text => text.includes('暂时无法读取历史对话'));
   assert.equal(await sheet.locator('.bot-history-row').count(), 0);
@@ -127,7 +127,7 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   await until(() => sheet.locator('.bot-history-empty').innerText(), text => text.includes('没有可继续的历史对话'));
   await page.keyboard.press('Escape'); await sheet.waitFor({ state: 'detached' });
   await changeHistory('normal');
-  checks.push('light/dark and 390px large type fit; transient read failure can retry, true empty stays distinct, close/Escape restore the app-menu focus');
+  checks.push('light/dark and 390px large type fit; transient read failure can retry, true empty stays distinct, close/Escape restore the sidebar Settings focus');
 
   await page.evaluate(({ theme, palette }) => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.palette = palette; }, { theme, palette });
   await page.setViewportSize({ width: 900, height: viewport.height });

@@ -1,3 +1,4 @@
+import { setBotTheme } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -188,7 +189,7 @@ function decision() { return page.locator('.bot-task-workspace .bot-coordination
 
 async function shot(name, theme) {
   const file = path.join(screenshots, name + '.png');
-  if (await page.locator('html').getAttribute('data-theme') !== theme) await page.locator('.bot-dock-theme').click();
+  if (await page.locator('html').getAttribute('data-theme') !== theme) await setBotTheme(page, theme);
   await page.locator(`html[data-theme="${theme}"]`).waitFor({ state: 'attached' });
   if (name.includes('coordination-log-expanded')) {
     const timeline = coordinationLog().locator('.bot-coordination-entries[aria-busy="false"]');

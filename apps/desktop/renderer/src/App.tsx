@@ -299,6 +299,8 @@ function MainApp() {
   useEffect(() => clientApi.onAutomationOpenRun(openAutomationRun), [openAutomationRun]);
   const [settingsRoute, setSettingsRoute] = useState<{ section: SettingsSection; ruleId?: string }>({ section: 'general' });
   const settingsTrigger = useRef<HTMLElement | null>(null);
+  const restoreSettingsFocus = useRef(false);
+  const [botHistoryOpen, setBotHistoryOpen] = useState(false);
   const [conversationView, setConversationView] = useState<ConversationView>('active');
   // 窗口是否处于原生全屏。全屏时交通灯被系统隐藏,据此收掉顶部为其预留的留白。
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -575,14 +577,27 @@ function MainApp() {
     }
   }, []);
 
-  const openSettings = useCallback((section: SettingsSection = 'general', ruleId?: string) => {
+  const openSettings = useCallback((section: SettingsSection = 'general', ruleId?: string, trigger?: HTMLElement) => {
     requestSettingsNavigation(() => {
       setCollectionDrawer(null);
-      settingsTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      settingsTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       setSettingsRoute({ section, ruleId });
       setActivePage('settings');
     });
   }, []);
+  useEffect(() => {
+    if (activePage !== 'chat' || !restoreSettingsFocus.current) return;
+    // Wait for the settings overlay to unmount and the chat subtree to leave inert.
+    const frame = requestAnimationFrame(() => {
+      const trigger = settingsTrigger.current;
+      settingsTrigger.current = null;
+      restoreSettingsFocus.current = false;
+      const destination = trigger?.isConnected && trigger.getClientRects().length
+        ? trigger : document.querySelector<HTMLElement>('.bot-settings-button');
+      destination?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activePage]);
   // setupModelAutoOpened used to auto-open Settings once. First-run now stays
   // on the empty chat path and no longer uses that preference to steal focus.
 
@@ -1026,7 +1041,9 @@ function MainApp() {
                   activePage={activePage}
                   workspacePath={activeWorkspace ?? ''}
                   automationRunTarget={automationRunTarget}
-                  onOpenSettings={() => openSettings('general')}
+                  onOpenSettings={trigger => openSettings('general', undefined, trigger)}
+                  historyOpen={botHistoryOpen}
+                  onCloseHistory={() => setBotHistoryOpen(false)}
                   onOpenRules={ruleId => openSettings('rules', ruleId)}
                   onOpenProviders={() => openSettings('providers')}
                   hasModel={providers.some(provider => provider.enabled !== false && provider.apiKeyConfigured
@@ -1294,37 +1311,37 @@ function MainApp() {
             </WorkbenchProvider>
           </section>
           {activePage === 'settings' ? (
-            <section className="app-page-layer app-settings-page is-active">
-              <SettingsPage
-                onOpenBot={workspaceId => { setActivePage('chat'); setBotNotificationFocus({ workspaceId, messageId: null, requestId: ++botNotificationRequestRef.current }); }}
-                key={JSON.stringify(settingsRoute)}
-                availableLocales={availableLocales}
-                i18n={i18n}
-                initialSection={settingsRoute.section}
-                ruleId={settingsRoute.ruleId}
-                onBack={() => {
-                  setCollectionDrawer(null);
-                  setActivePage('chat');
-                  void refreshProviders();
-                  void refreshSettings();
-                  void refreshNewTaskShortcut();
-                  requestAnimationFrame(() => {
-                    const trigger = settingsTrigger.current;
-                    settingsTrigger.current = null;
-                    if (document.activeElement !== document.body) return;
-                    const destination = trigger?.isConnected && trigger.getClientRects().length
-                      ? trigger : document.querySelector<HTMLElement>('.bot-app-menu-button');
-                    destination?.focus({ preventScroll: true });
-                  });
-                }}
-                onLocaleChanged={refreshBootstrap}
-                onReplyLanguageChanged={setReplyLanguage}
-                onSystemInstructionsChanged={setSystemInstructions}
-                onGitBranchPrefixChanged={setGitBranchPrefix}
-                workspacePath={activeWorkspace}
-                onArchivedConversationsChanged={() => refreshConversations(activeWorkspace, conversationView)}
-              />
-            </section>
+            <SettingsPage
+              onOpenBot={workspaceId => { settingsTrigger.current = null; setActivePage('chat'); setBotNotificationFocus({ workspaceId, messageId: null, requestId: ++botNotificationRequestRef.current }); }}
+              key={JSON.stringify(settingsRoute)}
+              availableLocales={availableLocales}
+              i18n={i18n}
+              initialSection={settingsRoute.section}
+              ruleId={settingsRoute.ruleId}
+              onOpenHistory={botListShell.active ? () => {
+                settingsTrigger.current = null;
+                setActivePage('chat');
+                setBotHistoryOpen(true);
+              } : undefined}
+              onOpenCapabilities={botListShell.active ? () => {
+                settingsTrigger.current = null;
+                setActivePage('tools');
+              } : undefined}
+              onBack={() => {
+                restoreSettingsFocus.current = true;
+                setCollectionDrawer(null);
+                setActivePage('chat');
+                void refreshProviders();
+                void refreshSettings();
+                void refreshNewTaskShortcut();
+              }}
+              onLocaleChanged={refreshBootstrap}
+              onReplyLanguageChanged={setReplyLanguage}
+              onSystemInstructionsChanged={setSystemInstructions}
+              onGitBranchPrefixChanged={setGitBranchPrefix}
+              workspacePath={activeWorkspace}
+              onArchivedConversationsChanged={() => refreshConversations(activeWorkspace, conversationView)}
+            />
           ) : null}
 
       {searchOpen ? (

@@ -1,3 +1,4 @@
+import { setBotTheme } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -19,6 +20,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
   await global.waitFor();
   assert.equal(await panel.getByRole('switch').count(), 4);
   const original = await global.getAttribute('aria-checked');
+  const originalMode = (await page.evaluate(() => window.peerAgent.getSettings())).appearance?.mode ?? 'system';
   const originalView = await page.evaluate(() => ({
     theme: document.documentElement.dataset.theme,
     palette: document.documentElement.dataset.palette,
@@ -65,10 +67,8 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     const hits = await page.evaluate(workspaceId => window.peerAgent.projectAgentSearch({ query: 'Synthetic memory', workspaceId }), bot.workspaceId);
     assert.equal(hits.hits.some(hit => hit.kind === 'memory'), false);
     for (const theme of ['dark', 'light']) {
-      await page.evaluate(theme => {
-        document.documentElement.dataset.theme = theme;
-        document.documentElement.dataset.palette = 'frost';
-      }, theme);
+      await setBotTheme(page, theme);
+      await page.evaluate(() => { document.documentElement.dataset.palette = 'frost'; });
       const file = path.join(captureDirectory, `adr140-memory-policy-${theme}.png`);
       await controls.screenshot({ path: file, animations: 'disabled' });
       snapshots.push(file);
@@ -132,6 +132,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     if (original === 'false') await step(false, 'Space');
   } finally {
     await page.emulateMedia(originalMedia);
+    await setBotTheme(page, originalMode);
     await page.evaluate(original => {
       document.documentElement.style.fontSize = original.fontSize;
       for (const key of ['theme', 'palette']) {

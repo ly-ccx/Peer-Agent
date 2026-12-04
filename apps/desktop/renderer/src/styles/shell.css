@@ -66,15 +66,6 @@
     pointer-events: none;
   }
 
-  .app-settings-page {
-    position: relative;
-    z-index: 1;
-    background: var(--chrome-canvas);
-    /* 与聊天主面板 (.main-panel) 同 token 的外壳圆角；overflow 裁切四角。 */
-    overflow: hidden;
-    border-radius: var(--ui-radius-panel);
-  }
-
   .thread {
     @apply flex min-h-0 flex-col gap-4 overflow-y-auto px-10 pb-6 pt-[52px];
     /* thread 才是真正的内容纸面：在直角玻璃底 .main-panel 之上负责实色与圆角，

@@ -91,7 +91,6 @@ export function useBotList(active = true, startupFocus = true) {
   const [openedId, setOpenedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [status, setStatus] = useState<BotListStatus>('loading');
   const [width, setWidthState] = useState(readStoredWidth);
   const [creating, setCreating] = useState(false);
@@ -295,7 +294,6 @@ export function useBotList(active = true, startupFocus = true) {
     try { localStorage.setItem(LAST_BOT_KEY, workspaceId); } catch { /* Selection still works in memory. */ }
     setOpenedId(workspaceId);
     setHighlightedId(workspaceId);
-    setMenuOpen(false);
   }, []);
 
   const finishCreate = useCallback(async (result: { ok?: boolean; code?: string; workspaceId?: string }): Promise<BotCreateResult> => {
@@ -357,8 +355,6 @@ export function useBotList(active = true, startupFocus = true) {
     openBot,
     sheetOpen,
     setSheetOpen,
-    menuOpen,
-    setMenuOpen,
     width,
     setWidth,
     creating,

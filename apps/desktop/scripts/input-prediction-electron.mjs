@@ -224,7 +224,7 @@ try {
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
   });
   await check('feature settings disclose draft sharing beside the shared model picker and use one switch', async () => {
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('heading', { name: '智能输入建议', exact: true }).waitFor();
     await page.getByRole('heading', { name: '智能输入建议', exact: true }).scrollIntoViewIfNeeded();
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
@@ -245,7 +245,7 @@ try {
     await page.evaluate(() => window.peerAgent.updateSettings({ inputPrediction: { schemaVersion: 1, enabled: true, continuationEnabled: false,
       disabledWorkspaceIds: [], dailyRequestLimit: 100, dailyTokenLimit: 100000 } }));
     await page.locator('.settings-nav-header').getByRole('button', { name: '设置', exact: true }).click();
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('heading', { name: '智能输入建议', exact: true }).scrollIntoViewIfNeeded();
     await picker.click();
     await page.locator('.model-selection-model').filter({ has: page.getByText('Prediction fixture', { exact: true }) }).click();
@@ -267,7 +267,7 @@ try {
   });
   }
   await check('classic shell uses the same empty draft, Enter, Tab and undo contract', async () => {
-    await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('button', { name: '界面', exact: true }).click();
     await page.getByRole('option', { name: '经典界面', exact: true }).click();
     await page.locator('.bot-shell').waitFor({ state: 'detached' });
