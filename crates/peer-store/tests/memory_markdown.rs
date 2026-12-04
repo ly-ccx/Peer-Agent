@@ -105,6 +105,65 @@ fn retrieval_connection_observes_revocation_from_another_handle() {
     );
 }
 
+#[test]
+fn ranked_rebuild_records_external_versions_once_and_preserves_host_origin() {
+    let fixture = Fixture::new();
+    let reader = MemoryGovernance::open_for_retrieval(fixture.root.path(), KEY).unwrap();
+    let source = open(fixture.root.path(), &reader);
+    let host = markdown("Use orchid for backups.");
+    fixture
+        .store()
+        .write(&request("write-orchid", None, &host), &|| false)
+        .unwrap();
+    let external = String::from_utf8(markdown("Use lilac for rotation."))
+        .unwrap()
+        .replace(ID, "external-id");
+    fs::write(fixture.topic("external.md"), &external).unwrap();
+    let db = Connection::open(fixture.governance.path()).unwrap();
+    let observations = || {
+        db.prepare(
+            "SELECT target_id, new_revision FROM audit_log WHERE kind = 'external_markdown'
+             ORDER BY target_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    assert!(observations().is_empty());
+    let expected = vec![(
+        "external-id".to_owned(),
+        MemoryRevision::from_bytes(external.as_bytes())
+            .as_str()
+            .to_owned(),
+    )];
+    let index = fixture
+        .root
+        .path()
+        .join("projects/workspace/memory/topic-search.sqlite");
+    for _ in 0..2 {
+        let hits = source.ranked_topics("orchid", "", TS, 1).unwrap();
+        assert_eq!(hits[0].1.edit_origin, EditOrigin::Host);
+        assert_eq!(observations(), expected);
+        assert!(index.is_file());
+        source.clear_topic_index().unwrap();
+        assert!(!index.exists());
+    }
+    let (_, doc) = source
+        .ranked_topics("lilac", "", TS, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        source.confirm_hit(doc, TS).unwrap().edit_origin,
+        EditOrigin::ExternalMarkdown
+    );
+    assert_eq!(observations(), expected);
+}
+
 fn fail_read(
     store: &MemoryMarkdown<'_>,
     filename: &str,

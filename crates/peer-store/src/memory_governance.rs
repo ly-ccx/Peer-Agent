@@ -627,16 +627,7 @@ impl MemoryGovernance {
     }
 
     pub fn check_recovered(&self, scope: &MemoryScopeKey) -> Result<()> {
-        self.read(|conn| {
-            let pending: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND kind='markdown_write' AND state IN ('prepared','blocked'))",
-                [scope.as_str()], |row| row.get(0),
-            )?;
-            if pending {
-                return Err(Code::CommitUnknown.into());
-            }
-            Ok(())
-        })
+        self.read(|conn| check_recovered(conn, scope))
     }
 
     pub(crate) fn audit_mutation(
@@ -964,6 +955,63 @@ fn admit_ref(conn: &Connection, reference: &MemoryRef, token: &[u8; 32]) -> DbRe
     Ok(())
 }
 
+fn check_recovered(conn: &Connection, scope: &MemoryScopeKey) -> DbResult<()> {
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND kind='markdown_write' AND state IN ('prepared','blocked'))",
+        [scope.as_str()], |row| row.get(0),
+    )?;
+    if pending {
+        return Err(Code::CommitUnknown.into());
+    }
+    Ok(())
+}
+
+fn external_observation_known(conn: &Connection, reference: &MemoryRef) -> DbResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3
+         AND kind='external_markdown')",
+        params![reference.scope_key.as_str(), reference.id, reference.revision.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+fn insert_external_observation(
+    tx: &Transaction<'_>,
+    reference: &MemoryRef,
+    occurred_ms: i64,
+) -> DbResult<()> {
+    let operation = format!("external-{}", uuid::Uuid::new_v4());
+    tx.execute(
+        "INSERT INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,reason_code,new_revision,state,occurred_ms)
+         VALUES (?1,0,?2,'external_markdown','local_user_edit',?3,'external_markdown',?4,'committed',?5)",
+        params![operation, reference.scope_key.as_str(), reference.id, reference.revision.as_str(), occurred_ms],
+    )?;
+    insert_link(tx, "audit", &journal_key(&operation, 0), reference)
+}
+
+fn find_committed_write(
+    conn: &Connection,
+    reference: &MemoryRef,
+    filename: &str,
+) -> DbResult<Option<JournalEntry>> {
+    let mut stmt = conn.prepare(&format!("{JOURNAL_SELECT} WHERE kind='markdown_write' AND state='committed' AND scope_key=?1 AND target_id=?2 AND new_revision=?3 ORDER BY rowid DESC"))?;
+    let rows = stmt.query_map(
+        params![
+            reference.scope_key.as_str(),
+            reference.id,
+            reference.revision.as_str()
+        ],
+        decode_journal,
+    )?;
+    for row in rows {
+        let entry = convert_journal(row?)?;
+        if entry.details.name == filename {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
 fn insert_link(tx: &Transaction<'_>, kind: &str, key: &str, reference: &MemoryRef) -> DbResult<()> {
     safe_id(&reference.id)?;
     tx.execute(
@@ -1239,30 +1287,55 @@ impl MemoryGovernance {
     }
 
     pub(crate) fn record_external(&self, reference: &MemoryRef, occurred_ms: i64) -> Result<()> {
-        let known = |conn: &Connection| {
-            conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM audit_log WHERE scope_key=?1 AND target_id=?2 AND new_revision=?3
-             AND kind='external_markdown')",
-            params![reference.scope_key.as_str(), reference.id, reference.revision.as_str()],
-            |row| row.get::<_, bool>(0),
-        )
-        };
-        if self.read(|conn| Ok(known(conn)?))? {
+        if self.read(|conn| external_observation_known(conn, reference))? {
             return Ok(());
         }
-        let operation = format!("external-{}", uuid::Uuid::new_v4());
         self.write(&|| false, |tx| {
-            admit_ref(tx, reference, &self.purge_token(&reference.scope_key, &reference.id))?;
-            if !known(tx)? {
-                tx.execute(
-                    "INSERT INTO audit_log (operation_id,step,scope_key,kind,actor_ref,target_id,reason_code,new_revision,state,occurred_ms)
-                     VALUES (?1,0,?2,'external_markdown','local_user_edit',?3,'external_markdown',?4,'committed',?5)",
-                    params![operation, reference.scope_key.as_str(), reference.id, reference.revision.as_str(), occurred_ms],
-                )?;
-                insert_link(tx, "audit", &journal_key(&operation, 0), reference)?;
+            admit_ref(
+                tx,
+                reference,
+                &self.purge_token(&reference.scope_key, &reference.id),
+            )?;
+            if !external_observation_known(tx, reference)? {
+                insert_external_observation(tx, reference, occurred_ms)?;
             }
             Ok(())
         })
+    }
+
+    /// Indexing already verifies these ordinary Markdown versions. Record new
+    /// external observations together so their first retrieval can stay read-only.
+    pub(crate) fn record_indexed_observations(
+        &self,
+        scope: &MemoryScopeKey,
+        observations: &[(&str, &str, &MemoryRevision)],
+        occurred_ms: i64,
+    ) -> Result<()> {
+        // Release the writer between batches when rebuilding large scopes.
+        for batch in observations.chunks(128) {
+            self.write(&|| false, |tx| {
+                check_recovered(tx, scope)?;
+                for &(name, id, revision) in batch {
+                    let reference = MemoryRef {
+                        scope_key: scope.clone(),
+                        id: id.to_owned(),
+                        revision: revision.clone(),
+                    };
+                    match admit_ref(tx, &reference, &self.purge_token(scope, id)) {
+                        Ok(()) => (),
+                        Err(OperationError::Code(Code::Purged | Code::Revoked)) => continue,
+                        Err(error) => return Err(error),
+                    }
+                    if !external_observation_known(tx, &reference)?
+                        && find_committed_write(tx, &reference, name)?.is_none()
+                    {
+                        insert_external_observation(tx, &reference, occurred_ms)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn external_recheck(&self, reference: &MemoryRef) -> Result<bool> {
@@ -1281,17 +1354,7 @@ impl MemoryGovernance {
         reference: &MemoryRef,
         filename: &str,
     ) -> Result<Option<JournalEntry>> {
-        self.read(|conn| {
-            let mut stmt = conn.prepare(&format!("{JOURNAL_SELECT} WHERE kind='markdown_write' AND state='committed' AND scope_key=?1 AND target_id=?2 AND new_revision=?3 ORDER BY rowid DESC"))?;
-            let rows = stmt.query_map(params![reference.scope_key.as_str(), reference.id, reference.revision.as_str()], decode_journal)?;
-            for row in rows {
-                let entry = convert_journal(row?)?;
-                if entry.details.name == filename {
-                    return Ok(Some(entry));
-                }
-            }
-            Ok(None)
-        })
+        self.read(|conn| find_committed_write(conn, reference, filename))
     }
 
     pub(crate) fn invalidate_verification(
