@@ -1622,6 +1622,20 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
         }
     }
 
+    if decision == "approved"
+        && ApprovalStore::worker_review_required(&current)
+        && !ApprovalStore::worker_decision_allowed(
+            &current,
+            if duration == "task" {
+                "allow_task"
+            } else {
+                "allow_once"
+            },
+        )
+    {
+        return Ok(ok_fail("APPROVAL_REVIEW_REQUIRED"));
+    }
+
     let image_read = current["capabilityId"] == "local.image.read";
     if current["state"].as_str() == Some("open") {
         let image_conversation = if image_read
@@ -1669,7 +1683,13 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
             ("cancelled", _) => LocalPermissionDecision::Cancel,
             _ => LocalPermissionDecision::Deny,
         };
-        if let Some(mirrored) = ctx.project_host.settle_live_approval(approval_id, perm_dec) {
+        let settled = if decision == "approved" && ApprovalStore::worker_review_required(&current) {
+            ctx.project_host
+                .settle_reviewed_worker_approval(&current, perm_dec)
+        } else {
+            ctx.project_host.settle_live_approval(approval_id, perm_dec)
+        };
+        if settled.is_some() {
             // Wait briefly for the running engine or mirrored waiter to persist the decided row.
             let mut latest = None;
             for _ in 0..50 {
@@ -1681,7 +1701,6 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
                     break;
                 }
             }
-            let _ = mirrored;
             let final_row = latest
                 .or_else(|| find_approval(data_home, workspace_id, approval_id))
                 .unwrap_or_else(|| current.clone());
@@ -1701,19 +1720,21 @@ async fn decide_approval_legacy(ctx: &ServerContext, params: Value) -> Result<Va
             }
             return Ok(json!({ "ok": true, "approval": final_row }));
         }
-        // No live waiter: fail closed by marking expired (`permission_unavailable`).
-        let saved = store
-            .decide(
-                &current,
-                ApprovalState::Expired,
-                ApprovalDecision::Policy,
-                &now_iso(),
-                Some("permission_unavailable"),
-                None,
-            )
-            .unwrap_or(current);
-        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
-        return Ok(json!({ "ok": true, "approval": saved }));
+        if decision != "denied" || !ApprovalStore::worker_review_required(&current) {
+            // No live waiter can continue this call.
+            let saved = store
+                .decide(
+                    &current,
+                    ApprovalState::Expired,
+                    ApprovalDecision::Policy,
+                    &now_str,
+                    Some("permission_unavailable"),
+                    None,
+                )
+                .unwrap_or(current);
+            ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+            return Ok(json!({ "ok": true, "approval": saved }));
+        }
     }
 
     if direct {

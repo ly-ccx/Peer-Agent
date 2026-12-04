@@ -61,6 +61,18 @@ export function isDirectTurnApproval(record) {
     && record.planId == null && record.sessionId == null;
 }
 
+export function workerApprovalNeedsReview(row) {
+  return !!row && !isDirectTurnApproval(row) && row.capabilityId !== 'local.image.read'
+    && (typeof row.sessionId === 'string' || row.capabilityId === 'local.shell.exec');
+}
+
+export function workerApprovalAllows(row, choice) {
+  return choice === 'deny' || (row.state === 'open' && !!nullableString(row.toolCallId)
+    && typeof row.approvalReview === 'string' && row.approvalReview.length > 0
+    && Buffer.byteLength(row.approvalReview) <= 32_768
+    && Array.isArray(row.allowedDecisions) && row.allowedDecisions.includes(choice));
+}
+
 function redactSummary(value) {
   const text = typeof value === 'string' ? value : '';
   return text
@@ -108,7 +120,8 @@ export function createApprovalStore({
     const approvalId = nullableString(input.approvalId);
     if (!approvalId || approvalId.length > 200) return null;
     if (!STATES.has(input.state)) return null;
-    if (isDirectTurnApproval(input)) return input;
+    if (isDirectTurnApproval(input)
+      || (input.workspaceId && input.planId && input.sessionId && nullableString(input.toolCallId))) return input;
     const record = {
       approvalId,
       workspaceId: workspaceDir(input.workspaceId) === UNSCOPED_DIR ? null : input.workspaceId,

@@ -19,7 +19,8 @@ mod files;
 mod model_config;
 mod platform;
 pub use approvals::{
-    ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, ProjectTurnApproval,
+    APPROVAL_REVIEW_MAX_BYTES, ApprovalDecision, ApprovalState, ApprovalStore, HostApproval,
+    ProjectTurnApproval, WorkerApproval,
 };
 pub use evidence::{EvidenceIndexStore, HostToolEvidence};
 pub use model_config::{ModelConfigSnapshot, ModelConfigStore, ModelConfigTransaction};

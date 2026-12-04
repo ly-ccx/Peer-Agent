@@ -135,6 +135,9 @@ pub trait PreparedEffect {
     }
     fn projection(&mut self, _id: &str) {}
     fn args(&self) -> &Value;
+    fn working_directory(&self) -> Option<&Path> {
+        None
+    }
     fn write_scope_facts(&self) -> Option<Value> {
         None
     }

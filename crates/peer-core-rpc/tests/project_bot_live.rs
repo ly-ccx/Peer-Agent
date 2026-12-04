@@ -1934,6 +1934,17 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
                 .iter()
                 .find(|r| r["state"] == "open" && r["approvalId"].as_str() != Some("plan:ap-1"))
             {
+                assert_eq!(found["planId"], s_plan.plan_id);
+                assert_eq!(found["sessionId"], s_plan.session_id);
+                assert_eq!(
+                    found["allowedDecisions"],
+                    json!(["allow_once", "allow_task", "deny"])
+                );
+                let review: Value =
+                    serde_json::from_str(found["approvalReview"].as_str().unwrap()).unwrap();
+                assert_eq!(review["arguments"]["path"], "hello.txt");
+                assert_eq!(review["riskLevel"], "L2_local_write");
+                assert_eq!(review["reasonCode"], "ask_before_local");
                 break found["approvalId"].as_str().unwrap().to_owned();
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1950,6 +1961,31 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     };
+
+    let cards = client
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId": ws_id, "view":"cards"}),
+        )
+        .await;
+    let card = cards["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["refs"]["approvalId"] == open_ap_id)
+        .unwrap();
+    assert_eq!(card["content"], "Plan Gate Worker");
+    let attention = client
+        .call("project.bot.listAttention", json!({"workspaceId":ws_id}))
+        .await;
+    assert!(
+        attention["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["card"] == *card),
+        "{attention}"
+    );
 
     let live_dec = client
         .call(

@@ -104,6 +104,7 @@ impl Host<'_> {
                 self.decide(operation, &digest, &approval_scope, grant.revision, DecisionContext {
                     risk_level: risk_label(ProviderPermission::External, risk),
                     reason: "Review this additional browser origin before opening a frame or following a redirect.",
+                    reason_code: "additional_browser_origin",
                     session_key: None, suggested_rule_scope: None,
                 }).await?
             };

@@ -25,6 +25,8 @@ import {
   createConversationSearchIndex,
   createImageReadAuthority,
   isDirectTurnApproval,
+  workerApprovalAllows,
+  workerApprovalNeedsReview,
   createProjectInputDraftStore,
   resolvePermissionPrincipal,
   projectClassicGoals,
@@ -1267,6 +1269,10 @@ export function createProjectAgentApplicationService({
       : payload.duration === 'task'
         ? 'task'
         : 'once';
+    if (decision === 'approved' && workerApprovalNeedsReview(current) && !isPlanApproval(current)
+      && !workerApprovalAllows(current, duration === 'task' ? 'allow_task' : 'allow_once')) {
+      return { ok: false, code: 'APPROVAL_REVIEW_REQUIRED' };
+    }
     const plan = isPlanApproval(current);
     const decisionRecord = { ...current, state: decision,
       decidedAt: typeof now === 'function' ? now() : now, decidedBy: 'local_ui',
@@ -1327,7 +1333,7 @@ export function createProjectAgentApplicationService({
         queueChanged(payload.workspaceId);
         return { ok: true, approval: latest };
       }
-      if (!settled) {
+      if (!settled && !(decision === 'denied' && workerApprovalNeedsReview(current))) {
         saved = approvals.append({ ...current, state: 'expired', decidedBy: 'policy', decisionReason: 'permission_unavailable', decidedAt: new Date().toISOString() });
         queueChanged(payload.workspaceId);
         return { ok: true, approval: saved };

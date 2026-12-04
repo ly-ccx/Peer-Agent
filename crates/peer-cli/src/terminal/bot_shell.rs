@@ -2601,7 +2601,7 @@ impl<'a> BotShellState<'a> {
                     }
                     return;
                 }
-                let reason = (!approval.allows_persistent()).then(|| {
+                let reason = (!approval.allows_persistent() && !approval.allows_task).then(|| {
                     approval.row["persistentRuleBlockedReason"]
                         .as_str()
                         .unwrap_or("ONCE_ONLY_SCOPE")
@@ -2614,6 +2614,7 @@ impl<'a> BotShellState<'a> {
                     frame,
                     &text,
                     reason,
+                    approval.allows_task,
                     approval.scroll,
                     locale,
                     palette,
@@ -2765,6 +2766,7 @@ impl<'a> BotShellState<'a> {
                 let decision = match c {
                     '3' | 'n' | 'N' => LocalPermissionDecision::Deny,
                     '2' if concierge => LocalPermissionDecision::Cancel,
+                    '2' if approval.allows_task => LocalPermissionDecision::ApproveSession,
                     '2' => LocalPermissionDecision::ApprovePersistent,
                     _ => LocalPermissionDecision::Approve,
                 };

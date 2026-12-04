@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
+import { accessLevelTitle } from '../../chat/state/preferences.ts';
 import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
 import type { BotChatCard } from '../state/botConversationState.ts';
@@ -19,7 +20,7 @@ const output: { CardView?: (props: Record<string, unknown>) => Element } = {};
 let hook = 0;
 let states: unknown[] = [];
 const modules: Record<string, unknown> = {
-  react: { useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
+  react: { useId: () => 'disclosure', useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
   'react/jsx-runtime': jsx,
   '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
@@ -100,4 +101,35 @@ test('project creation exposes only the single-use decisions and retains its rea
   const settled = render({ ...creation, resolvedState: 'resolved', resolution: { state: 'approved' }, actions: [] });
   assert.equal(settled.type, 'section');
   assert.equal(buttons(settled), 0);
+});
+
+test('worker approval uses the legacy decision route with only the host-supported actions', () => {
+  const review = JSON.stringify({ tool: 'bash', arguments: { command: 'pwd', cwd: '/task/worktree' },
+    riskLevel: 'L1_local_read', reasonCode: 'approval_required_no_os_sandbox' });
+  const worker: BotChatCard = {
+    ...source, content: 'Check worktree', approvalReview: review, policyRevision: 'bot:w:c:2',
+    refs: { approvalId: 'worker', sessionId: 'session', toolCallId: 'call', capabilityId: 'local.shell.exec' },
+    actions: ['allow', 'allow_task', 'reject'].map(id => ({ id })),
+    allowedDecisions: ['allow_once', 'deny'],
+  };
+  const tree = render(worker);
+  const serialized = JSON.stringify(tree);
+  assert.equal(buttons(tree), 2);
+  assert.ok(serialized.includes('仅这一次'));
+  assert.ok(serialized.includes('拒绝'));
+  assert.ok(serialized.includes('direct-review'));
+  assert.ok(serialized.includes('/task/worktree'));
+  assert.ok(serialized.includes('L1_local_read'));
+  assert.ok(serialized.includes('approval_required_no_os_sandbox'));
+  assert.ok(!serialized.includes('vault-approval'));
+  assert.ok(!serialized.includes('本任务重复此操作'));
+
+  const legacy = render({ ...worker, content: 'local.shell.exec', approvalReview: undefined, allowedDecisions: ['deny'] });
+  assert.equal(buttons(legacy), 1);
+  assert.match(JSON.stringify(legacy), /缺少可审核命令详情/);
+});
+
+test('full access discloses the worktree and OS isolation boundary in both locales', () => {
+  assert.match(accessLevelTitle('full_local', true), /已准入.*工作树.*重签复查.*系统级文件系统隔离/);
+  assert.match(accessLevelTitle('full_local', false), /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
 });

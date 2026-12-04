@@ -74,6 +74,7 @@ export type VaultChanged = { readonly scope: VaultBotScope } & (
   | { readonly type: 'rule'; readonly revision: number }
 );
 export type BotApprovalDecision = 'allow_once' | 'allow_always' | 'deny';
+export type WorkerApprovalDecision = 'allow_once' | 'allow_task' | 'deny';
 export type DecideBotApproval = { readonly workspaceId: string; readonly approvalId: string; readonly selectedUploadPath?: string } & (
   | { readonly decision: 'approve' | 'reject' | 'deny' | 'cancel'; readonly duration?: 'once' | 'task' | 'denied' }
   | { readonly decision: BotApprovalDecision; readonly operationId: string; readonly expectedPolicyRevision: number | string; readonly ruleScopeOverride?: VaultScopeConstraint }

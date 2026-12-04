@@ -102,17 +102,17 @@ export function VaultApproval({
         raw={card.approvalReview ?? ''}
         capability={card.refs?.capabilityId ?? card.content}
         i18n={i18n}
+        onceOnly={!card.allowedDecisions?.includes('allow_always')}
       />
       {scope && <small className="ws-approval-scope">{i18n.t('workspace.approval.scope', { scope })}</small>}
       <div className="ws-actions">
-        {(['allow_once', 'allow_always', 'deny'] as const).map((choice) => (
+        {(['allow_once', 'allow_always', 'deny'] as const).filter(choice => card.allowedDecisions?.includes(choice)).map((choice) => (
           <button
             key={choice}
             data-decision={choice}
             disabled={
               !ready ||
               busy ||
-              !card.allowedDecisions?.includes(choice) ||
               (!!pending.current && pending.current.choice !== choice)
             }
             title={choice === 'allow_always' ? card.ruleBlockedReason : undefined}
@@ -120,8 +120,6 @@ export function VaultApproval({
           >
             {choice === 'allow_once' && browser?.upload
               ? (zh ? '选择文件并允许本次' : 'Choose file and allow once')
-              : choice === 'allow_always' && browser && !card.allowedDecisions?.includes(choice)
-                ? (zh ? '仅支持本次' : 'One-time only')
                 : i18n.t(`workspace.approval.${choice}`)}
           </button>
         ))}

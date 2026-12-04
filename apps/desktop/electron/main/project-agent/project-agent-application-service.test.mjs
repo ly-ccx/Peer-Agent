@@ -379,6 +379,9 @@ test('对话里的决定和任务现场解决同一个 approvalId，并在 300ms
     capabilityId: 'local.file.write',
     argsDigest: 'a'.repeat(64),
     sessionId: 'sess-1',
+    toolCallId: 'tool-call-1',
+    approvalReview: JSON.stringify({ tool: 'write_file', arguments: { path: 'README.md' } }),
+    allowedDecisions: ['allow_once', 'allow_task', 'deny'],
   };
   const service = createProjectAgentApplicationService({
     enabled: () => true,
@@ -420,7 +423,7 @@ test('对话里的决定和任务现场解决同一个 approvalId，并在 300ms
   assert.equal(settled[1].grant.remember, true);
 });
 
-test('stale 批准写入一次性授权并恢复任务', async () => {
+test('旧 Worker 审批缺少可审核资料时可以拒绝，不能盲批或恢复任务', async () => {
   const grants = [];
   const resumed = [];
   const approval = {
@@ -452,13 +455,11 @@ test('stale 批准写入一次性授权并恢复任务', async () => {
     decision: 'approve',
     duration: 'once',
   });
-  assert.equal(result.ok, true);
-  assert.equal(result.approval.state, 'approved');
-  assert.equal(grants[0].capabilityId, 'local.shell.exec');
-  assert.equal(grants[0].argsDigest, 'b'.repeat(64));
-  assert.equal(grants[0].sessionId, 'sess-9');
-  assert.equal(grants[0].workspaceId, 'ws-1');
-  assert.deepEqual(resumed, ['tool-9']);
+  assert.deepEqual(result, { ok: false, code: 'APPROVAL_REVIEW_REQUIRED' });
+  const denied = await service.decideApproval({ workspaceId: 'ws-1', approvalId: 'tool-9', decision: 'reject' });
+  assert.equal(denied.approval.state, 'denied');
+  assert.deepEqual(grants, []);
+  assert.deepEqual(resumed, []);
 });
 
 test('代理不在线时提问的回答直接投递并记 user_intervened', async () => {

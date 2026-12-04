@@ -32,7 +32,23 @@
   color: var(--graphite-base);
 }
 
-.bot-direct-approval-title strong { flex: none; }
+.bot-direct-approval-title strong { min-width: 0; overflow-wrap: anywhere; }
+
+.bot-approval-facts {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
+  color: var(--graphite-secondary);
+  font-size: 12px;
+}
+
+.bot-approval-risk {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-hover);
+  color: var(--graphite-base);
+}
 
 .bot-direct-approval-dot {
   width: 8px;

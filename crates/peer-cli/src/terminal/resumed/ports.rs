@@ -119,6 +119,7 @@ pub(in crate::terminal) struct Approval {
     pub turn_id: Option<String>,
     pub workspace_id: Option<String>,
     pub project_review: Option<peer_tui::frost::ProjectCreationReview>,
+    pub allows_task: bool,
 }
 impl Approval {
     pub fn allows_persistent(&self) -> bool {
@@ -147,8 +148,13 @@ pub(in crate::terminal) fn build_approval_card(
         Some(c) if c != tool => format!("{tool} ({c})"),
         _ => tool.to_owned(),
     };
-    let raw_location = prompt["scopes"][0]["path"]
+    let review: Value = prompt["approvalReview"]
         .as_str()
+        .and_then(|review| serde_json::from_str(review).ok())
+        .unwrap_or_default();
+    let raw_location = review["arguments"]["cwd"]
+        .as_str()
+        .or_else(|| prompt["scopes"][0]["path"].as_str())
         .or_else(|| prompt["workspacePath"].as_str())
         .or_else(|| prompt["scopes"][0]["workspacePath"].as_str())
         .map(str::trim)
@@ -169,12 +175,13 @@ pub(in crate::terminal) fn build_approval_card(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "runtime governed".to_owned());
-    let raw_args = if prompt["arguments"].is_null() {
+    let arguments = review.get("arguments").unwrap_or(&prompt["arguments"]);
+    let raw_args = if arguments.is_null() {
         "No arguments".to_owned()
-    } else if let Some(s) = prompt["arguments"].as_str() {
+    } else if let Some(s) = arguments.as_str() {
         s.to_owned()
     } else {
-        serde_json::to_string(&prompt["arguments"]).unwrap_or_else(|_| "No arguments".to_owned())
+        serde_json::to_string(arguments).unwrap_or_else(|_| "No arguments".to_owned())
     };
     let single_line = raw_args.split_whitespace().collect::<Vec<_>>().join(" ");
     let compact_args = if single_line.is_empty() {
@@ -188,7 +195,10 @@ pub(in crate::terminal) fn build_approval_card(
         reason: peer_tui::terminal_text(reason),
         risk: peer_tui::terminal_text(&risk),
         arguments: peer_tui::terminal_text(&compact_args),
-        once_only: peer_store::ApprovalStore::is_project_turn(&prompt["approval"])
+        once_only: prompt["allowedDecisions"]
+            .as_array()
+            .is_some_and(|choices| !choices.iter().any(|choice| choice == "allow_task"))
+            || peer_store::ApprovalStore::is_project_turn(&prompt["approval"])
             || cap
                 .and_then(peer_protocol::browser::BrowserCapability::from_id)
                 .is_some(),
@@ -274,9 +284,21 @@ impl PermissionInput for PermissionPort {
             let text = if project_review.is_some() {
                 String::new()
             } else {
-                let details = json!({"arguments":prompt["arguments"],"scopes":prompt["scopes"],
-                    "executionResourceScopes":prompt["executionResourceScopes"],
-                    "suggestedRuleScope":prompt["approval"]["suggestedRuleScope"],"policyRevision":prompt["approval"]["policyRevision"]});
+                let review = prompt["approvalReview"].as_str();
+                if review.is_none() && prompt["allowedDecisions"].is_array() {
+                    self.display.send_modify(|display| {
+                        display.notice = Some("授权详情无法完整安全显示，本次调用已拒绝。");
+                    });
+                    return Deny;
+                }
+                let mut details = review
+                    .and_then(|review| serde_json::from_str::<Value>(review).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({"arguments":prompt["arguments"]}));
+                details["scopes"] = prompt["scopes"].clone();
+                details["executionResourceScopes"] = prompt["executionResourceScopes"].clone();
+                details["suggestedRuleScope"] = prompt["approval"]["suggestedRuleScope"].clone();
+                details["policyRevision"] = prompt["approval"]["policyRevision"].clone();
                 let Ok(details) = serde_json::to_string_pretty(&details) else {
                     return Deny;
                 };
@@ -295,6 +317,9 @@ impl PermissionInput for PermissionPort {
                     text,
                     card,
                     project_review,
+                    allows_task: prompt["allowedDecisions"]
+                        .as_array()
+                        .is_some_and(|choices| choices.iter().any(|choice| choice == "allow_task")),
                     workspace_id: prompt["approval"]["workspaceId"]
                         .as_str()
                         .map(str::to_owned),

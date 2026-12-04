@@ -42,7 +42,8 @@ test('interrupted retry receipts cannot hide a failure without a subsequent cano
 function facts() {
   return {
     approvals: [
-      { approvalId: 'ap-1', state: 'open', summary: '写文件', sessionId: 'sess-1' },
+      { approvalId: 'ap-1', state: 'open', taskName: '写文件', sessionId: 'sess-1', toolCallId: 'call',
+        approvalReview: '{"tool":"write_file","arguments":{"path":"README.md"}}', allowedDecisions: ['allow_once', 'allow_task', 'deny'] },
       { approvalId: 'ap-1', state: 'open', summary: '重复的同一事实' },
     ],
     questions: [{ sessionId: 'sess-1', questionId: 'q1', prompt: '用哪种方案', options: ['A', 'B'] }],
@@ -204,7 +205,8 @@ test('批准、提问和计划批准各生成一张卡', () => {
     questions: [{ sessionId: 'sess-1', questionId: 'q1', prompt: '用哪种方案', options: ['A', 'B'] }],
   });
   const byKind = Object.fromEntries(cards.map((card) => [card.kind, card]));
-  assert.equal(byKind.approval.content, '写文件 · local.file.write · L2_local_write · 修好登录');
+  assert.equal(byKind.approval.content, '修好登录');
+  assert.deepEqual(byKind.approval.allowedDecisions, ['deny']);
   assert.equal(byKind.approval.refs.capabilityId, 'local.file.write');
   assert.equal(byKind.approval.refs.taskName, '修好登录');
   assert.equal(byKind.question.kind, 'question');
@@ -213,7 +215,7 @@ test('批准、提问和计划批准各生成一张卡', () => {
   assert.equal(byKind.plan_approval.cardId, 'card:plan_approval:plan:sess-2');
 });
 
-test('stale 批准保留批准并继续，已拒绝的不再给按钮', () => {
+test('旧 Shell 审批仅提供拒绝，已经拒绝的不再给按钮', () => {
   const cards = projectCards('ws-1', {
     approvals: [
       { approvalId: 'old', state: 'stale', summary: '执行命令', capabilityId: 'local.shell.exec' },
@@ -224,9 +226,9 @@ test('stale 批准保留批准并继续，已拒绝的不再给按钮', () => {
   const denied = cards.find((card) => card.cardId === 'card:approval:done');
   assert.equal(stale.resolvedState, 'open');
   assert.deepEqual(stale.actions, [{
-    id: 'continue',
+    id: 'reject',
     channel: 'project-agent:decide-approval',
-    payload: { approvalId: 'old', decision: 'approve', duration: 'once' },
+    payload: { approvalId: 'old', decision: 'reject', duration: 'denied' },
   }]);
   assert.equal(denied.resolvedState, 'resolved');
   assert.deepEqual(denied.actions, []);
@@ -293,4 +295,23 @@ test('the compatibility work projection excludes original and reissued direct ap
     assert.deepEqual(cards.map(card => card.refs.approvalId), ['worker']);
     assert.equal(cards[0].refs.sessionId, 'child');
   }
+});
+
+test('worker shell keeps the reviewed action and never reconstructs an old command', () => {
+  const base = { approvalId: 'shell', sessionId: 'worker', state: 'open',
+    capabilityId: 'local.shell.exec', summary: 'local.shell.exec', argsDigest: 'ignored' };
+  const [legacy] = projectCards('ws-1', { approvals: [base, base] });
+  assert.equal(legacy.content, 'local.shell.exec');
+  assert.equal(legacy.approvalReview, undefined);
+  assert.deepEqual(legacy.actions.map(row => row.id), ['reject']);
+  const review = JSON.stringify({ tool: 'bash', arguments: { command: 'pwd', cwd: '/task/worktree' },
+    riskLevel: 'L1_local_read', reasonCode: 'approval_required_no_os_sandbox' });
+  const [card] = projectCards('ws-1', { approvals: [{ ...base, taskName: 'Check cwd', toolCallId: 'call',
+    matterId: 'matter', policyRevision: 'bot:ws-1:conversation:1', approvalReview: review,
+    allowedDecisions: ['allow_once', 'deny'] }] });
+  assert.equal(card.content, 'Check cwd');
+  assert.equal(card.refs.matterId, 'matter');
+  assert.equal(card.approvalReview, review);
+  assert.deepEqual(card.allowedDecisions, ['allow_once', 'deny']);
+  assert.deepEqual(card.actions.map(row => row.id), ['allow', 'reject']);
 });
