@@ -29,11 +29,10 @@ export function coarseDuration(seconds: number): string {
 export function taskExecutionLabel(timing: TaskExecutionTiming, surface: 'header' | 'sidebar', now: number, i18n: I18nRuntime): string | null {
   if (timing.status === 'queued' || timing.status === 'starting') return null;
   const ticking = isExecutionTicking(timing);
-  if (!ticking && surface === 'sidebar') return null;
   const seconds = processSeconds(timing.startedAt, timing.endedAt, now, !ticking);
   if (seconds === null) return null;
-  if (!ticking) return processDuration(seconds, i18n);
-  return surface === 'sidebar' ? coarseDuration(seconds) : stopwatchDuration(seconds);
+  if (surface === 'sidebar') return coarseDuration(seconds);
+  return ticking ? stopwatchDuration(seconds) : processDuration(seconds, i18n);
 }
 
 export function taskExecutionTitle(timing: TaskExecutionTiming, i18n: I18nRuntime): string | undefined {

@@ -14,6 +14,8 @@ import type { BotListItem, BotProfile } from '@peer-agent/protocol';
 import { normalizeBotMessage } from './state/botConversationState.ts';
 import { readDrawerSession } from './state/drawerState.ts';
 import * as status from './state/workerStatus.ts';
+import { formatBotListTime } from './state/botListState.ts';
+import { sidebarSubtaskOwner } from './state/sidebarSubtasks.ts';
 import * as drawerState from './state/drawerState.ts';
 import * as workPanelState from './state/botWorkPanelState.ts';
 import * as agentActivityState from './state/agentActivityState.ts';
@@ -47,7 +49,8 @@ const icons = {
   PeerIcon: ({ name, className }: { name: string; className?: string }) => createElement('svg', { 'data-icon': name, className }),
 };
 const { BotSidebarTasks } = loadComponent<{ BotSidebarTasks: typeof SidebarTree }>('./BotSidebarTasks.tsx', {
-  './ExecutorIcon': executors,
+  './state/botListState': { formatBotListTime },
+  './state/sidebarSubtasks': { sidebarSubtaskOwner },
   './state/workerStatus': status,
   './TaskExecutionDuration': { TaskExecutionDuration: () => null },
 });
@@ -144,7 +147,7 @@ test('Peer executor defaults to 14px, uses unique transparent eye masks and can 
     /<mask|<linearGradient|motion-iridescent-flow/);
 });
 
-test('sidebar uses the cat as the only leading icon and confines flow to active worker states', () => {
+test('sidebar renders one semantic status dot and exposes the full worker status in each task label', () => {
   const cases = [
     { status: 'running', tone: 'active', label: '执行中' },
     { status: 'starting', tone: 'active', label: '执行中' },
@@ -172,33 +175,15 @@ test('sidebar uses the cat as the only leading icon and confines flow to active 
 
   const rows = [...markup.matchAll(/<button\b[^>]*data-session-id[^>]*>.*?<\/button>/g)].map(match => match[0]);
   assert.equal(rows.length, cases.length);
-  const definitionIds = new Set<string>();
   for (const [index, item] of cases.entries()) {
     const row = rows[index]!;
     assert.ok(row.includes(`data-task-tone="${item.tone}"`));
     if ('label' in item) {
       assert.ok(row.includes(`title="任务 ${index} · ${item.label}"`));
-      assert.ok(row.includes(`aria-label="任务 ${index} · ${item.label} · Peer 小猫 CLI"`));
+      assert.ok(row.includes(`aria-label="任务 ${index} · ${item.label}"`));
     }
-    assert.match(row, /"><svg[^>]*data-executor-kind="peer"[^>]*>.*<\/svg><span class="bot-sidebar-task-title">/);
-    assert.equal((row.match(/<svg\b/g) ?? []).length, 1);
-
-    const mask = row.match(/<mask id="([^"]+)"/)?.[1];
-    assert.ok(mask);
-    assert.equal(definitionIds.has(mask), false);
-    definitionIds.add(mask);
-    assert.ok(row.includes(`mask="url(#${mask})"`));
-    if (item.tone === 'active') {
-      const gradient = row.match(/<linearGradient id="([^"]+)"/)?.[1];
-      assert.ok(gradient);
-      assert.equal(definitionIds.has(gradient), false);
-      definitionIds.add(gradient);
-      assert.match(row, /class="motion-iridescent-flow"/);
-      assert.ok(row.includes(`fill="url(#${gradient}) currentColor"`));
-    } else {
-      assert.doesNotMatch(row, /<linearGradient|motion-iridescent-flow/);
-      assert.ok(row.includes('fill="currentColor"'));
-    }
+    assert.match(row, /<span class="bot-subtask-glyph" aria-hidden="true"><\/span><span class="bot-sidebar-task-title">/);
+    assert.doesNotMatch(row, /<svg|motion-iridescent-flow/);
   }
 });
 
@@ -433,7 +418,7 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
   const awaitingRow = markup.match(/<button[^>]*data-session-id="awaiting".*?<\/button>/)?.[0] ?? '';
   assert.match(awaitingRow, /data-task-tone="waiting" title="[^"]*等待主机器人汇报结果"/);
   assert.doesNotMatch(awaitingRow, /motion-iridescent-flow/);
-  assert.match(markup, /data-session-id="verifying" data-task-tone="active" title="[^"]*正在核对结果"[^>]*><svg.*?class="motion-iridescent-flow"/);
+  assert.match(markup, /data-session-id="verifying" data-task-tone="active" title="[^"]*正在核对结果"[^>]*><span class="bot-subtask-glyph"/);
 
   const tray = renderToStaticMarkup(createElement(TouchBarTray, {
     mode: 'active', workspaceId: 'ws', botName: 'Peer', activeTasks: projection.items, historyTotalHint: 0,

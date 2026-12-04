@@ -240,7 +240,7 @@ async function cold(theme) {
   const measurements = { row: await sizes(pinnedGlobal), pinned: await sizes('.ws-pins'),
     card: await sizes('.bot-global-connect'), thread: await sizes('.bot-thread') };
   assert.ok(measurements.row.height >= 56);
-  assert.equal(measurements.row.radius, await globalRow().evaluate(node => getComputedStyle(node).getPropertyValue('--ui-radius-inset').trim()));
+  assert.equal(measurements.row.radius, await globalRow().evaluate(node => getComputedStyle(node).getPropertyValue('--ui-radius-sheet').trim()));
   assert.ok(measurements.pinned.height >= 28);
   assert.equal(measurements.card.width, 440);
   assert.equal(measurements.card.y - measurements.thread.y, 32);

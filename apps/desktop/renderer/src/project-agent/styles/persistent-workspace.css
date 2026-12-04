@@ -7,16 +7,24 @@
 .ws-pins {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px 4px;
-  padding: 4px 2px 10px;
+  gap: 4px;
+  padding: 2px 0;
+  --ws-cat-size: 50px;
+  --ui-radius-avatar: 14px;
   min-height: 20px;
   border-radius: var(--ui-radius-inset);
   -webkit-app-region: drag;
 }
 .ws-pins[data-single='true'] {
-  display: flex;
-  justify-content: center;
-  padding: 14px 4px 16px;
+  grid-template-columns: minmax(0, 1fr);
+  --ws-cat-size: 68px;
+  --ui-radius-avatar: 18px;
+}
+
+.ws-pins[data-single='true'] > .ws-pin {
+  gap: 6px;
+  padding: 10px 10px 9px;
+  border-radius: var(--ui-radius-sheet);
 }
 .ws-pins[data-over='true'] {
   outline: 1.5px dashed var(--azure-seal);
@@ -33,15 +41,22 @@
   align-items: center;
   min-width: 0;
   gap: 5px;
-  padding: 7px 4px 6px;
+  padding: 7px 3px 6px;
   border-radius: var(--ui-radius-inset);
   border: 1px solid transparent;
   cursor: grab;
 }
+.ws-pin:hover {
+  background: var(--chrome-glass-hover);
+}
+
 .ws-pin[data-selected='true'],
 .ws-list-entry[data-selected='true'] .ws-group-row {
   background: var(--chrome-glass-row-active);
   border-color: var(--chrome-glass-row-border);
+}
+.ws-pin[data-selected='true'] {
+  box-shadow: var(--chrome-glass-row-shadow);
 }
 .ws-pin-name,
 .ws-copy > * {
@@ -52,9 +67,13 @@
 }
 .ws-pin-name {
   font-size: 11px;
+  font-weight: 550;
+  text-align: center;
+  line-height: 1.25;
 }
 .ws-pins[data-single='true'] .ws-pin-name {
-  font-size: 12.5px;
+  font-size: 13px;
+  font-weight: 600;
 }
 .ws-pin-portrait,
 .ws-avatar {
@@ -64,15 +83,11 @@
 .ws-avatar .bot-avatar {
   width: var(--ws-cat-size, 24px);
   height: var(--ws-cat-size, 24px);
+  flex: none;
   border-radius: var(--ui-radius-control-compact);
 }
-.ws-pins {
-  --ws-cat-size: 56px;
-  --ui-radius-avatar: 15px;
-}
-.ws-pins[data-single='true'] {
-  --ws-cat-size: 72px;
-  --ui-radius-avatar: 19px;
+.ws-pins .ws-avatar .bot-avatar {
+  border-radius: var(--ui-radius-avatar);
 }
 .ws-point,
 .ws-star {
@@ -83,6 +98,7 @@
   border-radius: var(--ui-radius-circle);
 }
 .ws-point {
+  --peer-corner: round;
   width: 10px;
   height: 10px;
   background: var(--graphite-fade);
@@ -146,14 +162,15 @@
 }
 .ws-lists {
   min-height: 80px;
+  margin-top: 8px;
 }
 .ws-list-entry {
   position: relative;
   border-radius: var(--ui-radius-row);
 }
-.ws-list-entry > .ws-point {
-  top: 34px;
-  left: 32px;
+.bot-row-avatar-wrap > .ws-point {
+  width: 9px;
+  height: 9px;
   pointer-events: none;
 }
 .ws-team,
