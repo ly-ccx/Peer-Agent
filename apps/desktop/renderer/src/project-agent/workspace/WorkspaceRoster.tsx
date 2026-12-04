@@ -9,6 +9,7 @@ import { GroupRowSummary, RosterActivity } from './RosterActivity';
 import { movePin, parsePins, PIN_ORDER_KEY, visiblePins } from './pinOrder';
 import { WorkspaceAvatar } from './WorkspaceAvatar';
 import { BotSidebarTasks } from '../BotSidebarTasks';
+import { BotAttentionBadge } from '../BotAttentionBadge';
 import { SidebarSubtaskDisclosure } from '../SidebarSubtaskDisclosure';
 import { PinnedSubtaskSummary, PinnedSubtaskTray, type SidebarSubtaskGroup } from './PinnedSidebarSubtasks';
 
@@ -44,6 +45,7 @@ export function WorkspaceRoster({
   onGroup,
   onCreateGroup,
   onBot,
+  onAttention,
   openedId,
   pinnedId,
   zh,
@@ -53,6 +55,7 @@ export function WorkspaceRoster({
   renderBot: (bot: BotListItem, presence: ReactNode) => ReactNode;
   taskGroups: ReadonlyMap<string, SidebarSubtaskGroup>;
   onBot: (id: string) => void;
+  onAttention?: (id: string) => void;
   openedId: string | null;
   pinnedId?: string;
   zh: boolean;
@@ -258,6 +261,7 @@ export function WorkspaceRoster({
             <span className="ws-pin-portrait" data-working={Boolean(tasks?.running)}>
               {avatar(entry, true)}
               {entry.key === globalId ? <span className="ws-star"><PeerIcon name="star" size={11} /></span> : point(entry)}
+              {entry.bot && <BotAttentionBadge item={entry.bot} i18n={i18n} onAttention={onAttention} />}
               {!single && disclosure}
             </span>
             <span className="ws-pin-name">{entry.name}</span>

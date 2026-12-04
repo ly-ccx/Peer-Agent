@@ -80,6 +80,12 @@
   position: relative;
   display: inline-flex;
 }
+.ws-pin-portrait > .bot-badge {
+  position: absolute;
+  inset-block-start: -5px;
+  inset-inline-start: -5px;
+  background: color-mix(in srgb, var(--bot-tone-amber) 16%, var(--chrome-canvas));
+}
 .ws-avatar .bot-avatar {
   width: var(--ws-cat-size, 24px);
   height: var(--ws-cat-size, 24px);

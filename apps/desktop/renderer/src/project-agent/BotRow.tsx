@@ -2,6 +2,7 @@ import { memo, type ReactNode } from 'react';
 import { isGlobalBotProfile, type BotListItem } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { BotAvatar } from './BotAvatar';
+import { BotAttentionBadge } from './BotAttentionBadge';
 import { PeerIcon } from '../ui/icons';
 import { SidebarSubtaskDisclosure, type SidebarSubtaskActivity } from './SidebarSubtaskDisclosure';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
@@ -41,6 +42,7 @@ export const BotRow = memo(function BotRow({
   const name = item.profile.displayName;
   const activeCount = item.state.running;
   const isZh = i18n.locale.startsWith('zh');
+  const hasDisclosure = Boolean(subtasks && onToggleExpand);
   const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
     : item.preview.trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
@@ -62,23 +64,18 @@ export const BotRow = memo(function BotRow({
       <span className="bot-row-copy">
         <span className="bot-row-top">
           <span className="bot-row-name">{name}</span>
-          {subtasks && onToggleExpand ? (
-            <SidebarSubtaskDisclosure kind="row" workspaceId={item.workspaceId} name={name}
-              activity={subtasks} expanded={expanded} i18n={i18n} onToggle={() => onToggleExpand(item.workspaceId)} />
-          ) : (
-            <span className="bot-row-actions">
-              {item.state.needsYou > 0 && onAttention && (
-                <button type="button" className="bot-badge"
-                  aria-label={i18n.t('projectAgent.list.needsYouBadge', { count: item.state.needsYou })}
-                  onClick={event => { event.stopPropagation(); onAttention(item.workspaceId); }}>{item.state.needsYou}</button>
-              )}
-              {item.state.needsYou === 0 && item.state.unread > 0 && (
-                <span className="bot-unread"><span className="bot-sr">{i18n.t('projectAgent.list.unread')}</span></span>
-              )}
-              {global && item.state.needsYou === 0 && <PeerIcon className="bot-row-globe" name="globe" size={14} />}
-              {timeLabel && <span className="bot-row-time">{timeLabel}</span>}
-            </span>
-          )}
+          <span className="bot-row-actions">
+            <BotAttentionBadge item={item} i18n={i18n} onAttention={onAttention} />
+            {subtasks && onToggleExpand ? (
+              <SidebarSubtaskDisclosure kind="row" workspaceId={item.workspaceId} name={name}
+                activity={subtasks} expanded={expanded} i18n={i18n} onToggle={() => onToggleExpand(item.workspaceId)} />
+            ) : null}
+            {!hasDisclosure && item.state.needsYou === 0 && item.state.unread > 0 && (
+              <span className="bot-unread"><span className="bot-sr">{i18n.t('projectAgent.list.unread')}</span></span>
+            )}
+            {!hasDisclosure && global && item.state.needsYou === 0 && <PeerIcon className="bot-row-globe" name="globe" size={14} />}
+            {!hasDisclosure && timeLabel && <span className="bot-row-time">{timeLabel}</span>}
+          </span>
         </span>
         <span className="bot-row-preview">{preview}</span>
       </span>

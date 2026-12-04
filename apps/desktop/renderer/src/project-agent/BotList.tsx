@@ -157,7 +157,7 @@ export function BotList({
       aria-label={i18n.t('projectAgent.list.brand')}
       aria-activedescendant={currentHighlight ? `bot-row-${currentHighlight}` : undefined}
     >
-      <WorkspaceRoster {...roster} bots={items} taskGroups={taskGroups} renderBot={renderGroup} onBot={onOpen} openedId={openedId} pinnedId={pinnedId} zh={i18n.locale.startsWith('zh')}>
+      <WorkspaceRoster {...roster} bots={items} taskGroups={taskGroups} renderBot={renderGroup} onBot={onOpen} onAttention={onAttention} openedId={openedId} pinnedId={pinnedId} zh={i18n.locale.startsWith('zh')}>
         {onCreate ? <button className="bot-list-project-entry ui-button" type="button" onClick={onCreate}>{i18n.t('globalBot.createProject')}</button> : items.length===0 ? <p className="bot-list-empty">{emptyLabel}</p> : null}
       </WorkspaceRoster>
     </div>
