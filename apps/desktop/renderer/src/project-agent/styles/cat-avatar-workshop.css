@@ -11,7 +11,7 @@
   --bot-cat-selected: var(--paper-raised);
   --bot-cat-border: var(--chrome-hairline);
   --bot-cat-divider: color-mix(in srgb, var(--chrome-hairline) 72%, transparent);
-  --bot-cat-accent-soft: color-mix(in srgb, var(--bot-message-accent) 15%, transparent);
+  --bot-cat-accent-soft: color-mix(in srgb, var(--bot-message-accent, var(--azure-seal)) 15%, transparent);
   --bot-cat-pill-shadow: 0 1px 3px rgb(15 15 20 / 8%), 0 .5px 1px rgb(15 15 20 / 5%);
   --bot-cat-tile-shadow: 0 2px 8px rgb(15 15 20 / 6%);
   --bot-cat-ink-on-accent: white;
@@ -33,7 +33,7 @@
   --bot-cat-tile: color-mix(in srgb, var(--paper-sheet) 45%, var(--paper-hover));
   --bot-cat-tile-hover: var(--paper-hover);
   --bot-cat-selected: color-mix(in srgb, var(--paper-active) 45%, var(--paper-hover));
-  --bot-cat-accent-soft: color-mix(in srgb, var(--bot-message-accent) 22%, transparent);
+  --bot-cat-accent-soft: color-mix(in srgb, var(--bot-message-accent, var(--azure-seal)) 22%, transparent);
   --bot-cat-pill-shadow: 0 1px 3px rgb(0 0 0 / 45%), inset 0 .5px 0 rgb(255 255 255 / 6%);
   --bot-cat-tile-shadow: 0 3px 10px rgb(0 0 0 / 32%);
   box-shadow: 0 18px 44px rgb(0 0 0 / 52%), 0 1px 2px rgb(0 0 0 / 40%);
@@ -252,7 +252,7 @@
 .bot-cat-studio .bot-cat-studio-action:active { transform: scale(.97); }
 
 .bot-cat-studio-action svg {
-  transform: rotate(var(--bot-cat-shuffle-rotation));
+  transform: rotate(var(--bot-cat-shuffle-rotation, 0deg));
   transition: transform 260ms cubic-bezier(.22, 1, .36, 1);
 }
 
@@ -276,7 +276,7 @@
   width: 7px;
   height: 7px;
   border-radius: var(--ui-radius-circle);
-  background: var(--bot-message-accent);
+  background: var(--bot-message-accent, var(--azure-seal));
 }
 
 .bot-cat-bubble-label {
@@ -324,7 +324,7 @@
   border: 0;
   border-radius: var(--ui-radius-circle);
   color: var(--bot-cat-ink-on-accent);
-  background: var(--bot-swatch-color);
+  background: var(--bot-swatch-color, var(--azure-seal));
   box-shadow: inset 0 1px 1px rgb(255 255 255 / 38%), inset 0 0 0 1px rgb(0 0 0 / 8%);
   cursor: pointer;
   transition: transform 130ms cubic-bezier(.22, 1.25, .36, 1), box-shadow 150ms ease;
@@ -335,7 +335,7 @@
 .bot-cat-studio .bot-avatar-color[aria-pressed="true"] {
   transform: scale(1.06);
   box-shadow: inset 0 1px 1px rgb(255 255 255 / 35%),
-    0 0 0 2px var(--bot-cat-surface), 0 0 0 4px var(--bot-swatch-color);
+    0 0 0 2px var(--bot-cat-surface), 0 0 0 4px var(--bot-swatch-color, var(--azure-seal));
 }
 
 .bot-cat-studio .bot-avatar-color:focus-visible { outline-offset: 5px; }
@@ -395,7 +395,7 @@
   width: 5px;
   height: 5px;
   border-radius: var(--ui-radius-circle);
-  background: var(--bot-message-accent);
+  background: var(--bot-message-accent, var(--azure-seal));
   opacity: 0;
   transform: scale(.4);
   transition: opacity 150ms ease, transform 150ms ease;
@@ -435,7 +435,7 @@
 .bot-cat-studio .bot-cat-part-tile:active { transform: scale(.97); }
 .bot-cat-studio .bot-cat-part-tile[aria-pressed="true"] {
   background: var(--bot-cat-selected);
-  border-color: var(--bot-message-accent);
+  border-color: var(--bot-message-accent, var(--azure-seal));
   box-shadow: 0 0 0 3px var(--bot-cat-accent-soft), var(--bot-cat-tile-shadow);
 }
 
@@ -449,7 +449,7 @@
   height: 15px;
   border-radius: var(--ui-radius-circle);
   color: var(--bot-cat-ink-on-accent);
-  background: var(--bot-message-accent);
+  background: var(--bot-message-accent, var(--azure-seal));
   opacity: 0;
   transform: scale(.5);
   transition: opacity 140ms ease, transform 160ms cubic-bezier(.22, 1.35, .36, 1);

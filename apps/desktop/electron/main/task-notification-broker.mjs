@@ -29,6 +29,7 @@ import { createTaskNotificationReceiptStore } from './task-notification-receipt-
  * @property {() => object|null} getPlan  // (planId) => plan
  * @property {() => Array<object>} [listPlans]
  * @property {() => object} [getSettings] // settingsStore.getAll
+ * @property {() => string} [getLocale]
  * @property {() => boolean} isAppForeground
  * @property {() => string|null} getActiveConversationId
  * @property {(payload: object) => void} openConversation
@@ -157,6 +158,7 @@ export function createTaskNotificationBroker(deps) {
       activeConversationId:
         typeof deps.getActiveConversationId === 'function' ? deps.getActiveConversationId() : null,
       isAppForeground: typeof deps.isAppForeground === 'function' ? deps.isAppForeground() : false,
+      locale: deps.getLocale?.(),
       settings: readSettings(),
       notificationSupported: isSupported(),
     });

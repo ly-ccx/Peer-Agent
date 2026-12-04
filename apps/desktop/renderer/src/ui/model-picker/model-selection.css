@@ -513,7 +513,7 @@
 .reasoning-effort-slider-motes circle {
   fill: currentColor;
   transform-box: view-box;
-  animation: motion-effort-mote var(--effort-mote-duration) linear var(--effort-mote-delay) infinite both;
+  animation: motion-effort-mote var(--effort-mote-duration, 1000ms) linear var(--effort-mote-delay, 0ms) infinite both;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -163,9 +163,9 @@
 /* A measured side column gives its space back while its content remains stable. */
 @keyframes motion-exit-collapse-inline {
   from {
-    flex-basis: var(--motion-collapse-inline-from);
-    width: var(--motion-collapse-inline-from);
-    max-width: var(--motion-collapse-inline-from);
+    flex-basis: var(--motion-collapse-inline-from, 0px);
+    width: var(--motion-collapse-inline-from, 0px);
+    max-width: var(--motion-collapse-inline-from, 0px);
     padding-inline-end: var(--motion-collapse-inline-padding, 0px);
   }
   to { flex-basis: 0px; width: 0px; max-width: 0px; padding-inline-end: 0px; }

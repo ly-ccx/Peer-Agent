@@ -106,7 +106,8 @@ async function loadActiveConversationsForSearch(limit = 500): Promise<readonly S
   }
 
   const list = await clientApi.conversationsList({ status: 'active' });
-  return filterAndRankConversations((list || []) as readonly SearchConversationHit[], '', limit);
+  if (!Array.isArray(list)) throw new Error('Search catalog unavailable');
+  return filterAndRankConversations(list as readonly SearchConversationHit[], '', limit);
 }
 
 function highlightTitle(title: string, query: string): ReactNode {
@@ -138,6 +139,7 @@ const SEARCH_KIND_LABEL = {
 function BotSearchSections({
   hits,
   loading,
+  failed,
   query,
   activeIndex,
   i18n,
@@ -146,6 +148,7 @@ function BotSearchSections({
 }: {
   readonly hits: readonly ProjectSearchHit[];
   readonly loading: boolean;
+  readonly failed: boolean;
   readonly query: string;
   readonly activeIndex: number;
   readonly i18n: I18nRuntime;
@@ -155,7 +158,7 @@ function BotSearchSections({
   const kinds = ['bot', 'message', 'task', 'memory'] as const;
   return (
     <>
-      {hits.length === 0 && !loading ? (
+      {hits.length === 0 && !loading && !failed ? (
         <div className="conversation-search-empty">{i18n.t('projectAgent.search.empty')}</div>
       ) : null}
       {kinds.map((kind) => {
@@ -206,36 +209,13 @@ export function ConversationSearchPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const loadSeq = useRef(0);
-  const [botRevision, setBotRevision] = useState(0);
-
-  // Reset query + focus when opening; load the active catalog once per open.
-  useEffect(() => {
-    if (!open || mode === 'bots') return;
-    setQuery('');
-    setActiveIndex(0);
-    setLoading(true);
-    const seq = ++loadSeq.current;
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
-    void (async () => {
-      try {
-        const list = await loadActiveConversationsForSearch(500);
-        if (seq !== loadSeq.current) return;
-        setCatalog(list);
-      } catch (error) {
-        console.warn('[search-chats] catalog load failed', error);
-        if (seq !== loadSeq.current) return;
-        setCatalog([]);
-      } finally {
-        if (seq === loadSeq.current) setLoading(false);
-      }
-    })();
-    return () => {
-      window.clearTimeout(focusTimer);
-    };
-  }, [mode, open]);
+  const [searchRevision, setSearchRevision] = useState(0);
+  const [searchFailed, setSearchFailed] = useState(false);
 
   useEffect(() => {
-    if (!open || mode !== 'bots') return undefined;
+    if (!open) return undefined;
+    setBotHits([]);
+    setSearchFailed(false);
     setQuery('');
     setActiveIndex(0);
     const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -243,23 +223,41 @@ export function ConversationSearchPalette({
   }, [mode, open]);
 
   useEffect(() => {
+    if (!open || mode === 'bots') return;
+    setLoading(true);
+    setSearchFailed(false);
+    const seq = ++loadSeq.current;
+    void loadActiveConversationsForSearch(500).then(list => {
+      if (seq === loadSeq.current) setCatalog(list);
+    }).catch(error => {
+      console.warn('[search-chats] catalog load failed', error);
+      if (seq === loadSeq.current) setSearchFailed(true);
+    }).finally(() => {
+      if (seq === loadSeq.current) setLoading(false);
+    });
+    return () => { loadSeq.current++; };
+  }, [mode, open, searchRevision]);
+
+  useEffect(() => {
     if (!open || mode !== 'bots') return;
     return clientApi.onProjectAgentChanged(event => {
       if (!event.memoryPolicyChanged) return;
       loadSeq.current++;
       setBotHits(hits => hits.filter(hit => hit.kind !== 'memory'));
-      setBotRevision(revision => revision + 1);
+      setSearchRevision(revision => revision + 1);
     });
   }, [mode, open]);
 
   useEffect(() => {
     if (!open || mode !== 'bots') return undefined;
     setLoading(true);
+    setSearchFailed(false);
     const seq = ++loadSeq.current;
     const handle = window.setTimeout(() => {
       void clientApi.projectAgentSearch({ query }).then((result) => {
         if (seq !== loadSeq.current) return;
-        const hits = Array.isArray(result?.hits) ? result.hits : [];
+        if (!result?.ok || !Array.isArray(result.hits)) throw new Error('Search unavailable');
+        const hits = result.hits;
         setBotHits(hits.filter((hit): hit is ProjectSearchHit => (
           Boolean(hit)
           && (hit.kind === 'bot' || hit.kind === 'message' || hit.kind === 'task' || hit.kind === 'memory')
@@ -268,12 +266,12 @@ export function ConversationSearchPalette({
         setLoading(false);
       }).catch(() => {
         if (seq !== loadSeq.current) return;
-        setBotHits([]);
+        setSearchFailed(true);
         setLoading(false);
       });
     }, 80);
-    return () => window.clearTimeout(handle);
-  }, [mode, open, query, botRevision]);
+    return () => { window.clearTimeout(handle); loadSeq.current++; };
+  }, [mode, open, query, searchRevision]);
 
   // Typing only re-ranks the in-memory catalog — no IPC, no debounce needed.
   const rankedResults = useMemo(
@@ -409,10 +407,17 @@ export function ConversationSearchPalette({
           </div>
 
           <div className="conversation-search-body" ref={listRef}>
+            {searchFailed ? <div className="conversation-search-empty" role="status">
+              {i18n.locale.startsWith('zh') ? '搜索暂不可用' : 'Search is temporarily unavailable'} ·{' '}
+              <button type="button" className="ui-button is-compact" onClick={() => setSearchRevision(revision => revision + 1)}>
+                {i18n.locale.startsWith('zh') ? '重试' : 'Retry'}
+              </button>
+            </div> : null}
             {mode === 'bots' ? (
               <BotSearchSections
                 hits={botHits}
                 loading={loading}
+                failed={searchFailed}
                 query={query}
                 activeIndex={activeIndex}
                 i18n={i18n}
@@ -424,7 +429,7 @@ export function ConversationSearchPalette({
               />
             ) : null}
             {mode === 'bots' ? null : <div className="conversation-search-section-label">{i18n.t('searchChats.section.chats')}</div>}
-            {mode !== 'bots' && results.length === 0 && !loading ? (
+            {mode !== 'bots' && results.length === 0 && !loading && !searchFailed ? (
               <div className="conversation-search-empty">{i18n.t('searchChats.empty')}</div>
             ) : null}
             {mode === 'bots' ? null : workspaceGroups.map((group, groupIndex) => {

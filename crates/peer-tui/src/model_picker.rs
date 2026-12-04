@@ -167,7 +167,7 @@ impl ModelPickerState {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> ModelPickerEvent {
+    pub fn handle_key(&mut self, key: KeyEvent, locale: TuiLocale) -> ModelPickerEvent {
         if !self.open || key.kind == KeyEventKind::Release {
             return ModelPickerEvent::None;
         }
@@ -263,7 +263,14 @@ impl ModelPickerState {
                     return ModelPickerEvent::None;
                 };
                 if !m.available {
-                    self.error = Some("当前模型不可用，未修改配置。".to_owned());
+                    self.error = Some(
+                        if locale.is_zh() {
+                            "当前模型不可用，已保留原配置。"
+                        } else {
+                            "Model unavailable. Your settings were kept."
+                        }
+                        .to_owned(),
+                    );
                     return ModelPickerEvent::None;
                 }
                 let effort = m.efforts.get(self.active_effort).cloned();
@@ -733,20 +740,25 @@ mod tests {
         );
         // Move down to unavailable model -> Enter rejected with error
         assert_eq!(
-            picker.handle_key(key(KeyCode::Down)),
+            picker.handle_key(key(KeyCode::Down), TuiLocale::ZhCn),
             ModelPickerEvent::None
         );
         assert_eq!(
-            picker.handle_key(key(KeyCode::Enter)),
+            picker.handle_key(key(KeyCode::Enter), TuiLocale::ZhCn),
             ModelPickerEvent::None
         );
-        assert!(picker.error.is_some());
+        assert_eq!(picker.error.as_deref(), Some("当前模型不可用，已保留原配置。"));
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter), TuiLocale::EnUs),
+            ModelPickerEvent::None
+        );
+        assert_eq!(picker.error.as_deref(), Some("Model unavailable. Your settings were kept."));
 
         // Move up, Tab effort to "high", Enter commits
-        assert_eq!(picker.handle_key(key(KeyCode::Up)), ModelPickerEvent::None);
-        assert_eq!(picker.handle_key(key(KeyCode::Tab)), ModelPickerEvent::None);
+        assert_eq!(picker.handle_key(key(KeyCode::Up), TuiLocale::ZhCn), ModelPickerEvent::None);
+        assert_eq!(picker.handle_key(key(KeyCode::Tab), TuiLocale::ZhCn), ModelPickerEvent::None);
         assert_eq!(
-            picker.handle_key(key(KeyCode::Enter)),
+            picker.handle_key(key(KeyCode::Enter), TuiLocale::ZhCn),
             ModelPickerEvent::Select {
                 provider_id: "openai".into(),
                 model_id: "gpt-4o".into(),
@@ -756,7 +768,7 @@ mod tests {
 
         // Escape closes without emitting Select
         assert_eq!(
-            picker.handle_key(key(KeyCode::Esc)),
+            picker.handle_key(key(KeyCode::Esc), TuiLocale::ZhCn),
             ModelPickerEvent::Close
         );
         assert!(!picker.open);
@@ -908,7 +920,7 @@ mod tests {
         // Typing filters across all groups, showing provider suffix; Esc clears query before closing.
         for c in ['r', '2'] {
             assert_eq!(
-                picker.handle_key(key(KeyCode::Char(c))),
+                picker.handle_key(key(KeyCode::Char(c)), TuiLocale::ZhCn),
                 ModelPickerEvent::None
             );
         }
@@ -918,18 +930,18 @@ mod tests {
             Some("DeepSeek R2 · DeepSeek")
         );
         assert_eq!(
-            picker.handle_key(key(KeyCode::Enter)),
+            picker.handle_key(key(KeyCode::Enter), TuiLocale::ZhCn),
             ModelPickerEvent::Select {
                 provider_id: "deepseek".into(),
                 model_id: "deepseek-r2".into(),
                 effort: Some("high".into()),
             }
         );
-        assert_eq!(picker.handle_key(key(KeyCode::Esc)), ModelPickerEvent::None);
+        assert_eq!(picker.handle_key(key(KeyCode::Esc), TuiLocale::ZhCn), ModelPickerEvent::None);
         assert!(picker.open);
         assert!(picker.query.is_empty());
         assert_eq!(
-            picker.handle_key(key(KeyCode::Esc)),
+            picker.handle_key(key(KeyCode::Esc), TuiLocale::ZhCn),
             ModelPickerEvent::Close
         );
         assert!(!picker.open);

@@ -9,23 +9,25 @@ import { WorkspaceRoutines } from './WorkspaceRoutines';
 export type WorkDirectory = 'pages' | 'routines';
 
 export function WorkspaceWorkDirectory({
-  view, workspaceId, i18n, onBack, onMatter, targetName, renderSchedules, sidebarControl,
+  view, automationId, workspaceId, i18n, onBack, onMatter, targetName, renderSchedules, sidebarControl,
 }: {
   view: WorkDirectory;
+  automationId?: string;
   sidebarControl: ReactNode;
   workspaceId?: string;
   i18n: I18nRuntime;
   onBack: () => void;
   onMatter: (ref: PageMatterRef) => void;
   targetName: (id: string) => string;
-  renderSchedules: (botId?: string) => ReactNode;
+  renderSchedules: (botId?: string, automationId?: string) => ReactNode;
 }) {
   const zh = i18n.locale.startsWith('zh');
   const title = i18n.t(`workspace.${view}`);
   const [all, setAll] = useState(!workspaceId);
   const botId = all ? undefined : workspaceId;
-  const [managing, setManaging] = useState(false);
-  const goBack = () => { if (managing) setManaging(false); else onBack(); };
+  const [managing, setManaging] = useState(Boolean(automationId));
+  const [scheduleTarget, setScheduleTarget] = useState(automationId);
+  const goBack = () => { if (managing) { setManaging(false); setScheduleTarget(undefined); } else onBack(); };
   const back = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => back.current?.focus({ preventScroll: true }), [managing]);
   return (
@@ -50,7 +52,7 @@ export function WorkspaceWorkDirectory({
           </button>
         </div>}
       </header>
-      {managing ? <div className="bot-main-page">{renderSchedules(botId)}</div> : view === 'pages' ? <WorkspacePages key={botId ?? 'all'} zh={zh} botId={botId} onMatter={onMatter} />
+      {managing ? <div className="bot-main-page">{renderSchedules(botId, scheduleTarget)}</div> : view === 'pages' ? <WorkspacePages key={botId ?? 'all'} zh={zh} botId={botId} onMatter={onMatter} />
         : <WorkspaceRoutines key={botId ?? 'all'} zh={zh} botId={botId} targetName={targetName} onManageSchedules={() => setManaging(true)} />}
     </section>
   );

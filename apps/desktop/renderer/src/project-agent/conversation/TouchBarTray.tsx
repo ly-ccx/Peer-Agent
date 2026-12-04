@@ -200,7 +200,7 @@ export function TouchBarTray({
                 tabIndex={0}
                 onClick={() => { onClose(); onOpenTask(task.sessionId); }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault();
                     onClose();
                     onOpenTask(task.sessionId);
@@ -313,7 +313,7 @@ export function TouchBarTray({
                       tabIndex={0}
                       onClick={() => { onClose(); onOpenTask(row.sessionId); }}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                           e.preventDefault();
                           onClose();
                           onOpenTask(row.sessionId);
@@ -335,6 +335,9 @@ export function TouchBarTray({
                           type="button"
                           className="bot-tray-cite"
                           title={isZh ? '引用该任务到下方输入框' : 'Cite task in composer'}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+                          }}
                           onClick={(event) => {
                             event.stopPropagation();
                             onCiteTask({

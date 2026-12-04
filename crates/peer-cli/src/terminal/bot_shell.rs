@@ -3188,7 +3188,7 @@ impl<'a> BotShellState<'a> {
                                 self.draw(terminal)?;
                                 continue;
                             }
-                            match self.model_picker.handle_key(key) {
+                            match self.model_picker.handle_key(key, self.prefs.locale) {
                                 ModelPickerEvent::None => {}
                                 ModelPickerEvent::Close => {}
                                 ModelPickerEvent::Select {

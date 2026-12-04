@@ -4053,6 +4053,7 @@ function startDesktopAffordances() {
       getPlan: (planId) => goalPlanStore.getPlan(planId),
       listPlans: () => goalPlanStore.listPlanDetails(),
       getSettings: () => settingsStore.getAll(),
+      getLocale: () => sessionStore.getSession().locale,
       isAppForeground: () => isMainAppForegroundForNotifications(),
       getActiveConversationId: () =>
         conversationSessionApplicationService.getActiveConversationId(),

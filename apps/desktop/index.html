@@ -1,24 +1,46 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#F4F6F9" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#16191D" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#FAFAFB" />
+    <script>
+      (() => {
+        const root = document.documentElement;
+        const settings = window.peerAgent?.initialSettings;
+        const appearance = window.peerResource?.initialAppearance
+          ?? window.peerBrowserWindow?.initialAppearance
+          ?? settings?.appearance;
+        let mode = appearance?.mode;
+        if (!appearance) {
+          try {
+            const legacy = localStorage.getItem('peer-agent.appearance.v2') ?? localStorage.getItem('peer-agent.appearance.v1');
+            if (legacy) mode = JSON.parse(legacy)?.mode;
+          } catch { /* Invalid legacy preferences fall back to the system. */ }
+        }
+        const scheme = mode === 'light' || mode === 'dark' ? mode
+          : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        root.dataset.theme = scheme;
+        if (typeof settings?.locale === 'string') root.lang = settings.locale;
+        document.querySelector('meta[name="theme-color"]').content = scheme === 'dark' ? '#151518' : '#FAFAFB';
+      })();
+    </script>
     <style>
-      /* 首帧兜底：在 CSS bundle 注入前避免透明 body 透出系统黑底。
-         Electron vibrancy 仍由窗口层处理；这里只给 document 一个浅/深纸色。 */
+      html {
+        color-scheme: light;
+        --boot-background: #FAFAFB;
+        --boot-foreground: #585B64;
+      }
+      html[data-theme='dark'] {
+        color-scheme: dark;
+        --boot-background: #151518;
+        --boot-foreground: #A1A5AE;
+      }
       html, body, #root {
         margin: 0;
         height: 100%;
-        background: #F4F6F9;
+        background: var(--boot-background);
       }
-      @media (prefers-color-scheme: dark) {
-        html, body, #root { background: #16191D; }
-      }
-      /* macOS 真毛玻璃：main.tsx 挂载时打上 data-vibrancy，放开这层未分层的
-         首帧兜底实色（未分层样式会压过 @layer base 里的透明规则，必须在此同步放开）。
-         标记不存在（首帧/bootstrap 失败/非 macOS）时上面的实色兜底照常生效。 */
       html[data-vibrancy='true'],
       html[data-vibrancy='true'] body,
       html[data-vibrancy='true'] #root {
@@ -27,13 +49,7 @@
       @media (prefers-reduced-transparency: reduce) {
         html[data-vibrancy='true'],
         html[data-vibrancy='true'] body {
-          background: #F4F6F9;
-        }
-        @media (prefers-color-scheme: dark) {
-          html[data-vibrancy='true'],
-          html[data-vibrancy='true'] body {
-            background: #16191D;
-          }
+          background: var(--boot-background);
         }
       }
     </style>
@@ -48,7 +64,7 @@
   <body>
     <div id="root">
       <!-- React 挂载前的首帧壳：避免透明窗口 + 空 #root 呈现整窗白屏 -->
-      <div data-boot-shell style="min-height:100vh;display:grid;place-items:center;font:14px/1.4 system-ui,-apple-system,sans-serif;color:#5b6472;">
+      <div data-boot-shell style="min-height:100vh;display:grid;place-items:center;font:14px/1.4 system-ui,-apple-system,sans-serif;color:var(--boot-foreground);">
         Starting Peer Agent…
       </div>
     </div>

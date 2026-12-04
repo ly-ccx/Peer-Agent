@@ -482,7 +482,7 @@
   border: 1px solid var(--ui-selected-border, var(--azure-seal));
   border-radius: var(--ui-radius-control);
   padding: var(--space-3);
-  color: var(--text-primary);
+  color: var(--graphite-base);
   background: var(--chrome-canvas);
   font: inherit;
   line-height: 1.5;
@@ -512,8 +512,8 @@
   border: 1px solid var(--border-subtle);
   border-radius: var(--ui-radius-control);
   padding: 5px 10px;
-  color: var(--text-primary);
-  background: var(--surface-raised);
+  color: var(--graphite-base);
+  background: var(--paper-raised);
   cursor: pointer;
 }
 
@@ -2569,7 +2569,7 @@
 .message-queue-drag-handle {
   display: inline-flex;
   flex: 0 0 auto;
-  color: var(--graphite-faint);
+  color: var(--graphite-muted);
   cursor: grab;
 }
 .message-queue-item:active .message-queue-drag-handle {
@@ -2577,7 +2577,7 @@
 }
 .message-queue-index {
   min-width: 16px;
-  color: var(--graphite-strong);
+  color: var(--graphite-base);
   font-size: 0.82rem;
 }
 .message-queue-text {
@@ -2951,7 +2951,7 @@
 }
 .compaction-summary-count {
   font-size: 0.7rem;
-  color: var(--graphite-sub);
+  color: var(--graphite-muted);
 }
 /* 展开态:分隔条不再是纯横线,需要一个轻框把摘要正文收拢成卡片,避免无边框漂浮。 */
 .compaction-summary-body {
@@ -3807,7 +3807,7 @@
 }
 
 .chat-header-menu-item.danger {
-  color: var(--state-error);
+  color: var(--state-danger);
 }
 
 .chat-header-menu-item.danger:hover {
@@ -3989,7 +3989,7 @@ button.chat-header-cap-item:hover {
 }
 
 button.chat-header-cap-item:focus-visible {
-  outline: 2px solid var(--focus-ring, var(--accent));
+  outline: 2px solid var(--focus-ring, var(--azure-seal));
   outline-offset: 1px;
 }
 
@@ -4607,7 +4607,7 @@ button.chat-header-cap-item:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-  color: var(--graphite-ink);
+  color: var(--graphite-base);
   font-size: 0.84rem;
   font-weight: 600;
   line-height: 1.3;

@@ -43,6 +43,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   touchBar,
   touchBarTray,
   trayOpen,
+  taskRefLimit,
   onOpenTask,
   onJump,
   onSend,
@@ -65,6 +66,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   readonly touchBar: ReactNode;
   readonly touchBarTray: ReactNode;
   readonly trayOpen: boolean;
+  readonly taskRefLimit: boolean;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly onJump: (messageId: string) => void;
   readonly onSend: () => void;
@@ -99,7 +101,10 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   const handleQuoteRemove = useCallback(() => session.edit({ quote: null }), [session]);
   const handleStop = useCallback(() => { void conversation.stop(); }, [conversation.stop]);
 
-  return (
+  return <>
+    {taskRefLimit && (draft.taskRefs?.length ?? 0) >= 5 ? <p role="status" className="bot-drawer-note">
+      {i18n.locale.startsWith('zh') ? '最多引用 5 个任务。移除一个引用后再添加。' : 'You can cite up to 5 tasks. Remove a reference to add another.'}
+    </p> : null}
     <BotComposer
       key={JSON.stringify([workspaceId, agentConversationId])}
       predictionContext={predictionContext}
@@ -129,7 +134,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       touchBarTray={touchBarTray}
       onSend={onSend}
     />
-  );
+  </>;
 });
 
 /** Draft keystrokes and save receipts must not invalidate the conversation's history or composer chrome. */
@@ -167,14 +172,19 @@ export function BotConversationComposer({
   const [trayMode, setTrayMode] = useState<TouchBarTrayMode>(null);
   const activeTriggerRef = useRef<HTMLButtonElement>(null);
   const historyTriggerRef = useRef<HTMLButtonElement>(null);
+  const [taskRefLimit, setTaskRefLimit] = useState(false);
   const handledCiteIdRef = useRef<number>(0);
 
   const appendTaskRef = useCallback((ref: InputDraftTaskRef, prefillText?: string) => {
     const current = session.getSnapshot().draft;
     const existing = current.taskRefs ?? [];
-    const nextRefs = existing.some((item) => item.sessionId === ref.sessionId)
-      ? existing
-      : [...existing, ref].slice(-5);
+    const alreadyCited = existing.some((item) => item.sessionId === ref.sessionId);
+    if (!alreadyCited && existing.length >= 5) {
+      setTaskRefLimit(true);
+      return;
+    }
+    setTaskRefLimit(false);
+    const nextRefs = alreadyCited ? existing : [...existing, ref];
     const shouldPrefill = Boolean(prefillText && !current.text.trim());
     session.edit({
       taskRefs: nextRefs,
@@ -190,6 +200,7 @@ export function BotConversationComposer({
 
   useEffect(() => {
     setTrayMode(null);
+    setTaskRefLimit(false);
   }, [workspaceId]);
 
   const toggleTray = useCallback((mode: Exclude<TouchBarTrayMode, null>) => {
@@ -313,6 +324,7 @@ export function BotConversationComposer({
       touchBar={touchBar}
       touchBarTray={touchBarTray}
       trayOpen={trayMode !== null}
+      taskRefLimit={taskRefLimit}
       onOpenTask={onOpenTask}
       onJump={onJump}
       onSend={handleSend}

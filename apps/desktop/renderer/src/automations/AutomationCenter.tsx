@@ -50,17 +50,18 @@ function Icon({ name }: { name: 'plus' | 'pause' | 'play' | 'back' | 'run' | 'ch
 }
 
 
-export function AutomationCenter({ isZh, defaultWorkspace, initialRunTarget, onOpenConversation, onCreateNew }: {
+export function AutomationCenter({ isZh, defaultWorkspace, initialAutomationId, initialRunTarget, onOpenConversation, onCreateNew }: {
   readonly isZh: boolean;
   readonly defaultWorkspace: string;
+  readonly initialAutomationId?: string;
   readonly initialRunTarget?: { automationId: string; runId: string } | null;
   readonly onOpenConversation?: (conversationId: number) => void;
   readonly onCreateNew?: () => void;
 }) {
   const copy = getAutomationCopy(isZh);
   const locale = isZh ? 'zh' : 'en';
-  const [view, setView] = useState<CenterView>('list');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [view, setView] = useState<CenterView>(initialAutomationId ? 'detail' : 'list');
+  const [selectedId, setSelectedId] = useState<string | null>(initialAutomationId ?? null);
   const [selectedRun, setSelectedRun] = useState<AutomationRun | null>(null);
   const [tab, setTab] = useState<DetailTab>('overview');
   const [draft, setDraftState] = useState(() => blankDraft(defaultWorkspace));

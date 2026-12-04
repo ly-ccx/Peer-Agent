@@ -181,7 +181,7 @@ export function BotListShell({
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
   const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
   const directory = useWorkspaceDirectory();
-  const [utility, setUtility] = useState<{ view: WorkDirectory; workspaceId: string } | null>(null);
+  const [utility, setUtility] = useState<{ view: WorkDirectory; workspaceId: string; automationId?: string } | null>(null);
   const directoryTrigger = useRef<HTMLElement | null>(null);
   const [groupId, setGroupId] = useState<string | null>(null);
   const [originMessage, setOriginMessage] = useState<string>();
@@ -192,6 +192,7 @@ export function BotListShell({
   const group = directory.chats.data?.find(g => g.meta.id === groupId);
   const showMatter = (target: PageMatterRef) => { setSplit(target); setFull(false); setSplitRun(false); };
   const selectGroup = (id: string) => { onClosePage(); setGroupId(id); setUtility(null); setSplit(null); setSplitRun(false); setOriginMessage(undefined); };
+  const [wideWorkPanelPreference, setWideWorkPanelPreference] = useState<boolean>();
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
   const [drawerLoadedFor, setDrawerLoadedFor] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -225,11 +226,11 @@ export function BotListShell({
   const pageOverride = activePage === 'automations' || activePage === 'tools';
   const opened = list.catalog.find((item) => item.workspaceId === list.openedId) ?? null;
   const visibleUtility = !splitRun && utility?.workspaceId === opened?.workspaceId ? utility : null;
-  const openDirectory = (view: WorkDirectory, trigger?: HTMLElement) => {
+  const openDirectory = (view: WorkDirectory, trigger?: HTMLElement, automationId?: string) => {
     if (!opened) return;
     directoryTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     revealPrimary?.();
-    setUtility({ view, workspaceId: opened.workspaceId });
+    setUtility({ view, workspaceId: opened.workspaceId, automationId });
   };
   const closeDirectory = () => {
     setUtility(null);
@@ -1080,7 +1081,9 @@ export function BotListShell({
                   onLocateSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
                   onOpenDocuments={trigger => openDirectory('pages', trigger)}
-                  onOpenAutomations={trigger => openDirectory('routines', trigger)}
+                  onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
+                  wideWorkPanelPreference={wideWorkPanelPreference}
+                  onWideWorkPanelPreference={setWideWorkPanelPreference}
                   onOpenProviders={onOpenProviders}
                   hasModel={hasModel}
                   onModelConnected={onModelConnected}
@@ -1250,8 +1253,9 @@ export function BotListShell({
           </div>
         )}
         {opened && visibleUtility && !pageOverride && <WorkspaceWorkDirectory
-          key={opened.workspaceId + ':' + visibleUtility.view}
+          key={JSON.stringify([opened.workspaceId, visibleUtility.view, visibleUtility.automationId])}
           view={visibleUtility.view}
+          automationId={visibleUtility.automationId}
           sidebarControl={sidebarExpandButton}
           workspaceId={isGlobalBotProfile(opened.profile) ? undefined : opened.workspaceId}
           i18n={i18n}
@@ -1259,7 +1263,8 @@ export function BotListShell({
           onMatter={showMatter}
           targetName={id => list.catalog.find(bot => bot.workspaceId === id)?.profile.displayName
             ?? directory.chats.data?.find(chat => chat.meta.id === id)?.meta.title ?? id}
-          renderSchedules={botId => <AutomationCenter isZh={isZh}
+          renderSchedules={(botId, automationId) => <AutomationCenter isZh={isZh}
+            initialAutomationId={automationId}
             defaultWorkspace={botId ? modelControls.path ?? '' : ''}
             onOpenConversation={onOpenConversation} />}
         />}
@@ -1305,7 +1310,7 @@ export function BotListShell({
         />
       ) : null}
       {attention ? <AttentionSheet workspaceId={attention.workspaceId} i18n={i18n}
-        onClose={() => setAttention(null)} onChanged={() => { void list.reload(); }}
+        onClose={() => setAttention(null)} onOpenPlan={openTaskView} onChanged={() => { void list.reload(); }}
         onLocate={item => {
           if (item.messageId) {
             openBotView(item.workspaceId);

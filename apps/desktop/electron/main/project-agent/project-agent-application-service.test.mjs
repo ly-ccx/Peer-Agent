@@ -1283,3 +1283,24 @@ test('browser upload uses the requesting window picker after Core requests a fil
   assert.deepEqual(await service.decideApproval(payload, sender), { ok: true });
   assert.deepEqual(requests.slice(1), [payload, { ...payload, selectedUploadPath: selection }]);
 });
+
+test('search reports a failed index read and retries without treating it as an empty success', async () => {
+  let indexReady = false;
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    directory: { search: () => [] },
+    readSearchCorpus: () => {
+      if (!indexReady) throw new Error('index offline');
+      return { bots: [], messages: [], tasks: [], memories: [] };
+    },
+  });
+  assert.deepEqual(service.search({ query: 'notes' }), { ok: false, code: 'SEARCH_UNAVAILABLE' });
+  indexReady = true;
+  assert.deepEqual(service.search({ query: 'notes' }), { ok: true, items: [], hits: [] });
+
+  const nativeService = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: { isAvailable: () => true, projectBotSearch: async () => { throw new Error('Core offline'); } },
+  });
+  assert.deepEqual(await nativeService.search({ query: 'notes' }), { ok: false, code: 'SEARCH_UNAVAILABLE' });
+});

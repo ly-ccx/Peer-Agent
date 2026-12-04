@@ -37,21 +37,25 @@ pub(crate) fn animation_status(status: &str, tick: usize, p: &TuiPalette) -> (&'
 }
 
 fn label(status: &str, zh: bool) -> &str {
-    if !zh {
-        return status;
-    }
-    match status {
-        "doing" | "running" | "in_progress" | "starting" | "verifying" => "进行中",
-        "waiting" | "waiting_agent" => "等待中",
-        "blocked" => "隔离受阻",
-        "waiting_user" | "waiting_approval" => "等你处理",
-        "pending" | "queued" => "待处理",
-        "cancelled" | "canceled" => "已取消",
-        "failed" | "error" => "失败",
-        "denied" => "已拒绝",
-        "interrupted" => "已中断",
-        "delivered" => "已交付",
-        "passed" | "completed" | "success" | "accepted" => "已完成",
+    match (status, zh) {
+        ("verifying", true) => "核验中",
+        ("verifying", false) => "Verifying",
+        ("accepted", true) => "已签收",
+        ("accepted", false) => "Accepted",
+        ("completed", false) => "Completed",
+        ("succeeded", false) => "Succeeded",
+        (_, false) => status,
+        ("doing" | "running" | "in_progress" | "starting", true) => "进行中",
+        ("waiting" | "waiting_agent", true) => "等待中",
+        ("blocked", true) => "隔离受阻",
+        ("waiting_user" | "waiting_approval", true) => "等你处理",
+        ("pending" | "queued", true) => "待处理",
+        ("cancelled" | "canceled", true) => "已取消",
+        ("failed" | "error", true) => "失败",
+        ("denied", true) => "已拒绝",
+        ("interrupted", true) => "已中断",
+        ("delivered", true) => "已交付",
+        ("passed" | "completed" | "success" | "succeeded", true) => "已完成",
         _ => status,
     }
 }
@@ -1319,4 +1323,22 @@ fn selector_line(label: &str, selected: bool, width: u16, p: &TuiPalette) -> Lin
         fg(p.text_soft)
     };
     Line::styled(format!("{marker}{label}"), style)
+}
+
+#[cfg(test)]
+mod status_label_tests {
+    use super::label;
+
+    #[test]
+    fn verifies_and_accepts_work_under_distinct_bilingual_labels() {
+        for (status, zh, en) in [
+            ("verifying", "核验中", "Verifying"),
+            ("accepted", "已签收", "Accepted"),
+            ("completed", "已完成", "Completed"),
+            ("succeeded", "已完成", "Succeeded"),
+        ] {
+            assert_eq!(label(status, true), zh);
+            assert_eq!(label(status, false), en);
+        }
+    }
 }

@@ -1375,7 +1375,7 @@ export function createProjectAgentApplicationService({
       const query = typeof payload?.query === 'string' ? payload.query : '';
       return classicCoreBridge.projectBotSearch({ query }).then(
         res => ({ ok: true, items: Array.isArray(res?.items) ? res.items : [], hits: Array.isArray(res?.hits) ? res.hits : [] }),
-        () => ({ ok: true, items: typeof directory?.search === 'function' ? directory.search(payload.query) : [], hits: [] }),
+        () => ({ ok: false, code: 'SEARCH_UNAVAILABLE' }),
       );
     }
     const snapshot = typeof directory?.query === 'function' ? directory.query(payload.query) : null;
@@ -1390,7 +1390,7 @@ export function createProjectAgentApplicationService({
         }
         hits = searchIndex.search(typeof payload?.query === 'string' ? payload.query : '');
       } catch {
-        hits = [];
+        return { ok: false, code: 'SEARCH_UNAVAILABLE' };
       }
     }
     return { ok: true, items, hits };

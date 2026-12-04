@@ -689,6 +689,8 @@
 }
 
 .bot-avatar-generated {
+  --cat-bg-light: var(--paper-raised);
+  --cat-bg-dark: var(--paper-raised);
   border-radius: var(--ui-radius-avatar);
 }
 

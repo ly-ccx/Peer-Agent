@@ -1,7 +1,7 @@
 .resource-editor { display: flex; flex-direction: column; flex: 1; height: 100%; min-height: 0; min-width: 0; color: var(--graphite-base); }
 .resource-editor-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2); flex: none; }
 .resource-editor-name { font-size: var(--ui-font-body); font-weight: 600; overflow-wrap: anywhere; }
-.resource-editor-status { margin-inline-start: auto; color: var(--graphite-secondary); font-size: var(--ui-font-meta); min-height: 1.5em; }
+.resource-editor-status { margin-inline-start: auto; color: var(--graphite-muted); font-size: var(--ui-font-meta); min-height: 1.5em; }
 :is(.resource-editor, .resource-edit-library, .resource-edit-recovery) details > summary { display: flex; align-items: center; gap: var(--space-1); list-style: none; cursor: pointer; }
 :is(.resource-editor, .resource-edit-library, .resource-edit-recovery) details > summary::-webkit-details-marker { display: none; }
 :is(.resource-editor, .resource-edit-library, .resource-edit-recovery) details > summary > svg { flex: none; }
