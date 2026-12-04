@@ -47,11 +47,11 @@ fn io_error(error: io::Error) -> ProjectError {
 }
 
 fn path_eq(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
     #[cfg(windows)]
     {
+        if left == right {
+            return true;
+        }
         let left = left.to_string_lossy();
         let right = right.to_string_lossy();
         fn strip_prefix(path: &str) -> &str {
@@ -60,7 +60,9 @@ fn path_eq(left: &Path, right: &Path) -> bool {
         strip_prefix(&left).eq_ignore_ascii_case(strip_prefix(&right))
     }
     #[cfg(not(windows))]
-    false
+    {
+        left == right
+    }
 }
 
 fn within(path: &Path, root: &Path) -> bool {
