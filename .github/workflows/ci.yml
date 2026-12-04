@@ -172,7 +172,6 @@ jobs:
         run: cargo check --locked --workspace
 
       - name: Measure Windows Published memory and verify archive replacement
-        id: windows-memory-eval
         shell: pwsh
         run: |
           $benchmark = 'memory::eval_harness::published_500_topics_cold_rebuild_and_hot_lookup'
@@ -218,10 +217,6 @@ jobs:
 
       - name: Build Windows release binaries (peer-native + peer-credential-helper)
         run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
-
-      - name: Measure Published memory in Windows release mode
-        if: ${{ !cancelled() && (success() || steps.windows-memory-eval.outcome == 'failure') }}
-        run: cargo test --locked --release -p peer-project-agent --lib memory::eval_harness::published_500_topics_cold_rebuild_and_hot_lookup -- --exact --nocapture --test-threads=1
 
       - name: Build credential helper test fixture for Windows unit tests
         run: cargo build --locked -p peer-credential-helper --features test-fixtures --example vault-fixture
