@@ -477,7 +477,7 @@
 }
 
 [data-theme="dark"] .bot-row.is-open .bot-row-preview,
-[data-theme="dark"] .bot-row.is-open .bot-row-time {
+[data-theme="dark"] .bot-row-time {
   color: var(--graphite-base);
 }
 
