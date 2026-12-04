@@ -67,6 +67,8 @@ import type {
   ProjectMemoryExportRequest,
   ProjectMemoryExportResult,
   ProjectMemoryForgetRequest,
+  ProjectMemoryPurgeRequest,
+  MemoryGovernanceResult,
   ProjectMemoryItemResult,
   ProjectMemoryPolicyResult,
   ProjectMemoryListRequest,
@@ -1195,6 +1197,8 @@ export interface BootstrapPreloadApi {
   readonly projectMemoryProposeUndo: (params: MemoryLearnedRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryProposeRescope: (params: MemoryLearnedRequest & { target: 'global' }) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryLearnedReceipt: (params: MemoryLearnedRequest) => Promise<ProjectMemoryItemResult & { canPromote?: boolean }>;
+  readonly projectMemoryPurge: (params: ProjectMemoryPurgeRequest) => Promise<MemoryGovernanceResult>;
+  readonly projectMemoryConsolidate: (params: { workspaceId: string }) => Promise<MemoryGovernanceResult>;
   readonly projectMemoryForget: (params: ProjectMemoryForgetRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryRestore: (params: ProjectMemoryRestoreRequest) => Promise<ProjectMemoryItemResult>;
   readonly projectMemoryEdit: (params: ProjectMemoryEditRequest) => Promise<ProjectMemoryItemResult>;

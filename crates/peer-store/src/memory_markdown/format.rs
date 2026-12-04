@@ -48,6 +48,8 @@ pub struct MemoryDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correction_count: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub supersedes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<QuotedSource>,
@@ -199,6 +201,7 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
                 | "last_used_at"
                 | "use_count"
                 | "correction_count"
+                | "tags"
                 | "supersedes"
                 | "sources"
         ) {
@@ -217,6 +220,7 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
                 | "last_used_at"
                 | "use_count"
                 | "correction_count"
+                | "tags"
                 | "supersedes"
                 | "sources"
         ) {
@@ -279,6 +283,11 @@ fn parse_mapping(header: &str) -> FormatResult<MemoryFrontmatter> {
             .iter()
             .chain(&details.last_used_at)
             .any(|v| OffsetDateTime::parse(v, &Rfc3339).is_err())
+        || details.tags.len() > 16
+        || details
+            .tags
+            .iter()
+            .any(|t| t.is_empty() || t.chars().count() > 64 || t.chars().any(char::is_whitespace))
         || details.supersedes.iter().any(|id| !valid_memory_id(id))
         || details.sources.iter().any(|s| {
             s.quote.trim().is_empty() || s.reference.trim().is_empty() || s.kind.trim().is_empty()

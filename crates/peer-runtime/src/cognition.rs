@@ -38,6 +38,14 @@ pub(crate) trait CognitionHost {
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         None
     }
+    /// A frozen memory payload uses a guarded generation transport. Ancillary
+    /// provider counters cannot receive that payload outside the same guard.
+    fn allow_remote_input_count(&self) -> bool {
+        true
+    }
+    fn is_inherited_input(&self, _content: &str) -> bool {
+        false
+    }
     fn request_input(&self, _projected: &Value) -> Option<(usize, &str)> {
         None
     }
@@ -281,9 +289,9 @@ impl ContextPipeline {
                     .expect("canonical history");
                 let index = index.min(messages.len());
                 messages.insert(index, json!({"role":"user","content":content}));
-                index
+                (index, host.is_inherited_input(content))
             });
-            let prepared = f
+            let mut prepared = f
                 .model
                 .prepare_request_with_tool_results(
                     system["rendered"].as_str().unwrap(),
@@ -293,14 +301,15 @@ impl ContextPipeline {
                     &encoding,
                 )
                 .map_err(|e| HostError(e.code))?;
-            if let Some(index) = inserted {
+            if let Some((index, inherited)) = inserted {
+                prepared.inherited_memory = inherited;
                 projected["messages"]
                     .as_array_mut()
                     .expect("canonical history")
                     .remove(index);
             }
             let fingerprint = prepared.fingerprint().to_owned();
-            let counted = if self.capacity.should_count() {
+            let counted = if self.capacity.should_count() && host.allow_remote_input_count() {
                 match host
                     .wait(prepared.count_input_tokens(f.owned), f.owned, f.external)
                     .await?

@@ -169,6 +169,7 @@ export interface ProjectMemoryPolicyResult {
 }
 
 export interface ProjectMemoryListRequest {
+  readonly includeInactive?: boolean;
   readonly workspaceId: string;
   readonly kind?: MemoryKind;
   readonly trust?: MemoryTrust;
@@ -189,6 +190,22 @@ export interface ProjectMemoryPinRequest {
   readonly workspaceId: string;
   readonly id: string;
   readonly pinned: boolean;
+}
+
+export interface ProjectMemoryPurgeRequest {
+  readonly workspaceId: string;
+  readonly id: string;
+  readonly expectedRevision: string;
+  readonly confirmed: true;
+}
+
+export interface MemoryGovernanceResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly status?: 'purged';
+  readonly batchId?: string;
+  readonly expired?: number;
+  readonly proposed?: number;
 }
 
 export interface ProjectMemoryForgetRequest {
@@ -291,6 +308,7 @@ export function assessMemoryCandidate(
 }
 
 export interface MemoryReviewCandidate {
+  readonly action?: 'stale' | 'merge';
   readonly id: string;
   readonly revision: number;
   readonly text: string;

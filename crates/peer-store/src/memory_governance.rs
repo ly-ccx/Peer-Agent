@@ -17,6 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
+mod erasure;
 mod records;
 pub use records::{
     CandidateChannel, CandidateRecord, CandidateState, MigrationProgress, PreferenceSuppression,

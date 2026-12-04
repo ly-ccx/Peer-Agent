@@ -295,6 +295,7 @@ impl NativeConversationRuntime {
                 working_plan_prefix: None,
                 completion_guard_used: false,
                 pending_guard_input: None,
+                delegated_memory: None,
                 delegated_action_gate: None,
                 delegated_inputs: None,
                 delegated_input_seq: 0,

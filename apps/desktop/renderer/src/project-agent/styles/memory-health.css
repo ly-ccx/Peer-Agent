@@ -1,0 +1,12 @@
+.bot-memory-health {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-block: 6px;
+}
+
+.bot-memory-purge-confirm p {
+  margin-block: 4px;
+}

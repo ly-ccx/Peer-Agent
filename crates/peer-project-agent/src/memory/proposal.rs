@@ -249,6 +249,16 @@ pub(super) fn commit(
     if !available(policy) {
         return Err(ProjectError::code("memory_disabled"));
     }
+    if peer_store::memory_governance::MemoryGovernance::existing_revocation_epoch(home, &scope)
+        .map_err(err)?
+        .unwrap_or_default()
+        > 0
+        && !existing_governance(home)?
+            .admits_source_event(&scope, anchor)
+            .map_err(err)?
+    {
+        return Err(ProjectError::code("purged"));
+    }
     let text = args["text"]
         .as_str()
         .map(str::trim)
@@ -347,6 +357,22 @@ pub(super) fn commit(
     }) {
         return Err(ProjectError::code("invalid_applicability"));
     }
+    let tags: Vec<String> = args
+        .get("tags")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| ProjectError::code("invalid_tags"))?
+        .unwrap_or_default();
+    if tags.len() > 16
+        || tags.iter().any(|t| {
+            t.is_empty()
+                || t.chars().count() > 64
+                || t.chars().any(char::is_whitespace)
+                || memory_secret_reason(t).is_some()
+        })
+    {
+        return Err(ProjectError::code("invalid_tags"));
+    }
     let operation = args["operation"].as_str().unwrap_or("ADD");
     if !matches!(
         operation,
@@ -422,6 +448,9 @@ pub(super) fn commit(
             status: Some("active"),
         });
         let mut details = serde_json::Map::new();
+        if !tags.is_empty() {
+            details.insert("tags".into(), json!(tags));
+        }
         details.insert("importance".into(), json!(importance));
         details.insert(
             "sources".into(),
@@ -510,6 +539,7 @@ pub(super) fn commit(
                 importance: Some(importance),
                 applicability,
                 created_at: Some(at.clone()),
+                tags,
                 use_count: Some(0),
                 correction_count: Some(0),
                 sources: vec![QuotedSource {

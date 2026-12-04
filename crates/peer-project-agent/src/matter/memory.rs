@@ -25,6 +25,20 @@ impl MatterService {
         })
     }
 
+    pub(crate) fn bind_worker_memory(
+        &self,
+        scope: &str,
+        matter: &str,
+        refs: &[MemoryRef],
+    ) -> Result<()> {
+        self.store.write(scope, |tx| {
+            let doc = tx.get(matter)?;
+            require_active(&doc)?;
+            self.admits_memory(refs)?;
+            Ok(tx.link_memory(matter, refs)?)
+        })
+    }
+
     pub(crate) fn admits_memory(&self, refs: &[MemoryRef]) -> Result<()> {
         if refs.is_empty() {
             return Ok(());

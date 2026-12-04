@@ -379,7 +379,7 @@ fn memory_dir(scope: &MemoryScopeKey) -> String {
         .map_or_else(|| "memory".into(), |id| format!("projects/{id}/memory"))
 }
 
-fn has_fence(path: &Path) -> Result<bool> {
+pub(super) fn has_fence(path: &Path) -> Result<bool> {
     let Some(meta) = metadata(path)? else {
         return Ok(false);
     };

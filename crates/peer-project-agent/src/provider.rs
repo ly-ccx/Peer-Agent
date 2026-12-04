@@ -944,6 +944,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "topicValue": {"type": "string", "maxLength": 200},
                         "scope": {"type":"string","enum":["project","global"]},
                         "importance": {"type":"integer","minimum":1,"maximum":5},
+                        "tags":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":64}},
                         "applicability":{"type":"object","properties":{"condition":{"type":"string","maxLength":300},"paths":{"type":"array","maxItems":16,"items":{"type":"string"}}},"additionalProperties":false},
                         "operation":{"type":"string","enum":["ADD","NOOP","UPDATE","SUPERSEDE","CONFLICT"]},
                         "targetId":{"type":"string"},"expectedRevision":{"type":"string"}
@@ -3614,11 +3615,13 @@ fn execute_project_capability(
                 .ok_or_else(|| ProjectError::code("memory_disabled"))?
                 .1;
             if !policy.allows_legacy_read() {
-                let rows = crate::memory::managed::records(
+                let rows = crate::memory::search::published(
                     data_home,
                     &state.workspace_path,
                     policy,
-                    args,
+                    query,
+                    limit,
+                    false,
                 )?;
                 let refs = crate::memory::managed::refs(&rows);
                 for r in &refs {
@@ -3628,11 +3631,12 @@ fn execute_project_capability(
                 }
                 return Ok(json!({"ok":true,"items":rows,"refs":refs}));
             }
-            let hits = MemoryStore::new(data_home).search_admitted(
+            let hits = MemoryStore::new(data_home).search_admitted_in(
                 memory_policy
                     .filter(|(_, p)| p.workspace_id == state.workspace_id)
                     .ok_or_else(|| ProjectError::code("memory_disabled"))?,
                 query,
+                state.workspace_path.to_str().unwrap_or_default(),
                 limit,
             )?;
             for h in &hits {

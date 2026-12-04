@@ -1272,6 +1272,12 @@ export function createClassicCoreBridge({
     return requireClient().request('memory.learned.receipt', params);
   }
 
+  async function projectMemoryPurge(params = {}) {
+    return requireClient().request('project.memory.purge', params);
+  }
+  async function projectMemoryConsolidate(params = {}) {
+    return requireClient().request('memory.consolidate', params);
+  }
   async function projectMemoryForget(params = {}) {
     return requireClient().request('project.memory.forget', params || {});
   }
@@ -1706,6 +1712,8 @@ export function createClassicCoreBridge({
     projectMemoryProposeRescope,
     projectMemoryLearnedReceipt,
     projectMemoryForget,
+    projectMemoryPurge,
+    projectMemoryConsolidate,
     projectMemoryRestore,
     projectMemoryEdit,
     projectMemorySetSwitches,

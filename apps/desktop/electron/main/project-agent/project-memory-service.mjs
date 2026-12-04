@@ -58,6 +58,8 @@ export function createProjectMemoryService({
     learnedReceipt: (payload) => request('projectMemoryLearnedReceipt', payload),
     pin: (payload) => request('projectMemoryPin', payload, true),
     forget: (payload) => request('projectMemoryForget', payload, true),
+    purge: (payload) => request('projectMemoryPurge', payload, true),
+    consolidate: (payload) => request('projectMemoryConsolidate', payload, true),
     restore: (payload) => request('projectMemoryRestore', payload, true),
     edit: (payload) => request('projectMemoryEdit', payload, true),
     exportMemory,

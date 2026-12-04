@@ -8688,6 +8688,87 @@ fn spawn_shell_diagnostic_worker(
     worker
 }
 
+#[tokio::test]
+async fn worker_inherits_project_memory_only_on_the_wire_and_records_actual_use() {
+    const RULE: &str = "For the shell workflow, check the orchid receipt";
+    const PRIVATE: &str = "Private shell workflow background";
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(ws.path(), Some("Memory Worker"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+    host.ensure_lease(&workspace).unwrap();
+    let remember = |scope, kind, text| {
+        host.memory()
+            .write(&WriteMemoryRequest {
+                scope,
+                kind,
+                text,
+                workspace_id: (scope == "project").then_some(workspace.as_str()),
+                trust: "stated",
+                source_refs: vec!["source-memory".into()],
+                pinned: false,
+                anchor_message_id: None,
+                expires_at: None,
+                topic_key: None,
+                topic_value: None,
+                file_anchors: None,
+            })
+            .unwrap()
+    };
+    let saved = remember("project", "procedure", RULE);
+    remember("user", "user_profile", PRIVATE);
+    let worker = spawn_shell_diagnostic_worker(
+        &host,
+        &workspace,
+        &profile.agent_conversation_id.unwrap(),
+        ws.path(),
+    );
+    let server = start_mock_server(vec![Box::new(|wire| {
+        let input = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|message| {
+                let data = message["content"].as_str()?;
+                let value: Value = serde_json::from_str(data).ok()?;
+                value.get("delegated.memory")?;
+                Some((message["role"].clone(), data))
+            })
+            .expect("physical request carries the frozen facts");
+        assert_eq!(input.0, "user");
+        assert!(input.1.len() <= 800 && input.1.contains(RULE));
+        assert!(!wire.to_string().contains(PRIVATE));
+        assert!(
+            !tool_names_from_request(wire)
+                .iter()
+                .any(|name| name == "memory_propose")
+        );
+        sse_text("Checked the workflow.")
+    })]);
+    host.run_promoted_session(
+        &workspace,
+        &worker.session_id,
+        &mock_model(&server.endpoint),
+        None,
+        &mut AutoAllowPermission,
+        4,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    let reference = peer_protocol::memory::MemoryRef {
+        id: saved.id,
+        scope_key: peer_protocol::memory::MemoryScopeKey::project(&workspace).unwrap(),
+        revision: peer_protocol::memory::MemoryRevision::from_bytes(RULE.as_bytes()),
+    };
+    let db = peer_project_agent::memory::migration::open_memory_governance(home.path()).unwrap();
+    assert_eq!(db.usage(&reference).unwrap().0, 1);
+}
+
 struct NoShellApproval;
 impl PermissionInput for NoShellApproval {
     fn decide<'a>(

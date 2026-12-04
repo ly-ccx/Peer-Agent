@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +16,7 @@ const bridge = `
   let reads = 0;
   let candidates = [{ id: "pref-1", revision: 3, text: "Use short examples" }];
   let hasConflict = true;
+  window.purgeCalls=[];
   window.peerAgent = {
     projectMemoryList({ workspaceId, status }) {
       if (workspaceId !== 'fixture-bot') throw Error('unexpected memory scope');
@@ -26,6 +27,7 @@ const bridge = `
       reads++;
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
     },
+    async projectMemoryPurge(args) { window.purgeCalls.push(args); return {ok: true}; },
     async projectMemoryCandidatesList() { return { ok: true, candidates }; },
     async projectMemoryCandidatesResolve(args) {
       if (args.workspaceId !== 'fixture-bot' || args.id !== 'pref-1' || args.revision !== 3 || args.choice !== 'ignore') throw Error('unexpected candidate resolution');
@@ -45,9 +47,9 @@ const bridge = `
       const request = pending.shift();
       if (!request) throw Error('missing memory request');
       if (kind === 'error') return request.reject(Error('fixture read failed'));
-      request.resolve({ ok: true, items: [{ id: 'brief', kind: 'responsibility', text }], policy: {
+      request.resolve({ ok: true, items: [{ id: 'brief', kind: 'responsibility', scope: 'project', revision: 'a'.repeat(64), text }], policy: {
         useMemory: kind !== 'disabled', rootStatus: { readOnly: kind === 'readOnly' }, reasonCodes: [],
-        globalEnabled: kind !== 'disabled', projectEnabled: true, policyEpoch: 1,
+        autoCurate: true, globalEnabled: kind !== 'disabled', projectEnabled: true, policyEpoch: 1,
       } });
     },
   };
@@ -128,6 +130,23 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
     await saved.waitFor();
     const pending = page.getByText('Use short examples', { exact: true });
     await pending.waitFor();
+    await page.getByText('1 active · 1 pending · 0 conflicts', {exact: true}).waitFor();
+    const purge = page.getByRole('button', {name: 'Delete permanently', exact: true});
+    await purge.waitFor();
+    const shots = process.env.PEER_MEMORY_EVAL_SHOTS;
+    if (shots) {
+      mkdirSync(shots, { recursive: true });
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => document.documentElement.dataset.theme = value, theme);
+        await page.screenshot({ path: path.join(shots, 'memory-tab-p2-' + theme + '.png') });
+      }
+    }
+    await purge.click();
+    await page.getByText('Permanently delete this memory and its managed copies? This cannot be undone.').waitFor();
+    assert.equal(await page.evaluate(() => window.purgeCalls.length), 0);
+    await page.getByRole('button', {name: 'Cancel', exact: true}).click();
+    assert.equal(await page.evaluate(() => window.purgeCalls.length), 0);
+
     await page.getByRole('button', { name: 'Ignore for 30 days' }).click();
     await expectReadCount(3);
     assert.equal(await saved.isVisible(), true, 'the previous list remains visible while revalidating');
@@ -167,6 +186,18 @@ test('the selected Bot drawer tab owns its memory reads and displays only confir
     await page.getByText('Fresh responsibility', { exact: true }).waitFor();
     await page.evaluate(() => window.memoryFixture.resolveConflict());
     await memoryTab.locator('.bot-drawer-tab-notice').waitFor({ state: 'detached' });
+    await page.waitForFunction(() => window.memoryFixture.state().reads === 9);
+    await complete('ok');
+    await memoryTab.click();
+    await expectReadCount(10);
+    await complete('ok');
+    await purge.click();
+    await page.getByRole('button', {name: 'Confirm permanent deletion'}).click();
+    await expectReadCount(11);
+    assert.deepEqual(await page.evaluate(() => window.purgeCalls), [
+      {workspaceId: 'fixture-bot', id: 'brief', expectedRevision: 'a'.repeat(64), confirmed: true},
+    ]);
+    await complete('ok');
     assert.deepEqual(errors, []);
   } finally {
     await app.close();

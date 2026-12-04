@@ -1,12 +1,14 @@
 //! Typed native APIs for the remaining device-owned records.
 use super::{
-    DbResult, MemoryGovernance, Result, admit_ref, epoch, from_json, insert_link, safe_id,
+    DbResult, MemoryGovernance, Result, admit_ref, epoch, from_json, insert_link, purged, safe_id,
     safe_identity, safe_json,
 };
 use peer_protocol::memory::{MemoryErrorCode as Code, MemoryRef, MemoryRevision, MemoryScopeKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use time::{Date, Duration as CivilDuration, format_description::well_known::Iso8601};
+
+type RetrievalUsage = std::collections::BTreeMap<(String, String), (u64, Option<i64>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateChannel {
@@ -135,6 +137,9 @@ impl MemoryGovernance {
         let refs = safe_json(&record.refs)?;
         let key = scope_owner_key(&record.scope, &record.id)?;
         self.write(cancelled, |tx| {
+            if purged(tx,&record.scope,&self.purge_token(&record.scope,&record.id))? {
+                return Err(Code::Purged.into());
+            }
             for identity in identities {
                 self.admit_compatibility_identity(tx, &record.scope, identity)?;
             }
@@ -512,4 +517,65 @@ fn civil_day(date: Date) -> Result<String> {
         return Err(Code::InvalidRevision);
     }
     Ok(value)
+}
+
+fn read_usage(conn: &Connection, scope: &MemoryScopeKey) -> DbResult<RetrievalUsage> {
+    let mut query = conn.prepare(
+        "SELECT target_id, new_revision, COUNT(DISTINCT actor_ref), MAX(occurred_ms)
+        FROM audit_log WHERE scope_key=? AND state='committed'
+        AND kind IN ('auto_injected','explicit_read','cited') GROUP BY target_id, new_revision",
+    )?;
+    let rows = query.query_map([scope.as_str()], |row| {
+        Ok(((row.get(0)?, row.get(1)?), (row.get(2)?, row.get(3)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+impl MemoryGovernance {
+    pub fn retrieval_usage(&self, scope: &MemoryScopeKey) -> Result<RetrievalUsage> {
+        self.read(|conn| read_usage(conn, scope))
+    }
+
+    pub fn existing_retrieval_usage(
+        root: &std::path::Path,
+        scope: &MemoryScopeKey,
+    ) -> Result<RetrievalUsage> {
+        Ok(Self::with_existing_reader(root, |conn| read_usage(conn, scope))?.unwrap_or_default())
+    }
+
+    pub fn last_consolidation(&self, scope: &MemoryScopeKey) -> Result<Option<(i64, usize)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT occurred_ms,CAST(safe_receipt AS INTEGER) FROM audit_log WHERE scope_key=?
+                 AND kind='consolidation' ORDER BY occurred_ms DESC LIMIT 1",
+                [scope.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })
+    }
+    pub fn complete_consolidation(
+        &self,
+        scope: &MemoryScopeKey,
+        batch: &str,
+        at: i64,
+        count: usize,
+    ) -> Result<()> {
+        self.write(&|| false, |t| {t.execute("INSERT INTO
+                 audit_log(operation_id,step,scope_key,kind,actor_ref,batch_id,state,occurred_ms,safe_receipt)
+                 VALUES(?,0,?,'consolidation','maintenance',?,'committed',?,?)",params![format!("done-{batch}"),scope.as_str(),batch,at,count])?;Ok(())})
+    }
+    pub fn record_expiry(&self, r: &MemoryRef, batch: &str, at: i64, prior: &Value) -> Result<()> {
+        let op = format!(
+            "expired-{}",
+            MemoryRevision::from_bytes(&safe_json(r)?).as_str()
+        );
+        self.write(&|| false, |t| {
+            self.check_sources(t,&r.scope_key,[r])?;
+            t.execute("INSERT OR IGNORE INTO
+                 audit_log(operation_id,step,scope_key,kind,actor_ref,target_id,prior_revision,batch_id,state,occurred_ms,prior_image)
+                 VALUES(?,0,?,'expire','maintenance',?,?,?,'committed',?,?)",params![op,r.scope_key.as_str(),r.id,r.revision.as_str(),batch,at,safe_json(prior)?])?;
+            insert_link(t,"audit",&super::journal_key(&op,0),r)
+        })
+    }
 }

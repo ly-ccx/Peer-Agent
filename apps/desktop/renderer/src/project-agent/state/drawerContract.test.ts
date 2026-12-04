@@ -35,11 +35,13 @@ test('记忆页动作和回复芯片都经记忆 IPC', () => {
     'openPath',
     'projectMemoryCandidatesList',
     'projectMemoryCandidatesResolve',
+    'projectMemoryConsolidate',
     'projectMemoryEdit',
     'projectMemoryExport',
     'projectMemoryForget',
     'projectMemoryList',
     'projectMemoryPin',
+    'projectMemoryPurge',
     'projectMemoryRestore',
     'projectMemorySetSwitches',
   ]);

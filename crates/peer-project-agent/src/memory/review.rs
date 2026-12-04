@@ -160,6 +160,22 @@ pub fn list(home: &Path, policy: &EffectiveMemoryPolicy) -> Result<Value, Projec
         let Some(r) = db.candidate(&scope, &id).map_err(err)? else {
             continue;
         };
+        if let Some(p) = r.payload.as_ref()
+            && p["sourceKind"] == "consolidation"
+            && matches!(p["action"].as_str(), Some("stale" | "merge"))
+            && !r.refs.is_empty()
+            && r.refs.iter().all(|reference| reference.scope_key == scope)
+        {
+            let ids = r
+                .refs
+                .iter()
+                .map(|reference| reference.id.as_str())
+                .collect::<Vec<_>>();
+            rows.push(
+                json!({"id":id,"revision":r.revision,"action":p["action"],"text":ids.join(", ")}),
+            );
+            continue;
+        }
         let Some(key) = &r.preference_key else {
             continue;
         };
@@ -204,6 +220,19 @@ pub fn resolve(
         .payload
         .as_ref()
         .ok_or_else(|| ProjectError::code("not_eligible"))?;
+    if payload["sourceKind"] == "consolidation" {
+        if r.state != CandidateState::Pending
+            || params["revision"].as_u64() != Some(r.revision)
+            || params["choice"] != "ignore"
+        {
+            return Err(ProjectError::code("revision_conflict"));
+        }
+        r.state = CandidateState::Rejected;
+        r.revision += 1;
+        r.updated_ms = current_ms();
+        db.save_candidate(&r, &|| false).map_err(err)?;
+        return Ok(json!({"ok":true,"revision":r.revision}));
+    }
     if r.state != CandidateState::Pending
         || params["revision"].as_u64() != Some(r.revision)
         || !matches!(

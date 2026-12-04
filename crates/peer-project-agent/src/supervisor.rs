@@ -13,7 +13,6 @@ use crate::{
         decide_session_acceptance,
     },
     atomic_write, interactive_context_extension, is_interactive_results_enabled_in_settings,
-    memory::create_snapshot_if_allowed,
     now_iso,
     scheduler::{ExecutionScheduler, SelectionOutcome},
     sha256_json,
@@ -2385,7 +2384,7 @@ impl SessionSupervisor {
         }
         self.check_delegation_capabilities(&req)?;
         let at = now_iso();
-        let snapshot = create_snapshot_if_allowed(&self.data_home, &req.workspace_id)?;
+
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
         let research_root = matter
             .as_ref()
@@ -2478,6 +2477,24 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?
             .to_owned();
 
+        let mut memory_query = format!("{} {}", req.title, req.brief);
+        for path in req
+            .success_criteria
+            .iter()
+            .filter_map(|criterion| criterion.path.as_deref())
+            .chain(req.target_repo.as_deref())
+        {
+            memory_query.push(' ');
+            memory_query.push_str(path);
+        }
+        let snapshot = crate::memory::worker::freeze(
+            &self.data_home,
+            &req.workspace_id,
+            &req.workspace_path,
+            &memory_query,
+            &plan_id,
+            &session_id,
+        )?;
         // Append the delegated brief as the opening user message in the child conversation.
         self.conversations.append_message_idempotent(
             &session_id,
@@ -2597,11 +2614,12 @@ impl SessionSupervisor {
                     json!(dispatch.binding.target_conversation_id);
             }
         }
-        let snapshot_admission = snapshot.and_then(|snapshot| {
+        let snapshot_admission = snapshot.and_then(|(id, epoch)| {
             let (gate, policy) =
                 crate::memory::policy::PolicyGate::open(&self.data_home, &req.workspace_id).ok()?;
-            if snapshot.policy_epoch == Some(policy.policy_epoch) && policy.allows_legacy_read() {
-                origin["memorySnapshotId"] = json!(snapshot.snapshot_id);
+            if epoch == policy.policy_epoch && crate::memory::proposal::available(&policy) {
+                origin["memorySnapshotId"] = json!(id);
+                origin["governedMemorySnapshot"] = true.into();
                 Some(gate)
             } else {
                 None
@@ -3438,6 +3456,76 @@ impl SessionSupervisor {
                         }
                         Ok(())
                     });
+            }
+            session_profile
+                .allowlist
+                .retain(|cap| !cap.starts_with("local.memory."));
+            if let Some(id) = origin["memorySnapshotId"].as_str() {
+                let home = self.data_home.clone();
+                let ws = workspace_id.to_owned();
+                let binding = std::path::PathBuf::from(
+                    plan["originWorkspacePath"]
+                        .as_str()
+                        .ok_or_else(|| ProjectError::code("invalid_workspace"))?,
+                );
+                let plan = plan_id.clone();
+                let session = session_id.to_owned();
+                let id = id.to_owned();
+                // Pre-2.0 snapshots have no admitted reference set. Their historical bodies stay local.
+                if origin["governedMemorySnapshot"] == true {
+                    let (_, data) =
+                        crate::memory::worker::resolve(&home, &ws, &binding, &plan, &session, &id)?;
+                    if !data.is_empty() {
+                        let db = crate::memory::proposal::existing_governance(&home)?;
+                        let scope = crate::bot_memory_scope(&home, &ws)?;
+                        let frozen = db
+                            .snapshot(&scope, &id)
+                            .map_err(|e| ProjectError::code(e.as_str()))?
+                            .ok_or_else(|| ProjectError::code("worker_memory_unavailable"))?;
+                        if let Some(matter) = origin["matterId"].as_str() {
+                            crate::matter::MatterService::new(&home)
+                                .bind_worker_memory(&ws, matter, &frozen.payload.refs)
+                                .map_err(|_| ProjectError::code("worker_memory_unavailable"))?;
+                        }
+                        let expected = data.clone();
+                        runtime = runtime.with_delegated_memory(
+                            data,
+                            move || {
+                                let (gate, live) = crate::memory::worker::resolve(
+                                    &home, &ws, &binding, &plan, &session, &id,
+                                )
+                                .map_err(|_| {
+                                    peer_runtime::model::ModelError::new(
+                                        "worker_memory_unavailable",
+                                    )
+                                })?;
+                                if expected != live {
+                                    return Err(peer_runtime::model::ModelError::new(
+                                        "worker_memory_changed",
+                                    ));
+                                }
+                                Ok(Box::new(gate))
+                            },
+                            move || {
+                                let at = crate::parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+                                for reference in &frozen.payload.refs {
+                                    db.record_attribution(
+                                        reference,
+                                        &frozen.id,
+                                        "auto_injected",
+                                        at,
+                                    )
+                                    .map_err(|_| {
+                                        peer_runtime::model::ModelError::new(
+                                            "worker_memory_receipt_failed",
+                                        )
+                                    })?;
+                                }
+                                Ok(())
+                            },
+                        );
+                    }
+                }
             }
             let conv_res = Box::pin(
                 runtime.execute_leased_worker(
