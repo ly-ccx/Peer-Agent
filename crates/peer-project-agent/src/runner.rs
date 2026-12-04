@@ -5725,6 +5725,7 @@ mod tests {
                 "name": "read_file",
                 "status": "running",
                 "startedAt": "2026-11-22T00:00:01.000Z",
+                "startedAtMs": 1_795_305_601_000_i64,
                 "input": {"text": "", "redacted": false, "truncated": false},
             })]
         );
@@ -5747,6 +5748,9 @@ mod tests {
                 "status": "done",
                 "startedAt": "2026-11-22T00:00:01.000Z",
                 "finishedAt": "2026-11-22T00:00:02.000Z",
+                "startedAtMs": 1_795_305_601_000_i64,
+                "endedAtMs": 1_795_305_602_000_i64,
+                "durationMs": 1_000,
                 "input": {"text": "", "redacted": false, "truncated": false},
                 "result": {"text": "fixture content", "redacted": false, "truncated": false},
             })]

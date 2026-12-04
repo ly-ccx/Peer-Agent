@@ -87,7 +87,8 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       : <MessageActionBar i18n={i18n} content={cleanMessageContent} latest={latest}
         onQuote={onQuote && isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined}
         details={openDetails ? {
-          summary: replyDetailsSummary(message, i18n.locale),
+          summary: trace ? '' : replyDetailsSummary(message, i18n.locale),
+          compact: Boolean(trace),
           expanded: detailsExpanded,
           onToggle: openDetails,
         } : undefined} />}

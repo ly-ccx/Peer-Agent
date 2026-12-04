@@ -35,7 +35,7 @@ function thinkingLabel(activity: ProjectAgentActivity, i18n: I18nRuntime, includ
   return i18n.t('projectAgent.chat.activity.thinkingWithSteps', { count: steps });
 }
 
-/** Public activity only. Neither tool parameters/results nor reasoning enter the footer. */
+/** The footer uses public activity and the host’s bounded display targets. */
 export function replyActivityLabel(
   activity: ProjectAgentActivity | undefined,
   i18n: I18nRuntime,

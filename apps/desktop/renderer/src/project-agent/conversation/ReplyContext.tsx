@@ -32,7 +32,7 @@ export function ReplyContext({ i18n, onOpenDetails, statusLabel: label, busy = f
       event.currentTarget.focus({ preventScroll: true });
       onOpenDetails?.();
     }}>{replying ? <TracePulse active={busy} /> : label ? <PeerIcon name="info" size={14} /> : null}
-      {label ? <span className="bot-context-running bot-thinking-status-label" role="status">{label}</span> : null}
+      {label ? <span className="bot-context-running" role="status">{label}</span> : null}
       {elapsed ? <span className="bot-reply-live-time" aria-hidden="true"> · {elapsed}</span> : null}
       {!live ? <span>{i18n.t('projectAgent.chat.context.details')}</span> : null}
     </button>

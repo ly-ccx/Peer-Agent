@@ -14,13 +14,13 @@ export function replyTraceHistory(workspacePath) {
       { command: "git worktree list --porcelain && git status -sb" },
       { ok: false, exitCode: 128, stderr: 'fatal: invalid reference: feat/workflow-run-mode' },
       { verb: 'bash', commandPreview: 'git worktree list --porcelain && git status -sb', errorCode: 'exit 128', errorSummary: 'fatal: invalid reference: feat/workflow-run-mode' }),
+    tool('read', 'read_file', 10_000, 60,
+      { path: `${workspacePath}/crates/peer-project-agent/src/supervisor.rs`, startLine: 412 },
+      { ok: true, content: 'pub fn reconcile_execution_outcome(...)' }, { verb: 'read', targetSummary: 'crates/peer-project-agent/src/supervisor.rs:412' }),
     tool('spawn', 'spawn_session', 13_500, 60,
       { title: '核对项目说明', worktree: 'new-child' },
       { ok: false, error: { code: 'MATTER_REQUIRED', message: '独立委派任务必须先建立归属事项。' } },
       { verb: 'spawn', targetSummary: 'title="核对项目说明"', errorCode: 'MATTER_REQUIRED', errorSummary: '独立委派任务必须先建立归属事项。' }),
-    tool('read', 'read_file', 54_000, 60,
-      { path: `${workspacePath}/crates/peer-project-agent/src/supervisor.rs`, startLine: 412 },
-      { ok: true, content: 'pub fn reconcile_execution_outcome(...)' }, { verb: 'read', targetSummary: 'crates/peer-project-agent/src/supervisor.rs:412' }),
     tool('grep', 'grep_search', 54_100, 2_100, { query: 'reconcile_execution_outcome' },
       { ok: true, matchCount: 4 }, { verb: 'grep', targetSummary: '"reconcile_execution_outcome"', matchCount: 4 }),
     tool('log', 'read_file', 56_300, 2_080,
@@ -67,15 +67,24 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
   await inline.waitFor();
   assert.equal(await pure.locator('.bot-trace-inline, .bot-turn-process').count(), 0);
   assert.equal(await pure.locator('.bot-message-action-details').count(), 1);
-  assert.match(await inline.innerText(), /7 步.*3m 13s.*3 处异常.*查看 Trace/);
+  assert.match(await inline.textContent(), /7 步.*3m 13s.*3 处异常.*查看 Trace/);
   for (const theme of ['light', 'dark']) {
     await page.evaluate(theme => {
       document.documentElement.dataset.theme = theme;
       document.documentElement.dataset.palette = 'frost';
     }, theme);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `l0-inline-${theme}.png`) });
+    const footer = await inline.evaluate(node => ({
+      scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, fontSize: getComputedStyle(node).fontSize,
+      height: node.getBoundingClientRect().height,
+    }));
+    assert.ok(footer.scrollWidth <= footer.clientWidth && footer.fontSize === '12px', JSON.stringify(footer));
+    geometry.push({ theme, view: 'inline', ...footer });
     await inline.click();
     await narrow.waitFor();
+    const resizer = page.getByRole('separator', { name: '拖拽调整工作台宽度' });
+    const width = (await narrow.boundingBox()).width;
+    for (let i = 0; i < Math.round((width - 340) / 16); i += 1) await resizer.press('ArrowRight');
     await narrow.getByText('MATTER_REQUIRED', { exact: true }).click();
     await narrow.locator('.bot-trace-step[open] .bot-trace-preview[data-error="true"]').waitFor();
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `narrow-${theme}.png`) });
@@ -113,8 +122,13 @@ export async function checkReplyTrace({ page, report, captureDirectory }) {
   assert.equal(await narrow.getByRole('button', { name: 'DSH 全流' }).getAttribute('aria-pressed'), 'true');
   await narrow.getByRole('button', { name: '概要折叠' }).click();
   await narrow.locator('.bot-trace-burst > summary').click();
-  await narrow.getByText('.peer-agent/project-runtime/kxt/inbox.jsonl', { exact: true }).waitFor();
-  report.replyTrace = { geometry, keyboard: true, failureFilter: true, waterfallFocus: true, legacyPath: true };
+  await narrow.locator('.bot-trace-target').getByText('.peer-agent/project-runtime/kxt/inbox.jsonl', { exact: true }).waitFor();
+  await expand.click();
+  await wide.waitFor();
+  await page.mouse.click(35, 35);
+  await wide.waitFor({ state: 'hidden' });
+  await page.waitForFunction(node => node === document.activeElement, await expand.elementHandle());
+  report.replyTrace = { geometry, keyboard: true, failureFilter: true, waterfallFocus: true, legacyPath: true, backdrop: true };
   // The diagnostic helper expects the hover-action focus contract. This audit
   // exercised the additional persistent footer as the opener, so close from it.
   await narrow.getByRole('button', { name: '关闭回复详情' }).click();

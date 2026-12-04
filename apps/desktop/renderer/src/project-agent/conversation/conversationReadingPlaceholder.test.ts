@@ -62,7 +62,7 @@ test('compact reading notes share the sweep without the hero scale', () => {
   const panel = read('../styles/bot-work-panel.css');
   assert.match(work, /className="bot-work-panel-note bot-reading-shimmer"/);
   assert.match(draft, /className="bot-draft-status" role="status"><span className="bot-reading-shimmer">/);
-  assert.match(reply, /bot-thinking-status-label/);
+  assert.match(reply, /<TracePulse active=\{busy\}/);
   assert.doesNotMatch(reply, /bot-reading-shimmer/);
   const hero = block(css, '.bot-thread-empty.is-reading .bot-reading-shimmer');
   assert.doesNotMatch(hero, /bot-work-panel-note|bot-draft-status/);

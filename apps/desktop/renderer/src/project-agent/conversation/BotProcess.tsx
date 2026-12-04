@@ -53,7 +53,7 @@ export function BotProcess({ row, botName, workspacePath, i18n, disclosure, onCl
   if (!hasProcess) return <TraceHeader {...panel} onClose={onClose} />;
   return <>
     <TracePanel {...panel} onExpand={() => setWide(true)} expandRef={trigger} onClose={onClose} />
-    {wide ? <Overlay ariaLabel={i18n.t('projectAgent.trace.wideTitle')} panelClassName="bot-trace-dialog"
+    {wide ? <Overlay ariaLabel={i18n.t('projectAgent.trace.wideTitle')} panelClassName="bot-trace-dialog" backdropClassName="bot-trace-backdrop"
       restoreFocusRef={trigger} onClose={() => setWide(false)}>
       {({ requestClose }) => <TracePanel {...panel} wide onClose={requestClose} />}
     </Overlay> : null}
@@ -78,7 +78,7 @@ interface TraceControls {
 }
 
 function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, expandRef, onClose }: TraceControls) {
-  const meta = [botName, trace.toolCount ? i18n.t('projectAgent.trace.steps', { count: trace.toolCount }) : '',
+  const meta = [trace.toolCount ? i18n.t('projectAgent.trace.steps', { count: trace.toolCount }) : '',
     trace.total !== undefined ? traceDuration(trace.total) : ''].filter(Boolean).join(' · ');
   const issue = trace.phase === 'error' || trace.phase === 'stopped' || trace.steps.some(step => step.failed);
   return <header className="bot-trace-header">
@@ -86,7 +86,8 @@ function TraceHeader({ trace, botName, running, status, i18n, wide, onExpand, ex
       <span className="bot-trace-status" data-state={issue ? 'issue' : running ? 'running' : 'done'} title={status}>
         <TracePulse active={running} /><span>{status}</span>
       </span>
-      <strong title={meta}>{meta}</strong>
+      {wide ? <h2 title={botName}>{botName}</h2> : <strong title={botName}>{botName}</strong>}
+      {meta ? <span className="bot-trace-heading-meta"> · {meta}</span> : null}
     </div>
     {onExpand ? <button ref={expandRef} type="button" className="bot-trace-expand" title={i18n.t('projectAgent.trace.expand')}
       aria-label={i18n.t('projectAgent.trace.expand')} aria-haspopup="dialog" onClick={onExpand}>
@@ -176,7 +177,7 @@ function TraceWaterfall({ trace, i18n, selected, onSelect }: { readonly trace: R
   return <div className="bot-trace-waterfall" aria-label={i18n.t('projectAgent.trace.timing')}>
     {canPosition ? <div className="bot-trace-axis"><span>0s</span><span>{traceDuration(total / 2)}</span><span>{traceDuration(total)}</span></div> : null}
     {lanes.map(lane => <div className="bot-trace-lane" key={lane.kind}>
-      <span className="bot-trace-lane-label">{lane.label}<span>{lane.time === undefined ? unknown : traceDuration(lane.time, lane.time < 1_000)}</span></span>
+      <span className="bot-trace-lane-label">{lane.label}<span>{lane.time === undefined ? unknown : traceDuration(lane.time, true)}</span></span>
       <div className="bot-trace-track">{canPosition ? lane.steps.map((step, index) => {
         if (step.started === undefined || step.ended === undefined || step.ended < start || step.started > start + total) return null;
         const left = Math.max(0, (step.started - start) / total * 100);
@@ -203,6 +204,9 @@ function TraceRow({ step, trace, disclosure, i18n, picked }: { readonly step: Tr
   const tool = step.kind === 'tool';
   const display = step.details;
   const text = display?.commandPreview || display?.targetSummary || step.text;
+  const action = display?.verb === 'mcp' ? step.name.replace(/^mcp__/, '').replace('__', '/')
+    : display?.verb === 'browser' ? step.name.replace(/^browser_/, '') : display?.verb === 'matter' ? step.name : '';
+  const target = [action, text].filter(Boolean).join(' ');
   const failure = step.failed ? display?.errorCode || display?.errorSummary || i18n.t(
     step.status ? `projectAgent.process.${step.status}` : 'projectAgent.process.failed') : undefined;
   const icon = step.failed ? 'warning' : !tool ? 'brain' : display?.verb === 'browser' ? 'globe'
@@ -217,7 +221,7 @@ function TraceRow({ step, trace, disclosure, i18n, picked }: { readonly step: Tr
       <span className="bot-trace-line">
         {tool ? <>
           <code className="bot-trace-verb">{display?.verb ?? step.name}</code>
-          {text ? <code className="bot-trace-target">{text}</code> : null}
+          {target ? <code className="bot-trace-target">{target}</code> : null}
         </> : <span className="bot-trace-thought">{title}</span>}
         {failure ? <code className="bot-trace-error" title={failure}>{failure}</code>
           : display?.matchCount !== undefined ? <span className="bot-trace-match">{i18n.t('projectAgent.trace.matches', { count: display.matchCount })}</span> : null}

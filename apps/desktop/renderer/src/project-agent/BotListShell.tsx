@@ -1089,7 +1089,10 @@ export function BotListShell({
                   replyDetailsId={inspect?.replyId ?? null}
                   replyDetailsTarget={replyDetailsTarget}
                   expandedReplyId={detailsVisible && !inspect?.evidence ? inspect?.replyId : null}
-                  onCloseReplyDetails={closeInspect}
+                  onCloseReplyDetails={() => {
+                    if (!inspect?.evidence) resources?.close();
+                    closeInspect();
+                  }}
                   onInspect={(next) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;

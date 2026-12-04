@@ -38,7 +38,8 @@ const VERBS: Readonly<Record<string, string>> = {
   grep_search: 'grep', search_files: 'grep', search_text: 'grep', grep: 'grep', rg: 'grep',
   write_file: 'write', edit_file: 'edit', apply_patch: 'edit', spawn_session: 'spawn', cancel_session: 'cancel',
 };
-const READ_ONLY = new Set(['read', 'grep', 'glob', 'get_session', 'search_conversation', 'web_search', 'web_fetch', 'memory_search']);
+const READ_ONLY = new Set(['read', 'grep', 'glob', 'get_session', 'search_conversation', 'web_search', 'web_fetch', 'memory_search',
+  'list_sessions', 'list_matters', 'list_objectives', 'list_project_bots', 'list_files', 'list_directory']);
 const COMMANDS = new Set(['bash', 'spawn', 'cancel', 'create_matter', 'dispatch_matter_run', 'message_session', 'resume_session', 'reprioritize_session']);
 
 function clean(value: string): string {
@@ -253,7 +254,7 @@ export function traceRows(steps: readonly TraceStep[], fold: boolean): TraceRow[
   };
   for (const step of steps) {
     if (step.kind === 'tool' && step.status === 'done' && !step.failed
-      && (READ_ONLY.has(step.details?.verb ?? '') || step.name.startsWith('list_'))) burst.push(step);
+      && (READ_ONLY.has(step.details?.verb ?? '') || READ_ONLY.has(step.name))) burst.push(step);
     else { flush(); rows.push(step); }
   }
   flush();
