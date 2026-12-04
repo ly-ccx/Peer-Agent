@@ -33,7 +33,7 @@ export function ResourceWindowHistory({ workspaceId, isZh, active }: { readonly 
           : result.status === 'not_found' ? (isZh ? '原文件或目录不存在，记录已保留，未打开同名替代项。' : 'The original file or directory is missing. The record is retained; no same-name replacement was opened.')
         : result.status === 'storage_unavailable' ? (isZh ? '阅读记录暂不可用或来自较新版本，未覆盖原记录。' : 'The reading record is unavailable or belongs to a newer version. It was not overwritten.')
         : result.status === 'limit_reached' ? (isZh ? '资源窗口已达上限，请先关闭一个。' : 'Resource window limit reached. Close one first.')
-          : (isZh ? '原 Bot、任务或文件当前不可用。记录保留，未替换来源。' : 'The original Bot, task or file is unavailable. The record is retained; no source was substituted.'));
+          : (isZh ? '暂时无法打开原机器人、任务或文件。历史记录和原来源均已保留。' : 'The original Bot, task or file is unavailable. The record is retained; no source was substituted.'));
     } catch { if (live.current) setFailure(isZh ? '暂时无法恢复阅读，可重试。' : 'Unable to restore this reading. Retry.'); }
     finally { if (live.current) setBusy(null); }
   };

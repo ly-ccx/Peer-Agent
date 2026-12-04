@@ -51,7 +51,7 @@ export function ResourceSelectionFeedback({ container, resource, version, digest
       }
       const result = await port.prepare(row);
       if (live.current === identity) setState({ identity, busy: false, message: result.ok
-        ? (isZh ? '已加入此 Bot 的输入草稿，填写问题后发送。' : 'Added to this Bot’s input draft. Write your question, then send.')
+        ? (isZh ? '已加入这个机器人的草稿，写下问题后即可发送。' : 'Added to this Bot’s input draft. Write your question, then send.')
         : feedbackPreparationFailureText(result.code, isZh) });
     } catch { if (live.current === identity) setState({ identity, busy: false, message: isZh ? '无法准备此引用；请检查选区或重试。' : 'Unable to prepare this reference. Check the selection or retry.' }); }
     finally { if (busy.current === identity) busy.current = null; }

@@ -15,7 +15,7 @@ export function ResourceSubmissionDetails({ controller, state, isZh }: { readonl
     <label className="resource-submission-record-label">{choose('提交记录', 'Submission record')}
       <select value={state.selectedId ?? ''} disabled={!!state.action || !!state.intent} onChange={event => controller.select(event.target.value)} aria-label={choose('选择原提交记录', 'Select original submission')}>
         {!state.selectedId || !ops.some(op => op.requestId === state.selectedId) ? <option value={state.selectedId ?? ''}>{choose('提交记录待确认', 'Submission record unconfirmed')}</option> : null}
-        {ops.map(op => <option key={op.requestId} value={op.requestId}>{new Date(op.createdAt).toLocaleString(isZh ? 'zh-CN' : 'en-US')} · {op.phase === 'settled' ? resourceEditOutcome(op.receipt?.outcome, isZh) : op.phase === 'uncertain' ? choose('待核对', 'Needs reconciliation') : op.phase === 'prepared' ? choose('尚未执行', 'Not executed') : choose('等待回执', 'Awaiting receipt')}</option>)}
+        {ops.map(op => <option key={op.requestId} value={op.requestId}>{new Date(op.createdAt).toLocaleString(isZh ? 'zh-CN' : 'en-US')} · {op.phase === 'settled' ? resourceEditOutcome(op.receipt?.outcome, isZh) : op.phase === 'uncertain' ? choose('待核对', 'Needs reconciliation') : op.phase === 'prepared' ? choose('尚未执行', 'Not executed') : choose('等待提交结果', 'Awaiting receipt')}</option>)}
       </select>
     </label>
     <div className="resource-editor-toolbar" role="group" aria-label={choose('提交详情内容', 'Submission detail contents')}>

@@ -66,7 +66,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
   const details = page.locator('.bot-reply-details');
   const narrow = details.locator('.bot-trace-panel');
   const expand = narrow.getByRole('button', { name: '宽画布展开' });
-  const wide = page.getByRole('dialog', { name: '回复 Trace 宽画布' });
+  const wide = page.getByRole('dialog', { name: '查看完整回复过程' });
   const closeDetails = page.locator(BOT_DETAIL_CLOSE);
   const geometry = [];
   await inline.waitFor();
@@ -127,7 +127,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
     await wide.waitFor();
     assert.equal(await wide.getAttribute('aria-modal'), 'true');
     assert.equal(await wide.locator('.bot-trace-close').count(), 1);
-    assert.equal(await wide.getByRole('button', { name: 'DSH 全流' }).getAttribute('aria-pressed'), 'true');
+    assert.equal(await wide.getByRole('button', { name: '全部事件（DSH）' }).getAttribute('aria-pressed'), 'true');
     assert.equal(await wide.locator('.bot-trace-burst').count(), 0);
     await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, `wide-${theme}.png`) });
     geometry.push({ theme, view: 'wide', ...await inspectTrace(wide.locator('.bot-trace-panel')) });
@@ -155,7 +155,7 @@ export async function auditReplyTrace({ page, report, captureDirectory }) {
   await positioned.waitFor();
   assert.equal(await positioned.evaluate(node => node === document.activeElement), true);
   assert.equal(await narrow.getByRole('searchbox').inputValue(), '');
-  assert.equal(await narrow.getByRole('button', { name: 'DSH 全流' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await narrow.getByRole('button', { name: '全部事件（DSH）' }).getAttribute('aria-pressed'), 'true');
   await narrow.getByRole('button', { name: '概要折叠' }).click();
   await narrow.locator('.bot-trace-burst > summary').click();
   await narrow.locator('.bot-trace-target').getByText('.peer-agent/project-runtime/kxt/inbox.jsonl', { exact: true }).waitFor();

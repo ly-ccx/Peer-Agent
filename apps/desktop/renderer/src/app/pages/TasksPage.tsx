@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { useMemo, useState } from 'react';
 import type { TaskOverviewItem } from '@peer-agent/protocol';
 import { useTaskOverview } from '../hooks/useTaskOverview';
@@ -217,10 +218,7 @@ export function TasksPage({
           </button>
         </div>
         <label className="task-search-box">
-          <svg className="task-search-box__icon" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.5" />
-            <path d="m16 16 4 4" />
-          </svg>
+          <PeerIcon name="search" className="task-search-box__icon" />
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}

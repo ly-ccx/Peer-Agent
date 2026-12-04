@@ -115,6 +115,7 @@ const fixture = `
 import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {createI18n} from '@peer-agent/i18n';
+import { I18nContext } from './renderer/src/app/I18nContext.ts';
 import {ConfirmProvider} from './renderer/src/app/components/ConfirmProvider.tsx';
 import {LlmSettingsPanel} from './renderer/src/app/components/LlmSettingsPanel.tsx';
 import {McpSettingsPanel} from './renderer/src/app/components/McpSettingsPanel.tsx';
@@ -126,8 +127,8 @@ import './renderer/src/project-agent/styles/bot-list.css';
 import './renderer/src/project-agent/styles/persistent-workspace.css';
 import './renderer/src/capabilities/capability-workbench.css';
 import './renderer/src/automations/automations.css';
-const params = new URLSearchParams(location.search), view=params.get('view'), i18n=createI18n('zh-CN'), noop=()=>{};
-document.documentElement.lang='zh-CN';
+const params = new URLSearchParams(location.search), view=params.get('view'), i18n=createI18n(params.get('lang')), noop=()=>{};
+document.documentElement.lang=i18n.locale;
 document.documentElement.dataset.theme=params.get('theme')||'light';
 const {bots,group}=window.wave2;
 function Fixture(){
@@ -140,7 +141,7 @@ function Fixture(){
       targetName={id=>bots.find(b=>b.workspaceId===id).profile.displayName} renderSchedules={noop} sidebarControl={null}/>}
   </main></ConfirmProvider>;
 }
-createRoot(document.getElementById('root')).render(<Fixture/>);
+createRoot(document.getElementById('root')).render(<I18nContext.Provider value={i18n}><Fixture/></I18nContext.Provider>);
 `;
 
 test(
@@ -229,6 +230,14 @@ test(
       await button('移除连接', dialog('移除连接')).click();
       await page.waitForFunction(() => window.removedServer === 'docs');
     }
+    await open('mcp', 'light', 'en-US');
+    await button('Add connection').click();
+    await dialog('Add connection').getByLabel('Name', { exact: true }).waitFor();
+    await button('Cancel').click();
+    await page.locator('.mcp-card').click();
+    const englishDetail = dialog(/MCP details/);
+    await button('Edit connection', englishDetail).click();
+    assert.equal(await dialog('Edit connection').getByLabel('Service address').inputValue(), 'https://docs.example.test/mcp');
     await open('mcp');
     await button('添加连接').click();
     const add = dialog('添加连接');

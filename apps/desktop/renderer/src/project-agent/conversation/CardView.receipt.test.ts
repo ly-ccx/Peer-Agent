@@ -36,7 +36,7 @@ const modules: Record<string, unknown> = {
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
   '../workspace/VaultApproval': { ApprovalRuleLink: 'rule-link', VaultApproval: 'vault-approval' },
   './approvalPresentation': { approvalPresentation },
-  './ApprovalCardChrome': { ApprovalCardFooter: 'approval-footer', allowOnceLabel: (_: boolean, highRisk: boolean) => highRisk ? '确认并允许这一次' : '仅这一次',
+  './ApprovalCardChrome': { ApprovalCardFooter: 'approval-footer', allowOnceLabel: (_: boolean, highRisk: boolean) => highRisk ? '确认并允许这一次' : '仅允许这一次',
     singleApprovalScope: () => '仅本次操作生效' },
   './ApprovalReceipt': { ApprovalReceipt: 'receipt' },
   './DirectApprovalReview': { DirectApprovalReview: 'direct-review', ProjectCreationReview: 'creation-review',
@@ -125,7 +125,7 @@ test('worker approval uses the legacy decision route with only the host-supporte
   const tree = render(worker);
   const serialized = JSON.stringify(tree);
   assert.equal(buttons(tree), 2);
-  assert.ok(serialized.includes('仅这一次'));
+  assert.ok(serialized.includes('仅允许这一次'));
   assert.ok(serialized.includes('拒绝'));
   assert.ok(serialized.includes('direct-review'));
   assert.ok(serialized.includes('运行本地终端命令'));
@@ -149,6 +149,6 @@ test('worker approval uses the legacy decision route with only the host-supporte
 });
 
 test('full access discloses the worktree and OS isolation boundary in both locales', () => {
-  assert.match(accessLevelTitle('full_local', true), /已准入.*工作树.*重签复查.*系统级文件系统隔离/);
+  assert.match(accessLevelTitle('full_local', true), /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
   assert.match(accessLevelTitle('full_local', false), /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
 });

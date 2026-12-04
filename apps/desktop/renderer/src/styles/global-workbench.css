@@ -1,5 +1,14 @@
 /* 总工作台 Action Inbox —— 仅 GlobalWorkbenchPage 使用，不污染区级 task-overview。 */
 @layer components {
+  .gwb-empty .gwb-btn {
+    @apply mt-5;
+  }
+
+  .gwb-btn-primary--success {
+    background: color-mix(in srgb, var(--state-success) 88%, var(--graphite-base));
+    color: var(--paper-raised);
+  }
+
   .gwb-page {
     @apply h-full min-h-0 min-w-0 overflow-y-auto;
     background: var(--chrome-canvas);
@@ -181,13 +190,6 @@
     @apply mt-1.5 flex flex-wrap gap-1.5;
   }
 
-  .gwb-chip {
-    @apply inline-flex h-6 items-center rounded-[var(--ui-radius-pill)] px-2 font-semibold;
-    font-size: var(--ui-font-caption, 11px);
-    background: color-mix(in srgb, var(--graphite-base) 6%, transparent);
-    color: var(--graphite-soft);
-  }
-
   .gwb-chip-ws {
     background: color-mix(in srgb, var(--azure-seal) 12%, transparent);
     color: var(--azure-seal);
@@ -195,15 +197,6 @@
 
   .gwb-actions {
     @apply flex flex-row items-center justify-end gap-2;
-  }
-
-  .gwb-btn {
-    @apply inline-flex h-9 items-center justify-center rounded-[var(--ui-radius-pill)] px-3.5 text-xs font-semibold;
-  }
-
-  .gwb-btn-primary {
-    background: var(--chrome-keycap-bg);
-    color: var(--chrome-keycap-fg);
   }
 
   .gwb-btn-arrow {
@@ -234,10 +227,6 @@
   .gwb-empty-hint {
     @apply mt-2 max-w-sm text-sm leading-relaxed;
     color: var(--graphite-fade);
-  }
-
-  .gwb-empty .gwb-btn {
-    @apply mt-5;
   }
 
   .gwb-side-empty {
@@ -307,17 +296,6 @@
   .gwb-run-pct-value {
     display: inline-block;
     animation: gwb-run-count-change 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  }
-
-  @keyframes gwb-run-count-change {
-    from {
-      opacity: 0;
-      transform: translateY(0.35em);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
   }
 
   /* 脉搏卡复用 panel 外壳；body 负责内容区 padding。 */
@@ -456,11 +434,6 @@
     left: 84%;
     background: var(--bot-tone-cyan);
     animation-delay: 150ms;
-  }
-
-  .gwb-btn-primary--success {
-    background: color-mix(in srgb, var(--state-success) 88%, var(--graphite-base));
-    color: var(--paper-raised);
   }
 
   .gwb-accept-spinner {

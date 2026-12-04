@@ -32,7 +32,7 @@ export async function checkBotImageApproval({ page, until, report, captureDirect
   const card = page.locator('[data-card-id="card:approval:rc-image-approval"]');
   await card.waitFor(); await card.scrollIntoViewIfNeeded();
   assert.match(await card.innerText(), /交给当前模型[\s\S]*30 分钟[\s\S]*本轮允许此图片/);
-  assert.equal(await card.getByRole('button', { name: '仅这一次', exact: true }).count(), 1);
+  assert.equal(await card.getByRole('button', { name: '仅允许这一次', exact: true }).count(), 1);
   const viewport = page.viewportSize(); const theme = await page.evaluate(() => document.documentElement.dataset.theme);
   for (const [width, appearance] of [[1280, 'dark'], [760, 'light']]) {
     await page.setViewportSize({ width, height: 860 });

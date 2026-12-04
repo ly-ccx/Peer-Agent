@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { MotionSurface } from '../../app/components/MotionSurface';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -107,34 +108,12 @@ function clampContextMenuPosition(
 function PinIcon({ size = 13, filled = false }: { readonly size?: number; readonly filled?: boolean }) {
   if (filled) {
     return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="currentColor"
-        aria-hidden="true"
-      >
-        <path d="M8 3a1 1 0 0 0-.99 1.14L7.8 9.7l-2.5 2.5A1 1 0 0 0 5 12.9V15a1 1 0 0 0 1 1h5v6a1 1 0 1 0 2 0v-6h5a1 1 0 0 0 1-1v-2.1a1 1 0 0 0-.3-.7l-2.5-2.5 1.79-5.56A1 1 0 0 0 17 3H8Z" />
-      </svg>
+      <PeerIcon name="pinFilled" size={size} />
     );
   }
 
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 17v5" />
-      <path d="M8 3h8" />
-      <path d="m9 3 1 7-3 3v2h10v-2l-3-3 1-7" />
-    </svg>
+    <PeerIcon name="pin" size={size} />
   );
 }
 
@@ -666,10 +645,7 @@ export function Sidebar({
             title={`${i18n.t('searchChats.open')} (${i18n.t('searchChats.shortcut')})`}
             aria-label={`${i18n.t('searchChats.open')} (${i18n.t('searchChats.shortcut')})`}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="8" />
-              <path d="m21 21-4.3-4.3" />
-            </svg>
+            <PeerIcon name="search" size={16} />
           </button>
         ) : null}
       </div>
@@ -677,10 +653,7 @@ export function Sidebar({
       <div className="sidebar-top">
         {isArchivedView ? (
           <button type="button" className="sidebar-new-chat sidebar-return-chat" onClick={() => { void onShowActiveConversations(); }}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="m12 19-7-7 7-7" />
-              <path d="M19 12H5" />
-            </svg>
+            <PeerIcon name="back" size={16} />
             <span>{isZh ? '返回会话' : 'Back to Chats'}</span>
           </button>
         ) : (
@@ -690,9 +663,7 @@ export function Sidebar({
             onClick={() => { onNewChat(); }}
             title={newTaskShortcutLabel ? `${isZh ? '新建任务' : 'New Task'} (${newTaskShortcutLabel})` : (isZh ? '新建任务' : 'New Task')}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 5v14" /><path d="M5 12h14" />
-            </svg>
+            <PeerIcon name="plus" size={16} />
             <span>{isZh ? '新建任务' : 'New Task'}</span>
             {newTaskShortcutLabel ? <kbd className="sidebar-new-chat-kbd">{newTaskShortcutLabel}</kbd> : null}
           </button>
@@ -702,9 +673,7 @@ export function Sidebar({
           className={`sidebar-automation-nav${activePage === 'home' && homeScope === 'all' ? ' active' : ''}`}
           onClick={onOpenHome}
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M3 9.5 12 3l9 6.5V21a1 1 0 0 1-1 1h-5v-7h-6v7H4a1 1 0 0 1-1-1z" />
-          </svg>
+          <PeerIcon name="home" size={16} />
           <span>{isZh ? '工作台' : 'Workbench'}</span>
           <SidebarWorkbenchCounts isZh={isZh} />
           {isAnyWorkspaceRunning ? (
@@ -718,17 +687,11 @@ export function Sidebar({
         </button>
 
         <button type="button" className={`sidebar-automation-nav${activePage === 'automations' ? ' active' : ''}`} onClick={onOpenAutomations}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M8 2v3M16 2v3M4 9h16" />
-            <rect x="3" y="4" width="18" height="17" rx="2" />
-            <path d="m9 14 2 2 4-4" />
-          </svg>
+          <PeerIcon name="calendar" size={16} />
           <span>{isZh ? '自动化' : 'Automation tasks'}</span>
         </button>
         <button type="button" className={`sidebar-automation-nav${activePage === 'tools' ? ' active' : ''}`} onClick={onOpenTools}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
-          </svg>
+          <PeerIcon name="wrench" size={16} />
           <span>{isZh ? '插件' : 'Plugins'}</span>
         </button>
       </div>
@@ -756,11 +719,7 @@ export function Sidebar({
               aria-label={isZh ? '添加工作区' : 'Add workspace'}
               onClick={() => { void handleAddWorkspace(); }}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-                <path d="M12 10v6" />
-                <path d="M9 13h6" />
-              </svg>
+              <PeerIcon name="folder" size={14} />
             </button>
           </span>
         </div>
@@ -821,20 +780,7 @@ export function Sidebar({
                       toggleWorkspaceTree(ws.path, isTreeOpen);
                     }}
                   >
-                    <svg
-                      className={`sidebar-section-chevron${isTreeOpen ? '' : ' is-collapsed'}`}
-                      width="12"
-                      height="12"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
+                    <PeerIcon name="chevronDown" size={12} className={`sidebar-section-chevron${isTreeOpen ? '' : ' is-collapsed'}`} />
                   </button>
                   <span className="sidebar-workspace-meta">
                     <span className="sidebar-workspace-name">{ws.name}</span>
@@ -853,9 +799,7 @@ export function Sidebar({
                       handleNewWorkspaceTask(ws.path);
                     }}
                   >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M12 5v14" /><path d="M5 12h14" />
-                    </svg>
+                    <PeerIcon name="plus" size={12} />
                   </button>
                 </div>
                 <div
@@ -909,7 +853,7 @@ export function Sidebar({
                 role="button"
                 tabIndex={0}
                 aria-expanded={isUnassignedOpen}
-                title={isZh ? '未归属任务' : 'Unassigned tasks'}
+                title={isZh ? '尚未归入项目的任务' : 'Unassigned tasks'}
                 onClick={() => {
                   void handleWorkspaceRowClick(UNASSIGNED_WORKSPACE_KEY);
                 }}
@@ -925,30 +869,17 @@ export function Sidebar({
                   className="sidebar-workspace-chevron-btn"
                   aria-expanded={isUnassignedOpen}
                   aria-label={isUnassignedOpen
-                    ? (isZh ? '折叠未归属' : 'Collapse unassigned')
-                    : (isZh ? '展开未归属' : 'Expand unassigned')}
+                    ? (isZh ? '收起未归入项目的任务' : 'Collapse unassigned')
+                    : (isZh ? '展开未归入项目的任务' : 'Expand unassigned')}
                   onClick={(event) => {
                     event.stopPropagation();
                     toggleWorkspaceTree(UNASSIGNED_WORKSPACE_KEY, isUnassignedOpen);
                   }}
                 >
-                  <svg
-                    className={`sidebar-section-chevron${isUnassignedOpen ? '' : ' is-collapsed'}`}
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="m6 9 6 6 6-6" />
-                  </svg>
+                  <PeerIcon name="chevronDown" size={12} className={`sidebar-section-chevron${isUnassignedOpen ? '' : ' is-collapsed'}`} />
                 </button>
                 <span className="sidebar-workspace-meta">
-                  <span className="sidebar-workspace-name">{isZh ? '未归属' : 'Unassigned'}</span>
+                  <span className="sidebar-workspace-name">{isZh ? '未归入项目' : 'Unassigned'}</span>
                 </span>
               </div>
               <div
@@ -1110,10 +1041,7 @@ export function Sidebar({
 
       <div className="sidebar-bottom">
         <button type="button" className={`sidebar-nav-btn ${activePage === 'settings' ? 'active' : ''}`} onClick={onOpenSettings}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-            <circle cx="12" cy="12" r="3" />
-          </svg>
+          <PeerIcon name="settings" size={16} />
           <span>{isZh ? '设置' : 'Settings'}</span>
         </button>
         <VersionBadge i18n={i18n} />

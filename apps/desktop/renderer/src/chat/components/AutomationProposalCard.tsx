@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import type {
   AutomationChatProposal,
   AutomationProposalAction,
@@ -95,10 +96,7 @@ function ProposalCard({
     >
       <header className="automation-proposal-card-header">
         <span className="automation-proposal-card-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="8" />
-            <path d="M12 8v4l3 2" />
-          </svg>
+          <PeerIcon name="clock" size={18} />
         </span>
         <span className="automation-proposal-card-kicker">{isZh ? '自动化提案' : 'Automation proposal'}</span>
         {compact ? (

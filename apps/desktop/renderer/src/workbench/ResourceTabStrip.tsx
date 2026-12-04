@@ -1,3 +1,4 @@
+import { PeerIcon } from '../ui/icons';
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { selectionNavigation } from '../app/components/selectionNavigation';
 import { isImeKey } from '../chat/state/compositionGuard';
@@ -29,20 +30,8 @@ interface ResourceTabStripProps {
   };
 }
 
-const ICON_PROPS = {
-  width: 13,
-  height: 13,
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  strokeWidth: 2,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  'aria-hidden': true,
-};
-
 function CloseIcon() {
-  return <svg {...ICON_PROPS}><path d="m7 7 10 10M17 7 7 17" /></svg>;
+  return <PeerIcon name="close" size={13} />;
 }
 
 export function ResourceTabStrip({

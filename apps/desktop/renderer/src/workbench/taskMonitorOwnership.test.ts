@@ -9,6 +9,7 @@ const workbenchPanel = readFileSync(new URL('./WorkbenchPanel.tsx', import.meta.
 const workbenchState = readFileSync(new URL('./workbenchTabState.ts', import.meta.url), 'utf8');
 const chatStyles = readFileSync(new URL('../chat/styles/chat-surface.css', import.meta.url), 'utf8');
 const monitorView = readFileSync(new URL('./views/TaskMonitorRailView.tsx', import.meta.url), 'utf8');
+const classicStyles = readFileSync(new URL('../styles/classic-shell.css', import.meta.url), 'utf8');
 const workbenchStyles = readFileSync(new URL('../styles/workbench.css', import.meta.url), 'utf8');
 
 function assertIndependentControls(): void {
@@ -109,8 +110,8 @@ for (const cell of [
 
 // 并存钳制：选择器匹配 .chat-surface 内的卡片，为卡片保留 372px、正文 360px。
 test('并存宽度钳制按卡片宿主选择且不改持久化宽度', () => {
-  assert.match(workbenchStyles, /:has\(\.chat-surface > \.task-monitor-rail\)/);
-  assert.match(workbenchStyles, /calc\(100vw[\s\S]{0,140}- 372px - 360px\)/);
+  assert.match(classicStyles, /:has\(\.chat-surface > \.task-monitor-rail\)/);
+  assert.match(classicStyles, /calc\(100vw[\s\S]{0,140}- 372px - 360px\)/);
 });
 
 test('输入框只留环境状态，源头和 Worktree 控制集中在监控栏', () => {

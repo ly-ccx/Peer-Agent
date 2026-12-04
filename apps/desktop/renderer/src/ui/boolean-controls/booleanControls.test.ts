@@ -7,7 +7,6 @@ const read = (path: string) => readFile(new URL(path, root), 'utf8');
 const memoryTab = 'project-agent/drawer/MemoryTab.tsx';
 
 const businessFiles = [
-  'app/components/AppshotsPanel.tsx',
   'app/components/ModelCompatibilityFields.tsx',
   'project-agent/workspace/WorkspaceRoutines.tsx',
   'project-agent/workspace/GroupEditor.tsx',
@@ -65,14 +64,14 @@ test('boolean control CSS uses only declared Peer Frost tokens and all required 
   }
 });
 
-test('all product boolean usages follow the 15 Switch and 3 Checkbox semantic matrix', async () => {
+test('all product boolean usages follow the 14 Switch and 3 Checkbox semantic matrix', async () => {
   const sources = await Promise.all(businessFiles.map(read));
   const joined = sources.join('\n');
 
   const memoryIndex = businessFiles.indexOf(memoryTab);
   const memory = sources[memoryIndex];
   const staticSwitches = sources.filter((_, index) => index !== memoryIndex).join('\n');
-  assert.equal((staticSwitches.match(/<Switch\b/g) ?? []).length, 11);
+  assert.equal((staticSwitches.match(/<Switch\b/g) ?? []).length, 10);
   assert.equal((memory.match(/<Switch\b/g) ?? []).length, 1);
   assert.match(memory, /POLICY_CONTROLS\.map\(control =>/);
   const controls = memory.match(/const POLICY_CONTROLS = \[([\s\S]*?)\] as const/);

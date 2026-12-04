@@ -601,8 +601,6 @@
  * Task result / Global Workbench acceptance effects.
  * Definitions live here so task surfaces consume one motion source of truth.
  * ------------------------------------------------------------------------ */
-@keyframes result-card-spin { to { transform: rotate(360deg); } }
-
 @keyframes result-card-celebrate-lift {
   0% { transform: translateY(0) scale(1); }
   28% { transform: translateY(-3px) scale(1.012); }
@@ -619,10 +617,6 @@
   0% { opacity: 0; transform: translate(0, 0) scale(0.35); }
   18% { opacity: 1; }
   100% { opacity: 0; transform: translate(var(--spark-x, -18px), var(--spark-y, -24px)) scale(0.85); }
-}
-
-@keyframes gwb-accept-spin {
-  to { transform: rotate(360deg); }
 }
 
 @keyframes gwb-item-celebrate-pop {
@@ -653,3 +647,44 @@
   70% { box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 0%, transparent); }
   100% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 0%, transparent); }
 }
+
+@keyframes llm-active-card-sheen {
+  0%, 100% { background-position: 0 0, 160% 50%; }
+  50% { background-position: 0 0, -60% 50%; }
+}
+
+@keyframes llm-active-badge-sheen {
+  0%, 34% {
+    opacity: 0;
+    transform: translateX(-130%) rotate(10deg);
+  }
+  46% { opacity: 0.9; }
+  68%, 100% {
+    opacity: 0;
+    transform: translateX(360%) rotate(10deg);
+  }
+}
+
+@keyframes llm-group-highlight-pulse {
+  0% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--azure-seal) 40%, transparent),
+      0 0 0 10px color-mix(in srgb, var(--azure-seal) 16%, transparent);
+  }
+  100% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--azure-seal) 28%, transparent),
+      0 0 0 6px color-mix(in srgb, var(--azure-seal) 12%, transparent);
+  }
+}
+
+@keyframes gwb-run-count-change {
+    from {
+      opacity: 0;
+      transform: translateY(0.35em);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }

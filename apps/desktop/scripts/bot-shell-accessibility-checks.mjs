@@ -228,7 +228,7 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   await checkBotModels({ page, until, report, captureDirectory, effortCommandFile, workspaceId, original });
   await generalTab.click();
   assert.equal(await runtime.getAttribute('open'), null);
-  const handoff = form.getByRole('switch', { name: '策略签收后自动合回', exact: true });
+  const handoff = form.getByRole('switch', { name: '通过验证并按规则签收后，自动合回项目', exact: true });
   const switchPaint = await handoff.evaluate(node => {
     const track = node.getBoundingClientRect(), thumb = node.querySelector('.peer-switch-thumb').getBoundingClientRect();
     return { track: { width: track.width, height: track.height }, thumb: { width: thumb.width, height: thumb.height },
@@ -245,7 +245,7 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   await form.getByRole('button', { name: '开工前批准计划', exact: true }).click();
   await page.getByRole('option', { name: '所有任务先批准', exact: true }).click();
   await until(profile, p => p.planApproval === 'always');
-  await form.getByRole('button', { name: '签收策略', exact: true }).click();
+  await form.getByRole('button', { name: '如何签收结果', exact: true }).click();
   await page.getByRole('option', { name: '由我确认结果', exact: true }).click();
   await until(profile, p => p.acceptancePolicy === 'confirm');
   await brainTab.click();
@@ -261,10 +261,10 @@ async function checkSettings({ page, until, report, captureDirectory, effortComm
   await runtime.getByText('影响所有机器人', { exact: true }).waitFor();
   const oldConcurrency = (await page.evaluate(() => window.peerAgent.getSettings())).projectAgent.concurrency || 4;
   const nextConcurrency = oldConcurrency === 5 ? 4 : 5;
-  await runtime.getByRole('button', { name: '全局并发回合', exact: true }).click();
+  await runtime.getByRole('button', { name: '同时处理的轮数', exact: true }).click();
   await page.getByRole('option', { name: String(nextConcurrency), exact: true }).click();
   await until(() => page.evaluate(() => window.peerAgent.getSettings()), s => s.projectAgent.concurrency === nextConcurrency);
-  await runtime.getByRole('button', { name: '全局并发回合', exact: true }).click();
+  await runtime.getByRole('button', { name: '同时处理的轮数', exact: true }).click();
   await page.getByRole('option', { name: String(oldConcurrency), exact: true }).click();
   await until(() => page.evaluate(() => window.peerAgent.getSettings()), s => s.projectAgent.concurrency === oldConcurrency);
   await runtime.getByRole('button', { name: '在桌面接管', exact: true }).scrollIntoViewIfNeeded();

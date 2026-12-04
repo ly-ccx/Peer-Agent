@@ -75,6 +75,7 @@ async function buildLegacyComponentFixture({ captureDirectory, classicFixture })
     import { ArtifactList } from './renderer/src/app/pages/TaskOverviewPage.tsx';
     import { DiffViewer } from './renderer/src/workbench/file-preview/DiffViewer.tsx';
     import './renderer/src/styles.css';
+    import './renderer/src/styles/classic-shell.css';
     const artifact = { kind: 'code', ref: 'file:///fixture/new-name.ts', openPath: '/fixture/new-name.ts',
       label: 'new-name.ts', preview: { kind: 'code', additions: 1, deletions: 1,
         diffLines: ${JSON.stringify(classicFixture.diff.split('\n'))} } };
@@ -168,7 +169,7 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   await page.locator('.ws-pins [data-entry^="bot:"]').first().click();
   const workToggle = page.locator('.bot-work-panel-toggle');
   if (await workToggle.getAttribute('aria-expanded') === 'false') await workToggle.click();
-  await page.getByRole('button', { name: '自动化与守望', exact: true }).click();
+  await page.getByRole('button', { name: '自动任务与事件提醒', exact: true }).click();
   await page.getByRole('button', { name: '管理计划', exact: true }).click();
   await page.locator('.automation-list-row').filter({ hasText: 'UI 规范回归' }).waitFor();
   await layouts('automation-list');
@@ -197,7 +198,7 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
   });
   await page.locator('.bot-app-menu-button').click();
   await page.getByRole('menuitem', { name: '设置', exact: true }).click();
-  await nav.getByRole('button', { name: '通用', exact: true }).click();
+  await nav.getByRole('button', { name: '开发者', exact: true }).click();
   await page.getByRole('button', { name: '界面', exact: true }).click();
   await page.getByRole('option', { name: '经典界面', exact: true }).click();
   await nav.getByRole('button', { name: '设置', exact: true }).click();

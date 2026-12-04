@@ -11,7 +11,7 @@
   background: var(--control-fill);
   color: var(--graphite-mute);
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-switch:hover:not(:disabled) {
@@ -43,7 +43,7 @@
   border-radius: var(--ui-radius-circle);
   background: var(--paper-sheet);
   transform: translateX(0);
-  transition: transform 160ms ease;
+  transition: transform var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-switch[data-state="checked"] .peer-switch-thumb {
@@ -85,7 +85,7 @@
   background: var(--control-fill);
   /* Keep the mark legible on the selected fill in every governed palette. */
   color: var(--chrome-keycap-fg);
-  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-checkbox-input:hover:not(:disabled):not(:checked) + .peer-checkbox-box {
@@ -117,7 +117,7 @@
   stroke-linejoin: round;
   opacity: 0;
   transform: scale(0.75);
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity var(--za-motion-fast) var(--za-ease-standard), transform var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .peer-checkbox-input:checked + .peer-checkbox-box svg {

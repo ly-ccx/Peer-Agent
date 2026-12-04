@@ -283,7 +283,7 @@ button.diff-file-index-row { width: 100%; text-align: start; color: inherit; fon
 .resource-evidence-deliveries h4 > svg { flex: none; }
 .resource-delivery-history { min-width: 0; }
 .resource-delivery-history pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-3); background: var(--ui-surface-hover); border-radius: var(--ui-radius-panel); }
-.resource-selection-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; flex: none; }
+.resource-selection-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); flex: none; }
 .resource-selection-feedback > button { display: inline-flex; align-items: center; gap: var(--space-1); }
 /* Document tabs already own an absolute containing block inside document-stage.
    Changing it to relative makes long content escape the pane and disables reading scroll. */

@@ -28,7 +28,7 @@ export function seedWorkBudgetMessages(messages, workspaceId) {
 export const BUDGET_RECOVERY_CASES = [
   ['budget-unknown', 9960, '暂时无法确认能否在配置的预算内继续，已有进展已保留。', false],
   ['budget-ready', 9961, '预算限制已调整，可以接着已有进展继续。', true],
-  ['budget-migrating', 9962, '已安排继续主 Bot 的回复。', false],
+  ['budget-migrating', 9962, '已安排继续主机器人的回复。', false],
   ['budget-reserved', 9958, '预算暂由另一项执行占用，已有进展已保留。', false],
   ['budget-available', 9959, '预算占用已释放，可以接着已有进展继续。', true],
 ];

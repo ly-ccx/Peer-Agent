@@ -49,6 +49,7 @@ function harness(count: number, browserScope = 'other', props: Record<string, an
       setBrowserSession: (update: any) => { activeTabId = update({ tabs: [], activeTabId }).activeTabId; },
       openFile: (path: string) => openedFiles.push(path),
       setActiveTab: () => navigation++, setOpen: () => navigation++ }) },
+    '../../ui/icons': { PeerIcon: 'svg' },
     '../../clientApi': { clientApi: {} },
     '../../app/components/Dropdown': { Dropdown: () => null },
   };

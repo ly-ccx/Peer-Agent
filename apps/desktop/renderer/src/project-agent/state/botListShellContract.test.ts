@@ -34,12 +34,13 @@ test('开关关闭时 App 仍走原来的主布局，机器人壳只在打开时
   assert.match(app, /botListShell\.active \? \(/);
   assert.match(app, /<BotListShell/);
   assert.match(app, /<Sidebar/);
-  assert.match(app, /className="app-layout"/);
+  assert.match(app, /<ClassicShellLayout>/);
+  assert.match(readFileSync(new URL('../../app/components/ClassicShellLayout.tsx', import.meta.url), 'utf8'), /className="app-layout classic-shell-root"/);
   assert.match(app, /<GlobalWorkbenchPage/);
   assert.match(app, /<WorkbenchPanel/);
   const branchAt = app.indexOf('botListShell.active ? (');
   const sidebarAt = app.indexOf('<Sidebar');
-  const layoutAt = app.indexOf('className="app-layout"');
+  const layoutAt = app.indexOf('<ClassicShellLayout>');
   assert.ok(branchAt >= 0 && sidebarAt > branchAt && layoutAt > branchAt);
   assert.ok(app.indexOf('<BotListShell') < sidebarAt);
 });
@@ -62,6 +63,6 @@ test('机器人列表文案在中英文里都有', () => {
     assert.notEqual(zh.t(key), key, key);
     assert.notEqual(en.t(key), key, key);
   }
-  assert.equal(zh.t('projectAgent.list.needsYou', { count: 3 }), '需要你 3');
+  assert.equal(zh.t('projectAgent.list.needsYou', { count: 3 }), '待你处理 3 项');
   assert.equal(zh.t('projectAgent.list.nameInvalid'), '这个名字不能用');
 });

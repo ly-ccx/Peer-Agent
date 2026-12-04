@@ -55,8 +55,8 @@ export function ComparisonRead({ workspaceId, path, root, active, isZh, fromRef 
   const reading = useComparisonReading({ identity: `${viewId}:${identity}`, selected: file?.key ?? selected, ready: !!value?.ok && !!file, active, surface, body, initial: initialReading, onRemember: onRememberReading });
   return <section ref={surface} className="resource-comparison" aria-busy={read.loading}>
     <div className="resource-changes-toolbar">
-      <span className="resource-source-label">{comparison === 'working' ? (isZh ? '暂存区 → 当前工作树' : 'Index → working tree')
-        : comparison === 'staged' ? `HEAD → ${isZh ? '暂存区' : 'Index'}` : `${value?.fromRef ?? fromRef} → ${value?.toRef ?? (isZh ? '当前工作树' : 'Working tree')}`}</span>
+      <span className="resource-source-label">{comparison === 'working' ? (isZh ? '暂存区与当前工作目录' : 'Index → working tree')
+        : comparison === 'staged' ? `HEAD → ${isZh ? '暂存区' : 'Index'}` : `${value?.fromRef ?? fromRef} → ${value?.toRef ?? (isZh ? '当前工作目录' : 'Working tree')}`}</span>
       <button className="ui-button is-compact" type="button" disabled={read.loading} onClick={() => void read.reload()}>{isZh ? '刷新' : 'Refresh'}</button>
       {(!toRef || comparison) ? <button type="button" className="ui-button is-compact" title={isZh ? '仅在当前窗口前台检查；失败后可手动重试。' : 'Checks only while this window is in the foreground. Retry manually after a failure.'} aria-pressed={automatic.enabled} onClick={automatic.toggle}>{isZh ? '自动检查更新' : 'Check for updates automatically'}</button> : null}
       {value?.ok ? <OpenResourceWindowButton isZh={isZh} disabled={read.loading || read.error} request={() => ({ sourceTabId: viewId, resource: { kind: 'comparison', reference: { ...reference, path: root }, fromRef: comparison ? 'HEAD' : value.fromRef ?? fromRef, ...(value.toRef && !comparison ? { toRef: value.toRef } : {}), ...(comparison ? { comparison } : {}) }, navigation: reading.capture() })} /> : null}

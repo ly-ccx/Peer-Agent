@@ -11,7 +11,7 @@ import type { DrawerSession } from './state/drawerState';
 import { sidebarActiveSessionsOf } from './state/botNavigationState';
 
 interface BotListProps {
-  readonly roster?: WorkspaceRosterProps;
+  readonly roster: WorkspaceRosterProps;
   readonly pinnedId?: string;
   readonly onCreate?: () => void;
   readonly createTrigger?: React.RefObject<HTMLButtonElement | null>;
@@ -110,8 +110,6 @@ export function BotList({
       </div>
     );
   };
-  const pinned = items.find(item => item.workspaceId === pinnedId);
-  const projects = pinned ? items.filter(item => item !== pinned) : items;
   return (
     <div
       id="bot-list"
@@ -121,7 +119,7 @@ export function BotList({
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) focusWithin.current = false; }}
       tabIndex={0}
       onKeyDown={(event) => {
-        if (roster && event.currentTarget !== event.target) return;
+        if (event.currentTarget !== event.target) return;
         if ((event.target as HTMLElement).closest('.bot-list-project-entry') || event.isDefaultPrevented() || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
         if ((event.key === 'ArrowRight' || event.key === 'ArrowLeft') && highlightedId && onToggleExpand) {
           const isOpen = expandedBots[highlightedId] === true;
@@ -142,18 +140,9 @@ export function BotList({
       aria-label={i18n.t('projectAgent.list.brand')}
       aria-activedescendant={currentHighlight ? `bot-row-${currentHighlight}` : undefined}
     >
-      {roster ? <WorkspaceRoster {...roster} bots={items} renderBot={renderGroup} onBot={onOpen} openedId={openedId} pinnedId={pinnedId} zh={i18n.locale.startsWith('zh')}>
+      <WorkspaceRoster {...roster} bots={items} renderBot={renderGroup} onBot={onOpen} openedId={openedId} pinnedId={pinnedId} zh={i18n.locale.startsWith('zh')}>
         {onCreate ? <button className="bot-list-project-entry ui-button" type="button" onClick={onCreate}>{i18n.t('globalBot.createProject')}</button> : items.length===0 ? <p className="bot-list-empty">{emptyLabel}</p> : null}
-      </WorkspaceRoster> : <>{pinned ? <div className="bot-list-pinned">
-        {renderGroup(pinned)}
-        <div className="bot-list-pinned-divider" aria-hidden="true" />
-      </div> : null}
-      <div className="bot-list-scroll">
-        {projects.map(item => renderGroup(item))}
-        {onCreate ? <button className="bot-list-project-entry ui-button" type="button" onClick={onCreate}>
-          {i18n.t('globalBot.createProject')}
-        </button> : items.length === 0 ? <p className="bot-list-empty">{emptyLabel}</p> : null}
-      </div></>}
+      </WorkspaceRoster>
     </div>
   );
 }

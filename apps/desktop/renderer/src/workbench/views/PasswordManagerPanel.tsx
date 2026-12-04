@@ -49,11 +49,11 @@ export function PasswordManagerPanel({
     () => ({
       title: isZh ? '密码管理' : 'Password manager',
       subtitle: isZh
-        ? '仅保存在本机。不会导入浏览器密码库，也不会提供给 Agent。'
+        ? '密码只保存在本机。不会导入浏览器密码库，也不会发给助手。'
         : 'Stored on this device only. Does not import browser password DBs or expose secrets to the Agent.',
       close: isZh ? '关闭' : 'Close',
       search: isZh ? '搜索站点或用户名' : 'Search origin or username',
-      origin: isZh ? '站点 origin' : 'Origin',
+      origin: isZh ? '网站来源（协议、域名和端口）' : 'Origin',
       username: isZh ? '用户名' : 'Username',
       password: isZh ? '密码' : 'Password',
       save: isZh ? '保存' : 'Save',

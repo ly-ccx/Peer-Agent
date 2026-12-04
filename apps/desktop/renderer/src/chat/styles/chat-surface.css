@@ -22,7 +22,7 @@
   box-shadow: inset 0 0 0 1px var(--ui-border-subtle), 0 18px 48px color-mix(in srgb, var(--ui-accent) 14%, transparent);
   pointer-events: none;
   backdrop-filter: blur(8px) saturate(1.05);
-  animation: motion-enter-fade 140ms var(--za-ease-standard);
+  animation: motion-enter-fade var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .chat-file-drop-card {
@@ -244,7 +244,7 @@
   color: var(--graphite-base);
   background: transparent;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease;
+  transition: background var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard);
 }
 .chat-empty-primary-btn:hover {
   background: color-mix(in srgb, var(--graphite-base) 7%, transparent);
@@ -279,8 +279,8 @@
   cursor: pointer;
   transition:
     border-color var(--za-motion-fast, 120ms) ease,
-    background var(--za-motion-fast, 120ms) ease,
-    transform var(--za-motion-fast, 120ms) ease;
+    background var(--za-motion-fast, 120ms) var(--za-ease-standard),
+    transform var(--za-motion-fast, 120ms) var(--za-ease-standard);
 }
 .chat-empty-card:hover {
   border-color: var(--chrome-hairline-strong);
@@ -550,7 +550,7 @@
   display: inline-block;
   color: var(--azure-seal);
   --motion-pulse-floor: 0.3;
-  animation: motion-pulse-soft 1.2s ease-in-out infinite;
+  animation: motion-pulse-soft 1.2s var(--za-ease-standard) infinite;
 }
 
 /* Stream error strip: same quiet control surface as Composer / permission gate. */
@@ -766,7 +766,7 @@
   --motion-flash-from: var(--paper-sheet);
   --motion-flash-to: var(--azure-trace);
   --motion-flash-glow: transparent;
-  animation: motion-enter-rise var(--za-motion-medium) var(--za-ease-out) both, motion-flash 2s ease-in-out infinite alternate;
+  animation: motion-enter-rise var(--za-motion-medium) var(--za-ease-out) both, motion-flash 2s var(--za-ease-standard) infinite alternate;
 }
 .tool-call-card.done {
   animation: motion-enter-rise var(--za-motion-medium) var(--za-ease-out) both;
@@ -1730,7 +1730,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 160ms ease, color 160ms ease;
+  transition: background var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .reasoning-effort-trigger-size { display: grid; visibility: hidden; grid-area: 1 / 1; }
@@ -2351,7 +2351,6 @@
 .message-queue {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
   width: 100%;
   max-width: var(--chat-content-max);
   margin: 0 auto var(--space-2);
@@ -2388,7 +2387,6 @@
 .message-queue-card-main {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -2414,14 +2412,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 0;
   height: auto;
   padding: 0;
   border-radius: 0;
   background: transparent;
-  color: inherit;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
   font-weight: 600;
   line-height: 1;
 }
@@ -2459,7 +2454,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--graphite-base);
-  font-size: 0.84rem;
   line-height: 1.35;
 }
 .message-queue-actions {
@@ -2824,7 +2818,7 @@
   background: var(--azure-seal);
   flex-shrink: 0;
   --motion-pulse-floor: 0.4;
-  animation: motion-pulse-soft 1.8s ease-in-out infinite;
+  animation: motion-pulse-soft 1.8s var(--za-ease-standard) infinite;
 }
 .tool-progress-body {
   flex: 1;
@@ -3402,7 +3396,7 @@
 .batch-search-card.running .batch-search-summary-dot {
   background: var(--azure-seal);
   --motion-pulse-floor: 0.3;
-  animation: motion-pulse-soft 1.4s ease-in-out infinite;
+  animation: motion-pulse-soft 1.4s var(--za-ease-standard) infinite;
 }
 
 .batch-search-card.done .batch-search-summary-dot {
@@ -3426,7 +3420,7 @@
 .batch-search-summary-caret {
   flex: none;
   color: var(--graphite-fade);
-  transition: transform 0.18s ease;
+  transition: transform 0.18s var(--za-ease-standard);
 }
 
 /* 展开区：lanes + results 收在卡片底部，仅展开时出现 */
@@ -3468,7 +3462,7 @@
 .batch-search-lane.running .batch-search-lane-dot {
   background: var(--azure-seal);
   --motion-pulse-floor: 0.3;
-  animation: motion-pulse-soft 1.4s ease-in-out infinite;
+  animation: motion-pulse-soft 1.4s var(--za-ease-standard) infinite;
 }
 
 .batch-search-lane.done .batch-search-lane-dot {
@@ -4147,7 +4141,7 @@ button.chat-header-cap-item:focus-visible {
   box-shadow: none;
   padding: 0 8px;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .pa-cascading-trigger:disabled,
@@ -4300,7 +4294,7 @@ button.chat-header-cap-item:focus-visible {
   font-weight: 500;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .pa-cascading-group-row:hover,
@@ -4347,7 +4341,7 @@ button.chat-header-cap-item:focus-visible {
   font-weight: 500;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .pa-cascading-item:hover:not(.disabled),
@@ -4406,7 +4400,7 @@ button.chat-header-cap-item:focus-visible {
   background: var(--paper-sheet);
   color: var(--graphite-base);
   box-shadow: var(--shadow-card);
-  animation: motion-enter-rise 180ms var(--ease-out, ease-out) both;
+  animation: motion-enter-rise var(--za-motion-medium) var(--ease-out, ease-out) both;
 }
 
 .automation-proposal-card-header {
@@ -4560,7 +4554,7 @@ button.chat-header-cap-item:focus-visible {
   font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease, color 120ms ease, opacity 120ms ease;
+  transition: border-color var(--za-motion-fast) var(--za-ease-standard), background var(--za-motion-fast) var(--za-ease-standard), color var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .automation-proposal-secondary {

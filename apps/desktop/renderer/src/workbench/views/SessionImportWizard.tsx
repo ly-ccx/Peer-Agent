@@ -96,7 +96,7 @@ export function SessionImportWizard({
       loadingSites: isZh ? '正在扫描站点…' : 'Scanning sites…',
       importing: isZh ? '正在导入…' : 'Importing…',
       noSources: isZh
-        ? '未发现可用的 Chrome / Chromium Profile，或缺少磁盘访问权限。'
+        ? '未找到可用的 Chrome 或 Chromium 用户配置，或缺少磁盘访问权限。'
         : 'No Chrome / Chromium profiles found, or disk access is denied.',
       noSites: isZh ? '该 Profile 下没有可导入的站点 Cookie。' : 'No importable site cookies in this profile.',
       pickProfile: isZh ? '选择浏览器 Profile' : 'Choose a browser profile',

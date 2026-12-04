@@ -879,6 +879,27 @@ const fullSuites = [
   }},
   { id: 'shell-settings', run: async () => {
     if (workSurfaces) await selectBotByName(page, path.basename(fixture.bots[0].path));
+    const classicStylesLoaded = () => page.evaluate(() => Array.from(document.styleSheets,
+      sheet => sheet.href ?? '').some(href => /\/ClassicShellLayout-[^/]+\.css$/.test(href)));
+    assert.equal(await classicStylesLoaded(), false, 'default Bot shell loads only shared and Bot styles');
+    const captureShell = async (theme, filename) => {
+      const original = await page.evaluate(theme => {
+        const root = document.documentElement;
+        const original = root.dataset.theme;
+        root.dataset.theme = theme;
+        return original;
+      }, theme);
+      try {
+        await page.screenshot({ animations: 'disabled', path: path.join(artifactDirectory || root, filename) });
+      } finally {
+        await page.evaluate(original => {
+          if (original) document.documentElement.dataset.theme = original;
+          else delete document.documentElement.dataset.theme;
+        }, original);
+      }
+    };
+    await captureShell('light', 'bot-shell-paper-light.png');
+    await captureShell('dark', 'bot-shell-obsidian-dark.png');
     await page.getByRole('button', { name: '机器人设置', exact: true }).click(); await page.locator(BOT_DETAIL_SURFACE).waitFor();
     assert.equal(await page.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true');
     await page.screenshot({ path: path.join(root, 'bot-profile.png') });
@@ -899,6 +920,10 @@ const fullSuites = [
     const classicUpdater = await page.evaluate(() => window.peerAgent.updaterGetStatus());
     assert.equal(await page.locator('.app-sidebar .sidebar-version-text').textContent(), `v${classicUpdater.currentVersion}`);
     assert.equal((await page.evaluate(() => window.peerAgent.updaterGetStatus())).preference, 'auto');
+    assert.equal(await classicStylesLoaded(), true);
+    assert.equal(await page.locator('.classic-shell-root').evaluate(node => getComputedStyle(node).display), 'grid');
+    assert.ok(await page.locator('.app-sidebar').evaluate(node => node.getBoundingClientRect().width >= 180));
+    await captureShell('light', 'classic-shell-isolated-light.png');
     report.checks.push('classic shell opens through settings');
     if (workSurfaces) await checkNativeClassicImage({ app, page, model, until, report, bot: fixture.bots[0], home });
     // Return through the same settings control, retaining persisted conversations.
@@ -989,7 +1014,7 @@ async function runL1Smoke() {
   await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
   await page.locator('.matter-detail .matter-composer').waitFor();
   await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
-  await page.locator('.ws-matter').getByRole('button', { name: '关闭手册', exact: true }).click();
+  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
   await composer.waitFor();
   report.checks.push('five seeded Bots and the built-in Global Bot, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }

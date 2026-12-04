@@ -25,7 +25,7 @@ test('global workbench renders action arrows as decorative svg icons', async () 
   assert.match(source, /item\.nextAction === 'decide_blocked'/);
   assert.match(source, /function ActionArrowIcon\(\)/);
   assert.match(source, /className="gwb-btn-arrow"/);
-  assert.match(source, /<path d="M5 12h14M13 6l6 6-6 6" \/>/);
+  assert.match(source, /<PeerIcon name="arrowRight"/);
   assert.match(source, /aria-hidden="true"/);
   assert.match(styles, /\.gwb-btn-arrow/);
 });

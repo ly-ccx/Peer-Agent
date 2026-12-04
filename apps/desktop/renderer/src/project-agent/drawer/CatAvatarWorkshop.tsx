@@ -134,7 +134,7 @@ export function CatAvatarWorkshop({ workspaceId, profile, i18n, busy, action, on
         onClick={event => { if (!disabled) select(event.currentTarget, choice); }}>
         <span className="bot-cat-tile-art" aria-hidden="true">{art}</span>
         <span className="bot-cat-tile-name">{label}</span>
-        <span className="bot-cat-tile-check" aria-hidden="true"><PeerIcon name="check" size={11} strokeWidth={3} /></span>
+        <span className="bot-cat-tile-check" aria-hidden="true"><PeerIcon name="check" size={11} /></span>
       </button>
     );
   }
@@ -226,7 +226,7 @@ export function CatAvatarWorkshop({ workspaceId, profile, i18n, busy, action, on
                 title={i18n.t(COLOR_NAME_KEYS[color])} aria-label={i18n.t(COLOR_NAME_KEYS[color])}
                 aria-pressed={!photo && theme.color === color} aria-disabled={blocked}
                 onClick={event => select(event.currentTarget, { color, shape })}>
-                <PeerIcon name="check" size={15} strokeWidth={3.5} />
+                <PeerIcon name="check" size={15} />
               </button>
             ))}
           </div>

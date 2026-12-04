@@ -785,9 +785,7 @@ export function BotListShell({
               list.setSheetOpen(true);
             }}
           >
-            <svg className="bot-new-icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 3.25v9.5M3.25 8h9.5" />
-            </svg>
+            <PeerIcon name="plus" className="bot-new-icon" />
           </button>
           </div>
         </div>
@@ -1050,7 +1048,7 @@ export function BotListShell({
                       ));
                     }}
                   >
-                    <PeerIcon name="historyLog" size={16} strokeWidth={1.75} />
+                    <PeerIcon name="historyLog" size={16} />
                   </button>
                   <BotResourceButton isZh={isZh} />
                 </>

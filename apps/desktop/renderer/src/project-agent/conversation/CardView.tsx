@@ -250,7 +250,7 @@ function CardItem({
           data-variant={action.id === 'allow' ? 'primary' : action.id === 'reject' ? 'deny' : undefined}
           disabled={decisionDisabled}
           onClick={() => submitAction(action, typeof action.payload?.text === 'string' ? action.payload.text : '')}>
-          {action.id === 'allow' ? allowOnceLabel(zh, highRisk) : actionLabel(action, i18n)}
+          {action.id === 'allow' ? allowOnceLabel(zh, highRisk) : actionLabel(action, i18n, card.cardId)}
         </button>)}
       </ApprovalCardFooter>}
     </section>;
@@ -329,7 +329,7 @@ function CardItem({
               onClick={() => submitAction(action, typeof action.payload?.text === 'string' ? action.payload.text : '')}
             >
               {projectCreation ? i18n.t(action.id === 'allow' ? 'globalBot.create.approve' : action.id === 'reject'
-                ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : actionLabel(action, i18n)}
+                ? 'globalBot.create.deny' : 'globalBot.create.cancel') : planApproval && action.id === 'approve' ? i18n.t('projectAgent.chat.approvePlan') : actionLabel(action, i18n, card.cardId)}
             </button>
           ))}
         </div>
@@ -352,8 +352,20 @@ function approvalActionOrder(id: string) {
   return id === 'reject' ? 0 : id === 'allow' ? 2 : 1;
 }
 
-function actionLabel(action: BotChatCardAction, i18n: I18nRuntime): string {
+// These native answers are also routing values. Keep the submitted payload in its original language.
+const nativeAnswerLabels: Readonly<Record<string, string>> = {
+  '取消这个任务': 'Cancel task', '重新安排任务': 'Reschedule task',
+  '让任务自己解决': 'Let the task resolve it', '我来处理': 'I’ll handle it',
+  '放弃这次改动': 'Discard these changes', '合回改动': 'Merge changes', '暂不合回': 'Merge later',
+  '开始': 'Start', '暂不': 'Not now',
+};
+
+function actionLabel(action: BotChatCardAction, i18n: I18nRuntime, cardId: string): string {
   const text = typeof action.payload?.text === 'string' ? action.payload.text.trim() : '';
+  if (text && i18n.locale === 'en-US' && action.id === 'answer'
+    && (cardId.startsWith('card:question:objective:') || /:(?:dependency|handoff(?:_conflict)?-[a-f0-9]{16})$/.test(cardId))) {
+    return nativeAnswerLabels[text] ?? text;
+  }
   if (text) return text;
   if (action.id === 'allow') return i18n.t('projectAgent.chat.allowOnce');
   if (action.id === 'allow_task') return i18n.t(action.payload?.capabilityId === 'local.image.read' ? 'projectAgent.chat.allowImage' : 'projectAgent.chat.allowTask');

@@ -112,6 +112,49 @@ impl DraftCard {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CardLanguage {
+    Chinese,
+    English,
+}
+
+impl CardLanguage {
+    fn read(home: &Path) -> Self {
+        use crate::global_preferences::{SETTINGS, settings};
+        if settings(&home.join(SETTINGS)).is_ok_and(|(object, _)| {
+            object
+                .get("locale")
+                .and_then(Value::as_str)
+                .is_some_and(|language| {
+                    language
+                        .split(['-', '_'])
+                        .next()
+                        .is_some_and(|code| code.eq_ignore_ascii_case("en"))
+                })
+        }) {
+            Self::English
+        } else {
+            Self::Chinese
+        }
+    }
+
+    fn text(self, chinese: &'static str, english: &'static str) -> &'static str {
+        match self {
+            Self::Chinese => chinese,
+            Self::English => english,
+        }
+    }
+
+    fn dependency_question(self, title: &str) -> String {
+        match self {
+            Self::Chinese => format!("「{title}」的前置任务未成功签收。要取消还是重新安排？"),
+            Self::English => format!(
+                "A prerequisite for “{title}” wasn’t accepted. Cancel or reschedule this task?"
+            ),
+        }
+    }
+}
+
 fn bounded_id(value: Option<&str>, max: usize) -> String {
     let Some(raw) = value else {
         return String::new();
@@ -235,15 +278,18 @@ fn approval_refs(approval: &Value, approval_id: &str) -> Map<String, Value> {
     map
 }
 
-fn approval_content(approval: &Value) -> String {
+fn approval_content(language: CardLanguage, approval: &Value) -> String {
     if approval["capabilityId"].as_str() == Some("local.image.read")
         && let Some(img_path) = approval["imageReadScope"]["path"]
             .as_str()
             .filter(|s| !s.is_empty())
     {
-        return clip_text(Some(img_path), "图片");
+        return clip_text(Some(img_path), language.text("图片", "Image"));
     }
-    let summary = clip_text(approval["summary"].as_str(), "需要你批准");
+    let summary = clip_text(
+        approval["summary"].as_str(),
+        language.text("需要你批准", "Approval needed"),
+    );
     let extra: Vec<String> = ["capabilityId", "riskLevel", "taskName"]
         .iter()
         .filter_map(|k| {
@@ -318,7 +364,7 @@ fn approval_actions(approval_id: &str, state: &str, capability_id: &str) -> Vec<
     actions
 }
 
-fn build_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
+fn build_approval_cards(language: CardLanguage, approvals: &[&Value], out: &mut Vec<DraftCard>) {
     for &approval in approvals {
         if is_plan_approval(approval) || approval["kind"].as_str() == Some("image_read_grant") {
             continue;
@@ -362,7 +408,7 @@ fn build_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
             if worker_review {
                 clip_text(approval["taskName"].as_str(), cap)
             } else {
-                approval_content(approval)
+                approval_content(language, approval)
             },
             closed,
             if closed {
@@ -454,7 +500,11 @@ pub fn project_direct_tool_approval_card(approval: &Value, review: &str) -> Opti
     Some(card)
 }
 
-fn build_plan_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
+fn build_plan_approval_cards(
+    language: CardLanguage,
+    approvals: &[&Value],
+    out: &mut Vec<DraftCard>,
+) {
     for &approval in approvals {
         if !is_plan_approval(approval) {
             continue;
@@ -497,7 +547,10 @@ fn build_plan_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
         out.push(DraftCard::basic(
             card_id,
             "plan_approval",
-            clip_text(approval["summary"].as_str(), "计划待批准"),
+            clip_text(
+                approval["summary"].as_str(),
+                language.text("计划待批准", "Review the plan"),
+            ),
             closed,
             if closed {
                 state.to_owned()
@@ -510,7 +563,11 @@ fn build_plan_approval_cards(approvals: &[&Value], out: &mut Vec<DraftCard>) {
     }
 }
 
-fn build_task_question_cards(task_questions: &[TaskQuestionDraft], out: &mut Vec<DraftCard>) {
+fn build_task_question_cards(
+    language: CardLanguage,
+    task_questions: &[TaskQuestionDraft],
+    out: &mut Vec<DraftCard>,
+) {
     for question in task_questions {
         let session_id = bounded_id(Some(question.session_id.as_str()), ID_MAX);
         let question_id = bounded_id(Some(question.question_id.as_str()), ID_MAX);
@@ -528,7 +585,10 @@ fn build_task_question_cards(task_questions: &[TaskQuestionDraft], out: &mut Vec
         out.push(DraftCard::basic(
             card_id,
             "question",
-            clip_text(Some(question.prompt.as_str()), "需要你回答"),
+            clip_text(
+                Some(question.prompt.as_str()),
+                language.text("需要你回答", "Your answer is needed"),
+            ),
             question.answered,
             if question.answered {
                 "answered".into()
@@ -541,7 +601,11 @@ fn build_task_question_cards(task_questions: &[TaskQuestionDraft], out: &mut Vec
     }
 }
 
-fn build_reply_question_cards(replies: &[&Value], out: &mut Vec<DraftCard>) {
+fn build_reply_question_cards(
+    language: CardLanguage,
+    replies: &[&Value],
+    out: &mut Vec<DraftCard>,
+) {
     for &reply in replies {
         let Some(q) = reply.get("question").filter(|v| v.is_object()) else {
             continue;
@@ -581,7 +645,10 @@ fn build_reply_question_cards(replies: &[&Value], out: &mut Vec<DraftCard>) {
         out.push(DraftCard::basic(
             card_id,
             "question",
-            clip_text(q["prompt"].as_str(), "需要你回答"),
+            clip_text(
+                q["prompt"].as_str(),
+                language.text("需要你回答", "Your answer is needed"),
+            ),
             answered,
             fact_state,
             actions,
@@ -590,7 +657,11 @@ fn build_reply_question_cards(replies: &[&Value], out: &mut Vec<DraftCard>) {
     }
 }
 
-fn build_confirm_cards(confirmations: &[ConfirmCardInput], out: &mut Vec<DraftCard>) {
+fn build_confirm_cards(
+    language: CardLanguage,
+    confirmations: &[ConfirmCardInput],
+    out: &mut Vec<DraftCard>,
+) {
     for confirmation in confirmations {
         if confirmation.needs_confirm == Some(false) {
             continue;
@@ -621,7 +692,10 @@ fn build_confirm_cards(confirmations: &[ConfirmCardInput], out: &mut Vec<DraftCa
         out.push(DraftCard::basic(
             card_id,
             "confirm_result",
-            clip_text(Some(confirmation.summary.as_str()), "需要你确认结果"),
+            clip_text(
+                Some(confirmation.summary.as_str()),
+                language.text("需要你确认结果", "Review the result"),
+            ),
             confirmation.accepted,
             if confirmation.accepted {
                 "accepted".into()
@@ -846,11 +920,11 @@ pub fn project_cards(
     }
 
     let mut built = Vec::new();
-    build_approval_cards(approvals, &mut built);
-    build_plan_approval_cards(approvals, &mut built);
-    build_task_question_cards(task_questions, &mut built);
-    build_reply_question_cards(replies, &mut built);
-    build_confirm_cards(confirmations, &mut built);
+    build_approval_cards(CardLanguage::Chinese, approvals, &mut built);
+    build_plan_approval_cards(CardLanguage::Chinese, approvals, &mut built);
+    build_task_question_cards(CardLanguage::Chinese, task_questions, &mut built);
+    build_reply_question_cards(CardLanguage::Chinese, replies, &mut built);
+    build_confirm_cards(CardLanguage::Chinese, confirmations, &mut built);
 
     Ok(finish_projected_cards(built, resolutions))
 }
@@ -884,6 +958,7 @@ pub fn project_workspace_cards(
     };
     let now_ms = parse_iso_ms(effective_now).unwrap_or(0);
 
+    let language = CardLanguage::read(data_home);
     let profile = BotProfileStore::new(data_home).read(workspace_id);
     let approvals = ApprovalStore::new(data_home)
         .list(Some(workspace_id), None)
@@ -975,7 +1050,7 @@ pub fn project_workspace_cards(
                 task_questions.push(TaskQuestionDraft {
                     session_id: sid.to_owned(),
                     question_id: qid.to_owned(),
-                    prompt: format!("「{title}」的前置任务未成功签收。要取消还是重新安排？"),
+                    prompt: language.dependency_question(title),
                     options: vec!["取消这个任务".to_owned(), "重新安排任务".to_owned()],
                     answered: is_answer_recorded(parent_messages, &queued, &answer_to),
                 });
@@ -1051,18 +1126,20 @@ pub fn project_workspace_cards(
 
     let resolutions = read_card_resolutions(data_home, workspace_id)?;
     let mut built = Vec::new();
-    build_approval_cards(&approval_refs, &mut built);
-    build_plan_approval_cards(&approval_refs, &mut built);
-    build_task_question_cards(&task_questions, &mut built);
-    build_reply_question_cards(&reply_refs, &mut built);
-    build_confirm_cards(&confirmations, &mut built);
-    build_completion_review_cards(&completion_reviews, &mut built);
+    build_approval_cards(language, &approval_refs, &mut built);
+    build_plan_approval_cards(language, &approval_refs, &mut built);
+    build_task_question_cards(language, &task_questions, &mut built);
+    build_reply_question_cards(language, &reply_refs, &mut built);
+    build_confirm_cards(language, &confirmations, &mut built);
+    build_completion_review_cards(language, &completion_reviews, &mut built);
     build_readme_cards(
+        language,
         workspace_id,
         profile.as_ref().and_then(|p| p.readme_offer.as_ref()),
         &mut built,
     );
     build_unavailable_cards(
+        language,
         data_home,
         workspace_id,
         parent_messages,
@@ -1073,9 +1150,9 @@ pub fn project_workspace_cards(
         &mut built,
     );
     build_stopped_cards(parent_messages, &mut built);
-    build_memory_conflict_cards(data_home, workspace_id, &mut built);
-    build_handoff_cards(&handoffs, &mut built);
-    build_objective_proposal_cards(data_home, workspace_id, &mut built);
+    build_memory_conflict_cards(language, data_home, workspace_id, &mut built);
+    build_handoff_cards(language, &handoffs, &mut built);
+    build_objective_proposal_cards(language, data_home, workspace_id, &mut built);
 
     Ok(finish_projected_cards(built, &resolutions))
 }
@@ -1136,7 +1213,11 @@ fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
     })
 }
 
-fn build_completion_review_cards(reviews: &[Value], out: &mut Vec<DraftCard>) {
+fn build_completion_review_cards(
+    language: CardLanguage,
+    reviews: &[Value],
+    out: &mut Vec<DraftCard>,
+) {
     for review in reviews {
         let review_token = bounded_id(review["reviewToken"].as_str(), ID_MAX);
         let session_id = bounded_id(review["sessionId"].as_str(), ID_MAX);
@@ -1162,7 +1243,10 @@ fn build_completion_review_cards(reviews: &[Value], out: &mut Vec<DraftCard>) {
         let mut card = DraftCard::basic(
             card_id,
             "completion_review",
-            clip_text(review["title"].as_str(), "核对报告"),
+            clip_text(
+                review["title"].as_str(),
+                language.text("核对报告", "Review the report"),
+            ),
             false,
             String::new(),
             vec![json!({
@@ -1204,7 +1288,12 @@ fn readme_fact(value: Option<&Value>) -> Option<bool> {
     None
 }
 
-fn build_readme_cards(workspace_id: &str, readme_offer: Option<&Value>, out: &mut Vec<DraftCard>) {
+fn build_readme_cards(
+    language: CardLanguage,
+    workspace_id: &str,
+    readme_offer: Option<&Value>,
+    out: &mut Vec<DraftCard>,
+) {
     let Some(accepted) = readme_fact(readme_offer) else {
         return;
     };
@@ -1229,7 +1318,12 @@ fn build_readme_cards(workspace_id: &str, readme_offer: Option<&Value>, out: &mu
     out.push(DraftCard::basic(
         card_id,
         "readme_offer",
-        "要不要为这个项目写一份 README".to_owned(),
+        language
+            .text(
+                "要为这个项目写一份 README 吗？",
+                "Write a README for this project?",
+            )
+            .to_owned(),
         accepted,
         if accepted {
             "accepted".to_owned()
@@ -1268,12 +1362,41 @@ fn handoff_target_label(handoff: &Value) -> Option<String> {
     }
 }
 
-fn format_goal_delivery_handoff_zh(handoff: &Value) -> Option<String> {
+fn format_goal_delivery_handoff(language: CardLanguage, handoff: &Value) -> Option<String> {
     let status = handoff["status"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != "idle")?;
     let target = handoff_target_label(handoff);
     let branch = compact_branch_name(handoff["targetBranch"].as_str());
+    if matches!(language, CardLanguage::English) {
+        let destination = target.as_deref().or(branch).unwrap_or("the project");
+        let explanation = match status {
+            "delivering" => format!("Merging into {destination}"),
+            "delivered" => format!("Changes delivered to {destination}"),
+            "stopped" => match handoff["stoppedReason"].as_str() {
+                Some("target_branch_moved") => format!("{destination} has changed"),
+                Some("same_target_busy") => {
+                    format!("Another merge into {destination} is in progress")
+                }
+                Some("merge_conflict") => format!("Changes conflict with {destination}"),
+                Some("target_checkout_dirty") => format!("{destination} has uncommitted changes"),
+                Some("git_timeout") => {
+                    format!("The merge into {destination} timed out. You can retry")
+                }
+                Some("git_lock") => "The repository is busy. You can retry".into(),
+                Some("quality_review_pending") => {
+                    "Complete the remaining checks before merging".into()
+                }
+                Some("missing_task_commits") => "Commit the task’s changes before merging".into(),
+                Some("missing_worktree") => {
+                    "The task’s working directory could not be found".into()
+                }
+                _ => format!("Could not merge into {destination}"),
+            },
+            _ => return None,
+        };
+        return Some(explanation);
+    }
     match status {
         "delivering" => Some(match branch {
             Some(b) => format!("正在合进 {b}"),
@@ -1319,7 +1442,7 @@ fn format_goal_delivery_handoff_zh(handoff: &Value) -> Option<String> {
     }
 }
 
-fn build_handoff_cards(handoffs: &[HandoffFact], out: &mut Vec<DraftCard>) {
+fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &mut Vec<DraftCard>) {
     for row in handoffs {
         let qid = if row.question_id.is_empty() {
             "handoff"
@@ -1330,8 +1453,21 @@ fn build_handoff_cards(handoffs: &[HandoffFact], out: &mut Vec<DraftCard>) {
         if card_id.is_empty() {
             continue;
         }
-        let reason = format_goal_delivery_handoff_zh(&row.handoff);
-        let content = if row.conflict {
+        let reason = format_goal_delivery_handoff(language, &row.handoff);
+        let content = if matches!(language, CardLanguage::English) {
+            if row.conflict {
+                format!(
+                    "“{}”: {}. Should the task resolve this, will you handle it, or should these changes be discarded?",
+                    row.title,
+                    reason.as_deref().unwrap_or("The merge did not finish")
+                )
+            } else {
+                format!(
+                    "“{}” was accepted. Merge its changes into the project?",
+                    row.title
+                )
+            }
+        } else if row.conflict {
             let reason_str = reason
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -1372,7 +1508,12 @@ fn build_handoff_cards(handoffs: &[HandoffFact], out: &mut Vec<DraftCard>) {
     }
 }
 
-fn build_memory_conflict_cards(data_home: &Path, workspace_id: &str, out: &mut Vec<DraftCard>) {
+fn build_memory_conflict_cards(
+    language: CardLanguage,
+    data_home: &Path,
+    workspace_id: &str,
+    out: &mut Vec<DraftCard>,
+) {
     let Ok((_gate, policy)) = crate::memory::policy::PolicyGate::open(data_home, workspace_id)
     else {
         return;
@@ -1417,21 +1558,37 @@ fn build_memory_conflict_cards(data_home: &Path, workspace_id: &str, out: &mut V
             .take(2)
             .map(|item| {
                 let text_head = utf16_slice(&item.text, 70);
-                let src_joined = item.source_refs.join("、");
+                let src_joined = item.source_refs.join(language.text("、", ", "));
                 let src_head = utf16_slice(&src_joined, 20);
-                format!("{text_head}（来源：{src_head}）")
+                match language {
+                    CardLanguage::Chinese => format!("{text_head}（来源：{src_head}）"),
+                    CardLanguage::English => format!("{text_head} (source: {src_head})"),
+                }
             })
             .collect::<Vec<_>>()
-            .join("；");
+            .join(language.text("；", "; "));
         let content = clip_text(
-            Some(&format!("记忆有冲突，请选择保留哪条：{summary}")),
-            "记忆冲突，需要选择",
+            Some(&format!(
+                "{}{summary}",
+                language.text(
+                    "记忆有冲突，请选择保留哪条：",
+                    "These memories conflict. Choose which to keep: "
+                )
+            )),
+            language.text("记忆冲突，需要选择", "Choose which memory to keep"),
         );
         let actions = group
             .iter()
             .take(4)
             .map(|item| {
-                let text = clip_text(Some(&format!("保留：{}", item.text)), "保留这条");
+                let text = clip_text(
+                    Some(&format!(
+                        "{}{}",
+                        language.text("保留：", "Keep: "),
+                        item.text
+                    )),
+                    language.text("保留这条", "Keep this memory"),
+                );
                 json!({
                     "id": "choose_memory",
                     "channel": "project-memory:restore",
@@ -1457,7 +1614,12 @@ fn build_memory_conflict_cards(data_home: &Path, workspace_id: &str, out: &mut V
     }
 }
 
-fn build_objective_proposal_cards(data_home: &Path, workspace_id: &str, out: &mut Vec<DraftCard>) {
+fn build_objective_proposal_cards(
+    language: CardLanguage,
+    data_home: &Path,
+    workspace_id: &str,
+    out: &mut Vec<DraftCard>,
+) {
     let obj_store = ObjectiveStore::new(data_home);
     let Ok(objectives) = obj_store.list(workspace_id) else {
         return;
@@ -1488,8 +1650,11 @@ fn build_objective_proposal_cards(data_home: &Path, workspace_id: &str, out: &mu
         let title = row.input["title"].as_str().unwrap_or("");
         let brief = row.input["brief"].as_str().unwrap_or("");
         let content = clip_text(
-            Some(&format!("「{title}」：{brief}。要开始这个任务吗？")),
-            "要开始目标任务吗？",
+            Some(&match language {
+                CardLanguage::Chinese => format!("「{title}」：{brief}。要开始这个任务吗？"),
+                CardLanguage::English => format!("“{title}”: {brief}. Start this task?"),
+            }),
+            language.text("要开始目标任务吗？", "Start this task?"),
         );
         let actions = answer_actions(&card_id, &["开始".to_owned(), "暂不".to_owned()]);
         let mut refs = Map::new();
@@ -2081,6 +2246,7 @@ fn reply_recovery_admission(
 
 #[allow(clippy::too_many_arguments)]
 fn build_unavailable_cards(
+    language: CardLanguage,
     data_home: &Path,
     workspace_id: &str,
     parent_messages: &[Value],
@@ -2180,7 +2346,7 @@ fn build_unavailable_cards(
         let raw_reason = msg["content"]
             .as_str()
             .map(|s| s.strip_prefix("代理暂时不可用：").unwrap_or(s));
-        let reason = clip_text(raw_reason, "未知原因");
+        let reason = clip_text(raw_reason, language.text("未知原因", "Reason unknown"));
         let actions = if !can_continue {
             Vec::new()
         } else {
@@ -2195,7 +2361,10 @@ fn build_unavailable_cards(
         out.push(DraftCard {
             card_id,
             kind: "agent_unavailable",
-            content: format!("代理暂时不可用：{reason}"),
+            content: format!(
+                "{}{reason}",
+                language.text("代理暂时不可用：", "Assistant temporarily unavailable: ")
+            ),
             fact_resolved: superseded,
             fact_state: if superseded {
                 phase.to_owned()
@@ -2279,6 +2448,7 @@ pub fn project_waiting_user_question_cards_with_queued(
     if waiting_sessions.is_empty() {
         return Vec::new();
     }
+    let language = CardLanguage::read(data_home);
     let conversations = ConversationStore::new(data_home);
     let mut drafts = Vec::new();
     for session in waiting_sessions {
@@ -2294,10 +2464,7 @@ pub fn project_waiting_user_question_cards_with_queued(
             drafts.push(TaskQuestionDraft {
                 session_id: session.session_id.clone(),
                 question_id: "dependency".into(),
-                prompt: format!(
-                    "「{}」的前置任务未成功签收。要取消还是重新安排？",
-                    session.title
-                ),
+                prompt: language.dependency_question(&session.title),
                 options: vec!["取消这个任务".into(), "重新安排任务".into()],
                 answered,
             });
@@ -2957,6 +3124,25 @@ mod tests {
             .expect("completion_review card");
         assert_eq!(crv["content"], "Review Task");
         assert_eq!(crv["actions"][0]["id"], "confirm_completion");
+        fs::write(data_home.join("settings.json"), r#"{"schemaVersion":3,"locale":"en-US"}"#).unwrap();
+        let english =
+            project_workspace_cards(data_home, ws, &parent_msgs, "2026-11-22T00:00:00Z").unwrap();
+        let handoff = english
+            .iter()
+            .find(|c| c["cardId"] == ch["cardId"])
+            .unwrap();
+        assert!(
+            handoff["content"]
+                .as_str()
+                .unwrap()
+                .contains("Changes conflict")
+        );
+        assert_eq!(handoff["actions"], ch["actions"]);
+        let offer = english
+            .iter()
+            .find(|c| c["cardId"] == cr["cardId"])
+            .unwrap();
+        assert_eq!(offer["content"], "Write a README for this project?");
     }
 
     #[test]

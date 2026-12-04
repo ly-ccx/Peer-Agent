@@ -51,11 +51,7 @@ function SkillAvatar({ name, iconUrl, className = 'skill-avatar' }: { readonly n
 
 function DownloadIcon() {
   return (
-    <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 3v12" />
-      <path d="m7 11 5 5 5-5" />
-      <path d="M5 21h14" />
-    </svg>
+    <PeerIcon name="download" size={12} />
   );
 }
 
@@ -246,7 +242,7 @@ export function QoderMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   </div>
                   <p>{selected.authorName || selected.author || 'qoder.com'}{detail?.version && detail.version !== 'unknown' ? ` · v${detail.version}` : ''}{selected.category ? ` · ${selected.category}` : ''}</p>
                 </div>
-                <button type="button" className="skill-detail-close" aria-label="关闭" onClick={requestClose}><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg></button>
+                <button type="button" className="skill-detail-close" aria-label="关闭" onClick={requestClose}><PeerIcon name="close" size={14} /></button>
               </header>
               {!installOnly && <><div className="skill-detail-meta">
                 <span>{selected.category || 'Uncategorized'}</span>

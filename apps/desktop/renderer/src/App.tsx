@@ -1,12 +1,14 @@
+import { PeerIcon } from './ui/icons';
 import { ResourceEditAppFrame } from './workbench/editing/ResourceEditContinuity';
 import { useResourceFeedbackPreparations } from './workbench/feedback/useResourceFeedbackPreparations';
 import { NativeBrowserWindow } from './workbench/NativeBrowserWindow';
 import { NativeResourceWindow } from './workbench/NativeResourceWindow';
 import { useSettingsAwarePage, requestSettingsNavigation } from './ui/forms/settingsNavigation';
 import { isImeKey } from './chat/state/compositionGuard';
+import { I18nContext } from './app/I18nContext';
 import { createI18n } from '@peer-agent/i18n';
 import type { AcceptanceCloseVerdict, LlmProviderConfigView } from '@peer-agent/protocol';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { prefersReducedMotion, subscribeMotionEnvironment } from './app/state/motionEnvironment';
 import type { SettingsSection } from './app/components/SettingsPage';
 import {
@@ -67,6 +69,8 @@ import { BotListShell } from './project-agent/BotListShell';
 import { ClassicShellNotice } from './project-agent/onboarding/ClassicShellNotice';
 import { publishProjectAgentShell } from './project-agent/onboarding/botShell';
 import { useBotListShell } from './project-agent/state/useBotList';
+
+const ClassicShellLayout = lazy(() => import('./app/components/ClassicShellLayout'));
 
 const DEFAULT_NEW_TASK_SHORTCUT = 'CommandOrControl+N';
 
@@ -991,6 +995,7 @@ function MainApp() {
   const isZh = (session?.locale ?? '').toLowerCase().startsWith('zh');
 
   return (
+    <I18nContext.Provider value={i18n}>
     <BackgroundRunsProvider isZh={isZh} sources={conversations} onSource={handleSelectConversation}>
     <main className={`app-shell${isFullscreen ? ' is-fullscreen' : ''}${!showMainShell ? ' is-starting' : ''}${showMainShell && showStartupLoader ? ' is-revealing' : ''}${showMainShell && startupRevealed ? ' is-revealed' : ''}`}>
       <ClassicShellNotice
@@ -1045,7 +1050,8 @@ function MainApp() {
                 />
                 </BotResourceLayout>
               ) : (
-              <div className="app-layout">
+              <Suspense fallback={<BrandStartupLoader locale={i18n.locale} />}>
+              <ClassicShellLayout>
             <Sidebar
               conversations={conversations}
               activeConversationId={activeConversationId}
@@ -1282,7 +1288,8 @@ function MainApp() {
               )}
             </section>
                 {activePage === 'chat' ? <WorkbenchPanel isZh={isZh} workspacePath={activeWorkspace} /> : null}
-              </div>
+              </ClassicShellLayout>
+              </Suspense>
               )}
             </WorkbenchProvider>
           </section>
@@ -1452,10 +1459,7 @@ function MainApp() {
                                 aria-label={isZh ? '关闭' : 'Close'}
                                 title={isZh ? '关闭' : 'Close'}
                               >
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                                  <path d="M18 6 6 18" />
-                                  <path d="m6 6 12 12" />
-                                </svg>
+                                <PeerIcon name="close" size={16} />
                               </button>
                               <ConversationResultView
                                 item={resultDrawerItem}
@@ -1586,5 +1590,6 @@ function MainApp() {
       {false && <FullDiskAccessStartupGate enabled={showMainShell} isZh={isZh} />}
     </main>
     </BackgroundRunsProvider>
+    </I18nContext.Provider>
   );
 }

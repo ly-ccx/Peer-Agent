@@ -67,10 +67,10 @@ function AccessField({ i18n, variant, onSavingChange, access }: AccessProps & { 
   return <div className="bot-access-control" aria-busy={access.busy}>
     <Dropdown className="composer-dropdown bot-access-picker" value={access.view?.policy?.accessLevel ?? ''}
       triggerLabel={access.view?.policy ? accessLevelLabel(access.view.policy.accessLevel, isZh) : undefined}
-      prefix={access.view?.policy ? <PeerIcon name={ACCESS_ICONS[access.view.policy.accessLevel]} size={16} strokeWidth={1.75} /> : undefined}
+      prefix={access.view?.policy ? <PeerIcon name={ACCESS_ICONS[access.view.policy.accessLevel]} size={16} /> : undefined}
       menuLabel={i18n.t('projectAgent.access.label')}
       options={ACCESS_LEVELS.map(level => ({ value: level, label: accessLevelLabel(level, isZh),
-        description: accessLevelTitle(level, isZh), icon: <PeerIcon name={ACCESS_ICONS[level]} size={20} strokeWidth={1.75} />,
+        description: accessLevelTitle(level, isZh), icon: <PeerIcon name={ACCESS_ICONS[level]} size={20} />,
         tone: level === 'full_local' ? 'danger' : undefined }))}
       placeholder={i18n.t('projectAgent.access.loading')}
       disabled={disabled}

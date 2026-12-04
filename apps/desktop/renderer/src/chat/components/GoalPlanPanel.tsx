@@ -250,12 +250,12 @@ function planStatusLabel(status: GoalPlan['status'], isZh: boolean): string {
 
 /**
  * 头部状态以 protocol 的生命周期结论为准：executing 只是持久化计划状态，
- * runner 已 blocked（如验证闸门未过）时实际应显示「由主 Bot 跟进」（ADR93：
+ * runner 已 blocked（如验证闸门未过）时实际应显示「由主机器人跟进」（ADR93：
  * 技术阻塞是父代理的跟进项），不能永远标「执行中」。状态规则全部来自
  * decideLifecycle，这里只补 executing 掩盖态的文案，不另立规则表。
  */
 const PLAN_HEAD_LIFECYCLE_LABELS: Record<string, [string, string]> = {
-  waiting_agent: ['由主 Bot 跟进', 'Bot following up'],
+  waiting_agent: ['由主机器人跟进', 'Bot following up'],
   waiting_user: ['需要你处理', 'Needs you'],
 };
 
@@ -305,58 +305,10 @@ function collectGoalTasks(tasks: readonly GoalTask[] | undefined): GoalTask[] {
 }
 
 function GoalTaskStatusIcon({ status }: { readonly status: ExecutionStatus }): ReactElement {
-  const common = {
-    className: 'goal-panel-toggle-progress-tooltip__icon-svg',
-    viewBox: '0 0 16 16',
-    fill: 'none',
-    stroke: 'currentColor',
-    strokeWidth: 1.8,
-    strokeLinecap: 'round' as const,
-    strokeLinejoin: 'round' as const,
-    'aria-hidden': true as const,
-  };
-
-  switch (status) {
-    case 'completed':
-      return (
-        <svg {...common}>
-          <path d="M3.5 8.2 6.4 11 12.5 4.8" />
-        </svg>
-      );
-    case 'failed':
-      return (
-        <svg {...common}>
-          <path d="M4.2 4.2 11.8 11.8" />
-          <path d="M11.8 4.2 4.2 11.8" />
-        </svg>
-      );
-    case 'running':
-      return (
-        <svg {...common} className={`${common.className} goal-panel-toggle-progress-tooltip__icon-svg--spin`}>
-          <path d="M8 2.5a5.5 5.5 0 1 1-4.6 2.5" />
-        </svg>
-      );
-    case 'waiting_user':
-      return (
-        <svg {...common}>
-          <path d="M5.2 3.8v8.4" />
-          <path d="M10.8 3.8v8.4" />
-        </svg>
-      );
-    case 'cancelled':
-      return (
-        <svg {...common}>
-          <path d="M4 8h8" />
-        </svg>
-      );
-    case 'pending':
-    default:
-      return (
-        <svg {...common}>
-          <circle cx="8" cy="8" r="3.2" />
-        </svg>
-      );
-  }
+  const names = { completed: 'check', failed: 'close', running: 'loader', waiting_user: 'pause',
+    cancelled: 'minus', pending: 'circle' } as const;
+  return <PeerIcon name={names[status] ?? 'circle'} size={16}
+    className={`goal-panel-toggle-progress-tooltip__icon-svg${status === 'running' ? ' goal-panel-toggle-progress-tooltip__icon-svg--spin' : ''}`} />;
 }
 
 function renderGoalTasksTooltipContent(
@@ -475,7 +427,7 @@ function runnerPhaseLabel(phase: GoalRunnerPhase | undefined, isZh: boolean): st
   if (!phase) return isZh ? '未开始' : 'Not started';
   const zh: Record<GoalRunnerPhase, string> = {
     orient: '定向',
-    inspect: '探查',
+    inspect: '了解目标',
     plan_scaffold: '搭骨架',
     act: '执行',
     verify: '验证',
@@ -890,11 +842,11 @@ function GoalContractSection({
   const editable = plan.status === 'awaiting_approval';
 
   return (
-    <section className="goal-projection goal-projection--goal" aria-label={isZh ? '目标契约' : 'Goal contract'}>
+    <section className="goal-projection goal-projection--goal" aria-label={isZh ? '目标与完成条件' : 'Goal contract'}>
       <div className="goal-projection-head">
         <div className="goal-projection-title-wrap">
           <span className="goal-projection-kicker">{isZh ? '目标' : 'Goal'}</span>
-          <span className="goal-projection-title">{isZh ? '当前目标契约' : 'Current contract'}</span>
+          <span className="goal-projection-title">{isZh ? '当前目标与完成条件' : 'Current contract'}</span>
         </div>
         <span className="goal-projection-meta">
           {isZh ? `标准 ${criteria.length}` : `${criteria.length} criteria`}
@@ -997,9 +949,7 @@ function PlanProjectionSection({
           {progress.blocked > 0 ? (isZh ? `，${progress.blocked} 阻塞` : `, ${progress.blocked} blocked`) : ''}
         </span>
         <span className="goal-plan-progress-caret" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
+          <PeerIcon name="chevronDown" size={14} />
         </span>
       </button>
       {tasksExpanded ? (
@@ -1167,9 +1117,7 @@ function TaskNode({
         <span className="goal-task-title">{task.title}</span>
         {canExpand ? (
           <span className="goal-task-caret" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m9 6 6 6-6 6" />
-            </svg>
+            <PeerIcon name="chevronRight" />
           </span>
         ) : null}
       </button>
@@ -1285,7 +1233,7 @@ function RunnerSection({
       {latestVerifier ? (
         <div className={`goal-runner-status-strip goal-runner-status-strip--verifier goal-runner-status-strip--${latestVerifier.status}`}>
           <div className="goal-runner-status-main">
-            <span className="goal-runner-status-kicker">{isZh ? 'Verifier 复核' : 'Verifier'}</span>
+            <span className="goal-runner-status-kicker">{isZh ? '独立复核' : 'Independent review'}</span>
             <span className="goal-runner-status-text">
               {verifierStatusLabel(latestVerifier.status, isZh)} · {verifierTargetLabel(latestVerifier, isZh)}
             </span>
@@ -1400,9 +1348,7 @@ function RunnerSection({
       {explorers.length > 0 ? (
         <details className="goal-runner-explorers" open={explorers.some((e) => e.status === 'running' || e.status === 'queued')}>
           <summary>
-            <svg className="goal-runner-explorer-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
-              <path d="m6 3 5 5-5 5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <PeerIcon name="chevronRight" size={14} className="goal-runner-explorer-chevron" />
             {isZh ? `后台调查 ×${explorers.length}` : `Background investigations ×${explorers.length}`}
           </summary>
           <ul className="goal-runner-explorer-list">
@@ -1416,7 +1362,7 @@ function RunnerSection({
         <details className="goal-runner-verifiers">
           <summary>
             <PeerIcon name="chevronRight" size={14} className="goal-runner-explorer-chevron" />
-            {isZh ? `Verifier 复核 ×${verifierRuns.length}` : `Verifiers ×${verifierRuns.length}`}
+            {isZh ? `独立复核 ${verifierRuns.length} 次` : `Independent reviews: ${verifierRuns.length}`}
           </summary>
           <ul className="goal-runner-verifier-list">
             {verifierRuns.map((verifier) => (
@@ -1793,7 +1739,7 @@ const PlanCard = memo(function PlanCard({
             <span
               className={`goal-plan-head-timing${timingLive ? ' goal-plan-head-timing--live' : ''}`}
               title={timingLive
-                ? (isZh ? '有效运行时间（暂停/等人时停表）' : 'Active runtime (pauses while waiting)')
+                ? (isZh ? '实际工作时间（不含暂停和等待回复）' : 'Active runtime (pauses while waiting)')
                 : (isZh ? '有效运行用时' : 'Active runtime')}
             >
               {elapsedLabel}
@@ -1808,9 +1754,7 @@ const PlanCard = memo(function PlanCard({
           )}
           {lockedOpen ? null : (
             <span className="goal-plan-head-caret" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="m9 6 6 6-6 6" />
-              </svg>
+              <PeerIcon name="chevronRight" />
             </span>
           )}
         </button>
@@ -2441,16 +2385,7 @@ export function GoalPlanPanel({ conversationId, isZh, onApproved, sidePanelConta
             ) : null}
             {lockedOpen && !dockedToWorkbench ? null : (
               <span className="goal-panel-toggle-caret" aria-hidden="true">
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="m9 6 6 6-6 6" />
-                </svg>
+                <PeerIcon name="chevronRight" />
               </span>
             )}
           </button>

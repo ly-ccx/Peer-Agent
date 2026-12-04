@@ -226,13 +226,13 @@ export function FullDiskAccessStartupGate({
     <Overlay
       onClose={() => setOpen(false)}
       closeOnBackdrop={false}
-      ariaLabel={isZh ? 'Agent 必需权限' : 'Required permissions for Agent'}
+      ariaLabel={isZh ? 'Peer 需要的权限' : 'Required permissions for Agent'}
       panelClassName="fda-startup-gate"
     >
       {({ requestClose }) => <>
         <div className="fda-startup-gate-body">
           <h2 className="fda-startup-gate-title">
-            {isZh ? '需要授予 Agent 必需权限' : 'Required permissions for Agent'}
+            {isZh ? '请设置 Peer 所需的权限' : 'Required permissions for Agent'}
           </h2>
           <p className="fda-startup-gate-lead">
             {isZh
@@ -256,7 +256,7 @@ export function FullDiskAccessStartupGate({
                 />
               </span>
               <span className="fda-permission-row-text">
-                <strong>{isZh ? '完全磁盘访问（Agent 必需）' : 'Full Disk Access (required for Agent)'}</strong>
+                <strong>{isZh ? '完全磁盘访问权限' : 'Full Disk Access (required for Agent)'}</strong>
                 <span>
                   {isZh
                     ? '用于读写受保护的本机目录与工作区数据'

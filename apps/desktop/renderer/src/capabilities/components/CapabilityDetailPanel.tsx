@@ -62,7 +62,7 @@ export function CapabilityDetailPanel({
       </section>
 
       <section>
-        <h4>权限 · Evidence</h4>
+        <h4>权限与执行证据</h4>
         <DetailList items={item.permissions} />
       </section>
 

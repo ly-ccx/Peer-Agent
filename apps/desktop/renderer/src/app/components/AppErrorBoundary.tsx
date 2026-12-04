@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../ui/icons';
 import { Component, type CSSProperties, type ErrorInfo, type ReactNode } from 'react';
 
 type Props = {
@@ -77,9 +78,7 @@ export class AppErrorBoundary extends Component<Props, State> {
             .peer-recovery-details[open] summary svg { transform: rotate(90deg); }`}</style>
           <details className="peer-recovery-details">
             <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor">
-                <path d="m6 4 4 4-4 4" />
-              </svg>
+              <PeerIcon name="chevronRight" size={14} />
               {isZh ? '诊断详情' : 'Diagnostic details'}
             </summary>
             <pre style={{

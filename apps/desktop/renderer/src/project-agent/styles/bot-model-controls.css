@@ -34,7 +34,7 @@
 }
 
 .bot-composer-bar .bot-model-picker > .model-selection-trigger { width: 100%; min-height: var(--ui-control-height-compact); height: auto; justify-content: flex-start; gap: 5px; background: transparent; color: var(--graphite-soft); font-size: var(--ui-font-control); border-radius: var(--ui-radius-control); }
-.bot-composer-bar .reasoning-effort-trigger { display: inline-grid; width: auto; min-height: var(--ui-control-height-compact); height: auto; padding: 4px 7px; background: transparent; color: var(--graphite-soft); font-size: var(--ui-font-control); border-radius: var(--ui-radius-control); }
+.bot-composer-bar .reasoning-effort-trigger { display: inline-grid; width: auto; min-height: var(--ui-control-height-compact); height: auto; background: transparent; color: var(--graphite-soft); font-size: var(--ui-font-control); border-radius: var(--ui-radius-control); }
 .bot-composer-bar .reasoning-effort-trigger:active:not(:disabled) { transform: none; }
 
 .bot-drawer-body .bot-model-control:not(.is-compact) .bot-model-control-row,

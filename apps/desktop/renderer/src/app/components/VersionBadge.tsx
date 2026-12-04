@@ -137,7 +137,7 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
           ) : isReady ? (
             i18n.t('updater.badge.install')
           ) : (
-            <PeerIcon name={isError ? 'warning' : 'arrowDown'} size={15} strokeWidth={1.75} />
+            <PeerIcon name={isError ? 'warning' : 'arrowDown'} size={15} />
           )}
         </button>
       ) : null}
@@ -248,21 +248,7 @@ function ClassicVersionBadge({ i18n, showChannel = false }: {
           ) : null}
           {isAvailable ? (
             <span className="sidebar-version-update-icon">
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="9" />
-                <path d="M12 7v9" />
-                <path d="m8.5 12.5 3.5 3.5 3.5-3.5" />
-              </svg>
+              <PeerIcon name="download" size={13} />
             </span>
           ) : null}
           {phase === 'error' ? <PeerIcon name="warning" size={13} /> : null}

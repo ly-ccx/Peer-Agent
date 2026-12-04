@@ -36,7 +36,7 @@ test('a retained verification detail cannot revive activity after the current pr
   assert.equal(merged.verificationActive, undefined);
   assert.equal(merged.verificationProgress, undefined);
   assert.deepEqual(merged.evidenceRefs, ['existing-evidence']);
-  assert.equal(taskProgressPreview(merged, null, createI18n('zh-CN')), '等待主 Bot 汇报结果');
+  assert.equal(taskProgressPreview(merged, null, createI18n('zh-CN')), '等待主机器人汇报结果');
 });
 test('another task report never leaks into a newly selected task', () => {
   const selected = readDrawerSession({ sessionId: 'new', status: 'running' })!;

@@ -73,7 +73,6 @@
 .mcp-server-detail {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
   min-width: 0;
 }
 .mcp-server-detail > header {

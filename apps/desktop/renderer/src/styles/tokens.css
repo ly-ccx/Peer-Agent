@@ -345,6 +345,7 @@
   --za-motion-medium: 200ms;
   --za-motion-slow: 320ms;
   --za-motion-progress-spin: 1s; /* Sustained progress uses a slower cadence than transitions. */
+  --za-motion-attention-pulse: 1.8s;
   --za-motion-iridescent-flow: 3.2s;
   /* 位移上限（克制原则：位移类基元 ≤ 24px，见动效规范准入纪律 §4.3）
    * 语义基元的入场上移 / 退场下移统一引用，禁止在组件里写 magic number。 */
@@ -470,7 +471,7 @@
   --radius-frost-xs: var(--ui-radius-chip);
 
   /* ─── Diff 语义 token（浅色）───
-   *  以现有语义层派生；catppuccin / custom 因重定义了底层
+   *  以现有语义层派生；catppuccin 因重定义了底层
    *  --za-good/danger/accent/surface，这些 var() 在 use-site 解析即自动跟随，
    *  无需在每个 palette 块重复定义。
    *    add → 新增行；del → 删除行；gutter → 行号列；hunk → @@ 区段头 */
@@ -912,57 +913,6 @@
   --za-user-accent: #89B4FA;
   --za-user-background: #1E1E2E;
   --za-user-foreground: #CDD6F4;
-}
-
-/* ─────────────────────────────────────────────────────────────
- *  Palette: Custom（用户自定义三色）
- *  策略：以 Frost 中性阶为兜底骨架——本块不重定义 chrome/paper/graphite，
- *  让它们继承 :root（浅）/ [data-theme="dark"]（深）的 Frost 中性值；
- *  仅把 强调 / 背景 / 前景 三个语义锚点改为引用运行时注入变量：
- *    --za-custom-accent / --za-custom-bg / --za-custom-fg
- *  （由 AppearanceProvider 在 <html style 上按当前 scheme 注入，
- *   未注入时回退到 Frost 默认，保证无 JS 兜底也不崩。）
- * ───────────────────────────────────────────────────────────── */
-[data-palette="custom"]:root,
-[data-palette="custom"][data-theme="light"] {
-  color-scheme: light;
-
-  --za-accent: var(--za-custom-accent, #3B7FAB);
-  --za-accent-soft: var(--za-custom-accent, #3B7FAB);
-  --za-user-accent: var(--za-custom-accent, #3B7FAB);
-
-  --za-bg-0: var(--za-custom-bg, #FAFBFC);
-  --za-bg-1: var(--za-custom-bg, #F3F5F8);
-  --za-app-bg: var(--za-custom-bg, #FAFBFC);
-  --za-thread-bg: var(--za-custom-bg, #FAFBFC);
-  --za-user-background: var(--za-custom-bg, #FAFBFC);
-
-  --za-text: var(--za-custom-fg, #1A1D21);
-  --za-user-foreground: var(--za-custom-fg, #1A1D21);
-}
-
-[data-palette="custom"][data-theme="dark"] {
-  color-scheme: dark;
-
-  --za-accent: var(--za-custom-accent, #5D9CBF);
-  --za-accent-soft: var(--za-custom-accent, #5D9CBF);
-  --za-user-accent: var(--za-custom-accent, #5D9CBF);
-
-  --za-bg-0: var(--za-custom-bg, #19191C);
-  --za-bg-1: var(--za-custom-bg, #151518);
-  --za-app-bg: var(--za-custom-bg, #151518);
-  --za-thread-bg: var(--za-custom-bg, #19191C);
-  --za-user-background: var(--za-custom-bg, #19191C);
-
-  --za-text: var(--za-custom-fg, #F2F3F5);
-  --za-user-foreground: var(--za-custom-fg, #F2F3F5);
-}
-
-/* ─────────────────────────────────────────────────────────────
- *  Density: Compact（默认 comfortable）
- * ───────────────────────────────────────────────────────────── */
-[data-density="compact"] {
-  /* 留作后续落地：行高 / control 高度 / 卡内边距压缩 */
 }
 
 /* ─────────────────────────────────────────────────────────────

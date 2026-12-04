@@ -104,7 +104,7 @@ export async function checkBotMemoryPolicy({ page, until, report, captureDirecto
     const corrupt = JSON.stringify(malformed);
     writeFileSync(settingsFile, corrupt);
     try {
-      await until(() => panel.innerText(), text => text.includes('全局记忆设置不可读'));
+      await until(() => panel.innerText(), text => text.includes('无法读取全局记忆设置'));
       assert.equal(await global.count(), 0);
       assert.equal(await page.locator('.bot-memory-list li').count(), 0);
       assert.equal(readFileSync(settingsFile, 'utf8'), corrupt);

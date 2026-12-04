@@ -26,11 +26,11 @@ test('task and history search controls share a clear icon and non-pill geometry'
   assert.doesNotMatch(searchBox, /rounded-full/);
   assert.match(searchIcon, /width:\s*1rem/);
   assert.match(searchIcon, /height:\s*1rem/);
-  assert.match(searchIcon, /stroke-width:\s*1\.75/);
+  assert.match(searchIcon, /stroke-width:\s*2/);
 
   for (const page of [tasksPage, historyPage]) {
     assert.match(page, /className="task-search-box__icon"/);
-    assert.match(page, /<circle cx="11" cy="11" r="6\.5" \/>/);
+    assert.match(page, /<PeerIcon name="search"/);
     assert.doesNotMatch(page, />⌕<\/span>/);
   }
 });

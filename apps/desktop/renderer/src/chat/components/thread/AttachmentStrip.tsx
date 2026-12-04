@@ -1,3 +1,4 @@
+import { PeerIcon } from '../../../ui/icons';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { formatBytes } from '../../state/format';
 import { isSelectionQuoteAttachment } from '../../state/composerQuote';
@@ -165,12 +166,7 @@ export const AttachmentStrip = memo(function AttachmentStrip({
                 title={isZh ? '截图不可用' : 'Screenshot unavailable'}
                 aria-label={isZh ? '截图不可用' : 'Screenshot unavailable'}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <rect x="3" y="3" width="18" height="18" rx="2" />
-                  <circle cx="8.5" cy="8.5" r="1.5" />
-                  <path d="m21 15-5-5L5 21" />
-                  <path d="m3 3 18 18" />
-                </svg>
+                <PeerIcon name="image" size={16} />
               </span>
             ) : (
               <span className="attachment-kind-badge" aria-hidden="true">
@@ -197,10 +193,7 @@ export const AttachmentStrip = memo(function AttachmentStrip({
                 title={isZh ? '移除' : 'Remove'}
                 aria-label={isZh ? `移除 ${attachment.name}` : `Remove ${attachment.name}`}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
+                <PeerIcon name="close" size={14} />
               </button>
             ) : null}
           </div>
@@ -291,12 +284,7 @@ const ResolvedImageChip = memo(function ResolvedImageChip({
         }
         aria-label={isZh ? `重新查看图片 ${attachment.name}` : `Retry image preview ${attachment.name}`}
       >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <rect x="3" y="5" width="18" height="14" rx="2" />
-          <circle cx="8.5" cy="10" r="1.5" />
-          <path d="M21 16l-5-5-4 4-2-2-5 5" />
-          <path d="M4 4l16 16" />
-        </svg>
+        <PeerIcon name="image" size={14} />
         <span className="attachment-name">{isZh ? '截图不可用' : 'Unavailable'}</span>
       </button>
     );

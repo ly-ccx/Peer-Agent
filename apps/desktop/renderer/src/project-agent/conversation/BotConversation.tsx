@@ -253,7 +253,7 @@ export function BotConversation({
       <button type="button" className="bot-profile is-icon"
         title={i18n.t('globalBot.conversation.new')} aria-label={i18n.t('globalBot.conversation.new')}
         disabled={!canStartConversation} onClick={() => void startConversation()}>
-        <PeerIcon name="plus" size={16} strokeWidth={1.75} />
+        <PeerIcon name="plus" size={16} />
       </button>, newConversationTarget) : null}
       {replyDetailsId && replyDetailsTarget ? createPortal(<BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
         fromDetail={{ workspaceId, kind: 'reply', replyId: replyDetailsId }}><ReplyDetails key={replyDetailsId} row={details.row} loading={details.loading}

@@ -1,3 +1,4 @@
+import { createI18n, type TranslationKey } from '@peer-agent/i18n';
 import type { SkillInstallTarget } from '@peer-agent/protocol';
 
 export function defaultWorkspaceSelection(targets: readonly SkillInstallTarget[]): readonly string[] {
@@ -6,14 +7,14 @@ export function defaultWorkspaceSelection(targets: readonly SkillInstallTarget[]
   return target ? [target.workspaceId] : [];
 }
 
-export function workspaceSelectionLabel(names: readonly string[]): string {
-  if (names.length > 1) return `已选 ${names.length} 个机器人`;
-  return names[0] ?? '请选择机器人';
+export function workspaceSelectionLabel(names: readonly string[], i18n = createI18n()): string {
+  if (names.length > 1) return i18n.t('skillMarket.selectionCount', { count: names.length });
+  return names[0] ?? i18n.t('skillMarket.chooseRobot');
 }
 
-export function marketplaceInstallLabel(verb: string, scope: 'global' | 'workspace', count: number): string {
-  if (scope === 'global') return `${verb}到全局`;
-  return count > 1 ? `${verb}到 ${count} 个机器人` : `${verb}到机器人`;
+export function marketplaceInstallLabel(verb: string, scope: 'global' | 'workspace', count: number, i18n = createI18n()): string {
+  if (scope === 'global') return i18n.t('skillMarket.installGlobal', { verb });
+  return count > 1 ? i18n.t('skillMarket.installSeveral', { verb, count }) : i18n.t('skillMarket.installOne', { verb });
 }
 
 export function skillWorkspacePathKey(value: string | null | undefined): string | undefined {
@@ -23,22 +24,23 @@ export function skillWorkspacePathKey(value: string | null | undefined): string 
   return /^[A-Za-z]:\/|^\/\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
-const TARGET_ERRORS: Readonly<Record<string, string>> = {
-  workspace_install_target_required: '请选择机器人',
-  workspace_install_target_missing: '工作目录不存在',
-  workspace_install_target_not_directory: '绑定路径不是目录',
-  workspace_install_target_unreadable: '无法读取工作目录',
-  workspace_install_target_not_registered: '机器人已停用、归档或解绑',
-  workspace_install_target_mismatch: '机器人绑定已变更，请重新选择',
-  workspace_install_target_changed: '机器人绑定已变更，请重新选择',
-  skill_install_path_conflict: '技能路径已被链接或其他文件占用',
-  EACCES: '没有目录写入权限',
-  EPERM: '没有目录写入权限',
-  EROFS: '目录所在的文件系统为只读',
-  ENOENT: '工作目录已不可用',
-  ENOSPC: '磁盘空间不足',
+const TARGET_ERRORS: Readonly<Partial<Record<string, TranslationKey>>> = {
+  workspace_install_target_required: 'skillMarket.chooseRobot',
+  workspace_install_target_missing: 'skillMarket.targetError.workspace_install_target_missing',
+  workspace_install_target_not_directory: 'skillMarket.targetError.workspace_install_target_not_directory',
+  workspace_install_target_unreadable: 'skillMarket.targetError.workspace_install_target_unreadable',
+  workspace_install_target_not_registered: 'skillMarket.targetError.workspace_install_target_not_registered',
+  workspace_install_target_mismatch: 'skillMarket.targetError.workspace_install_target_mismatch',
+  workspace_install_target_changed: 'skillMarket.targetError.workspace_install_target_mismatch',
+  skill_install_path_conflict: 'skillMarket.targetError.skill_install_path_conflict',
+  EACCES: 'skillMarket.targetError.EACCES',
+  EPERM: 'skillMarket.targetError.EACCES',
+  EROFS: 'skillMarket.targetError.EROFS',
+  ENOENT: 'skillMarket.targetError.ENOENT',
+  ENOSPC: 'skillMarket.targetError.ENOSPC',
 };
 
-export function describeWorkspaceInstallError(error?: string, code?: string): string | undefined {
-  return (code && TARGET_ERRORS[code]) || (error && TARGET_ERRORS[error]) || undefined;
+export function describeWorkspaceInstallError(error?: string, code?: string, i18n = createI18n()): string | undefined {
+  const key = (code && TARGET_ERRORS[code]) || (error && TARGET_ERRORS[error]);
+  return key ? i18n.t(key) : undefined;
 }

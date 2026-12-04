@@ -64,7 +64,7 @@ export function InteractiveSurface({ session, provenance, sourceIssues, isZh, in
       </div>
       {state.hasAdjustableControls ? <p id={descriptionId} className="interactive-caption">{isZh ? '模型生成的试算，使用固定材料。下方生成控件仅调整本机试算条件。' : 'Model-generated trial using fixed material. The generated controls below only change local trial conditions.'}</p> : null}
     </div> : null}
-    {state.phase === 'closing' ? <p className="interactive-notice" role="status">{isZh ? '关闭确认尚未返回，已保存的输入保留。可以再次关闭此标签核对回执。' : 'Close confirmation is pending. Saved input is preserved. Close this tab again to check the receipt.'}</p>
+    {state.phase === 'closing' ? <p className="interactive-notice" role="status">{isZh ? '还不能确认标签是否已关闭。已保存的输入仍在，可以再关闭一次来确认。' : 'Close confirmation is pending. Saved input is preserved. Close this tab again to check the receipt.'}</p>
       : showConditions && state.saveError ? <p className="interactive-notice" role="alert">{state.saveError === 'interactive_state_protected' ? calculationMessage(state.saveError, isZh) : state.saveError === 'interactive_writer_busy' ? (isZh ? '另一个视图正在修改条件；这里保持只读。接管会使原视图停止保存。' : 'Another view is editing. This view is read-only. Taking over stops saves from the other view.') : state.phase === 'writer_lost' ? (isZh ? '保存身份已失效，当前输入保留。接管后可重试保存。' : 'The writer is no longer current. Your input is preserved. Take over to retry.') : (isZh ? '条件尚未确认保存，当前输入保留。可以重试。' : 'Saving is unconfirmed. Your input is preserved. Retry saving.')}</p> : null}
     {error && error !== state.saveError ? <p className="interactive-notice" role="status">{showConditions ? calculationMessage(error, isZh) : (isZh ? '暂时无法显示已保存的视图。' : 'Unable to display the saved view.')}</p> : null}
     <InteractiveSourceIssues issues={sourceIssues} isZh={isZh} />

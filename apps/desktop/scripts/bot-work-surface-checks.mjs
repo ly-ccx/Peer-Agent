@@ -95,7 +95,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   assert.equal(await work.locator('.bot-work-status.is-running').innerText(), '正在核对结果');
   assert.equal(await work.locator('.bot-work-detail > p').first().innerText(), '正在核对执行结果，结束后会在对话中告诉你。');
   assert.doesNotMatch(await work.innerText(), /已完成/);
-  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '核验中');
+  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '正在核对结果');
   report.replyTaskReferences.liveStateUpdated = true;
   await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'work-verifying.png') });
   report.verificationPresentation = { currentPhaseWins: true };
@@ -104,7 +104,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   { ...initial.sessions[0], origin: { ...initial.sessions[0].origin, phase: 'running' }, acceptance: 'confirm' });
   change([{ ...initial.sessions[0], ...technical, report: { summary: '独立复核未完成，主机器人正在检查原因。' } }]);
   await until(() => work.getAttribute('data-status'), value => value === 'waiting_agent');
-  assert.match(await work.innerText(), /由主 Bot 跟进/);
+  assert.match(await work.innerText(), /由主机器人跟进/);
   assert.doesNotMatch(await work.innerText(), /需要你的选择|需要你处理|确认已达成/);
   const repairViewport = page.viewportSize();
   const repairTheme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -207,9 +207,9 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   change([{ ...initial.sessions[0], status: 'result_ready', verificationActive: false,
     followUp: { owner: 'bot', reason: 'awaiting_acceptance_technical', inCurrentList: true } }]);
   const workStatus = work.locator('.bot-work-status');
-  await until(() => workStatus.innerText(), value => value === '等待主 Bot 汇报结果');
+  await until(() => workStatus.innerText(), value => value === '等待主机器人汇报结果');
   assert.equal(await workStatus.evaluate(node => node.classList.contains('is-running')), false);
-  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '等待主 Bot 汇报结果');
+  assert.equal(await taskReference.locator('.bot-inline-worker-status').innerText(), '等待主机器人汇报结果');
   report.verificationPresentation.awaitingBotReport = true;
   change([{ ...initial.sessions[0], status: 'accepted' }]);
   await until(() => work.getAttribute('data-status'), value => value === 'accepted');

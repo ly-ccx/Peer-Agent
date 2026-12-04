@@ -1,3 +1,5 @@
+import type { TranslationKey } from '@peer-agent/i18n';
+import { useDesktopI18n } from '../../app/I18nContext';
 import { PeerIcon } from '../../ui/icons';
 import type { SkillHubCategory, SkillHubMarketplaceEntry, SkillHubMarketplacePage, SkillHubMarketplaceSort } from '@peer-agent/protocol';
 import { useEffect, useMemo, useState } from 'react';
@@ -17,42 +19,32 @@ const EMPTY_PAGE: SkillHubMarketplacePage = {
   sync: { status: 'idle', nextPage: 1, total: 0, indexed: 0, updatedAt: null, error: null, skipped: 0, skippedReasons: {} },
 };
 
-const MARKET_FILTERS: readonly { readonly id: SkillHubMarketplaceSort; readonly label: string }[] = [
-  { id: 'score', label: '全部' },
-  { id: 'downloads', label: '下载量' },
-  { id: 'stars', label: '收藏量' },
-  { id: 'installs', label: '安装量' },
-  { id: 'updated', label: '最近更新' },
+const MARKET_FILTERS: readonly { readonly id: SkillHubMarketplaceSort; readonly label: TranslationKey }[] = [
+  { id: 'score', label: 'skillMarket.all' },
+  { id: 'downloads', label: 'skillMarket.downloadsSort' },
+  { id: 'stars', label: 'skillMarket.starsSort' },
+  { id: 'installs', label: 'skillMarket.installsSort' },
+  { id: 'updated', label: 'skillMarket.updated' },
 ];
 
 /** 远程分类字典未就绪时的中文回退（接口 name 优先）。 */
-const SKILLHUB_CATEGORY_FALLBACK: Record<string, string> = {
-  'pay-skill': 'Pay Skill',
-  'office-efficiency': '办公效率',
-  'content-creation': '内容创作',
-  development: '开发编程',
-  'dev-programming': '开发编程',
-  'data-analysis': '数据分析',
-  'design-media': '设计多媒体',
-  professional: '行业专业',
-  'ai-agent': 'AI Agent',
-  'knowledge-management': '知识管理',
-  'business-ops': '商业运营',
-  education: '教育学习',
-  'it-ops-security': 'IT 运维与安全',
-  lifestyle: '生活服务',
-  other: '其他',
+const SKILLHUB_CATEGORY_FALLBACK: Partial<Record<string, TranslationKey>> = {
+  'pay-skill': 'skillMarket.pay',
+  'office-efficiency': 'skillMarket.office',
+  'content-creation': 'skillMarket.content',
+  development: 'skillMarket.development',
+  'dev-programming': 'skillMarket.development',
+  'data-analysis': 'skillMarket.data',
+  'design-media': 'skillMarket.design',
+  professional: 'skillMarket.professional',
+  'ai-agent': 'skillMarket.ai',
+  'knowledge-management': 'skillMarket.knowledge',
+  'business-ops': 'skillMarket.business',
+  education: 'skillMarket.education',
+  'it-ops-security': 'skillMarket.security',
+  lifestyle: 'skillMarket.lifestyle',
+  other: 'skillMarket.other',
 };
-
-function DownloadIcon() {
-  return (
-    <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 3v12" />
-      <path d="m7 11 5 5 5-5" />
-      <path d="M5 21h14" />
-    </svg>
-  );
-}
 
 /** 优先展示 SkillHub iconUrl，失败时回退到字母头像。 */
 function SkillIcon({
@@ -81,6 +73,7 @@ function SkillIcon({
 }
 
 export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: () => void }) {
+  const i18n = useDesktopI18n();
   const [result, setResult] = useState<SkillHubMarketplacePage>(EMPTY_PAGE);
   const [categories, setCategories] = useState<readonly SkillHubCategory[]>([]);
   const [keyword, setKeyword] = useState('');
@@ -95,25 +88,19 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
   const [installOnly, setInstallOnly] = useState(false);
   const [installPending, setInstallPending] = useState(false);
 
-  const categoryNameByKey = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const item of categories) map.set(item.key, item.name);
-    return map;
-  }, [categories]);
-
-  const categoryOptions = useMemo(
-    () => [
-      { value: '', label: '所有场景分类' },
-      ...categories.map((item) => ({ value: item.key, label: item.name })),
-    ],
-    [categories],
-  );
-
+  const categoryNameByKey = useMemo(() => new Map(categories.map((item) => [item.key, item.name])), [categories]);
   const categoryLabel = (key: string | null | undefined) => {
-    const value = (key ?? '').trim();
-    if (!value) return '其他';
-    return categoryNameByKey.get(value) ?? SKILLHUB_CATEGORY_FALLBACK[value] ?? value;
+    const value = key?.trim() ?? '';
+    if (!value) return i18n.t('skillMarket.other');
+    const fallback = SKILLHUB_CATEGORY_FALLBACK[value];
+    const localName = categoryNameByKey.get(value);
+    if (i18n.locale === 'en-US' && fallback) return i18n.t(fallback);
+    return localName ?? (fallback ? i18n.t(fallback) : value);
   };
+  const categoryOptions = [
+    { value: '', label: i18n.t('skillMarket.categories') },
+    ...categories.map((item) => ({ value: item.key, label: categoryLabel(item.key) })),
+  ];
 
   useEffect(() => {
     const timer = window.setTimeout(() => { setPage(1); setDebouncedKeyword(keyword.trim()); }, 250);
@@ -133,10 +120,10 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
     setLoading(true);
     void clientApi.querySkillHubSkills({ page, pageSize: PAGE_SIZE, keyword: debouncedKeyword, category, sortBy })
       .then((value) => { if (!cancelled) { setResult(value); setError(null); } })
-      .catch(() => { if (!cancelled) setError('无法读取 skillhub 市场'); })
+      .catch(() => { if (!cancelled) setError(i18n.t('skillMarket.readFailed')); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [page, debouncedKeyword, category, sortBy]);
+  }, [page, debouncedKeyword, category, sortBy, i18n]);
 
   const refresh = async () => {
     setSyncing(true); setError(null);
@@ -148,35 +135,35 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
       setResult(next);
       if (Array.isArray(nextCategories)) setCategories(nextCategories);
     } catch {
-      setError('skillhub 市场暂时无法刷新，请稍后重试');
+      setError(i18n.t('skillMarket.refreshFailed'));
     } finally { setSyncing(false); }
   };
 
   const totalPages = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
-  const skippedText = result.sync.skipped > 0 ? ` · 跳过 ${result.sync.skipped.toLocaleString()} 条异常记录` : '';
+  const skippedText = result.sync.skipped > 0 ? i18n.t('skillMarket.skipped', { count: result.sync.skipped.toLocaleString(i18n.locale) }) : '';
   const syncText = syncing
-    ? `正在刷新 skillhub 市场${skippedText}`
+    ? i18n.t('skillMarket.refreshStatus', { skipped: skippedText })
     : result.sync.updatedAt
-      ? `远程 ${result.total.toLocaleString()} 条${skippedText} · ${new Date(result.sync.updatedAt).toLocaleString()}`
-      : '直接查询 skillhub 市场';
+      ? i18n.t('skillMarket.remoteStatus', { count: result.total.toLocaleString(i18n.locale), skipped: skippedText, date: new Date(result.sync.updatedAt).toLocaleString(i18n.locale) })
+      : i18n.t('skillMarket.queryDirect');
 
   return (
-    <section className="skill-marketplace" aria-label="Skill 市场">
+    <section className="skill-marketplace" aria-label={i18n.t('skillMarket.title')}>
       <div className="skill-marketplace-toolbar">
         <div className="skill-marketplace-controls">
-          <input aria-label="搜索 SkillHub" type="search" placeholder="搜索名称、描述或分类" value={keyword} onChange={(event) => setKeyword(event.target.value)} />
+          <input aria-label={i18n.t('skillMarket.search')} type="search" placeholder={i18n.t('skillMarket.searchHint')} value={keyword} onChange={(event) => setKeyword(event.target.value)} />
           <div className="skill-marketplace-category-select">
             <Dropdown
               value={category}
               options={categoryOptions}
-              ariaLabel="所有场景分类"
+              ariaLabel={i18n.t('skillMarket.categories')}
               onChange={(value) => { setPage(1); setCategory(value); }}
             />
           </div>
-          <button type="button" className="skill-marketplace-install" disabled={syncing} onClick={() => void refresh()}>{syncing ? '刷新中…' : '刷新'}</button>
+          <button type="button" className="skill-marketplace-install" disabled={syncing} onClick={() => void refresh()}>{syncing ? i18n.t('skillMarket.refreshing') : i18n.t('skillMarket.refresh')}</button>
         </div>
       </div>
-      <div className="skill-marketplace-filters" role="tablist" aria-label="市场筛选">
+      <div className="skill-marketplace-filters" role="tablist" aria-label={i18n.t('skillMarket.filter')}>
         {MARKET_FILTERS.map((filter) => (
           <button
             key={filter.id}
@@ -186,19 +173,19 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
             className={sortBy === filter.id ? 'is-active' : undefined}
             onClick={() => { setPage(1); setSortBy(filter.id); }}
           >
-            {filter.label}
+            {i18n.t(filter.label)}
           </button>
         ))}
       </div>
-      {(syncing || result.sync.skipped > 0) && <div className="skill-marketplace-sync" role="status"><span>{syncText}</span><span>当前结果 {result.total.toLocaleString()}</span></div>}
+      {(syncing || result.sync.skipped > 0) && <div className="skill-marketplace-sync" role="status"><span>{syncText}</span><span>{i18n.t('skillMarket.results', { count: result.total.toLocaleString(i18n.locale) })}</span></div>}
       {error ? <p className="skill-marketplace-error" role="alert">{error}</p> : null}
-      {loading ? <p className="skill-marketplace-empty">正在查询 skillhub 市场…</p> : null}
-      {!loading && result.items.length === 0 ? <p className="skill-marketplace-empty">{syncing ? '正在刷新，请稍候…' : '没有匹配的 Skill。'}</p> : null}
+      {loading ? <p className="skill-marketplace-empty">{i18n.t('skillMarket.loading')}</p> : null}
+      {!loading && result.items.length === 0 ? <p className="skill-marketplace-empty">{syncing ? i18n.t('skillMarket.wait') : i18n.t('skillMarket.empty')}</p> : null}
       <div className="skill-marketplace-grid">
         {result.items.map((entry) => (
           <article className="skill-marketplace-card" key={entry.catalogId}>
             {/* 标题+描述合并为一个可点击区域，避免描述区单独 button 产生焦点条 */}
-            <button type="button" className="skill-marketplace-card-body" aria-label={`查看详情 · ${entry.name}`} onClick={() => { setInstallOnly(false); setSelected(entry); }}>
+            <button type="button" className="skill-marketplace-card-body" aria-label={i18n.t('skillMarket.viewNamed', { name: entry.name })} onClick={() => { setInstallOnly(false); setSelected(entry); }}>
               <span className="skill-marketplace-card-heading">
                 <SkillIcon name={entry.name} iconUrl={entry.iconUrl} />
                 <span>
@@ -206,26 +193,26 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   <small>{entry.namespace} · v{entry.version}</small>
                 </span>
               </span>
-              <p>{entry.description || entry.descriptionOriginal || '暂无描述'}</p>
-              <small className="skill-marketplace-detail-link">查看详情</small>
+              <p>{entry.description || entry.descriptionOriginal || i18n.t('capabilities.noDescription')}</p>
+              <small className="skill-marketplace-detail-link">{i18n.t('skillMarket.details')}</small>
             </button>
             <div className="skill-marketplace-card-footer">
               <span className="skill-marketplace-tags">
                 <em className="skill-marketplace-tag-category">{categoryLabel(entry.category)}</em>
                 <em className="skill-marketplace-tag-downloads">
-                  <DownloadIcon />
+                  <PeerIcon name="download" size={12} />
                   <span>{entry.downloads.toLocaleString()}</span>
                 </em>
-                {entry.verified ? <em>已认证</em> : null}
+                {entry.verified ? <em>{i18n.t('skillMarket.verified')}</em> : null}
               </span>
-              <button type="button" className="skill-marketplace-install" onClick={() => { setInstallOnly(true); setSelected(entry); }}>安装到…</button>
+              <button type="button" className="skill-marketplace-install" onClick={() => { setInstallOnly(true); setSelected(entry); }}>{i18n.t('skillMarket.installTo')}</button>
             </div>
           </article>
         ))}
       </div>
       {totalPages > 1 ? (
-        <nav className="skill-marketplace-pagination skill-marketplace-pagination--pages" aria-label="skillhub 市场分页">
-          <button type="button" className="pagination-arrow" aria-label="上一页" disabled={page <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}><PeerIcon name="chevronLeft" size={14} /></button>
+        <nav className="skill-marketplace-pagination skill-marketplace-pagination--pages" aria-label={i18n.t('skillMarket.pages')}>
+          <button type="button" className="pagination-arrow" aria-label={i18n.t('skillMarket.previous')} disabled={page <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}><PeerIcon name="chevronLeft" size={14} /></button>
           {buildPageItems(page, totalPages).map((item) =>
             item.type === 'ellipsis' ? (
               <span key={item.key} className="pagination-ellipsis" aria-hidden="true"><PeerIcon name="ellipsis" size={14} /></span>
@@ -241,49 +228,39 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
               </button>
             ),
           )}
-          <button type="button" className="pagination-arrow" aria-label="下一页" disabled={page >= totalPages} onClick={() => setPage((value) => Math.min(totalPages, value + 1))}><PeerIcon name="chevronRight" size={14} /></button>
+          <button type="button" className="pagination-arrow" aria-label={i18n.t('skillMarket.next')} disabled={page >= totalPages} onClick={() => setPage((value) => Math.min(totalPages, value + 1))}><PeerIcon name="chevronRight" size={14} /></button>
         </nav>
       ) : null}
       {selected ? (
         <Overlay onClose={() => setSelected(null)} ariaLabel={selected.name} panelClassName="skill-marketplace-detail" onRequestClose={() => !installPending}>
           {({ requestClose }) => (<>
-            <header className="skill-detail-header"><SkillIcon name={selected.name} iconUrl={selected.iconUrl} className="skill-avatar skill-detail-avatar" /><div className="skill-detail-heading"><div className="skill-detail-title-row"><h2>{selected.name}</h2><span className="skill-scope-badge">SkillHub</span></div><p>{selected.description || selected.descriptionOriginal}</p></div><button type="button" className="skill-detail-close" aria-label="关闭" onClick={requestClose}><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg></button></header>
+            <header className="skill-detail-header"><SkillIcon name={selected.name} iconUrl={selected.iconUrl} className="skill-avatar skill-detail-avatar" /><div className="skill-detail-heading"><div className="skill-detail-title-row"><h2>{selected.name}</h2><span className="skill-scope-badge">SkillHub</span></div><p>{selected.description || selected.descriptionOriginal}</p></div><button type="button" className="skill-detail-close" aria-label={i18n.t('projectAgent.list.close')} onClick={requestClose}><PeerIcon name="close" size={14} /></button></header>
             {!installOnly && <><div className="skill-detail-meta"><span>{categoryLabel(selected.category)}</span><span>v{selected.version}</span><code>{selected.namespace}/{selected.slug}</code></div>
             <div className="skill-detail-content">
-              <details className="skill-detail-when"><summary><PeerIcon name="chevronRight" size={14} />安全校验详情</summary>
-                <p>安装时按此 namespace、slug 和 version 下载，并验证 SkillHub Ed25519 平台签名、ZIP MD5 与 v1 内容哈希。</p>
+              <details className="skill-detail-when"><summary><PeerIcon name="chevronRight" size={14} />{i18n.t('skillMarket.verification')}</summary>
+                <p>{i18n.t('skillMarket.verificationDetail')}</p>
               </details>
-              <div className="skill-marketplace-metrics" aria-label="市场统计">
+              <div className="skill-marketplace-metrics" aria-label={i18n.t('skillMarket.stats')}>
                 <span className="skill-marketplace-metric">
-                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M12 3v12" />
-                    <path d="m7 11 5 5 5-5" />
-                    <path d="M5 21h14" />
-                  </svg>
-                  <em>下载</em>
+                  <PeerIcon name="download" size={14} />
+                  <em>{i18n.t('skillMarket.downloads')}</em>
                   <strong>{selected.downloads.toLocaleString()}</strong>
                 </span>
                 <span className="skill-marketplace-metric">
-                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M12 3 4 7v10l8 4 8-4V7l-8-4Z" />
-                    <path d="m4 7 8 4 8-4" />
-                    <path d="M12 11v10" />
-                  </svg>
-                  <em>安装</em>
+                  <PeerIcon name="package" size={14} />
+                  <em>{i18n.t('skillMarket.installs')}</em>
                   <strong>{selected.installs.toLocaleString()}</strong>
                 </span>
                 <span className="skill-marketplace-metric">
-                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17.8 6.6 19.8l1-6.1L3.2 9.4l6.1-.9L12 3Z" />
-                  </svg>
-                  <em>星标</em>
+                  <PeerIcon name="star" size={14} />
+                  <em>{i18n.t('skillMarket.stars')}</em>
                   <strong>{selected.stars.toLocaleString()}</strong>
                 </span>
                 </div>
               </div></>}
                 <div className="skill-detail-content">
                 <MarketplaceSkillInstall
-                verb="验证并安装"
+                verb={i18n.t('skillMarket.verifyInstall')}
                 install={(destination) => clientApi.installSkillHubSkill({
                   ...destination,
                   namespace: selected.namespace,
@@ -291,7 +268,7 @@ export function SkillMarketplacePanel({ onInstalled }: { readonly onInstalled?: 
                   version: selected.version,
                   iconUrl: selected.iconUrl ?? null,
                 })}
-                formatError={formatSkillHubInstallError}
+                formatError={error => formatSkillHubInstallError(error, i18n)}
                 onPendingChange={setInstallPending}
                 onInstalled={() => { setSelected(null); onInstalled?.(); }}
               />

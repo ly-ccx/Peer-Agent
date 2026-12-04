@@ -181,7 +181,8 @@ async function close() {
 }
 
 function row(name) { return page.locator('.bot-row').filter({ has: page.getByText(name, { exact: true }) }); }
-const globalRow = () => page.locator('.bot-row-global');
+const pinnedGlobal = '.ws-pin:has(.ws-star)';
+const globalRow = () => page.locator(pinnedGlobal + ', .bot-row-global');
 const draft = () => page.locator('.bot-composer textarea');
 const approval = () => page.locator('.bot-project-creation-approval');
 const jump = () => page.locator('.bot-concierge-jump');
@@ -230,17 +231,17 @@ async function cold(theme) {
   const directories = prepare(scenario, theme, false);
   await launch(directories);
   await connectCard().waitFor();
-  assert.equal(await page.locator('.bot-row').count(), 1);
+  assert.equal(await page.locator('.bot-row, .ws-pin[data-entry^="bot:"]').count(), 1);
   assert.match(await globalRow().getAttribute('aria-label'), /全局助手，已置顶/);
   assert.equal(await globalRow().locator('[data-avatar-shape="star"]').count(), 1);
   assert.equal(await globalRow().locator('g[transform="translate(-8, 12) rotate(19 42 62)"]').count(), 1);
   assert.equal(await page.getByText('熟悉项目 README', { exact: false }).count(), 0);
   assert.equal(await page.locator('.bot-composer button[type="submit"]').isDisabled(), true);
-  const measurements = { row: await sizes('.bot-row-global'), separator: await sizes('.bot-list-pinned-divider'),
+  const measurements = { row: await sizes(pinnedGlobal), pinned: await sizes('.ws-pins'),
     card: await sizes('.bot-global-connect'), thread: await sizes('.bot-thread') };
   assert.ok(measurements.row.height >= 56);
-  assert.equal(measurements.row.radius, '16px');
-  assert.equal(measurements.separator.height, 1);
+  assert.equal(measurements.row.radius, await globalRow().evaluate(node => getComputedStyle(node).getPropertyValue('--ui-radius-inset').trim()));
+  assert.ok(measurements.pinned.height >= 28);
   assert.equal(measurements.card.width, 440);
   assert.equal(measurements.card.y - measurements.thread.y, 32);
   await zeroGit((await globalRow().getAttribute('id')).slice('bot-row-'.length), directories);
@@ -273,7 +274,7 @@ async function concierge(theme, narrow = false) {
   await row('Peer-Agent').waitFor();
   if (!narrow) {
     await row('Peer-Agent').and(page.locator('.is-open')).waitFor();
-    assert.equal(await globalRow().evaluate(node => node.classList.contains('is-open')), false);
+    assert.equal(await globalRow().evaluate(node => node.matches('[data-selected="true"], .is-open')), false);
     await observe('upgrade selection', { preserved: 'Peer-Agent' });
   }
   const peerId = await choosePeer();
@@ -334,19 +335,19 @@ async function concierge(theme, narrow = false) {
   await jump().waitFor({ timeout: 30_000 });
   await row('nova-app').waitFor();
   assert.match(await approval().locator('[role="status"]').textContent(), /已批准/);
-  assert.equal(await globalRow().evaluate(node => node.classList.contains('is-open')), true);
+  assert.equal(await globalRow().evaluate(node => node.matches('[data-selected="true"], .is-open')), true);
   assert.equal(await draft().inputValue(), '跳转回来继续写');
   const jumpSize = await sizes('.bot-concierge-jump');
   assert.ok(jumpSize.height >= 28);
   await capture(`concierge-approved-jump-${theme}`);
   const id = (await row('nova-app').getAttribute('id')).slice('bot-row-'.length);
   assert.ok(existsSync(path.join(directories.home, 'projects', id, 'profile.json')));
-  const creationStep = page.locator('.bot-direct-process-toggle').filter({ hasText: '创建项目 Bot' });
+  const creationStep = page.locator('.bot-direct-process-toggle').filter({ hasText: '新建项目机器人' });
   await creationStep.click();
   await jump().click();
   await page.locator('.bot-row.is-open').filter({ hasText: 'nova-app' }).waitFor();
   await page.getByRole('button', { name: '后退', exact: true }).click();
-  await globalRow().and(page.locator('.is-open')).waitFor();
+  await globalRow().and(page.locator('[data-selected="true"], .is-open')).waitFor();
   assert.equal(await draft().inputValue(), '跳转回来继续写');
   assert.equal(await creationStep.getAttribute('aria-expanded'), 'true');
   await page.waitForFunction(() => document.activeElement?.classList.contains('bot-concierge-jump'));
@@ -370,7 +371,7 @@ async function concierge(theme, narrow = false) {
   assert.equal(await page.getByRole('button', { name: /删除|更换目录/ }).count(), 0);
   await capture(`settings-visibility-${theme}`);
   await pin.click();
-  await page.locator('.bot-list-pinned-divider').waitFor({ state: 'detached' });
+  await page.locator(pinnedGlobal).waitFor({ state: 'detached' });
   await hide.click();
   await globalRow().waitFor({ state: 'detached' });
   assert.equal(await pin.isDisabled(), true);
@@ -378,19 +379,19 @@ async function concierge(theme, narrow = false) {
   await page.locator('.bot-app-menu-button').click();
   const menu = page.locator('.bot-app-menu-menu');
   await menu.getByRole('menuitem').first().click();
-  const restore = page.getByRole('switch', { name: '在侧栏显示全局 Bot', exact: true });
+  const restore = page.getByRole('switch', { name: '在侧栏显示全局助手', exact: true });
   await restore.scrollIntoViewIfNeeded();
   await restore.click();
   await globalRow().waitFor({ state: 'attached' });
   assert.equal(await globalRow().getAttribute('id'), 'bot-row-' + peerId);
-  assert.equal(await page.getByRole('switch', { name: '置顶全局 Bot', exact: true }).getAttribute('aria-checked'), 'false');
+  assert.equal(await page.getByRole('switch', { name: '置顶全局助手', exact: true }).getAttribute('aria-checked'), 'false');
   await capture(`settings-global-recovery-${theme}`);
   await observe('preference transitions', { workspaceId: peerId, pinRetained: true, draftRetained: true });
   if (theme === 'dark') {
     // Delay delivery to the real CAS handler, then publish an atomic change
     // from another process while the originating renderer decision is pending.
     await app.evaluate(() => globalThis.fixtureHoldUpdate());
-    await page.getByRole('switch', { name: '置顶全局 Bot', exact: true }).click();
+    await page.getByRole('switch', { name: '置顶全局助手', exact: true }).click();
     for (let retries = 0; !await app.evaluate(() => globalThis.fixtureWaitingUpdate); retries++) {
       assert.ok(retries < 20);
       await new Promise(resolve => setTimeout(resolve, 50));

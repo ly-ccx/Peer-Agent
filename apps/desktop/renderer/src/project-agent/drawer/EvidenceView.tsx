@@ -71,7 +71,7 @@ export function EvidenceView({ evidence: target, i18n, workspaceId: requestedOwn
         ? '结果保存在原设备。此处显示已保存的模型摘要，未验证。' : 'The result is stored on the original device. Showing the saved, unverified model summary.'}</p>
         : <p className="bot-evidence-help">{i18n.t('projectAgent.evidence.historical')}</p>}
       {capsule && <figure className="browser-frozen-evidence">
-        <figcaption>{capsule.targetKind === 'embedded_workbench' ? (zh ? '内嵌工作台' : 'Embedded workbench') : (zh ? '受管隔离' : 'Managed browser')}
+        <figcaption>{capsule.targetKind === 'embedded_workbench' ? (zh ? '内嵌工作台' : 'Embedded workbench') : (zh ? '由 Peer 隔离运行' : 'Managed browser')}
           {' · '}{capsule.sensitivityClass}{capsule.origin && ' · ' + capsule.origin.scheme + '://' + capsule.origin.host + ':' + capsule.origin.port}</figcaption>
         {capsule.preview && <img width={capsule.preview.width} height={capsule.preview.height} src={capsule.preview.dataUrl}
           alt={zh ? '授权观测时保存的脱敏截图' : 'Redacted screenshot from the authorized observation'} />}

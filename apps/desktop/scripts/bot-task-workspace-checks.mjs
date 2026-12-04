@@ -67,7 +67,7 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
     assert.equal(await details.count(), 1);
     assert.equal(await details.getAttribute('aria-expanded'), 'false');
     assert.equal(await header.locator('.bot-task-verdict').count(), 0);
-    assert.match(await header.locator('.bot-task-duration').getAttribute('title'), /实际开跑/);
+    assert.match(await header.locator('.bot-task-duration').getAttribute('title'), /开始处理/);
     assert.equal(await form.getByRole('textbox').count(), 1);
     await form.getByText('完全访问', { exact: true }).waitFor();
     await workspace.getByText(update, { exact: true }).waitFor();
