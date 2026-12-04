@@ -149,20 +149,24 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     assert.equal(await preview.evaluate(node => getComputedStyle(node).listStyleType), 'none');
     assert.equal(await preview.evaluate(node => node === document.activeElement), true);
   });
-  await nav.getByRole('button', { name: '外观', exact: true }).click();
-  await page.locator('.appearance-mode-thumb').first().waitFor({ state: 'visible' });
+  await nav.getByRole('button', { name: '通用', exact: true }).click();
+  const modes = page.getByRole('radiogroup', { name: '主题模式', exact: true });
+  await modes.waitFor();
   await layouts('appearance', async () => {
-    const previews = await page.locator('.appearance-mode-thumb').evaluateAll(nodes => nodes.map(node => ({
-      radius: getComputedStyle(node).borderRadius,
-      expected: getComputedStyle(node).getPropertyValue('--ui-radius-inset').trim(),
-      shorterSide: Math.min(node.getBoundingClientRect().width, node.getBoundingClientRect().height),
-    })));
-    assert.equal(previews.length, 3);
-    for (const preview of previews) {
-      assert.match(preview.expected, /^\d+(?:\.\d+)?px$/);
-      assert.equal(preview.radius, preview.expected, 'theme previews use the current shared inset radius');
-      assert.ok(parseFloat(preview.radius) > 0 && parseFloat(preview.radius) < preview.shorterSide / 2,
-        'rectangular theme previews retain corners rather than becoming pills');
+    const segments = await modes.getByRole('radio').evaluateAll(nodes => nodes.map(node => {
+      const style = getComputedStyle(node);
+      const { left, right, width, height } = node.getBoundingClientRect();
+      return { radius: style.borderRadius, expected: style.getPropertyValue('--ui-radius-control-compact').trim(),
+        width, height, left, right };
+    }));
+    const viewportWidth = await page.evaluate(() => innerWidth);
+    assert.deepEqual(await modes.getByRole('radio').allTextContents(), ['浅色', '深色', '跟随系统']);
+    for (const [index, segment] of segments.entries()) {
+      assert.match(segment.expected, /^\d+(?:\.\d+)?px$/);
+      assert.equal(segment.radius, segment.expected, 'theme segments use the shared compact control radius');
+      assert.ok(parseFloat(segment.radius) > 0 && parseFloat(segment.radius) < Math.min(segment.width, segment.height) / 2);
+      assert.ok(segment.left >= 0 && segment.right <= viewportWidth);
+      if (index > 0) assert.ok(segments[index - 1].right <= segment.left);
     }
   });
   await nav.getByRole('button', { name: '设置', exact: true }).click();
@@ -196,8 +200,7 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     await select.focus();
     assert.equal(await select.evaluate(node => node === document.activeElement), true);
   });
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await nav.getByRole('button', { name: '开发者', exact: true }).click();
   await page.getByRole('button', { name: '界面', exact: true }).click();
   await page.getByRole('option', { name: '经典界面', exact: true }).click();

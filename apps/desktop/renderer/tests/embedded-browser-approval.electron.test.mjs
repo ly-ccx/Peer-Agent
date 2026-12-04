@@ -1,3 +1,4 @@
+import { setBotTheme } from '../../scripts/bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -187,7 +188,7 @@ test(
     if (shots) {
       await mkdir(shots, { recursive: true });
       for (const theme of ['light', 'dark']) {
-        if (await page.locator('html').getAttribute('data-theme') !== theme) await page.locator('.bot-dock-theme').click();
+        if (await page.locator('html').getAttribute('data-theme') !== theme) await setBotTheme(page, theme);
         await page.waitForFunction(mode => document.documentElement.dataset.theme === mode, theme);
         await clickCard.scrollIntoViewIfNeeded();
         await page.mouse.move(12, 90);

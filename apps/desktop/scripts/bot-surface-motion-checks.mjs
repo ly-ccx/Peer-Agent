@@ -12,9 +12,10 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.locator(`#bot-row-${workspaceId}`).click();
   const composer = page.locator('.bot-composer textarea');
   await composer.fill('SURFACE_MOTION_DRAFT');
-  const menu = page.locator('.bot-app-menu-button');
-  await menu.click();
-  await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  const settings = page.locator('.bot-settings-button');
+  const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+  await settings.click();
+  await dialog.waitFor();
   const sections = ['通用', '外观', '个性化', '快捷键', '服务商', '模型分工', '使用统计', 'Git', '开发者', '远程访问', '更新与关于', '已归档会话'];
   for (const name of sections) {
     await page.locator('.settings-nav').getByRole('button', { name, exact: true }).click();
@@ -25,14 +26,18 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.locator('.settings-nav-header').getByRole('button').click();
   await composer.waitFor();
   assert.equal(await composer.inputValue(), 'SURFACE_MOTION_DRAFT');
-  await menu.click(); await page.getByRole('menu').waitFor(); await page.keyboard.press('Escape');
-  await until(() => page.getByRole('menu').count(), count => count === 0);
-  assert.equal(await menu.evaluate(node => document.activeElement === node), true);
-  // A closed surface must not remove its replacement when its old exit finishes.
-  await menu.click(); await menu.click(); await menu.click();
-  await until(() => page.locator('.bot-app-menu-menu[data-surface-state="open"]').count(), count => count === 1);
-  await composer.click();
-  await until(() => page.getByRole('menu').count(), count => count === 0);
+  await settings.press('Enter');
+  await dialog.waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
+  await until(() => settings.evaluate(node => document.activeElement === node), Boolean);
+  // Rapidly reopen Settings after Escape without losing the existing draft.
+  await page.keyboard.press('Enter');
+  await dialog.waitFor();
+  await dialog.locator('.settings-nav-header button').click();
+  await dialog.waitFor({ state: 'detached' });
+  await until(() => settings.evaluate(node => document.activeElement === node), Boolean);
+  assert.equal(await composer.inputValue(), 'SURFACE_MOTION_DRAFT');
   // The task surface is now a workspace panel. Visit it alongside the drawer's current tabs.
   await openWorkPanel(page);
   await page.locator('.bot-work-panel .matter-icon-button').click();
@@ -92,8 +97,8 @@ export async function checkSurfaceMotion({ page, fixture, until, report, capture
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   assert.equal(await composer.inputValue(), 'SURFACE_MOTION_DRAFT');
   assert.deepEqual(report.pageErrors, []);
-  report.surfaceMotion = { settingsSections: sections, drawerTabs: 4, draftRetained: true, menuReversal: true,
+  report.surfaceMotion = { settingsSections: sections, drawerTabs: 4, draftRetained: true, settingsReopen: true,
     keyboardAndFocus: true, disclosure: true, sideAndCompact: true, reducedMotion: true,
     effortSaveAndFailure: true, composerSaveWithDrawerOpen: true, noPageErrors: true };
-  report.checks.push('surface motion: settings navigation, menu reversal, draft/focus, drawer tabs and native disclosure, delayed/failing effort with open drawer, side/compact resources and reduced motion');
+  report.checks.push('surface motion: settings navigation and rapid reopen, draft/focus, drawer tabs and native disclosure, delayed/failing effort with open drawer, side/compact resources and reduced motion');
 }

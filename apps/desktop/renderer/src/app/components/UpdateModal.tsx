@@ -1,6 +1,6 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { UpdaterStatus } from '@peer-agent/protocol';
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { Overlay } from './Overlay';
 import { selectReleaseNotesByLocale } from './releaseNotesLocale';
 import { ReleaseNotesView } from './ReleaseNotesView';
@@ -54,6 +54,8 @@ export function UpdateModal({
   status,
   displayPercent,
   onUpdate,
+  onInstall,
+  restoreFocusRef,
   onOpenReleasePage,
   onRecheck,
   onClose,
@@ -67,6 +69,8 @@ export function UpdateModal({
   readonly displayPercent: number;
   /** 触发后台下载（download）。调用后弹窗会带动画收起。 */
   readonly onUpdate: () => void;
+  readonly onInstall?: () => void;
+  readonly restoreFocusRef?: RefObject<HTMLElement | null>;
   /** 错误兜底：打开 GitHub Release 页面（status.releaseUrl 存在时）。 */
   readonly onOpenReleasePage: () => void;
   readonly onRecheck: () => void;
@@ -104,6 +108,7 @@ export function UpdateModal({
       onClose={onClose}
       ariaLabel={i18n.t('updater.modal.title')}
       panelClassName="updater-modal"
+      restoreFocusRef={restoreFocusRef}
       closeTarget={closingStatus ? progressTarget : undefined}
     >
       {({ requestClose }) => (
@@ -180,6 +185,18 @@ export function UpdateModal({
               </button>
               <button type="button" className="updater-btn ghost" onClick={requestClose}>
                 {i18n.t('updater.modal.close')}
+              </button>
+            </div>
+          </div>
+        ) : phase === 'downloaded' && onInstall ? (
+          <div className="updater-modal-body">
+            <h2 className="updater-modal-title">{i18n.t('updater.badge.ready', { version: newVersion })}</h2>
+            <div className="updater-modal-actions">
+              <button type="button" className="updater-btn ghost" onClick={requestClose}>
+                {i18n.t('updater.modal.close')}
+              </button>
+              <button type="button" className="updater-btn primary" onClick={() => { requestClose(); onInstall(); }}>
+                {i18n.t('updater.badge.install')}
               </button>
             </div>
           </div>

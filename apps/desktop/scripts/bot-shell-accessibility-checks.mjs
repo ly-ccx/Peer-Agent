@@ -185,7 +185,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   assert.ok(report.contrast.every(sample => sample.ratio >= 4.5), 'small readable list text contrast must reach 4.5:1');
   checks.push('actual list name/preview/time contrast reaches 4.5:1 in both light/dark and Frost/Catppuccin');
 
-  await page.locator('.bot-app-menu-button').click(); await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   const quiet = page.getByRole('switch', { name: '安静时段', exact: true }); await quiet.waitFor();
   const previous = await quiet.getAttribute('aria-checked'); await quiet.focus(); await quiet.press('Space');
   await until(() => quiet.getAttribute('aria-checked'), value => value !== previous);
@@ -216,8 +216,7 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   checks.push('English settings and drawer labels refresh from persisted locale');
   assert.equal(app.windows().some(window =>
     ['quick-chat', 'quick-chat-popover'].includes(new URL(window.url()).searchParams.get('window'))), false);
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await checkQuickChatShortcutSettingsAbsent({ page, report });
   checks.push('shortcut settings expose only the existing app-local New Task shortcut');
   await page.locator('.settings-nav').getByRole('button', { name: 'General', exact: true }).click();

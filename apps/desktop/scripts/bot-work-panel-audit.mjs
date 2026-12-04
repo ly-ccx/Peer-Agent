@@ -1,3 +1,4 @@
+import { botThemeOption } from './bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -6,7 +7,10 @@ import { assertWorkPanelGeometry, checkScopedOverlayDismissal, openWorkPanel, re
 async function selectAppearance(page, appearance) {
   const current = await page.evaluate(() => document.documentElement.dataset.theme);
   if (current === appearance) return [];
-  const snapshots = await page.evaluateHandle(appearance => new Promise(resolve => {
+  await page.locator('.bot-settings-button').click();
+  const option = botThemeOption(page, appearance);
+  await option.waitFor();
+  const snapshots = await page.evaluateHandle(appearance => ({ ready: new Promise(resolve => {
     const root = document.documentElement;
     const readPaint = () => {
       const panel = document.querySelector('.bot-work-panel');
@@ -27,9 +31,10 @@ async function selectAppearance(page, appearance) {
       });
     });
     observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
-    document.querySelector('.bot-dock-theme').click();
-  }), appearance);
-  const frames = await snapshots.jsonValue();
+  }) }), appearance);
+  await option.click();
+  const frames = await snapshots.evaluate(result => result.ready);
+  await page.locator('.settings-nav-header button').click();
   await snapshots.dispose();
   const dark = appearance === 'dark';
   for (const frame of frames) {

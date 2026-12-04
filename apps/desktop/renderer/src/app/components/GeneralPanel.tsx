@@ -8,6 +8,8 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { LocaleCode } from '@peer-agent/protocol';
 import { useMemo, useState } from 'react';
 import { clientApi } from '../../clientApi';
+import { useAppearance } from '../../appearance/AppearanceProvider';
+import { ChoiceStrip } from '../../ui/forms/ChoiceStrip';
 import { Switch } from '../../ui/boolean-controls/Switch';
 import { SettingsGroup } from '../../ui/settings/SettingsGroup';
 import { BotTimeField } from './BotTimeField';
@@ -72,6 +74,7 @@ export interface GeneralPanelProps {
 }
 
 export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyLanguageChanged }: GeneralPanelProps) {
+  const { settings: appearance, setMode } = useAppearance();
   const [lastField, setLastField] = useState('');
   const localeAction = useSettingsAction();
   const form = useEditableResource('settings.general', readGeneral(clientApi.initialSettings), {
@@ -131,6 +134,17 @@ export function GeneralPanel({ availableLocales, i18n, onLocaleChanged, onReplyL
         <h1>{i18n.t('settings.general')}</h1>
         <p>{i18n.t('settings.general.description')}</p>
       </header>
+      <SettingsGroup title={i18n.t('appearance.title')} className="general-section">
+        <div className="general-setting-row">
+          <div className="general-setting-copy">
+            <h3>{i18n.t('appearance.mode')}</h3>
+            <p>{i18n.t('settings.appearance.description')}</p>
+          </div>
+          <ChoiceStrip kind="radio" className="appearance-segmented appearance-segmented--inline"
+            label={i18n.t('appearance.mode')} value={appearance.mode} onChange={setMode}
+            options={(['light', 'dark', 'system'] as const).map(value => ({ value, label: i18n.t(`appearance.mode.${value}`) }))} />
+        </div>
+      </SettingsGroup>
       <SettingsGroup title={i18n.t('settings.general.interfaceAndLanguage')} description={i18n.t('settings.general.interfaceAndLanguage.description')} className="general-section">
           <div className="general-setting-row">
             <div className="general-setting-copy">

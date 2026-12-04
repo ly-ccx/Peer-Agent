@@ -13,7 +13,6 @@ import { isGlobalBotProfile, type InputDraftTaskRef, type MatterRun } from '@pee
 import { readBotDetails } from './state/botDetails';
 import { clientApi } from '../clientApi';
 import { PeerIcon } from '../ui/icons';
-import { useOptionalAppearance } from '../appearance/AppearanceProvider';
 import { usePointerResize } from '../app/hooks/usePointerResize';
 import { AutomationCenter, CapabilitiesPanel } from '../app/components/deferredPanels';
 import { VersionBadge } from '../app/components/VersionBadge';
@@ -23,7 +22,6 @@ import { BotAvatar } from './BotAvatar';
 import { ExecutorIcon } from './ExecutorIcon';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
 import { BotList } from './BotList';
-import { AppMenu } from './AppMenu';
 import { NewBotSheet } from './NewBotSheet';
 import { useBotWorkSessions } from './state/useBotWorkSessions';
 import { TaskCancellationProvider } from './state/TaskCancellation';
@@ -106,7 +104,9 @@ export interface BotListShellProps {
   readonly activePage: BotPage;
   readonly workspacePath: string;
   readonly automationRunTarget: { automationId: string; runId: string } | null;
-  readonly onOpenSettings: () => void;
+  readonly onOpenSettings: (trigger?: HTMLButtonElement) => void;
+  readonly historyOpen: boolean;
+  readonly onCloseHistory: () => void;
   readonly onOpenRules: (ruleId?: string) => void;
   readonly onOpenProviders?: () => void;
   readonly onOpenSearch?: () => void;
@@ -142,6 +142,8 @@ export function BotListShell({
   workspacePath,
   automationRunTarget,
   onOpenSettings,
+  historyOpen,
+  onCloseHistory,
   onOpenRules,
   onOpenProviders,
   onOpenSearch,
@@ -153,7 +155,6 @@ export function BotListShell({
   notificationFocus = null,
 }: BotListShellProps) {
   const list = useBotList(activePage !== 'settings', activePage === 'chat');
-  const appearance = useOptionalAppearance();
   const resources = useResourceWorkspace();
   const revealPrimary = resources?.revealPrimary;
   const resizeGesture = usePointerResize();
@@ -221,7 +222,7 @@ export function BotListShell({
   const [attentionFocus, setAttentionFocus] = useState<{
     workspaceId: string; messageId: string; requestId: number; notificationRequestId: number | null; viewIdentity?: string;
   } | null>(null);
-  const [meHistoryOpen, setMeHistoryOpen] = useState(false);
+  const settingsButton = useRef<HTMLButtonElement>(null);
   const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'general', sessionId: null });
   const drawerEntered = useRef(false);
   const replayDrawerEntrance = drawerMemory.open && !drawerEntered.current;
@@ -582,7 +583,6 @@ export function BotListShell({
         event.stopPropagation();
         setErrorCode('');
         list.setSheetOpen(true);
-        list.setMenuOpen(false);
         return;
       }
       const localSearchFallback = !onOpenSearch && !palette && meta && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'k';
@@ -618,7 +618,6 @@ export function BotListShell({
         return;
       }
       if (list.sheetOpen) return;
-      if (list.menuOpen) return;
       if (pageOverride) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         if (event.target !== searchRef.current) return;
@@ -782,7 +781,6 @@ export function BotListShell({
             aria-label={i18n.t('projectAgent.list.newBot')}
             onClick={() => {
               setErrorCode('');
-              list.setMenuOpen(false);
               list.setSheetOpen(true);
             }}
           >
@@ -813,7 +811,6 @@ export function BotListShell({
           createTrigger={createTrigger}
           onCreate={list.globalReady && list.projectCount === 0 && !list.searching && !list.needsYouOnly ? () => {
             setErrorCode('');
-            list.setMenuOpen(false);
             list.setSheetOpen(true);
           } : undefined}
           avatarMoods={avatarMoods}
@@ -837,62 +834,34 @@ export function BotListShell({
         {list.catalog.length === 0 && list.status === 'ready' && !list.searching ? (
           <p className="bot-list-hint">{i18n.t('projectAgent.list.emptyHint')}</p>
         ) : null}
+        {needsYouCount > 0 || list.needsYouOnly ? (
+          <button
+            type="button"
+            className="bot-sidebar-attention"
+            aria-expanded={attention !== null}
+            aria-haspopup="dialog"
+            onClick={() => setAttention({})}
+          >
+            <PeerIcon name="warning" size={13} />
+            <span>{i18n.t('projectAgent.list.needsYou', { count: needsYouCount })}</span>
+          </button>
+        ) : null}
         <footer className="bot-column-footer">
-          <AppMenu
-            open={list.menuOpen}
-            i18n={i18n}
-            onToggle={() => list.setMenuOpen(!list.menuOpen)}
-            onClose={() => list.setMenuOpen(false)}
-            onOpenSettings={() => {
-              list.setMenuOpen(false);
-              onOpenSettings();
-            }}
-            onOpenHistory={() => {
-              list.setMenuOpen(false);
-              setMeHistoryOpen(true);
-            }}
-            onOpenCapabilities={() => {
-              list.setMenuOpen(false);
-              onOpenCapabilities();
-            }}
-          />
-        <div className="ws-footer-version">
-          <div className="bot-brand">
-            <span className="bot-brand-mark" aria-hidden="true">
-              <img className="bot-brand-icon light" src="./logo-light.png" alt="" />
-              <img className="bot-brand-icon dark" src="./logo-dark.png" alt="" />
-            </span>
-            <span className="bot-brand-copy">
-              <span className="bot-brand-name">{i18n.t('projectAgent.list.brand')}</span>
-              <VersionBadge i18n={i18n} variant="bot-subtitle" />
-            </span>
-          </div>
-          <VersionBadge i18n={i18n} variant="bot-upgrade" />
-        </div>
-          <div className="bot-dock-actions">
-            {needsYouCount > 0 || list.needsYouOnly ? (
-              <button
-                type="button"
-                className={`bot-dock-needs${list.needsYouOnly ? ' is-on' : ''}`}
-                aria-expanded={attention !== null}
-                aria-haspopup="dialog"
-                onClick={() => setAttention({})}
-              >
-                <PeerIcon name="warning" size={13} />
-                <span>{i18n.t('projectAgent.list.needsYou', { count: needsYouCount })}</span>
-              </button>
-            ) : null}
-            {appearance ? (
-              <button
-                type="button"
-                className="bot-dock-theme"
-                aria-label={appearance.activeScheme === 'dark' ? (isZh ? '切换到浅色外观' : 'Switch to light theme') : (isZh ? '切换到深色外观' : 'Switch to dark theme')}
-                title={appearance.activeScheme === 'dark' ? (isZh ? '切换浅色' : 'Light mode') : (isZh ? '切换深色' : 'Dark mode')}
-                onClick={() => appearance.setMode(appearance.activeScheme === 'dark' ? 'light' : 'dark')}
-              >
-                <PeerIcon name={appearance.activeScheme === 'dark' ? 'sun' : 'moon'} size={14} />
-              </button>
-            ) : null}
+          <button
+            ref={settingsButton}
+            type="button"
+            className="bot-settings-button"
+            aria-label={i18n.t('app.settings')}
+            aria-haspopup="dialog"
+            onClick={(event) => onOpenSettings(event.currentTarget)}
+          >
+            <PeerIcon className="bot-settings-icon" name="settings" size={14} />
+            <span>{i18n.t('app.settings')}</span>
+          </button>
+          <span className="bot-footer-spacer" aria-hidden="true" />
+          <div className="ws-footer-version">
+            <VersionBadge i18n={i18n} variant="bot-subtitle" />
+            <VersionBadge i18n={i18n} variant="bot-upgrade" />
           </div>
         </footer>
         <div
@@ -1166,7 +1135,6 @@ export function BotListShell({
             onConnect={() => onOpenProviders?.()}
             onCreate={() => {
               setErrorCode('');
-              list.setMenuOpen(false);
               list.setSheetOpen(true);
             }}
           />
@@ -1191,7 +1159,6 @@ export function BotListShell({
                       className="bot-main-picks-create"
                       onClick={() => {
                         setErrorCode('');
-                        list.setMenuOpen(false);
                         list.setSheetOpen(true);
                       }}
                     >
@@ -1335,16 +1302,17 @@ export function BotListShell({
           }
         }} /> : null}
       <HistorySheet
-        open={meHistoryOpen}
+        open={historyOpen}
+        restoreFocusRef={settingsButton}
         unscoped
         bots={list.catalog.map((item) => ({
           workspaceId: item.workspaceId,
           displayName: item.profile.displayName,
         }))}
         i18n={i18n}
-        onClose={() => setMeHistoryOpen(false)}
+        onClose={onCloseHistory}
         onContinued={(workspaceId) => {
-          setMeHistoryOpen(false);
+          onCloseHistory();
           openBotView(workspaceId);
         }}
       />

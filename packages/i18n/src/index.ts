@@ -142,10 +142,8 @@ export type TranslationKey =
   | 'projectAgent.list.emptyNeedsYou'
   | 'projectAgent.list.emptySearch'
   | 'projectAgent.list.me'
-  | 'projectAgent.list.settings'
   | 'projectAgent.list.automations'
   | 'projectAgent.list.capabilities'
-  | 'projectAgent.list.capabilitiesHint'
   | 'projectAgent.list.history'
   | 'projectAgent.history.hint'
   | 'projectAgent.history.search'
@@ -2196,10 +2194,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.emptyNeedsYou': '现在没有需要你处理的事。',
     'projectAgent.list.emptySearch': '没有匹配的机器人。',
     'projectAgent.list.me': '我',
-    'projectAgent.list.settings': '设置',
     'projectAgent.list.automations': '自动化',
     'projectAgent.list.capabilities': '能力',
-    'projectAgent.list.capabilitiesHint': '插件、技能与 MCP',
     'projectAgent.list.history': '历史对话',
     'projectAgent.history.hint': '找回之前的讨论，继续推进。',
     'projectAgent.history.search': '搜索对话标题',
@@ -3988,10 +3984,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.emptyNeedsYou': 'Nothing needs you right now.',
     'projectAgent.list.emptySearch': 'No matching bots.',
     'projectAgent.list.me': 'Me',
-    'projectAgent.list.settings': 'Settings',
     'projectAgent.list.automations': 'Automations',
     'projectAgent.list.capabilities': 'Capabilities',
-    'projectAgent.list.capabilitiesHint': 'Plugins, skills, and MCP',
     'projectAgent.list.history': 'History',
     'projectAgent.history.hint': 'Find an earlier discussion and pick up where you left off.',
     'projectAgent.history.search': 'Search conversation titles',

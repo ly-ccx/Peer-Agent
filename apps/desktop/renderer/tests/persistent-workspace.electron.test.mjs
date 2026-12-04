@@ -1,3 +1,4 @@
+import { setBotTheme } from '../../scripts/bot-theme-settings.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -26,7 +27,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   const pins = () => page.locator('.ws-pin').evaluateAll((nodes) => nodes.map((el) => el.dataset.entry));
   const theme = async (mode) => {
     if ((await page.locator('html').getAttribute('data-theme')) !== mode)
-      await page.locator('.bot-dock-theme').click();
+      await setBotTheme(page, mode);
     await page.waitForFunction((m) => document.documentElement.dataset.theme === m, mode);
   };
   const geometry = {};

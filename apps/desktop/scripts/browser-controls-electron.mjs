@@ -64,8 +64,7 @@ try {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setVisibleSize', { width: 1440, height: 960 });
   const button = name => page.getByRole('button', { name, exact: true });
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await button('Rules & Permissions').click();
   const owner = page.getByLabel('Profile owner');
   const open = async bot => {
@@ -161,8 +160,7 @@ try {
   await writeFile(path.join(output, 'dom-geometry.json'), JSON.stringify(metrics, null, 2));
   await button('Reference tab in current chat').click();
   await page.waitForFunction(() => Array.from(document.querySelectorAll('textarea')).some(el => el.value.includes('Browser tab:')));
-  await page.locator('.bot-app-menu-button').click();
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await page.locator('.bot-settings-button').click();
   await button('Rules & Permissions').click();
   await owner.selectOption(bots[0].workspaceId);
   await button('Browser sessions and profiles').click();

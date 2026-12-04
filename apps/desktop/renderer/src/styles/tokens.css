@@ -188,13 +188,8 @@
   --paper-thread-glow: rgba(59, 127, 171, 0.025);
 
   /* ─── 外观缩略图与固定明暗预览标尺（恒定代表浅色/深色系统样张）─── */
-  --preview-thumb-light-top: #FAFAFB;
-  --preview-thumb-light-bot: #EFEFF2;
   --preview-thumb-dark-top: #19191C;
-  --preview-thumb-dark-bot: #131316;
-  --preview-thumb-light-ink: #1A1B1E;
   --preview-thumb-dark-ink: #F2F3F5;
-  --preview-thumb-accent: #5D9CBF;
   --preview-code-string: #7EC699;
 
   /* ─── Diff 正名语义 token ─── */

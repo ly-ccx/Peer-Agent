@@ -11,8 +11,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
   const cases = [];
   const settingsCases = [];
   const openAppearance = async () => {
-    await page.locator('.bot-app-menu-button').click();
-    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await page.locator('.bot-settings-button').click();
     await page.getByRole('button', { name: '外观', exact: true }).click();
     await page.locator('.appearance-panel').waitFor();
   };
@@ -21,6 +20,7 @@ export async function checkBotWindowMaterial({ page, until, report, captureDirec
     await page.locator('.app-settings-page').waitFor({ state: 'detached' });
   };
   const inspectSettings = async (theme, material, reduced = false) => {
+    await page.locator('.app-settings-page.is-settled').waitFor();
     const actual = await page.locator('.app-settings-page').evaluate(shell => {
       const nav = shell.querySelector('.settings-nav'), content = shell.querySelector('.settings-content');
       const n = nav.getBoundingClientRect(), c = content.getBoundingClientRect(), s = shell.getBoundingClientRect();

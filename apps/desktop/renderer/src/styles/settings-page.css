@@ -1,5 +1,26 @@
 /* ── Settings Page · 左侧分区列表 + 右侧配置内容 ── */
 
+.pa-overlay-backdrop.settings-backdrop {
+  padding: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.pa-overlay-panel.app-settings-page {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--chrome-canvas);
+  border: 0;
+  border-radius: var(--ui-radius-panel);
+  box-shadow: none;
+}
+
+.pa-overlay-panel.app-settings-page::before {
+  content: none;
+}
+
 .settings-page {
   --settings-panel-max-width: 1040px;
   display: grid;

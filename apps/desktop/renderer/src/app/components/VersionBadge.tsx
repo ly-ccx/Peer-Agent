@@ -15,8 +15,8 @@ import { PeerIcon } from '../../ui/icons';
  * VersionBadge —— 版本与更新的表达层。
  *
  * classic：经典侧边栏底部。版本号本身可点；下载中保留进度环，完成后在旁边放「安装」。
- * bot-subtitle：机器人列表里，Peer 名称下的缩小版本号。只展示，不承接更新。
- * bot-upgrade：有更新时才出现，放在「新建」左侧。
+ * bot-subtitle：机器人侧栏底部的当前版本号。
+ * bot-upgrade：机器人侧栏底部的更新、下载进度和安装入口。
  *   点击仍打开更新摘要弹窗；确认下载后按钮缩小成环形进度，数字居中。
  *   下载完成后同一位置展开成写着「安装」的按钮。
  *
@@ -27,34 +27,16 @@ export function VersionBadge({ i18n, showChannel = false, variant = 'classic' }:
   readonly showChannel?: boolean;
   readonly variant?: 'classic' | 'bot-subtitle' | 'bot-upgrade';
 }) {
-  if (variant === 'bot-subtitle') return <BotVersionSubtitle i18n={i18n} />;
+  if (variant === 'bot-subtitle') return <BotVersionSubtitle />;
   if (variant === 'bot-upgrade') return <BotUpgradeControl i18n={i18n} />;
   return <ClassicVersionBadge i18n={i18n} showChannel={showChannel} />;
 }
 
-function BotVersionSubtitle({ i18n }: { readonly i18n: I18nRuntime }) {
+function BotVersionSubtitle() {
   const { status } = useUpdater();
   if (!status) return null;
-  const label = versionBadgeLabel(status.currentVersion);
-  if (status.phase === 'downloading') {
-    const { subtitle } = describeUpdateTransfer(status, i18n);
-    return (
-      <span key="transfer" className="sidebar-version-badge bot-version-subtitle is-downloading motion-enter-fade">
-        {subtitle}
-      </span>
-    );
-  }
-  return (
-    <span key="version" className="sidebar-version-badge bot-version-subtitle motion-enter-fade" title={`v${status.currentVersion}`}>
-      <span className="sidebar-version-text">{label.version}</span>
-      {label.stage ? <span className="sidebar-version-stage">{label.stage}</span> : null}
-      {import.meta.env.DEV ? (
-        <span className="sidebar-version-dev-tag" aria-label="开发版本">
-          开发
-        </span>
-      ) : null}
-    </span>
-  );
+  const version = versionBadgeLabel(status.currentVersion);
+  return <span className="bot-version-subtitle" title={version}>{version}</span>;
 }
 
 function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
@@ -112,6 +94,7 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
           className={`bot-upgrade${showProgress ? ' is-progress' : ''}${isReady && !showProgress ? ' is-install' : ''}${isError && !showProgress ? ' is-error' : ''}`}
           title={showProgress ? undefined : title}
           aria-label={isReady ? i18n.t('updater.badge.install') : isAvailable ? i18n.t('updater.badge.ariaHasUpdate') : title}
+          aria-haspopup="dialog"
           aria-describedby={showTooltip ? tooltipId : undefined}
           onPointerEnter={() => setHovered(true)}
           onPointerLeave={() => setHovered(false)}
@@ -123,21 +106,16 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
               setFocused(false);
             }
           }}
-          onClick={() => {
-            if (isReady && !showProgress) {
-              void install();
-              return;
-            }
-            setModalOpen(true);
-            if (!showProgress && !hasUpdate && phase !== 'error') void check();
-          }}
+          onClick={() => setModalOpen(true)}
         >
           {showProgress ? (
             <UpdateProgressRing size="md" percent={hasPercent ? displayPercent : undefined} stage={stage} />
           ) : isReady ? (
             i18n.t('updater.badge.install')
+          ) : isError ? (
+            <PeerIcon name="warning" size={15} />
           ) : (
-            <PeerIcon name={isError ? 'warning' : 'arrowDown'} size={15} />
+            i18n.t('updater.modal.update')
           )}
         </button>
       ) : null}
@@ -152,6 +130,8 @@ function BotUpgradeControl({ i18n }: { readonly i18n: I18nRuntime }) {
         pendingDownload={pendingDownload}
         onClose={() => setModalOpen(false)}
         progressTarget={progressTarget}
+        restoreFocusRef={buttonRef}
+        onInstall={() => void install()}
         onUpdate={() => {
           setPendingDownload(true);
           void download().finally(() => setPendingDownload(false));
@@ -240,7 +220,7 @@ function ClassicVersionBadge({ i18n, showChannel = false }: {
           aria-label={isAvailable ? i18n.t('updater.badge.ariaHasUpdate') : title}
           onClick={handleClick}
         >
-          <span className="sidebar-version-text">v{status.currentVersion}</span>
+          <span className="sidebar-version-text">{versionBadgeLabel(status.currentVersion)}</span>
           {import.meta.env.DEV ? (
             <span className="sidebar-version-dev-tag" aria-label="开发版本">
               开发
