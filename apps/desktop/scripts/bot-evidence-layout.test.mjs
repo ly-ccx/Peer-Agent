@@ -21,7 +21,7 @@ test('evidence cards own their layout in task and reply containers', async () =>
     import { EvidenceList } from './project-agent/conversation/EvidenceList';
     export const html = renderToStaticMarkup(<EvidenceList refs={Array.from({length:20},(_,i)=>'record-'+i)} i18n={createI18n('zh-CN')} onOpen={() => {}} />);
   `, resolveDir: path.join(desktop, 'renderer/src'), loader: 'tsx' },
-    bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', loader: { '.css': 'empty' }, outfile: fixture,
+    bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', loader: { '.css': 'empty', '.png': 'dataurl', '.jpg': 'dataurl' }, outfile: fixture,
     define: { 'window.peerAgent': 'undefined' },
     plugins: [{ name: 'vite-raw', setup(builder) {
       builder.onResolve({ filter: /\?raw$/ }, args => ({ path: path.resolve(args.resolveDir, args.path.slice(0, -4)), namespace: 'raw' }));
