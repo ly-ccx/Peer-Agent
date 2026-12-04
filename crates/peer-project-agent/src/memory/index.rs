@@ -44,18 +44,6 @@ impl MemoryIndex {
         Self::initialize(conn)
     }
 
-    pub(super) fn in_memory() -> Result<Self, ProjectError> {
-        Self::initialize(
-            Connection::open_in_memory()
-                .map_err(|e| ProjectError::new("SQLITE_ERROR", e.to_string()))?,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn damage_fixture(&self) {
-        self.conn.execute_batch("DROP TABLE memory_fts").unwrap();
-    }
-
     fn initialize(conn: Connection) -> Result<Self, ProjectError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;

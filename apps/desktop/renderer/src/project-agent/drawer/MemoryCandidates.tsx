@@ -18,8 +18,8 @@ export function MemoryCandidates({ workspaceId, global, i18n, candidates, onChan
   }
   if (!candidates.length) return null;
   return <section><h3>{i18n.t('projectAgent.drawer.memory.review.pending')}</h3>
-    {candidates.map(candidate => <div key={candidate.id}><p>{candidate.text}</p>
-      {(['project','global','ignore'] as const).filter(choice => !global || choice !== 'project').map(choice =>
+    {candidates.map(candidate => <div key={candidate.id}><p>{candidate.action ? i18n.t(`projectAgent.drawer.memory.review.${candidate.action}`, { ids: candidate.text }) : candidate.text}</p>
+      {(['project','global','ignore'] as const).filter(choice => candidate.action ? choice === 'ignore' : !global || choice !== 'project').map(choice =>
         <button type="button" key={choice} disabled={actions.get(candidate.id).pending} onClick={() => void resolve(candidate, choice)}>{i18n.t(`projectAgent.drawer.memory.review.${choice}`)}</button>)}
       <ResourceFeedback i18n={i18n} action={actions.get(candidate.id)} onReload={onChanged} />
     </div>)}

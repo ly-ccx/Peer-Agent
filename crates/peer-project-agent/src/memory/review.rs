@@ -152,34 +152,21 @@ pub fn list(home: &Path, policy: &EffectiveMemoryPolicy) -> Result<Value, Projec
     let scope = bot_memory_scope(home, &policy.workspace_id)?;
     let db = open_memory_governance(home)?;
     let today = day(current_ms())?;
-    let mut rows = Vec::new();
-    for id in db
-        .candidate_ids(&scope, CandidateState::Pending, 128)
-        .map_err(err)?
-    {
-        let Some(r) = db.candidate(&scope, &id).map_err(err)? else {
-            continue;
-        };
-        let Some(key) = &r.preference_key else {
-            continue;
-        };
-        if r.state != CandidateState::Pending
-            || db
-                .preference_is_suppressed(&r.user_key, key, today)
-                .map_err(err)?
+    let (pending_count, rows) = db.pending_review_page(&scope, today, |r| {
+        let p = r.payload.as_ref()?;
+        if p["sourceKind"] == "consolidation"
+            && matches!(p["action"].as_str(), Some("stale" | "merge"))
+            && !r.refs.is_empty()
+            && r.refs.iter().all(|reference| reference.scope_key == scope)
         {
-            continue;
+            let ids = r.refs.iter().map(|reference| reference.id.as_str()).collect::<Vec<_>>();
+            return Some(json!({"id":r.id,"revision":r.revision,"action":p["action"],"text":ids.join(", ")}));
         }
-        if let Some(p) = r.payload
-            && matches!(
-                p["sourceKind"].as_str(),
-                Some("preference_observations" | "explicit_promotion")
-            )
-        {
-            rows.push(json!({"id":id,"revision":r.revision,"text":p["text"]}));
-        }
-    }
-    Ok(json!({"ok":true,"candidates":rows}))
+        r.preference_key.as_ref()?;
+        matches!(p["sourceKind"].as_str(), Some("preference_observations" | "explicit_promotion"))
+            .then(|| json!({"id":r.id,"revision":r.revision,"text":p["text"]}))
+    }).map_err(err)?;
+    Ok(json!({"ok":true,"pendingCount":pending_count,"candidates":rows}))
 }
 
 pub fn resolve(
@@ -204,6 +191,19 @@ pub fn resolve(
         .payload
         .as_ref()
         .ok_or_else(|| ProjectError::code("not_eligible"))?;
+    if payload["sourceKind"] == "consolidation" {
+        if r.state != CandidateState::Pending
+            || params["revision"].as_u64() != Some(r.revision)
+            || params["choice"] != "ignore"
+        {
+            return Err(ProjectError::code("revision_conflict"));
+        }
+        r.state = CandidateState::Rejected;
+        r.revision += 1;
+        r.updated_ms = current_ms();
+        db.save_candidate(&r, &|| false).map_err(err)?;
+        return Ok(json!({"ok":true,"revision":r.revision}));
+    }
     if r.state != CandidateState::Pending
         || params["revision"].as_u64() != Some(r.revision)
         || !matches!(

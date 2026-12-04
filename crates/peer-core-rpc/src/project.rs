@@ -66,6 +66,14 @@ pub fn handle_memory_governance_action(
     };
     let path = std::path::Path::new(&project.real_path);
     let result = match action {
+        "purge" => peer_project_agent::memory::purge::run(root, path, &policy, &params),
+        "consolidate" => peer_project_agent::memory::consolidate::run(
+            root,
+            path,
+            &policy,
+            parse_iso_ms(&now_iso()).unwrap_or_default(),
+            true,
+        ),
         "resolve" => review::resolve(root, path, &policy, &params),
         "undo" => review::undo(root, path, &policy, &params),
         "receipt" => review::learned_receipt(root, path, &policy, &params),

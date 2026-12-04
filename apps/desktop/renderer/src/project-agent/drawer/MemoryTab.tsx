@@ -1,3 +1,4 @@
+import '../styles/memory-health.css';
 import { MemoryCandidates } from './MemoryCandidates';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -82,7 +83,7 @@ function MemoryScope({
 }: MemoryTabProps) {
   const resource = useResourceRead(workspaceId, async () => {
     let result;
-    try { result = await clientApi.projectMemoryList({ workspaceId }); }
+    try { result = await clientApi.projectMemoryList({ workspaceId, includeInactive: true }); }
     catch { return null; }
     // A confirmed failure supersedes the previous list, including during retry.
     if (!result?.ok || !result.items || !result.policy) return null;
@@ -90,6 +91,7 @@ function MemoryScope({
     const candidates = result.policy.useMemory && (!result.policy.rootStatus.readOnly || managed)
       ? await clientApi.projectMemoryCandidatesList?.({ workspaceId })?.catch(() => undefined) : undefined;
     return { items: readMemoryRecords(result.items), policy: result.policy, managed,
+      pendingCount: candidates?.ok ? candidates.pendingCount ?? candidates.candidates?.length ?? 0 : 0,
       candidates: candidates?.ok ? candidates.candidates ?? [] : [] };
   });
   useEffect(() => clientApi.onProjectAgentChanged(event => {
@@ -111,6 +113,7 @@ function MemoryScope({
   const [trust, setTrust] = useState('');
   const [status, setStatus] = useState('');
   const [pageState, setPageState] = useState({ scope: '', index: 0 });
+  const [purgeTarget, setPurgeTarget] = useState<{id: string; revision: string} | null>(null);
   const [editingId, setEditingId] = useState('');
   const editingRef = useRef(editingId); editingRef.current = editingId;
   const reload = resource.reload;
@@ -150,7 +153,7 @@ function MemoryScope({
         resource.accept({
           policy: result.effective,
           managed: false,
-          candidates: [],
+          candidates: [], pendingCount: 0,
           items: result.effective.useMemory && !result.effective.rootStatus.readOnly
             ? snapshot?.items ?? [] : [],
         });
@@ -177,6 +180,18 @@ function MemoryScope({
           : policy?.projectEnabled === false ? <p role="status">{i18n.t('globalBot.memory.botDisabled')}</p> : null}
       </section> : null}
       {canUse ? <section className="bot-memory-section">
+        <div className="bot-memory-health">
+          <span>{i18n.t('projectAgent.drawer.memory.health', {
+            active: items.filter(item => item.status === 'active').length,
+            pending: resource.value?.pendingCount ?? 0,
+            conflicts: items.filter(item => item.status === 'conflicted').length,
+          })}</span>
+          <button type="button" className="ui-button" disabled={locked || !policy?.autoCurate || actions.get('consolidate').pending}
+            onClick={() => void command('consolidate', () => clientApi.projectMemoryConsolidate({ workspaceId }))}>
+            {i18n.t('projectAgent.drawer.memory.consolidate')}
+          </button>
+        </div>
+        <ResourceFeedback i18n={i18n} action={actions.get('consolidate')} />
         <MemoryCandidates candidates={resource.value?.candidates ?? []} workspaceId={workspaceId} global={global} i18n={i18n} onChanged={reload} />
         <h2>{i18n.t('projectAgent.drawer.memory.saved')}</h2>
         {!global ? <p className="bot-drawer-note">{i18n.t('resources.memoryScope')}</p> : null}
@@ -255,6 +270,19 @@ function MemoryScope({
                   </MotionDetails>
                   <ResourceFeedback i18n={i18n} action={actions.get(item.id)} onReload={reload} />
                   <div className="bot-memory-item-actions" aria-busy={actions.get(item.id).pending}>
+                    {item.revision && (global ? item.scope === 'user' : item.scope === 'project') ? (
+                      purgeTarget?.id === item.id && purgeTarget.revision === item.revision ? <div className="bot-memory-purge-confirm" role="group">
+                        <p>{i18n.t('projectAgent.drawer.memory.purgePrompt')}</p>
+                        <button type="button" onClick={() => setPurgeTarget(null)}>{i18n.t('share.cancel')}</button>
+                        <button type="button" disabled={locked || actions.get(item.id).pending} onClick={() => {
+                          const expectedRevision = purgeTarget.revision;
+                          setPurgeTarget(null);
+                          void command(item.id, () => clientApi.projectMemoryPurge({workspaceId, id: item.id, confirmed: true, expectedRevision}));
+                        }}>{i18n.t('projectAgent.drawer.memory.purgeConfirm')}</button>
+                      </div> : <button type="button" disabled={locked || actions.get(item.id).pending} onClick={() => {
+                        if (item.revision) setPurgeTarget({id: item.id, revision: item.revision});
+                      }}>{i18n.t('projectAgent.drawer.memory.purge')}</button>
+                    ) : null}
                     {item.status === 'conflicted' ? <button type="button" disabled={locked || managed || actions.get(item.id).pending || editingId === item.id} onClick={() => {
                       void command(item.id, () => clientApi.projectMemoryRestore({ workspaceId, id: item.id, resolveConflict: true }));
                     }}>{i18n.t('projectAgent.drawer.memory.keepThis')}</button> : null}

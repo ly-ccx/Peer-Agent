@@ -259,6 +259,27 @@ impl MemoryDirectory {
         Ok(modified)
     }
 
+    /// Read a bounded snapshot while enumerating a held directory. The caller
+    /// compares complete manifests and reopens every admitted hit by identity.
+    pub(crate) fn scan_bytes(
+        &self,
+        name: &str,
+        max: usize,
+    ) -> Result<Option<(Vec<u8>, crate::files::FileIdentity)>> {
+        let Some(file) = self.open_file(name)? else {
+            return Ok(None);
+        };
+        let stamp = crate::files::from_metadata(&file.metadata().map_err(safe_io)?);
+        let mut bytes = Vec::new();
+        file.take(max as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(safe_io)?;
+        if bytes.len() > max {
+            return Err(Code::ParseWarning);
+        }
+        Ok(Some((bytes, stamp)))
+    }
+
     pub(crate) fn read(&self, name: &str, max: usize) -> Result<Option<MemoryFile>> {
         self.check_current()?;
         let Some(mut file) = self.open_file(name)? else {

@@ -393,6 +393,8 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectMemoryProposeRescope: (params) => ipcRenderer.invoke('project-memory:propose-rescope', params),
   projectMemoryLearnedReceipt: (params) => ipcRenderer.invoke('project-memory:learned-receipt', params),
   projectMemoryForget: (params) => ipcRenderer.invoke('project-memory:forget', params),
+  projectMemoryPurge: (params) => ipcRenderer.invoke('project-memory:purge', params),
+  projectMemoryConsolidate: (params) => ipcRenderer.invoke('project-memory:consolidate', params),
   projectMemoryRestore: (params) => ipcRenderer.invoke('project-memory:restore', params),
   projectMemoryEdit: (params) => ipcRenderer.invoke('project-memory:edit', params),
   projectMemoryExport: (params) => ipcRenderer.invoke('project-memory:export', params),

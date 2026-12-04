@@ -1201,8 +1201,10 @@ impl ServerContext {
                 json!({"current":current})
             });
         }
-        if method == "browser.control"
-            || (method == "project.bot.submitInput" && params.get("browserSelection").is_some())
+        if matches!(
+            method,
+            "browser.control" | "project.memory.purge" | "memory.consolidate"
+        ) || (method == "project.bot.submitInput" && params.get("browserSelection").is_some())
         {
             let interactive = self
                 .engine

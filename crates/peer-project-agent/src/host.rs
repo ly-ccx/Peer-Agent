@@ -3242,12 +3242,36 @@ impl NativeProjectHost {
         // 3. Deterministic memory maintenance
         if let Ok((_gate, policy)) =
             crate::memory::policy::PolicyGate::open(&self.data_home, workspace_id)
-            && policy.allows_curation()
         {
-            let maint =
-                self.memory_maintenance
-                    .run_due(workspace_id, &ws_path, at_iso, digest_time)?;
-            report.memory_maintained_ids = maint.changed_ids;
+            crate::memory::purge::resume(&self.data_home, &ws_path, &policy)?;
+            if policy.allows_curation() {
+                if !self.workspace_busy(workspace_id)
+                    && !self.inputs.has_pending(workspace_id)
+                    && !plans.iter().any(|p| {
+                        matches!(
+                            p["delegationOrigin"]["phase"].as_str(),
+                            Some("running" | "starting" | "verifying")
+                        )
+                    })
+                {
+                    crate::memory::consolidate::run(
+                        &self.data_home,
+                        &ws_path,
+                        &policy,
+                        parse_iso_ms(at_iso).ok_or_else(|| ProjectError::code("invalid_time"))?,
+                        false,
+                    )?;
+                }
+                if policy.allows_legacy_read() {
+                    let maint = self.memory_maintenance.run_due(
+                        workspace_id,
+                        &ws_path,
+                        at_iso,
+                        digest_time,
+                    )?;
+                    report.memory_maintained_ids = maint.changed_ids;
+                }
+            }
         }
 
         // 4. Optional model-backed episodic memory curation

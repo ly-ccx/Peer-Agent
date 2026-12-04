@@ -205,6 +205,8 @@ const unavailableApi: ClientApi = {
   projectMemoryProposeRescope: unavailableMethod('projectMemoryProposeRescope'),
   projectMemoryLearnedReceipt: unavailableMethod('projectMemoryLearnedReceipt'),
   projectMemoryForget: unavailableMethod('projectMemoryForget'),
+  projectMemoryPurge: unavailableMethod('projectMemoryPurge'),
+  projectMemoryConsolidate: unavailableMethod('projectMemoryConsolidate'),
   projectMemoryRestore: unavailableMethod('projectMemoryRestore'),
   projectMemoryEdit: unavailableMethod('projectMemoryEdit'),
   projectMemoryExport: unavailableMethod('projectMemoryExport'),

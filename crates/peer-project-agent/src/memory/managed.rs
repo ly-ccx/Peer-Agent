@@ -16,7 +16,7 @@ fn error(e: MemoryErrorCode) -> ProjectError {
     ProjectError::code(e.as_str())
 }
 
-fn row(doc: &MemoryDocument, db: &MemoryGovernance) -> Result<Value, ProjectError> {
+pub(super) fn row(doc: &MemoryDocument, db: &MemoryGovernance) -> Result<Value, ProjectError> {
     let m = &doc.metadata;
     let (uses, last, corrected) = db.usage(&doc.reference).map_err(error)?;
     let last_used = last
@@ -55,14 +55,28 @@ pub fn legacy_reply_rows(
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()
         .map_err(|_| ProjectError::code("invalid_reference"))?;
-    let governance = proposal::existing_governance(home).ok();
-    let matter = crate::matter::MatterService::new(home);
     let now = parse_iso_ms(&now_iso()).unwrap_or_default();
-    let mut rows = Vec::new();
-    for item in items {
-        let Some(r) = crate::matter::memory::legacy_ref(&item) else {
-            continue;
+    let items: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| crate::matter::memory::legacy_ref(&item).map(|r| (r, item)))
+        .collect();
+    let missing = |file: &str| {
+        std::fs::symlink_metadata(home.join("project-runtime").join(file))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let usage =
+        if items.is_empty() || missing("memory-governance.sqlite") && missing("memory-purge.key") {
+            None
+        } else {
+            let refs = items.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+            Some(
+                proposal::existing_governance(home)?
+                    .legacy_page_usage(&refs)
+                    .map_err(error)?,
+            )
         };
+    let mut rows = Vec::new();
+    for (r, item) in items {
         if wanted
             .as_ref()
             .is_some_and(|refs| !refs.contains(&r) || !super::is_effective_memory(&item, now))
@@ -70,15 +84,13 @@ pub fn legacy_reply_rows(
             continue;
         }
         if (wanted.is_some() || item.status == "active")
-            && matter.admits_memory(std::slice::from_ref(&r)).is_err()
+            && usage.as_ref().is_some_and(|facts| !facts.contains_key(&r))
         {
             continue;
         }
         let mut row = json!(item);
         row["revision"] = json!(r.revision);
-        if let Some(db) = &governance
-            && let Ok((uses, last, corrections)) = db.usage(&r)
-        {
+        if let Some(&(uses, last, corrections)) = usage.as_ref().and_then(|facts| facts.get(&r)) {
             row["useCount"] = json!(uses);
             if let Some(last) = last
                 .and_then(|t| {
@@ -125,8 +137,24 @@ pub fn records(
             MemoryMarkdown::open(home, scope.clone(), scope.workspace_id().map(|_| path), &db)
                 .map_err(error)?;
         for name in store.topic_filenames().map_err(error)? {
-            let Ok(doc) = store.admit(&name, None, now) else {
-                continue;
+            let doc = match store.admit(&name, None, now) {
+                Ok(doc) => doc,
+                Err(health) => {
+                    if params["includeInactive"] == true
+                        && scope == owner
+                        && wanted.is_none()
+                        && ["ids", "kind", "trust", "status", "query"]
+                            .iter()
+                            .all(|key| params.get(key).is_none())
+                        && let Some(item) =
+                            store.inactive_locator(&name, health.code).map_err(error)?
+                    {
+                        hits.push(json!({"id":item.reference.id,"text":item.reference.id,"revision":item.reference.revision,
+                            "scope":if scope.workspace_id().is_some() {"project"} else {"user"},
+                            "status":item.status,"kind":item.kind,"trust":item.trust}));
+                    }
+                    continue;
+                }
             };
             if wanted
                 .as_ref()

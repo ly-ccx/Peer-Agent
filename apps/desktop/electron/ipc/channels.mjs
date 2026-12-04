@@ -333,6 +333,8 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-memory:propose-rescope',
   'project-memory:learned-receipt',
   'project-memory:forget',
+  'project-memory:purge',
+  'project-memory:consolidate',
   'project-memory:list',
   'project-memory:pin',
   'project-memory:policy',

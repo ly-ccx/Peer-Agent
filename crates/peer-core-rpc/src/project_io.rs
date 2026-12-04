@@ -107,6 +107,12 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             Background,
             project::handle_profile_read_unknown_outcome_policy,
         ),
+        "project.memory.purge" => (Write, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "purge")
+        }),
+        "memory.consolidate" => (Write, |ctx, params| {
+            project::handle_memory_governance_action(ctx, params, "consolidate")
+        }),
         "memory.candidates.list" => (Background, |ctx, params| {
             project::handle_memory_governance_action(ctx, params, "list")
         }),

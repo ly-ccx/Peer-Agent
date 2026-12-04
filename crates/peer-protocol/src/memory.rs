@@ -134,6 +134,18 @@ pub struct MemoryRef {
     pub revision: MemoryRevision,
 }
 
+/// Local user intent. An interrupted purge can resume without a source
+/// revision only after the permanent identity fence exists.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryPurgeCommand {
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: String,
+    pub expected_revision: Option<MemoryRevision>,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 macro_rules! memory_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

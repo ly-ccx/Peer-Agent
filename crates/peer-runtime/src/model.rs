@@ -55,6 +55,7 @@ pub struct NativeModel {
 /// An encoded request bound to the exact provider instance that built it.
 /// Preflight counting and all physical sends use its original immutable wire bytes.
 pub struct PreparedRequest<'a> {
+    pub(crate) inherited_memory: bool,
     owner: &'a NativeModel,
     browser_images: Option<browser_images::SendBinding>,
     body: Value,

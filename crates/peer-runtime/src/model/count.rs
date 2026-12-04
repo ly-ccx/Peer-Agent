@@ -190,6 +190,7 @@ mod tests {
             let request = PreparedRequest {
                 owner: &model,
                 browser_images: None,
+                inherited_memory: false,
                 body,
                 bytes: bytes.into(),
                 fingerprint,

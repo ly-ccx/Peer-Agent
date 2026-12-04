@@ -190,3 +190,55 @@ pub(super) fn next_expiry(item: &MemoryItem) -> Option<i64> {
     };
     explicit.into_iter().chain(inferred).min()
 }
+
+/// Search each admitted owner independently, then compare the fused scores.
+pub(crate) fn published(
+    home: &Path,
+    path: &Path,
+    policy: &policy::EffectiveMemoryPolicy,
+    query: &str,
+    limit: usize,
+    project_only: bool,
+) -> Result<Vec<serde_json::Value>, crate::ProjectError> {
+    use peer_store::memory_markdown::MemoryMarkdown;
+    if !policy.use_memory
+        || policy.root_status.status != migration::MemoryRootStatus::Published.code()
+    {
+        return Err(crate::ProjectError::code("memory_disabled"));
+    }
+    let db = super::proposal::existing_governance(home)?;
+    let owner = crate::bot_memory_scope(home, &policy.workspace_id)?;
+    let mut scopes = vec![owner.clone()];
+    if project_only && owner.workspace_id().is_none() {
+        return Ok(Vec::new());
+    }
+    if !project_only && owner.workspace_id().is_some() {
+        scopes.push(MemoryScopeKey::global());
+    }
+    let now = parse_iso_ms(&crate::now_iso()).unwrap_or_default();
+    let mut hits = Vec::new();
+    let mut sources = Vec::new();
+    for scope in scopes {
+        let dir = scope.workspace_id().map(|_| path);
+        let source = MemoryMarkdown::open(home, scope, dir, &db)
+            .map_err(|e| crate::ProjectError::code(e.as_str()))?;
+        for (score, doc) in source
+            .ranked_topics(query, path.to_str().unwrap_or_default(), now, limit)
+            .map_err(|e| crate::ProjectError::code(e.as_str()))?
+        {
+            hits.push((score, doc, sources.len()));
+        }
+        sources.push(source);
+    }
+    hits.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.reference.id.cmp(&b.1.reference.id))
+    });
+    let completed =
+        parse_iso_ms(&crate::now_iso()).ok_or_else(|| crate::ProjectError::code("invalid_time"))?;
+    hits.into_iter()
+        .filter_map(|(_, doc, index)| sources[index].confirm_hit(doc, completed).ok())
+        .take(limit)
+        .map(|d| super::managed::row(&d, &db))
+        .collect()
+}

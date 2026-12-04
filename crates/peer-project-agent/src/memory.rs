@@ -8,10 +8,14 @@
 pub mod admission;
 mod belief;
 pub mod conflict;
+pub mod consolidate;
 pub mod curator;
 pub mod episodes;
+#[cfg(test)]
+mod eval_harness;
 pub mod file_anchors;
 pub(crate) mod hot;
+mod hybrid;
 pub mod index;
 pub mod maintenance;
 pub mod managed;
@@ -20,9 +24,10 @@ pub mod migration;
 mod phase_one_tests;
 pub mod policy;
 pub(crate) mod proposal;
+pub mod purge;
 mod queue;
 pub mod review;
-mod search;
+pub(crate) mod search;
 pub(crate) use search::MemorySearch;
 pub mod snapshot;
 
@@ -55,7 +60,7 @@ pub use episodes::{
 pub use file_anchors::{capture_file_anchors, read_file_anchor};
 pub use index::{MemoryHit, MemoryIndex};
 pub use maintenance::{MaintenanceOutcome, MemoryMaintenance};
-pub(crate) use snapshot::create_snapshot_if_allowed;
+pub(crate) mod worker;
 pub use snapshot::{FrozenMemoryItem, MemorySnapshot, create_snapshot, read_snapshots};
 
 const TEXT_MAX: usize = 2000;
@@ -365,7 +370,7 @@ type CachedCorpus = Option<(CorpusGeneration, AdmittedIndex)>;
 static ADMITTED_FTS: OnceLock<Mutex<CachedCorpus>> = OnceLock::new();
 
 struct AdmittedIndex {
-    index: MemoryIndex,
+    index: hybrid::HybridIndex,
     rows: BTreeMap<String, MemoryItem>,
     evaluated: i64,
     expires: Option<i64>,
@@ -378,7 +383,7 @@ impl AdmittedIndex {
             .filter(|row| is_effective_memory(row, now))
             .collect();
         let expires = items.iter().filter_map(search::next_expiry).min();
-        let index = MemoryIndex::in_memory()?;
+        let index = hybrid::HybridIndex::in_memory()?;
         index.rebuild(&items)?;
         Ok(Self {
             index,
@@ -392,12 +397,12 @@ impl AdmittedIndex {
         now >= self.evaluated && self.expires.is_none_or(|at| now < at)
     }
 
-    fn query(&self, query: &str, limit: usize) -> Result<Vec<MemoryItem>, ProjectError> {
+    fn query(&self, query: &str, cwd: &str, limit: usize) -> Result<Vec<MemoryItem>, ProjectError> {
         Ok(self
             .index
-            .search(query, limit)?
+            .search(query, cwd, limit)?
             .into_iter()
-            .filter_map(|hit| self.rows.get(&hit.id).cloned())
+            .filter_map(|hit| self.rows.get(&hit).cloned())
             .collect())
     }
 }
@@ -474,6 +479,32 @@ impl MemoryStore {
                 folded.insert(norm.id.clone(), norm);
             }
         }
+        let scope = if file == self.user_file() {
+            MemoryScopeKey::global()
+        } else {
+            MemoryScopeKey::project(file.parent()?.parent()?.file_name()?.to_str()?).ok()?
+        };
+        match MemoryGovernance::existing_revocation_epoch(&self.data_home, &scope).ok()? {
+            Some(epoch) if epoch > 0 => {
+                let key = migration::read_purge_key(&self.data_home).ok()?;
+                let denied = MemoryGovernance::purged_ids(
+                    &self.data_home,
+                    &scope,
+                    &key,
+                    folded.keys().map(String::as_str),
+                )
+                .ok()?;
+                folded.retain(|id, _| !denied.contains(id));
+            }
+            None if self
+                .data_home
+                .join("project-runtime/memory-purge.key")
+                .exists() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
         Some(folded.into_values().collect())
     }
 
@@ -482,6 +513,30 @@ impl MemoryStore {
             fs::create_dir_all(dir).map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         }
         let _lock = DirectoryLock::acquire(file, LOCK_TIMEOUT, None)?;
+        let reference = crate::matter::memory::legacy_ref(item)
+            .ok_or_else(|| ProjectError::code("invalid_memory"))?;
+        if MemoryGovernance::existing_revocation_epoch(&self.data_home, &reference.scope_key)
+            .map_err(|e| ProjectError::code(e.as_str()))?
+            .unwrap_or_default()
+            > 0
+        {
+            let db = proposal::existing_governance(&self.data_home)?;
+            if db
+                .is_purged(&reference.scope_key, &item.id)
+                .map_err(|e| ProjectError::code(e.as_str()))?
+            {
+                return Err(ProjectError::code("purged"));
+            }
+            for source in &item.source_refs {
+                if !db
+                    .admits_source_event(&reference.scope_key, source)
+                    .map_err(|e| ProjectError::code(e.as_str()))?
+                {
+                    return Err(ProjectError::code("purged"));
+                }
+            }
+        }
+
         let mut line = serde_json::to_string(item)
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         line.push('\n');
@@ -884,7 +939,7 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<MemoryItem>, ProjectError> {
         let Some(workspace) = workspace_id else {
-            return self.search_items(None, query, limit, self.visible_search_items(None));
+            return self.search_items(query, limit, self.visible_search_items(None));
         };
         let Ok(admission) = policy::PolicyGate::open(&self.data_home, workspace) else {
             return Ok(Vec::new());
@@ -898,7 +953,17 @@ impl MemoryStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, ProjectError> {
-        self.search_admitted_at(admission, query, limit, || {
+        self.search_admitted_in(admission, query, "", limit)
+    }
+
+    pub(crate) fn search_admitted_in(
+        &self,
+        admission: &(policy::PolicyGate, policy::EffectiveMemoryPolicy),
+        query: &str,
+        cwd: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryItem>, ProjectError> {
+        self.search_admitted_at(admission, query, cwd, limit, || {
             parse_iso_ms(&now_iso()).unwrap_or(0)
         })
     }
@@ -907,6 +972,7 @@ impl MemoryStore {
         &self,
         admission: &(policy::PolicyGate, policy::EffectiveMemoryPolicy),
         query: &str,
+        cwd: &str,
         limit: usize,
         now: impl Fn() -> i64,
     ) -> Result<Vec<MemoryItem>, ProjectError> {
@@ -988,7 +1054,7 @@ impl MemoryStore {
         if let Some((cached, index)) = slot.as_ref()
             && cached == &generation
             && index.valid_at(now())
-            && let Ok(rows) = index.query(query, limit)
+            && let Ok(rows) = index.query(query, cwd, limit)
             && stable()
             && index.valid_at(now())
         {
@@ -1025,8 +1091,25 @@ impl MemoryStore {
             }
             items.extend(rows);
         }
-        let index = AdmittedIndex::build(items, now())?;
-        let rows = index.query(query, limit)?;
+        let mut index = AdmittedIndex::build(items, now())?;
+        if before.iter().any(Option::is_some) {
+            let mut usage = std::collections::BTreeMap::new();
+            for (_, scope) in &files {
+                let receipts = MemoryGovernance::existing_retrieval_usage(&self.data_home, scope)
+                    .map_err(|e| ProjectError::code(e.as_str()))?;
+                for ((id, revision), stats) in receipts {
+                    if let Some(row) = index.rows.get(&id)
+                        && crate::matter::memory::legacy_ref(row).is_some_and(|r| {
+                            r.scope_key == *scope && r.revision.as_str() == revision
+                        })
+                    {
+                        usage.insert(id, stats);
+                    }
+                }
+            }
+            index.index.usage = usage;
+        }
+        let rows = index.query(query, cwd, limit)?;
         if !stable() || !index.valid_at(now()) {
             return Ok(vec![]);
         }
@@ -1051,41 +1134,60 @@ impl MemoryStore {
         let Ok(gate) = policy::PolicyGate::acquire(&self.data_home) else {
             return Vec::new();
         };
-        if let Some(workspace) = workspace {
-            if !gate.permits_legacy_read(workspace) {
-                return Vec::new();
-            }
-            return self.list(&MemoryFilter {
-                scope: None,
-                workspace_id: Some(workspace),
-                kind: None,
-                status: Some("active"),
-            });
-        }
-        if !gate.permits_legacy_read("global") {
+        let owner = workspace.unwrap_or("global");
+        if !gate.permits_legacy_read(owner) {
             return Vec::new();
         }
-        let mut items = self.list(&MemoryFilter {
-            scope: Some("user"),
-            workspace_id: None,
-            kind: None,
-            status: Some("active"),
-        });
-        if let Ok(entries) = fs::read_dir(self.data_home.join("projects")) {
+        let now = parse_iso_ms(&now_iso()).unwrap_or_default();
+        let admitted = |file: &Path, scope: &MemoryScopeKey| -> Option<Vec<MemoryItem>> {
+            let epoch = MemoryGovernance::existing_revocation_epoch(&self.data_home, scope).ok()?;
+            if epoch.is_none()
+                && !fs::symlink_metadata(self.data_home.join("project-runtime/memory-purge.key"))
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return None;
+            }
+            let rows = self
+                .read_folded(file, true)?
+                .into_iter()
+                .filter(|row| {
+                    scope.workspace_id() == row.workspace_id.as_deref()
+                        && is_effective_memory(row, now)
+                })
+                .collect();
+            if let Some(epoch) = epoch.filter(|epoch| *epoch != 0) {
+                let key = migration::read_purge_key(&self.data_home).ok()?;
+                return MemoryGovernance::filter_legacy_search(
+                    &self.data_home,
+                    scope,
+                    epoch,
+                    &key,
+                    rows,
+                    crate::matter::memory::legacy_ref,
+                )
+                .ok();
+            }
+            Some(rows)
+        };
+        let mut items = admitted(&self.user_file(), &MemoryScopeKey::global()).unwrap_or_default();
+        let mut project = |ws: &str| {
+            if let Ok(file) = self.project_file(ws)
+                && file.is_file()
+                && gate.permits_legacy_read(ws)
+                && let Ok(scope) = MemoryScopeKey::project(ws)
+                && let Some(rows) = admitted(&file, &scope)
+            {
+                items.extend(rows);
+            }
+        };
+        if let Some(ws) = workspace {
+            project(ws);
+        } else if let Ok(entries) = fs::read_dir(self.data_home.join("projects")) {
             for entry in entries.flatten() {
-                if let Some(ws) = entry.file_name().to_str()
-                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
-                    && let Ok(file) = self.project_file(ws)
-                    // An empty project contributes no corpus. Resolve its policy
-                    // only when there is a source that could be exposed.
-                    && file.is_file()
-                    && gate.permits_legacy_read(ws)
+                if entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && let Some(ws) = entry.file_name().to_str()
                 {
-                    items.extend(
-                        self.fold_file(&file)
-                            .into_iter()
-                            .filter(|item| item.status == "active"),
-                    );
+                    project(ws);
                 }
             }
         }
@@ -1094,7 +1196,6 @@ impl MemoryStore {
 
     fn search_items(
         &self,
-        workspace_id: Option<&str>,
         query: &str,
         limit: usize,
         items: Vec<MemoryItem>,
@@ -1103,22 +1204,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let effective: Vec<MemoryItem> = items
-            .into_iter()
-            .filter(|item| is_effective_memory(item, now_ms))
-            .collect();
-        let idx_path = self.index_file(workspace_id)?;
-        let idx = MemoryIndex::open(&idx_path)?;
-        idx.rebuild(&effective)?;
-        let hits = idx.search(query, limit)?;
-        let by_id: BTreeMap<String, MemoryItem> = effective
-            .into_iter()
-            .map(|item| (item.id.clone(), item))
-            .collect();
-        Ok(hits
-            .into_iter()
-            .filter_map(|hit| by_id.get(&hit.id).cloned())
-            .collect())
+        AdmittedIndex::build(items, now_ms)?.query(query, "", limit)
     }
 
     fn find_visible(
@@ -1388,7 +1474,7 @@ mod tests {
                 .unwrap();
             }
             corpus.extend(project);
-            store.search_items(Some(ws), q, 5, corpus).unwrap()
+            store.search_items(q, 5, corpus).unwrap()
         };
         let fast = |q: &str| store.search_admitted(&admission, q, 5).unwrap();
         let query = "1999";
@@ -1413,12 +1499,12 @@ mod tests {
         let t = Instant::now();
         for _ in 0..5 {
             built.index.rebuild(&corpus).unwrap();
-            assert_eq!(built.query(query, 5).unwrap(), expected);
+            assert_eq!(built.query(query, "", 5).unwrap(), expected);
         }
         let sql_full = t.elapsed() / 5;
         let t = Instant::now();
         for _ in 0..100 {
-            assert_eq!(built.query(query, 5).unwrap(), expected);
+            assert_eq!(built.query(query, "", 5).unwrap(), expected);
         }
         let sql_warm = t.elapsed() / 100;
         eprintln!(
@@ -1506,7 +1592,7 @@ mod tests {
         let t = parse_iso_ms(at).unwrap();
         for time in [t - 1, t - 1, t, t + 1, t - 1] {
             let actual = store
-                .search_admitted_at(&admission, "boundary", 1, || time)
+                .search_admitted_at(&admission, "boundary", "", 1, || time)
                 .unwrap();
             let expected: Vec<_> = store
                 .fold_file(&file)

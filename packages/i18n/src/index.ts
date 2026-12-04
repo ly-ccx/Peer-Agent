@@ -896,6 +896,13 @@ export type TranslationKey =
   | 'projectAgent.drawer.memory.emptyHint'
   | 'projectAgent.drawer.memory.filterEmpty'
   | 'projectAgent.drawer.memory.controls'
+  | 'projectAgent.drawer.memory.review.stale'
+  | 'projectAgent.drawer.memory.review.merge'
+  | 'projectAgent.drawer.memory.health'
+  | 'projectAgent.drawer.memory.consolidate'
+  | 'projectAgent.drawer.memory.purge'
+  | 'projectAgent.drawer.memory.purgePrompt'
+  | 'projectAgent.drawer.memory.purgeConfirm'
   | 'projectAgent.drawer.memory.saved'
   | 'projectAgent.drawer.memory.page'
   | 'projectAgent.drawer.memory.previous'
@@ -2923,6 +2930,13 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.memory.emptyHint': '机器人记下的项目事实、偏好和决定会显示在这里。',
     'projectAgent.drawer.memory.filterEmpty': '没有符合筛选条件的记忆',
     'projectAgent.drawer.memory.controls': '记忆设置',
+    'projectAgent.drawer.memory.review.stale': '长期未使用，建议复核：{ids}',
+    'projectAgent.drawer.memory.review.merge': '内容相近，建议合并：{ids}',
+    'projectAgent.drawer.memory.health': '活跃 {active} · 待确认 {pending} · 冲突 {conflicts}',
+    'projectAgent.drawer.memory.consolidate': '一键整理',
+    'projectAgent.drawer.memory.purge': '彻底删除',
+    'projectAgent.drawer.memory.purgePrompt': '彻底删除这条记忆和受管副本？此操作无法撤销。',
+    'projectAgent.drawer.memory.purgeConfirm': '确认彻底删除',
     'projectAgent.drawer.memory.saved': '已保存的记忆',
     'projectAgent.drawer.memory.page': '{start}–{end} / {total}',
     'projectAgent.drawer.memory.previous': '上一页',
@@ -4688,6 +4702,13 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.memory.emptyHint': 'Project facts, preferences, and decisions remembered by the bot will appear here.',
     'projectAgent.drawer.memory.filterEmpty': 'No memories match these filters',
     'projectAgent.drawer.memory.controls': 'Memory settings',
+    'projectAgent.drawer.memory.review.stale': 'Review unused memory {ids}',
+    'projectAgent.drawer.memory.review.merge': 'Review similar memories for merging: {ids}',
+    'projectAgent.drawer.memory.health': '{active} active · {pending} pending · {conflicts} conflicts',
+    'projectAgent.drawer.memory.consolidate': 'Tidy memories',
+    'projectAgent.drawer.memory.purge': 'Delete permanently',
+    'projectAgent.drawer.memory.purgePrompt': 'Permanently delete this memory and its managed copies? This cannot be undone.',
+    'projectAgent.drawer.memory.purgeConfirm': 'Confirm permanent deletion',
     'projectAgent.drawer.memory.saved': 'Saved memories',
     'projectAgent.drawer.memory.page': '{start}–{end} / {total}',
     'projectAgent.drawer.memory.previous': 'Previous page',

@@ -1,6 +1,8 @@
 //! ADR 140 file transactions. Callers resolve the scope, authorize mutations and
 //! verify evidence before invoking this store. No production writer uses it yet.
+mod erase;
 mod format;
+mod search;
 mod secrets;
 
 pub use format::{
@@ -36,6 +38,7 @@ pub enum EditOrigin {
 }
 
 pub struct MemoryDocument {
+    filename: String,
     pub reference: MemoryRef,
     pub metadata: MemoryFrontmatter,
     pub modified: Option<SystemTime>,
@@ -137,6 +140,17 @@ impl<'a> MemoryMarkdown<'a> {
         known_id: Option<&str>,
         occurred_ms: i64,
     ) -> ReadResult<MemoryDocument> {
+        self.inspect_unique(filename, known_id, occurred_ms, |id, _| {
+            self.check_unique(filename, id)
+        })
+    }
+    fn inspect_unique(
+        &self,
+        filename: &str,
+        known_id: Option<&str>,
+        occurred_ms: i64,
+        unique: impl Fn(&str, &MemoryRevision) -> WriteResult<()>,
+    ) -> ReadResult<MemoryDocument> {
         let run = || -> ReadResult<MemoryDocument> {
             let dir = self.locate(filename).map_err(|code| self.health(code))?;
             self.governance
@@ -162,9 +176,8 @@ impl<'a> MemoryMarkdown<'a> {
             }
             self.check_anchors(&parsed.metadata)
                 .map_err(|code| self.health(code))?;
-            self.check_unique(filename, &parsed.metadata.id)
-                .map_err(|code| self.health(code))?;
             let reference = self.reference(&parsed.metadata.id, &file.bytes);
+            unique(&parsed.metadata.id, &reference.revision).map_err(|code| self.health(code))?;
             self.governance
                 .check_admission(&reference)
                 .map_err(|code| self.health(code))?;
@@ -208,6 +221,7 @@ impl<'a> MemoryMarkdown<'a> {
                 .check_admission(&reference)
                 .map_err(|code| self.health(code))?;
             Ok(MemoryDocument {
+                filename: filename.to_owned(),
                 reference,
                 metadata,
                 modified: file.modified,
@@ -293,6 +307,9 @@ impl<'a> MemoryMarkdown<'a> {
         occurred_ms: i64,
     ) -> ReadResult<MemoryDocument> {
         let document = self.inspect(filename, known_id, occurred_ms)?;
+        self.eligible(document, occurred_ms)
+    }
+    fn eligible(&self, document: MemoryDocument, occurred_ms: i64) -> ReadResult<MemoryDocument> {
         if let Some(expiry) = &document.metadata.expires_at {
             use time::{
                 Date, OffsetDateTime,

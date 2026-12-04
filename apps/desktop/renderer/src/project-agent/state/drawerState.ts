@@ -101,6 +101,7 @@ export interface DrawerMemoryItem {
 }
 
 export interface MemoryRecord {
+  readonly scope?: string;
   readonly revision?: string;
   readonly id: string;
   readonly kind: string;
@@ -444,6 +445,7 @@ export function readMemoryRecords(raw: unknown): MemoryRecord[] {
     if (!id || !text) continue;
     items.push({
       id,
+      ...(readString(record.scope) ? {scope: readString(record.scope)} : {}),
       ...(readString(record.revision) ? {revision: readString(record.revision)} : {}),
       kind: readString(record.kind) || 'fact',
       text,

@@ -442,6 +442,15 @@ struct DelegatedMaterials {
     resolve_image: crate::canonical_history::WorkspaceImageResolver,
 }
 
+type MemorySendGuard = Arc<dyn Fn() -> Result<Box<dyn Send>, ModelError> + Send + Sync>;
+
+#[derive(Clone)]
+struct DelegatedMemory {
+    content: String,
+    guard: MemorySendGuard,
+    delivered: Arc<dyn Fn() -> Result<(), ModelError> + Send + Sync>,
+}
+
 type DelegatedActionGate = Arc<dyn Fn() -> Result<(), HostError> + Send + Sync>;
 
 type DelegatedInputReader =
@@ -479,6 +488,7 @@ pub struct NativeConversationRuntime {
     access: ConversationAccess,
     capability_overrides: CapabilityOverrides,
     delegated_inputs: Option<DelegatedInputReader>,
+    delegated_memory: Option<DelegatedMemory>,
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
@@ -525,6 +535,7 @@ impl NativeConversationRuntime {
             access,
             capability_overrides: CapabilityOverrides::default(),
             delegated_inputs: None,
+            delegated_memory: None,
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
@@ -566,6 +577,20 @@ impl NativeConversationRuntime {
         + 'static,
     ) -> Self {
         self.parent_notice = Some(Arc::new(notify));
+        self
+    }
+
+    pub fn with_delegated_memory(
+        mut self,
+        content: String,
+        guard: impl Fn() -> Result<Box<dyn Send>, ModelError> + Send + Sync + 'static,
+        delivered: impl Fn() -> Result<(), ModelError> + Send + Sync + 'static,
+    ) -> Self {
+        self.delegated_memory = Some(DelegatedMemory {
+            content,
+            guard: Arc::new(guard),
+            delivered: Arc::new(delivered),
+        });
         self
     }
 
@@ -871,6 +896,7 @@ impl NativeConversationRuntime {
             completion_guard_used: false,
             pending_guard_input: None,
             delegated_inputs: None,
+            delegated_memory: None,
             delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
@@ -1493,6 +1519,7 @@ impl NativeConversationRuntime {
             working_plan_prefix: read_working_plan_prefix(&self.home, &conversation, surface),
             completion_guard_used: false,
             pending_guard_input: None,
+            delegated_memory: self.delegated_memory.clone().filter(|_| delegated),
             delegated_action_gate: self.delegated_action_gate.clone().filter(|_| delegated),
             delegated_inputs: if delegated {
                 self.delegated_inputs.clone()
@@ -1981,6 +2008,7 @@ impl NativeConversationRuntime {
             completion_guard_used: false,
             pending_guard_input: None,
             delegated_inputs: None,
+            delegated_memory: None,
             delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
@@ -2306,6 +2334,7 @@ impl NativeConversationRuntime {
             completion_guard_used: false,
             pending_guard_input: None,
             delegated_inputs: None,
+            delegated_memory: None,
             delegated_action_gate: None,
             delegated_input_seq: 0,
             workspace_image_resolver: None,
@@ -2559,6 +2588,7 @@ struct Host<'a> {
     completion_guard_used: bool,
     pending_guard_input: Option<String>,
     delegated_inputs: Option<DelegatedInputReader>,
+    delegated_memory: Option<DelegatedMemory>,
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_input_seq: u64,
     workspace_image_resolver: Option<crate::canonical_history::WorkspaceImageResolver>,
@@ -3042,11 +3072,22 @@ impl CognitionHost for Host<'_> {
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         self.workspace_image_resolver.clone()
     }
+    fn allow_remote_input_count(&self) -> bool {
+        self.delegated_memory.is_none()
+    }
+    fn is_inherited_input(&self, content: &str) -> bool {
+        self.delegated_memory
+            .as_ref()
+            .is_some_and(|m| m.content == content)
+    }
     fn request_input(&self, projected: &Value) -> Option<(usize, &str)> {
         if let Some(input) = self.runner_request_input(projected) {
             return Some(input);
         }
-        let reminder = self.pending_guard_input.as_deref()?;
+        let reminder = self
+            .pending_guard_input
+            .as_deref()
+            .or_else(|| self.delegated_memory.as_ref().map(|m| m.content.as_str()))?;
         let index = projected["messages"].as_array().map_or(0, Vec::len);
         Some((index, reminder))
     }
@@ -3170,13 +3211,15 @@ impl CognitionHost for Host<'_> {
     ) -> Result<Result<ModelTurn, ModelError>, HostError> {
         let mut output = self.output.take();
         let mut preview_dirty = false;
+        let memory = self.delegated_memory.clone();
         let show_delta = primary && self.worker.is_none() && !self.retry_preview_blocked;
         let result = self
             .wait_owned(async {
                 let result = prepared
-                    .send_with_deltas(
+                    .send_with_admission(
                         request.owned,
                         retry_deadline,
+                        || memory.as_ref().map(|m| (m.guard)()).transpose(),
                         async |delta: crate::model::ModelDelta<'_>| {
                             if show_delta && let Some(output) = output.as_mut() {
                                 let event = match delta {
@@ -3200,6 +3243,12 @@ impl CognitionHost for Host<'_> {
                     )
                     .await;
                 *observed = Some(ModelObservation::capture(&result));
+                if result.is_ok()
+                    && prepared.inherited_memory
+                    && let Some(memory) = &memory
+                {
+                    (memory.delivered)()?;
+                }
                 result
             })
             .await;

@@ -259,6 +259,7 @@ fn valid_id(id: &str, workspace: bool) -> bool {
 pub mod memory_governance;
 pub mod memory_markdown;
 pub mod memory_migration_io;
+pub mod memory_retrieval;
 pub mod pages;
 pub mod presence;
 pub mod vault;

@@ -938,6 +938,19 @@ fn topic(item: &MemoryItem, status: SafeStatus) -> Option<(String, MemoryFrontma
     anchors.dedup();
     let metadata = MemoryFrontmatter {
         details: peer_store::memory_markdown::MemoryDetails {
+            tags: item
+                .extra
+                .get("tags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| {
+                    !s.is_empty() && s.chars().count() <= 64 && !s.chars().any(char::is_whitespace)
+                })
+                .take(16)
+                .map(str::to_owned)
+                .collect(),
             importance: item
                 .extra
                 .get("importance")

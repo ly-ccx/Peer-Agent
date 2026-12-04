@@ -8,6 +8,7 @@ impl NativeModel {
         Ok(PreparedRequest {
             owner: self,
             browser_images: None,
+            inherited_memory: false,
             body,
             bytes: bytes.into(),
             fingerprint,

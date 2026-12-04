@@ -17,6 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
+mod erasure;
 mod records;
 pub use records::{
     CandidateChannel, CandidateRecord, CandidateState, MigrationProgress, PreferenceSuppression,
@@ -291,10 +292,12 @@ impl MemoryGovernance {
             tx.commit()?;
             Ok(())
         })?;
-        store
-            .directory
-            .sync()
-            .map_err(|_| Code::MemoryGovernanceUnavailable)?;
+        if initialized {
+            store
+                .directory
+                .sync()
+                .map_err(|_| Code::MemoryGovernanceUnavailable)?;
+        }
         Ok(store)
     }
 
@@ -514,6 +517,27 @@ impl MemoryGovernance {
     pub(crate) fn check_admission(&self, reference: &MemoryRef) -> Result<()> {
         let token = self.purge_token(&reference.scope_key, &reference.id);
         self.read(|conn| admit_ref(conn, reference, &token))
+    }
+
+    // Hold the WAL open across independent admission transactions within one
+    // lookup. Each check still opens and validates its own current connection.
+    pub(crate) fn hold_retrieval_connection(&self) -> Result<impl Drop> {
+        self.retry(&|| false, || self.connect())
+    }
+
+    /// IDs whose trust depends on historical evidence must run full inspection
+    /// even when preparing disposable index entries. A scope with revocations
+    /// always uses full admission for changed files.
+    pub(crate) fn index_review_ids(
+        &self,
+        scope: &MemoryScopeKey,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        self.check_recovered(scope)?;
+        self.read(|conn| {
+            let mut q = conn.prepare("SELECT DISTINCT target_id FROM audit_log WHERE scope_key=?1
+                AND target_id IS NOT NULL AND (kind='verification' OR reason_code='external_markdown_needs_reverify')")?;
+            Ok(q.query_map([scope.as_str()], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub fn check_recovered(&self, scope: &MemoryScopeKey) -> Result<()> {

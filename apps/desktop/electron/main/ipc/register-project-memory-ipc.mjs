@@ -18,6 +18,8 @@ export function createProjectMemoryIpcRegistrations({ memory } = {}) {
     learnedReceipt: assertFunction(memory?.learnedReceipt, 'memory.learnedReceipt'),
     pin: assertFunction(memory?.pin, 'memory.pin'),
     forget: assertFunction(memory?.forget, 'memory.forget'),
+    purge: assertFunction(memory?.purge, 'memory.purge'),
+    consolidate: assertFunction(memory?.consolidate, 'memory.consolidate'),
     restore: assertFunction(memory?.restore, 'memory.restore'),
     edit: assertFunction(memory?.edit, 'memory.edit'),
     exportMemory: assertFunction(memory?.exportMemory, 'memory.exportMemory'),
@@ -30,6 +32,8 @@ export function createProjectMemoryIpcRegistrations({ memory } = {}) {
       ipc.handle('project-memory:policy', (_event, payload) => ports.policy(payload));
       ipc.handle('project-memory:pin', (_event, payload) => ports.pin(payload));
       ipc.handle('project-memory:forget', (_event, payload) => ports.forget(payload));
+      ipc.handle('project-memory:purge', (_event, payload) => ports.purge(payload));
+      ipc.handle('project-memory:consolidate', (_event, payload) => ports.consolidate(payload));
       ipc.handle('project-memory:restore', (_event, payload) => ports.restore(payload));
       ipc.handle('project-memory:edit', (_event, payload) => ports.edit(payload));
       ipc.handle('project-memory:export', (_event, payload) => ports.exportMemory(payload));
