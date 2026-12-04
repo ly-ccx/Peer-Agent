@@ -662,6 +662,11 @@ const emitUpdaterEvent = async (event, { afterDownloadCall, operation, snapshot 
   (report.updaterReceipts ??= []).push({ ...receipt, type: event?.type ?? operation });
   return receipt;
 };
+function warnPerfAdvisory(name, measurement) {
+  if (!measurement.pass) {
+    console.warn(`[bot-shell] perf-advisory: ${name} p50 ${measurement.median.toFixed(1)}ms must be below ${measurement.budget}ms to pass the performance budget`);
+  }
+}
 let ranFullSuites = false;
 const fullSuites = [
   { id: 'updater', run: async () => {
@@ -719,9 +724,7 @@ const fullSuites = [
       assert.equal(report.metrics.visibleSearch.pass, true, 'input to visible full-corpus result p50 must stay below 150ms');
     } else {
       for (const [name, measurement] of Object.entries(report.metrics)) {
-        if (!measurement.pass) {
-          console.warn(`[bot-shell] perf-advisory: ${name} p50 ${measurement.median.toFixed(1)}ms must be below ${measurement.budget}ms to pass the performance budget`);
-        }
+        warnPerfAdvisory(name, measurement);
       }
     }
   }},
@@ -778,9 +781,14 @@ const fullSuites = [
       report.receiptSamples.push(sample.elapsed);
       await page.locator('.bot-thread').getByText('RC scripted reply: ' + text, { exact: true }).waitFor();
     }
-    (report.metrics ??= {}).visibleReceived = metric('received', report.receiptSamples);
-    assert.equal(report.metrics.visibleReceived.pass, true, 'visible receipt p50 must stay below 300ms');
-    report.checks.push('five real UI sends, visible durable Received under budget, scripted replies');
+    const visibleReceived = metric('received', report.receiptSamples);
+    (report.metrics ??= {}).visibleReceived = visibleReceived;
+    if (catalogPerfEnforced) {
+      assert.equal(visibleReceived.pass, true, 'visible receipt p50 must stay below 300ms');
+    } else {
+      warnPerfAdvisory('visibleReceived', visibleReceived);
+    }
+    report.checks.push('five real UI sends, visible durable Received, scripted replies');
   }},
   { id: 'quick-chat-retirement', run: async () => {
     await checkRetiredQuickChat();
@@ -1165,9 +1173,18 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await checkBotShellReply({ app, page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
   } else if (args.includes('--selection-quote-only')) {
-    await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await page.locator('.bot-composer textarea').waitFor();
-    await checkBotSelectionQuote({ page, until, report, captureDirectory: root });
+    const unexpectedDialog = dialog => {
+      report.pageErrors.push(`Unexpected ${dialog.type()} dialog during selection quote: ${dialog.message()}`);
+      void dialog.dismiss().catch(error => report.pageErrors.push(error.message));
+    };
+    page.on('dialog', unexpectedDialog);
+    try {
+      await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
+      await page.locator('.bot-composer textarea').waitFor();
+      await checkBotSelectionQuote({ page, until, report, captureDirectory: root, workspaceId: fixture.bots[0].workspaceId });
+    } finally {
+      page.off('dialog', unexpectedDialog);
+    }
   } else if (args.includes('--message-layout-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();

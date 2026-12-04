@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 
 /** A long historical reply remains quotable after its old question controls retire. */
-export async function checkBotSelectionQuote({ page, until, report, captureDirectory }) {
+export async function checkBotSelectionQuote({ page, until, report, captureDirectory, workspaceId }) {
   const viewport = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   const theme = await page.evaluate(() => document.documentElement.dataset.theme);
   const reply = page.locator('#bot-msg-rc-message-9996');
@@ -117,6 +117,11 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
   await page.locator(BOT_DETAIL_CLOSE).click();
   await action.waitFor({ state: 'detached' });
   await until(() => page.locator(BOT_DETAIL_SURFACE).count(), count => count === 0);
+  const readDraft = () => page.evaluate(workspaceId => window.peerAgent.projectAgentReadInputDraft({
+    workspaceId, surface: 'desktop',
+  }), workspaceId);
+  const beforeRestore = await readDraft();
+  assert.equal(beforeRestore.ok, true, 'read the persisted draft revision before restoring the fixture');
   await input.fill(draft);
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; window.getSelection()?.removeAllRanges(); }, theme);
@@ -125,7 +130,12 @@ export async function checkBotSelectionQuote({ page, until, report, captureDirec
   const latest = page.getByRole('button', { name: '回到最新消息', exact: true });
   if (await latest.count()) await latest.click();
   await until(() => page.locator('.bot-thread').evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop), gap => gap < 2);
+  // A fill changes the composer immediately, but its autosave is debounced.
+  // Close only after Core persisted this edit so the dirty-draft beforeunload guard stays idle.
+  const restored = await until(readDraft, result => result.ok && result.snapshot.revision > beforeRestore.snapshot.revision
+    && result.snapshot.draft.text === draft && !result.snapshot.draft.quote);
   report.selectionQuote = { anchored: true, scrollTracking: true, offscreenDismissed: true,
     keyboard: true, mouseClick: true, draftPreserved: true, bodyBoundary: true, widthReflow: true, dockedFits: true, cases, workPanelReflow,
+    restoredDraftRevision: restored.snapshot.revision,
     scope: 'Production long Markdown reply, retired question and adjacent reply controls; real browser Range and selectionchange; no model call or user acceptance' };
 }
