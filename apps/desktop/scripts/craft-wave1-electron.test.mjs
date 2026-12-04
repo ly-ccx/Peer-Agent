@@ -95,8 +95,8 @@ test('Wave 1 matter, pinned navigation and task decisions in Electron', { timeou
   }
   await open('matter', 'light');
   const pin = page.locator('.ws-pin');
-  await pin.getByRole('button', { name: '展开任务' }).click();
-  await pin.locator('.bot-sidebar-tasks').waitFor();
+  await pin.getByRole('button', { name: /展开子任务/ }).click();
+  await page.locator('.ws-pins + .pin-tray .bot-sidebar-tasks').waitFor();
   await pin.click({ button: 'right' });
   const menu = page.getByRole('menu');
   await menu.waitFor();

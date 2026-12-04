@@ -157,8 +157,8 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   const peer = (await pins())[0];
   await entryRow(peer).click();
   const idle = await shot('01-idle-disappearing-paper', ['.ws-pin-portrait']);
-  assert.equal(idle.tiles[0].height, 72);
-  assert.equal(idle.tiles[0].width, 72);
+  assert.equal(idle.tiles[0].height, 68);
+  assert.equal(idle.tiles[0].width, 68);
   assert.equal(idle.idleRight, 0);
   assert.equal(idle.idleBar, false);
   await theme('dark');
@@ -264,7 +264,7 @@ test('compiled desktop projects the persistent workspace end to end', { timeout:
   assert.ok(Number(await hoverRow.getAttribute('data-hover-time')) >= 195, 'hover waits for the 200 ms dwell');
   assert.ok(
     (await shot('03-multipin-3col-teams-obsidian', ['.ws-pop', '.ws-pins .ws-collage'], hoverRow)).tiles.every(
-      (r) => r.width === 56,
+      (r) => r.width === 50,
     ),
   );
   await theme('light');

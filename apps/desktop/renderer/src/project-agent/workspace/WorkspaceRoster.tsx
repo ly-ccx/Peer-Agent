@@ -8,6 +8,9 @@ import { updateGlobalBotPreference } from '../state/globalBotPreferences';
 import { GroupRowSummary, RosterActivity } from './RosterActivity';
 import { movePin, parsePins, PIN_ORDER_KEY, visiblePins } from './pinOrder';
 import { WorkspaceAvatar } from './WorkspaceAvatar';
+import { BotSidebarTasks } from '../BotSidebarTasks';
+import { SidebarSubtaskDisclosure } from '../SidebarSubtaskDisclosure';
+import { PinnedSubtaskSummary, PinnedSubtaskTray, type SidebarSubtaskGroup } from './PinnedSidebarSubtasks';
 
 export interface WorkspaceRosterProps {
   directory: Directory;
@@ -36,6 +39,7 @@ export function WorkspaceRoster({
   catalog,
   bots,
   renderBot,
+  taskGroups,
   groupId,
   onGroup,
   onCreateGroup,
@@ -46,7 +50,8 @@ export function WorkspaceRoster({
   children,
 }: WorkspaceRosterProps & {
   bots: readonly BotListItem[];
-  renderBot: (bot: BotListItem, tile?: boolean) => ReactNode;
+  renderBot: (bot: BotListItem, presence: ReactNode) => ReactNode;
+  taskGroups: ReadonlyMap<string, SidebarSubtaskGroup>;
   onBot: (id: string) => void;
   openedId: string | null;
   pinnedId?: string;
@@ -74,9 +79,14 @@ export function WorkspaceRoster({
   const globalId = global && 'bot:' + global.workspaceId;
   const available = new Set(entries.map((row) => row.key));
   const pins = visiblePins(order, available, globalId, !!pinnedId);
+  const [trayKey, setTrayKey] = useState<string | null>(null);
+  const trayEntry = entries.find(entry => entry.key === trayKey && pins.includes(entry.key));
+  const trayTasks = trayEntry?.bot && taskGroups.get(trayEntry.bot.workspaceId);
   const [drag, setDrag] = useState<string>();
   const [over, setOver] = useState(false);
   const [previewPins, setPreviewPins] = useState<string[]>();
+  const dock = over && previewPins ? previewPins : pins;
+  const single = dock.length === 1;
   const [collapsed, setCollapsed] = useState(false);
   const [error, setError] = useState('');
   const [popup, setPopup] = useState<{ key: string; menu: boolean; x: number; y: number }>();
@@ -86,6 +96,14 @@ export function WorkspaceRoster({
   const clear = () => {
     clearTimeout(delay.current);
     setPopup(undefined);
+  };
+  useEffect(() => {
+    // A closed or removed task source should require a fresh disclosure.
+    if (trayKey && !trayTasks) setTrayKey(null);
+  }, [trayKey, trayTasks]);
+  const toggleTray = (key: string) => {
+    clear();
+    setTrayKey(current => current === key ? null : key);
   };
   useLayoutEffect(() => {
     const node = panel.current;
@@ -117,14 +135,15 @@ export function WorkspaceRoster({
     };
   }, [popup]);
   useEffect(() => () => clearTimeout(delay.current), []);
-  const pop = (element: HTMLElement, key: string, menu: boolean) => {
+  const pop = (element: HTMLElement, key: string, menu: boolean, subtaskPeek = false) => {
     clearTimeout(delay.current);
     const rect = element.getBoundingClientRect();
+    const side = subtaskPeek ? element.closest('.ws-roster')?.getBoundingClientRect().right : undefined;
     const show = () =>
       setPopup({
         key,
         menu,
-        x: rect.right + 6,
+        x: (side ?? rect.right) + 6,
         y: rect.top,
       });
     if (menu) { opener.current = element; show(); }
@@ -174,6 +193,15 @@ export function WorkspaceRoster({
     const selected = entry.group
       ? groupId === entry.group.meta.id
       : !groupId && entry.bot?.workspaceId === openedId;
+    const tasks = tile && entry.bot && pins.includes(entry.key) ? taskGroups.get(entry.bot.workspaceId) : undefined;
+    const peek = (element: HTMLElement) => {
+      if (!drag && !popup?.menu && !(tasks && trayKey === entry.key)) pop(element, entry.key, false, Boolean(tasks));
+    };
+    const disclosure = entry.bot && tasks && (
+      <SidebarSubtaskDisclosure workspaceId={entry.bot.workspaceId} name={entry.name} activity={tasks}
+        kind={single ? 'hero' : 'corner'} expanded={trayKey === entry.key} i18n={tasks.i18n}
+        onToggle={() => toggleTray(entry.key)} />
+    );
     return (
       <div
         key={entry.key}
@@ -203,14 +231,12 @@ export function WorkspaceRoster({
           event.preventDefault();
           pop(event.currentTarget, entry.key, true);
         }}
-        onPointerEnter={(event) => {
-          if (!drag && !popup?.menu) pop(event.currentTarget, entry.key, false);
-        }}
+        onPointerEnter={event => peek(event.currentTarget)}
         onPointerLeave={() => {
           if (!popup?.menu) laterClose();
         }}
-        onFocus={(event) => {
-          if (!popup?.menu) pop(event.currentTarget, entry.key, false);
+        onFocus={event => {
+          if (event.currentTarget === event.target) peek(event.currentTarget);
         }}
         onBlur={() => {
           if (!popup?.menu) clear();
@@ -229,18 +255,16 @@ export function WorkspaceRoster({
       >
         {tile ? (
           <>
-            <span className="ws-pin-portrait">
+            <span className="ws-pin-portrait" data-working={Boolean(tasks?.running)}>
               {avatar(entry, true)}
               {entry.key === globalId ? <span className="ws-star"><PeerIcon name="star" size={11} /></span> : point(entry)}
+              {!single && disclosure}
             </span>
             <span className="ws-pin-name">{entry.name}</span>
-            {entry.bot && !isGlobalBotProfile(entry.bot.profile) && renderBot(entry.bot, true)}
+            {single && disclosure}
           </>
         ) : entry.bot ? (
-          <>
-            {renderBot(entry.bot)}
-            {point(entry)}
-          </>
+          renderBot(entry.bot, point(entry))
         ) : (
           <div className="ws-group-row">
             <span className="ws-pin-portrait">
@@ -257,11 +281,12 @@ export function WorkspaceRoster({
   const teamMembers = new Set(directory.teams.flatMap((team) => team.memberBotIds));
   const active = entries.find((entry) => entry.key === popup?.key);
   const pinned = active && pins.includes(active.key);
+  const peekTasks = popup && !popup.menu && pinned && active.bot ? taskGroups.get(active.bot.workspaceId) : undefined;
   return (
     <div className="ws-roster">
       <div
         className="ws-pins"
-        data-single={(over && previewPins ? previewPins : pins).length === 1}
+        data-single={single}
         data-over={over}
         onDragOver={(event) => {
           if (!drag) return;
@@ -290,11 +315,17 @@ export function WorkspaceRoster({
           setPreviewPins(undefined);
         }}
       >
-        {(previewPins && over ? previewPins : pins)
+        {dock
           .map((key) => entries.find((e) => e.key === key))
           .filter((e) => !!e)
           .map((e) => present(e, true))}
       </div>
+      {trayEntry && trayTasks ? (
+        <PinnedSubtaskTray group={trayTasks} avatar={!single && avatar(trayEntry)} onClose={() => toggleTray(trayEntry.key)} />
+      ) : pins.length > 1 && (
+        <PinnedSubtaskSummary groups={pins.flatMap(key => key.startsWith('bot:') ? taskGroups.get(key.slice('bot:'.length)) ?? [] : [])}
+          onOpen={workspaceId => toggleTray(`bot:${workspaceId}`)} />
+      )}
       <div
         className="ws-lists"
         onDragOver={(e) => {
@@ -339,10 +370,11 @@ export function WorkspaceRoster({
       </div>
       {popup &&
         active &&
+        !(peekTasks && trayKey === active.key) &&
         createPortal(
           <div
             ref={panel}
-            className="ws-pop"
+            className={peekTasks ? 'ws-pop ws-subtask-peek' : 'ws-pop'}
             aria-label={active.name}
             onKeyDown={event => {
               if (!popup.menu || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
@@ -357,13 +389,22 @@ export function WorkspaceRoster({
             onPointerEnter={() => clearTimeout(delay.current)}
             onPointerLeave={popup.menu ? undefined : laterClose}
           >
-            <button role={popup.menu ? 'menuitem' : undefined} className="ws-preview" onClick={() => open(active)}>
-              {avatar(active)}
-              <b>{active.name}</b>
-              <small>{label(active)}</small>
-            </button>
-            <RosterActivity bot={active.bot} presence={snapshot(active)} zh={zh} />
-            <time>{snapshot(active)?.updatedAt && new Date(snapshot(active)!.updatedAt).toLocaleString()}</time>
+            {peekTasks ? (
+              <>
+                <div className="ws-subtask-peek-title">{active.name}</div>
+                <BotSidebarTasks {...peekTasks} expandedMore={false} onOpenTask={undefined} onToggleMore={undefined} />
+              </>
+            ) : (
+              <>
+                <button role={popup.menu ? 'menuitem' : undefined} className="ws-preview" onClick={() => open(active)}>
+                  {avatar(active)}
+                  <b>{active.name}</b>
+                  <small>{label(active)}</small>
+                </button>
+                <RosterActivity bot={active.bot} presence={snapshot(active)} zh={zh} />
+                <time>{snapshot(active)?.updatedAt && new Date(snapshot(active)!.updatedAt).toLocaleString()}</time>
+              </>
+            )}
             {popup.menu && (
               <div className="ws-actions">
                 <button role="menuitem" onClick={() => save(active.key, !pinned)}>

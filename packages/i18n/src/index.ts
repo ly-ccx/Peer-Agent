@@ -203,6 +203,17 @@ export type TranslationKey =
   | 'projectAgent.list.unread'
   | 'projectAgent.list.running'
   | 'projectAgent.list.needsYouBadge'
+  | 'projectAgent.list.subtasks.awaiting'
+  | 'projectAgent.list.subtasks.activeOne'
+  | 'projectAgent.list.subtasks.active'
+  | 'projectAgent.list.subtasks.header'
+  | 'projectAgent.list.subtasks.ownerOne'
+  | 'projectAgent.list.subtasks.owner'
+  | 'projectAgent.list.subtasks.expand'
+  | 'projectAgent.list.subtasks.collapse'
+  | 'projectAgent.list.subtasks.close'
+  | 'projectAgent.list.subtasks.summaryOne'
+  | 'projectAgent.list.subtasks.summary'
   | 'projectAgent.list.newSheetTitle'
   | 'projectAgent.list.bindFolder'
   | 'projectAgent.list.bindFolderHint'
@@ -2246,6 +2257,17 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.unread': '未读',
     'projectAgent.list.running': '进行中',
     'projectAgent.list.needsYouBadge': '待你处理 {count} 项',
+    'projectAgent.list.subtasks.awaiting': '{count} 项待你决定',
+    'projectAgent.list.subtasks.activeOne': '1 个子任务运行中',
+    'projectAgent.list.subtasks.active': '{count} 个子任务运行中',
+    'projectAgent.list.subtasks.header': '进行中的子任务 ({count})',
+    'projectAgent.list.subtasks.ownerOne': '{name} · 1 个子任务',
+    'projectAgent.list.subtasks.owner': '{name} · {count} 个子任务',
+    'projectAgent.list.subtasks.expand': '展开子任务',
+    'projectAgent.list.subtasks.collapse': '收起子任务',
+    'projectAgent.list.subtasks.close': '收起',
+    'projectAgent.list.subtasks.summaryOne': '置顶机器人共有 1 个子任务进行中',
+    'projectAgent.list.subtasks.summary': '置顶机器人共有 {count} 个子任务进行中',
     'projectAgent.list.newSheetTitle': '新建机器人',
     'projectAgent.list.bindFolder': '选择文件夹',
     'projectAgent.list.bindFolderHint': '绑定已有项目。机器人会先只读熟悉这个文件夹。',
@@ -4027,6 +4049,17 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.unread': 'Unread',
     'projectAgent.list.running': 'In progress',
     'projectAgent.list.needsYouBadge': 'Needs you {count}',
+    'projectAgent.list.subtasks.awaiting': '{count} awaiting you',
+    'projectAgent.list.subtasks.activeOne': '1 active subtask',
+    'projectAgent.list.subtasks.active': '{count} active subtasks',
+    'projectAgent.list.subtasks.header': 'Active subtasks ({count})',
+    'projectAgent.list.subtasks.ownerOne': '{name} · 1 subtask',
+    'projectAgent.list.subtasks.owner': '{name} · {count} subtasks',
+    'projectAgent.list.subtasks.expand': 'Expand subtasks',
+    'projectAgent.list.subtasks.collapse': 'Collapse subtasks',
+    'projectAgent.list.subtasks.close': 'Collapse',
+    'projectAgent.list.subtasks.summaryOne': 'Pinned bots have 1 active subtask',
+    'projectAgent.list.subtasks.summary': 'Pinned bots have {count} active subtasks',
     'projectAgent.list.newSheetTitle': 'New bot',
     'projectAgent.list.bindFolder': 'Choose a folder',
     'projectAgent.list.bindFolderHint': 'Bind an existing project. The bot will familiarize itself by reading only.',

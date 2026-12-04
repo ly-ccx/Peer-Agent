@@ -18,15 +18,15 @@ test('the running stopwatch and coarse sidebar count from worker start, not spaw
   }
 });
 
-test('natural duration is localized and fixed at the first end; sidebar hides finished tasks', () => {
-  for (const [seconds, zhText, enText] of [[0.25, '少于 1 秒', 'Less than 1s'], [42, '42 秒', '42s'],
-    [204, '3 分 24 秒', '3m 24s'], [3912, '1 小时 05 分', '1h 5m']] as const) {
+test('both surfaces show elapsed time fixed at the first recorded end', () => {
+  for (const [seconds, zhText, enText, sidebar] of [[0.25, '少于 1 秒', 'Less than 1s', '<1m'], [42, '42 秒', '42s', '<1m'],
+    [204, '3 分 24 秒', '3m 24s', '3m'], [3912, '1 小时 05 分', '1h 5m', '1h 05m']] as const) {
     assert.equal(processDuration(seconds, zh), zhText);
     assert.equal(processDuration(seconds, en), enText);
     for (const status of ['result_ready', 'accepted', 'completed', 'failed', 'cancelled', 'verification_failed']) {
       const finished = { ...running, status, endedAt: new Date(sinceStart(seconds)).toISOString() };
       assert.equal(taskExecutionLabel(finished, 'header', sinceStart(5000), zh), zhText);
-      assert.equal(taskExecutionLabel(finished, 'sidebar', sinceStart(5000), zh), null);
+      assert.equal(taskExecutionLabel(finished, 'sidebar', sinceStart(5000), zh), sidebar);
       assert.equal(isExecutionTicking(finished), false);
     }
   }
