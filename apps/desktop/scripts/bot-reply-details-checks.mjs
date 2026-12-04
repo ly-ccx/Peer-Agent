@@ -96,10 +96,12 @@ export async function openReplyDetails(page, message) {
   await page.locator('.bot-composer textarea').focus();
   await page.mouse.move(1, 1);
   const completed = await bar.count() > 0;
-  const running = !completed && await message.locator('.bot-reply-context').evaluate(node => node.dataset.running === 'true');
-  const restOpacity = running ? '1' : completed && await bar.getAttribute('data-latest') === 'true' ? '0.78' : '0';
-  await page.waitForFunction(({ node, expected }) => getComputedStyle(node).opacity === expected,
-    { node: await (completed ? bar : button).elementHandle(), expected: restOpacity });
+  // A new reply can take over as latest while the previous action bar fades.
+  await page.waitForFunction(node => {
+    const running = node.closest('.bot-reply-context')?.dataset.running === 'true';
+    const expected = running ? '1' : node.dataset.latest === 'true' ? '0.78' : '0';
+    return node.isConnected && getComputedStyle(node).opacity === expected;
+  }, await (completed ? bar : button).elementHandle());
   // A pushed drawer's body can disappear before its width transition finishes.
   // Let the actual finite layout animations finish before choosing a pointer position.
   await page.waitForFunction(() => {

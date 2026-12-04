@@ -246,6 +246,9 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   assert.equal(await page.locator('.bot-convo').evaluate(node => node.scrollWidth <= node.clientWidth), true);
   await assertQuoteInsideColumn(explicitQuote);
   if (captureDirectory) await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'reply-narrow-sent.png') });
+  // Measure the older action bar only after the new quoted reply has reached the timeline.
+  await page.locator('article[data-kind="agent_reply"] .bot-reply-text')
+    .getByText(`RC scripted reply: ${explicitText}`, { exact: true }).waitFor();
   await page.setViewportSize({ width: 1280, height: 780 });
   await explicit.scrollIntoViewIfNeeded();
   await openReplyDetails(page, reply);
@@ -266,9 +269,6 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   await page.locator('#bot-msg-rc-message-9999.is-anchored').waitFor();
   await page.getByRole('button', { name: '回到最新消息', exact: true }).click();
   if (originalViewport) await page.setViewportSize(originalViewport);
-  // Let the quoted turn commit before a subsequent smoke scenario submits input.
-  await page.locator('article[data-kind="agent_reply"] .bot-reply-text')
-    .getByText(`RC scripted reply: ${explicitText}`, { exact: true }).waitFor();
   checks.push('selected quote shows its actual source, fits a 760px viewport and cancels by keyboard without losing the draft');
   checks.push('explicit quote leaves the composer on send, names the real bot source inside the user bubble and navigates to that source by keyboard');
 }
