@@ -206,7 +206,7 @@ impl MemoryMarkdown<'_> {
                 *counts.entry(id.as_str()).or_insert(0usize) += 1;
             }
             let admit = |name: &str| {
-                let doc = self.inspect_unique(name, None, now, |id, revision| {
+                let doc = self.inspect_unique(name, None, now, true, |id, revision| {
                     if counts.get(id) != Some(&1) {
                         return Err(Code::DuplicateId);
                     }

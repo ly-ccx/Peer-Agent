@@ -245,6 +245,23 @@ impl MemoryDirectory {
             .transpose()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn pin_file_key(&self, name: &str) -> Result<MemoryFileKey> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        self.check_current()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .custom_flags(super::FILE_FLAG_OPEN_REPARSE_POINT | super::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(self.path.join(name))
+            .map_err(safe_io)?;
+        if !plain_file(&file.metadata().map_err(safe_io)?) {
+            return Err(Code::PathEscape);
+        }
+        MemoryFileKey::from_file(&file).map_err(safe_io)
+    }
+
     pub(crate) fn modification_time(&self, name: &str) -> Result<Option<std::time::SystemTime>> {
         self.check_current()?;
         let Some(file) = self.open_file(name)? else {

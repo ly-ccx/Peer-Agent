@@ -282,6 +282,18 @@ impl MemoryGovernance {
             .file_key(DB_NAME)
             .map_err(|_| Code::MemoryGovernanceUnavailable)?
             .ok_or(Code::MemoryGovernanceUnavailable)?;
+        #[cfg(windows)]
+        let identity = if retrieval {
+            // Hold the existing identity without FILE_SHARE_DELETE, like the
+            // directory chain. The DB and parent names stay bound for this request.
+            let pinned = directory.pin_file_key(DB_NAME)?;
+            if pinned != identity {
+                return Err(Code::MemoryGovernanceUnavailable);
+            }
+            pinned
+        } else {
+            identity
+        };
         let mut store = Self {
             path,
             directory,
@@ -409,6 +421,7 @@ impl MemoryGovernance {
             let mut conn = connection
                 .lock()
                 .map_err(|_| Code::MemoryGovernanceUnavailable)?;
+            #[cfg(unix)]
             self.check_binding()?;
             work(&mut conn)
         } else {
