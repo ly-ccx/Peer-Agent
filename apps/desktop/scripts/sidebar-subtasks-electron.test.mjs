@@ -27,7 +27,7 @@ import './renderer/src/project-agent/styles/bot-list.css';
 import './renderer/src/project-agent/styles/persistent-workspace.css';
 import './renderer/src/project-agent/styles/bot-matter.css';
 const params = new URLSearchParams(location.search);
-const view = params.get('view');
+const view = params.get('view') ?? 'single';
 const multi = view.endsWith('multi');
 const theme = params.get('theme') || 'light';
 const lang = params.get('lang') || 'zh-CN';
