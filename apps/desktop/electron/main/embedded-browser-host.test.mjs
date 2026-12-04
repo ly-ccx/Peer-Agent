@@ -67,10 +67,18 @@ test('takeover waits for physical dispatch, then requires an accepted fresh obse
           })
         : {},
   });
+  const seed = await f.rpc('events', { subscription: 1, cursor: 0 });
   const writing = f.command('Input.insertText', { text: 'fixture' });
   const pausing = f.host.control(f.sender, { tab: f.lease.tab, action: 'takeover' });
   assert.equal(f.updates.at(-1), 'PauseAndDrain');
   assert.equal((await f.command('Input.insertText', { text: 'late' })).error, 'PAUSED');
+  f.wc.debugger.emit('message', {}, 'Fetch.requestPaused', {
+    requestId: 'draining', request: { url: 'https://example.test/poll', method: 'GET' },
+  });
+  const batch = await f.rpc('events', { subscription: 1, cursor: seed.result.events.at(-1).seq });
+  const { requestId } = batch.result.events.at(-1).params;
+  assert.equal((await f.command('Fetch.continueRequest', { requestId })).error, 'PAUSED');
+  assert.equal(f.calls.some((call) => call.method === 'Fetch.continueRequest'), false);
   release({});
   await writing;
   assert.equal((await pausing).phase, 'UserTakeover');
@@ -86,6 +94,54 @@ test('takeover waits for physical dispatch, then requires an accepted fresh obse
   assert.equal(f.updates.at(-1), 'AgentRunning');
   assert.equal(f.calls.filter((c) => c.method === 'Input.insertText').length, 1);
 });
+for (const [method, url, extra] of [
+  ['Fetch.continueRequest', 'https://example.test/poll', {}],
+  ['Fetch.failRequest', 'https://unapproved.test/resource', { errorReason: 'BlockedByClient' }],
+  ['Fetch.continueWithAuth', 'https://example.test/login', { authChallengeResponse: { response: 'CancelAuth' } }],
+]) {
+  test(`handback admits supervisor ${method} while fresh observation still gates input`, async () => {
+    const f = await fixture();
+    const control = (action) => f.host.control(f.sender, { tab: f.lease.tab, action });
+    const events = (cursor) => f.rpc('events', { subscription: 1, cursor }).then((r) => r.result.events);
+    let cursor = (await events(0)).at(-1).seq;
+    async function intercept(physicalId) {
+      const auth = method === 'Fetch.continueWithAuth';
+      const name = auth ? 'Fetch.authRequired' : 'Fetch.requestPaused';
+      f.wc.debugger.emit('message', {}, name, auth
+        ? { requestId: physicalId, authChallenge: { source: 'Server' } }
+        : { requestId: physicalId, request: { url, method: 'GET' } });
+      const rows = await events(cursor);
+      cursor = rows.at(-1).seq;
+      assert.equal(rows.at(-1).method, name);
+      return { requestId: rows.at(-1).params.requestId, ...extra };
+    }
+
+    const retired = await intercept('before-takeover');
+    await control('takeover');
+    assert.equal((await f.command(method, retired)).error, 'PAUSED');
+    assert.equal((await control('handback')).phase, 'ForceReobserve');
+    const before = await intercept('before-observe');
+    const first = await f.command(method, before);
+    assert.equal(first.error, undefined);
+    assert.deepEqual(first.result, {});
+    // A late reply from the interception disabled by takeover must never hit CDP.
+    assert.equal((await f.command(method, retired)).error, 'PAUSED');
+    assert.equal((await f.command('Page.navigate', { url })).error, 'PAUSED');
+    assert.equal((await f.rpc('command', { method, params: before }, 'detached-session')).error, 'STALE');
+
+    const { result: { token } } = await f.rpc('observeBegin', null);
+    const during = await intercept('during-observe');
+    assert.deepEqual((await f.command(method, during)).result, {});
+    assert.equal((await f.command('Input.insertText', { text: 'stale' })).error, 'PAUSED');
+    assert.equal((await f.command('Runtime.evaluate', { expression: '1+1' })).error, 'UNSUPPORTED');
+    assert.deepEqual(f.calls.filter((c) => c.method === method).map((c) => c.params),
+      [{ requestId: 'before-observe', ...extra }, { requestId: 'during-observe', ...extra }]);
+    assert.equal(f.calls.some((c) => ['Input.insertText', 'Page.navigate', 'Runtime.evaluate'].includes(c.method)), false);
+    assert.equal((await f.rpc('observeEnd', { token, toolCallId: 'fresh', documentEpoch: 2 })).result.observed, true);
+    assert.deepEqual((await f.command('Input.insertText', { text: 'fresh' })).result, {});
+  });
+}
+
 test('guest scopes, bounded continuity, explicit teardown and the private method allowlist', async () => {
   const f = await fixture();
   assert.equal(

@@ -63,18 +63,26 @@ def run_rust(tier, repeat, env):
         "logic": [["property_", "--skip", "property_io_", "--skip", "property_nightly_"]],
         "storage": [["property_io_"], ["property_nightly_", "--ignored"]],
     }[tier]
+    # The Windows fixed run spent ~21s in the remaining real-disk and logic
+    # properties alone on rc.51. Keep a bounded margin for runner I/O variance.
+    budget = 45 if sys.platform == "win32" else 30
+    if tier == "fixed":
+        print(f"Rust L0 platform={sys.platform} budget={budget}s", flush=True)
     for _ in range(repeat):
         start = time.monotonic()
         totals = [0] * len(filters)
         for binary in binaries:
             for index, options in enumerate(filters):
+                began = time.monotonic()
                 totals[index] += run_binary(binary, options, env)
+                print(f"{os.path.basename(binary)} {' '.join(options)}: "
+                      f"{time.monotonic() - began:.3f}s", flush=True)
         elapsed = time.monotonic() - start
         if not all(totals):
             sys.exit(f"No tests passed for one or more {tier} filters: {totals}")
         print(f"Property binaries {elapsed:.3f}s", flush=True)
-        if tier == "fixed" and elapsed >= 30:
-            sys.exit("Rust L0 exceeded 30 seconds")
+        if tier == "fixed" and elapsed >= budget:
+            sys.exit(f"Rust L0 exceeded {budget} seconds on {sys.platform}")
 
 
 def main():

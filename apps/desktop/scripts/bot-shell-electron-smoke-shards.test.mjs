@@ -29,7 +29,7 @@ test('CI runs all four L2 shards once per platform with two macOS runners', () =
 });
 
 // Snapshot of calls in the RC.47 all-flags CI path. The remaining inline
-// assertions cover the list/search budgets, composer, sends, paging and shells.
+// assertions cover the catalog row count, list/search budgets, composer, sends, paging and shells.
 test('full registry retains the RC.47 CI check calls and inline assertions', () => {
   const baseline = [
     'BotShellUpdater', 'BotProgressiveLoading', 'BotMessageLayout', 'BotMessageColors',
@@ -41,7 +41,7 @@ test('full registry retains the RC.47 CI check calls and inline assertions', () 
     'BotAttention', 'BotShellDiagnostics',
   ];
   assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
-  assert.equal([...registry.matchAll(/\bassert\./g)].length, 18);
+  assert.equal([...registry.matchAll(/\bassert\./g)].length, 19);
 });
 
 test('L2 also executes each original focus-only suite once', () => {

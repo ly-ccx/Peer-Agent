@@ -406,7 +406,14 @@ impl CdpTransport for HostBridgeCdpTransport {
         if cancel.is_cancelled() {
             return Err(BrowserError::Cancelled);
         }
-        if !self.accepting.load(Ordering::SeqCst) {
+        // Core can initiate the drain, but the human hands back at the guest.
+        // Its phase gate owns Fetch settlement across that transition.
+        if !self.accepting.load(Ordering::SeqCst)
+            && !matches!(
+                method,
+                Method::ContinueRequest | Method::FailRequest | Method::AnswerAuth
+            )
+        {
             return Err(BrowserError::Paused);
         }
         if !method.supports(target) {

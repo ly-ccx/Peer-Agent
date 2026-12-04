@@ -555,18 +555,11 @@ impl Router {
             } else {
                 CdpTarget::Browser
             };
-            match e.method.as_str() {
-                "Fetch.authRequired" => {
-                    let reply = self.proxy.credentials(&p["authChallenge"]);
-                    command(
-                        &self.transport,
-                        &target,
-                        Method::AnswerAuth,
-                        json!({"requestId":p["requestId"],"authChallengeResponse":reply}),
-                        &self.stop,
-                    )
-                    .await?;
-                }
+            let (method, params) = match e.method.as_str() {
+                "Fetch.authRequired" => (
+                    Method::AnswerAuth,
+                    json!({"requestId":p["requestId"],"authChallengeResponse":self.proxy.credentials(&p["authChallenge"])}),
+                ),
                 "Fetch.requestPaused" => {
                     let request = &p["request"];
                     let allowed = match (request["url"].as_str(), request["method"].as_str()) {
@@ -575,19 +568,25 @@ impl Router {
                         }
                         _ => false,
                     };
-                    let (method, params) = if allowed {
+                    if allowed {
                         (Method::ContinueRequest, json!({"requestId":p["requestId"]}))
                     } else {
                         (
                             Method::FailRequest,
                             json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
                         )
-                    };
-                    command(&self.transport, &target, method, params, &self.stop).await?;
+                    }
                 }
-                _ => {}
-            }
-            return Ok(());
+                _ => return Ok(()),
+            };
+            return match command(&self.transport, &target, method, params, &self.stop).await {
+                // The guest closes interception during drain. A late settlement
+                // is refused before CDP dispatch; keep watching the same lease.
+                Err(BrowserError::Paused) if matches!(target, CdpTarget::ElectronGuest { .. }) => {
+                    Ok(())
+                }
+                result => result.map(|_| ()),
+            };
         }
         if e.method == "Target.attachedToTarget" {
             let info = &p["targetInfo"];
