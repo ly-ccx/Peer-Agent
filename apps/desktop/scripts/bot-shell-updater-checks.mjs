@@ -195,13 +195,18 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
       const column = node.closest('.bot-column');
       const version = node.querySelector('.bot-version-subtitle');
       const upgrade = node.querySelector('.bot-upgrade');
-      const measure = () => ({
-        column: box(column), footer: box(node), settings: box(node.querySelector('.bot-settings-button')),
-        spacer: box(node.querySelector('.bot-footer-spacer')), version: box(version), upgrade: box(upgrade),
-        newBot: box(column.querySelector('.bot-new')), value: box(upgrade?.querySelector('.bot-upgrade-value')),
-        viewport: innerHeight, versionLabel: version.textContent, versionClipped: version.scrollWidth > version.clientWidth,
-        footerOverflow: node.scrollWidth > node.clientWidth,
-      });
+      const measure = () => {
+        const text = document.createRange();
+        text.selectNodeContents(version);
+        return {
+          column: box(column), footer: box(node), settings: box(node.querySelector('.bot-settings-button')),
+          spacer: box(node.querySelector('.bot-footer-spacer')), version: box(version), upgrade: box(upgrade),
+          newBot: box(column.querySelector('.bot-new')), value: box(upgrade?.querySelector('.bot-upgrade-value')),
+          viewport: innerHeight, versionLabel: version.textContent, versionClientWidth: version.clientWidth,
+          versionScrollWidth: version.scrollWidth, versionTextWidth: text.getBoundingClientRect().width,
+          versionClipped: version.scrollWidth > version.clientWidth, footerOverflow: node.scrollWidth > node.clientWidth,
+        };
+      };
       const layouts = [measure()];
       if (width !== 240) return layouts;
 
