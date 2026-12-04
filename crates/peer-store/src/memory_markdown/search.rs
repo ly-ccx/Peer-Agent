@@ -110,6 +110,34 @@ impl MemoryMarkdown<'_> {
         Ok(count == observed.files.len())
     }
 
+    // A plain project topic needs no historical trust promotion. Validate its
+    // bytes for the disposable index. Every selected hit still passes inspection,
+    // including recording the external edit and checking live governance.
+    fn plain_index_entry(
+        &self,
+        name: &str,
+        id: &str,
+        revision: &MemoryRevision,
+    ) -> Option<(MemoryFrontmatter, String)> {
+        let dir = self.locate(name).ok()?;
+        let (bytes, _) = dir.scan_bytes(name, MAX_FILE_BYTES).ok()??;
+        if MemoryRevision::from_bytes(&bytes) != *revision {
+            return None;
+        }
+        let parsed = parse(&bytes).ok()?;
+        let m = &parsed.metadata;
+        if m.id != id
+            || !self.matches_scope(m)
+            || m.trust == MemoryTrust::Verified
+            || m.status != MemoryStatus::Active
+            || m.expires_at.is_some()
+            || !m.anchors.is_empty()
+        {
+            return None;
+        }
+        Some((parsed.metadata, parsed.body.to_owned()))
+    }
+
     /// The index never supplies model-visible text. Every hit must resolve
     /// through admission and match the indexed SHA, even after a warm lookup.
     pub fn ranked_topics(
@@ -121,6 +149,10 @@ impl MemoryMarkdown<'_> {
     ) -> WriteResult<Vec<(f64, MemoryDocument)>> {
         let _guard = crate::platform::DirectoryGuard::lock_nonblocking(self.directory.path())
             .map_err(|_| Code::StorageUnavailable)?;
+        if self.directory.file_key(INDEX)?.is_none() && self.topic_filenames()?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _connection = self.governance.hold_retrieval_connection()?;
         let epoch = self.governance.revocation_epoch(&self.scope)?;
         let run = || {
             for name in [
@@ -174,27 +206,51 @@ impl MemoryMarkdown<'_> {
                 .filter(|k| !current.contains(k))
                 .cloned()
                 .collect();
+            let dirty: Vec<_> = current
+                .iter()
+                .copied()
+                .filter(|name| {
+                    versions
+                        .get(*name)
+                        .is_none_or(|v| v != manifest[*name].1.as_str())
+                })
+                .collect();
+            let review = if !dirty.is_empty() && epoch == 0 && self.scope.workspace_id().is_some() {
+                Some(self.governance.index_review_ids(&self.scope)?)
+            } else {
+                None
+            };
             let mut changed = Vec::new();
-            for &name in &current {
-                let revision = &manifest[name].1;
-                if versions.get(name).is_some_and(|v| v == revision.as_str()) {
+            for name in dirty {
+                let (id, revision) = &manifest[name];
+                if counts.get(id.as_str()) != Some(&1) {
+                    removed.push(name.clone());
                     continue;
                 }
-                if let Ok(doc) = admit(name) {
-                    let mut paths = doc.metadata.anchors.clone();
-                    paths.extend(doc.metadata.details.tags.clone());
-                    if let Some(a) = &doc.metadata.details.applicability {
+                let projection = review
+                    .as_ref()
+                    .filter(|ids| !ids.contains(id))
+                    .and_then(|_| self.plain_index_entry(name, id, revision))
+                    .or_else(|| {
+                        admit(name).ok().map(|doc| {
+                            let body = doc.body().to_owned();
+                            (doc.metadata, body)
+                        })
+                    });
+                if let Some((m, body)) = projection {
+                    let mut paths = m.anchors.clone();
+                    paths.extend(m.details.tags.clone());
+                    if let Some(a) = &m.details.applicability {
                         paths.extend(a.paths.clone());
                     }
-                    changed.push((name, doc, paths));
+                    changed.push((name, revision, m, body, paths));
                 } else {
                     removed.push(name.clone());
                 }
             }
             let entries = changed
                 .iter()
-                .map(|(name, doc, paths)| {
-                    let m = &doc.metadata;
+                .map(|(name, revision, m, body, paths)| {
                     let time = time::OffsetDateTime::parse(
                         m.details.last_used_at.as_ref().unwrap_or(&m.updated_at),
                         &time::format_description::well_known::Rfc3339,
@@ -204,9 +260,9 @@ impl MemoryMarkdown<'_> {
                     .unwrap_or_default();
                     IndexedTopic {
                         key: name,
-                        revision: doc.reference.revision.as_str(),
+                        revision: revision.as_str(),
                         title: &m.title,
-                        body: doc.body(),
+                        body,
                         paths,
                         importance: u64::from(m.details.importance.unwrap_or(3)),
                         trusted: m.trust != MemoryTrust::Inferred,

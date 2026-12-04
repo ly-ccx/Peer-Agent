@@ -48,12 +48,18 @@ fn g12_bilingual_recall_at_eight_and_p95_on_500_memories() {
     samples.sort();
     let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
     let mut reciprocal_ranks = 0.0;
-    for n in 0..500 {
-        let query = match n {
-            0..=2 => cases[n].0.to_string(),
-            n if n % 2 == 0 => format!("修改 src/component{n}.rs 时有什么约定"),
-            n => format!("Find the guidance for component{n}"),
-        };
+    let queries = cases
+        .iter()
+        .take(3)
+        .map(|(q, _)| q.to_string())
+        .chain((3..500).map(|n| {
+            if n % 2 == 0 {
+                format!("修改 src/component{n}.rs 时有什么约定")
+            } else {
+                format!("Find the guidance for component{n}")
+            }
+        }));
+    for (n, query) in queries.enumerate() {
         let hits = store.search(Some("lab"), &query, 8).unwrap();
         let target = format!("m{n}");
         let rank = hits
