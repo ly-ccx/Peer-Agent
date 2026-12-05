@@ -50,6 +50,16 @@ fn conversation(home: &Path) -> String {
         .unwrap()
         .into()
 }
+#[test]
+fn frozen_external_attempt_cannot_use_the_native_model() {
+    assert!(super::RuntimeCatalog::native_driver(None).is_ok());
+    let mut frozen = identity(RuntimeKind::Codex);
+    assert!(super::RuntimeCatalog::native_driver(Some(&frozen)).is_err());
+    frozen.run_runtime_kind = RuntimeKind::Peer;
+    assert!(super::RuntimeCatalog::native_driver(Some(&frozen)).is_err());
+    frozen.runtime_instance_id = "local:peer".into();
+    assert!(super::RuntimeCatalog::native_driver(Some(&frozen)).is_ok());
+}
 #[tokio::test]
 async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
     let dir = tempfile::tempdir().unwrap();

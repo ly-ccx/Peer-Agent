@@ -4203,8 +4203,9 @@ impl ProjectAgentRunner {
                 recovered_call_id = Some(call_id);
                 Some(peer_runtime::model::ModelTurn::recovered_tool_call(call))
             } else {
-                use peer_runtime::harness::{HarnessRuntime, PeerBuiltinHarness};
-                match PeerBuiltinHarness
+                use peer_runtime::harness::{HarnessRuntime, RuntimeCatalog};
+                match RuntimeCatalog::native_driver(frozen_runtime.as_ref())
+                    .map_err(ProjectError::code)?
                     .drive(self.call_model_with_retry(
                         model,
                         opts.workspace_id,

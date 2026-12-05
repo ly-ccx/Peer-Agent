@@ -1580,8 +1580,14 @@ impl NativeConversationRuntime {
                 conversation_id: &conversation,
             })
             .await?;
-            use crate::harness::{HarnessRuntime, PeerBuiltinHarness};
-            let result = PeerBuiltinHarness
+            use crate::harness::{HarnessRuntime, RuntimeCatalog};
+            let identity = self
+                .worker_runtime
+                .as_ref()
+                .filter(|_| delegated)
+                .map(|(f, _, _)| f);
+            let result = RuntimeCatalog::native_driver(identity)
+                .map_err(crate::capability::CapabilityError)?
                 .drive(crate::turn_loop::run(
                     &mut host,
                     options.max_turns,

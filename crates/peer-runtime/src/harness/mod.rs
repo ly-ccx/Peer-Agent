@@ -29,6 +29,23 @@ pub use transcript::HarnessTranscript;
 pub struct RuntimeCatalog;
 
 impl RuntimeCatalog {
+    /// Resolve the admitted native operation at the host boundary. A legacy
+    /// turn has no snapshot. Persisted external or unknown instances can never
+    /// reach the native model, even if an upstream preflight changes.
+    pub fn native_driver(
+        identity: Option<&RuntimeFrozenIdentity>,
+    ) -> Result<PeerBuiltinHarness, &'static str> {
+        match identity {
+            None => Ok(PeerBuiltinHarness { _private: () }),
+            Some(f)
+                if f.run_runtime_kind == RuntimeKind::Peer
+                    && f.runtime_instance_id == "local:peer" =>
+            {
+                Ok(PeerBuiltinHarness { _private: () })
+            }
+            Some(_) => Err("frozen_runtime_unavailable"),
+        }
+    }
     pub fn validate_binding(binding: &RuntimeBinding) -> Result<(), &'static str> {
         binding.validate()?;
         match binding.kind {
@@ -172,7 +189,9 @@ fn lookup(name: &str) -> Option<PathBuf> {
         .find(|p| Path::is_file(p))
 }
 
-pub struct PeerBuiltinHarness;
+pub struct PeerBuiltinHarness {
+    _private: (),
+}
 impl PeerBuiltinHarness {
     fn probe() -> RuntimeProbeResult {
         RuntimeProbeResult {
