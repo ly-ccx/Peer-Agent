@@ -45,6 +45,8 @@ export const USAGE_LEDGER_CONTRACT = {
   "runtimeAttributionFields": [
     "runtimeKind",
     "runtimeInstanceId",
+    "upstreamSessionId",
+    "upstreamEventId",
     "botId",
     "matterId",
     "accountScope",

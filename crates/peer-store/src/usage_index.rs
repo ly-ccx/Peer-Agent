@@ -102,16 +102,20 @@ impl UsageIndex {
         db.execute_batch("PRAGMA trusted_schema=OFF;
             CREATE TABLE IF NOT EXISTS cursors(stream TEXT PRIMARY KEY,source TEXT NOT NULL,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS observations(stream TEXT NOT NULL,source TEXT NOT NULL,event TEXT NOT NULL,fact TEXT NOT NULL,
-               PRIMARY KEY(stream,event));")?;
+               PRIMARY KEY(stream,event));
+            CREATE INDEX IF NOT EXISTS observations_protocol_key ON observations(source,json_extract(fact,'$.upstreamKey'));")?;
         Ok(Self { db })
     }
 
     /// Base is the local data home for Peer, or the OS user's home for an
     /// explicitly requested CLI. Subdirectories and log formats are fixed.
     pub fn refresh(&mut self, base: &Path, kind: Source) -> Result<Coverage> {
-        let mut root = base.canonicalize()?;
+        let base = base.canonicalize()?;
+        let mut root = base.clone();
+        let mut relative_root = std::path::PathBuf::new();
         for part in kind.directories() {
             root.push(part);
+            relative_root.push(part);
             crate::path_dev_ino(&root)?;
         }
         let files = source::discover(&root, kind)?;
@@ -124,7 +128,7 @@ impl UsageIndex {
                 Sha256::digest(root.join(&rel).as_os_str().as_encoded_bytes())
             );
             seen.insert(stream.clone());
-            let (mut file, identity) = match source::open(&root, &rel) {
+            let (mut file, identity) = match source::open(&base, &relative_root.join(&rel)) {
                 Ok(v) => v,
                 Err(_) => {
                     coverage.gaps += 1;
@@ -285,12 +289,20 @@ impl UsageIndex {
         if !(1..=500).contains(&limit) {
             return Err("invalid usage page".into());
         }
-        let mut stmt=self.db.prepare("SELECT fact FROM observations WHERE source=?1
+        const MATCHED:&str = "WITH ranked AS (
+            SELECT stream,event,fact,row_number() OVER (
+              PARTITION BY coalesce(json_extract(fact,'$.upstreamKey'),stream||':'||event)
+              ORDER BY fact->>'at' DESC,stream,event) AS ordinal
+            FROM observations observed WHERE source=?1
+            AND (source='peer' OR json_extract(fact,'$.upstreamKey') IS NULL OR NOT EXISTS (
+              SELECT 1 FROM observations native WHERE native.source='peer' AND
+              json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
+            matched AS (SELECT * FROM ranked WHERE ordinal=1
             AND (?2 IS NULL OR fact->>'runtimeKind'=?2) AND (?3 IS NULL OR fact->>'botId'=?3)
             AND (?4 IS NULL OR fact->>'matterId'=?4) AND (?5 IS NULL OR fact->>'workspaceId'=?5)
             AND (?6 IS NULL OR fact->>'groupId'=?6) AND (?7 IS NULL OR fact->>'accountScope'=?7)
             AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
-            AND (?10 IS NULL OR fact->>'at'<?10) ORDER BY fact->>'at' DESC,stream,event LIMIT ?11 OFFSET ?12")?;
+            AND (?10 IS NULL OR fact->>'at'<?10))";
         let date = |input: &Option<String>| -> Result<Option<String>> {
             input
                 .as_ref()
@@ -301,6 +313,29 @@ impl UsageIndex {
                 })
                 .transpose()
         };
+        let from = date(&q.from)?;
+        let until = date(&q.until)?;
+        let tx = self.db.unchecked_transaction()?;
+        let filters = params![
+            kind.name(),
+            q.runtime_kind,
+            q.bot_id,
+            q.matter_id,
+            q.workspace_id,
+            q.group_id,
+            q.account_scope,
+            q.account_usage_revision,
+            from,
+            until
+        ];
+        let totals: String=tx.query_row(&format!("{MATCHED} SELECT json_object(
+            'observations',count(*),'turns',sum(fact->>'turns'),'providerRequestCount',sum(fact->>'providerRequestCount'),
+            'unknownRequestCounts',count(*)-count(fact->>'providerRequestCount'),'detailCount',sum(fact->>'detailCount'),
+            'missingPrices',sum(fact->>'missingPrices'),'inputTokens',sum(fact->>'inputTokens'),
+            'outputTokens',sum(fact->>'outputTokens'),'cacheReadTokens',sum(fact->>'cacheReadTokens'),
+            'cacheWriteTokens',sum(fact->>'cacheWriteTokens'),'from',min(fact->>'at'),'until',max(fact->>'at')
+            ) FROM matched"),filters,|row|row.get(0))?;
+        let mut stmt=tx.prepare(&format!("{MATCHED} SELECT fact FROM matched ORDER BY fact->>'at' DESC,stream,event LIMIT ?11 OFFSET ?12"))?;
         let mut result = Vec::new();
         for row in stmt.query_map(
             params![
@@ -312,19 +347,22 @@ impl UsageIndex {
                 q.group_id,
                 q.account_scope,
                 q.account_usage_revision,
-                date(&q.from)?,
-                date(&q.until)?,
+                from,
+                until,
                 limit + 1,
                 q.offset
             ],
-            |r| r.get::<_, String>(0),
+            |row| row.get::<_, String>(0),
         )? {
             result.push(serde_json::from_str::<serde_json::Value>(&row?)?);
         }
+        drop(stmt);
+        tx.commit()?;
+        let totals: serde_json::Value = serde_json::from_str(&totals)?;
         let more = result.len() > limit as usize;
         result.truncate(limit as usize);
         Ok(
-            serde_json::json!({"rows":result,"nextOffset":more.then_some(u64::from(q.offset)+u64::from(limit))}),
+            serde_json::json!({"rows":result,"totals":totals,"nextOffset":more.then_some(u64::from(q.offset)+u64::from(limit))}),
         )
     }
 }
@@ -447,6 +485,27 @@ mod tests {
             index.page(Source::Claude, &Filter::default()).unwrap()["rows"],
             json!([])
         );
+    }
+    #[test]
+    fn counts_matched_protocol_requests_once_across_logs_and_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = fixture(root);
+        fs::write(&path, format!("{}{}", msg("verified"), msg("unattributed"))).unwrap();
+        let mut index = UsageIndex::open(root).unwrap();
+        let fact = json!({"schemaVersion":2,"runtimeKind":"claude_code","source":"runtime_protocol",
+            "runId":"run","attemptId":"attempt","botId":"bot","runtimeInstanceId":"local:claude",
+            "upstreamEventId":"verified","upstreamSessionId":"s","id":"peer-billing","conversationId":"peer-chat",
+            "at":"2026-12-05T01:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,"inputTokens":3,"outputTokens":2});
+        fs::write(root.join("usage/requests.jsonl"), format!("{fact}\n")).unwrap();
+        index.refresh(root, Source::Peer).unwrap();
+        index.refresh(root, Source::Claude).unwrap();
+        let q = Filter::default();
+        let local = index.page(Source::Claude, &q).unwrap();
+        assert_eq!(local["rows"][0]["eventId"], "unattributed");
+        assert_eq!(local["totals"]["providerRequestCount"], 1);
+        assert_eq!(index.page(Source::Peer, &q).unwrap()["totals"]["turns"], 1);
+        assert!(local["rows"][0]["botId"].is_null());
     }
     #[test]
     #[ignore = "100 MiB offline incremental scan benchmark"]

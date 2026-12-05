@@ -9,6 +9,7 @@ pub(super) struct ManagedCli {
     child: Box<dyn ChildWrapper>,
     input: Pin<Box<dyn AsyncWrite + Send>>,
     output: BufReader<ChildStdout>,
+    partial: Vec<u8>,
     #[cfg(unix)]
     pid: u32,
     stopped: bool,
@@ -108,10 +109,16 @@ impl ManagedCli {
             child,
             input: Box::pin(input),
             output,
+            partial: Vec::new(),
             #[cfg(unix)]
             pid,
             stopped: false,
         })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn group(&self) -> u32 {
+        self.pid
     }
 
     pub(super) async fn send(&mut self, value: &serde_json::Value) -> io::Result<()> {
@@ -124,15 +131,28 @@ impl ManagedCli {
         self.input.flush().await
     }
     pub(super) async fn line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
-        let mut line = Vec::new();
+        if self.partial.len() > limit {
+            return Err(io::Error::other("oversize runtime frame"));
+        }
         (&mut self.output)
-            .take(limit as u64 + 1)
-            .read_until(b'\n', &mut line)
+            .take((limit - self.partial.len()) as u64 + 1)
+            .read_until(b'\n', &mut self.partial)
             .await?;
-        if line.len() > limit || line.pop() != Some(b'\n') {
+        if self.partial.len() > limit || self.partial.pop() != Some(b'\n') {
             return Err(io::Error::other("incomplete runtime frame"));
         }
-        Ok(line)
+        Ok(std::mem::take(&mut self.partial))
+    }
+    pub(super) async fn wait_silent(&mut self) -> io::Result<()> {
+        let mut output = Vec::new();
+        (&mut self.output)
+            .take(1025)
+            .read_to_end(&mut output)
+            .await?;
+        if output.len() > 1024 {
+            return Err(io::Error::other("unexpected schema generator output"));
+        }
+        Ok(())
     }
     pub(super) async fn stop(&mut self) -> io::Result<()> {
         let _ = self.input.shutdown().await;

@@ -4,7 +4,7 @@ use crate::{BotProfile, ProjectError};
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::model::NativeModel;
 use peer_store::usage_accounts::UsageAccounts;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::Path;
 
 pub(crate) fn freeze_direct(
@@ -38,28 +38,11 @@ pub(crate) fn freeze_direct(
         attempt_id: turn.into(),
     })
 }
-pub(crate) fn attribute(
-    target: &mut Value,
-    identity: &RuntimeFrozenIdentity,
-    bot: &str,
-    matter: Option<&str>,
-) {
-    target["runtimeKind"] = json!(identity.run_runtime_kind);
-    target["runtimeInstanceId"] = json!(identity.runtime_instance_id);
-    target["source"] = json!(if identity.run_runtime_kind == RuntimeKind::Peer {
-        "peer_provider"
-    } else {
-        "runtime_protocol"
-    });
-    target["runId"] = json!(identity.run_id);
-    target["turnId"] = json!(identity.turn_id);
-    target["attemptId"] = json!(identity.attempt_id);
-    target["botId"] = json!(bot);
-    if let Some(id) = matter {
-        target["matterId"] = json!(id);
-    }
-    if let (Some(scope), Some(rev)) = (&identity.account_scope, &identity.account_usage_revision) {
-        target["accountScope"] = json!(scope);
-        target["accountUsageRevision"] = json!(rev);
-    }
+pub(crate) async fn admit(
+    binding: &peer_protocol::runtime_harness::RuntimeBinding,
+    role: peer_runtime::harness::HarnessRole,
+) -> Result<(), ProjectError> {
+    peer_runtime::harness::RuntimeCatalog::admit(binding, role)
+        .await
+        .map_err(|denied| ProjectError::new(denied.code, json!(denied).to_string()))
 }

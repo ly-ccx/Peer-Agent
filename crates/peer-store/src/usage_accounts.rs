@@ -34,6 +34,14 @@ impl UsageAccounts {
             observed INTEGER,used INTEGER,PRIMARY KEY(instance,channel,scope,revision,window,unit,reset));")?;
         Ok(Self { db })
     }
+    pub fn source_revision(home: &Path) -> Result<String> {
+        Ok(files::fingerprint(&[
+            files::identity(&home.join("llm-providers.json"))?,
+            // Metadata only. The credential helper atomically replaces this file
+            // on credential mutation, including mutations made by other hosts.
+            files::identity(&home.join("credentials.vault.json"))?,
+        ]))
+    }
     pub fn peer_channel(
         &mut self,
         home: &Path,
@@ -48,7 +56,7 @@ impl UsageAccounts {
         let account = target
             .and_then(|v| v["oauthAccountId"].as_str())
             .filter(|id| !id.is_empty() && id.len() <= 256);
-        let stamp = files::fingerprint(&[files::identity(&home.join("llm-providers.json"))?]);
+        let stamp = Self::source_revision(home)?;
         let generation = self.observe("local:peer", channel, account, &stamp)?;
         guard.finish()?;
         Ok(generation)

@@ -214,6 +214,14 @@ pub struct PreparedInputDelivery {
 }
 
 impl PreparedInputDelivery {
+    pub fn first_runtime_override(
+        &self,
+    ) -> Option<&peer_protocol::runtime_harness::RuntimeBinding> {
+        self.inputs
+            .pending_execution
+            .first()
+            .and_then(|i| i.runtime_override.as_ref())
+    }
     pub fn has_pending_execution(&self) -> bool {
         !self.inputs.pending_execution.is_empty()
     }
@@ -1312,6 +1320,14 @@ impl NativeProjectHost {
         workspace_id: &str,
         code: &'static str,
     ) -> Result<bool, ProjectError> {
+        self.record_host_input_failure_with_runtime(workspace_id, code, None)
+    }
+    pub fn record_host_input_failure_with_runtime(
+        &self,
+        workspace_id: &str,
+        code: &'static str,
+        denial: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if !self.holds_lease(workspace_id) || !self.inputs.has_pending(workspace_id) {
             return Ok(false);
         }
@@ -1343,9 +1359,10 @@ impl NativeProjectHost {
             "代理暂时无法处理这条消息，请重试。"
         };
         let at = now_iso();
-        let meta = json!({
-            "errorCode": code,
-        });
+        let mut meta = json!({"errorCode": code});
+        if let Some(denial) = denial {
+            meta["runtimeAdmission"] = json!(denial);
+        }
         self.conversations.append_message_idempotent(
             &conv_id,
             &json!({
@@ -3791,6 +3808,14 @@ impl NativeProjectHost {
         &self,
         req: &SubmitInputRequest<'_>,
     ) -> Result<ProjectInput, ProjectError> {
+        self.submit_user_input_with_runtime(req, None)
+    }
+
+    pub fn submit_user_input_with_runtime(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<ProjectInput, ProjectError> {
         let answer_to = req.answer_to.as_deref().map(str::trim).unwrap_or("");
         if let Some(qid) = answer_to.strip_prefix("card:question:reply:") {
             let existing = self.inputs.list(req.workspace_id)?;
@@ -3805,13 +3830,22 @@ impl NativeProjectHost {
                 return Err(ProjectError::code("QUESTION_CLOSED"));
             }
         }
-        self.inputs.submit_input(req)
+        self.inputs
+            .submit_with_runtime(req, ConversationThreadTarget::MainChat, binding)
     }
 
     pub fn submit_matter_input(
         &self,
         req: &SubmitInputRequest<'_>,
         matter_id: &str,
+    ) -> Result<ProjectInput, ProjectError> {
+        self.submit_matter_input_with_runtime(req, matter_id, None)
+    }
+    pub fn submit_matter_input_with_runtime(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        matter_id: &str,
+        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
     ) -> Result<ProjectInput, ProjectError> {
         if req.answer_to.is_some() || req.history_ref.is_some() || req.history_snapshot_id.is_some()
         {
@@ -3821,8 +3855,11 @@ impl NativeProjectHost {
             .accepts_thread_input(req.workspace_id, matter_id)
             .map_err(|error| error.project_error())?;
         self.ensure_matter_thread(req.workspace_id, matter_id)?;
-        self.inputs
-            .submit_input_target(req, ConversationThreadTarget::Matter(matter_id.to_owned()))
+        self.inputs.submit_with_runtime(
+            req,
+            ConversationThreadTarget::Matter(matter_id.to_owned()),
+            binding,
+        )
     }
 
     pub(crate) fn ensure_matter_thread(

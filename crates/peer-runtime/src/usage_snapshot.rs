@@ -1,6 +1,9 @@
 //! The Core owns one accounting query for both presentation hosts. Optional CLI
 //! history is collected only after an explicit request, within its format root.
+mod classic;
+mod vendor;
 use crate::{CancellationToken, subscription_quota};
+pub use classic::ClassicProjection;
 use peer_store::{
     usage_accounts::{AccountGeneration, UsageAccounts},
     usage_index::{Filter, Source, UsageIndex},
@@ -13,9 +16,11 @@ use std::path::{Path, PathBuf};
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Query {
     pub schema_version: Option<u32>,
+    pub classic: Option<ClassicProjection>,
     pub filters: Filter,
     pub local_logs: Vec<Source>,
     pub refresh_subscription: bool,
+    pub refresh_vendor: bool,
     pub window: Option<String>,
     pub timezone: Option<String>,
 }
@@ -29,6 +34,8 @@ pub struct UnifiedUsageSnapshot {
     l2: Vec<Value>,
     l3: Value,
     l4: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classic: Option<Value>,
 }
 fn unavailable(reason: &str) -> Value {
     json!({"status":"unavailable","missingReason":reason})
@@ -68,6 +75,14 @@ pub async fn snapshot(
         query.timezone.as_deref(),
     )?;
     let channel = query.filters.group_id.clone();
+    let start_revision = channel
+        .as_ref()
+        .map(|_| UsageAccounts::source_revision(home))
+        .transpose()
+        .map_err(|_| "account_state_unavailable")?;
+    let vendor_requested = query.refresh_vendor
+        && (query.filters.account_scope.is_none()
+            && query.filters.account_usage_revision.is_none());
     let account = |channel: &str| UsageAccounts::open(home)?.peer_channel(home, channel);
     let first = channel.as_deref().and_then(|c| account(c).ok().flatten());
     let home_local = home.to_owned();
@@ -88,24 +103,32 @@ pub async fn snapshot(
             || query.filters.account_scope.is_none()
                 && query.filters.account_usage_revision.is_none()
     });
-    let (l1,l2,l4)=tokio::task::spawn_blocking({
-        let current_budget=current_budget.map(str::to_owned);
-        move||{
-            let mut index=UsageIndex::open(&home_local).ok();
-            let l1=index.as_mut().map_or_else(||unavailable("index_unavailable"),|i|layer(i,&home_local,Source::Peer,&query.filters));
-            let mut l2=Vec::new();
-            for kind in query.local_logs{
-                let os_home=std::env::var_os(if cfg!(windows) {"USERPROFILE"}else{"HOME"}).map(PathBuf::from);
-                let observation=match (index.as_mut(),os_home.as_deref()){(Some(i),Some(h))=>layer(i,h,kind,&query.filters),_=>unavailable("log_root_unavailable")};
-                l2.push(json!({"source":kind,"observation":observation}));
-            }
-            let l4=current_budget.as_deref().map_or_else(||unavailable("channel_required"),|id|
-                match peer_store::channel_budget::channel_budget(&home_local,id,None){
-                    Ok(view)=>json!({"status":"observed","currency":"USD","source":"channel_spend_budget","observedAt":now(),"budget":view}),
-                    Err(_)=>unavailable("budget_unavailable")
-                });
-            (l1,l2,l4)
+    let current_budget = current_budget.map(str::to_owned);
+    let (l1,l2,mut l4,classic) = tokio::task::spawn_blocking(move || {
+        let mut index = UsageIndex::open(&home_local).ok();
+        let l1 = match &mut index {
+            Some(index) => layer(index, &home_local, Source::Peer, &query.filters),
+            None => unavailable("index_unavailable"),
+        };
+        let mut l2 = Vec::new();
+        let os_home = std::env::var_os(if cfg!(windows) {"USERPROFILE"} else {"HOME"}).map(PathBuf::from);
+        for kind in query.local_logs {
+            let observation = match (&mut index, os_home.as_deref()) {
+                (Some(index), Some(home)) => layer(index, home, kind, &query.filters),
+                _ => unavailable("log_root_unavailable"),
+            };
+            l2.push(json!({"source":kind,"observation":observation}));
         }
+        let l4 = match current_budget.as_deref() {
+            Some(id) => match peer_store::channel_budget::channel_budget(&home_local,id,None) {
+                Ok(view) => json!({"status":if view.local_budget.is_some() {"observed"} else {"unavailable"},
+                    "currency":"USD","source":"channel_spend_budget","observedAt":now(),"budget":view}),
+                Err(_) => unavailable("budget_unavailable"),
+            },
+            None => unavailable("channel_required"),
+        };
+        let classic = query.classic.map(|view|view.collect(&home_local));
+        (l1,l2,l4,classic)
     }).await.map_err(|_|"usage_index_unavailable")?;
     let mut l3 = unavailable(if query.refresh_subscription {
         "account_unverified"
@@ -148,6 +171,28 @@ pub async fn snapshot(
             Some(_) => unavailable("account_changed"),
         };
     }
+    if query.refresh_vendor
+        && let Some(ch) = channel.as_deref()
+        && (vendor_requested || scoped)
+    {
+        let at = now();
+        match vendor::fetch(home, ch, cancel).await {
+            Ok(official) => {
+                if !official.windows.is_empty() {
+                    l3 = json!({"status":"observed","source":"official_api","observedAt":at,"windows":official.windows});
+                }
+                l4["vendor"] = json!({"source":"official_api","status":if official.balances.is_empty() && official.spend.is_empty() {"unavailable"}else{"observed"},
+                        "observedAt":at,"balances":official.balances,"spend":official.spend});
+            }
+            Err("account_changed") => return Err("account_changed"),
+            Err(code) => l4["vendor"] = unavailable(code),
+        }
+    }
+    if let Some(start) = start_revision
+        && UsageAccounts::source_revision(home).map_err(|_| "account_state_unavailable")? != start
+    {
+        return Err("account_changed");
+    }
     if let Some(ch) = channel.as_deref()
         && account(ch).map_err(|_| "account_state_unavailable")? != first
     {
@@ -164,5 +209,6 @@ pub async fn snapshot(
         l2,
         l3,
         l4,
+        classic,
     })
 }

@@ -163,6 +163,8 @@ function validateRow(row) {
   if (version === 2) {
     if (!['peer', 'codex', 'claude_code', 'acp'].includes(row.runtimeKind)
         || !['peer_provider', 'runtime_protocol'].includes(row.source)
+        || Object.hasOwn(row, 'upstreamEventId') !== Object.hasOwn(row, 'upstreamSessionId')
+        || (Object.hasOwn(row, 'upstreamEventId') && (row.source !== 'runtime_protocol' || typeof row.runtimeInstanceId !== 'string'))
         || !Object.hasOwn(row, 'runId') || !Object.hasOwn(row, 'attemptId')
         || Object.hasOwn(row, 'accountScope') !== Object.hasOwn(row, 'accountUsageRevision')
         || keys.some(k => Object.hasOwn(row, k) && (typeof row[k] !== 'string'

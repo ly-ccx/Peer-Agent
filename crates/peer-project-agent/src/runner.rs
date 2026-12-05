@@ -2813,6 +2813,37 @@ impl ProjectAgentRunner {
                     .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))
             })
             .transpose()?;
+        let requested = opts
+            .user_inputs
+            .first()
+            .and_then(|input| input.runtime_override.as_ref())
+            .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
+        let mut selected = None;
+        if direct_reissue.is_none()
+            && let Some(binding) = requested
+        {
+            crate::runtime_binding::admit(binding, peer_runtime::harness::HarnessRole::Direct)
+                .await?;
+            if binding.model.is_some() || binding.effort.is_some() {
+                let exact = peer_runtime::model_catalog::resolve_harness_model(
+                    &self.data_home,
+                    "project_agent",
+                    profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+                    binding,
+                )
+                .map_err(|e| ProjectError::new(e.code, e.detail))?;
+                selected = Some(
+                    peer_runtime::model_config::load_model(
+                        &self.data_home,
+                        &exact.selection,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|e| ProjectError::code(e.code))?,
+                );
+            }
+        }
+        let model = selected.as_ref().unwrap_or(model);
         let frozen_runtime = if direct_reissue.is_some() {
             let snapshot = conv_store.read_committed_message(
                 opts.conversation_id,
@@ -2842,10 +2873,6 @@ impl ProjectAgentRunner {
                     },
                 )?
         } else {
-            if let Some(binding) = profile.as_ref().and_then(|p| p.runtime_binding.as_ref()) {
-                peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
-                    .map_err(ProjectError::code)?;
-            }
             Some(crate::runtime_binding::freeze_direct(
                 &self.data_home,
                 profile.as_ref(),
@@ -4149,8 +4176,9 @@ impl ProjectAgentRunner {
                 recovered_call_id = Some(call_id);
                 Some(peer_runtime::model::ModelTurn::recovered_tool_call(call))
             } else {
-                match self
-                    .call_model_with_retry(
+                use peer_runtime::harness::{HarnessRuntime, PeerBuiltinHarness};
+                match PeerBuiltinHarness
+                    .drive(self.call_model_with_retry(
                         model,
                         opts.workspace_id,
                         opts.conversation_id,
@@ -4164,7 +4192,7 @@ impl ProjectAgentRunner {
                         cancel,
                         (&context_id, compaction_epoch, &fingerprints),
                         &memory_send,
-                    )
+                    ))
                     .await
                 {
                     Ok(t) => Some(t),
@@ -5403,9 +5431,8 @@ impl ProjectAgentRunner {
                 "modelProviderId": model_provider_id,
             });
             if let Some(identity) = &frozen_runtime {
-                crate::runtime_binding::attribute(
+                identity.attribute(
                     &mut attribution,
-                    identity,
                     opts.workspace_id,
                     matter_context.as_ref().and_then(|m| m["matterId"].as_str()),
                 );

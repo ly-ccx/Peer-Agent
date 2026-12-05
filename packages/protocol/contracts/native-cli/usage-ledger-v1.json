@@ -44,6 +44,8 @@
   "runtimeAttributionFields": [
     "runtimeKind",
     "runtimeInstanceId",
+    "upstreamSessionId",
+    "upstreamEventId",
     "botId",
     "matterId",
     "accountScope",

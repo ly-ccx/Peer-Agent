@@ -492,6 +492,11 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    worker_runtime: Option<(
+        peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        String,
+        Option<String>,
+    )>,
     delegated_write_scope: Option<crate::providers::WriteScope>,
     parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
@@ -539,12 +544,22 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            worker_runtime: None,
             delegated_write_scope: None,
             parent_notice: None,
         }
     }
     pub fn with_capability_overrides(mut self, overrides: CapabilityOverrides) -> Self {
         self.capability_overrides = overrides;
+        self
+    }
+    pub fn with_worker_runtime(
+        mut self,
+        identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        bot: &str,
+        matter: Option<&str>,
+    ) -> Self {
+        self.worker_runtime = Some((identity, bot.into(), matter.map(str::to_owned)));
         self
     }
     pub fn with_delegated_contract(mut self, contract: DelegatedTaskContract) -> Self {
@@ -1322,7 +1337,11 @@ impl NativeConversationRuntime {
             return Err(HostError("conversation_model_selection_changed"));
         }
         let context_binding = binding(&meta)?;
-        let attribution = json!({"id":stream,"streamId":stream,"at":at,"modelProviderId":format!("{}::{}",options.provider_id,model.model_id()),"model":model.model_id(),"providerName":model.provider(),"role":"chat"});
+        let mut attribution = json!({"id":stream,"streamId":stream,"at":at,"modelProviderId":format!("{}::{}",options.provider_id,model.model_id()),"model":model.model_id(),"providerName":model.provider(),"role":"chat"});
+        if let Some((runtime, bot, matter)) = self.worker_runtime.as_ref().filter(|_| delegated) {
+            runtime.attribute(&mut attribution, bot, matter.as_deref());
+            user_message["runtimeIdentity"] = json!(runtime);
+        }
         let identity = ConversationExecutionIdentity {
             conversation_id: conversation.clone(),
             stream_id: stream.clone(),
@@ -1561,8 +1580,15 @@ impl NativeConversationRuntime {
                 conversation_id: &conversation,
             })
             .await?;
-            let result =
-                crate::turn_loop::run(&mut host, options.max_turns, &owned, external).await?;
+            use crate::harness::{HarnessRuntime, PeerBuiltinHarness};
+            let result = PeerBuiltinHarness
+                .drive(crate::turn_loop::run(
+                    &mut host,
+                    options.max_turns,
+                    &owned,
+                    external,
+                ))
+                .await?;
             #[cfg(feature = "test-fixtures")]
             execution_fixture::at("loop_finished", &host.identity.conversation_id, "")?;
             if result.stop == crate::turn_loop::LoopStop::Replied {

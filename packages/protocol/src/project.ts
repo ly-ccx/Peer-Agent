@@ -139,6 +139,8 @@ export interface RuntimeCapabilities {
   readonly supportsBrowserNative: boolean;
   readonly supportsResume: boolean;
   readonly supportsCancel: boolean;
+  readonly supportsPreDispatchRoundLimit: boolean;
+  readonly supportsProcessTreeContainment: boolean;
   readonly quotaSource: 'subscription' | 'api_ledger' | 'log' | 'combined';
   readonly models: readonly string[];
   readonly efforts: readonly string[];
@@ -150,6 +152,7 @@ export interface RuntimeProbeResult {
   readonly version: string | null;
   readonly protocol: string | null;
   readonly capabilities: RuntimeCapabilities | null;
+  readonly admissionBlockers: readonly { code: string; missingCapability: string; reason: string }[];
   readonly diagnostic: string | null;
 }
 

@@ -1429,14 +1429,14 @@ impl ServerContext {
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
             "runtime.list" => crate::runtime_rpc::list(params),
             "runtime.probe" => crate::runtime_rpc::probe(params).await,
-            "classic.usage.stats" => classic_usage::handle_stats(self, params),
-            "classic.usage.daily" => classic_usage::handle_daily(self, params),
-            "classic.usage.day" => classic_usage::handle_day(self, params),
+            "classic.usage.stats" => classic_usage::handle_stats(self, params).await,
+            "classic.usage.daily" => classic_usage::handle_daily(self, params).await,
+            "classic.usage.day" => classic_usage::handle_day(self, params).await,
             "classic.usage.channelBudget" => classic_usage::handle_channel_budget(self, params),
             "classic.usage.saveChannelBudget" => {
                 classic_usage::handle_save_channel_budget(self, params)
             }
-            "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self),
+            "classic.usage.cacheHitRate" => classic_usage::handle_cache_hit_rate(self).await,
             "classic.skills.list" => classic_skills::handle_list(self, params),
             "classic.skills.getDetail" => classic_skills::handle_get_detail(self, params),
             "classic.skills.saveFromPrompt" => {

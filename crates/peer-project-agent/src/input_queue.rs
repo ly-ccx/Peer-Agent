@@ -38,6 +38,8 @@ pub fn input_message_id(input_id: &str) -> Result<String, ProjectError> {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInput {
     pub input_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_override: Option<peer_protocol::runtime_harness::RuntimeBinding>,
     pub workspace_id: String,
     #[serde(default, skip_serializing_if = "ConversationThreadTarget::is_main")]
     pub thread_target: ConversationThreadTarget,
@@ -380,6 +382,15 @@ impl InputQueue {
         request: &SubmitInputRequest<'_>,
         target: ConversationThreadTarget,
     ) -> Result<ProjectInput, ProjectError> {
+        self.submit_with_runtime(request, target, None)
+    }
+
+    pub(crate) fn submit_with_runtime(
+        &self,
+        request: &SubmitInputRequest<'_>,
+        target: ConversationThreadTarget,
+        runtime_override: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<ProjectInput, ProjectError> {
         let ws = request.workspace_id.trim();
         let input_id = request.input_id.trim();
         if !is_valid_workspace_id(ws) {
@@ -395,10 +406,17 @@ impl InputQueue {
         self.with_lock(ws, |lock| {
             let existing = self.read_inputs_unlocked(ws)?;
             if let Some(found) = existing.into_iter().find(|r| r.input_id == input_id) {
+                if runtime_override.is_some() && found.runtime_override.as_ref() != runtime_override
+                {
+                    return Err(ProjectError::code("input_runtime_conflict"));
+                }
                 if found.thread_target != target {
                     return Err(ProjectError::code("INPUT_THREAD_CONFLICT"));
                 }
                 return Ok(found);
+            }
+            if let Some(binding) = runtime_override {
+                binding.validate().map_err(ProjectError::code)?;
             }
             let normalized_attachments = if request.attachments.is_empty() {
                 None
@@ -428,6 +446,7 @@ impl InputQueue {
                     SourceAdmission::from_policy(policy)
                 });
             let row = ProjectInput {
+                runtime_override: runtime_override.cloned(),
                 input_id: input_id.to_owned(),
                 workspace_id: ws.to_owned(),
                 memory_proposal_epoch: source_gate.as_ref().and_then(|(_, p)| {

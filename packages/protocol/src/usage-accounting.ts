@@ -57,6 +57,8 @@ export interface NativeRuntimeUsageSnapshot {
     readonly modelProviderId: string; readonly model: string; readonly groupId?: string | null;
     readonly runtimeKind?: import('./project.ts').RuntimeKind;
     readonly runtimeInstanceId?: string;
+    readonly upstreamEventId?: string;
+    readonly upstreamSessionId?: string;
     readonly botId?: string;
     readonly matterId?: string;
     readonly accountScope?: string;

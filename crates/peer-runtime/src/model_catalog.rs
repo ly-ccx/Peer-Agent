@@ -9,7 +9,7 @@ mod session;
 pub use exec::{
     ExecSelection, ExecSelectionError, ExecSelectionErrorKind, has_role_model_config,
     resolve_catalog, resolve_desktop_model, resolve_exact_session_model, resolve_exec,
-    resolve_role_model,
+    resolve_harness_model, resolve_role_model,
 };
 pub use session::{
     ContextOption, ContextOptions, ContextSelection, SessionModelMetadata, session_models,

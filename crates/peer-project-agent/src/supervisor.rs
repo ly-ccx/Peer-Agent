@@ -64,6 +64,7 @@ mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
+mod runtime_identity;
 mod verification;
 mod worktree_lifecycle;
 pub(crate) use worktree_lifecycle::{
@@ -3078,10 +3079,9 @@ impl SessionSupervisor {
                 }
             };
             let profile = self.profiles.read_strict(workspace_id)?;
-            if let Some(binding) = profile.as_ref().and_then(|p| p.runtime_binding.as_ref()) {
-                peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
-                    .map_err(ProjectError::code)?;
-            }
+            let frozen_runtime = self
+                .worker_runtime_identity(&plan, profile.as_ref(), worker_model, &owns_lease)
+                .await?;
             let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
@@ -3369,6 +3369,7 @@ impl SessionSupervisor {
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
+                .with_worker_runtime(frozen_runtime, workspace_id, origin["matterId"].as_str())
                 .with_delegated_attachments(input_attachments, move |attachment| {
                     crate::attachments::resolve_workspace_image_data_url(
                         &image_home,

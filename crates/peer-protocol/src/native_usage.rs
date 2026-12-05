@@ -47,6 +47,8 @@ fn fields(v: &Value, list: &Value) -> bool {
 pub const RUNTIME_USAGE_FIELDS: &[&str] = &[
     "runtimeKind",
     "runtimeInstanceId",
+    "upstreamSessionId",
+    "upstreamEventId",
     "botId",
     "matterId",
     "accountScope",
@@ -69,6 +71,9 @@ pub fn valid_runtime_usage_attribution(value: &Value) -> bool {
         .iter()
         .all(|key| value[*key].is_string())
         && value.get("accountScope").is_some() == value.get("accountUsageRevision").is_some()
+        && value.get("upstreamEventId").is_some() == value.get("upstreamSessionId").is_some()
+        && (value.get("upstreamEventId").is_none()
+            || (value["source"] == "runtime_protocol" && value["runtimeInstanceId"].is_string()))
         && RUNTIME_USAGE_FIELDS.iter().all(|key| {
             value.get(*key).is_none_or(|v| {
                 v.as_str().is_some_and(|s| {

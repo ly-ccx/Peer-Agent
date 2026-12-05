@@ -6,6 +6,7 @@ use serde_json::Value;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Fact {
     pub event_id: Option<String>,
+    pub upstream_key: Option<String>,
     pub conversation_id: Option<String>,
     pub at: String,
     pub runtime_kind: Option<String>,
@@ -57,11 +58,14 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             if v["usageScope"] != "runtime_turn" {
                 return Ok(None);
             }
-            if let Some(version) = v.get("schemaVersion")
-                && !(version == 1
-                    || version == 2 && peer_protocol::valid_runtime_usage_attribution(v))
-            {
-                return Err(());
+            match v.get("schemaVersion").and_then(Value::as_u64) {
+                Some(2) if peer_protocol::valid_runtime_usage_attribution(v) => (),
+                Some(1) | None
+                    if v.get("schemaVersion").is_none_or(|n| n == 1)
+                        && peer_protocol::RUNTIME_USAGE_FIELDS
+                            .iter()
+                            .all(|k| v.get(*k).is_none()) => {}
+                _ => return Err(()),
             }
             f.at = at(&v["at"])?;
             f.event_id = Some(id(&v["id"]).ok_or(())?);
@@ -77,6 +81,20 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.attempt_id = id(&v["attemptId"]);
             f.turns = Some(1);
             let count = n(&v["providerRequestCount"])?;
+            if count == 0 {
+                return Err(());
+            }
+            if count == 1
+                && v["schemaVersion"] == 2
+                && v["source"] == "runtime_protocol"
+                && let (Some(instance), Some(session), Some(event)) = (
+                    id(&v["runtimeInstanceId"]),
+                    id(&v["upstreamSessionId"]),
+                    id(&v["upstreamEventId"]),
+                )
+            {
+                f.upstream_key = Some(serde_json::json!([instance, session, event]).to_string());
+            }
             f.provider_request_count = Some(count);
             f.input_tokens = n(&v["inputTokens"])?;
             f.output_tokens = n(&v["outputTokens"])?;
@@ -111,6 +129,10 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.at = at(&v["timestamp"])?;
             f.event_id = Some(id(&v["message"]["id"]).ok_or(())?);
             f.conversation_id = id(&v["sessionId"]);
+            if let Some(session) = &f.conversation_id {
+                f.upstream_key =
+                    Some(serde_json::json!(["local:claude", session, f.event_id]).to_string());
+            }
             f.runtime_kind = Some("claude_code".into());
             let u = &v["message"]["usage"];
             f.input_tokens = n(&u["input_tokens"])?;

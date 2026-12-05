@@ -200,7 +200,7 @@ pub async fn fetch_subscription_windows(
     }
 }
 
-async fn request_bytes(
+pub(crate) async fn request_bytes(
     network: &Network,
     method: Method,
     raw_url: &str,
@@ -248,7 +248,7 @@ async fn request_bytes(
     Some(out)
 }
 
-fn decode_bounded_json(bytes: &[u8]) -> Option<Value> {
+pub(crate) fn decode_bounded_json(bytes: &[u8]) -> Option<Value> {
     decode_json_bounded(
         bytes,
         JsonLimits {

@@ -708,6 +708,21 @@ impl BotProfileStore {
         if let Some(binding) = &binding {
             peer_runtime::harness::RuntimeCatalog::validate_binding(binding)
                 .map_err(ProjectError::code)?;
+            if binding.model.is_some() || binding.effort.is_some() {
+                let home = self
+                    .projects_dir
+                    .parent()
+                    .ok_or_else(|| ProjectError::code("invalid_data_home"))?;
+                for role in ["project_agent", "session_worker"] {
+                    peer_runtime::model_catalog::resolve_harness_model(
+                        home,
+                        role,
+                        current.model_policy.as_ref(),
+                        binding,
+                    )
+                    .map_err(|e| ProjectError::new(e.code, e.detail))?;
+                }
+            }
         }
         if current.runtime_binding == binding {
             return Ok(current);

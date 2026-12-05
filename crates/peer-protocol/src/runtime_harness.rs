@@ -1,6 +1,7 @@
 //! The control plane selects an engine by identity. Executable paths, arguments,
 //! environment variables and authorization never cross this contract.
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,9 +90,19 @@ pub struct RuntimeCapabilities {
     pub supports_browser_native: bool,
     pub supports_resume: bool,
     pub supports_cancel: bool,
+    pub supports_pre_dispatch_round_limit: bool,
+    pub supports_process_tree_containment: bool,
     pub quota_source: QuotaSource,
     pub models: Vec<String>,
     pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeAdmissionDiagnostic {
+    pub code: String,
+    pub missing_capability: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +114,7 @@ pub struct RuntimeProbeResult {
     pub protocol: Option<String>,
     pub capabilities: Option<RuntimeCapabilities>,
     pub diagnostic: Option<String>,
+    pub admission_blockers: Vec<RuntimeAdmissionDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,4 +131,27 @@ pub struct RuntimeFrozenIdentity {
     pub run_id: String,
     pub turn_id: String,
     pub attempt_id: String,
+}
+
+impl RuntimeFrozenIdentity {
+    pub fn attribute(&self, target: &mut Value, bot: &str, matter: Option<&str>) {
+        target["runtimeKind"] = json!(self.run_runtime_kind);
+        target["runtimeInstanceId"] = json!(self.runtime_instance_id);
+        target["source"] = json!(if self.run_runtime_kind == RuntimeKind::Peer {
+            "peer_provider"
+        } else {
+            "runtime_protocol"
+        });
+        target["runId"] = json!(self.run_id);
+        target["turnId"] = json!(self.turn_id);
+        target["attemptId"] = json!(self.attempt_id);
+        target["botId"] = json!(bot);
+        if let Some(id) = matter {
+            target["matterId"] = json!(id);
+        }
+        if let (Some(scope), Some(rev)) = (&self.account_scope, &self.account_usage_revision) {
+            target["accountScope"] = json!(scope);
+            target["accountUsageRevision"] = json!(rev);
+        }
+    }
 }

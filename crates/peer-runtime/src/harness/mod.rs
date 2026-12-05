@@ -1,8 +1,19 @@
 //! Engine discovery is local and non-billable. A successful initialization
 //! describes the transport independently of authorization to run a turn.
+mod admission;
+pub use admission::{HarnessRole, RuntimeDenied};
 mod claude;
+#[cfg(unix)]
+pub use claude::{ClaudeCodeHarness, ClaudeTurn};
+#[cfg(unix)]
+mod private_hook;
+#[cfg(unix)]
+pub use private_hook::run_helper;
 mod codex;
+mod driver;
 mod process;
+pub use codex::{CodexAppServerHarness, CodexObservation, CodexOperation};
+pub use driver::HarnessRuntime;
 use peer_protocol::runtime_harness::*;
 use std::{
     path::{Path, PathBuf},
@@ -15,14 +26,8 @@ impl RuntimeCatalog {
     pub fn validate_binding(binding: &RuntimeBinding) -> Result<(), &'static str> {
         binding.validate()?;
         match binding.kind {
-            RuntimeKind::Peer
-                if binding.profile_override.is_none()
-                    && binding.model.is_none()
-                    && binding.effort.is_none() =>
-            {
-                Ok(())
-            }
-            RuntimeKind::Peer => Err("runtime_selection_unverified"),
+            RuntimeKind::Peer if binding.profile_override.is_none() => Ok(()),
+            RuntimeKind::Peer => Err("runtime_profile_unavailable"),
             RuntimeKind::Acp => Err("runtime_kind_reserved"),
             RuntimeKind::Codex | RuntimeKind::ClaudeCode => {
                 let name = if binding.kind == RuntimeKind::Codex {
@@ -33,7 +38,10 @@ impl RuntimeCatalog {
                 if lookup(name).is_none() {
                     Err("runtime_not_installed")
                 } else {
-                    Err("runtime_admission_unverified")
+                    match binding.kind {
+                        RuntimeKind::Codex => Err("runtime_hard_round_limit_unverified"),
+                        _ => Err("runtime_private_approval_unverified"),
+                    }
                 }
             }
         }
@@ -59,6 +67,7 @@ impl RuntimeCatalog {
             protocol: None,
             capabilities: None,
             diagnostic: None,
+            admission_blockers: vec![],
         };
         let probe = async {
             if kind == RuntimeKind::Acp {
@@ -89,8 +98,32 @@ impl RuntimeCatalog {
                 .ok_or("runtime_invalid_version")?;
             result.version = Some(version.to_owned());
             match kind {
-                RuntimeKind::Codex => codex::handshake(&exe, dir.path()).await?,
-                RuntimeKind::ClaudeCode => claude::handshake(&exe, dir.path()).await?,
+                RuntimeKind::Codex => {
+                    let (_, caps) = tokio::try_join!(
+                        codex::handshake(&exe, dir.path()),
+                        codex::schema(&exe, dir.path())
+                    )?;
+                    result.capabilities = Some(caps);
+                    result.admission_blockers = codex_blockers(version);
+                }
+                RuntimeKind::ClaudeCode => {
+                    claude::handshake(&exe, dir.path()).await?;
+                    result.capabilities = Some(RuntimeCapabilities {
+                        supports_direct_chat: true, supports_persistent_thread: true,
+                        supports_mid_turn_steer: false, supports_approval_bridge: ApprovalBridge::ReadOnly,
+                        supports_mcp_passthrough: false, supports_browser_native:false,
+                        supports_resume: true, supports_cancel:true,
+                        supports_pre_dispatch_round_limit: false, supports_process_tree_containment: false,
+                        quota_source: QuotaSource::Log, models: vec![], efforts:vec![],
+                    });
+                    result.admission_blockers = [
+                        ("runtime_private_approval_unverified","fail_closed_hook","The installed CLI has not demonstrated a blocking command hook on all tool paths."),
+                        ("runtime_tree_containment_unverified","process_tree_containment","Containment of all descendant processes has not been verified for this installation."),
+                        ("runtime_hard_round_limit_unverified","pre_dispatch_round_limit","The handshake alone does not prove the semantics of the model-round limit."),
+                    ].into_iter().map(|(code,capability,reason)| RuntimeAdmissionDiagnostic {
+                        code:code.into(),missing_capability:capability.into(),reason:reason.into(),
+                    }).collect();
+                },
                 _ => unreachable!(),
             }
             result.protocol = Some(protocol.into());
@@ -100,6 +133,28 @@ impl RuntimeCatalog {
         result.diagnostic = probe.err().map(str::to_owned);
         result
     }
+}
+fn codex_blockers(version: &str) -> Vec<RuntimeAdmissionDiagnostic> {
+    let known = version == "0.174.0";
+    let mut reasons = vec![RuntimeAdmissionDiagnostic {
+        code: "runtime_hard_round_limit_unverified".into(),
+        missing_capability: "pre_dispatch_round_limit".into(),
+        reason: if known {
+            "Codex 0.174.0 exposes token budgets but no enforced model-round ceiling."
+        } else {
+            "This version has no verified pre-dispatch model-round ceiling."
+        }
+        .into(),
+    }];
+    if cfg!(unix) {
+        reasons.push(RuntimeAdmissionDiagnostic {
+            code: "runtime_tree_containment_unverified".into(),
+            missing_capability: "process_tree_containment".into(),
+            reason: if known { "Codex shell tools can create a separate Unix session outside the managed process group." }
+                else { "Containment of descendants that start a new session is unverified for this version." }.into(),
+        });
+    }
+    reasons
 }
 fn lookup(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -128,11 +183,14 @@ impl PeerBuiltinHarness {
                 supports_browser_native: true,
                 supports_resume: true,
                 supports_cancel: true,
+                supports_pre_dispatch_round_limit: true,
+                supports_process_tree_containment: true,
                 quota_source: QuotaSource::Combined,
                 models: Vec::new(),
                 efforts: Vec::new(),
             }),
             diagnostic: None,
+            admission_blockers: vec![],
         }
     }
 }
@@ -274,3 +332,6 @@ esac
         assert!(samples[18] <= 800000);
     }
 }
+
+#[cfg(all(test, unix))]
+mod wire_tests;
