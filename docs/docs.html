@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Learn to work with a Project Bot, follow Matters, manage Markdown memory, and use Peer from Desktop or the terminal."><link rel="icon" href="./favicon.png"><title>Peer documentation</title><script>try{var p=localStorage.getItem("peer-theme")||"system";document.documentElement.dataset.theme=p==="dark"||(p==="system"&&matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light";}catch(_){}</script><link rel="stylesheet" href="./site/site.css"></head><body data-docs="true">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Learn to use global Peer, Project Bots, Matters, group chats, the built-in browser and long-term memory."><link rel="icon" href="./favicon.png"><title>Peer documentation</title><script>try{var p=localStorage.getItem("peer-theme")||"system";document.documentElement.dataset.theme=p==="dark"||(p==="system"&&matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light";}catch(_){}</script><link rel="stylesheet" href="./site/site.css"></head><body data-docs="true">
 <a class="skip" href="#main" data-i18n="skip">Skip to content</a><header class="site-header">
     <div class="wrap header-row">
       <a class="brand" href="./" aria-label="Peer home"><img src="./logo-light.png" data-logo-light="./logo-light.png" data-logo-dark="./logo-dark.png" alt="" width="32" height="32">Peer</a>
@@ -25,6 +25,8 @@
 <a data-i18n="docs.desktop" href="#desktop">Start with Peer on Desktop</a>
 <p data-i18n="docs.nav.concepts">Working together</p>
 <a data-i18n="docs.working" href="#working">Work with a Matter</a>
+<a data-i18n="docs.workspace.heading" href="#workspace">Group chats, Pages and Automations</a>
+<a data-i18n="docs.browser.heading" href="#browser-sessions">Browser sessions and profiles</a>
 <a data-i18n="docs.memory" href="#memory">Project memory</a>
 <a data-i18n="docs.evidence" href="#evidence">Delivery and evidence</a>
 <a data-i18n="docs.permissions" href="#permissions">Local permissions</a>
@@ -42,19 +44,19 @@
 <article class="doc-page" id="welcome">
 <h1 data-i18n="docs.title">Working with Peer</h1>
 <p data-i18n="docs.intro" class="lede">A Project Bot is a standing point of contact for your repository or working folder. It carries the project’s rules, structure, decisions and previous work forward.</p>
-<p data-i18n="docs.global">Start with Peer, the built-in global Bot. Connect a model to chat without binding a workspace. Peer can summarize activity across projects and, after one-time approval, bind a folder or create a managed Project Bot. You can rename Peer, change its avatar, and choose whether it appears and stays pinned in the Bot list.</p>
+<p data-i18n="docs.global">Peer, the built-in global Bot, is pinned by default. Connect a model to chat, check which projects are active, or give one-time approval to bind a folder or create a managed Project Bot. Rename Peer, change its avatar or adjust visibility and pinning. Use New conversation on Desktop or /new in the global Bot’s terminal view to start fresh with your history intact.</p>
 <p data-i18n="docs.entry">Ask for an outcome in the main conversation or a Matter thread. The Bot can read and write files, run commands, search the web and use connected Skills and MCP tools within your permissions. It may work directly or delegate in the background. Use the Work Panel to follow Matters and delegated tasks, and the delivery card to return to verified work.</p>
 </article>
 <article class="doc-page" id="install">
 <h2 data-i18n="docs.install">Install Peer</h2>
-<p data-i18n="docs.install.body">Choose a published build for your platform and back up your complete Peer data directory before upgrading.</p>
+<p data-i18n="docs.install.body">Choose a published Desktop build for macOS, Windows or Linux x64. Linux builds provide an AppImage and a .deb. Back up ~/.peer-agent before upgrading.</p>
 <table><thead><tr><th data-i18n="docs.version.channel">Channel</th><th data-i18n="docs.version.where">Where to get it</th><th data-i18n="docs.version.experience">Interface</th></tr></thead><tbody><tr><td data-i18n="docs.version.preview">0.1 preview</td><td><a data-i18n="docs.version.releases" href="https://github.com/ly-ccx/Peer-Agent/releases">GitHub Releases</a></td><td data-i18n="docs.version.preview.body">Project Bot on Desktop and native terminal in this guide. Consult the release notes for your installed build.</td></tr><tr><td data-i18n="docs.version.stable">Stable</td><td><a href="https://github.com/ly-ccx/Peer-Agent/releases/tag/v0.0.18">0.0.18</a></td><td data-i18n="docs.version.stable.body">Classic Agent / Plan / Goal workflows.</td></tr><tr><td data-i18n="docs.version.dev">Development</td><td><a href="https://github.com/ly-ccx/Peer-Agent/tree/PeerAgent/dev/0.1.0">PeerAgent/dev/0.1.0</a></td><td data-i18n="docs.version.dev.body">Current source and workflows under development.</td></tr></tbody></table>
 <p><a data-i18n="docs.install.download" href="./index.html#get" class="button primary">Open download options</a></p>
 <p data-i18n="docs.install.cli">On Apple silicon macOS and Linux x64, install the preview CLI with the rc tag. The default npm tag installs the stable release. Release archives provide the native executable and credential helper for a direct install.</p>
 <pre><code>npm install -g @peer-agent/cli@rc
 peer --version
 peer</code></pre>
-<p data-i18n="docs.install.compat" class="callout">Use the same release instructions when upgrading Desktop and CLI. Older builds can lack support for newer data. Follow the release’s backup and rollback procedure.</p>
+<p data-i18n="docs.install.compat" class="callout">Use matching versions of Desktop and the native CLI/TUI. Follow the release notes for backup and rollback.</p>
 <p data-i18n="docs.install.progress">While Desktop downloads an update, the Bot sidebar shows the downloaded amount in MB. Hover over the progress ring for the package size, downloaded and total amounts, and current speed. The update dialog and Settings show the details directly, including full-download fallback and package verification.</p>
 </article>
 <article class="doc-page" id="desktop">
@@ -66,14 +68,14 @@ peer</code></pre>
 <li data-i18n="docs.bot.4">To start a new Matter in the same project, give the current Bot a new goal in the main conversation. Open the Work Panel to follow it.</li>
 </ol>
 <p data-i18n="docs.bot.newShortcut">In the Project Bot view, press Cmd+N on macOS or Ctrl+N on Windows and Linux to open the new Project Bot panel.</p>
-<h3 data-i18n="docs.bot.frost">Desktop appearance and document previews</h3>
-<p data-i18n="docs.bot.appearance">Peer Frost v2 has an obsidian dark and a paper-light appearance. In the Bot’s appearance settings, choose a coat and add or clear headwear and neckwear fitted to the 19° pose. Randomize picks from 3,584 combinations. The theme color carries through to the avatar backdrop and chat bubbles. On wide layouts, the conversation makes room for the Work Panel. On narrow layouts, the panel floats within the Bot’s main area.</p>
+<h3 data-i18n="docs.bot.appearanceHeading">Desktop appearance and document previews</h3>
+<p data-i18n="docs.bot.appearance">Change the theme in Settings → General. Open the avatar workshop in Bot Settings to choose a coat, headwear and neckwear, or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles.</p>
 <p data-i18n="docs.bot.preview">Open Markdown, source with line numbers or a Diff beside the conversation. For eligible file links outside the workspace, confirm a single-file, read-only preview. Peer resolves the real path and blocks links that escape the allowed boundary through symlinks.</p>
 </article>
 <article class="doc-page" id="working">
 <h2 data-i18n="docs.working">Work with a Matter</h2>
-<p data-i18n="docs.working.body">A Matter is a numbered brief for one outcome. On Desktop and in the native terminal, the Work Panel lists Matters and delegated tasks together in compact, single-line rows. Open a Matter to see its agreement, execution and discussion.</p>
-<table><thead><tr><th data-i18n="docs.matter.section">Section</th><th data-i18n="docs.matter.content">What you can read</th></tr></thead><tbody><tr><td data-i18n="docs.matter.agreement">Agreement and deliverables</td><td data-i18n="docs.matter.agreement.body">Goal, completion criteria (doneMeans), expected outputs and recorded Git lineage where available. The lineage shows repository, base branch and commit, then execution branch.</td></tr><tr><td data-i18n="docs.matter.execution">Execution and evidence</td><td data-i18n="docs.matter.execution.body">Runs, their statuses and available evidence. Open a Run to see its execution details and Coordination Log.</td></tr><tr><td data-i18n="docs.matter.discussion">Discussion and decisions</td><td data-i18n="docs.matter.discussion.body">A thread scoped to the Matter. Use it to comment, provide missing context or reply to a decision.</td></tr></tbody></table>
+<p data-i18n="docs.working.body">Delegated work with a verifiable outcome normally starts a numbered Matter. Its handbook follows the work through agreement, execution, verification and delivery. Desktop shows progress across Runs and groups evidence by type. Follow a source link to the Run or result that supports a completion criterion.</p>
+<table><thead><tr><th data-i18n="docs.matter.section">Section</th><th data-i18n="docs.matter.content">What you can read</th></tr></thead><tbody><tr><td data-i18n="docs.matter.agreement">Agreement and deliverables</td><td data-i18n="docs.matter.agreement.body">Review the goal, completion criteria and expected outputs. For Git work, check the recorded repository, base branch and commit, and execution branch.</td></tr><tr><td data-i18n="docs.matter.execution">Execution and evidence</td><td data-i18n="docs.matter.execution.body">Runs, their statuses and available evidence. Open a Run to see its execution details and Coordination Log.</td></tr><tr><td data-i18n="docs.matter.discussion">Discussion and decisions</td><td data-i18n="docs.matter.discussion.body">A thread scoped to the Matter. Use it to comment, provide missing context or reply to a decision.</td></tr></tbody></table>
 <h3 data-i18n="docs.working.lanes">Read the Work Panel</h3>
 <ul>
 <li data-i18n="docs.lane.needs">Needs You appears first when a decision is pending. Open an item to jump to the decision.</li>
@@ -88,18 +90,29 @@ peer</code></pre>
 <p data-i18n="docs.working.stop.body">Use Stop generating for a current reply and task controls for broader changes. A paused task, failed run and unknown tool outcome each have their own state. Read the recorded reason before continuing. Recovery retains unknown outcomes for inspection and avoids replaying them automatically.</p>
 <p data-i18n="docs.working.pending">Pending messages reappear in Desktop and the native terminal after a restart. If another host controls the Bot or an error blocks pending input, the conversation shows the current state and its reason.</p>
 </article>
+<article class="doc-page" id="workspace">
+<h2 data-i18n="docs.workspace.heading">Group chats, Pages and Automations</h2>
+<p data-i18n="docs.workspace.group">Create a group chat from the Bot sidebar and add two to six Bots. The stacked avatars in the header identify the members. Use the header to edit the group, and check each message for its speaker.</p>
+<p data-i18n="docs.workspace.work">Open the Desktop Work Panel next to a Bot conversation. Use Outputs and documents for Pages, including Markdown and sandboxed interactive HTML canvases. Open Automations to see scheduled Routines or read-only Watches. Routines run through the local background service.</p>
+</article>
+<article class="doc-page" id="browser-sessions">
+<h2 data-i18n="docs.browser.heading">Browser sessions and profiles</h2>
+<p data-i18n="docs.browser.targets">Use the built-in browser in the Desktop Work Panel to follow a live page. Take control to work on the page yourself, or point to an element in Design Mode, then hand control back. The Bot can use screenshots as evidence. Terminal and background work can use a separate browser profile. If a selected session is unavailable, choose a target again.</p>
+<p data-i18n="docs.browser.profiles">In Settings → Rules &amp; Permissions or Bot Settings, open Browser sessions and profiles to create or select a named profile. It retains sign-ins for the creating Bot in its workspace, one session at a time. Deleting the profile clears its sign-in data and associated grants. Review site-scoped rules under Rules &amp; Permissions.</p>
+<p data-i18n="docs.browser.attach">To use a tab from your running Chrome 144+, enable remote debugging at chrome://inspect/#remote-debugging. In Browser sessions and profiles, enter Chrome’s DevToolsActivePort path and review Chrome’s connection prompt. Choose one tab and a lifetime from 1 to 900 seconds. Give the selection ID to the Bot in the same conversation and review Peer’s one-time approval. Revoke the selection in Rules &amp; Permissions or with peer browser revoke &lt;selection-id&gt;. Expiry or disconnection leaves Chrome and its tabs open. In the Bot terminal, /browser lists live selections and /browser run &lt;selection-id&gt; &lt;request&gt; runs a turn on the selected tab.</p>
+</article>
 <article class="doc-page" id="memory">
 <h2 data-i18n="docs.memory">Project memory</h2>
-<p data-i18n="docs.memory.body">Use Memory in the Bot profile to manage global memory, this project’s memory, automatic curation and cross-project preference learning. The preview keeps the existing store on normal startup. The Markdown-first format is available to the runtime after an offline migration and uses these paths under the default data home, outside your Git repository.</p>
+<p data-i18n="docs.memory.body">Open Memory in the Bot profile to change global or per-Bot memory, automatic organization and preference learning. The preview uses the existing storage format at startup. After an offline migration to Markdown, the following files sit in Peer’s data directory outside your Git repository.</p>
 <pre><code>~/.peer-agent/projects/&lt;workspaceId&gt;/memory/
 ├── MEMORY.md
 └── topics/
     └── &lt;slug&gt;.md</code></pre>
 <ul>
-<li data-i18n="docs.memory.guide">In the Markdown format, MEMORY.md is a guide and the topic files hold details. They are readable in a text editor. Peer checks the file revision, metadata and scope before use. A manual edit can put a previously verified claim back into review.</li>
-<li data-i18n="docs.memory.recall">Existing memory search uses a rebuildable local SQLite FTS5 index. The Bot admits relevant context as needed and can reuse a stable prompt prefix with providers that support caching.</li>
-<li data-i18n="docs.memory.curation">The existing curation flow consults stored notes before writing. In the Markdown store, file anchors help check whether the source still matches a remembered fact, and writes are screened for recognizable plaintext credentials.</li>
-<li data-i18n="docs.memory.policy">Delegated work can carry a read-only memory snapshot. A revocation takes effect for memory admission before the model request is sent, including for previously captured snapshots. The Memory tab shows the effective policy.</li>
+<li data-i18n="docs.memory.guide">Read or edit the Markdown files in a text editor. MEMORY.md is the project guide, and topics holds the details. Peer checks the scope and sources before reusing a note. An edit can put a previously verified note back into review.</li>
+<li data-i18n="docs.memory.recall">Markdown memory search combines full-text, title and path matches to recall relevant notes.</li>
+<li data-i18n="docs.memory.curation">Say “remember” to suggest a long-term note. Background organization checks the source of suggestions and screens for recognizable secrets. Open Memory to review or dismiss pending suggestions.</li>
+<li data-i18n="docs.memory.policy">Saved memory controls apply before the next model request, including for previously captured memory in delegated work. The Memory tab shows the active settings.</li>
 </ul>
 </article>
 <article class="doc-page" id="evidence">
@@ -111,7 +124,7 @@ peer</code></pre>
 <h2 data-i18n="docs.permissions">Local permissions</h2>
 <p data-i18n="docs.permission.body">The model works through the request. Your machine runs local tools and applies authorization contracts. Desktop and terminal show decisions and results. Evidence records what ran and what happened.</p>
 <p data-i18n="docs.permission.model" class="callout">Peer manages project files, memory, credentials and permission records on your machine. A selected cloud provider receives the context admitted to its request, including any file excerpts you allow.</p>
-<p data-i18n="docs.permission.control">When the Bot’s direct tool use needs approval, look in the conversation where it asked. On Desktop, check the action, target and preview on the approval card, and expand it to inspect the full parameters. Direct tool steps are grouped below the reply. If a tool returns an error, check its result or the last recorded receipt before resuming interrupted work.</p>
+<p data-i18n="docs.permission.control">Check the action and target on the Desktop approval card. Deny the request, allow it once, or save a standing rule when eligible. Review or revoke standing rules under Settings → Rules &amp; Permissions or in Bot Settings. If an action fails, open its tool result before resuming.</p>
 </article>
 <article class="doc-page" id="model">
 <h2 data-i18n="docs.model">Connect a model</h2>
@@ -130,15 +143,22 @@ peer</code></pre>
 <h2 data-i18n="docs.cli">Terminal and CLI</h2>
 <h3 data-i18n="docs.cli.start" id="cli-start">Open a Bot in the terminal</h3>
 <p data-i18n="docs.cli.body">Run peer to open the Bot bound to your current folder. From an unbound folder, it opens the global Peer Bot or shows the Bot list if you’ve hidden it. Run peer --global to open Peer from any folder, even when hidden. Use /theme for Obsidian or Paper.</p>
-<p data-i18n="docs.cli.globalKeys">Press Ctrl+B or F2 to switch Bots. The global Bot carries the [Global] label. In Ctrl+P, open Global bot settings to show, hide or pin it. Press F3 to connect a model if needed.</p>
+<p data-i18n="docs.cli.globalKeys">Ctrl+B or F2 opens Chats, Pages, Routines, Vault, Bot teams and group chats. Ctrl+P opens the command palette, including global Bot visibility and pinning. F3 connects a model.</p>
 <p data-i18n="docs.cli.projectReview">When Peer asks to create a Project Bot, use the arrow or page keys to review the full folder path. Press 1 or y to approve once, 3 or n to deny, or 2 to cancel. Esc or F4 hides the review. Use F4 to reopen it. After creation, choose Open in Ctrl+P and press Enter to switch to the new Bot.</p>
 <h3 data-i18n="docs.cli.keys" id="cli-status">Navigate work and make decisions</h3>
-<table><thead><tr><th data-i18n="docs.cli.key">Key</th><th data-i18n="docs.cli.action">Action</th></tr></thead><tbody><tr><td><kbd>F4</kbd> / <kbd>F6</kbd></td><td data-i18n="docs.cli.key.panel">Toggle or focus the same Work Panel, respectively.</td></tr><tr><td><kbd>F5</kbd> / <kbd>Shift+F5</kbd></td><td data-i18n="docs.cli.key.process">Toggle the focused or latest saved tool steps in the conversation or Matter thread. Use Shift+F5 to open older steps.</td></tr><tr><td><kbd>↑</kbd> / <kbd>↓</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.open">Select and open a Matter or a Run. Use the Run breadcrumb and Esc to return.</td></tr><tr><td><kbd>1</kbd> / <kbd>2</kbd></td><td data-i18n="docs.cli.key.choose">Choose the numbered option on a Needs You card while the comment composer is out of focus. Follow the numbers shown.</td></tr><tr><td><kbd>Tab</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.comment">In Matter details, focus its comment composer with Tab and send with Enter. Comments go to that Matter’s thread.</td></tr><tr><td><kbd>c</kbd></td><td data-i18n="docs.cli.key.log">In a Run, open the Coordination Log.</td></tr><tr><td><kbd>Ctrl+B</kbd> / <kbd>Ctrl+T</kbd></td><td data-i18n="docs.cli.key.bot">Switch Bots or request execution takeover, respectively. You can send messages while Desktop holds execution.</td></tr></tbody></table>
-<h3 data-i18n="docs.cli.shell" id="cli-shell">Script against the same Matters</h3>
-<pre><code>peer bots matter list --json
-peer bots matter show "#12"
-peer bots matter comment "#12" --text "Keep the public API unchanged."</code></pre>
-<p data-i18n="docs.cli.selector">Use a Matter number such as #12 or its ID. The commands use the Bot bound to the current directory. Pass --workspace &lt;id&gt; to select a different one. Keep quotes around #12 in shell examples.</p>
+<table><thead><tr><th data-i18n="docs.cli.key">Key</th><th data-i18n="docs.cli.action">Action</th></tr></thead><tbody><tr><td><kbd>F4</kbd> / <kbd>F6</kbd></td><td data-i18n="docs.cli.key.panel">Toggle or focus the same Work Panel, respectively.</td></tr><tr><td><kbd>F5</kbd> / <kbd>Shift+F5</kbd></td><td data-i18n="docs.cli.key.process">Toggle the focused or latest saved tool steps in the conversation or Matter thread. Use Shift+F5 to open older steps.</td></tr><tr><td><kbd>↑</kbd> / <kbd>↓</kbd>, <kbd>Enter</kbd></td><td data-i18n="docs.cli.key.open">Select and open a Matter or a Run. Use the Run breadcrumb and Esc to return.</td></tr><tr><td><kbd>1–5</kbd> / <kbd>Ctrl+R</kbd></td><td data-i18n="docs.cli.key.choose">Press a displayed number on the focused decision card. Ctrl+R opens the free-answer editor.</td></tr><tr><td><kbd>Tab</kbd>, <kbd>Enter</kbd> / <kbd>Ctrl+N</kbd></td><td data-i18n="docs.cli.key.comment">Tab focuses the Matter composer. Enter sends to the main Bot. Ctrl+N starts a silent note.</td></tr><tr><td><kbd>c</kbd></td><td data-i18n="docs.cli.key.log">In a Run, open the Coordination Log.</td></tr><tr><td><kbd>Ctrl+B</kbd> / <kbd>Ctrl+T</kbd></td><td data-i18n="docs.cli.key.bot">Switch Bots or request execution takeover, respectively. You can send messages while Desktop holds execution.</td></tr></tbody></table>
+<h3 data-i18n="docs.cli.shell" id="cli-shell">Use the workspace from scripts</h3>
+<pre><code>peer matter list --json
+peer matter show "#12" --json
+peer matter send "#12" --text "Please review the latest evidence."
+peer group list --json
+peer page list --kind canvas --json
+peer routine list --json
+peer vault summary --json
+peer browser status --json
+peer browser profiles --json
+peer skills save-from-prompt --help</code></pre>
+<p data-i18n="docs.cli.selector">Use peer matter or its alias peer bots matter with a quoted Matter number or ID. peer group lists group chats, peer page lists documents and canvases, peer routine lists schedules and read-only Watches, and peer vault reads rules and approvals. Use --help to see commands for each group.</p>
 <p data-i18n="docs.cli.coordination">Run peer bots session show &lt;id&gt; --coordination to read a Run’s coordination record. Run peer bots session decide --help for the decision command’s inputs.</p>
 <p data-i18n="docs.cli.memoryPolicy">Use peer bots --json to find a workspace ID. Run peer bots memory-policy --workspace ID --json to see the effective memory policy.</p>
 <h3 data-i18n="docs.cli.other" id="cli-slash">Other terminal entry points</h3>
@@ -150,7 +170,7 @@ peer bots matter comment "#12" --text "Keep the public API unchanged."</code></p
 <article class="doc-page" id="runtime">
 <h2 data-i18n="docs.runtime">Rust Core and SDK</h2>
 <h3 data-i18n="docs.runtime.philosophy" id="runtime-philosophy">One core for the installed apps</h3>
-<p data-i18n="docs.runtime.body">Desktop, native TUI and CLI use an eight-crate Rust Core with no unsafe blocks in its own source. The core builds on macOS, Linux and Windows MSVC. The published CLI archives target Apple silicon macOS and Linux x64.</p>
+<p data-i18n="docs.runtime.body">Desktop and the native CLI/TUI share one local Rust Core. The core builds on macOS, Linux and Windows MSVC. The published CLI archives target Apple silicon macOS and Linux x64.</p>
 <h3 data-i18n="docs.runtime.chain" id="runtime-chain">From a tool request to evidence</h3>
 <pre><code>Capability Provider → Manifest → Runtime Projection
     → Tool Call → PermissionGrant → Evidence</code></pre>

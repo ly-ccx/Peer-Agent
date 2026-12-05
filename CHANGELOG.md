@@ -2,6 +2,30 @@
 
 All notable changes to Peer Agent are tracked here.
 
+## 0.1.0-rc.51 - 2026-12-05
+
+### 新增、改进与修复
+
+- #454、#455、#456、#461。桌面与原生终端默认置顶全局 Peer，可查看跨项目进展、逐次审批创建项目机器人、自定义外观与显隐，以及保留历史开启新对话。
+- #464、#470、#472、#497。独立可核验的委派任务默认建立任务手册，覆盖约定、执行、核验与交付。桌面汇集多次执行进度、来源链接和证据画廊，原生 CLI/TUI 读取同一手册。
+- #473、#476、#478。内置浏览器支持实时预览、人工接管、元素引用和截图核验。可选命名配置并管理按站点授权，或经单次批准连接 Chrome 144+ 的指定标签页。
+- #465、#466、#468、#472、#488、#495。支持两至六个机器人的群聊、Pages 的 Markdown 文档与沙箱 HTML 画布，以及后台调度的例行任务。桌面按需展示工作现场，审批卡支持拒绝、仅本次允许及符合条件时写入长期规则，规则可在设置中管理。
+- #490、#494、#503、#505、#508。记忆新增显式「记住」、待审阅候选、全局与单机器人即时开关和独立偏好学习控制。已迁移的 Markdown 记忆可读、可编辑，并支持混合全文检索。启动沿用现有存储格式。
+- #459、#462、#463、#471、#483、#489、#493、#498、#500。更新猫咪工坊、回复进展与计时、置顶区和机器人设置。改善中文输入法与草稿保存，终端统一使用原生版本。
+- #460、#469、#475、#482、#501、#502、#504、#506、#507、#508。修复模型迁移、页面和会话恢复、浏览器交还、退出收尾、操作焦点与 Windows 执行记录，改善记忆并发和三平台检查。
+- 更新官网、双语指南、产品说明和站点更新日志。升级前建议备份 `~/.peer-agent/`，桌面端与原生 CLI/TUI 使用同一版本。
+
+### Highlights (English)
+
+- #454, #455, #456, #461. The global Peer Bot is pinned by default in Desktop and the native terminal. Check cross-project activity, approve Project Bot creation one request at a time, customize visibility and appearance, and start new conversations with history intact.
+- #464, #470, #472, #497. Verifiable delegated work starts a Matter with agreement, execution, verification and delivery. Desktop brings multiple Runs, source links and an evidence gallery together. The native CLI/TUI reads the same record.
+- #473, #476, #478. The built-in browser offers live preview, manual takeover, page-element references and screenshot verification. Select a named profile and manage site-scoped permissions, or approve a time-limited connection to a selected Chrome 144+ tab.
+- #465, #466, #468, #472, #488, #495. Chat with two to six Bots, open Pages with Markdown or sandboxed HTML canvases, and schedule Routines through the local service. Desktop opens the Work Panel as needed and offers deny, allow once or an eligible standing rule on approval cards. Manage rules in Settings.
+- #490, #494, #503, #505, #508. Say “remember,” review pending suggestions, and manage immediately effective global and per-Bot memory controls and a separate preference-learning setting. Markdown-migrated memory is readable, editable and supports hybrid full-text search. Startup uses the existing storage format.
+- #459, #462, #463, #471, #483, #489, #493, #498, #500. Refresh the cat workshop, reply progress and timing, pinned Bot area and Bot Settings. Improve Chinese input and draft saving, and ship a single native terminal implementation.
+- #460, #469, #475, #482, #501, #502, #504, #506, #507, #508. Fix model migration, Page and conversation recovery, browser handback, shutdown, focus and Windows execution evidence. Improve memory concurrency and three-platform checks.
+- Update the website, bilingual guide, product overview and website changelog. Back up `~/.peer-agent/` before upgrading and use matching Desktop and native CLI/TUI versions.
+
 ## 0.1.0-rc.50 - 2026-12-02
 
 ### 新增、改进与修复
