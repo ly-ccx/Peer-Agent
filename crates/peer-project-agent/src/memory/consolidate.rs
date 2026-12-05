@@ -95,18 +95,29 @@ pub fn run(
     let batch = format!("sleep-{}", uuid::Uuid::new_v4());
     let mut expired = 0;
     let mut entries = vec![];
-    for item in rows {
-        let Some(reference) =
-            crate::matter::memory::legacy_ref(&item).filter(|r| r.scope_key == scope)
-        else {
+    let rows = rows
+        .into_iter()
+        .filter_map(|item| {
+            let reference =
+                crate::matter::memory::legacy_ref(&item).filter(|r| r.scope_key == scope)?;
+            Some((reference, item))
+        })
+        .collect::<Vec<_>>();
+    // Resolve eligibility and usage in one snapshot. Opening SQLite and
+    // preparing the same reads for each row stalls the policy writer.
+    let refs = rows
+        .iter()
+        .map(|(reference, _)| reference.clone())
+        .collect::<Vec<_>>();
+    let usage = if refs.is_empty() {
+        Default::default()
+    } else {
+        db.legacy_page_usage(&refs).map_err(err)?
+    };
+    for (reference, item) in rows {
+        let Some(&(uses, last, _)) = usage.get(&reference) else {
             continue;
         };
-        if crate::matter::MatterService::new(home)
-            .admits_memory(std::slice::from_ref(&reference))
-            .is_err()
-        {
-            continue;
-        }
         if item
             .expires_at
             .as_deref()
@@ -119,7 +130,6 @@ pub fn run(
             expired += 1;
             continue;
         }
-        let (uses, last, _) = db.usage(&reference).map_err(err)?;
         let old = last
             .or_else(|| parse_iso_ms(item.last_used_at.as_ref().unwrap_or(&item.created_at)))
             .is_some_and(|t| now.saturating_sub(t) >= super::INFERRED_STALE_MS);

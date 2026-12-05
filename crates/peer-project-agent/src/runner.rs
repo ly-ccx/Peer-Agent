@@ -3230,7 +3230,7 @@ impl ProjectAgentRunner {
                 let workspace = opts.workspace_id.to_owned();
                 move || {
                     if let Ok((_gate, policy)) =
-                        crate::memory::policy::PolicyGate::open(&home, &workspace)
+                        crate::memory::policy::PolicyGate::open_read(&home, &workspace)
                         && policy.admits_epoch(memory_epoch)
                     {
                         MemoryStore::new(&home)

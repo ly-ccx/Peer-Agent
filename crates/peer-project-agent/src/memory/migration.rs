@@ -212,6 +212,22 @@ pub fn open_memory_governance(root: &Path) -> Result<MemoryGovernance> {
     MemoryGovernance::open(root, read_purge_key(root)?).map_err(governance_error)
 }
 
+/// Open an existing store without contending for its initialization lock.
+/// An uninitialized store has neither file. A partial pair fails closed.
+pub(super) fn open_governance_for_read(root: &Path) -> Result<Option<MemoryGovernance>> {
+    let database = checked_path(root, "project-runtime/memory-governance.sqlite")?;
+    let key = checked_path(root, KEY)?;
+    match (metadata(&database)?, metadata(&key)?) {
+        (None, None) => Ok(None),
+        (Some(database), Some(key)) if database.is_file() && key.is_file() => {
+            MemoryGovernance::open_for_retrieval(root, read_purge_key(root)?)
+                .map(Some)
+                .map_err(governance_error)
+        }
+        _ => Err(failure("memory_governance_unavailable")),
+    }
+}
+
 pub(crate) fn read_purge_key(root: &Path) -> Result<[u8; 32]> {
     let path = checked_path(root, KEY)?;
     let file = open_memory_source(&path).map_err(io_error)?;

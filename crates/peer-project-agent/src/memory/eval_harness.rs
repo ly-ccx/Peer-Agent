@@ -650,14 +650,41 @@ fn legacy_drawer_reads_ten_thousand_rows_with_governance_already_initialized() {
         .unwrap();
     db.record_attribution(&reference, "turn-two", "user_corrected", 102)
         .unwrap();
+    let (_gate, policy) = policy::PolicyGate::open_read(home.path(), "ws").unwrap();
+    let runtime = home.path().join("project-runtime");
+    let _initialization =
+        peer_store::memory_migration_io::MemoryMigrationLock::acquire(&runtime).unwrap();
     let start = Instant::now();
     let page = managed::legacy_reply_rows(home.path(), rows, &json!({})).unwrap();
     let elapsed = start.elapsed();
     assert_eq!(page.len(), 10_000);
     assert_eq!(page[0]["useCount"], 1);
     assert_eq!(page[0]["correctionCount"], 1);
+    assert_eq!(
+        review::list(home.path(), &policy).unwrap()["pendingCount"],
+        0
+    );
     eprintln!("Initialized Legacy drawer N=10000 elapsed={elapsed:?}");
     assert!(elapsed < Duration::from_secs(3), "drawer took {elapsed:?}");
+}
+
+#[test]
+fn candidate_listing_does_not_initialize_a_legacy_governance_store() {
+    let home = tempfile::tempdir().unwrap();
+    let (_gate, policy) = policy::PolicyGate::open_read(home.path(), "ws").unwrap();
+    let runtime = home.path().join("project-runtime");
+    assert_eq!(
+        review::list(home.path(), &policy).unwrap(),
+        json!({"ok":true,"pendingCount":0,"candidates":[]})
+    );
+    assert!(!runtime.join("memory-governance.sqlite").exists());
+    let key = runtime.join("memory-purge.key");
+    assert!(!key.exists());
+    fs::write(&key, [1; 32]).unwrap();
+    assert_eq!(
+        review::list(home.path(), &policy).unwrap_err().code,
+        "memory_governance_unavailable"
+    );
 }
 
 #[test]

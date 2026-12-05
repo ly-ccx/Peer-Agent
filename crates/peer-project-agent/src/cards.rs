@@ -1514,7 +1514,7 @@ fn build_memory_conflict_cards(
     workspace_id: &str,
     out: &mut Vec<DraftCard>,
 ) {
-    let Ok((_gate, policy)) = crate::memory::policy::PolicyGate::open(data_home, workspace_id)
+    let Ok((_gate, policy)) = crate::memory::policy::PolicyGate::open_read(data_home, workspace_id)
     else {
         return;
     };

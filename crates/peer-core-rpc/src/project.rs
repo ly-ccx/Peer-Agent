@@ -55,12 +55,15 @@ pub fn handle_memory_governance_action(
         return Ok(ok_fail("INVALID_WORKSPACE"));
     };
     let root = &ctx.config.data_home;
+    if action == "list" {
+        let Ok((_gate, policy)) = PolicyGate::open_read(root, ws) else {
+            return Ok(ok_fail("memory_disabled"));
+        };
+        return Ok(review::list(root, &policy).unwrap_or_else(memory_fail));
+    }
     let Ok((_gate, policy)) = PolicyGate::open(root, ws) else {
         return Ok(ok_fail("memory_disabled"));
     };
-    if action == "list" {
-        return Ok(review::list(root, &policy).unwrap_or_else(memory_fail));
-    }
     let Some(project) = ctx.project_host.host().registry().get(ws).ok().flatten() else {
         return Ok(ok_fail("INVALID_WORKSPACE"));
     };

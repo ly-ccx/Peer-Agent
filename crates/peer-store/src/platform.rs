@@ -34,6 +34,50 @@ pub fn windows_process_creation_filetime(pid: u32) -> Option<u64> {
     Some(created.into())
 }
 
+#[cfg(windows)]
+pub enum WindowsProcessStart {
+    Present(u64),
+    Absent,
+    Unavailable,
+}
+
+/// Observe liveness and creation time on one process object, even during PID reuse.
+#[cfg(windows)]
+pub fn windows_live_process_start(pid: u32) -> WindowsProcessStart {
+    use WindowsProcessStart::{Absent, Present, Unavailable};
+    use winsafe::{HPROCESS, co};
+
+    // OpenProcess reports INVALID_PARAMETER for PID 0 even on a healthy system.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Unavailable;
+    }
+    let process = match HPROCESS::OpenProcess(
+        co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::SYNCHRONIZE,
+        false,
+        pid,
+    ) {
+        Ok(process) => process,
+        Err(co::ERROR::INVALID_PARAMETER) => return Absent,
+        Err(_) => return Unavailable,
+    };
+    // Win32 STILL_ACTIVE is also a valid exit code. A zero-time wait on the
+    // same handle disambiguates it and catches an exit during the time query.
+    const STILL_ACTIVE: u32 = 259;
+    match process.GetExitCodeProcess() {
+        Ok(STILL_ACTIVE) => {}
+        Ok(_) => return Absent,
+        Err(_) => return Unavailable,
+    }
+    let Ok((created, _, _, _)) = process.GetProcessTimes() else {
+        return Unavailable;
+    };
+    match process.WaitForSingleObject(Some(0)) {
+        Ok(co::WAIT::TIMEOUT) => Present(created.into()),
+        Ok(co::WAIT::OBJECT_0) => Absent,
+        _ => Unavailable,
+    }
+}
+
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

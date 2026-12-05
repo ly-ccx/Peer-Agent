@@ -9,7 +9,7 @@ use crate::{
 };
 use peer_protocol::memory::MemoryScopeKey;
 use peer_store::{SourceRevision, memory_governance::MemoryGovernance};
-use std::{collections::HashSet, fs, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 #[derive(PartialEq)]
 struct MemoryStamp {
@@ -42,43 +42,38 @@ impl MemorySearch {
         now_ms: i64,
         search: impl FnOnce(Vec<(String, Arc<SearchPartition>)>) -> T,
     ) -> T {
-        let gate = policy::PolicyGate::acquire(&store.data_home).ok();
+        let projects = store.legacy_search_projects(workspace, |ws| active_bots.contains(ws));
+        let admission = policy::PolicyGate::open_read_scopes(
+            &store.data_home,
+            workspace.unwrap_or("global"),
+            &projects,
+        );
         let mut parts = Vec::new();
-        if let Some(gate) = &gate
-            && let Ok(policy) = gate.evaluate(workspace.unwrap_or("global"))
+        if let Ok((_, policy, additional)) = &admission
             && policy.allows_legacy_read()
         {
             if let Some(user) = self.source(
                 store,
                 &store.user_file(),
                 &MemoryScopeKey::global(),
-                &policy,
+                policy,
                 now_ms,
             ) {
                 parts.push(user);
             }
-            if let Some(ws) = workspace {
-                if active_bots.contains(ws) {
-                    parts.extend(self.project(store, ws, &policy, now_ms));
-                }
-            } else if let Ok(entries) = fs::read_dir(store.data_home.join("projects")) {
-                for entry in entries.flatten() {
-                    if let Some(ws) = entry.file_name().to_str()
-                        && active_bots.contains(ws)
-                        && entry.file_type().is_ok_and(|ty| ty.is_dir())
-                        && let Ok(file) = store.project_file(ws)
-                        && file.is_file()
-                        && let Ok(policy) = gate.evaluate(ws)
-                        && policy.allows_legacy_read()
-                    {
-                        parts.extend(self.project(store, ws, &policy, now_ms));
-                    }
+            if let Some(ws) = workspace
+                && active_bots.contains(ws)
+            {
+                parts.extend(self.project(store, ws, policy, now_ms));
+            } else {
+                for policy in additional {
+                    parts.extend(self.project(store, &policy.workspace_id, policy, now_ms));
                 }
             }
         }
         self.0.finish_pass();
         let result = search(parts);
-        drop(gate);
+        drop(admission);
         result
     }
 

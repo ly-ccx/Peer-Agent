@@ -76,11 +76,10 @@ pub(crate) fn group_absent(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        if pid == 0 || pid > i32::MAX as u32 {
-            return false;
-        }
-        windows_process_snapshot(pid)
-            .is_some_and(|sys| sys.process(sysinfo::Pid::from_u32(pid)).is_none())
+        matches!(
+            peer_store::windows_live_process_start(pid),
+            peer_store::WindowsProcessStart::Absent
+        )
     }
 }
 
@@ -361,29 +360,11 @@ async fn windows_boot_id() -> Result<String, ()> {
 }
 
 #[cfg(windows)]
-fn windows_process_start(pid: u32) -> Option<String> {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return None;
-    }
-    let start = peer_store::windows_process_creation_filetime(pid)?.to_string();
+fn windows_start_token(created: u64) -> Option<String> {
+    let start = created.to_string();
     windows_filetime(&start).map(|_| format!("win-v2:{start}"))
 }
 
-#[cfg(windows)]
-fn windows_process_snapshot(pid: u32) -> Option<sysinfo::System> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let current = Pid::from_u32(std::process::id());
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[Pid::from_u32(pid), current]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    // A failed enumeration and an absent target both produce no target row.
-    // Require a known live process from this same enumeration as a witness.
-    sys.process(current)?;
-    Some(sys)
-}
 #[cfg(unix)]
 fn confirmed_absent(pid: u32) -> bool {
     rustix::process::Pid::from_raw(pid as i32)
@@ -413,15 +394,14 @@ async fn process_start(pid: u32) -> ProcessStart {
     }
     #[cfg(windows)]
     {
-        let Some(sys) = windows_process_snapshot(pid) else {
-            return ProcessStart::Unavailable;
-        };
-        if sys.process(sysinfo::Pid::from_u32(pid)).is_none() {
-            return ProcessStart::Absent;
+        use peer_store::WindowsProcessStart;
+        match peer_store::windows_live_process_start(pid) {
+            WindowsProcessStart::Present(created) => windows_start_token(created)
+                .map(ProcessStart::Present)
+                .unwrap_or(ProcessStart::Unavailable),
+            WindowsProcessStart::Absent => ProcessStart::Absent,
+            WindowsProcessStart::Unavailable => ProcessStart::Unavailable,
         }
-        windows_process_start(pid)
-            .map(ProcessStart::Present)
-            .unwrap_or(ProcessStart::Unavailable)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -432,11 +412,14 @@ pub async fn local_recorder(host_id: &str, acquired_at: &str) -> Option<Recorder
     process_recorder(std::process::id(), host_id, acquired_at).await
 }
 pub async fn process_recorder(pid: u32, host_id: &str, acquired_at: &str) -> Option<Recorder> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
     let boot = boot_id().await?;
     // The owner still holds its child handle even if the process already
     // exited and no longer appears in the Windows process enumeration.
     #[cfg(windows)]
-    let pid_start = windows_process_start(pid)?;
+    let pid_start = windows_start_token(peer_store::windows_process_creation_filetime(pid)?)?;
     #[cfg(not(windows))]
     let ProcessStart::Present(pid_start) = process_start(pid).await else {
         return None;
@@ -531,22 +514,27 @@ mod tests {
     #[tokio::test]
     async fn windows_can_record_a_quick_child_while_its_owner_holds_the_handle() {
         use std::os::windows::process::CommandExt;
-        let mut child = std::process::Command::new(
-            peer_store::windows_system_directory()
-                .unwrap()
-                .join("cmd.exe"),
-        )
-        .args(["/d", "/c", "exit", "0"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .unwrap();
-        let pid = child.id();
-        assert!(child.wait().unwrap().success());
-        let recorder = process_recorder(pid, "test-windows", "2026-12-05T00:00:00.000Z")
-            .await
-            .expect("the retained process handle keeps its creation time queryable");
-        assert_eq!(recorder.pid, pid);
-        assert!(recorder.pid_start.starts_with("win-v2:"));
+        let cmd = peer_store::windows_system_directory()
+            .unwrap()
+            .join("cmd.exe");
+        for code in [0, 259] {
+            let mut child = std::process::Command::new(&cmd)
+                .args(["/d", "/c", "exit", &code.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(code));
+            let recorder = process_recorder(pid, "test-windows", "2026-12-05T00:00:00.000Z")
+                .await
+                .expect("the retained process handle keeps its creation time queryable");
+            assert_eq!(recorder.pid, pid);
+            assert!(recorder.pid_start.starts_with("win-v2:"));
+            assert_eq!(prove(&recorder).await, RecorderProof::Dead);
+            assert!(group_absent(pid));
+            drop(child);
+        }
     }
 
     #[test]

@@ -145,7 +145,7 @@ pub(super) fn append_snapshot(
 }
 
 pub fn read_snapshots(data_home: &Path, workspace_id: &str) -> Vec<MemorySnapshot> {
-    let Ok((_gate, policy)) = super::policy::PolicyGate::open(data_home, workspace_id) else {
+    let Ok((_gate, policy)) = super::policy::PolicyGate::open_read(data_home, workspace_id) else {
         return Vec::new();
     };
     if !policy.allows_legacy_read() {
