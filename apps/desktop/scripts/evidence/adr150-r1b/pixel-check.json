@@ -64,14 +64,14 @@
         2880,
         1800
       ],
-      "sha256": "87742495367581fe2e456bd00bbc4c8fa84695768bbe24fde3630d1b2a15db43"
+      "sha256": "401e9047b65dc3e01433bfd36962075b501d9be5f9113eef7bc24b3e0ef7c87c"
     },
     "01-shell-avatars-light.png": {
       "size": [
         2880,
         1800
       ],
-      "sha256": "641ce733c266b008214c4db0aded14a29b4a6ead04a4880f4794a94180b9f511"
+      "sha256": "b79ea78efb7f8c071b1c9e7238b6a2b69280d1b5e25ae523d30e9e1f0960bda2"
     },
     "02-settings-engines-dark.png": {
       "size": [
@@ -92,29 +92,29 @@
         2880,
         1800
       ],
-      "sha256": "05c69ef1ff866c038c803648a7454bcba6ac0dab85613be99afa6b0c03eb8c5c"
+      "sha256": "c7b2ba2aa732214ccc911dcb92c9d7dff3139d319fa21eac8b2c041551b9301c"
     },
     "03-bot-drawer-runtime-light.png": {
       "size": [
         2880,
         1800
       ],
-      "sha256": "7dd2798a445c7820ada9d17b20d12c095ab637a345ed409fef6cecef53577b06"
+      "sha256": "ed27fd078776af91b62c8a959df945694ad0492e1aca1e6373145ede9776fefb"
     },
     "04-usage-4layer-dark.png": {
       "size": [
         2880,
         1800
       ],
-      "sha256": "0501c11177bd62256d5f77d6a13baa357f5a28e4fdd144a8ca78edef82bc4a31"
+      "sha256": "9c17ead057d30ef8d1e8a2604eb905cc640bc60581bc1db87782e5d5ca4cc9ff"
     },
     "04-usage-4layer-light.png": {
       "size": [
         2880,
         1800
       ],
-      "sha256": "5968dcf80ab21f03815057d1d0c208448bb3f8e262f4b38bde9111d79e5b66f8"
+      "sha256": "7e7e62b85c5c0cbf89b518f21dea7f3586baadb6859ba8501a19b686962abad1"
     }
   },
-  "candidate": "07808a15026926fd8b26825c9ea1496ab67ab8fe"
+  "candidate": "631b70e9a69d0d8be12ff18d7dc4769d6c2b87d5"
 }

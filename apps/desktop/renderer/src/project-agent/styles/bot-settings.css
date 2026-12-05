@@ -303,3 +303,11 @@
   white-space: nowrap;
   font-size: var(--ui-font-meta);
 }
+.bot-runtime-rejection {
+  background: var(--control-fill);
+  border: 1px solid var(--graphite-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  padding: 8px 10px;
+  margin-top: 4px;
+  font-size: 12px;
+}
