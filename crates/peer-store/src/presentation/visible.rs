@@ -27,24 +27,64 @@ impl From<StoreError> for DisplayReadError {
 pub struct DisplaySnapshot {
     pub source_revision: String,
     pub has_provisional: bool,
-    sources: Vec<(PathBuf, Option<files::FileIdentity>)>,
+    sources: Vec<DisplaySource>,
 }
+
+#[derive(PartialEq, Eq)]
+struct DisplaySource {
+    path: PathBuf,
+    version: Option<files::FileIdentity>,
+    key: Option<(u64, u64)>,
+}
+
+impl DisplaySource {
+    fn observe(path: PathBuf) -> Result<Self, StoreError> {
+        let version = files::identity(&path)?;
+        #[cfg(unix)]
+        let key = version.as_ref().map(|version| (version.dev, version.ino));
+        // Keep the portable version used by files::open for its lstat/fstat
+        // checks. On Windows, actual alias and path replacement checks need
+        // the volume and file index, since creation time can be shared.
+        #[cfg(windows)]
+        let key = version
+            .as_ref()
+            .map(|_| crate::platform::physical_file_key(&path))
+            .transpose()?;
+        Ok(Self { path, version, key })
+    }
+
+    fn validate(&self) -> Result<(), StoreError> {
+        if Self::observe(self.path.clone())? != *self {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok(())
+    }
+
+    fn open(&self, max: u64) -> Result<Option<(File, files::FileIdentity)>, StoreError> {
+        let read = files::open(&self.path, max)?;
+        if read.as_ref().map(|(_, version)| version) != self.version.as_ref() {
+            return Err(StoreError::VersionChanged);
+        }
+        #[cfg(windows)]
+        self.validate()?;
+        Ok(read)
+    }
+}
+
 impl DisplaySnapshot {
     pub fn validate(&self) -> Result<(), StoreError> {
-        for (path, before) in &self.sources {
-            if files::identity(path)? != *before {
-                return Err(StoreError::VersionChanged);
-            }
+        for source in &self.sources {
+            source.validate()?;
         }
         Ok(())
     }
     pub fn aliases_source(&self, path: &Path) -> Result<bool, StoreError> {
-        let candidate = files::identity(path)?;
-        Ok(candidate.is_some_and(|c| {
-            self.sources
+        let candidate = DisplaySource::observe(path.to_path_buf())?;
+        Ok(candidate.key.is_some()
+            && self
+                .sources
                 .iter()
-                .any(|(_, v)| v.as_ref().is_some_and(|v| v.dev == c.dev && v.ino == c.ino))
-        }))
+                .any(|source| source.key == candidate.key))
     }
 }
 fn projection_error(e: ProjectionError) -> StoreError {
@@ -68,11 +108,11 @@ fn limits(source: u64, selected: usize) -> ProjectionLimits {
     }
 }
 fn read_patch(
-    path: &Path,
+    source: &DisplaySource,
     content: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<Value>, StoreError> {
-    let Some((file, identity)) = files::open(path, RECORD_SOURCE)? else {
+    let Some((file, identity)) = source.open(RECORD_SOURCE)? else {
         return Ok(None);
     };
     let fields = if content {
@@ -186,8 +226,8 @@ impl ConversationStore {
             source_revision: String::new(),
             has_provisional: false,
             sources: paths
-                .iter()
-                .map(|p| Ok((p.clone(), files::identity(p)?)))
+                .into_iter()
+                .map(DisplaySource::observe)
                 .collect::<Result<_, StoreError>>()?,
         };
         let raw = self
@@ -203,7 +243,7 @@ impl ConversationStore {
         durable_jsonl::check_cancel(cancel)?;
         visitor(DisplayEvent::Metadata(&meta)).map_err(DisplayReadError::Sink)?;
         drop(meta);
-        let patch = read_patch(&paths[2], false, cancel)?;
+        let patch = read_patch(&snapshot.sources[2], false, cancel)?;
         if let Some(p) = &patch
             && (p["version"].as_f64() != Some(1.0)
                 || p["conversationId"] != id
@@ -216,10 +256,7 @@ impl ConversationStore {
         }
         let target = patch.as_ref().and_then(|p| p["messageId"].as_str());
         let mut applied = false;
-        if let Some((file, identity)) = files::open(&paths[1], 9_007_199_254_740_991)? {
-            if snapshot.sources[1].1.as_ref() != Some(&identity) {
-                return Err(StoreError::VersionChanged.into());
-            }
+        if let Some((file, identity)) = snapshot.sources[1].open(9_007_199_254_740_991)? {
             let mut reader = BufReader::with_capacity(16 * 1024, file);
             while let Some((start, length, nonempty)) =
                 line_end(&mut reader, identity.size, cancel)?
@@ -246,7 +283,7 @@ impl ConversationStore {
                 };
                 if matches!(role.as_str(), Some("user" | "assistant")) {
                     let mut overlay = if matched {
-                        read_patch(&paths[2], true, cancel)?
+                        read_patch(&snapshot.sources[2], true, cancel)?
                     } else {
                         None
                     };
@@ -291,7 +328,7 @@ impl ConversationStore {
             &snapshot
                 .sources
                 .iter()
-                .map(|(_, v)| v.clone())
+                .map(|source| source.version.clone())
                 .collect::<Vec<_>>(),
         );
         snapshot.validate()?;

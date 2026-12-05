@@ -71,7 +71,7 @@ With a data directory that has been migrated offline, the project guide `MEMORY.
 
 In the Project Bot view, press `Cmd+N` on macOS or `Ctrl+N` on Windows and Linux to open the new Project Bot panel.
 
-Desktop builds are available for macOS, Windows and Linux x64. On Linux, choose the AppImage or `.deb`. AppImage checks the update feed for its channel.
+Desktop builds are available for macOS, Windows and Linux x64. On Linux, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb`. AppImage checks `beta-linux.yml` for preview updates and `latest-linux.yml` when stable Linux updates are available.
 
 Change the theme in **Settings → General**. In Bot Settings, the avatar workshop lets you choose a coat, headwear and neckwear or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles. Open Markdown, source with line numbers or a diff beside the conversation. Eligible files outside the workspace require confirmation for a single read-only preview.
 

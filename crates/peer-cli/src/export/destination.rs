@@ -1,7 +1,7 @@
 //! Atomic publication of a human-requested reading copy, never a Store write.
 #[cfg(test)]
 mod tests;
-use peer_store::DisplaySnapshot;
+use peer_store::{DisplaySnapshot, path_dev_ino};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -20,17 +20,10 @@ struct Version {
     sample_hash: u64,
 }
 
+#[cfg(unix)]
 fn meta_dev_ino(m: &fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (m.dev(), m.ino())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        (if m.is_dir() { 2 } else { 1 }, m.creation_time())
-    }
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
 }
 
 fn version(path: &Path) -> io::Result<Option<Version>> {
@@ -42,7 +35,10 @@ fn version(path: &Path) -> io::Result<Option<Version>> {
     if !m.is_file() {
         return Err(io::Error::other("export_target_not_regular"));
     }
+    #[cfg(unix)]
     let (dev, ino) = meta_dev_ino(&m);
+    #[cfg(windows)]
+    let (dev, ino) = path_dev_ino(path)?;
     #[cfg(unix)]
     let (mtime_ns, ctime_ns) = {
         use std::os::unix::fs::MetadataExt;
@@ -178,8 +174,7 @@ fn publication_lock(parent: &Path, identity: (u64, u64), cancel: &AtomicBool) ->
     #[cfg(windows)]
     {
         use fs2::FileExt;
-        let meta = fs::metadata(parent)?;
-        if meta_dev_ino(&meta) != identity {
+        if path_dev_ino(parent)? != identity {
             return Err(io::Error::other("export_target_changed"));
         }
         // Keep the lockfile in temp_dir keyed by canonical parent path so the
@@ -304,19 +299,18 @@ impl Destination {
             original,
             path,
             before,
+            ancestor_id: path_dev_ino(&ancestor)?,
             ancestor,
-            ancestor_id: meta_dev_ino(&meta),
             permissions,
         })
     }
 
     fn current(&self) -> io::Result<()> {
-        let ancestor = fs::metadata(&self.ancestor)?;
         let same = resolved(self.original.parent().unwrap())?
             .join(self.original.file_name().unwrap())
             == self.path;
         if !same
-            || meta_dev_ino(&ancestor) != self.ancestor_id
+            || path_dev_ino(&self.ancestor)? != self.ancestor_id
             || version(&self.path)? != self.before
         {
             return Err(io::Error::other("export_target_changed"));
@@ -351,8 +345,7 @@ impl Destination {
         let parent = self.path.parent().unwrap();
         fs::create_dir_all(parent)?;
         self.current()?;
-        let parent_meta = fs::metadata(parent)?;
-        let parent_id = meta_dev_ino(&parent_meta);
+        let parent_id = path_dev_ino(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         spool.seek(SeekFrom::Start(0))?;
         let mut bytes = [0u8; 65536];
@@ -374,8 +367,7 @@ impl Destination {
             .validate()
             .map_err(|_| io::Error::other("export_source_changed"))?;
         self.current()?;
-        let after = fs::metadata(parent)?;
-        if meta_dev_ino(&after) != parent_id {
+        if path_dev_ino(parent)? != parent_id {
             return Err(io::Error::other("export_target_changed"));
         }
         if self.before.is_some() {
