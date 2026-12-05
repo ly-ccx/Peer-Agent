@@ -256,11 +256,14 @@ impl Host<'_> {
                             | "git_query_invalid_input"
                             | "git_query_path_limit"
                     )
-                    && let Some(capability) = projection.capability(&call.name) =>
+                    && projection.capability(&call.name).is_some() =>
             {
                 let argument_error = error.error.0;
                 let args = verification_args.expect("checked verification_args");
-                let capability = capability.to_owned();
+                let capability = projection
+                    .capability(&call.name)
+                    .expect("checked projection")
+                    .to_owned();
                 let detail = (argument_error == "invalid_line_range").then_some(
                     "`start_line` and `end_line` are 1-based positive integers with `end_line` >= `start_line`; omit both to read the whole file.",
                 );

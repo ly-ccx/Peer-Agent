@@ -1,0 +1,300 @@
+//! Durable local bot outbox. One connection serializes writers with the lease sequence.
+use crate::{BoundDirectory, platform};
+use peer_protocol::bot_bus::{self as wire, BotBusDeliveryEnvelope};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use std::{fs, path::Path, sync::Mutex, time::Duration};
+
+pub type Result<T> = std::result::Result<T, BusError>;
+const DAY: i64 = 86_400_000;
+#[derive(Debug)]
+pub enum BusError {
+    Storage(rusqlite::Error),
+    Io(std::io::Error),
+    Rejected(&'static str),
+}
+impl From<rusqlite::Error> for BusError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Storage(value)
+    }
+}
+impl From<std::io::Error> for BusError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+impl From<&'static str> for BusError {
+    fn from(value: &'static str) -> Self {
+        Self::Rejected(value)
+    }
+}
+impl BusError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Rejected(s) => s,
+            _ => "BUS_STORAGE_ERROR",
+        }
+    }
+}
+impl std::fmt::Display for BusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(e) => e.fmt(f),
+            Self::Io(e) => e.fmt(f),
+            Self::Rejected(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for BusError {}
+
+#[derive(Default)]
+pub struct CommittedBusChanges {
+    pub events: Vec<AuditEvent>,
+    pub wakes: Vec<(String, i64)>,
+}
+pub struct BotBusStore {
+    root: BoundDirectory,
+    identity: crate::sqlite_file::SqliteFile,
+    connection: Mutex<Connection>,
+    listener: Option<Box<dyn Fn(CommittedBusChanges) + Send + Sync>>,
+}
+pub struct BusTransaction<'a> {
+    sql: &'a Transaction<'a>,
+    changes: std::cell::RefCell<CommittedBusChanges>,
+}
+
+pub struct OutboxMessage<'a> {
+    pub id: &'a str,
+    pub issuer: &'a str,
+    pub key: &'a str,
+    pub correlation: &'a str,
+    pub created: i64,
+    pub packet: &'a [u8],
+}
+pub struct OutboxDelivery<'a> {
+    pub envelope: &'a BotBusDeliveryEnvelope,
+    pub can_wake: bool,
+    pub priority: u8,
+    pub window_ms: Option<u16>,
+}
+pub struct StoredDelivery {
+    pub recipient: String,
+    pub id: String,
+    pub ready: i64,
+    pub can_wake: bool,
+    pub merged: bool,
+}
+impl BotBusStore {
+    pub fn open(home: &Path) -> Result<Self> {
+        let root = BoundDirectory::open(home)
+            .and_then(|dir| dir.child("coordination", true))
+            .map_err(|_| BusError::Rejected("BUS_STORAGE_UNAVAILABLE"))?;
+        let file = root.path().join("bot-bus.sqlite");
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            match fs::symlink_metadata(root.path().join(format!("bot-bus.sqlite{suffix}"))) {
+                Ok(meta) if meta.is_file() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                _ => return Err("BUS_STORAGE_UNAVAILABLE".into()),
+            }
+        }
+        platform::create_new_private_file(&file)?;
+        let identity =
+            crate::sqlite_file::SqliteFile::existing(&file).map_err(|_| "BUS_STORAGE_CHANGED")?;
+        let mut db = Connection::open_with_flags(
+            file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.set_prepared_statement_cache_capacity(64);
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
+            0 => tx.execute_batch(include_str!("bot_bus_schema.sql"))?,
+            1 => {}
+            _ => return Err("BUS_SCHEMA_UNSUPPORTED".into()),
+        }
+        root.check_current().map_err(|_| "BUS_STORAGE_CHANGED")?;
+        tx.commit()?;
+        Ok(Self {
+            root,
+            identity,
+            connection: Mutex::new(db),
+            listener: None,
+        })
+    }
+    pub fn data_version(&self) -> Result<u64> {
+        let conn = self
+            .connection
+            .lock()
+            .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
+        Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
+    }
+    pub fn on_commit(&mut self, listener: impl Fn(CommittedBusChanges) + Send + Sync + 'static) {
+        self.listener = Some(Box::new(listener));
+    }
+    pub fn transaction<T>(&self, f: impl FnOnce(&BusTransaction<'_>) -> Result<T>) -> Result<T> {
+        let mut db = self
+            .connection
+            .lock()
+            .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.identity
+            .check_current()
+            .map_err(|_| "BUS_STORAGE_CHANGED")?;
+        let batch = BusTransaction {
+            sql: &tx,
+            changes: Default::default(),
+        };
+        let value = f(&batch)?;
+        let changes = batch.changes.into_inner();
+        self.root
+            .check_current()
+            .map_err(|_| "BUS_STORAGE_CHANGED")?;
+        self.identity
+            .check_current()
+            .map_err(|_| "BUS_STORAGE_CHANGED")?;
+        tx.commit()?;
+        drop(db);
+        if let Some(listener) = &self.listener {
+            listener(changes);
+        }
+        Ok(value)
+    }
+    pub fn prune(&self, now: i64) -> Result<()> {
+        let cutoff = now.saturating_sub(7 * DAY);
+        self.transaction(|tx|{
+            tx.sql.execute("DELETE FROM bus_deliveries WHERE state IN ('completed','dead_letter','expired') AND expires<?1",[cutoff])?;
+            tx.sql.execute("DELETE FROM bus_messages WHERE created<?1 AND NOT EXISTS(SELECT 1 FROM bus_deliveries WHERE message=bus_messages.id)",[cutoff])?;
+            tx.sql.execute("DELETE FROM host_leases WHERE state NOT IN ('draining','active') AND expires<?1",[cutoff])?;
+            tx.sql.execute("DELETE FROM bus_audit_log WHERE at<?1",[cutoff])?;
+            Ok(())
+        })?;
+        let db = self
+            .connection
+            .lock()
+            .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
+        db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
+    }
+}
+impl BusTransaction<'_> {
+    fn query_row<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.sql.prepare_cached(sql)?.query_row(params, read)
+    }
+    fn execute(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
+        self.sql.prepare_cached(sql)?.execute(params)
+    }
+    pub fn replay(&self, issuer: &str, key: &str, now: i64) -> Result<Option<String>> {
+        Ok(self.query_row("SELECT id FROM bus_messages WHERE issuer=?1 AND idempotency_key=?2 AND created>?3 ORDER BY created DESC LIMIT 1",params![issuer,key,now.saturating_sub(DAY)],|row|row.get(0)).optional()?)
+    }
+    pub fn insert_message(&self, m: OutboxMessage<'_>) -> Result<()> {
+        if m.packet.len() > wire::PACKET_BYTES {
+            return Err(wire::TOO_LARGE.into());
+        }
+        self.execute("INSERT INTO bus_messages(id,issuer,idempotency_key,correlation,created,packet) VALUES(?1,?2,?3,?4,?5,?6)",params![m.id,m.issuer,m.key,m.correlation,m.created,m.packet])?;
+        Ok(())
+    }
+    pub fn audit(&self, now: i64, kind: &str, subject: &str, bot: &str) -> Result<u64> {
+        let seq = self.query_row(
+            "INSERT INTO bus_audit_log(at,kind,subject,bot) VALUES(?1,?2,?3,?4) RETURNING seq",
+            params![now, kind, subject, bot],
+            |row| row.get(0),
+        )?;
+        self.changes.borrow_mut().events.push(AuditEvent {
+            seq,
+            at: now,
+            kind: kind.into(),
+            subject: subject.into(),
+            bot: bot.into(),
+        });
+        Ok(seq)
+    }
+    pub fn deliver(&self, message: &str, delivery: OutboxDelivery<'_>) -> Result<StoredDelivery> {
+        let env = delivery.envelope;
+        let recipient = &env.recipient_bot_id;
+        let now = env.received_at_ms;
+        let topic = env.topic.map(|t| {
+            serde_json::to_value(t)
+                .expect("topic")
+                .as_str()
+                .expect("string")
+                .to_owned()
+        });
+        let ready = now.saturating_add(i64::from(delivery.window_ms.unwrap_or(0)));
+        if let Some(window) = delivery.window_ms {
+            if !(250..=1000).contains(&window) || topic.is_none() {
+                return Err(wire::INVALID.into());
+            }
+            let prior: Option<(String,i64,u32)>=self.query_row(
+                "SELECT d.id,d.ready,d.coalesced FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.topic=?2 AND d.correlation=?3 AND d.state='pending' AND d.ready>?4 AND d.can_wake=?5 AND d.expires>?4 AND m.issuer=?6 ORDER BY d.ready LIMIT 1",
+                params![recipient,topic,env.correlation_id,now,delivery.can_wake,env.verified_sender.bot_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            if let Some((id, due, count)) = prior {
+                let mut merged = env.clone();
+                merged.delivery_id = id.clone();
+                merged.coalesced_count = count.checked_add(1).ok_or("BUS_COALESCE_OVERFLOW")?;
+                let bytes = wire::bounded(&merged, wire::PACKET_BYTES)?;
+                self.execute("UPDATE bus_deliveries SET message=?2,envelope=?3,coalesced=?4,expires=?5,deadline=?6,priority=max(priority,?7) WHERE id=?1",params![id,message,bytes,merged.coalesced_count,env.expires_at_ms,env.reply_contract.reply_deadline_ms,delivery.priority])?;
+                return Ok(StoredDelivery {
+                    recipient: recipient.clone(),
+                    id,
+                    ready: due,
+                    can_wake: delivery.can_wake,
+                    merged: true,
+                });
+            }
+        }
+        let unread:u32=self.query_row("SELECT count(*) FROM bus_deliveries WHERE recipient=?1 AND expires>?2 AND state IN ('pending','delivering','awaiting_async_reply')",params![recipient,now],|r|r.get(0))?;
+        if unread >= 64 {
+            return Err("BUS_INBOX_FULL".into());
+        }
+        let bytes = wire::bounded(env, wire::PACKET_BYTES)?;
+        self.execute("INSERT INTO bus_deliveries(id,message,recipient,topic,correlation,state,can_wake,priority,ready,expires,deadline,attempt,coalesced,envelope) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?8,?9,?10,?11,?12,?13)",params![env.delivery_id,message,recipient,topic,env.correlation_id,delivery.can_wake,delivery.priority,ready,env.expires_at_ms,env.reply_contract.reply_deadline_ms,env.attempt,env.coalesced_count,bytes])?;
+        if delivery.can_wake {
+            self.changes
+                .borrow_mut()
+                .wakes
+                .push((recipient.clone(), ready));
+        }
+        Ok(StoredDelivery {
+            recipient: recipient.clone(),
+            id: env.delivery_id.clone(),
+            ready,
+            can_wake: delivery.can_wake,
+            merged: false,
+        })
+    }
+    pub fn claim(&self, recipient: &str, now: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
+        let mut query=self.sql.prepare_cached("SELECT d.id,d.envelope,d.attempt FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=1 AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) AND ready<=?2 AND expires>?2 AND (deadline IS NULL OR deadline>?2) ORDER BY priority DESC,ready,d.id LIMIT 4")?;
+        let rows = query.query_map(params![recipient, now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, u8>(2)?,
+            ))
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (id, packet, attempt) = row?;
+            let mut env: BotBusDeliveryEnvelope = wire::decode(&packet, wire::PACKET_BYTES)?;
+            env.attempt = attempt;
+            self.execute(
+                "UPDATE bus_deliveries SET state='delivering' WHERE id=?1",
+                [id],
+            )?;
+            result.push(env);
+        }
+        Ok(result)
+    }
+}
+
+mod leases;
+mod lifecycle;
+pub use leases::{LeaseChange, LeaseRequest, StoredLease, WorkerRegistration};
+pub use lifecycle::{AuditEvent, DeliveryAction};

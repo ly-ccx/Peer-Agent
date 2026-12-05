@@ -2356,6 +2356,7 @@ mod tests {
                     brief: "Check unknown outcome".into(),
                     kind: "code".into(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("c1".into()),
@@ -2593,6 +2594,7 @@ mod tests {
                     brief: "Cleanup".into(),
                     kind: "code".into(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("c1".into()),

@@ -1295,6 +1295,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 brief: "Finish manual task".into(),
                 kind: "implement".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("m1".into()),
@@ -1362,6 +1363,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 brief: "Paused then resumed".into(),
                 kind: "implement".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec![],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("m2".into()),
@@ -1811,6 +1813,7 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
                 brief: "Write hello.txt".into(),
                 kind: "implement".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("f1".into()),
@@ -2081,6 +2084,7 @@ async fn decide_approval_plan_live_worker_and_policy_drift() {
                 brief: "Attempt write drift.txt".into(),
                 kind: "implement".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("m-drift".into()),
@@ -2213,6 +2217,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
                 brief: "Check close claim".into(),
                 kind: "code".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c1".into()),

@@ -358,6 +358,7 @@ impl ProjectHostRuntime {
                                     text: &input.text,
                                     attachments,
                                     context: IsolatedBotContext {
+                                        bus_origin: None,
                                         public_history: Some(context),
                                         background: background.is_some(),
                                         allow_quiet: true,

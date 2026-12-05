@@ -71,6 +71,7 @@ pub struct CuratorCandidate {
 
 #[derive(Debug, Clone, Default)]
 pub struct AdmissionContext {
+    pub source_origin: peer_protocol::memory::MemorySourceOrigin,
     pub learn_preferences: bool,
     pub entailed_claims: HashSet<(String, String, String)>,
     pub resolvable_refs: HashSet<String>,
@@ -309,6 +310,13 @@ pub fn decide_memory_admission(raw: &Value, ctx: &AdmissionContext) -> Admission
         confirmed_count: count,
     };
 
+    if matches!(
+        ctx.source_origin,
+        peer_protocol::memory::MemorySourceOrigin::InterBotMail
+            | peer_protocol::memory::MemorySourceOrigin::HostBroadcast
+    ) {
+        return reject("source_not_admitted");
+    }
     let item = match validate_curator_candidate(raw) {
         Ok(c) => c,
         Err(reason) => return reject(reason),

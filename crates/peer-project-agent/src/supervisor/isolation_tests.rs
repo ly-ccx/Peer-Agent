@@ -47,6 +47,7 @@ impl Fixture {
             brief: "Make a change in Peer-Agent at origin/not-a-ref.".to_owned(),
             kind: "code".to_owned(),
             read_only: false,
+            resource_tags: Vec::new(),
             required_capabilities: vec!["local.file.write".to_owned()],
             success_criteria: vec![SpawnCriterion {
                 id: None,

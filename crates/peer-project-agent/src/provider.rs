@@ -47,6 +47,7 @@ pub struct TurnExecutionState {
     pub turn_id: String,
     pub kind: String,
     pub(crate) allow_quiet: bool,
+    pub(crate) bus_parent: Option<String>,
     pub current_input_anchors: Vec<String>,
     pub current_input_id: String,
     pub(crate) quote_scope: QuoteScope,
@@ -199,6 +200,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                             "enum": ["read_only", "code_edit", "code_edit_and_shell", "web_research"],
                             "description": "High-level capability intent preset (preferred over raw requiredCapabilities). `web_research` grants built-in read-only `local.web.search` and `local.web.fetch` even when readOnly=true; write/shell presets remain ignored when readOnly=true."
                         },
+                        "resourceTags": {"type":"array","maxItems":16,"items":{"type":"string"},"description":"Declared managed resources, e.g. cargo, gpu or port:3000."},
                         "requiredCapabilities": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -955,6 +957,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
         manifests.extend(crate::matter::tools::manifests());
+        manifests.extend(crate::bot_bus::tools::manifests());
         manifests
     }
 
@@ -969,6 +972,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             && !capability.starts_with("local.memory.")
             && !capability.starts_with("local.objective.")
             && !capability.starts_with("local.continuity.")
+            && !crate::bot_bus::tools::CAPABILITIES.contains(&capability)
             && !crate::matter::tools::CAPABILITIES.contains(&capability)
             && capability != INTERACTIVE_INSPECT_CAPABILITY
         {
@@ -1003,6 +1007,11 @@ struct PreparedProjectEffect {
 impl PreparedEffect for PreparedProjectEffect {
     fn args(&self) -> &Value {
         &self.args
+    }
+
+    fn requires_once_approval(&self) -> bool {
+        self.capability == "local.host.lease.request"
+            && self.args["ttlMs"].as_u64().is_some_and(|ms| ms > 900_000)
     }
 
     fn permission(&self) -> ProviderPermission {
@@ -1041,6 +1050,26 @@ impl PreparedEffect for PreparedProjectEffect {
                 });
             let res = if lease_changed {
                 Err(ProjectError::code("LEASE_REQUIRED").into())
+            } else if crate::bot_bus::tools::CAPABILITIES.contains(&self.capability.as_str()) {
+                (|| -> Result<_, ProjectError> {
+                    let state = self
+                        .state
+                        .lock()
+                        .map_err(|_| ProjectError::code("TURN_UNAVAILABLE"))?;
+                    let epoch = self
+                        .lease_epoch
+                        .as_deref()
+                        .filter(|e| self.coordination.holds_generation(&state.workspace_id, e))
+                        .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+                    crate::bot_bus::tools::execute(
+                        self.supervisor.scheduler().bus()?,
+                        &self.capability,
+                        &self.args,
+                        &state,
+                        epoch,
+                    )
+                })()
+                .map_err(Into::into)
             } else if self.capability.starts_with("local.memory.")
                 || (self.capability == ACTIVATE_SKILL_PACK_CAPABILITY
                     && self.args["packs"].as_array().is_some_and(|packs| {
@@ -2485,6 +2514,11 @@ fn spawn_from_args(
         brief,
         kind,
         read_only,
+        resource_tags: crate::bot_bus::declared_tags(args.get("resourceTags").or_else(|| {
+            superseded_plan
+                .as_ref()
+                .and_then(|p| p["delegationOrigin"].get("resourceTags"))
+        }))?,
         required_capabilities: required_caps,
         success_criteria: criteria,
         priority,

@@ -1,0 +1,345 @@
+use super::*;
+use serde::Serialize;
+use wire::{BotBusAckAndReply, BotBusDeliveryEnvelope};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEvent {
+    pub seq: u64,
+    pub at: i64,
+    pub kind: String,
+    pub subject: String,
+    pub bot: String,
+}
+pub struct DeliveryAction {
+    pub envelope: BotBusDeliveryEnvelope,
+    pub message: String,
+    pub reason: &'static str,
+}
+
+impl BusTransaction<'_> {
+    pub fn cursor(&self) -> Result<u64> {
+        Ok(
+            self.query_row("SELECT COALESCE(max(seq),0) FROM bus_audit_log", [], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    pub fn bind_turn(&self, batch: &[BotBusDeliveryEnvelope], conversation: &str) -> Result<()> {
+        for item in batch {
+            if self.execute(
+                "UPDATE bus_deliveries SET conversation=?2 WHERE id=?1 AND state='delivering'",
+                params![item.delivery_id, conversation],
+            )? != 1
+            {
+                return Err("BUS_DELIVERY_CHANGED".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delivery_detail(&self, id: &str) -> Result<serde_json::Value> {
+        let (message, env, state) = self.delivery(id)?;
+        let (conversation, receipt, attempt): (Option<String>, Option<Vec<u8>>, u8) = self
+            .query_row(
+                "SELECT conversation,receipt,attempt FROM bus_deliveries WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let receipt = receipt
+            .map(|bytes| wire::decode::<BotBusAckAndReply>(&bytes, wire::REPLY_BYTES))
+            .transpose()?;
+        Ok(
+            serde_json::json!({"messageId":message,"envelope":env,"state":state,"attempt":attempt,"conversationId":conversation,"receipt":receipt}),
+        )
+    }
+
+    pub fn read_passive(&self, bot: &str, at: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
+        let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope FROM bus_deliveries d JOIN bus_messages m ON d.message=m.id
+            WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=0 AND d.expires>?2 AND d.ready<=?2
+            AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer)) ORDER BY d.priority DESC,d.ready,d.id LIMIT 4")?;
+        let rows = stmt
+            .query_map(params![bot, at], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut passive = Vec::with_capacity(rows.len());
+        for (id, bytes) in rows {
+            passive.push(wire::decode(&bytes, wire::PACKET_BYTES)?);
+            self.execute(
+                "UPDATE bus_deliveries SET state='completed' WHERE id=?1",
+                [&id],
+            )?;
+            self.audit(at, "passive_read", &id, bot)?;
+        }
+        Ok(passive)
+    }
+
+    pub fn trace(&self, after: u64, limit: u16) -> Result<Vec<AuditEvent>> {
+        let mut q = self.sql.prepare_cached(
+            "SELECT seq,at,kind,subject,bot FROM bus_audit_log WHERE seq>?1 ORDER BY seq LIMIT ?2",
+        )?;
+        Ok(q.query_map(params![after, limit.clamp(1, 256)], |r| {
+            Ok(AuditEvent {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                kind: r.get(2)?,
+                subject: r.get(3)?,
+                bot: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn mute(&self, scope: &str, enabled: bool, now: i64) -> Result<()> {
+        if enabled {
+            self.execute("INSERT OR IGNORE INTO bus_mutes VALUES(?1)", [scope])?;
+        } else {
+            self.execute("DELETE FROM bus_mutes WHERE bot=?1", [scope])?;
+        }
+        self.audit(now, "mute_changed", scope, scope)?;
+        Ok(())
+    }
+    pub fn mutes(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.sql.prepare_cached("SELECT bot FROM bus_mutes")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn rate(&self, bot: &str, wake_broadcast: bool, now: i64) -> Result<()> {
+        let (bucket, capacity, period) = if wake_broadcast {
+            ("broadcast", 2.0, 600_000.0)
+        } else {
+            ("mail", 10.0, 3_000.0)
+        };
+        let current: Option<(f64, i64)> = self
+            .query_row(
+                "SELECT tokens,at FROM bus_rates WHERE bot=?1 AND bucket=?2",
+                params![bot, bucket],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let tokens = if let Some((tokens, at)) = current {
+            let elapsed = now.saturating_sub(at).max(0);
+            if wake_broadcast && elapsed < 15_000 {
+                return Err("BUS_RATE_LIMITED".into());
+            }
+            (tokens + elapsed as f64 / period).min(capacity)
+        } else {
+            capacity
+        };
+        if tokens < 1.0 {
+            return Err("BUS_RATE_LIMITED".into());
+        }
+        self.execute("INSERT INTO bus_rates VALUES(?1,?2,?3,?4) ON CONFLICT(bot,bucket) DO UPDATE SET tokens=excluded.tokens,at=excluded.at",params![bot,bucket,tokens-1.0,now])?;
+        Ok(())
+    }
+    pub fn check_route(
+        &self,
+        sender: &str,
+        to: &str,
+        correlation: &str,
+        now: i64,
+        merged: bool,
+    ) -> Result<()> {
+        let cutoff = now.saturating_sub(60_000);
+        self.execute("DELETE FROM bus_routes WHERE at<=?1", [cutoff])?;
+        let rounds:u32=self.query_row("SELECT min((SELECT count(*) FROM bus_routes WHERE issuer=?1 AND recipient=?2 AND correlation=?3),(SELECT count(*) FROM bus_routes WHERE issuer=?2 AND recipient=?1 AND correlation=?3))",params![sender,to,correlation],|r|r.get(0))?;
+        if rounds >= 6 {
+            return Err(wire::LOOP.into());
+        }
+        if !merged {
+            self.execute(
+                "INSERT INTO bus_routes VALUES(?1,?2,?3,?4)",
+                params![sender, to, correlation, now],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn message(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .query_row("SELECT packet FROM bus_messages WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+    pub fn delivery(&self, id: &str) -> Result<(String, BotBusDeliveryEnvelope, String)> {
+        let (message, packet, state): (String, Vec<u8>, String) = self
+            .query_row(
+                "SELECT message,envelope,state FROM bus_deliveries WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or("BUS_DELIVERY_NOT_FOUND")?;
+        Ok((message, wire::decode(&packet, wire::PACKET_BYTES)?, state))
+    }
+    pub fn reply(
+        &self,
+        bot: &str,
+        ack: &BotBusAckAndReply,
+        now: i64,
+    ) -> Result<Option<DeliveryAction>> {
+        let (message, env, state) = self.delivery(&ack.delivery_id)?;
+        if env.recipient_bot_id != bot {
+            return Err("BUS_NOT_RECIPIENT".into());
+        }
+        if state == "completed" {
+            let prior: Option<Vec<u8>> = self.query_row(
+                "SELECT receipt FROM bus_deliveries WHERE id=?1",
+                [&ack.delivery_id],
+                |r| r.get(0),
+            )?;
+            if prior.as_deref() == Some(wire::bounded(ack, wire::REPLY_BYTES)?.as_slice()) {
+                return Ok(None);
+            }
+        }
+        if !matches!(state.as_str(), "delivering" | "awaiting_async_reply")
+            || env.expires_at_ms <= now
+            || !env.reply_contract.expects_reply
+            || env
+                .reply_contract
+                .reply_deadline_ms
+                .is_none_or(|d| d <= now)
+            || !env
+                .reply_contract
+                .allowed_dispositions
+                .contains(&ack.disposition)
+        {
+            return Err("BUS_REPLY_CLOSED".into());
+        }
+        self.execute(
+            "UPDATE bus_deliveries SET state='completed',receipt=?2 WHERE id=?1",
+            params![ack.delivery_id, wire::bounded(ack, wire::REPLY_BYTES)?],
+        )?;
+        self.audit(now, "replied", &ack.delivery_id, bot)?;
+        Ok(Some(DeliveryAction {
+            message,
+            envelope: env,
+            reason: "reply",
+        }))
+    }
+    pub fn finish(
+        &self,
+        id: &str,
+        now: i64,
+        busy: bool,
+        error: Option<&str>,
+    ) -> Result<Option<DeliveryAction>> {
+        let (message, env, state) = self.delivery(id)?;
+        if state != "delivering" {
+            return Ok(None);
+        }
+        let attempt: u8 = self.query_row(
+            "SELECT attempt FROM bus_deliveries WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let (next, delay, inc, kind) = match error {
+            _ if busy => ("pending", 250, 0, "recipient_busy"),
+            Some(
+                "quota"
+                | "authentication"
+                | "model_auth_rejected"
+                | "model_quota_exhausted"
+                | "insufficient_quota"
+                | "gemini_spend_or_quota_exhausted",
+            ) => ("dead_letter", 0, 0, "recipient_unavailable"),
+            Some(
+                "model_timeout"
+                | "MODEL_TIMEOUT"
+                | "model_transport_failed"
+                | "model_stream_interrupted",
+            ) if attempt >= 2 => ("dead_letter", 0, 0, "recipient_unavailable"),
+            Some(_) if attempt >= 3 => ("dead_letter", 0, 0, "recipient_unavailable"),
+            Some(_) => ("pending", 500, 1, "delivery_retry"),
+            None if env.reply_contract.expects_reply => {
+                ("awaiting_async_reply", 0, 0, "turn_completed_without_reply")
+            }
+            None => ("completed", 0, 0, "delivered"),
+        };
+        self.execute(
+            "UPDATE bus_deliveries SET state=?2,ready=?3,attempt=attempt+?4 WHERE id=?1",
+            params![id, next, now.saturating_add(delay), inc],
+        )?;
+        if let Some(code) = error
+            .filter(|s| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            self.audit(now, code, id, &env.recipient_bot_id)?;
+        }
+        self.audit(now, kind, id, &env.recipient_bot_id)?;
+        Ok(
+            (next == "dead_letter" && env.envelope_kind != wire::EnvelopeKind::LeaseSystemNotice)
+                .then_some(DeliveryAction {
+                    message,
+                    envelope: env,
+                    reason: kind,
+                }),
+        )
+    }
+    pub fn recover_deliveries(&self, now: i64, startup: bool) -> Result<Vec<DeliveryAction>> {
+        let mut stmt=self.sql.prepare_cached("SELECT id,message,envelope,deadline FROM bus_deliveries WHERE state IN ('pending','delivering','awaiting_async_reply') AND (expires<=?1 OR deadline<=?1 OR (?2 AND state='delivering' AND attempt>=3))")?;
+        let mut actions = Vec::new();
+        let rows = stmt
+            .query_map(params![now, startup], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, message, bytes, deadline) in rows {
+            let env: BotBusDeliveryEnvelope = wire::decode(&bytes, wire::PACKET_BYTES)?;
+            let expired = env.expires_at_ms <= now || deadline.is_some_and(|d| d <= now);
+            let reason = if expired {
+                "reply_timeout"
+            } else {
+                "recipient_unavailable"
+            };
+            self.execute(
+                "UPDATE bus_deliveries SET state=?2 WHERE id=?1",
+                params![id, if expired { "expired" } else { "dead_letter" }],
+            )?;
+            self.audit(
+                now,
+                if expired { "expired" } else { reason },
+                &id,
+                &env.recipient_bot_id,
+            )?;
+            if env.reply_contract.expects_reply {
+                actions.push(DeliveryAction {
+                    message,
+                    envelope: env,
+                    reason,
+                });
+            }
+        }
+        if startup {
+            self.execute("UPDATE bus_deliveries SET state='pending',attempt=attempt+1 WHERE state='delivering'",[])?;
+        }
+        Ok(actions)
+    }
+    pub fn ready(&self, now: i64) -> Result<Vec<String>> {
+        let mut stmt=self.sql.prepare_cached("SELECT DISTINCT recipient FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE state='pending' AND can_wake=1 AND ready<=?1 AND expires>?1 AND (deadline IS NULL OR deadline>?1) AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer))")?;
+        Ok(stmt
+            .query_map([now], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn maintenance_due(&self, now: i64) -> Result<bool> {
+        Ok(self.query_row("SELECT EXISTS(SELECT 1 FROM bus_deliveries WHERE state IN ('pending','delivering','awaiting_async_reply') AND (expires<=?1 OR deadline<=?1))
+          OR EXISTS(SELECT 1 FROM host_leases WHERE state IN ('draining','active'))
+          OR EXISTS(SELECT 1 FROM worker_registrations) OR EXISTS(SELECT 1 FROM lease_waiters)",[now],|r|r.get(0))?)
+    }
+    pub fn lease_sender(&self, id: &str, holder: &str) -> Result<Option<wire::VerifiedSender>> {
+        let bytes: Option<Vec<u8>> = self.query_row("SELECT d.envelope FROM bus_deliveries d JOIN bus_messages m ON m.id=d.message WHERE d.correlation=?1 AND m.issuer=?2 ORDER BY m.created LIMIT 1",params![id,holder],|r|r.get(0)).optional()?;
+        Ok(bytes
+            .map(|b| wire::decode::<BotBusDeliveryEnvelope>(&b, wire::PACKET_BYTES))
+            .transpose()?
+            .map(|e| e.verified_sender))
+    }
+    pub fn next_due(&self, now: i64) -> Result<Option<i64>> {
+        Ok(self.query_row("SELECT min(due) FROM (SELECT min(ready) AS due FROM bus_deliveries WHERE state='pending' AND can_wake=1 AND ready>?1 UNION ALL SELECT min(deadline) FROM bus_deliveries WHERE state IN ('pending','delivering','awaiting_async_reply') UNION ALL SELECT min(expires) FROM bus_deliveries WHERE state IN ('pending','delivering','awaiting_async_reply') UNION ALL SELECT min(min(expires,heartbeat+60000,CASE WHEN state='draining' THEN drain_until ELSE expires END)) FROM host_leases WHERE state IN ('active','draining'))",[now],|r|r.get(0))?)
+    }
+}

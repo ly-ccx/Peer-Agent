@@ -359,6 +359,8 @@ impl ExecutionMode {
 pub(super) struct Dispatch {
     execution_mode: ExecutionMode,
     instruction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resource_tags: Vec<String>,
     #[serde(default)]
     required_capabilities: Vec<String>,
     session_id: Option<String>,
@@ -411,6 +413,7 @@ impl MatterService {
     ) -> Result<MatterCommit> {
         validate_text(&request.instruction, 3000)?;
         if request.session_id.is_some() != request.expected_epoch.is_some()
+            || crate::bot_bus::validate_tags(&request.resource_tags).is_err()
             || request.required_capabilities.len() > 24
             || request
                 .isolation
@@ -589,6 +592,7 @@ impl MatterService {
                     }
                     .to_owned(),
                     read_only,
+                    resource_tags: request.resource_tags.clone(),
                     required_capabilities: capabilities,
                     success_criteria: criteria,
                     priority: "normal".to_owned(),
@@ -863,6 +867,7 @@ mod tests {
         let request = || Dispatch {
             execution_mode: ExecutionMode::Write,
             instruction: "Run the checks".into(),
+            resource_tags: Vec::new(),
             required_capabilities: vec![],
             session_id: None,
             expected_epoch: None,
@@ -1186,6 +1191,7 @@ mod tests {
         let request = |mode, commit| Dispatch {
             execution_mode: mode,
             instruction: "Check changes".into(),
+            resource_tags: Vec::new(),
             required_capabilities: Vec::new(),
             session_id: None,
             expected_epoch: None,

@@ -814,6 +814,9 @@ impl CoreEngine {
             project_host.set_routine_clock(clock);
         }
         if daemon_meta.is_some() {
+            project_host
+                .start_bot_bus()
+                .map_err(|e| io::Error::other(e.detail))?;
             project_host.start_groups();
             project_host.start_routines(Arc::clone(&routine_wake));
         }
@@ -1282,7 +1285,9 @@ impl ServerContext {
                     snapshot.metadata.is_some_and(|meta| {
                         matches!(
                             meta["role"].as_str(),
-                            Some("matter_thread" | "group_speaker" | "routine_run")
+                            Some(
+                                "matter_thread" | "group_speaker" | "bus_delivery" | "routine_run"
+                            )
                         )
                     })
                 })
@@ -1292,6 +1297,15 @@ impl ServerContext {
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if method.starts_with("bus.") || method.starts_with("lease.") {
+            let ctx = self.clone();
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                crate::bot_bus_rpc::handle(&ctx, &method, params)
+            })
+            .await
+            .map_err(|_| RpcError::internal_error("BUS_STORAGE_UNAVAILABLE"))?;
+        }
         if let Some(method) = method.strip_prefix("routine.") {
             let ctx = Arc::clone(self);
             let method = method.to_owned();

@@ -290,7 +290,9 @@ impl NativeProjectHost {
             .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
         let at = now_iso();
         use peer_protocol::memory::MemorySourceOrigin;
-        let (role, origin) = if turn.context.background {
+        let (role, origin) = if let Some((origin, _)) = &turn.context.bus_origin {
+            ("bus_delivery", *origin)
+        } else if turn.context.background {
             ("routine_run", MemorySourceOrigin::DaemonRoutine)
         } else {
             ("group_speaker", MemorySourceOrigin::GroupChat)
@@ -628,6 +630,11 @@ impl NativeProjectHost {
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if self.coordination.heartbeat(workspace_id, now_ms)? {
+            if let Some(bus) = self.supervisor.scheduler().existing_bus()
+                && let Some(epoch) = self.lease_epoch(workspace_id)
+            {
+                bus.heartbeat_holder(workspace_id, &epoch)?;
+            }
             return Ok(LeaseStatus::Acquired { took_over: false });
         }
         // A recovery receipt belongs to the lease generation that ran it.
@@ -2546,6 +2553,7 @@ impl NativeProjectHost {
                 brief: brief.clone(),
                 kind: "research".to_owned(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: caps.clone(),
                 success_criteria: criteria,
                 priority: "normal".to_owned(),
@@ -3131,6 +3139,7 @@ impl NativeProjectHost {
                     brief: t["brief"].as_str().unwrap_or(&obj.outcome).to_owned(),
                     kind: t["kind"].as_str().unwrap_or("other").to_owned(),
                     read_only: t["readOnly"].as_bool().unwrap_or(true),
+                    resource_tags: Vec::new(),
                     required_capabilities: req_caps,
                     success_criteria: criteria,
                     priority: t["priority"].as_str().unwrap_or("normal").to_owned(),
@@ -3630,6 +3639,7 @@ impl NativeProjectHost {
                 brief: brief.clone(),
                 kind: "docs".to_owned(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec![
                     "local.file.write".to_owned(),
                     "local.file.read".to_owned(),
@@ -4910,6 +4920,7 @@ mod tests {
                     brief: "Do manual task".to_owned(),
                     kind: "implement".to_owned(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec![],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("m1".to_owned()),

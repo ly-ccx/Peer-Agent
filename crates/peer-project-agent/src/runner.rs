@@ -182,6 +182,7 @@ pub(crate) struct TurnAdmission<'a> {
 
 #[derive(Debug, Clone)]
 pub struct IsolatedBotContext {
+    pub bus_origin: Option<(peer_protocol::memory::MemorySourceOrigin, String)>,
     pub public_history: Option<Value>,
     pub background: bool,
     pub allow_quiet: bool,
@@ -3634,6 +3635,7 @@ impl ProjectAgentRunner {
             conversation_id: opts.conversation_id.to_owned(),
             turn_id: turn_id.clone(),
             kind: opts.kind.to_owned(),
+            bus_parent: isolated.and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
             allow_quiet: isolated.is_some_and(|context| context.allow_quiet),
             current_input_anchors: current_input_anchors.clone(),
             current_input_id,
@@ -3919,8 +3921,14 @@ impl ProjectAgentRunner {
                 Some((executor.projection_guard()?, capability_policy.clone()));
         }
         let mounted = direct.as_mut().map_or_else(Vec::new, |executor| {
-            if remote || isolated.is_some_and(|context| context.capability_ceiling.is_some()) {
+            if remote
+                || isolated.is_some_and(|context| {
+                    context.capability_ceiling.is_some() && context.bus_origin.is_none()
+                })
+            {
                 executor.restrict_remote();
+                Vec::new()
+            } else if isolated.is_some_and(|ctx| ctx.bus_origin.is_some()) {
                 Vec::new()
             } else {
                 direct_projection::mounted_definitions(executor.projection())
@@ -4744,10 +4752,14 @@ impl ProjectAgentRunner {
                     output.insert("evidenceRef".into(), json!(direct_result.evidence_ref));
                 }
                 let is_project_observation =
-                    matches!(cap_id.as_str(), global_tools::LIST | global_tools::INSPECT);
+                    matches!(cap_id.as_str(), global_tools::LIST | global_tools::INSPECT)
+                        || (cap_id == "local.bus.list_bots"
+                            && tool_output["passiveInbox"].is_array());
                 let completed_observation = is_project_observation
                     && success
-                    && (tool_output["ok"] == true || tool_output["candidates"].is_array());
+                    && (tool_output["ok"] == true
+                        || tool_output["candidates"].is_array()
+                        || tool_output["passiveInbox"].is_array());
                 if completed_observation {
                     observed_projects = true;
                     provider_checkpoint = None;

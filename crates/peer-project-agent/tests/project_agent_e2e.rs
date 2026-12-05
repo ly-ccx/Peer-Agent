@@ -445,6 +445,7 @@ async fn stale_approval_recovery_and_lease_handoff() {
                 brief: "Migrate schema".into(),
                 kind: "code".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 priority: "normal".into(),
                 depends_on: vec![],
@@ -2726,6 +2727,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
                     brief: format!("Write {file}"),
                     kind: "code".into(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.file.write".into()],
                     success_criteria: vec![SpawnCriterion {
                         id: Some(format!("c-{input_id}")),
@@ -3178,6 +3180,7 @@ async fn work_session_profile_enforces_read_only_ceiling_and_independent_verifie
         brief: "Read readme.md and confirm contents without mutating files.".into(),
         kind: "research".into(),
         read_only: true,
+        resource_tags: Vec::new(),
         required_capabilities,
         success_criteria: vec![
             SpawnCriterion {
@@ -3408,6 +3411,7 @@ async fn delegated_verifier_corrects_an_invalid_line_range_and_returns_a_verdict
                 brief: "Read readme.md and confirm its contents without mutating files.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c-review".into()),
@@ -3604,6 +3608,7 @@ async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
                 brief: "Read readme.md and confirm its contents without mutating files.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c-review".into()),
@@ -4351,6 +4356,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
                 brief: "Write artifact with unknown dispatch".into(),
                 kind: "other".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c-obl-1".into()),
@@ -5780,6 +5786,7 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
                 brief: "Generate fixed interactive summary".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.interactive.publish".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c-ir-1".into()),
@@ -6954,6 +6961,7 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
                 brief: "Update provider-settings.css".into(),
                 kind: "ui".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.edit".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: None,
@@ -7098,6 +7106,7 @@ async fn worker_exhausting_turn_budget_synthesizes_final_report_and_resolves_mul
                 brief: "Check RepoA/src/panel.css".into(),
                 kind: "ui".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into(), "local.file.list".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c1".into()),
@@ -7411,6 +7420,7 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
                 brief: "Read readme.md and confirm contents.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into(), "local.file.list".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c-review".into()),
@@ -7627,6 +7637,7 @@ async fn independent_verifier_rejects_fabricated_refs_after_repair_and_records_c
                 brief: "Read readme.md.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("c-review".into()),
@@ -7772,6 +7783,7 @@ async fn command_and_manual_criteria_reach_human_gate_and_confirm_cleanly() {
                 brief: "Verify PR diff and report.".into(),
                 kind: "code".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into(), "local.shell.exec".into()],
                 success_criteria: vec![
                     SpawnCriterion {
@@ -8024,6 +8036,7 @@ async fn command_and_model_review_session_auto_accepts_under_auto_policy() {
                 brief: "Read readme and verify.".into(),
                 kind: "research".into(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![
                     SpawnCriterion {
@@ -8656,6 +8669,7 @@ fn spawn_shell_diagnostic_worker(
                 brief: "Run the approved fixture check.".into(),
                 kind: "code".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.shell.exec".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: Some("fixture".into()),
@@ -10136,6 +10150,7 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
                     brief: "Observe this repository with git_query.".into(),
                     kind: "research".into(),
                     read_only: true,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec!["local.git.query".into()],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("input".into()),
@@ -12747,6 +12762,7 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
                 brief: "Create held.txt".into(),
                 kind: "code".into(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.write".into()],
                 success_criteria: vec![SpawnCriterion {
                     id: None,
