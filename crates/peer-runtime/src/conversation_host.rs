@@ -471,6 +471,8 @@ pub struct DelegatedCriterionFact {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DelegatedTaskContract {
     pub session_id: String,
+    /// Host-owned Plan binding for Tool Result provenance.
+    pub plan_id: Option<String>,
     pub title: String,
     pub goal: String,
     pub success_criteria: Vec<DelegatedCriterionFact>,
@@ -492,6 +494,11 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    worker_runtime: Option<(
+        peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        String,
+        Option<String>,
+    )>,
     delegated_write_scope: Option<crate::providers::WriteScope>,
     parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
@@ -539,12 +546,22 @@ impl NativeConversationRuntime {
             delegated_action_gate: None,
             delegated_materials: None,
             delegated_contract: None,
+            worker_runtime: None,
             delegated_write_scope: None,
             parent_notice: None,
         }
     }
     pub fn with_capability_overrides(mut self, overrides: CapabilityOverrides) -> Self {
         self.capability_overrides = overrides;
+        self
+    }
+    pub fn with_worker_runtime(
+        mut self,
+        identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        bot: &str,
+        matter: Option<&str>,
+    ) -> Self {
+        self.worker_runtime = Some((identity, bot.into(), matter.map(str::to_owned)));
         self
     }
     pub fn with_delegated_contract(mut self, contract: DelegatedTaskContract) -> Self {
@@ -1322,7 +1339,11 @@ impl NativeConversationRuntime {
             return Err(HostError("conversation_model_selection_changed"));
         }
         let context_binding = binding(&meta)?;
-        let attribution = json!({"id":stream,"streamId":stream,"at":at,"modelProviderId":format!("{}::{}",options.provider_id,model.model_id()),"model":model.model_id(),"providerName":model.provider(),"role":"chat"});
+        let mut attribution = json!({"id":stream,"streamId":stream,"at":at,"modelProviderId":format!("{}::{}",options.provider_id,model.model_id()),"model":model.model_id(),"providerName":model.provider(),"role":"chat"});
+        if let Some((runtime, bot, matter)) = self.worker_runtime.as_ref().filter(|_| delegated) {
+            runtime.attribute(&mut attribution, bot, matter.as_deref());
+            user_message["runtimeIdentity"] = json!(runtime);
+        }
         let identity = ConversationExecutionIdentity {
             conversation_id: conversation.clone(),
             stream_id: stream.clone(),
@@ -1561,8 +1582,21 @@ impl NativeConversationRuntime {
                 conversation_id: &conversation,
             })
             .await?;
-            let result =
-                crate::turn_loop::run(&mut host, options.max_turns, &owned, external).await?;
+            use crate::harness::{HarnessRuntime, RuntimeCatalog};
+            let identity = self
+                .worker_runtime
+                .as_ref()
+                .filter(|_| delegated)
+                .map(|(f, _, _)| f);
+            let result = RuntimeCatalog::native_driver(identity)
+                .map_err(crate::capability::CapabilityError)?
+                .drive(crate::turn_loop::run(
+                    &mut host,
+                    options.max_turns,
+                    &owned,
+                    external,
+                ))
+                .await?;
             #[cfg(feature = "test-fixtures")]
             execution_fixture::at("loop_finished", &host.identity.conversation_id, "")?;
             if result.stop == crate::turn_loop::LoopStop::Replied {
@@ -3075,6 +3109,9 @@ impl CognitionHost for Host<'_> {
     fn allow_remote_input_count(&self) -> bool {
         self.delegated_memory.is_none()
     }
+    fn compact_from_wire_estimate(&self) -> bool {
+        self.surface == ExecutionSurface::DelegatedWork
+    }
     fn is_inherited_input(&self, content: &str) -> bool {
         self.delegated_memory
             .as_ref()
@@ -3266,8 +3303,60 @@ impl Host<'_> {
 }
 
 impl crate::turn_loop::TurnHost for Host<'_> {
-    fn is_delegated_verification(&self) -> bool {
-        matches!(self.surface, ExecutionSurface::DelegatedVerification)
+    fn load_progress(&mut self) -> Result<Option<crate::progress::StallDetector>, HostError> {
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| !worker.lease.is_verifier())
+            && !matches!(
+                self.surface,
+                ExecutionSurface::DelegatedWork | ExecutionSurface::DelegatedVerification
+            )
+        {
+            return Ok(None);
+        }
+        let (detector, source) = self.store.fold_committed(
+            &self.identity.conversation_id,
+            crate::progress::StallDetector::default,
+            |state, row, _| {
+                if self
+                    .worker
+                    .as_ref()
+                    .is_none_or(|worker| worker.includes(&row))
+                    && row["hostProgressSurface"] == format!("{:?}", self.surface)
+                    && let Ok(saved) = serde_json::from_value(row["hostProgress"].clone())
+                {
+                    *state = saved;
+                }
+                Ok(())
+            },
+        )?;
+        if !source.same_execution_source(&self.expected) {
+            return Err(HostError("CONTEXT_SNAPSHOT_CHANGED"));
+        }
+        Ok(Some(detector))
+    }
+
+    fn report_progress(
+        &mut self,
+        state: &crate::progress::StallDetector,
+        decision: crate::progress::ProgressDecision,
+    ) -> Result<(), HostError> {
+        let mut record = json!({
+            "id": format!("progress-{}", uuid::Uuid::new_v4()),
+            "kind":"execution_progress","role":"assistant","content":"",
+            "streamId":self.identity.stream_id,"createdAt":now(),
+            "hostProgressSurface": format!("{:?}",self.surface),
+            "hostProgress":state,
+        });
+        if decision != crate::progress::ProgressDecision::Continue {
+            record["diagnostic"] = state.diagnostic();
+        }
+        self.append(&record)
+    }
+
+    fn apply_progress_reminder(&mut self, reminder: String) {
+        self.pending_guard_input = Some(reminder);
     }
 
     fn ingest_pending_user_input(&mut self) -> Result<bool, HostError> {

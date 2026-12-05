@@ -1,3 +1,5 @@
+import { BusMuteSetting } from '../bot-bus/BusMuteSetting';
+import { executorKindFromRuntime } from '../ExecutorIcon';
 import { GlobalBotPreferenceRows } from '../GlobalBotPreferenceRows';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
@@ -129,7 +131,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
       <section className="bot-settings-hero" aria-label={i18n.t('projectAgent.drawer.settings.appearance')}>
         <button type="button" className="bot-settings-hero-avatar" aria-label={i18n.t('projectAgent.drawer.settings.workshopTitle')} title={customize} aria-haspopup="dialog"
           onClick={event => openWorkshop(event.currentTarget)}>
-          <BotAvatar avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
+          <BotAvatar executorKind={executorKindFromRuntime(profile.runtimeBinding?.kind, profile.runtimeBinding?.acpProductId)} avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
           <span className="bot-settings-avatar-edit"><PeerIcon name="pencil" size={12} /></span>
         </button>
         <div className="bot-settings-hero-meta">
@@ -166,6 +168,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
       {!global ? <BotProjectFolder {...folder} i18n={i18n} /> : null}
       {global ? <SettingsGroup className="bot-settings-section" title={i18n.t('globalBot.settings.sidebar')}>
         <GlobalBotPreferenceRows i18n={i18n} drawer />
+        <BusMuteSetting i18n={i18n} variant="drawer" />
       </SettingsGroup> : null}
       <SettingsGroup className="bot-settings-section bot-settings-workflow" title={i18n.t('projectAgent.drawer.settings.workflow')}>
         <div className="bot-settings-row">
@@ -208,6 +211,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
             onChange={(next) => { void saveUnknownOutcomePolicy(next); }}
           />
         </div>
+        {!global && <BusMuteSetting i18n={i18n} workspaceId={workspaceId} variant="drawer" />}
       </SettingsGroup>
       <MotionDetails className="bot-settings-disclosure bot-runtime-settings">
         <summary>{i18n.t('projectAgent.drawer.settings.runtime')}<PeerIcon name="chevronDown" size={14} /></summary>

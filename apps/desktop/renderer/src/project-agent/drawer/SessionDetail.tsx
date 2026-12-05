@@ -107,7 +107,8 @@ export function SessionDetail({
           <p className="bot-task-hint">{i18n.t(`projectAgent.drawer.task.hint.${hint}`, { name: botName })}</p>
           <TaskCancelButton task={{ ...session, title }} i18n={i18n} />
           {reportState === 'ready' && !verifying && !['queued', 'starting', 'running', 'awaiting_approval'].includes(session.status) && session.verification
-            && <TaskVerification detail={session.verification} i18n={i18n} />}
+            && <TaskVerification detail={session.verification} i18n={i18n} workspaceId={workspaceId}
+              task={session.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined} matterId={session.matterId ?? undefined} />}
           <section className="bot-task-next">
             <h3>{i18n.t(question ? 'projectAgent.drawer.task.question' : ended ? 'projectAgent.drawer.task.followUpEnded' : 'projectAgent.drawer.task.followUp', { name: botName })}</h3>
             {question ? <p className="bot-task-question">{question.content}</p>

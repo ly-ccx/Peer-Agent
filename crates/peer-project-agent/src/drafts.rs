@@ -8,6 +8,7 @@ use crate::{
     INPUT_ATTACHMENT_LIMIT, ProjectError, atomic_write, attachments::normalize_user_upload,
     is_valid_input_id, is_valid_workspace_id, parse_iso_ms,
 };
+use peer_protocol::runtime_harness::RuntimeBinding;
 use peer_store::DirectoryLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,6 +70,8 @@ pub struct DraftBody {
     pub attachment_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_refs: Vec<DraftTaskRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_override: Option<RuntimeBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +90,8 @@ pub struct DraftEnvelope {
     pub attachment_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_refs: Vec<DraftTaskRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_override: Option<RuntimeBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +132,8 @@ pub struct HydratedDraftBody {
     pub attachments: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_refs: Vec<DraftTaskRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_override: Option<RuntimeBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +148,8 @@ pub struct HydratedDraftEnvelope {
     pub attachments: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_refs: Vec<DraftTaskRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_override: Option<RuntimeBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +189,35 @@ pub struct DraftWriteRequest<'a> {
 
 pub struct InputDraftStore {
     runtime_root: PathBuf,
+}
+
+fn validate_runtime_override(binding: Option<&RuntimeBinding>) -> Result<(), ProjectError> {
+    if let Some(binding) = binding {
+        binding
+            .validate()
+            .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
+    }
+    Ok(())
+}
+
+fn parse_runtime_override(value: Option<&Value>) -> Result<Option<RuntimeBinding>, ProjectError> {
+    let binding = value
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
+    validate_runtime_override(binding.as_ref())?;
+    Ok(binding)
+}
+
+impl StoredDraftFile {
+    fn validate_runtime_overrides(&self) -> Result<(), ProjectError> {
+        validate_runtime_override(self.draft.runtime_override.as_ref())?;
+        for input in &self.pending {
+            validate_runtime_override(input.runtime_override.as_ref())?;
+        }
+        Ok(())
+    }
 }
 
 fn normalize_task_refs_strict(value: Option<&Value>) -> Result<Vec<DraftTaskRef>, ProjectError> {
@@ -370,6 +408,7 @@ impl InputDraftStore {
         {
             return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
         }
+        saved.validate_runtime_overrides()?;
         Ok(saved)
     }
 
@@ -428,8 +467,10 @@ impl InputDraftStore {
         if request.pending.len() > MAX_PENDING {
             return Err(ProjectError::code("DRAFT_LIMIT"));
         }
+        validate_runtime_override(request.draft.runtime_override.as_ref())?;
         let mut seen_pending = HashSet::new();
         for item in &request.pending {
+            validate_runtime_override(item.runtime_override.as_ref())?;
             if !is_valid_input_id(&item.input_id)
                 || item.text.chars().count() > MAX_TEXT_CHARS
                 || !seen_pending.insert(item.input_id.as_str())
@@ -569,7 +610,12 @@ impl InputDraftStore {
         if draft_obj.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "text" | "quote" | "resourceFeedback" | "taskRefs" | "attachmentIds"
+                "text"
+                    | "quote"
+                    | "resourceFeedback"
+                    | "taskRefs"
+                    | "attachmentIds"
+                    | "runtimeOverride"
             )
         }) {
             return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
@@ -589,13 +635,16 @@ impl InputDraftStore {
                         | "quoteRefs"
                         | "answerTo"
                         | "attachmentIds"
+                        | "runtimeOverride"
                 )
             }) {
                 return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
             }
         }
-        serde_json::from_value::<StoredDraftFile>(val)
-            .map_err(|_| ProjectError::code("DRAFT_UNAVAILABLE"))
+        let saved: StoredDraftFile =
+            serde_json::from_value(val).map_err(|_| ProjectError::code("DRAFT_UNAVAILABLE"))?;
+        saved.validate_runtime_overrides()?;
+        Ok(saved)
     }
 
     /// Reads and hydrates attachments in exact JS `input-draft-store.mjs#read` parity.
@@ -668,6 +717,7 @@ impl InputDraftStore {
             quote: draft_quote,
             attachments: draft_attachments,
             task_refs: saved.draft.task_refs,
+            runtime_override: saved.draft.runtime_override,
         };
 
         let mut pending = Vec::with_capacity(saved.pending.len());
@@ -706,6 +756,7 @@ impl InputDraftStore {
                 answer_to,
                 attachments,
                 task_refs: item.task_refs.clone(),
+                runtime_override: item.runtime_override.clone(),
             });
         }
 
@@ -737,16 +788,24 @@ impl InputDraftStore {
             return Err(ProjectError::code("INVALID_DRAFT"));
         };
 
-        if let Some(d_obj) = req_obj.get("draft").and_then(Value::as_object)
-            && has_nonempty_resource_feedback(d_obj.get("resourceFeedback"))
-        {
-            return Err(ProjectError::code("RESOURCE_FEEDBACK_HOST_REQUIRED"));
+        let draft_obj = req_obj.get("draft").and_then(Value::as_object);
+        let draft_runtime_override =
+            parse_runtime_override(draft_obj.and_then(|o| o.get("runtimeOverride")))?;
+        let Some(req_pending) = req_obj.get("pending").and_then(Value::as_array) else {
+            return Err(ProjectError::code("DRAFT_LIMIT"));
+        };
+        if req_pending.len() > MAX_PENDING {
+            return Err(ProjectError::code("DRAFT_LIMIT"));
         }
-        if let Some(p_arr) = req_obj.get("pending").and_then(Value::as_array)
-            && p_arr.iter().any(|item| {
-                item.as_object()
-                    .is_some_and(|o| has_nonempty_resource_feedback(o.get("resourceFeedback")))
-            })
+        let pending_runtime_overrides = req_pending
+            .iter()
+            .map(|input| parse_runtime_override(input.get("runtimeOverride")))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if has_nonempty_resource_feedback(draft_obj.and_then(|o| o.get("resourceFeedback")))
+            || req_pending
+                .iter()
+                .any(|item| has_nonempty_resource_feedback(item.get("resourceFeedback")))
         {
             return Err(ProjectError::code("RESOURCE_FEEDBACK_HOST_REQUIRED"));
         }
@@ -813,7 +872,6 @@ impl InputDraftStore {
             Ok(out)
         };
 
-        let draft_obj = req_obj.get("draft").and_then(Value::as_object);
         let draft_text =
             validate_text_limit(draft_obj.and_then(|o| o.get("text")), MAX_TEXT_CHARS)?;
         let draft_quote = normalize_quote_strict(draft_obj.and_then(|o| o.get("quote")))?
@@ -828,17 +886,12 @@ impl InputDraftStore {
             resource_feedback: None,
             attachment_ids: draft_refs,
             task_refs: draft_task_refs,
+            runtime_override: draft_runtime_override,
         };
 
-        let Some(req_pending) = req_obj.get("pending").and_then(Value::as_array) else {
-            return Err(ProjectError::code("DRAFT_LIMIT"));
-        };
-        if req_pending.len() > MAX_PENDING {
-            return Err(ProjectError::code("DRAFT_LIMIT"));
-        }
         let mut pending = Vec::with_capacity(req_pending.len());
         let mut seen_input_ids = HashSet::new();
-        for raw_item in req_pending {
+        for (raw_item, runtime_override) in req_pending.iter().zip(pending_runtime_overrides) {
             let Some(p) = raw_item.as_object() else {
                 return Err(ProjectError::code("INVALID_DRAFT"));
             };
@@ -886,6 +939,7 @@ impl InputDraftStore {
                 answer_to,
                 attachment_ids,
                 task_refs,
+                runtime_override,
             });
         }
 
@@ -961,7 +1015,62 @@ impl InputDraftStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn runtime_override_survives_draft_write_and_pending_hydration() {
+        let dir = tempdir().unwrap();
+        let store = InputDraftStore::new(dir.path());
+        let (_, file) = store.location("ws-1", "desktop").unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, r#"{"schemaVersion":1,"revision":1,"draft":{"text":"legacy","quote":null,"attachmentIds":[]},"pending":[],"uploads":{}}"#).unwrap();
+        let legacy = store.read_hydrated("ws-1", "desktop", true).unwrap();
+        assert_eq!(legacy.draft.text, "legacy");
+        assert!(legacy.draft.runtime_override.is_none());
+
+        let draft_binding = json!({"kind":"codex","model":"gpt-test","effort":"high"});
+        let pending_binding = json!({"kind":"peer"});
+        let request = json!({
+            "workspaceId":"ws-1","surface":"desktop","revision":1,
+            "draft":{"text":"next","quote":null,"attachmentIds":[],"runtimeOverride":draft_binding},
+            "pending":[{"inputId":"input-1","text":"sent","quoteRefs":[],"attachmentIds":[],
+                "createdAt":"2026-12-05T00:00:00Z","runtimeOverride":pending_binding}],
+            "uploads":[],
+        });
+        assert_eq!(store.write_strict(&request).unwrap(), 2);
+        let persisted: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(persisted["schemaVersion"], 1);
+        let reopened = InputDraftStore::new(dir.path());
+        let hydrated = json!(reopened.read_hydrated("ws-1", "desktop", true).unwrap());
+        assert_eq!(hydrated["draft"]["runtimeOverride"], draft_binding);
+        assert_eq!(hydrated["pending"][0]["runtimeOverride"], pending_binding);
+
+        for invalid in [
+            json!({"kind":"unknown"}),
+            json!({"kind":"codex","model":""}),
+            json!({"kind":"codex","args":[]}),
+            json!({"kind":"acp"}),
+        ] {
+            for pending in [false, true] {
+                let mut write = request.clone();
+                write["revision"] = json!(2);
+                if pending {
+                    write["pending"][0]["runtimeOverride"] = invalid.clone();
+                } else {
+                    write["draft"]["runtimeOverride"] = invalid.clone();
+                }
+                assert_eq!(
+                    store.write_strict(&write).unwrap_err().code,
+                    "INVALID_INPUT"
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+                    persisted
+                );
+            }
+        }
+    }
 
     #[test]
     fn draft_cas_and_blob_hydration_roundtrip() {
@@ -981,6 +1090,7 @@ mod tests {
                     resource_feedback: None,
                     attachment_ids: vec![],
                     task_refs: vec![],
+                    runtime_override: None,
                 },
                 pending: vec![],
                 uploads: vec![],

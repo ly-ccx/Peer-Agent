@@ -1,3 +1,4 @@
+import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createDesktopInputPrediction } from './input-prediction/desktop-service.mjs';
 import { createInputPredictionIpcRegistrations } from './ipc/register-input-prediction-ipc.mjs';
@@ -67,7 +68,7 @@ import {
 } from './session-import/import-cookies.mjs';
 import { applyCookiesToSession } from './session-import/apply-cookies.mjs';
 import { createPasswordVaultStore } from './password-vault-store.mjs';
-import { buildAppMenu } from './app-menu.mjs';
+import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from './app-menu.mjs';
 import { createLocalShellProvider } from './runtime-gateway/local-shell-provider.mjs';
 import { getApplicationShellTasks, disposeApplicationShellTasks } from './runtime-gateway/application-shell-tasks.mjs';
 import {
@@ -365,9 +366,8 @@ let peerCoreDisposing = false;
 let lastProjectAgentShell = null;
 const settingsStore = createSettingsStore({
   onChange: (partial, next) => {
-    if (!partial || typeof partial !== 'object') return;
-    const touchesBotPolicy = Object.hasOwn(partial, 'projectAgent');
-    if (!touchesBotPolicy) return;
+    if (partial?.shortcuts && app.isReady()) rebuildAppMenu();
+    if (!partial || !Object.hasOwn(partial, 'projectAgent')) return;
     const nextShell = next?.projectAgent?.shell === 'classic' ? 'classic' : 'bots';
     const switchedFromClassic = lastProjectAgentShell === 'classic' && nextShell !== 'classic';
     lastProjectAgentShell = nextShell;
@@ -1036,6 +1036,7 @@ const chatStreamApplicationService = createChatStreamApplicationService({
 desktopPreviewProvider = !isPackaged && !isManagedPreview
   ? createLocalDesktopPreviewProvider({
     workspaceRoot, userDataPath: dataHome, goalPlanStore, nativeImage,
+    verifyGoalImage: async request => (await peerCoreClient?.request("browser.host.checkObservation", request))?.current === true,
     hostVisualReview: createDesktopHostVisualReview({
       runVerifier: (input) => runPlanVisualVerifier({
         ...input,
@@ -1744,13 +1745,14 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
 
 const embeddedBrowserHost = createEmbeddedBrowserHost({
   dataHome,
-  recordGoal: ({goal, source, generation, toolCallId}) => {
+  recordGoal: ({goal, source, generation, documentEpoch, toolCallId}) => {
     if (!webUiCapture || browserOwner(source.conversation) !== source.bot) throw Error('BROWSER_SCOPE_DENIED');
-    const image = nativeImage.createFromBuffer(Buffer.from(goal.image, 'base64'));
+    const png = Buffer.from(goal.image, 'base64');
+    const image = nativeImage.createFromBuffer(png);
     const size = image.getSize();
     if (image.isEmpty() || size.width !== goal.width || size.height !== goal.height) throw Error('BROWSER_IMAGE_INVALID');
     return webUiCapture.capture({planId:goal.planId, conversationId:source.conversation, toolCallId,
-      instanceId:generation, png:image.toPNG(), ...size, finalUrl:source.wc.getURL(), renderedText:goal.contentFingerprint}).artifactRef;
+      instanceId:generation, documentEpoch, png, ...size, finalUrl:source.wc.getURL(), renderedText:goal.contentFingerprint}).artifactRef;
   },
   invalidateGoal: (conversationId, instanceId, action) => webUiCapture?.invalidateAfterAction({conversationId, instanceId, action}),
   recipientFor: feedbackRecipientForConversation,
@@ -2174,7 +2176,7 @@ const goalApplicationService = createGoalApplicationService({
     const document = buildPlanEvidenceExport(plan, {
       findIndexRecords: (refs) => (
         typeof goalPlanStore.findEvidenceIndexRecords === 'function'
-          ? goalPlanStore.findEvidenceIndexRecords(refs)
+          ? goalPlanStore.findEvidenceIndexRecords(refs, plan)
           : []
       ),
     });
@@ -2210,6 +2212,7 @@ function registerDesktopIpcHost() {
   return registerIpcOwners({
   ipc: ipcMain,
   registrations: [
+    ...createBotBusIpcRegistrations({ getClient: () => peerCoreClient }),
     ...createInputPredictionIpcRegistrations({ prediction: inputPrediction }),
     ...createDesktopIpcRegistrations({
     about: {
@@ -2224,12 +2227,7 @@ function registerDesktopIpcHost() {
         shellOpenExternal: (url) => shell.openExternal(url),
       }),
     },
-    shortcuts: {
-      status: () => shortcutService.status(),
-      update: (action, accelerator) =>
-        shortcutService.update(action, accelerator),
-      reset: (action) => shortcutService.reset(action),
-    },
+    shortcuts: { ...shortcutService, setRecording: setShortcutRecording },
     bootstrap: {
       getBootstrap: async () => ({
         session: sessionStore.getSession(),
@@ -2469,7 +2467,9 @@ function registerDesktopIpcHost() {
         listContextEpochEvents: (params) => promptSnapshotStore.listContextEpochEvents(params),
         getContextEpochChain: (params) => promptSnapshotStore.getContextEpochChain(params),
       },
+      runtime: { list: classicCoreBridge.runtimeList, probe: classicCoreBridge.runtimeProbe },
       usage: {
+        snapshot: classicCoreBridge.usageGetSnapshot,
         stats: () => (
           classicCoreBridge.isAvailable()
             ? classicCoreBridge.getUsageStats()
@@ -2828,15 +2828,15 @@ function createWindow() {
   });
   installPageCanvasHost(mainWindow.webContents, session);
   mainWindow.__peerAgentMainWindow = true;
+  installShortcutMenuRouting(mainWindow);
+  rebuildAppMenu();
   trustedWindowRegistry.registerWindow({
     window: mainWindow,
     role: 'main',
     allowedLocations: [getTrustedRendererLocation()],
   });
 
-  // 全屏状态作为窗口的权威事实，由主进程广播给渲染层。
-  // macOS 原生全屏会隐藏交通灯，但 :fullscreen CSS 伪类在 Electron 原生全屏下不可靠，
-  // 因此渲染层不能自行推断，必须以此事件为准来收掉为交通灯预留的顶部留白。
+  // Electron native fullscreen changes traffic-light spacing independently of :fullscreen.
   const sendFullscreenState = () => {
     if (mainWindow.isDestroyed()) return;
     mainWindow.webContents.send('window:fullscreen-changed', {
@@ -2875,6 +2875,7 @@ function rebuildAppMenu() {
     isDev,
     locale: sessionStore.getSession().locale,
     hasActiveBrowser: getActiveWebContentsId() != null,
+    mainWindow: getPeerAgentMainWindow(), shortcuts: shortcutService.status(),
     onReloadBrowser: () => {
       const id = getActiveWebContentsId();
       if (id == null) return;
@@ -4104,10 +4105,6 @@ function startDesktopAffordances() {
   // security scan at startup (still useful for settings-test capture latency).
   void appshotService.warmup();
 
-  // 自定义应用菜单替换 Electron 默认菜单：移除生产环境整窗 Reload/Force Reload，
-  // ⌘R 收归为「刷新内嵌浏览器页」（初始无活动浏览器页时置灰）。
-  rebuildAppMenu();
-
   // 自动更新：通道按「设置项优先，回退版本号语义」解析（beta / stable）。
   // 渲染层负责表达（版本徽标红点 / 摘要弹窗 / 进度条），事件经 updater:event 广播。
   // 开发态默认跳过，可用 PEER_AGENT_FORCE_UPDATER=1 强制联调。
@@ -4163,6 +4160,13 @@ async function startAutomationRuntime() {
   return { dispose: () => automationRuntimeOwner.dispose() };
 }
 
+function notifyBotBus(notice) {
+  const mainWindow = getPeerAgentMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('bot-bus:changed', notice);
+  }
+}
+
 async function startPeerCoreBridge() {
   const binaryPath = resolvePeerCoreBinaryPath({
     resourcesPath: isPackaged ? process.resourcesPath : undefined,
@@ -4181,6 +4185,12 @@ async function startPeerCoreBridge() {
     externalCapabilities,
     onNotification: (method, params) => {
       classicCoreBridge.handleNotification(method, params);
+      if ((method === 'lease.changed' || method === 'bus.event') && Number.isSafeInteger(params?.seq)) {
+        notifyBotBus({
+          type: 'change', seq: params.seq,
+          snapshot: method === 'lease.changed' || params.kind === 'mute_changed',
+        });
+      }
       if (method === 'routine.changed') {
         void automationRuntimeOwner.refresh().then(() => {
           broadcastToAllWindows('automations:changed', { type: 'definition_changed', automationId: params.routineId });
@@ -4191,7 +4201,11 @@ async function startPeerCoreBridge() {
     },
     hostHandlers: classicCoreBridge.createHostHandlers(),
     embeddedBrowserHost,
-    onUnexpectedExit: classicCoreBridge.handleUnexpectedExit,
+    onReady: () => notifyBotBus({ type: 'ready' }),
+    onUnexpectedExit: (error) => {
+      classicCoreBridge.handleUnexpectedExit(error);
+      notifyBotBus({ type: 'disconnected' });
+    },
     logger: console,
   });
   peerCoreClient = client;

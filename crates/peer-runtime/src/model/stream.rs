@@ -15,6 +15,7 @@ pub(super) enum Stream {
 pub(super) struct Framed {
     frames: Frames,
     decoder: Decoder,
+    spend_facts: super::pricing::SpendFacts,
 }
 enum Decoder {
     Anthropic(anthropic::Anthropic),
@@ -40,17 +41,20 @@ impl Stream {
             serde_json::from_value(normalized).ok()
         }
     }
-    pub fn gemini_spend_facts(&self, body: &Value) -> super::pricing::GeminiSpendFacts {
-        if let Self::Other(stream) = self
-            && let Decoder::Gemini(gemini) = &stream.decoder
-        {
-            return super::pricing::GeminiSpendFacts::read(
-                gemini.usage.as_ref(),
-                gemini.model_version.clone(),
-                body,
-            );
-        }
-        super::pricing::GeminiSpendFacts::default()
+    pub fn spend_facts(&self, body: &Value) -> super::pricing::SpendFacts {
+        let mut facts = match self {
+            Self::Chat(stream) => stream.spend_facts.clone(),
+            Self::Other(stream) => match &stream.decoder {
+                Decoder::Gemini(gemini) => super::pricing::SpendFacts::read(
+                    gemini.usage.as_ref(),
+                    gemini.model_version.clone(),
+                    body,
+                ),
+                _ => stream.spend_facts.clone(),
+            },
+        };
+        facts.request_tier(body);
+        facts
     }
 
     pub fn new(wire: Wire) -> Self {
@@ -63,6 +67,7 @@ impl Stream {
         Self::Other(Box::new(Framed {
             frames: Frames::default(),
             decoder,
+            spend_facts: Default::default(),
         }))
     }
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), ModelError> {
@@ -76,6 +81,9 @@ impl Stream {
                         if event_type != kind {
                             return Err(ModelError::new("model_stream_invalid"));
                         }
+                    }
+                    if let Some(response) = event.get("response").or_else(|| event.get("message")) {
+                        stream.spend_facts.api(response);
                     }
                     match &mut stream.decoder {
                         Decoder::Anthropic(d) => d.event(&event),

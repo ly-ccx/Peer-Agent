@@ -71,7 +71,7 @@ test('the actual verifier host persists communication review and completes witho
   assert.equal(saved.modelReviews[0].passed,true);
   assert.deepEqual(saved.modelReviews[0].evidenceRefs,verifierCommunicationSnapshots(subject,[answer],[question]).map(row=>row.evidenceRef));
   assert.equal(saved.manualConfirmations.length,0);
-  const index=store.listEvidenceIndex();
+  const index=store.listEvidenceIndex(subject);
   assert.equal(index.find(row=>row.evidenceRef==='a').capabilityId,'local.goal.update_task');
   for (const id of verifierCommunicationSnapshots(subject,[answer],[question]).map(row=>row.evidenceRef)) {
     const entry=index.find(row=>row.evidenceRef===id);
@@ -88,11 +88,16 @@ test('receipt admission is idempotent and rejects identity collisions without re
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const store=createGoalPlanStore({storeDir:root});
   const question=receipt('q','child_to_parent','question'),answer=receipt('a','parent_to_child','answer',{replyTo:'q'});
+  store.createPlan({planId:plan.planId,conversationId:plan.conversationId,title:'Owned',goal:'Verify the receipt'});
+  store.createPlan({planId:'other',conversationId:'other',title:'Foreign',goal:'Keep the foreign receipt'});
   store.recordEvidenceRefs({planId:'other',conversationId:'other',evidenceRef:'agent-delivery://p/a',capabilityId:'local.delegation.send_agent_message'});
+  assert.equal(store.findEvidenceIndexRecords(['agent-delivery://p/a'],plan).length,0);
+  store.recordEvidenceRefs({planId:plan.planId,conversationId:plan.conversationId,evidenceRef:'agent-delivery://p/a',capabilityId:'local.goal.update_task'});
   assert.deepEqual(admitVerifierCommunicationEvidence(plan,store,[answer],[question]).map(row=>row.evidenceRef),['agent-delivery://p/q']);
   assert.deepEqual(admitVerifierCommunicationEvidence(plan,createGoalPlanStore({storeDir:root}),[answer],[question]).map(row=>row.evidenceRef),['agent-delivery://p/q']);
-  assert.equal(store.listEvidenceIndex().filter(row=>row.evidenceRef==='agent-delivery://p/q').length,1);
-  assert.equal(store.listEvidenceIndex().find(row=>row.evidenceRef==='agent-delivery://p/a').planId,'other');
+  assert.equal(store.listEvidenceIndex(plan).filter(row=>row.evidenceRef==='agent-delivery://p/q').length,1);
+  assert.equal(store.listEvidenceIndex(plan).find(row=>row.evidenceRef==='agent-delivery://p/a').capabilityId,'local.goal.update_task');
+  assert.equal(store.listEvidenceIndex('other').find(row=>row.evidenceRef==='agent-delivery://p/a').planId,'other');
   assert.deepEqual(admitVerifierCommunicationEvidence(plan,store,[{...answer,kind:'assistant'}],[]),[]);
   assert.deepEqual(admitVerifierCommunicationEvidence(plan,{},[answer],[question]),[]);
 });

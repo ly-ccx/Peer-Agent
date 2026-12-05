@@ -13,6 +13,8 @@ pub(crate) struct MemoryDirectory {
     path: PathBuf,
     #[cfg(unix)]
     file: File,
+    #[cfg(unix)]
+    identity: (u64, u64),
     #[cfg(windows)]
     identity: same_file::Handle,
     // Windows denies directory deletion while this chain is held. Unix uses
@@ -86,6 +88,8 @@ impl MemoryDirectory {
         let result = Arc::new(Self {
             path,
             #[cfg(unix)]
+            identity: super::metadata_dev_ino(&file.metadata().map_err(safe_io)?),
+            #[cfg(unix)]
             file,
             #[cfg(windows)]
             identity: same_file::Handle::from_file(file).map_err(safe_io)?,
@@ -131,11 +135,14 @@ impl MemoryDirectory {
                 opened => opened.map_err(safe_io)?,
             }
         };
-        if !plain_dir(&file.metadata().map_err(safe_io)?) {
+        let metadata = file.metadata().map_err(safe_io)?;
+        if !plain_dir(&metadata) {
             return Err(Code::PathEscape);
         }
         let result = Arc::new(Self {
             path,
+            #[cfg(unix)]
+            identity: super::metadata_dev_ino(&metadata),
             #[cfg(unix)]
             file,
             #[cfg(windows)]
@@ -234,12 +241,14 @@ impl MemoryDirectory {
 
     pub(crate) fn check_current(&self) -> Result<()> {
         let current = open_directory(&self.path).map_err(|_| Code::PathEscape)?;
-        if !plain_dir(&current.metadata().map_err(safe_io)?) {
+        let metadata = current.metadata().map_err(safe_io)?;
+        if !plain_dir(&metadata) {
             return Err(Code::PathEscape);
         }
+        // The retained handle pins its identity. Read the newly opened
+        // directory's type and identity from the same metadata snapshot.
         #[cfg(unix)]
-        let same = MemoryFileKey::from_file(&self.file).map_err(safe_io)?
-            == MemoryFileKey::from_file(&current).map_err(safe_io)?;
+        let same = self.identity == super::metadata_dev_ino(&metadata);
         // Reuse the identity of our retained handle without querying or
         // duplicating it on every Windows path check.
         #[cfg(windows)]

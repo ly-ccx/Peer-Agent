@@ -180,7 +180,7 @@ function isOAuthAuthMethod(value) {
 }
 
 const MODEL_PRICE_FIELDS = [
-  'inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice',
+  'inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice', 'currency',
   'longContextInputThreshold', 'longContextInputPrice', 'longContextOutputPrice', 'longContextCacheReadPrice',
 ];
 
@@ -231,7 +231,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
   ];
   for (const field of optionalFields) {
     if (patch[field] === undefined || (keepManualPricing && MODEL_PRICE_FIELDS.includes(field))) continue;
-    if (patch[field] === null || patch[field] === '') delete item[field];
+    if (patch[field] === null || patch[field] === '' || field === 'currency' && !['USD', 'CNY'].includes(patch[field])) delete item[field];
     else item[field] = patch[field];
   }
 }
@@ -779,7 +779,7 @@ export function createLlmConfigStore({
     for (const field of [
       'model', 'modelLabel', 'metadataSource', 'pricingSource', 'metadataSyncedAt',
       'contextWindow', 'maxOutputTokens', 'modelOptions', 'modelOptionValues',
-      'inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice',
+      'inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice', 'currency',
       'longContextInputThreshold', 'longContextInputPrice', 'longContextCacheReadPrice',
       'longContextOutputPrice', 'supportsVision', 'supportsReasoning',
       'supportsPromptCaching', 'reasoningParamStyle', 'reasoningEffortMap',
@@ -993,6 +993,7 @@ export function createLlmConfigStore({
       modelLabel: item.modelLabel || undefined,
       metadataSource: item.metadataSource || undefined,
       pricingSource: item.pricingSource || undefined,
+      currency: item.currency ?? undefined,
       spendBudget: item.spendBudget || undefined,
       metadataSyncedAt: item.metadataSyncedAt || undefined,
       enabled: item.enabled,
@@ -1184,6 +1185,7 @@ export function createLlmConfigStore({
       modelLabel: modelLabel || undefined,
       metadataSource: isSubscription ? 'builtin' : metadataSource,
       pricingSource: isSubscription ? undefined : pricingSource,
+      currency: !isSubscription && ['USD', 'CNY'].includes(input.currency) ? input.currency : undefined,
       metadataSyncedAt: isSubscription ? new Date().toISOString() : metadataSyncedAt,
       apiKeyConfigured: false,
       oauthConfigured: false,
@@ -1495,6 +1497,7 @@ export function createLlmConfigStore({
       modelOptionValues: source.modelOptionValues,
       metadataSource: source.metadataSource,
       pricingSource: source.pricingSource,
+      currency: source.currency,
       metadataSyncedAt: source.metadataSyncedAt,
     });
   }
@@ -1525,6 +1528,7 @@ export function createLlmConfigStore({
       modelLabel: patch.modelLabel,
       metadataSource: patch.metadataSource,
       pricingSource: patch.pricingSource,
+      currency: patch.currency,
       metadataSyncedAt: patch.metadataSyncedAt,
       contextWindow: patch.contextWindow,
       maxOutputTokens: patch.maxOutputTokens,
@@ -1718,7 +1722,7 @@ export function createLlmConfigStore({
    * Only fills undefined price fields; never overwrites existing values.
    */
   async function backfillMissingPricingFromModelsDev({
-    fetchImpl = providerFetch,
+    fetchImpl,
     timeoutMs,
     cacheTtlMs,
   } = {}) {

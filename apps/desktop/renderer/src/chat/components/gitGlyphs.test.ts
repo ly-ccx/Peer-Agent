@@ -21,9 +21,11 @@ test('GitWorktreeGlyph shares the 12px stroke language with GitBranchGlyph', asy
 
   assert.match(branch, /<PeerIcon name="gitBranch" size=\{12\}/);
   const icon = await readFile(new URL('../../ui/icons/PeerIcon.tsx', import.meta.url), 'utf8');
-  assert.match(icon, /viewBox="0 0 24 24"/);
+  const compactIcons = icon.match(/const compactUsageIcon = ([^;]+);/)?.[1] ?? '';
+  assert.doesNotMatch(compactIcons, /gitBranch/);
+  assert.match(icon, /viewBox=\{compactUsageIcon \? '0 0 16 16' : '0 0 24 24'\}/);
   assert.match(worktree, /width="12" height="12" viewBox="0 0 24 24"/);
-  assert.match(icon, /strokeWidth=\{2\}/);
+  assert.match(icon, /strokeWidth=\{compactUsageIcon \? 1\.45 : 2\}/);
   assert.match(worktree, /strokeWidth="2"/);
   assert.match(icon, /strokeLinecap="round"\s+strokeLinejoin="round"/);
   assert.match(worktree, /strokeLinecap="round" strokeLinejoin="round"/);

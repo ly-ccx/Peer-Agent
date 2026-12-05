@@ -1,3 +1,4 @@
+import { UnifiedUsagePanel } from './UnifiedUsagePanel';
 import type { LlmProviderConfigView } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -717,6 +718,7 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   const [dayDetail, setDayDetail] = useState<UsageDaySnapshot | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
   const [dayError, setDayError] = useState<string | null>(null);
+  const [refreshSequence, setRefreshSequence] = useState(0);
   const [showByRole, setShowByRole] = useState(false);
 
   const loadStats = useCallback(async () => {
@@ -801,6 +803,7 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
             type="button"
             className="settings-btn"
             onClick={() => {
+              setRefreshSequence(value => value + 1);
               void loadStats();
               void loadDaily(range);
             }}
@@ -810,6 +813,7 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
           </button>
         </div>
       </header>
+      <UnifiedUsagePanel refreshSequence={refreshSequence} zh={i18n.locale.startsWith('zh')} />
 
       {error ? <p className="settings-status settings-status--error">{error || i18n.t('settings.usage.loadFailed')}</p> : null}
 

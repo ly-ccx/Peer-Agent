@@ -19,8 +19,11 @@ if (/Macintosh|Mac OS X/.test(navigator.userAgent)) {
 // 非 darwin 平台上 hiddenInset 窗口没有系统交通灯，保留这些预留只会得到一段死空白。
 document.documentElement.dataset.os = detectRendererOs(navigator.userAgent);
 
-if (typeof PerformanceObserver === 'function') observeRendererLongTasks(PerformanceObserver);
-if (typeof requestAnimationFrame === 'function') observeRendererFrames(requestAnimationFrame);
+const frames = observeRendererFrames(window.requestAnimationFrame.bind(window));
+if (typeof PerformanceObserver === 'function') observeRendererLongTasks(PerformanceObserver, undefined, frames.sample);
+for (const eventType of ['pointerdown', 'keydown', 'wheel']) {
+  window.addEventListener(eventType, frames.sample, { capture: true, passive: true });
+}
 
 createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>

@@ -93,6 +93,11 @@ const effortCommand = path.join(root, 'effort-command.json');
 writeFileSync(effortCommand, JSON.stringify({ failNext: false }));
 const recoveryOnly = args.includes('--recovery-only');
 const longHistoryRender = args.includes('--long-history-render-only');
+const adr152RendererAudit = args.includes('--adr152-d5-audit');
+const adr152AuditTheme = process.env.PEER_ADR152_AUDIT_THEME;
+assert.ok(!adr152RendererAudit || (longHistoryRender && artifactDirectory), '--adr152-d5-audit needs the long history mode and --output');
+assert.ok(!adr152AuditTheme || (adr152RendererAudit && ['light', 'dark'].includes(adr152AuditTheme)),
+  'PEER_ADR152_AUDIT_THEME selects one theme for an isolated ADR 152 run');
 const focusedNativeWork = args.includes('--native-work-only');
 const focusedInterruptedQueue = args.includes('--interrupted-queue-only');
 const focusedClassicImage = args.includes('--native-classic-image-only');
@@ -143,7 +148,7 @@ if (focusedInterruptedQueue) {
 }
 const recoveryHistories = recoveryOnly ? await Promise.all(fixture.bots.map(bot => seedHistoryRecovery({ home, bot }))) : [];
 if (sharedUiOnly) seedUiAutomation({ home, workspacePath: fixture.bots[0].path });
-const classicUiFixture = sharedUiOnly ? seedClassicUiFixture({ home }) : null;
+const classicUiFixture = sharedUiOnly || adr152RendererAudit ? seedClassicUiFixture({ home }) : null;
 const historyFixtures = workSurfaces ? seedHistoryFixtures({ home }) : [];
 const model = await startBotShellModelFixture();
 const fixtureVault = process.env.PEER_SMOKE_VAULT_PATH ?? path.join(source, 'target/debug/examples/vault-fixture');
@@ -257,22 +262,30 @@ if (workSurfaces && !l1Smoke) {
   seededMessages.at(-1).meta.evidenceRefs = Array.from({length:20}, (_,i)=>'rc-evidence-'+i);
   seededMessages.at(-1).meta.sessionStates = [{sessionId:'rc-work-1', status:'running'}];
   const sourceAt = '2026-10-07T03:12:39.953Z';
-  const evidenceRows = Array.from({length:20}, (_,i) => ({ evidenceRef: `rc-evidence-${i}`, createdAt: sourceAt, conversationId: fixture.bots[0].conversationId,
-    toolName: 'read_file', capabilityId: 'local.file.read' }));
-  evidenceRows[0].bodyPreview = {kind:'file', text:'README.md\n\nPeer 是本机任务委托系统。代理负责持续推进，并在交还前验证结果。', truncated:false};
-  evidenceRows[1] = {...evidenceRows[1], toolName:'get_session', capabilityId:'local.delegation.get_session',
-    conversationId:fixture.bots[0].conversationId, streamId:'rc-evidence-history'};
-  evidenceRows[2] = {...evidenceRows[1], evidenceRef:'rc-evidence-2', streamId:'missing-historical-turn'};
-  evidenceRows[4] = {...evidenceRows[4], toolName:'bash', capabilityId:'local.shell.exec',
-    bodyPreview:{kind:'command',text:JSON.stringify({exitCode:0,stdout:'回归通过：5 项检查完成。',stderr:''}),truncated:false}};
-  const evidenceHistory={id:'rc-evidence-history',kind:'agent_turn',role:'assistant',turnId:'rc-evidence-history',
-    content:'',createdAt:sourceAt,rounds:[{text:'',toolCalls:[{name:'get_session',input:{sessionId:'historical-session'},
-      result:{ok:true,title:'只读熟悉 Peer-Agent',statusLabel:'执行受阻',evidenceRefs:['rc-evidence-1']}}]}]};
+  const calls = Array.from({length:20}, (_, index) => {
+    const queried = index === 1 || index === 2;
+    const tool = queried ? 'get_session' : index === 4 ? 'bash' : 'read_file';
+    const capabilityId = queried ? 'local.delegation.get_session' : index === 4 ? 'local.shell.exec' : 'local.file.read';
+    const toolCallId = `rc-tool-${index}`;
+    const grant = { grantId: `rc-grant-${index}`, toolCallId, capabilityId, granted: true, duration: 'once', decidedAt: sourceAt };
+    const evidence = { evidenceId: `rc-saved-${index}`, toolCallId, permissionGrantId: grant.grantId, summary: 'Isolated host observation',
+      artifactRefs: [], refs: [`rc-evidence-${index}`] };
+    if (index === 0) evidence.bodyPreview = { kind: 'file', text: 'README.md\n\nPeer 是本机任务委托系统。代理负责持续推进，并在交还前验证结果。', truncated: false };
+    if (index === 4) evidence.bodyPreview = { kind: 'command', text: JSON.stringify({exitCode:0,stdout:'回归通过：5 项检查完成。',stderr:''}), truncated: false };
+    return { index, grant, segment: { type: 'tool-call', toolCallId, tool, result: { toolCallId, capabilityId,
+      status: 'success', completedAt: sourceAt, outputPreview: {}, evidence } } };
+  });
+  const evidenceHistory = (id, entries, rounds = []) => ({ id, kind: 'agent_turn', role: 'assistant', turnId: id,
+    streamId: id, content: '', createdAt: sourceAt, rounds, segments: entries.map(call => call.segment),
+    permissionGrants: entries.map(call => call.grant) });
+  const observed = evidenceHistory('rc-evidence-history', calls.filter(call => ![2, 3].includes(call.index)),
+    [{ text: '', toolCalls: [{ name: 'get_session', input: {sessionId:'historical-session'},
+      result: {ok:true,title:'只读熟悉 Peer-Agent',statusLabel:'执行受阻',evidenceRefs:['rc-evidence-1']} }] }]);
+  const withoutBody = evidenceHistory('rc-no-saved-body', [calls[2]]);
   // Scoped evidence belongs to this Bot's actual canonical history. Keep the
   // 10,000-row corpus and chronology; never seed a cross-Bot read as success.
-  seededMessages[100] = { ...evidenceHistory, createdAt: seededMessages[100].createdAt };
-  mkdirSync(path.join(home,'goal-plans'),{recursive:true});
-  writeFileSync(path.join(home,'goal-plans','evidence-index.jsonl'),evidenceRows.filter((_,i)=>i!==3).map(row=>JSON.stringify(row)).join('\n')+'\n');
+  seededMessages[100] = { ...observed, createdAt: seededMessages[100].createdAt };
+  seededMessages[101] = { ...withoutBody, createdAt: seededMessages[101].createdAt };
 }
 writeFileSync(workCommand, JSON.stringify({seq:0,workspaceId:fixture.bots[0].workspaceId,sessions:[{sessionId:'rc-work-1', title:'核查历史任务完成情况', status:'running',statusLabel:'正在核查历史记录', origin:{anchorMessageId:'rc-message-9500'},report:{summary:'逐条核对历史记录中的目标、结果和依据。'}}]}));
 // Keep the full legacy archive for search and paging. Live model turns need
@@ -280,7 +293,7 @@ writeFileSync(workCommand, JSON.stringify({seq:0,workspaceId:fixture.bots[0].wor
 const archiveBot = seededMessages.length > 4096 && !recoveryOnly ? fixture.bots[3] : null;
 if (archiveBot) writeBotShellHistory(home, archiveBot.conversationId, seededMessages);
 const liveMessages = seededMessages.length > 4096 && !recoveryOnly
-  ? [seededMessages[100], ...seededMessages.slice(-3800)] : seededMessages;
+  ? [...seededMessages.slice(100, workSurfaces && !l1Smoke ? 102 : 101), ...seededMessages.slice(-3800)] : seededMessages;
 writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
 if (workPanelAudit) {
   const lastReply = liveMessages.at(-1);
@@ -288,11 +301,12 @@ if (workPanelAudit) {
   writeBotShellHistory(home, fixture.bots[0].conversationId, liveMessages);
 }
 const settings = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8'));
+if (adr152AuditTheme) settings.appearance = { ...settings.appearance, mode: adr152AuditTheme };
 settings.memory = { enabled: false };
 if (focusedQuickChat) {
   settings.shortcuts = { ...settings.shortcuts, quickChat: legacyQuickChatAccelerator, newTask: 'CommandOrControl+T' };
 }
-if (classicUiFixture) settings.workspaces.push({ id: 'rc-ui-classic-workspace', path: classicUiFixture.workspacePath, name: 'UI 规范回归' });
+if (sharedUiOnly && classicUiFixture) settings.workspaces.push({ id: 'rc-ui-classic-workspace', path: classicUiFixture.workspacePath, name: 'UI 规范回归' });
 if (botModelFixtures.length) settings.fallbackVision = { providerId: botModelFixtures[0].id };
 const isolation = prepareLabIsolation({ sourceRoot: source, labHome: home });
 cpSync(path.join(source, 'apps/desktop/dist'), isolation.launch.distDir, { recursive: true });
@@ -621,23 +635,29 @@ async function checkRetiredQuickChat({ legacySettings = false } = {}) {
     candidates.filter(accelerator => globalShortcut.isRegistered(accelerator)), accelerators);
   assert.deepEqual(registered, [], 'no default or previously configured Quick Chat accelerator is registered');
 
-  const intercepted = await page.evaluate(() => {
-    const target = document.activeElement ?? document.body;
-    return [{ metaKey: true }, { ctrlKey: true }].some(modifiers =>
-      !target.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'N', shiftKey: true, bubbles: true, cancelable: true, ...modifiers,
-      })));
-  });
-  assert.equal(intercepted, false, 'the renderer leaves the former accelerator available');
+  const primary = process.platform === 'darwin' ? 'Meta' : 'Control';
+  const sheet = page.getByRole('dialog').and(page.locator('.bot-new-sheet'));
+  assert.equal(await sheet.count(), 0);
+  await page.keyboard.press(`${primary}+Shift+N`);
+  await sheet.waitFor();
   assert.equal(app.windows().some(window =>
     ['quick-chat', 'quick-chat-popover'].includes(new URL(window.url()).searchParams.get('window'))), false);
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'detached' });
   report.quickChatRetirement = {
     ...report.quickChatRetirement,
     globalAcceleratorReleased: true,
-    rendererAcceleratorReleased: true,
+    rendererAcceleratorOpensNewBot: true,
     windowsAbsent: true,
   };
   if (legacySettings) {
+    const intercepted = await page.evaluate(({ key, isMac }) => {
+      const target = document.activeElement ?? document.body;
+      return !target.dispatchEvent(new KeyboardEvent('keydown', {
+        key, shiftKey: true, metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true,
+      }));
+    }, { key: legacyQuickChatAccelerator.split('+').at(-1), isMac: primary === 'Meta' });
+    assert.equal(intercepted, false, 'the renderer leaves the previously configured Quick Chat chord available');
     const shortcuts = await page.evaluate(async () => (await window.peerAgent.getSettings()).shortcuts);
     assert.equal(Object.hasOwn(shortcuts, 'quickChat'), false);
     assert.equal(shortcuts.newTask, 'CommandOrControl+T');
@@ -645,7 +665,7 @@ async function checkRetiredQuickChat({ legacySettings = false } = {}) {
     await page.locator('.bot-settings-button').click();
     await checkQuickChatShortcutSettingsAbsent({ page, report });
   }
-  report.checks.push('former Quick Chat accelerator is released and no floating window is created');
+  report.checks.push('Quick Chat global accelerators are released and the window shortcut opens only the New Bot sheet');
 }
 const attentionNative = createAttentionNativeController({ commandFile: attentionCommand, receiptFile: attentionReceipt, until });
 const checkTypography = async () => {
@@ -1069,8 +1089,10 @@ try {
   report.initialNativeWindowState = await nativeWindow.evaluate(window => ({
     visible: window.isVisible(), focused: window.isFocused(),
   }));
-  await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
-  if (l1Smoke || mode.suites?.includes('catalog-scale')) {
+  if (!adr152RendererAudit) {
+    await page.evaluate(() => { globalThis.rcShellFrameCount = 0; const tick = () => { globalThis.rcShellFrameCount++; requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
+  }
+  if (l1Smoke || adr152RendererAudit || mode.suites?.includes('catalog-scale')) {
     const ids = fixture.bots.map(bot => bot.workspaceId);
     const catalog = await until(() => page.evaluate(() => window.peerAgent.projectAgentList()), result =>
       result.ok && result.items?.length === ids.length + 1);
@@ -1189,6 +1211,11 @@ try {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();
     await checkLongHistoryRender({ page, until, report, model });
+    if (adr152RendererAudit) {
+      const { auditAdr152Renderer } = await import('./adr-152-renderer-audit.mjs');
+      await auditAdr152Renderer({ app, page, report, directory: artifactDirectory, classicFixture: classicUiFixture,
+        themes: adr152AuditTheme ? [adr152AuditTheme] : undefined });
+    }
   } else if (args.includes('--message-colors-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
     await page.locator('.bot-composer textarea').waitFor();

@@ -601,6 +601,55 @@ pub fn resolve_catalog<'a>(
     ))
 }
 
+/// Apply an explicit runtime model only after intersecting it with the role's
+/// ordinary catalog scope. An unavailable selection cannot silently fall back.
+pub fn resolve_harness_model(
+    home: &Path,
+    role: &str,
+    policy: Option<&Value>,
+    binding: &peer_protocol::runtime_harness::RuntimeBinding,
+) -> Result<ExecSelection, ExecSelectionError> {
+    if binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer
+        || binding.profile_override.is_some()
+    {
+        return Err(error(
+            "runtime_selection_unavailable",
+            "unavailable native runtime profile",
+        ));
+    }
+    let candidate = match binding.model.as_deref() {
+        Some(name) => resolve_exec(home, None, Some(name), binding.effort.as_deref(), false)?,
+        None => resolve_role_model(home, role, policy, None, None, None, false)?,
+    };
+    let mut routed = policy.cloned().unwrap_or_else(|| json!({}));
+    let id = candidate
+        .entry
+        .entry_id
+        .as_ref()
+        .unwrap_or(&candidate.entry.provider_id);
+    let mut fixed = json!({"mode":"fixed","modelProviderId":id});
+    if let Some(effort) = &binding.effort {
+        if !candidate.entry.supported_reasoning_efforts.contains(effort) {
+            return Err(error(
+                "runtime_effort_unavailable",
+                "effort outside model capabilities",
+            ));
+        }
+        fixed["reasoningEffort"] = json!(effort);
+    } else if binding.model.is_none() {
+        return Ok(candidate);
+    }
+    routed["overrides"][role] = fixed;
+    let result = resolve_role_model(home, role, Some(&routed), None, None, None, false)?;
+    if result.entry != candidate.entry {
+        return Err(error(
+            "runtime_model_outside_scope",
+            "model outside the role scope",
+        ));
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

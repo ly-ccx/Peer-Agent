@@ -133,7 +133,18 @@ contextBridge.exposeInMainWorld('peerAgent', {
   },
   getShortcutStatus: () => ipcRenderer.invoke('shortcuts:status'),
   updateShortcut: (action, accelerator) => ipcRenderer.invoke('shortcuts:update', action, accelerator),
+  setShortcutRecording: (active) => ipcRenderer.invoke('shortcuts:recording', active),
   resetShortcut: (action) => ipcRenderer.invoke('shortcuts:reset', action),
+  onShortcutsChanged: (fn) => {
+    const handler = (_event, value) => fn(value);
+    ipcRenderer.on('shortcuts:changed', handler);
+    return () => ipcRenderer.removeListener('shortcuts:changed', handler);
+  },
+  onShortcutAction: (fn) => {
+    const handler = (_event, action) => fn(action);
+    ipcRenderer.on('shortcuts:action', handler);
+    return () => ipcRenderer.removeListener('shortcuts:action', handler);
+  },
   // Appshots（P0a：用户手势捕获前台窗口，ADR 59）
   appshotCapture: () => ipcRenderer.invoke('appshot:capture'),
   appshotPermissionStatus: () => ipcRenderer.invoke('appshot:permission-status'),
@@ -283,6 +294,19 @@ contextBridge.exposeInMainWorld('peerAgent', {
   installQoderSkill: (identity) => ipcRenderer.invoke('skills:qoder:install', identity || {}),
   listQoderTaxonomies: () => ipcRenderer.invoke('skills:qoder:list-taxonomies'),
   workspaceList: () => ipcRenderer.invoke('workspace:list'),
+  botBus: {
+    list: () => ipcRenderer.invoke('bot-bus:list'),
+    forceRelease: (input) => ipcRenderer.invoke('bot-bus:force-release', input),
+    setMute: (input) => ipcRenderer.invoke('bot-bus:set-mute', input),
+    trace: (input) => ipcRenderer.invoke('bot-bus:trace', input),
+    message: (input) => ipcRenderer.invoke('bot-bus:message', input),
+    delivery: (input) => ipcRenderer.invoke('bot-bus:delivery', input),
+    onChange: (callback) => {
+      const listener = (_event, notice) => callback(notice);
+      ipcRenderer.on('bot-bus:changed', listener);
+      return () => ipcRenderer.removeListener('bot-bus:changed', listener);
+    },
+  },
   projectAgentListAttention: (params) => ipcRenderer.invoke('project-agent:list-attention', params),
   projectAgentList: (params) => ipcRenderer.invoke('project-agent:list', params),
   projectAgentGet: (params) => ipcRenderer.invoke('project-agent:get', params),
@@ -435,6 +459,9 @@ contextBridge.exposeInMainWorld('peerAgent', {
   workspaceSetPrimary: (params) => ipcRenderer.invoke('workspace:set-primary', params),
   workspaceInfo: (params) => ipcRenderer.invoke('workspace:info', params),
   conversationsList: (params) => ipcRenderer.invoke('conversations:list', params),
+  runtimeList: () => ipcRenderer.invoke('runtime:list'),
+  runtimeProbe: params => ipcRenderer.invoke('runtime:probe', params),
+  usageGetSnapshot: query => ipcRenderer.invoke('usage:snapshot', query),
   usageGetStats: () => ipcRenderer.invoke('usage:stats'),
   modelRoutingGet: () => ipcRenderer.invoke('model-routing:get'),
   modelRoutingUpdate: (partial) => ipcRenderer.invoke('model-routing:update', partial),

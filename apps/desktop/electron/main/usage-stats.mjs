@@ -262,6 +262,7 @@ function resolveConversationPricing(meta, providerIndex) {
     groupKey,
     groupLabel,
     pricing: {
+      currency: pricingProvider?.currency,
       inputPrice: optionalPrice(pricingProvider?.inputPrice),
       outputPrice: optionalPrice(pricingProvider?.outputPrice),
       cacheReadPrice: optionalPrice(pricingProvider?.cacheReadPrice),
@@ -373,7 +374,7 @@ export function aggregateRequestUsage(requests = [], { providerIndex = null } = 
     Object.assign(totals, addTokenBuckets(totals, bucket));
 
     const cost = finiteNumber(row.estimatedCostUsd);
-    const priced = cost > 0 || row.pricingSource != null;
+    const priced = cost > 0 || (row.estimatedCostUsd != null && row.pricingSource != null);
 
     // Provider 维度。
     const pKey = providerKey(row);

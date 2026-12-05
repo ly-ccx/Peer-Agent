@@ -97,8 +97,8 @@ impl Ordinary {
                 ));
                 let call = result["toolCallId"].as_str().unwrap();
                 assert!(
-                    !peer_store::EvidenceIndexStore::new(self.home())
-                        .find(&[format!("tool-result://{call}")], None)
+                    !peer_store::ToolProvenance::new(self.home())
+                        .find_for_conversation(id, &[format!("tool-result://{call}")], None)
                         .unwrap()
                         .is_empty()
                 );
@@ -589,8 +589,12 @@ fn public_ordinary_sigterm_drains_actual_shell_group_and_keeps_known_charges_and
         grant["grantId"]
     );
     assert!(
-        !peer_store::EvidenceIndexStore::new(fixture.home())
-            .find(&[format!("tool-result://{}", pending.tool_call_id)], None)
+        peer_store::ToolProvenance::new(fixture.home())
+            .find_for_conversation(
+                id,
+                &[format!("tool-result://{}", pending.tool_call_id)],
+                None
+            )
             .unwrap()
             .is_empty()
     );

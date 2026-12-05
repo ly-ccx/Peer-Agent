@@ -218,3 +218,36 @@ export function readStoredWorkHistory(storeDir, { workspaceId, parentConversatio
   if (files.some((file, offset) => revision(file) !== before[offset])) fail('BACKGROUND_VERSION_CHANGED');
   return history;
 }
+
+/** Admitted callers supply a single conversation identity. */
+export function readCommittedToolHistory(storeDir, conversationId) {
+  if (!conversationIdAllowed(conversationId)) return [];
+  try {
+    const indexFile = path.join(storeDir, 'index.jsonl');
+    const historyFile = path.join(storeDir, conversationId + '.jsonl');
+    const sidecarFile = path.join(storeDir, conversationId + '.stream.json');
+    const files = [indexFile, historyFile, sidecarFile];
+    const revision = file => {
+      const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      return stat?.isFile() ? fileRevision(stat) : null;
+    };
+    const before = files.map(revision);
+    if (!before[0] || !before[1]) return [];
+    const raw = readPersistedText(indexFile, false, PORTABLE_HISTORY_BYTES);
+    const matches = raw.split('\n').filter(line => line.trim()).map(line => JSON.parse(line))
+      .filter(row => row?.id === conversationId);
+    if (matches.length !== 1) return [];
+    const metadata = matches[0];
+    const contentRevision = metadata.contentRevision ?? 0;
+    if (!Number.isSafeInteger(contentRevision) || contentRevision < 0) return [];
+    const { messages } = readPersistedHistoryFiles({
+      historyFile, sidecarFile, conversationId, contentRevision, maxBytes: PORTABLE_HISTORY_BYTES,
+    });
+    if (files.some((file, offset) => revision(file) !== before[offset])) return [];
+    const pending = new Set(metadata.runtimeExecution?.pendingTools?.map(tool => tool.toolCallId) ?? []);
+    return messages.filter(message => message.role === 'assistant' && message.pending !== true)
+      .map(message => ({ ...message,
+        segments: (message.segments ?? []).filter(segment => !pending.has(segment.toolCallId)),
+      }));
+  } catch { return []; }
+}

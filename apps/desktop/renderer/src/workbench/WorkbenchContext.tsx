@@ -1,3 +1,4 @@
+import { useDesktopShortcutHandler } from '../app/state/desktopShortcuts';
 import { useBrowserWindowReturn } from './useBrowserWindowReturn';
 import {
   createContext,
@@ -611,34 +612,13 @@ export function WorkbenchProvider({
   // 经 onGoalPlanCreated 回调到 ChatSurface 再调用 setOpen/setActiveTab。
   // hasGoalPlan 状态本身保留，仍供其它判断使用。
 
-  // ⌘\ 全局快捷键（右侧 workbench）
-  useEffect(() => {
-    if (!isPageActive) return undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
-        e.preventDefault();
-        setOpenByConversation((prev) => updateWorkbenchOpen(prev, conversationId, !openRef.current));
-        schedulePersist();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [conversationId, isPageActive, schedulePersist]);
-
-  // ⌘B 全局快捷键（左侧 sidebar）。视为用户主动操作，清除自动收起标记。
-  useEffect(() => {
-    if (!isPageActive) return undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'b' || e.key === 'B')) {
-        e.preventDefault();
-        setSidebarOpenState(collapsedRef.current);
-        setSidebarAutoCollapsedState(false);
-        schedulePersist();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isPageActive, schedulePersist]);
+  useDesktopShortcutHandler(action => {
+    if (action !== 'toggleSidebar') return;
+    setSidebarOpenState(collapsedRef.current);
+    setSidebarAutoCollapsedState(false);
+    schedulePersist();
+    return true;
+  }, isPageActive && !resourceMode);
 
   // 左栏最终收起态 = 用户主动收起 或 右侧挤压自动收起。
   const sidebarCollapsed = !sidebarOpen || sidebarAutoCollapsed;

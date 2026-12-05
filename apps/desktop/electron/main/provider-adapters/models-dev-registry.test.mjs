@@ -159,10 +159,21 @@ test('fetchModelsDevRegistry uses MODELS_DEV_URL and caches result', async () =>
   assert.equal(second.get('gpt-5.6-terra')?.label, 'GPT 5.6 Terra');
 });
 
-test('registry client degrades to an empty registry on network failure', async () => {
+test('registry client uses the bundled pricing catalog on network failure', async () => {
   resetModelsDevRegistryCacheForTests();
   const registry = await fetchModelsDevRegistry({
     fetchImpl: async () => { throw new Error('offline'); },
   });
-  assert.equal(registry.size, 0);
+  assert.ok(registry.size > 0);
+  assert.equal(registry.get('gpt-5.3-codex')?.inputPrice, 1.75);
+});
+
+test('offline registry keeps domestic and routed prices scoped by endpoint', async () => {
+  const registry = await fetchModelsDevRegistry();
+  const [domestic] = enrichModelsWithRegistry([{ id: 'kimi-k3' }], registry, 'https://api.moonshot.cn/v1');
+  const [overseas] = enrichModelsWithRegistry([{ id: 'kimi-k3' }], registry, 'https://api.moonshot.ai/v1');
+  assert.equal(domestic.currency, 'CNY');
+  assert.equal(domestic.inputPrice, 20);
+  assert.equal(overseas.currency, undefined);
+  assert.equal(overseas.inputPrice, 3);
 });

@@ -111,7 +111,7 @@ impl WriteScope {
         })
     }
 
-    pub(super) fn file(&self, base: &Path, input: &str) -> Result<PathBuf, InputDiagnostic> {
+    pub(crate) fn file(&self, base: &Path, input: &str) -> Result<PathBuf, InputDiagnostic> {
         self.resolve(base, input, true).ok_or(PATH_DENIED)
     }
 

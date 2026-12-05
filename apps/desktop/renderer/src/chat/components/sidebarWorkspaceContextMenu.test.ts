@@ -12,8 +12,8 @@ test('workspace rows open a context menu instead of an inline remove button', ()
   );
   assert.doesNotMatch(sidebarSource, /sidebar-workspace-remove/);
   assert.doesNotMatch(sidebarSource, /sidebar-workspace-more/);
-  assert.match(sidebarSource, /isZh \? '新建任务' : 'New Task'/);
-  assert.match(sidebarSource, /className="sidebar-workspace-new-task"/);
+  assert.match(sidebarSource, /className="sidebar-workspace-new-task"\s+title=\{i18n\.t\('shortcuts\.newConversation'\)\}/);
+  assert.match(sidebarSource, /handleNewWorkspaceTask\(contextWorkspace\.path\);\s*\}\}\s*>\s*<span>\{i18n\.t\('shortcuts\.newConversation'\)\}/);
   assert.match(
     sidebarSource,
     /event\.stopPropagation\(\);\s*handleNewWorkspaceTask\(ws\.path\)/,

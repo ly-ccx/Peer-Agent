@@ -143,21 +143,32 @@ fn ordinary_recovery_settles_a_legacy_tool_only_with_matching_saved_facts() {
         );
         let facts: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(facts["facts"]["stop"], stop);
-        let evidence = fixture.home().join("goal-plans/evidence-index.jsonl");
+        let provenance = peer_store::ToolProvenance::new(fixture.home());
+        let observations = || {
+            provenance
+                .find_for_conversation(id, &["tool-result://legacy-call".into()], None)
+                .unwrap()
+        };
         if settled {
             assert_eq!(facts["facts"]["phase"], "stopped");
-            let rows = std::fs::read_to_string(&evidence).unwrap();
-            assert_eq!(rows.lines().count(), 1);
-            assert_eq!(get(&evidence)["evidenceRef"], "tool-result://legacy-call");
+            let rows = observations();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["evidenceRef"], "tool-result://legacy-call");
             let after = std::fs::read(&index).unwrap();
             assert!(recover(&fixture, id).status.success());
             assert_eq!(std::fs::read(&index).unwrap(), after);
-            assert_eq!(std::fs::read_to_string(&evidence).unwrap(), rows);
+            assert_eq!(observations(), rows);
         } else {
             assert_eq!(facts["facts"]["phase"], "recovery_required");
             assert_eq!(std::fs::read(index).unwrap(), index_before);
-            assert!(!evidence.exists());
+            assert!(observations().is_empty());
         }
+        assert!(
+            !fixture
+                .home()
+                .join("goal-plans/evidence-index.jsonl")
+                .exists()
+        );
         assert_eq!(std::fs::read(body).unwrap(), body_before);
     }
 }

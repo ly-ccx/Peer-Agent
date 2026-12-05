@@ -30,3 +30,11 @@ crossterm = { version = "=0.29.0", features = ["bracketed-paste"] }
 # Avoid measuring debug-only overhead in the software SHA-256 implementation.
 [profile.test.package.sha2]
 opt-level = 3
+
+# The bus latency gates include SQLite VM execution on the actual WAL.
+# Use the optimized bundled C engine in test builds as in shipped binaries.
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.test.package.peer-store]
+opt-level = 1

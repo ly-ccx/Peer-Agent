@@ -1,4 +1,4 @@
-/* Loaded last and kept outside @layer so body-portaled previews keep glass chrome. */
+/* Loaded last and kept outside @layer so body-portaled previews keep Frost chrome. */
 .task-artifact-preview-portal {
   position: fixed;
   z-index: 2147483000;
@@ -26,9 +26,7 @@
   z-index: 0;
   pointer-events: none;
   border-radius: inherit;
-  background: var(--glass-modal-background, color-mix(in srgb, var(--paper-raised) 78%, transparent));
-  backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
-  -webkit-backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
+  background: var(--paper-raised);
 }
 
 .task-artifact-preview-portal .task-artifact-preview {
@@ -95,9 +93,7 @@
   z-index: 0;
   pointer-events: none;
   border-radius: inherit;
-  background: var(--glass-modal-background, color-mix(in srgb, var(--paper-raised) 78%, transparent));
-  backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
-  -webkit-backdrop-filter: var(--glass-modal-filter, blur(24px) saturate(1.18));
+  background: var(--paper-raised);
 }
 
 .diff-file-preview {

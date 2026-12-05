@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, ProjectError>;
 #[derive(Debug)]
 pub enum RoutineSchedule {
     Manual,
-    LegacyOnce(DateTime<Utc>),
+    Once(DateTime<Utc>),
     Interval { anchor: DateTime<Utc>, seconds: i64 },
     Cron(CronSchedule),
 }
@@ -107,6 +107,11 @@ impl RoutineSchedule {
     pub fn compile(trigger: &RoutineTrigger, created_at: DateTime<Utc>) -> Result<Self> {
         Ok(match trigger {
             RoutineTrigger::Manual => Self::Manual,
+            RoutineTrigger::Once { at } => Self::Once(
+                DateTime::parse_from_rfc3339(at)
+                    .map_err(|_| ProjectError::code("INVALID_ROUTINE_ONCE"))?
+                    .with_timezone(&Utc),
+            ),
             RoutineTrigger::Event => return Err(ProjectError::code("TRIGGER_UNSUPPORTED")),
             RoutineTrigger::IntervalSecs { seconds, anchor_at } => {
                 let seconds = i64::try_from(*seconds)
@@ -132,7 +137,7 @@ impl RoutineSchedule {
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self {
             Self::Manual => None,
-            Self::LegacyOnce(slot) => (*slot > after).then_some(*slot),
+            Self::Once(slot) => (*slot > after).then_some(*slot),
             Self::Interval { anchor, seconds } => {
                 if after < *anchor {
                     return Some(*anchor);
@@ -148,7 +153,7 @@ impl RoutineSchedule {
     pub fn latest_at_or_before(&self, time: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self {
             Self::Manual => None,
-            Self::LegacyOnce(slot) => (*slot <= time).then_some(*slot),
+            Self::Once(slot) => (*slot <= time).then_some(*slot),
             Self::Interval { anchor, seconds } => {
                 if time < *anchor {
                     return None;

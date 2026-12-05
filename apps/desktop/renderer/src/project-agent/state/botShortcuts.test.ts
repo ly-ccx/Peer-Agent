@@ -1,33 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BOT_SHORTCUT_TABLE, resolveBotShortcut } from './botShortcuts.ts';
+import {
+  DEFAULT_SHORTCUT_SNAPSHOT, acceleratorFromInput, isComposerSendKey,
+} from '../../../../electron/shared/desktop-shortcuts.mjs';
+import { resolveBotShortcut } from './botShortcuts.ts';
 
-const base = {
-  meta: true,
-  ctrl: false,
-  shift: false,
-  alt: false,
-  palette: false,
-  shell: 'bots' as const,
-};
+function key(key: string, overrides: Partial<KeyboardEvent> = {}) {
+  return { key, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, ...overrides } as KeyboardEvent;
+}
+const { bindings } = DEFAULT_SHORTCUT_SNAPSHOT;
 
-test('bot shortcuts stay off the classic shell', () => {
-  assert.equal(resolveBotShortcut({ ...base, key: 'n', shell: 'classic' }), null);
-  assert.equal(resolveBotShortcut({ ...base, key: 'f', shell: 'classic' }), null);
-  assert.equal(resolveBotShortcut({ ...base, key: '1', shell: 'classic' }), null);
+test('N starts a conversation and Shift+N opens bot creation on both platforms', () => {
+  assert.equal(resolveBotShortcut(key('n'), bindings, true, false), 'newConversation');
+  assert.equal(resolveBotShortcut(key('N', { shiftKey: true }), bindings, true, false), 'newBot');
+  assert.equal(resolveBotShortcut(key('n', { metaKey: false, ctrlKey: true }), bindings, false, false), 'newConversation');
+  assert.equal(resolveBotShortcut(key('n', { metaKey: true, ctrlKey: true }), bindings, true, false), undefined);
 });
 
-test('bot shortcuts switch, create, search, and toggle the profile', () => {
-  assert.deepEqual(resolveBotShortcut({ ...base, key: 'n' }), { action: 'new-bot' });
-  assert.deepEqual(resolveBotShortcut({ ...base, key: 'f' }), { action: 'list-search' });
-  assert.deepEqual(resolveBotShortcut({ ...base, key: 'p', shift: true }), { action: 'toggle-profile' });
-  assert.deepEqual(resolveBotShortcut({ ...base, key: '3' }), { action: 'switch-bot', index: 2 });
-  assert.equal(resolveBotShortcut({ ...base, key: '3', palette: true }), null);
-  assert.equal(resolveBotShortcut({ ...base, key: 'k' }), null);
+test('live binding replacements and fixed navigation resolve without stealing palette number keys', () => {
+  const updated = { ...bindings, globalSearch: { accelerator: 'CommandOrControl+Shift+J', isDefault: false } };
+  assert.equal(resolveBotShortcut(key('k'), updated, true, false), undefined);
+  assert.equal(resolveBotShortcut(key('J', { shiftKey: true }), updated, true, false), 'globalSearch');
+  assert.equal(resolveBotShortcut(key('9'), bindings, true, false), 'switchBot:8');
+  assert.equal(resolveBotShortcut(key('9'), bindings, true, true), undefined);
+  assert.equal(resolveBotShortcut(key('['), bindings, true, false), 'back');
+  assert.equal(resolveBotShortcut(key(']'), bindings, true, false), 'forward');
+  assert.equal(resolveBotShortcut(key(','), bindings, true, false), 'settings');
+  assert.equal(resolveBotShortcut(key('.'), bindings, true, false), 'stop');
+  assert.equal(acceleratorFromInput(key('∆', { code: 'KeyJ', altKey: true }), true), 'CommandOrControl+Alt+J');
 });
 
-test('the former Quick Chat accelerator is free on both keyboard platforms', () => {
-  assert.equal(resolveBotShortcut({ ...base, shift: true, key: 'n' }), null);
-  assert.equal(resolveBotShortcut({ ...base, meta: false, ctrl: true, shift: true, key: 'n' }), null);
-  assert.doesNotMatch(BOT_SHORTCUT_TABLE.map(row => row.combo).join(' '), /⌘⇧N/);
+test('Composer sends only the configured Enter chord and preserves IME and newline keys', () => {
+  const enter = key('Enter', { metaKey: false });
+  assert.equal(isComposerSendKey(enter, 'enter', true), true);
+  assert.equal(isComposerSendKey({ ...enter, shiftKey: true }, 'enter', true), false);
+  assert.equal(isComposerSendKey({ ...enter, metaKey: true }, 'enter', true), false);
+  assert.equal(isComposerSendKey(enter, 'mod-enter', true), false);
+  assert.equal(isComposerSendKey({ ...enter, metaKey: true }, 'mod-enter', true), true);
+  assert.equal(isComposerSendKey({ ...enter, ctrlKey: true }, 'mod-enter', false), true);
+  assert.equal(isComposerSendKey({ ...enter, metaKey: true }, 'mod-enter', false), false);
+  for (const override of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }]) {
+    assert.equal(isComposerSendKey({ ...enter, ...override }, 'enter', true), false);
+    assert.equal(isComposerSendKey({ ...enter, metaKey: true, ...override }, 'mod-enter', true), false);
+  }
 });

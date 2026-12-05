@@ -35,17 +35,21 @@ function fixture(t, scene = 'application') {
   store.recordEvidenceRefs(indexInput);
   const ledgerPath = path.join(home, 'ui-delivery', `${digest(plan.planId)}.json`);
   const metadataPath = stored.filePath.replace(/\.png$/, '.json');
-  const indexPath = path.join(storeDir, 'evidence-index.jsonl');
+  const indexPath = path.join(storeDir, plan.planId + '.json');
   return {
     home, plan, stored, metadataPath, ledgerPath, indexPath,
     get store() { return store; }, get artifacts() { return artifacts; }, get authority() { return authority; },
     setCurrent(value) { current = value; },
     reload() { store = createGoalPlanStore({ storeDir }); artifacts = createDesktopPreviewArtifactStore(options()); authority = createUiDeliveryAuthority(authorityOptions()); },
     changeJson(file, mutate) { const data = JSON.parse(readFileSync(file, 'utf8')); mutate(data); writeFileSync(file, JSON.stringify(data)); },
-    changeIndex(mutate) { const rows = readFileSync(indexPath, 'utf8').trim().split('\n').map(JSON.parse); rows.forEach(mutate); writeFileSync(indexPath, rows.map(row => JSON.stringify(row)).join('\n') + '\n'); },
+    changeIndex(mutate) {
+      const storedPlan = JSON.parse(readFileSync(indexPath, 'utf8'));
+      storedPlan.hostToolProvenance.forEach(mutate);
+      writeFileSync(indexPath, JSON.stringify(storedPlan));
+    },
     read(caller, scope = plan) {
       if (caller === 'runner') return authority.read(scope.planId);
-      return deriveTaskArtifacts([stored.evidenceRef], store.listEvidenceIndex(), { resolveArtifact: artifacts.resolveArtifact }, scope);
+      return deriveTaskArtifacts([stored.evidenceRef], store.listEvidenceIndex(plan), { resolveArtifact: artifacts.resolveArtifact }, scope);
     },
   };
 }
@@ -196,7 +200,7 @@ test('recapture keeps a failed judgment and a later pass on a new artifact', t =
     snapshot.requirements,
     snapshot.observations,
     snapshot.judgments,
-    new Set(f.store.listEvidenceIndex().map(record => record.evidenceRef)),
+    new Set(f.store.listEvidenceIndex(f.plan).map(record => record.evidenceRef)),
   );
   assert.equal(gate.passed, true);
 });
@@ -264,7 +268,7 @@ test('an earlier pass cannot satisfy the current observation after recapture', t
     snapshot.requirements,
     snapshot.observations,
     snapshot.judgments,
-    new Set(f.store.listEvidenceIndex().map(record => record.evidenceRef)),
+    new Set(f.store.listEvidenceIndex(f.plan).map(record => record.evidenceRef)),
   );
   assert.equal(gate.passed, false);
 });
@@ -287,7 +291,7 @@ const scenarios = [
   ['wrong-workspace', f => f.changeJson(f.metadataPath, r => { r.workspacePath = path.dirname(f.home); }), false],
   ['index-call-mismatch', f => f.changeIndex(r => { r.toolCallId = 'other'; }), false],
   ['index-latest-mismatch', f => {
-    const latest = { ...f.store.listEvidenceIndex()[0], toolCallId: 'other' };
+    const latest = { ...f.store.listEvidenceIndex(f.plan)[0], toolCallId: 'other' };
     writeFileSync(f.indexPath, JSON.stringify(latest) + '\n', { flag: 'a' });
   }, false],
   ['index-conversation-mismatch', f => f.changeIndex(r => { r.conversationId = 'other'; }), false],
@@ -363,7 +367,7 @@ test('runner / missing requirement files stays required through durable index', 
 test('artifact-list / wrong caller plan cannot reuse another plan evidence', t => {
   const f = fixture(t);
   const other = f.store.createPlan({ conversationId: 'other', title: 'Other', goal: 'Other', tasks: [{ taskId: 'x', title: 'x', evidenceRefs: [f.stored.evidenceRef] }] });
-  const steps = extractPlanSteps(other, f.store.listEvidenceIndex(), { resolveArtifact: f.artifacts.resolveArtifact });
+  const steps = extractPlanSteps(other, f.store.listEvidenceIndex(f.plan), { resolveArtifact: f.artifacts.resolveArtifact });
   assert.equal(steps[0].artifacts, undefined);
 });
 test('artifact-list / invalid ref cannot bypass resolver with declared path', t => {
@@ -436,11 +440,18 @@ test('host/web/requirement-and-capture/can-be-reviewed', t => {
   assert.equal(f.authority.read(f.plan.planId).requirements[0].host, 'web');
   f.authority.beginObservation(f.plan, 'application');
   const stored = f.artifacts.write({ plan: f.plan,
-    observation: { ...f.identity, host: 'web', scene: 'application' }, toolCallId: 'web-capture', png, width: 1, height: 1 });
+    observation: { ...f.identity, host: 'web', scene: 'application', documentEpoch: 4 }, toolCallId: 'web-capture', png, width: 1, height: 1 });
   assert.equal(stored.host, 'web');
-  f.store.recordEvidenceRefs({ planId: f.plan.planId, conversationId: f.plan.conversationId, toolCallId: 'web-capture',
-    toolName: 'browser_screenshot', capabilityId: 'local.web.control.screenshot', evidenceRefs: [stored.evidenceRef],
-    artifactRefs: [stored.artifactRef], userArtifacts: [{ ref: stored.artifactRef, kind: 'image', label: 'Web.png' }] });
+  const directory = path.join(f.home, "conversations");
+  mkdirSync(directory);
+  writeFileSync(path.join(directory, "index.jsonl"), JSON.stringify({ id: f.plan.conversationId, contentRevision: 1 }) + "\n");
+  const row = { role: "assistant", id: stored.toolCallId, permissionGrants: [{ grantId: "host-grant", toolCallId: stored.toolCallId, granted: true }],
+    segments: [{ type: "tool-call", tool: "browser_observe", toolCallId: stored.toolCallId,
+      result: { toolCallId: stored.toolCallId, status: "success", completedAt: stored.capturedAt, capabilityId: "local.browser.observe",
+        evidence: { toolCallId: stored.toolCallId, artifactRefs: [stored.artifactRef], permissionGrantId: "host-grant",
+          visualEpoch: { goalPlanId: f.plan.planId, goalArtifactRef: stored.artifactRef, documentEpoch: 4,
+            goalTargetGeneration: f.identity.instanceId } } } }] };
+  writeFileSync(path.join(directory, f.plan.conversationId + ".jsonl"), JSON.stringify(row) + "\n");
   f.authority.recordObservation(f.plan, stored);
   const snapshot = f.authority.read(f.plan.planId);
   assert.equal(snapshot.observations.length, 1);
@@ -485,7 +496,7 @@ test('host/web/artifact-ref/is-not-mistaken-for-a-desktop-capture', t => {
   f.authority.requirePreview(f.plan, f.identity, 'web');
   f.authority.beginObservation(f.plan, 'application');
   const stored = f.artifacts.write({ plan: f.plan,
-    observation: { ...f.identity, host: 'web', scene: 'application' }, toolCallId: 'web-prefix', png, width: 1, height: 1 });
+    observation: { ...f.identity, host: 'web', scene: 'application', documentEpoch: 4 }, toolCallId: 'web-prefix', png, width: 1, height: 1 });
   assert.match(stored.artifactRef, /^local-web-ui-artifact:\/\//);
   assert.doesNotMatch(stored.artifactRef, /desktop-preview/);
 });

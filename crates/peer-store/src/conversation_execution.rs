@@ -277,7 +277,7 @@ impl ConversationStore {
                             && metadata["parentConversationId"].is_null()
                             && matches!(mode, Some("project_agent" | "chat"))
                     }
-                    Some("matter_thread" | "group_speaker" | "routine_run") => {
+                    Some("matter_thread" | "group_speaker" | "bus_delivery" | "routine_run") => {
                         metadata["parentConversationId"] == bot && mode == Some("project_agent")
                     }
                     _ => false,
@@ -545,53 +545,19 @@ impl ConversationStore {
         at: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<ConversationMetadataPublication, StoreError> {
-        let evidence = crate::EvidenceIndexStore::new(
-            token.directory.parent().ok_or(StoreError::InvalidInput)?,
-        );
-        let mut prepare =
-            |references: &mut Vec<String>,
-             proof: Option<(&[Value], &crate::evidence::EvidenceSnapshot)>| {
-                self.mutate_execution(token, at, cancel, |run, history| {
-                    if run.phase != Phase::Active
-                        || call.phase != DispatchPhase::Prepared
-                        || call.native_process.is_some()
-                    {
-                        return Err(StoreError::ExecutionBusy);
-                    }
-                    if !run.pending_tools.is_empty() {
-                        if let Some((rows, snapshot)) = proof {
-                            if !background_shell::shall_allow_next_tool(run, history, rows) {
-                                return Err(StoreError::ExecutionBusy);
-                            }
-                            evidence.check_snapshot(snapshot, "prepare")?;
-                        } else {
-                            if run.pending_tools.iter().any(|pending| {
-                                background_shell::startup_result(run, history, pending).is_none()
-                            }) {
-                                return Err(StoreError::ExecutionBusy);
-                            }
-                            // Release the conversation locks before observing Evidence.
-                            // On the second pass the same token still fences the run.
-                            references.extend(
-                                run.pending_tools.iter().map(|pending| {
-                                    format!("tool-result://{}", pending.tool_call_id)
-                                }),
-                            );
-                            return Err(StoreError::ExecutionBusy);
-                        }
-                    }
-                    run.pending_tools.push(call.clone());
-                    Ok(())
+        self.mutate_execution(token, at, cancel, |run, history| {
+            if run.phase != Phase::Active
+                || call.phase != DispatchPhase::Prepared
+                || call.native_process.is_some()
+                || run.pending_tools.iter().any(|pending| {
+                    background_shell::startup_result(run, history, pending).is_none()
                 })
-            };
-        let mut references = Vec::new();
-        let initial = prepare(&mut references, None);
-        if references.is_empty() {
-            return initial;
-        }
-        let (rows, snapshot) = evidence.find_snapshot(&references, cancel)?;
-        let snapshot = snapshot.ok_or(StoreError::ExecutionBusy)?;
-        prepare(&mut references, Some((&rows, &snapshot)))
+            {
+                return Err(StoreError::ExecutionBusy);
+            }
+            run.pending_tools.push(call.clone());
+            Ok(())
+        })
     }
     /// Admit only the one-time dialog decision for an already dispatched input.
     /// Both the live Host and these durable facts must identify the same blocked call.
@@ -812,18 +778,6 @@ impl ConversationStore {
         message_id: &str,
         at: &str,
     ) -> Result<ConversationMetadataPublication, StoreError> {
-        let evidence = crate::EvidenceIndexStore::new(
-            token.directory.parent().ok_or(StoreError::InvalidInput)?,
-        );
-        let mut refs = vec![format!("tool-result://{call_id}")];
-        if let Some(call) = token.recovery_control.as_ref().and_then(|run| {
-            run.pending_tools
-                .iter()
-                .find(|call| call.tool_call_id == call_id && call.admission.is_some())
-        }) {
-            refs.push(format!("tool-attempt://{call_id}/{}", call.dispatch_id));
-        }
-        let (rows, snapshot) = evidence.find_snapshot(&refs, None)?;
         self.mutate_execution(token, at, None, |run, history| {
             let i = run
                 .pending_tools
@@ -926,25 +880,21 @@ impl ConversationStore {
             {
                 return Err(StoreError::ExecutionInvalid);
             }
-            if !rows.iter().any(|r| {
-                r["evidenceRef"].as_str()
-                    == Some(if retired_dispatch.is_some() {
-                        refs.last().unwrap().as_str()
-                    } else {
-                        refs[0].as_str()
-                    })
-                    && r["conversationId"] == run.identity.conversation_id
-                    && r["streamId"] == run.identity.stream_id
-                    && r["toolCallId"] == call_id
-                    && r["capabilityId"] == pending.capability_id
-                    && r["createdAt"] == result["completedAt"]
-            }) {
-                return Err(StoreError::EvidenceInvalid);
+            if message["role"] != "assistant" {
+                return Err(StoreError::ExecutionInvalid);
             }
-            evidence.check_snapshot(
-                snapshot.as_ref().ok_or(StoreError::EvidenceInvalid)?,
-                "settle",
-            )?;
+            crate::evidence::validate_report(&crate::HostToolEvidence {
+                conversation_id: &run.identity.conversation_id,
+                plan_id: message["nativeGoalPlanId"].as_str(),
+                stream_id: Some(&run.identity.stream_id),
+                tool_name: segment["tool"]
+                    .as_str()
+                    .ok_or(StoreError::EvidenceInvalid)?,
+                capability_id: &pending.capability_id,
+                tool_call_id: call_id,
+                grant,
+                result,
+            })?;
             shell_session::clear_settled_command(run, call_id);
             run.handles.retain(|handle| {
                 handle["toolCallId"] != call_id

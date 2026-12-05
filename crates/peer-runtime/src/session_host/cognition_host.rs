@@ -33,7 +33,10 @@ pub(super) struct GoalRequestFrame<'a> {
 pub(super) struct GoalCognitionHost<'a, 'f> {
     pub host: &'a mut NativeSessionHost,
     pub frame: &'a GoalRequestFrame<'f>,
+    pub reminder: Option<&'a str>,
 }
+// Goal requests use provider counts or observations for proactive compaction.
+// When capacity is unknown, provider overflow triggers the recovery path.
 impl CognitionHost for GoalCognitionHost<'_, '_> {
     fn authority(&self) -> Result<(), HostError> {
         let host = &*self.host;
@@ -68,6 +71,10 @@ impl CognitionHost for GoalCognitionHost<'_, '_> {
     }
     fn admit_request(&mut self, _capacity_bearing: bool) -> Result<(), HostError> {
         self.frame.budget.request(self.host, &now())
+    }
+    fn request_input(&self, projected: &Value) -> Option<(usize, &str)> {
+        self.reminder
+            .map(|text| (projected["messages"].as_array().map_or(0, Vec::len), text))
     }
     fn can_retry(&self) -> Result<bool, HostError> {
         Ok(!self.host.has_work_background_shells())

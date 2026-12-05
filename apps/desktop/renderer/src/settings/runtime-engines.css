@@ -1,0 +1,18 @@
+.llm-runtime-engines { display: grid; gap: 8px; margin-bottom: 18px; }
+.llm-runtime-list { display: grid; gap: 8px; }
+.llm-runtime-card { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--graphite-hairline); border-radius: var(--ui-radius-panel); background: var(--paper-raised); color: var(--graphite-base); }
+.llm-runtime-tile { display: grid; place-items: center; width: 32px; height: 32px; background: var(--control-fill); border-radius: var(--ui-radius-control); }
+.llm-runtime-copy { min-width: 0; display: grid; gap: 3px; }
+.llm-runtime-copy code { padding: 1px 6px; border-radius: var(--ui-radius-pill); background: var(--control-fill); color: var(--graphite-soft); font-size: 11px; overflow-wrap: anywhere; }
+.llm-runtime-copy small, .llm-runtime-engines > small { color: var(--graphite-soft); font-size: 12px; }
+.llm-runtime-engines > small { font-size: 11.5px; }
+.llm-runtime-note { background: var(--control-fill); border: 1px solid var(--graphite-hairline); border-radius: var(--ui-radius-control-compact); padding: 8px 10px; margin-top: 4px; font-size: 12px; }
+.llm-runtime-actions { display: flex; align-items: center; gap: 10px; }
+.llm-runtime-engines .ui-button { height: 28px; padding: 0 10px; border: 1px solid var(--chrome-glass-input-border); border-radius: var(--ui-radius-control); background: var(--control-fill); }
+.llm-runtime-status { display: inline-flex; align-items: center; gap: 5px; color: var(--graphite-soft); font-size: 12px; }
+.llm-runtime-status::before { content: ''; width: 5px; height: 5px; background: currentColor; border-radius: var(--ui-radius-pill); }
+.llm-runtime-status[data-state="ready"] { color: var(--state-success); }
+.llm-runtime-status[data-state="gated"] { color: var(--state-warning); }
+
+.llm-runtime-engines .llm-connected-meta { margin-inline-start: auto; }
+.settings-content .settings-provider-page .llm-runtime-engines h2 { font-weight: 600; }

@@ -35,7 +35,9 @@ export function MatterReadOnlyRun({ workspaceId, sessionId, run, session, i18n, 
             {session.summary ? <p>{session.summary}</p> : null}
             {session.workerOutput ? <p>{session.workerOutput}</p> : null}
             {session.failure ? <p>{session.failure.message || session.failure.code}</p> : null}
-            <MatterEvidence i18n={i18n} owner={session.title} refs={session.evidenceRefs} onOpen={onEvidence} />
+            <MatterEvidence i18n={i18n} owner={session.title} refs={session.evidenceRefs} onOpen={onEvidence}
+              context={{ workspaceId, matterId: session.matterId ?? undefined,
+                task: session.planId ? { sessionId, planId: session.planId } : undefined }} />
           </> : <p>{isZh ? '原会话暂不可读取' : 'Original session unavailable'}</p>}
           <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} i18n={i18n} followUpEpoch={run?.followUpEpoch} />
         </section>

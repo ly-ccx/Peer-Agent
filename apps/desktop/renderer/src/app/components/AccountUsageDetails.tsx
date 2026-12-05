@@ -1,3 +1,5 @@
+import { useUnifiedUsage } from '../../settings/unifiedUsage';
+import { AccountLayerDetails } from '../../settings/UsageAccountLayers';
 import { PeerIcon } from '../../ui/icons';
 import type { ReactNode } from "react";
 import type { LlmSubscriptionQuota } from '@peer-agent/protocol';
@@ -5,7 +7,8 @@ import { usageAuth, usageDimension, usageFailure, usageMoney, usageNumber, usage
 import '../../styles/account-usage.css';
 import '../../styles/channel-spend.css';
 
-export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget }: { budget?: ReactNode; quota?: LlmSubscriptionQuota; loading: boolean; zh: boolean; onRefresh: () => void }) {
+export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget, groupId, accountIdentity }: { groupId?: string; accountIdentity?: string; budget?: ReactNode; quota?: LlmSubscriptionQuota; loading: boolean; zh: boolean; onRefresh: () => void }) {
+  const unified = useUnifiedUsage({ filters: { groupId } }, accountIdentity, false);
   const windows = usageWindows(quota);
   const local = quota?.localUsage;
   const badge = loading ? (zh ? '查询中' : 'Loading') : quota?.stale ? (zh ? '已过期' : 'Stale')
@@ -25,7 +28,7 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget }: {
         <span className="account-usage-title">{zh ? '余额与用量' : 'Balance & usage'}</span>
         {badge && <span className="account-usage-badge">{badge}</span>}
       </div>
-      <button type="button" className="account-usage-refresh" disabled={loading} onClick={onRefresh} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
+      <button type="button" className="account-usage-refresh" disabled={loading} onClick={() => { onRefresh(); if (groupId) void unified.load(true); }} aria-label={loading ? (zh ? '正在查询余额与用量' : 'Querying balance and usage') : (zh ? '刷新余额与用量' : 'Refresh balance and usage')}>
         <PeerIcon name="refresh" size={14} />
         <span>{loading ? (zh ? '查询中…' : 'Loading…') : quota ? (zh ? '刷新' : 'Refresh') : (zh ? '查询' : 'Query')}</span>
       </button>
@@ -69,6 +72,7 @@ export function AccountUsageDetails({ quota, loading, zh, onRefresh, budget }: {
         {!!quota.spend?.length && <div className="account-usage-spend"><h5>{zh ? '消费' : 'Spend'}</h5><dl className="account-usage-metrics">{quota.spend.map((item, index) => <div key={`${item.scope}-${item.period}-${index}`}><dt>{usageScope(item.scope, zh)} · {usagePeriod(item.period, zh)}</dt><dd title={`${item.currency} ${item.amount}`}>{usageMoney(item.amount, item.currency, zh)}</dd></div>)}</dl></div>}
         {!!quota.unavailable?.length && <ul className="account-usage-notes">{quota.unavailable.map((item, index) => <li key={index}><span className="account-usage-note-label">{usageDimension(item.dimension, zh)}</span><span>{item.reason}{item.requiredAuth && <span className="account-usage-auth">{usageAuth(item.requiredAuth, zh)}</span>}</span></li>)}</ul>}
       </section>}
+      <AccountLayerDetails read={unified.read} zh={zh} />
       {budget}
       {local && <section className="account-usage-local" aria-label={zh ? 'Peer Agent 本地统计' : 'Peer Agent local usage'}>
         <div className="account-usage-section-heading"><h4>Peer Agent <span>{zh ? '本地统计' : 'local usage'}</span><span className="account-usage-badge">{zh ? '非账户总账' : 'Not the account ledger'}</span></h4>{local.estimatedCostUsd !== undefined && <span className="account-usage-estimate" title={String(local.estimatedCostUsd)}>{zh ? '估算费用 ' : 'Estimated ' }<strong>{usageMoney(local.estimatedCostUsd, 'USD', zh)}</strong></span>}</div>

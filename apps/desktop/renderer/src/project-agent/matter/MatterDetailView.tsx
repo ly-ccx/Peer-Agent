@@ -35,9 +35,10 @@ function references(activity: MatterActivity): string[] {
 
 type OpenMatterEvidence = (ref: string, turnId?: string, task?: { sessionId: string; planId: string; followUpEpoch: number }) => void;
 
-function ActivityRow({ activity, i18n, isZh, onEvidence, onQuote, onRun, steps }: {
+function ActivityRow({ activity, i18n, isZh, onEvidence, onQuote, onRun, steps, evidenceContext }: {
   onRun?: () => void; steps?: import('react').ReactNode;
   activity: MatterActivity; i18n: I18nRuntime; isZh: boolean; onEvidence: (ref: string) => void; onQuote: (activity: MatterActivity) => void;
+  evidenceContext: Parameters<typeof MatterEvidence>[0]['context'];
 }) {
   const kind = activity.kind === 'run_dispatched' && activity.payload.state === 'rejected' ? 'run_dispatch_rejected' : activity.kind;
   const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
@@ -47,7 +48,7 @@ function ActivityRow({ activity, i18n, isZh, onEvidence, onQuote, onRun, steps }
       {' · '}{label}{activity.body ? <p>{activity.body}</p> : null}
       {steps}
       {onRun && <button type="button" className="matter-text-button" onClick={onRun}>{isZh ? '进入执行现场' : 'Open run'} <PeerIcon name="chevronRight" size={12} /></button>}
-      <MatterEvidence i18n={i18n} owner={label} refs={references(activity)} onOpen={onEvidence} />
+      <MatterEvidence i18n={i18n} owner={label} refs={references(activity)} onOpen={onEvidence} context={evidenceContext} />
     </div>
     <div><MatterTime value={activity.createdAt} isZh={isZh} />
       {activity.body ? <button type="button" className="matter-text-button" onClick={() => onQuote(activity)}>{isZh ? '引用' : 'Quote'}</button> : null}</div>
@@ -190,14 +191,13 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
                 const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
                 const run = detail.runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
                 const message = payload.sourceUnavailable ? undefined : read.messages.find(item => item.id === payload.messageId);
+                const turnId = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
+                const task = run && typeof target.planId === 'string'
+                  ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch } : undefined;
                 return <ActivityRow i18n={i18n} key={activity.activityId} activity={activity} isZh={isZh}
+                  evidenceContext={{ workspaceId, matterId, turnId, task }}
                   steps={message && message.directSteps?.length ? <DirectProcess identity={JSON.stringify([workspaceId, matterId, message.id])} steps={message.directSteps} onOpenEvidence={ref => onEvidence(ref, message.turnId)} i18n={i18n}/> : undefined}
-                  onRun={run ? () => onRun(run) : undefined} onEvidence={ref => {
-                    const turn = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
-                    const task = run && typeof target.planId === 'string'
-                      ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch } : undefined;
-                    onEvidence(ref, turn, task);
-                  }}
+                  onRun={run ? () => onRun(run) : undefined} onEvidence={ref => onEvidence(ref, turnId, task)}
                   onQuote={item => { setQuote(item); textarea.current?.focus({ preventScroll: true }); }} />;
               })}
             </ol>

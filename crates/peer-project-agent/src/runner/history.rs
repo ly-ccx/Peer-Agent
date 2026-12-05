@@ -19,12 +19,15 @@ pub(super) struct TurnHistory {
     pub model_rows: Vec<Value>,
     pub retry_rows: Vec<Value>,
     pub yield_row: Option<Value>,
+    pub progress: Option<peer_runtime::progress::StallDetector>,
     boundary: Option<(usize, Value)>,
     segment_start: usize,
     segment_user_start: usize,
     live: VecDeque<(Value, usize)>,
     live_bytes: usize,
     ordinal: usize,
+    progress_key: String,
+    allow_public_observation_replies: bool,
 }
 
 fn anchored(message: &Value, key: &str, anchors: &[String]) -> bool {
@@ -34,8 +37,15 @@ fn anchored(message: &Value, key: &str, anchors: &[String]) -> bool {
     })
 }
 
+pub(super) fn public_observation_reply(message: &Value) -> bool {
+    message["role"] == "assistant"
+        && message["kind"] == "agent_reply"
+        && message["meta"]["crossProjectObservation"] == true
+        && message["memorySourceAdmission"] == "blocked"
+}
+
 pub(super) fn model_row(message: &Value) -> bool {
-    message["meta"]["crossProjectObservation"] != true
+    (message["meta"]["crossProjectObservation"] != true || public_observation_reply(message))
         && compaction_marker(message).is_none()
         && !matches!(
             message["kind"].as_str(),
@@ -121,7 +131,9 @@ impl TurnHistory {
             .strip_prefix("input-")
             .is_some_and(|id| deferred.contains(id));
         self.quoted_messages.observe(&row, || {
-            if row["meta"]["crossProjectObservation"] == true {
+            if row["meta"]["crossProjectObservation"] == true
+                && !(self.allow_public_observation_replies && public_observation_reply(&row))
+            {
                 return false;
             }
             !is_deferred && !anchors.iter().any(|anchor| anchor == id)
@@ -180,6 +192,9 @@ impl TurnHistory {
                 self.retry_rows.clear();
             }
         }
+        if kind == "execution_progress" && row["progressKey"] == self.progress_key {
+            self.progress = serde_json::from_value(row["hostProgress"].clone()).ok();
+        }
         if kind == "agent_turn" {
             let outcome = &row["meta"]["diagnosticTiming"]["outcome"];
             if row["turnKind"] == "user"
@@ -230,10 +245,16 @@ pub(super) fn read_turn_history(
     anchors: &[String],
     deferred: &HashSet<&str>,
     inputs: &[ProjectInput],
+    progress_key: &str,
+    allow_public_observation_replies: bool,
 ) -> Result<TurnHistory, StoreError> {
     let (mut history, source) = store.fold_committed(
         id,
-        || TurnHistory::new(inputs),
+        || TurnHistory {
+            progress_key: progress_key.to_owned(),
+            allow_public_observation_replies,
+            ..TurnHistory::new(inputs)
+        },
         |history, row, bytes| {
             history.observe(row, bytes, anchors, deferred);
             Ok(())
@@ -351,7 +372,7 @@ mod tests {
             json!({"id":"old-compact","role":"assistant","_compaction":{"summary":"Old summary"}}),
             json!({"id":"split","role":"assistant","kind":CONTEXT_BOUNDARY_KIND}),
             json!({"id":"retained","role":"user","content":"Current segment origin"}),
-            json!({"id":"new-compact","role":"assistant","_compaction":{
+            json!({"id":"new-compact","role":"assistant","meta":{"compactionSource":{"memoryFree":true}},"_compaction":{
                 "summary":"Current summary",
                 "historySelection":{"retainedMessageIds":["old","retained"]}
             }}),
@@ -359,7 +380,7 @@ mod tests {
         ] {
             store.append_message_idempotent(id, &row, at, None).unwrap();
         }
-        let history = read_turn_history(&store, id, &[], &HashSet::new(), &[]).unwrap();
+        let history = read_turn_history(&store, id, &[], &HashSet::new(), &[], "", false).unwrap();
         assert!(history.user_ids.contains("old"));
         assert!(
             history
@@ -367,11 +388,24 @@ mod tests {
                 .iter()
                 .any(|user| user.message_id == "old" && user.text.is_empty())
         );
-        let projected = super::super::load_bot_history(home.path(), "ws", &history.model_rows);
+        let projected =
+            super::super::load_bot_history(home.path(), "ws", "conv", &history.model_rows);
         assert_eq!(
             projected.continuity_summary.as_deref(),
             Some("Current summary")
         );
+        assert_eq!(
+            projected.committed_message_ids,
+            [Some("retained".into()), Some("live".into())]
+        );
+        let mut legacy = history.model_rows;
+        let marker = legacy
+            .iter_mut()
+            .find(|row| row["id"] == "new-compact")
+            .unwrap();
+        marker.as_object_mut().unwrap().remove("meta");
+        let projected = super::super::load_bot_history(home.path(), "ws", "conv", &legacy);
+        assert!(projected.continuity_summary.is_none());
         assert_eq!(
             projected.committed_message_ids,
             [Some("retained".into()), Some("live".into())]

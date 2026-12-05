@@ -416,10 +416,15 @@ async fn wait_scoped_approval(
                 }),
             )
             .await;
-        if let Some(card) = cards["directCards"]
-            .as_array()
-            .and_then(|cards| cards.first())
-        {
+        if let Some(card) = cards["directCards"].as_array().and_then(|cards| {
+            cards.iter().find(|card| {
+                card["allowedDecisions"]
+                    .as_array()
+                    .is_some_and(|decisions| {
+                        decisions.iter().any(|decision| decision == "allow_once")
+                    })
+            })
+        }) {
             return card.clone();
         }
         assert!(tokio::time::Instant::now() < until, "{cards}");
@@ -1811,5 +1816,226 @@ async fn phase1b_daemon_group_correction_cancels_only_the_bound_approval() {
             .to_string()
             .contains("Skip that action")
     );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn adr152_g05_bot_creates_once_routines_and_delivers_only_nonquiet_result() {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use std::sync::atomic::AtomicI64;
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_committed_task_repo(repo.path());
+    let model = WorkspaceModel::start().await;
+    let wall = Arc::new(AtomicI64::new(1_800_000_000));
+    let mut config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+    config.model_loader = Some(make_test_loader(model.endpoint.clone()));
+    config.routine_clock = Some(Arc::new({
+        let wall = Arc::clone(&wall);
+        move || DateTime::<Utc>::from_timestamp(wall.load(Ordering::SeqCst), 0).unwrap()
+    }));
+    let mut daemon = WorkspaceDaemon::start_config(config.clone()).await;
+    let bot = daemon.create_bot(repo.path(), "Native Routine Bot").await;
+    let profile = daemon
+        .rpc("project.bot.get", json!({"workspaceId":bot}))
+        .await;
+    let conversation = profile["profile"]["agentConversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.start_host().await;
+    let mut ids = Vec::new();
+    for (index, output) in ["NO_REPLY", "A monitored condition changed."]
+        .into_iter()
+        .enumerate()
+    {
+        let input = format!("setup-once-{index}");
+        let when = DateTime::<Utc>::from_timestamp(wall.load(Ordering::SeqCst) + 3, 0)
+            .unwrap()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        model
+            .tool(
+                &input,
+                "create_routine",
+                json!({"definition":{
+                    "name":input,"prompt":"Check the monitored condition.",
+                    "trigger":{"kind":"once","at":when},"outputMode":"silent_on_no_reply"
+                }}),
+            )
+            .await;
+        daemon.submit(&bot, &input).await;
+        let approval = wait_scoped_approval(&mut daemon, &bot, &conversation).await;
+        let confirmation = format!("Committed routine {index}.");
+        model
+            .responses
+            .lock()
+            .await
+            .push_back(sse_text_response(&confirmation));
+        assert_eq!(
+            daemon.rpc("routine.list", json!({"targetId":bot})).await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            index
+        );
+        approve_scoped(
+            &mut daemon,
+            &bot,
+            &approval,
+            &format!("routine-approved-{index}"),
+        )
+        .await;
+        let changed = daemon
+            .wait("routine.changed", |params| {
+                params["revision"] == 1
+                    && params["routineId"]
+                        .as_str()
+                        .is_some_and(|id| !ids.iter().any(|previous| previous == id))
+            })
+            .await;
+        let id = changed["routineId"].as_str().unwrap().to_owned();
+        let conversation_store = peer_store::ConversationStore::new(home.path());
+        let input_anchor = input_message_id(&input).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            if conversation_store
+                .read_committed(&conversation, None, 4 * 1024 * 1024)
+                .is_ok_and(|snapshot| {
+                    snapshot.history.messages.iter().any(|row| {
+                        row["kind"] == "agent_reply"
+                            && row["content"] == confirmation
+                            && row["replyTo"] == json!([input_anchor])
+                    })
+                })
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "creation turn did not settle before its scheduled run"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        model
+            .responses
+            .lock()
+            .await
+            .push_back(sse_text_response(output));
+        wall.fetch_add(3, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let runs = daemon.rpc("routine.runs", json!({"routineId":id})).await;
+            if runs["items"][0]["status"] == "succeeded" {
+                assert_eq!(runs["items"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    runs["items"][0]["messageId"].is_string(),
+                    index == 1,
+                    "{runs}"
+                );
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{runs}");
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        ids.push(id);
+    }
+    let requests = model.requests.lock().await.clone();
+    let first = &requests[0];
+    let tools = first["tools"].to_string();
+    for name in [
+        "list_routines",
+        "create_routine",
+        "update_routine",
+        "toggle_routine",
+        "delete_routine",
+        "run_routine_now",
+    ] {
+        assert!(tools.contains(name), "{tools}");
+    }
+    let prompt = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["role"] == "system")
+        .filter_map(|row| row["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for snippet in [
+        "native Routine scheduling",
+        "NO_REPLY",
+        "Do not instruct the user to create LaunchAgents or edit crontab",
+    ] {
+        assert!(prompt.contains(snippet), "{prompt}");
+    }
+    let assert_delivery = || {
+        let history = peer_store::ConversationStore::new(home.path())
+            .read_committed(&conversation, None, 4 * 1024 * 1024)
+            .unwrap();
+        let alerts: Vec<_> = history
+            .history
+            .messages
+            .iter()
+            .filter(|row| row["meta"]["runId"].is_string())
+            .collect();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0]["content"], "A monitored condition changed.");
+        assert_eq!(alerts[0]["memorySourceAdmission"], "blocked");
+    };
+    assert_delivery();
+    daemon.shutdown().await;
+    let mut daemon = WorkspaceDaemon::start_config(config).await;
+    for id in ids {
+        assert_eq!(
+            daemon.rpc("routine.runs", json!({"routineId":id})).await["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    assert_delivery();
+    assert_eq!(model.requests.lock().await.len(), requests.len());
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn adr152_g04_routine_timeout_settles_without_delivering_late_output() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    init_committed_task_repo(repo.path());
+    let model = WorkspaceModel::start().await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    *model.hold_reply.lock().await = Some(Arc::clone(&held));
+    let mut config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+    config.model_loader = Some(make_test_loader(model.endpoint.clone()));
+    config.routine_timeout = Duration::from_millis(160);
+    let mut daemon = WorkspaceDaemon::start_config(config).await;
+    let bot = daemon.create_bot(repo.path(), "Timed Routine").await;
+    let definition = daemon.rpc("routine.create",json!({"operationId":"timeout-create","definition":{
+        "name":"Timeout","prompt":"Wait for the provider.","targetKind":"bot","targetId":bot,
+        "trigger":{"kind":"manual"},"enabled":true,"outputMode":"chat_only","misfirePolicy":"skip_to_next"
+    }})).await;
+    let id = definition["routine"]["id"].as_str().unwrap();
+    let receipt = daemon
+        .rpc(
+            "routine.run_now",
+            json!({
+                "operationId":"timeout-run","routineId":id,"expectedRevision":1,
+            }),
+        )
+        .await;
+    let run_id = receipt["runId"].as_str().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let run = daemon.rpc("routine.get_run", json!({"runId":run_id})).await;
+        if run["item"]["status"] == "timed_out" {
+            assert_eq!(run["item"]["reason"], "ROUTINE_TIMEOUT");
+            assert!(run["item"]["messageId"].is_null());
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{run}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    held.notify_one();
     daemon.shutdown().await;
 }

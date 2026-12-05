@@ -56,44 +56,32 @@ test('frame summary names sustained sub-longtask gaps and stays quiet when frame
   );
 });
 
-test('idle frame probe schedules one frame per second and samples only after a slow frame', () => {
+test('frame diagnostics sample one activity window and schedule nothing during idle', () => {
   const lines: string[] = [];
   let clock = 0;
   const frames: Array<() => void> = [];
-  const later: Array<() => void> = [];
   const request = (callback: FrameRequestCallback) => {
     frames.push(() => callback(clock));
     return 1;
   };
-  const scheduleLater = (callback: () => void) => {
-    later.push(callback);
-    return 1;
-  };
-  const observer = observeRendererFrames(request, (line) => lines.push(line), () => clock, scheduleLater);
+  const observer = observeRendererFrames(request, (line) => lines.push(line), () => clock);
   assert.equal(frames.length, 0);
-  assert.equal(later.length, 1);
-  later.shift()?.();
+  observer.sample();
+  observer.sample();
   assert.equal(frames.length, 1);
-  clock += 16;
-  frames.shift()?.();
-  assert.equal(lines.length, 0);
-  assert.equal(frames.length, 0);
-  assert.equal(later.length, 1);
-  later.shift()?.();
   clock += 40;
   frames.shift()?.();
   assert.equal(frames.length, 1);
-  clock = 2000;
+  clock = 1_000;
   frames.shift()?.();
   assert.equal(lines.length, 1);
-  assert.match(lines[0] ?? '', /\[renderer-frame\] at=.* busy=2 max=1944/);
-  assert.equal(lines[0]?.includes('super-secret'), false);
+  assert.match(lines[0] ?? '', /\[renderer-frame\] at=.* busy=2 max=960/);
+  assert.equal(frames.length, 0);
+  observer.sample();
+  assert.equal(frames.length, 1);
   observer.disconnect();
-  const queuedFrames = frames.length;
-  const queuedLater = later.length;
-  later.shift()?.();
   frames.shift()?.();
-  assert.equal(frames.length, Math.max(0, queuedFrames - 1));
-  assert.equal(later.length, Math.max(0, queuedLater - 1));
+  observer.sample();
+  assert.equal(frames.length, 0);
   assert.equal(lines.length, 1);
 });

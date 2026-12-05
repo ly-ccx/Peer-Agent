@@ -113,8 +113,8 @@ fn public_goal_explorer_runs_readonly_with_its_own_history_and_authoritative_evi
         .unwrap()
         .to_owned();
     assert_ne!(ref_value, "tool-result://invented");
-    let evidence = peer_store::EvidenceIndexStore::new(fixture.home())
-        .find(&[ref_value], None)
+    let evidence = peer_store::ToolProvenance::new(fixture.home())
+        .find_for_conversation(result["sessionId"].as_str().unwrap(), &[ref_value], None)
         .unwrap();
     assert_eq!(evidence[0]["toolName"], "read_file");
     assert_eq!(evidence[0]["planId"], plan["planId"]);

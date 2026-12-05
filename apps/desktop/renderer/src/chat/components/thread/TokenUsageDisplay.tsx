@@ -210,7 +210,8 @@ export function TokenUsageDisplay({
     const cwCost = cacheWrite && p.cacheWritePrice != null ? (cacheWrite / 1_000_000) * p.cacheWritePrice : 0;
     const crCost = cacheRead && p.cacheReadPrice != null ? (cacheRead / 1_000_000) * p.cacheReadPrice : 0;
     const cost = inputCost + outputCost + cwCost + crCost;
-    costStr = cost === 0 ? '$0.00' : cost < 0.001 ? '<$0.001' : cost < 0.01 ? '$' + cost.toFixed(4) : '$' + cost.toFixed(2);
+    const symbol = p.currency === 'CNY' ? '¥' : '$';
+    costStr = cost === 0 ? `${symbol}0.00` : cost < 0.001 ? `<${symbol}0.001` : symbol + cost.toFixed(cost < 0.01 ? 4 : 2);
   }
 
   // 口径统一：分母优先用调用方传入的权威上下文窗口（与压缩触发同窗口），

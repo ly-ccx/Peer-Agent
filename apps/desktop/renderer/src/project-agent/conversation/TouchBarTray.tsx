@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { InputDraftTaskRef } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
-import { ExecutorIcon, executorDisplayName } from '../ExecutorIcon';
+import { ExecutorIcon, executorKindFromRuntime, executorDisplayName } from '../ExecutorIcon';
 import { PeerIcon } from '../../ui/icons';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
 import {
@@ -208,7 +208,7 @@ export function TouchBarTray({
                 }}
               >
                 <span className="bot-tray-glyph" data-tone={visual.tone}>
-                  <ExecutorIcon title={executorDisplayName('peer', isZh)} flowing={visual.tone === 'active'} />
+                  <ExecutorIcon kind={executorKindFromRuntime(task.runtimeIdentity?.runRuntimeKind)} title={executorDisplayName(executorKindFromRuntime(task.runtimeIdentity?.runRuntimeKind), isZh)} flowing={visual.tone === 'active'} />
                 </span>
                 <div className="bot-tray-row-main">
                   <span className="bot-tray-row-title">{task.title}</span>
@@ -325,7 +325,7 @@ export function TouchBarTray({
                       </span>
                       <div className="bot-tray-row-main">
                         <div className="bot-tray-row-title-line">
-                          <ExecutorIcon title={executorDisplayName('peer', isZh)} />
+                          <ExecutorIcon kind={executorKindFromRuntime(row.runtimeIdentity?.runRuntimeKind)} title={executorDisplayName(executorKindFromRuntime(row.runtimeIdentity?.runRuntimeKind), isZh)} />
                           <span className="bot-tray-row-title">{title}</span>
                         </div>
                         <span className="bot-tray-row-sub">{subtitle}</span>

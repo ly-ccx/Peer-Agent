@@ -67,7 +67,7 @@ export function ReplyDetailsContext({ workspaceId, message, evidenceRefs = [], i
     && policy.value?.useMemory === true && (!policy.value.rootStatus.readOnly || policy.value.rootStatus.status === 'legacy_memory_writer_fenced');
   return <div className="bot-reply-context-body">
       {children}
-      {refs.length ? <EvidenceList refs={refs} i18n={i18n} onOpen={onOpenEvidence} /> : null}
+      {refs.length ? <EvidenceList refs={refs} i18n={i18n} context={{ workspaceId }} onOpen={onOpenEvidence} /> : null}
       {hasMemoryRefs && (policy.loading || showMemory) ? <>
         <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.explicitRead?.length ? meta.explicitRead.map(ref => ref.id) : meta?.memoryUsed ?? []} references={meta?.explicitRead} i18n={i18n} label="projectAgent.chat.memoryUsed" />
         <MemoryContext admitted={showMemory} workspaceId={workspaceId} ids={meta?.autoInjected?.map(ref => ref.id) ?? []} references={meta?.autoInjected} i18n={i18n} label="projectAgent.chat.memoryAutoInjected" />

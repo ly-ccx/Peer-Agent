@@ -12,7 +12,7 @@ use peer_project_agent::{
     is_safe_diagnostic_relative_path, is_valid_workspace_id, normalize_diagnostic_iso, now_iso,
     parse_iso_ms, redact_shell_output, sha256_hex, utf16_slice,
 };
-use peer_store::{ConversationStore, EvidenceIndexStore, HostLeaseStore, HostSurface, StoreError};
+use peer_store::{ConversationStore, HostLeaseStore, HostSurface, StoreError, ToolProvenance};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -1443,7 +1443,17 @@ fn project_deliveries(
             .read(ws)
             .and_then(|p| p.agent_conversation_id)
             .unwrap_or_default();
-        if rec_conv != bot_conv {
+        let direct_matter = context["matterId"] == rec_conv
+            && ConversationStore::new(data_home)
+                .read_metadata(rec_conv)
+                .ok()
+                .and_then(|snapshot| snapshot.metadata)
+                .is_some_and(|row| {
+                    row["workspaceId"] == ws
+                        && row["role"] == "matter_thread"
+                        && row["parentConversationId"] == bot_conv
+                });
+        if rec_conv != bot_conv && !direct_matter {
             return denied();
         }
     }
@@ -1628,6 +1638,76 @@ fn frozen_browser_preview(home: &Path, capsule: &Value) -> Option<Value> {
     }))
 }
 
+fn scoped_tool_rows(
+    home: &Path,
+    context: Option<&Value>,
+    refs: &[String],
+) -> Result<Vec<Value>, StoreError> {
+    let Some(context) = context else {
+        return Ok(Vec::new());
+    };
+    let Some(workspace) = context["workspaceId"].as_str().filter(|id| is_scope_id(id)) else {
+        return Err(StoreError::OutOfScope);
+    };
+    let Some(profile) = BotProfileStore::new(home).read(workspace) else {
+        return Err(StoreError::OutOfScope);
+    };
+    let provenance = ToolProvenance::new(home);
+    let mut rows = if let Some(task) = context.get("task") {
+        let (Some(plan_id), Some(session)) = (task["planId"].as_str(), task["sessionId"].as_str())
+        else {
+            return Err(StoreError::OutOfScope);
+        };
+        if !is_scope_id(plan_id) || !is_scope_id(session) {
+            return Err(StoreError::OutOfScope);
+        }
+        let plan = match peer_store::GoalSourceStore::new(home).read_raw_fields(
+            plan_id,
+            16 * 1024 * 1024,
+            None,
+        ) {
+            Ok(source) => source.raw_plan,
+            Err(StoreError::NotFound) => return Err(StoreError::OutOfScope),
+            Err(error) => return Err(error),
+        };
+        let origin = &plan["delegationOrigin"];
+        if origin["workspaceId"] != workspace
+            || origin["sessionId"] != session
+            || origin["matterId"] != context["matterId"]
+        {
+            return Err(StoreError::OutOfScope);
+        }
+        provenance.list_for_plan_record(&plan, None)?
+    } else {
+        let Some(bot_conversation) = profile.agent_conversation_id else {
+            return Err(StoreError::OutOfScope);
+        };
+        let conversation = if let Some(matter) = context["matterId"].as_str() {
+            if !is_scope_id(matter) {
+                return Err(StoreError::OutOfScope);
+            }
+            let metadata = ConversationStore::new(home).read_metadata(matter)?.metadata;
+            if !metadata.is_some_and(|row| {
+                row["workspaceId"] == workspace
+                    && row["role"] == "matter_thread"
+                    && row["parentConversationId"] == bot_conversation
+            }) {
+                return Err(StoreError::OutOfScope);
+            }
+            matter.to_owned()
+        } else {
+            bot_conversation
+        };
+        provenance.list_for_conversation(&conversation, None)?
+    };
+    rows.retain(|row| {
+        row["evidenceRef"]
+            .as_str()
+            .is_some_and(|value| refs.iter().any(|reference| reference == value))
+    });
+    Ok(rows)
+}
+
 pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {
     let data_home = &ctx.config.data_home;
     let obj = params_val.as_object();
@@ -1662,8 +1742,13 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
         {
             return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
         }
-        let records = match EvidenceIndexStore::new(data_home).find(&unique_refs, None) {
+        let records = match scoped_tool_rows(data_home, context_val, &unique_refs) {
             Ok(rows) => rows,
+            Err(StoreError::OutOfScope) => {
+                return Ok(json!({"ok":true,"items":unique_refs.into_iter().map(|r|
+                    json!({"evidenceRef":r,"availability":"unavailable","code":"SCOPE_DENIED"})
+                ).collect::<Vec<_>>()}));
+            }
             Err(StoreError::EvidenceUnsupported) => {
                 return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
             }
@@ -1700,8 +1785,15 @@ pub fn handle_bot_read_evidence(ctx: &ServerContext, params_val: Value) -> Resul
     }
 
     let record_opt =
-        match EvidenceIndexStore::new(data_home).find(std::slice::from_ref(&evidence_ref), None) {
+        match scoped_tool_rows(data_home, context_val, std::slice::from_ref(&evidence_ref)) {
             Ok(rows) => rows.into_iter().next(),
+            Err(StoreError::OutOfScope) => {
+                let mut response =
+                    present_evidence(&evidence_ref, None, "", false, Some("unavailable"), None);
+                response["deliveryStatus"] = json!("scope_denied");
+                response["code"] = json!("SCOPE_DENIED");
+                return Ok(response);
+            }
             Err(StoreError::EvidenceUnsupported) => {
                 return Ok(ok_fail("INTERACTIVE_EVIDENCE_HOST_REQUIRED"));
             }

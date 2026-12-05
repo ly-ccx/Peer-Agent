@@ -1,3 +1,4 @@
+import { FrozenExecutorBadge } from './ExecutorIcon';
 import { memo } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { formatBotListTime } from './state/botListState';
@@ -51,7 +52,7 @@ export const BotSidebarTasks = memo(function BotSidebarTasks({
         const label = `${task.title} · ${visual.text}`;
         const className = `bot-sidebar-task${selected ? ' is-selected' : ''}`;
         const body = <>
-          <span className="bot-subtask-glyph" aria-hidden="true" />
+          {task.runtimeIdentity && task.runtimeIdentity.runRuntimeKind !== 'peer' ? <FrozenExecutorBadge identity={task.runtimeIdentity} /> : <span className="bot-subtask-glyph" aria-hidden="true" />}
           <span className="bot-sidebar-task-title">{task.title}</span>
           <TaskExecutionDuration surface="sidebar" timing={task} i18n={i18n} fallback={formatBotListTime(task.updatedAt)} />
         </>;

@@ -51,6 +51,7 @@ impl QuoteFixture {
                     brief: title.to_owned(),
                     kind: "research".to_owned(),
                     read_only: true,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec![],
                     success_criteria: vec![SpawnCriterion {
                         id: None,

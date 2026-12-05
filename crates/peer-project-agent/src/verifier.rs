@@ -21,7 +21,7 @@ use peer_runtime::{
     providers::{CapabilityProvider, RuntimeMode},
     session_host::{LocalPermissionDecision, PermissionInput},
 };
-use peer_store::{EvidenceIndexStore, McpRegistryStore, PolicyStore, SkillCatalog};
+use peer_store::{McpRegistryStore, PolicyStore, SkillCatalog, ToolProvenance};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -816,7 +816,7 @@ enum RepairFeedback {
 }
 
 fn collect_conversation_evidence_refs(
-    evidence_store: &EvidenceIndexStore,
+    evidence_store: &ToolProvenance,
     conversation_id: &str,
     allowed_refs: &mut HashSet<String>,
     verifier_ev_refs: &mut Vec<String>,
@@ -1057,7 +1057,7 @@ pub(crate) async fn run_independent_verifier_with_interactive(
     let same_family_as_worker = !worker_model_id.is_empty()
         && model_family(worker_model_id) == model_family(&verifier_model_id);
 
-    let evidence_store = EvidenceIndexStore::new(data_home);
+    let evidence_store = ToolProvenance::new(data_home);
     let mut allowed_refs = worker_evidence_refs.clone();
     let mut verifier_ev_refs = Vec::new();
     let mut repair_feedback: Option<RepairFeedback> = None;
@@ -1084,7 +1084,7 @@ pub(crate) async fn run_independent_verifier_with_interactive(
         } else {
             Some(profile.allowlist.as_slice())
         };
-        let max_turns = if is_repair { Some(1) } else { Some(12) };
+        let max_turns = is_repair.then_some(1);
         let mut extra_providers: Vec<Box<dyn CapabilityProvider>> = Vec::new();
         let mut context_extensions: Vec<Value> = Vec::new();
         if !is_repair

@@ -1,5 +1,11 @@
 use super::*;
 impl NativeModel {
+    fn context_output_reserve(&self, window: u64) -> u64 {
+        self.generation
+            .max_output_tokens
+            .map_or(4096u64.min(window / 4), |limit| limit.max(1.0) as u64)
+    }
+
     pub(super) fn freeze(&self, body: Value) -> Result<PreparedRequest<'_>, ModelError> {
         wire::check_limit(&body)?;
         let bytes =
@@ -16,23 +22,31 @@ impl NativeModel {
     }
 }
 
-// Admission estimate for the main Bot's custom cognition loop. Binary media
+// Admission estimate for the main Bot and delegated work. Binary media
 // retain the wire byte ceiling; their encoded bytes are not text tokens.
 impl PreparedRequest<'_> {
     pub fn check_project_context_estimate(&self) -> Result<(), ModelError> {
-        let Some(window) = self.owner.context_window else {
-            return Ok(());
-        };
-        let reserve = self
-            .owner
-            .generation
-            .max_output_tokens
-            .map_or(4096u64.min(window / 4), |limit| limit.max(1.0) as u64);
-        let estimated_input = wire_text_bytes(&self.body).div_ceil(3) as u64;
-        if estimated_input.saturating_add(reserve) > window {
+        if self
+            .project_context_usage()
+            .is_some_and(|(estimated, window)| estimated > window)
+        {
             return Err(ModelError::new("context_length_exceeded"));
         }
         Ok(())
+    }
+
+    pub fn project_context_pressure(&self) -> bool {
+        self.project_context_usage()
+            .is_some_and(|(estimated, window)| {
+                estimated.saturating_mul(100) >= window.saturating_mul(85)
+            })
+    }
+
+    fn project_context_usage(&self) -> Option<(u64, u64)> {
+        let window = self.owner.context_window?;
+        let reserve = self.owner.context_output_reserve(window);
+        let estimated_input = wire_text_bytes(&self.body).div_ceil(3) as u64;
+        Some((estimated_input.saturating_add(reserve), window))
     }
 }
 

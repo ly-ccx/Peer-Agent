@@ -66,7 +66,9 @@ test('classic append IPC response has no messages array and does not reread hist
       listContextEpochEvents: () => [],
       getContextEpochChain: () => null,
     },
+    runtime: { list: () => ({}), probe: () => ({}) },
     usage: {
+      snapshot: () => ({}),
       stats: () => ({}),
       daily: () => [],
       day: () => ({}),

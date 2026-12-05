@@ -6,8 +6,8 @@ use peer_runtime::{
     session_host::{LocalPermissionDecision, PermissionInput},
 };
 use peer_store::{
-    ApprovalStore, ConversationStore, EvidenceIndexStore, ExecutionResourceStore,
-    NewProjectConversation, PolicyStore, ResourceAcquire, checkout_write_scope,
+    ApprovalStore, ConversationStore, ExecutionResourceStore, NewProjectConversation, PolicyStore,
+    ResourceAcquire, ToolProvenance, checkout_write_scope,
 };
 use serde_json::{Value, json};
 use std::{fs, future::Future, path::Path, pin::Pin};
@@ -179,8 +179,8 @@ async fn real_project_turns_use_approval_claim_evidence_and_settlement() {
         .unwrap();
     assert_eq!(row["title"], "Renamed after claim");
     assert!(row["pinnedAt"].is_string());
-    let evidence = EvidenceIndexStore::new(home.path())
-        .find(&[success.evidence_ref], None)
+    let evidence = ToolProvenance::new(home.path())
+        .find_for_conversation(MATTER, &[success.evidence_ref], None)
         .unwrap();
     assert_eq!(evidence[0]["conversationId"], MATTER);
     assert_eq!(evidence[0]["streamId"], "turn-matter");
@@ -241,7 +241,7 @@ impl PermissionInput for EvidenceFault {
 }
 
 #[tokio::test]
-async fn an_effect_without_registered_evidence_keeps_its_claim_until_reconciled() {
+async fn corrupt_legacy_evidence_path_cannot_block_canonical_tool_settlement() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let conversations = fixture(home.path(), cwd.path());
@@ -273,29 +273,27 @@ async fn an_effect_without_registered_evidence_keeps_its_claim_until_reconciled(
         )
         .await
         .unwrap();
-    assert!(direct.execute(write("effect.txt")).await.is_err());
+    let observed = direct.execute(write("effect.txt")).await.unwrap();
+    assert_eq!(observed.result["status"], "success");
     assert_eq!(
         fs::read_to_string(cwd.path().join("effect.txt")).unwrap(),
         "approved"
     );
     direct.finish().await.unwrap();
     assert!(
-        !conversations
+        conversations
+            .owns_tool_references(BOT, &[&observed.evidence_ref])
+            .unwrap()
+    );
+    assert!(
+        conversations
             .read_conversation_execution(BOT)
             .unwrap()
             .unwrap()
             .permits_new_run()
     );
-
-    let store = ExecutionResourceStore::open_existing(home.path()).unwrap();
     let scope = checkout_write_scope(cwd.path()).unwrap();
-    let blocker = store
-        .inspect_owned_resources(std::slice::from_ref(&scope))
-        .unwrap()
-        .unwrap();
-    assert_eq!(blocker.code, "execution_outcome_unknown");
-    drop(store);
-    fs::remove_dir(&evidence_path).unwrap();
+    assert!(evidence_path.is_dir());
     let recovered = runtime.recover(BOT, &cancel).await.unwrap();
     assert!(recovered.permits_new_run());
     let prompt = input.prompt.unwrap();

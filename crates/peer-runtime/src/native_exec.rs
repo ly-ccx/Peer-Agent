@@ -94,7 +94,7 @@ pub async fn execute_plan(
     home: &Path,
     plan: &str,
     permission: &mut impl PermissionInput,
-    max_turns: usize,
+    max_turns: impl Into<Option<usize>>,
     cancel: &CancellationToken,
 ) -> Result<EpisodeOutcome, HostError> {
     let now = super::session_host::episode_time();
@@ -115,7 +115,7 @@ pub async fn execute_plan(
     }
     let mut host = open_host(home, workspace)?;
     let result = host
-        .run_episode(plan, &model, permission, max_turns, cancel)
+        .run_episode(plan, &model, permission, max_turns.into(), cancel)
         .await;
     // Unknown stays fenced for stop/reconciliation, including after restart.
     release_idle(host)?;

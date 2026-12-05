@@ -7,6 +7,8 @@ const WORKERS: usize = 2;
 const MATCHES: usize = 500;
 const RESULT_BYTES: usize = 4 * 1024 * 1024;
 static POOL: OnceLock<Arc<Semaphore>> = OnceLock::new();
+type Scan = OnceLock<Result<Vec<PathBuf>, HostError>>;
+type Scans = Mutex<HashMap<PathBuf, Arc<Scan>>>;
 pub(in crate::providers) struct BatchSearchProvider;
 #[derive(Clone)]
 struct Lane {
@@ -93,6 +95,7 @@ fn control_error(code: &str) -> bool {
             | "file_collection_limit"
             | "file_result_limit"
             | "file_path_encoding"
+            | "file_read_permission_denied"
             | "file_locale_unavailable"
             | "invalid_query"
             | "tool_arguments_invalid"
@@ -194,6 +197,9 @@ impl PreparedEffect for Batch {
     fn permission(&self) -> ProviderPermission {
         ProviderPermission::Read
     }
+    fn discovers_read_scopes(&self) -> bool {
+        true
+    }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
         Ok(vec![])
     }
@@ -211,6 +217,7 @@ impl PreparedEffect for Batch {
             .ok_or(HostError("execution_admission_closed"))?;
         Ok(Box::pin(async move {
             let local = cancel.child_token();
+            let scans = Arc::new(Scans::default());
             let mut tasks = JoinSet::new();
             let mut next = 0;
             let mut results = vec![Value::Null; self.lanes.len()];
@@ -222,6 +229,7 @@ impl PreparedEffect for Batch {
                     let lane = self.lanes[i].clone();
                     let workspace = self.workspace.clone();
                     let port = port.clone();
+                    let scans = scans.clone();
                     let cancel = local.clone();
                     #[cfg(feature = "test-fixtures")]
                     let home = self.home.clone();
@@ -245,8 +253,18 @@ impl PreparedEffect for Batch {
                                 #[cfg(feature = "test-fixtures")]
                                 barrier(&home, i, &run)?;
                                 let path = resolve(&workspace, lane.args["path"].as_str().unwrap_or("."))?;
-                                run.authorize_path(&path)?;
-                                scan::search(&path, &workspace, &lane.args, &run)
+                                if !path.exists() {
+                                    return Err(HostError("file_unavailable"));
+                                }
+                                run.authorize_path(&path).map_err(|error| match error.0 {
+                                    "git_read_permission_denied" => HostError("file_read_permission_denied"),
+                                    _ => error,
+                                })?;
+                                let scan = scans.lock().map_err(|_| HostError("batch_worker_failed"))?
+                                    .entry(path.clone()).or_default().clone();
+                                scan::search_with_files(&path, &workspace, &lane.args, &run, || {
+                                    scan.get_or_init(|| scan::files(&path, &run)).as_deref().map_err(|error| *error)
+                                })
                             })();
                             match result {
                                 Ok(value) => (json!({"id":lane.id,"label":lane.label,"query":lane.args["query"],"status":"completed","matchCount":value["matchCount"],"truncated":value["truncated"],"matches":value["matches"]}), None),

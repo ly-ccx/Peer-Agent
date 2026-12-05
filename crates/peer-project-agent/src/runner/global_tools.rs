@@ -29,6 +29,14 @@ pub(super) const LIST: &str = "local.project.concierge.list";
 pub(super) const INSPECT: &str = "local.project.concierge.inspect";
 pub(super) const CREATE: &str = "local.project.concierge.create";
 pub(super) const CAPABILITIES: [&str; 3] = [LIST, INSPECT, CREATE];
+pub(super) fn observation_follow_up(capability: &str) -> bool {
+    matches!(
+        capability,
+        LIST | INSPECT | "local.delegation.post_reply" | "local.tool-result.read"
+    ) || crate::bot_bus::tools::CAPABILITIES.contains(&capability)
+        || crate::routine_tools::CAPABILITIES.contains(&capability)
+}
+
 const MAX_OUTPUT: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -38,6 +46,7 @@ pub(super) struct GlobalTools {
     pub(super) conversation_id: String,
     pub(super) main_conversation_id: String,
     pub(super) supervisor: Arc<SessionSupervisor>,
+    pub(super) activities: Arc<Mutex<super::Activities>>,
     pub(super) statuses: Arc<Mutex<std::collections::HashMap<String, String>>>,
     pub(super) coordination: Arc<crate::CoordinationHub>,
     pub(super) epoch: String,
@@ -460,10 +469,26 @@ fn safe_meta(value: &Value, limit: usize) -> Value {
 
 fn public_text(text: &str, limit: usize) -> Option<String> {
     if text.len() > 8192
-        || text.contains(['`', '{', '}', ';', '<', '>'])
-        || text
-            .lines()
-            .any(|line| line.starts_with([' ', '\t']) || line.starts_with("diff --git"))
+        || text.contains("```")
+        || text.contains("~~~")
+        || text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            line.starts_with([' ', '\t'])
+                || trimmed.starts_with("diff --git")
+                || trimmed.starts_with("+++ ")
+                || trimmed.starts_with("--- ")
+                || trimmed.starts_with("@@")
+                || (trimmed.starts_with("def ") && trimmed.ends_with(':'))
+                || (trimmed.starts_with("from ") && trimmed.contains(" import "))
+                || (trimmed.starts_with('{') && trimmed.contains("\":"))
+                || (trimmed.ends_with(['{', ';', '}'])
+                    && (trimmed.contains(" = ")
+                        || trimmed.contains("::")
+                        || trimmed.contains("fn ")
+                        || trimmed.contains("return ")
+                        || trimmed.contains("import ")
+                        || trimmed.contains("const ")))
+        })
         || crate::memory_secret_reason(text).is_some()
     {
         return None;
@@ -581,7 +606,7 @@ impl GlobalTools {
                 .cmp(&(left.0, left.1))
                 .then_with(|| left.2["id"].as_str().cmp(&right.2["id"].as_str()))
         });
-        summary(
+        let mut projected = summary(
             row,
             path,
             active
@@ -589,7 +614,35 @@ impl GlobalTools {
                 .map(|(_, _, item)| item)
                 .take(3)
                 .collect(),
-        )
+        );
+        let live = self.activities.lock().ok().and_then(|activities| {
+            activities
+                .latest
+                .get(&row.workspace_id)
+                .and_then(|conversation| {
+                    activities
+                        .by_conversation
+                        .get(&(row.workspace_id.clone(), conversation.clone()))
+                })
+                .filter(|activity| activity.finished_at.is_none())
+                .map(|activity| {
+                    (
+                        activity.phase.clone(),
+                        public_text(&activity.reply_text, 320),
+                    )
+                })
+        });
+        if let Some((phase, summary)) = live.or_else(|| {
+            row.state
+                .agent_status
+                .as_ref()
+                .filter(|phase| matches!(phase.as_str(), "thinking" | "waiting_provider"))
+                .map(|phase| (phase.clone(), None))
+        }) {
+            projected["livePhase"] = json!(phase);
+            projected["liveSummary"] = json!(summary);
+        }
+        projected
     }
 
     fn list(&self, query: List) -> Result<Value, ProjectError> {
@@ -888,6 +941,7 @@ mod tests {
             main_conversation_id: main,
             supervisor: Arc::clone(host.runner().supervisor()),
             statuses: Arc::default(),
+            activities: Arc::default(),
             coordination: Arc::clone(host.coordination()),
             epoch: host
                 .coordination()
@@ -1001,6 +1055,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn adr152_g06_live_project_summary_admits_technical_prose_and_rejects_sensitive_blocks() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(folder.path(), Some("Cargo Project"))
+            .unwrap();
+        let mut tools = setup(&host, false);
+        tools.activities = Arc::clone(&host.runner().activities);
+        let workspace = entry.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        let write_summary = |text: &str| {
+            let mut activities = tools.activities.lock().unwrap();
+            activities
+                .latest
+                .insert(workspace.clone(), conversation.clone());
+            activities.by_conversation.insert(
+                (workspace.clone(), conversation.clone()),
+                super::super::ProjectAgentActivity {
+                    workspace_id: workspace.clone(),
+                    conversation_id: conversation.clone(),
+                    turn_id: "live-turn".into(),
+                    work_id: None,
+                    revision: 1,
+                    started_at: now_iso(),
+                    finished_at: None,
+                    reply_to: vec![],
+                    phase: "tool".into(),
+                    reply_text: text.into(),
+                    segments: vec![],
+                    model_spans: vec![],
+                },
+            );
+        };
+        let summary = "正在运行 `cargo test`（检查 `runner.rs`）；下一步整理诊断。";
+        write_summary(summary);
+        let listed = tools
+            .list(List {
+                limit: 10,
+                cursor: None,
+            })
+            .unwrap();
+        assert_eq!(listed["items"][0]["livePhase"], "tool");
+        assert_eq!(listed["items"][0]["liveSummary"], summary);
+        for sensitive in [
+            "apiKey=sk-123456789012abcdef",
+            "diff --git a/src b/src",
+            "hi\n```rust\nfn main() {}\n```",
+            "fn main() {}",
+            "    dangerous_raw_source();",
+        ] {
+            write_summary(sensitive);
+            let inspected = tools
+                .inspect(Inspect::Id {
+                    workspace_id: workspace.clone(),
+                })
+                .unwrap();
+            assert!(
+                inspected["bot"]["liveSummary"].is_null(),
+                "{sensitive}: {inspected}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn global_tools_observation_is_live_only_and_main_local_only() {
         use crate::test_model::*;
@@ -1020,13 +1139,15 @@ mod tests {
             None,
         )
         .unwrap();
+        let settings = home.path().join("settings.json");
         let server = start_mock_server(vec![
-            Box::new(|request| {
+            Box::new(move |request| {
                 let tools = request["tools"].to_string();
                 assert!(
                     tools.contains("list_project_bots") && tools.contains("inspect_project_bot")
                 );
                 assert!(!tools.contains("create_project_bot"));
+                std::fs::write(&settings, json!({"memory":{"enabled":false}}).to_string()).unwrap();
                 sse_tool_call("list-once", "list_project_bots", &json!({}))
             }),
             Box::new(move |request| {
@@ -1046,10 +1167,45 @@ mod tests {
             Box::new(|request| {
                 let result = last_tool_result_json(request).unwrap();
                 assert_eq!(result["bot"]["displayName"], "Project observation sentinel");
-                sse_text("Project observation sentinel is active.")
+                sse_tool_call("bus-once", "list_local_bots", &json!({}))
             }),
             Box::new(|request| {
-                assert!(!request.to_string().contains("Project observation sentinel"));
+                let value = last_tool_result_json(request).unwrap();
+                assert!(value["bots"].is_array(), "{value}");
+                for name in [
+                    "list_project_bots",
+                    "inspect_project_bot",
+                    "list_local_bots",
+                    "create_routine",
+                    "post_reply",
+                ] {
+                    assert!(request["tools"].to_string().contains(name), "{name}");
+                }
+                let messages = request["messages"].as_array().unwrap();
+                for name in [
+                    "list_project_bots",
+                    "inspect_project_bot",
+                    "list_local_bots",
+                ] {
+                    let id = messages
+                        .iter()
+                        .flat_map(|row| row["tool_calls"].as_array().into_iter().flatten())
+                        .find(|call| call["function"]["name"] == name)
+                        .unwrap()["id"]
+                        .clone();
+                    assert!(messages.iter().any(|row| row["tool_call_id"] == id));
+                }
+                sse_tool_call(
+                    "reply-once",
+                    "post_reply",
+                    &json!({"text":"Project observation sentinel is active."}),
+                )
+            }),
+            Box::new(|request| {
+                let messages = request["messages"].as_array().unwrap();
+                assert!(messages.iter().any(|row| row["role"] == "assistant"
+                    && row["content"] == "Project observation sentinel is active."));
+                assert!(!messages.iter().any(|row| row["role"] == "tool"));
                 sse_text("This is a fresh reply.")
             }),
         ]);
@@ -1081,11 +1237,16 @@ mod tests {
             .join(format!("{main}.jsonl"));
         let raw = std::fs::read_to_string(path).unwrap();
         assert!(raw.contains("cross_project_observation"));
-        assert_eq!(
-            raw.matches("Project observation sentinel").count(),
-            1,
-            "{raw}"
-        );
+        let committed_replies = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| {
+                row["kind"] == "agent_reply"
+                    && row["content"] == "Project observation sentinel is active."
+            })
+            .count();
+        assert_eq!(committed_replies, 1, "{raw}");
+        assert!(!raw.contains(r#""displayName":"Project observation sentinel""#));
         assert!(!home.path().join("memory/episodes.jsonl").exists());
         assert!(
             !home
@@ -1100,7 +1261,7 @@ mod tests {
         host.tick_foreground(workspace, &model, json!({}), &cancel)
             .await
             .unwrap();
-        assert_eq!(server.requests.lock().unwrap().len(), 4);
+        assert_eq!(server.requests.lock().unwrap().len(), 5);
 
         let regular = start_mock_server(vec![Box::new(|request| {
             let tools = request["tools"].to_string();

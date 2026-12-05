@@ -53,6 +53,12 @@ fn run() -> io::Result<CliExit> {
                 peer_project_agent::memory::migration::MEMORY_WRITER_FLOOR
             ))?;
         }
+        #[cfg(unix)]
+        Command::ClaudePrivateHook(socket, nonce) => {
+            let result = peer_runtime::harness::run_helper(&socket, &nonce, io::stdin().lock());
+            // Always emit an explicit blocking decision on transport failure.
+            finish_stdout(writeln!(out, "{result}"))?;
+        }
         Command::CoreStdio => {
             drop(out);
             return peer_cli::core_rpc::run();

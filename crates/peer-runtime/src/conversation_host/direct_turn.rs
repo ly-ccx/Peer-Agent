@@ -470,7 +470,11 @@ impl DirectTurnToolExecutor<'_> {
         let outcome = self.host.tool(call).await;
         self.host.browser_dispatch = false;
         let call = match outcome {
-            Ok(ToolStep::Continue(call) | ToolStep::RejectedInput(call, _)) => call,
+            Ok(
+                ToolStep::Continue(call)
+                | ToolStep::Settled(call, _)
+                | ToolStep::RejectedInput(call, _),
+            ) => call,
             Ok(ToolStep::RequestedUserInput) => {
                 return self
                     .host

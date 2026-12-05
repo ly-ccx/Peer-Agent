@@ -55,7 +55,7 @@ function fixture(t, missing = false, scene = 'application') {
   const controller = new AbortController();
   const verdict = () => {
     const state = provider.authority.read(plan.planId);
-    return evaluateUiDelivery(state.requirements, state.observations, state.judgments, new Set(store.listEvidenceIndex().map(r => r.evidenceRef)));
+    return evaluateUiDelivery(state.requirements, state.observations, state.judgments, new Set(store.listEvidenceIndex(plan).map(r => r.evidenceRef)));
   };
   return { root, store, plan, provider, stored, controller, verdict, setCurrent(next) { current = next; } };
 }
@@ -276,7 +276,7 @@ test('failed re-review replaces success; restart re-reads only the latest verifi
   assert.equal(snapshot.judgments.length, 1, 'the review is durable, not memory-only');
   assert.equal(snapshot.judgments[0].decision, 'failed', 'a failed re-review must never be recoverable as a pass');
   assert.equal(evaluateUiDelivery(snapshot.requirements, snapshot.observations, snapshot.judgments,
-    new Set(f.store.listEvidenceIndex().map(r => r.evidenceRef))).passed, false);
+    new Set(f.store.listEvidenceIndex(f.plan).map(r => r.evidenceRef))).passed, false);
 });
 
 test('restart re-reads a verified persisted pass instead of degrading to judgment-missing', async t => {
@@ -289,7 +289,7 @@ test('restart re-reads a verified persisted pass instead of degrading to judgmen
   assert.equal(snapshot.judgments[0].decision, 'passed');
   assert.equal(snapshot.observations.at(-1).admittedToRunId, snapshot.judgments[0].modelRunId);
   const gate = evaluateUiDelivery(snapshot.requirements, snapshot.observations, snapshot.judgments,
-    new Set(f.store.listEvidenceIndex().map(r => r.evidenceRef)));
+    new Set(f.store.listEvidenceIndex(f.plan).map(r => r.evidenceRef)));
   assert.equal(gate.passed, true, 'a durable pass still has to satisfy the delivery gate');
 });
 
@@ -306,7 +306,7 @@ test('a persisted judgment without indexed review Evidence grants nothing', asyn
   assert.equal(snapshot.judgments.length, 0);
   assert.equal(snapshot.observations.at(-1).admittedToRunId, '');
   assert.equal(evaluateUiDelivery(snapshot.requirements, snapshot.observations, snapshot.judgments,
-    new Set(f.store.listEvidenceIndex().map(r => r.evidenceRef))).passed, false);
+    new Set(f.store.listEvidenceIndex(f.plan).map(r => r.evidenceRef))).passed, false);
 });
 
 test('prepareVisualReview/idle-closed/reviews-captured-image', t => {
@@ -343,7 +343,7 @@ test('deterministic review failure is durable and releases the close gate', asyn
   assert.equal(snapshot.judgments[0].decision, 'failed');
   assert.equal(snapshot.judgments[0].reason, 'visual-review-vision-unavailable');
   const gate = evaluateUiDelivery(snapshot.requirements, snapshot.observations, snapshot.judgments,
-    new Set(f.store.listEvidenceIndex().map(r => r.evidenceRef)));
+    new Set(f.store.listEvidenceIndex(f.plan).map(r => r.evidenceRef)));
   assert.equal(gate.passed, false, 'a failed review is not a pass');
   f.controller.abort();
 });

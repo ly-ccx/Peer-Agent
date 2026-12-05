@@ -95,7 +95,7 @@ export function createObjectiveService({store,readConversation,resolveConversati
     if(!sessions.length&&!current.successSignals.length)return false;
     if(current.successSignals.some(signal=>{const observed=observations.filter(o=>o.watchId===signal.watchId).at(-1);return !observed||!observed.evidenceRefs.length||observed.evidenceRefs.some(ref=>resolveEvidence(ref)?.workspaceId!==current.workspaceId)
       ||(signal.operator==='succeeded'?observed.succeeded!==true:signal.operator==='equals'?observed.value!==signal.value:!observed.value?.includes(signal.value));}))return false;
-    if(!Array.isArray(evidenceRefs)||!evidenceRefs.length||evidenceRefs.some(ref=>{const record=resolveEvidence(ref);return !record||record.workspaceId!==current.workspaceId
+    if(!Array.isArray(evidenceRefs)||!evidenceRefs.length||evidenceRefs.some(ref=>{const record=resolveEvidence(ref,{workspaceId:current.workspaceId,sessions:sessions.filter(session=>session.evidenceRefs?.includes(ref))});return !record||record.workspaceId!==current.workspaceId
       ||(!sessions.some(s=>s.sessionId===record.sessionId&&s.evidenceRefs?.includes(ref))&&!observations.some(o=>o.evidenceRefs.includes(ref)));}))return false;
     return true;
   }

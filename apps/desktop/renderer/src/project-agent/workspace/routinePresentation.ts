@@ -6,6 +6,15 @@ export function routineCycle(trigger: RoutineTrigger, zh: boolean): string {
   }
   if (trigger.kind === 'manual') return zh ? '手动运行' : 'On demand';
   if (trigger.kind === 'event') return zh ? '事件触发' : 'On event';
+  if (trigger.kind === 'once') {
+    const at = new Date(trigger.at);
+    if (!Number.isFinite(at.getTime())) return zh ? '运行一次' : 'Runs once';
+    const formatted = new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(at);
+    return zh ? `运行一次 · ${formatted}` : `Runs once · ${formatted}`;
+  }
   if (trigger.kind === 'interval_secs') {
     if (trigger.seconds % 3600 === 0) return interval(trigger.seconds / 3600, '小时', 'hour');
     if (trigger.seconds % 60 === 0) return interval(trigger.seconds / 60, '分钟', 'minute');

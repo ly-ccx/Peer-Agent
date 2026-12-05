@@ -695,8 +695,8 @@ fn process_lifecycle_requires_original_identity_generation_and_actual_ended_fact
     );
 }
 #[test]
-fn canonical_grant_result_and_registered_evidence_are_required_before_pending_is_removed() {
-    let (root, store, id) = seed();
+fn canonical_grant_and_result_are_required_before_pending_is_removed() {
+    let (_root, store, id) = seed();
     let mut token = claim(&store, &id, "stream");
     store
         .prepare_conversation_tool(&mut token, &call(), AT, None)
@@ -710,31 +710,34 @@ fn canonical_grant_result_and_registered_evidence_are_required_before_pending_is
     let message = json!({"id":"answer","role":"assistant","streamId":"stream","content":"[Tool result] is only prose",
         "permissionGrants":[grant],"segments":[{"type":"tool-call","toolCallId":"call","tool":"read_file","args":{"path":"a"},"result":result}]});
     let h = store.read_committed(&id, None, 8 * 1024 * 1024).unwrap();
-    store.commit_message(&h, &message, AT, None).unwrap();
+    store.commit_message(&h, &json!({
+        "id":"prose","role":"assistant","content":"[Tool result] tool-result://call","streamId":"stream"
+    }), AT, None).unwrap();
     assert_eq!(
         store
-            .settle_conversation_tool(&mut token, "call", "answer", AT)
+            .settle_conversation_tool(&mut token, "call", "prose", AT)
             .err(),
-        Some(StoreError::EvidenceInvalid)
+        Some(StoreError::ExecutionInvalid)
     );
-    EvidenceIndexStore::new(root.path())
-        .register(
-            &HostToolEvidence {
-                conversation_id: &id,
-                plan_id: None,
-                stream_id: Some("stream"),
-                tool_name: "read_file",
-                capability_id: "local.file.read",
-                tool_call_id: "call",
-                grant: &grant,
-                result: &result,
-            },
-            None,
-        )
-        .unwrap();
+    assert_eq!(
+        store
+            .read_conversation_execution(&id)
+            .unwrap()
+            .unwrap()
+            .pending_tools
+            .len(),
+        1
+    );
+    let h = store.read_committed(&id, None, 8 * 1024 * 1024).unwrap();
+    store.commit_message(&h, &message, AT, None).unwrap();
     store
         .settle_conversation_tool(&mut token, "call", "answer", AT)
         .unwrap();
+    assert!(
+        store
+            .owns_tool_references(&id, &["tool-result://call"])
+            .unwrap()
+    );
     stop(&store, &mut token);
     assert!(
         store

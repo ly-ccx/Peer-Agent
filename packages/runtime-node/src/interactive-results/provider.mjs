@@ -28,11 +28,13 @@ export function createInteractiveResultProvider({ store, stateStore, materialSou
     store.finishAttempt(saved.callRef);
     if (saved.unchanged || saved.publicationStatus === 'published') return saved;
     if (saved.publicationStatus !== 'index_pending') fail('publication_unknown');
+    const entry = saved.indexEntry;
+    const direct = entry.planId?.startsWith("bot-reply:") && entry.conversationId === saved.callRef.owner.conversationId;
+    if (direct) return store.markIndexed(saved.callRef, entry, assertCurrent);
     if (!index?.recordEvidenceRefs || !index?.findEvidenceIndexRecords) fail('publication_index_pending');
     if (index.assertInteractiveEvidenceCompatible?.() !== true) fail('interactive_evidence_incompatible');
-    const entry = saved.indexEntry;
     index.recordEvidenceRefs({ ...entry, evidenceRefs: [entry.evidenceRef] }, { durable: true });
-    const actual = index.findEvidenceIndexRecords([entry.evidenceRef])[0];
+    const actual = index.findEvidenceIndexRecords([entry.evidenceRef], entry.planId)[0];
     return store.markIndexed(saved.callRef, actual, assertCurrent);
   }
   function recoverOwner(owner, assertOwner) {

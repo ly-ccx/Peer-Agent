@@ -24,6 +24,7 @@ export function createDesktopIpcRegistrations({
   const getShortcutStatus = assertFunction(shortcuts?.status, 'shortcuts.status');
   const updateShortcut = assertFunction(shortcuts?.update, 'shortcuts.update');
   const resetShortcut = assertFunction(shortcuts?.reset, 'shortcuts.reset');
+  const setShortcutRecording = assertFunction(shortcuts?.setRecording, 'shortcuts.setRecording');
 
   const getBootstrap = assertFunction(bootstrap?.getBootstrap, 'bootstrap.getBootstrap');
   const getSession = assertFunction(bootstrap?.getSession, 'bootstrap.getSession');
@@ -58,6 +59,7 @@ export function createDesktopIpcRegistrations({
       ipc.handle('shortcuts:status', () => getShortcutStatus());
       ipc.handle('shortcuts:update', (_event, action, accelerator) =>
         updateShortcut(action, accelerator));
+      ipc.handle('shortcuts:recording', (event, active) => setShortcutRecording(event.sender, active));
       ipc.handle('shortcuts:reset', (_event, action) => resetShortcut(action));
     }),
     owner('bootstrap-ipc', (ipc) => {

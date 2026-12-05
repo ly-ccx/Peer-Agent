@@ -214,6 +214,54 @@ pub struct PreparedInputDelivery {
 }
 
 impl PreparedInputDelivery {
+    pub fn first_runtime_override(
+        &self,
+    ) -> Option<&peer_protocol::runtime_harness::RuntimeBinding> {
+        self.inputs
+            .pending_execution
+            .first()
+            .and_then(|i| i.runtime_override.as_ref())
+    }
+    pub fn frozen_input_runtime(
+        &self,
+        store: &ConversationStore,
+        parent: &str,
+    ) -> Result<Option<peer_protocol::runtime_harness::RuntimeFrozenIdentity>, ProjectError> {
+        let Some(input) = self.inputs.pending_execution.first() else {
+            return Ok(None);
+        };
+        let cid = input.thread_target.conversation(parent);
+        let Some(execution) = store.read_conversation_execution(cid)? else {
+            return Ok(None);
+        };
+        let turn = &execution.identity.stream_id;
+        if execution.attribution["workspaceId"] != input.workspace_id
+            || store
+                .read_committed_message(cid, turn)?
+                .history
+                .messages
+                .iter()
+                .any(|m| m["kind"] == "agent_turn")
+        {
+            return Ok(None);
+        }
+        let intake = store.read_committed_message(cid, &format!("direct-intake-{turn}"))?;
+        let expected = crate::sha256_json(
+            &json!({"kind":"user","anchors":[format!("input-{}",input.input_id)],"events":[]}),
+        );
+        intake
+            .history
+            .messages
+            .iter()
+            .find(|m| m["turnId"] == *turn && m["directIntakeDigest"] == expected)
+            .and_then(|m| m.get("runtimeIdentity"))
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|_| ProjectError::code("invalid_runtime_identity"))
+            })
+            .transpose()
+    }
+
     pub fn has_pending_execution(&self) -> bool {
         !self.inputs.pending_execution.is_empty()
     }
@@ -290,7 +338,9 @@ impl NativeProjectHost {
             .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
         let at = now_iso();
         use peer_protocol::memory::MemorySourceOrigin;
-        let (role, origin) = if turn.context.background {
+        let (role, origin) = if let Some((origin, _)) = &turn.context.bus_origin {
+            ("bus_delivery", *origin)
+        } else if turn.context.background {
             ("routine_run", MemorySourceOrigin::DaemonRoutine)
         } else {
             ("group_speaker", MemorySourceOrigin::GroupChat)
@@ -628,6 +678,11 @@ impl NativeProjectHost {
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if self.coordination.heartbeat(workspace_id, now_ms)? {
+            if let Some(bus) = self.supervisor.scheduler().existing_bus()
+                && let Some(epoch) = self.lease_epoch(workspace_id)
+            {
+                bus.heartbeat_holder(workspace_id, &epoch)?;
+            }
             return Ok(LeaseStatus::Acquired { took_over: false });
         }
         // A recovery receipt belongs to the lease generation that ran it.
@@ -1312,6 +1367,14 @@ impl NativeProjectHost {
         workspace_id: &str,
         code: &'static str,
     ) -> Result<bool, ProjectError> {
+        self.record_host_input_failure_with_runtime(workspace_id, code, None)
+    }
+    pub fn record_host_input_failure_with_runtime(
+        &self,
+        workspace_id: &str,
+        code: &'static str,
+        denial: Option<&peer_runtime::harness::RuntimeDenied>,
+    ) -> Result<bool, ProjectError> {
         if !self.holds_lease(workspace_id) || !self.inputs.has_pending(workspace_id) {
             return Ok(false);
         }
@@ -1343,9 +1406,10 @@ impl NativeProjectHost {
             "代理暂时无法处理这条消息，请重试。"
         };
         let at = now_iso();
-        let meta = json!({
-            "errorCode": code,
-        });
+        let mut meta = json!({"errorCode": code});
+        if let Some(denial) = denial {
+            meta["runtimeAdmission"] = json!(denial);
+        }
         self.conversations.append_message_idempotent(
             &conv_id,
             &json!({
@@ -2153,7 +2217,7 @@ impl NativeProjectHost {
         worker_model: &NativeModel,
         verifier_model: Option<&NativeModel>,
         worker_permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
         Box::pin(self.run_promoted_session_with_output(
@@ -2179,7 +2243,7 @@ impl NativeProjectHost {
         verifier_model: Option<&NativeModel>,
         worker_permission: &mut impl PermissionInput,
         output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
         if !self.holds_lease(workspace_id) {
@@ -2205,7 +2269,7 @@ impl NativeProjectHost {
             verifier_model,
             worker_permission,
             output,
-            max_turns,
+            max_turns.into(),
             cancel,
             || {
                 is_legacy
@@ -2546,6 +2610,7 @@ impl NativeProjectHost {
                 brief: brief.clone(),
                 kind: "research".to_owned(),
                 read_only: true,
+                resource_tags: Vec::new(),
                 required_capabilities: caps.clone(),
                 success_criteria: criteria,
                 priority: "normal".to_owned(),
@@ -3131,6 +3196,7 @@ impl NativeProjectHost {
                     brief: t["brief"].as_str().unwrap_or(&obj.outcome).to_owned(),
                     kind: t["kind"].as_str().unwrap_or("other").to_owned(),
                     read_only: t["readOnly"].as_bool().unwrap_or(true),
+                    resource_tags: Vec::new(),
                     required_capabilities: req_caps,
                     success_criteria: criteria,
                     priority: t["priority"].as_str().unwrap_or("normal").to_owned(),
@@ -3630,6 +3696,7 @@ impl NativeProjectHost {
                 brief: brief.clone(),
                 kind: "docs".to_owned(),
                 read_only: false,
+                resource_tags: Vec::new(),
                 required_capabilities: vec![
                     "local.file.write".to_owned(),
                     "local.file.read".to_owned(),
@@ -3791,10 +3858,21 @@ impl NativeProjectHost {
         &self,
         req: &SubmitInputRequest<'_>,
     ) -> Result<ProjectInput, ProjectError> {
+        self.submit_user_input_with_runtime(req, None)
+    }
+
+    pub fn submit_user_input_with_runtime(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
+    ) -> Result<ProjectInput, ProjectError> {
         let answer_to = req.answer_to.as_deref().map(str::trim).unwrap_or("");
         if let Some(qid) = answer_to.strip_prefix("card:question:reply:") {
             let existing = self.inputs.list(req.workspace_id)?;
             if let Some(found) = existing.iter().find(|i| i.input_id == req.input_id) {
+                if binding.is_some() && found.runtime_override.as_ref() != binding {
+                    return Err(ProjectError::code("input_runtime_conflict"));
+                }
                 return Ok(found.clone());
             }
             if existing
@@ -3805,13 +3883,22 @@ impl NativeProjectHost {
                 return Err(ProjectError::code("QUESTION_CLOSED"));
             }
         }
-        self.inputs.submit_input(req)
+        self.inputs
+            .submit_with_runtime(req, ConversationThreadTarget::MainChat, binding)
     }
 
     pub fn submit_matter_input(
         &self,
         req: &SubmitInputRequest<'_>,
         matter_id: &str,
+    ) -> Result<ProjectInput, ProjectError> {
+        self.submit_matter_input_with_runtime(req, matter_id, None)
+    }
+    pub fn submit_matter_input_with_runtime(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        matter_id: &str,
+        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
     ) -> Result<ProjectInput, ProjectError> {
         if req.answer_to.is_some() || req.history_ref.is_some() || req.history_snapshot_id.is_some()
         {
@@ -3821,8 +3908,11 @@ impl NativeProjectHost {
             .accepts_thread_input(req.workspace_id, matter_id)
             .map_err(|error| error.project_error())?;
         self.ensure_matter_thread(req.workspace_id, matter_id)?;
-        self.inputs
-            .submit_input_target(req, ConversationThreadTarget::Matter(matter_id.to_owned()))
+        self.inputs.submit_with_runtime(
+            req,
+            ConversationThreadTarget::Matter(matter_id.to_owned()),
+            binding,
+        )
     }
 
     pub(crate) fn ensure_matter_thread(
@@ -4910,6 +5000,7 @@ mod tests {
                     brief: "Do manual task".to_owned(),
                     kind: "implement".to_owned(),
                     read_only: false,
+                    resource_tags: Vec::new(),
                     required_capabilities: vec![],
                     success_criteria: vec![SpawnCriterion {
                         id: Some("m1".to_owned()),

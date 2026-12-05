@@ -1267,9 +1267,8 @@ export function createTaskOverviewAggregator({
     } catch {
       // 活流端口未就绪时静默跳过，投影退回只看 runner 态。
     }
-    const evidenceRefs = collectPlanEvidenceRefs(plans);
     const evidenceIndex = typeof goalPlanStore.findEvidenceIndexRecords === 'function'
-      ? goalPlanStore.findEvidenceIndexRecords(evidenceRefs)
+      ? plans.flatMap(plan => goalPlanStore.findEvidenceIndexRecords(collectPlanEvidenceRefs([plan]), plan))
       : [];
     const latestPlanByConversationId = new Map();
     // 门计划候选：与普通计划竞争同一张会话卡，不单独成卡（ADR102 §12.8.5）。

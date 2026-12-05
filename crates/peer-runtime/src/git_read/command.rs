@@ -235,8 +235,8 @@ async fn stop_group(pid: u32, child: &mut tokio::process::Child) -> Result<(), G
         Ok(())
     } else {
         Err(GitReadError {
-            code: "git_query_stop_unconfirmed",
             ended: false,
+            ..GitReadError::new("git_query_stop_unconfirmed")
         })
     }
 }

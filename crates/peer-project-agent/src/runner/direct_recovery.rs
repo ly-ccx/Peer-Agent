@@ -100,7 +100,7 @@ pub(super) fn continuation_path(home: &Path, workspace: &str, turn: &str) -> Opt
     turn_trace_path(home, workspace, turn).map(|path| path.with_extension("approval.json"))
 }
 
-fn intake_id(turn: &str) -> String {
+pub(super) fn intake_id(turn: &str) -> String {
     format!("direct-intake-{turn}")
 }
 
@@ -110,6 +110,7 @@ pub(super) fn record_intake(
     turn: &str,
     intake_digest: &str,
     matter_context: Option<&Value>,
+    runtime: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
 ) -> Result<(), ProjectError> {
     let at = now_iso();
     store.append_message_idempotent(
@@ -117,7 +118,7 @@ pub(super) fn record_intake(
         &json!({
             "id":intake_id(turn), "kind":"direct_tool_step",
             "role":"assistant","turnId":turn,"content":"",
-            "directIntakeDigest":intake_digest,"createdAt":at,
+            "directIntakeDigest":intake_digest,"createdAt":at,"runtimeIdentity":runtime,
             "matterBriefRevision":matter_context.and_then(|value| value["briefRevision"].as_u64()),
             "matterReopenedAt":matter_context.map(|value| &value["reopenedAt"]),
         }),

@@ -209,9 +209,19 @@ def accept(binary, output):
             assert 'Peer·Peer' in ''.join(capture(tui, output, '80x24-remains-in-peer').split())
             creation_trace = list((home / 'projects').rglob('*.json'))
             assert creation_trace, 'No project metadata'
-            evidence = home / 'goal-plans' / 'evidence-index.jsonl'
-            assert any(row['capabilityId'] == 'local.project.concierge.create'
-                       for row in map(json.loads, evidence.read_text().splitlines()))
+            profile = json.loads((home / 'projects' / global_entry['workspaceId'] / 'profile.json').read_text())
+            history = home / 'conversations' / (profile['agentConversationId'] + '.jsonl')
+            expected_call = re.search(r'Evidence tool-result://(tc-[0-9a-f-]{36})', shown_evidence)[1]
+            matches = [(call['result'], grant)
+                       for message in map(json.loads, history.read_text().splitlines())
+                       for call in message.get('segments', [])
+                       if call.get('toolCallId') == expected_call
+                       for grant in message.get('permissionGrants', [])
+                       if grant['toolCallId'] == expected_call]
+            [(result, grant)] = matches
+            assert result['capabilityId'] == 'local.project.concierge.create'
+            assert result['status'] == 'success' and grant['granted'] is True
+            assert result['evidence']['permissionGrantId'] == grant['grantId']
 
             tui.send(CTRL_P)
             tui.wait_screen('OpenReviewedproject')

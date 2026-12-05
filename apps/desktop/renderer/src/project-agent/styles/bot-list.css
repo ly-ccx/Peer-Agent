@@ -617,6 +617,7 @@
 }
 
 .bot-column-footer {
+  --bot-footer-update-space: clamp(0px, calc(var(--peer-bot-list-width, 292px) - 240px), 6px);
   display: flex;
   align-items: center;
   flex: none;
@@ -626,9 +627,27 @@
   padding: 0 var(--bot-column-gutter);
 }
 
-/* Keep the full RC suffix alongside the wider English capsules at 240px. */
+/* Keep the English update label and full RC suffix readable at the minimum sidebar width. */
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) {
-  padding-inline: clamp(5px, calc(var(--peer-bot-list-width, 292px) - 235px), var(--bot-column-gutter));
+  padding-inline: min(var(--bot-column-gutter), calc(var(--space-1) + var(--bot-footer-update-space)));
+}
+
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  gap: min(5px, calc(3px + var(--bot-footer-update-space)));
+  padding-inline: min(var(--space-1), var(--bot-footer-update-space));
+}
+
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-usage-button {
+  width: min(26px, calc(24px + var(--bot-footer-update-space)));
+  margin-inline-start: min(2px, var(--bot-footer-update-space));
+}
+
+:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
+  gap: min(6px, calc(var(--space-1) + var(--bot-footer-update-space)));
+}
+
+.bot-column-footer .bot-upgrade:not(.is-progress, .is-error) {
+  padding-inline: min(7px, calc(var(--space-1) + var(--bot-footer-update-space)));
 }
 
 .bot-settings-button {
@@ -652,6 +671,43 @@
 .bot-settings-button:hover {
   background: var(--chrome-hover);
   color: var(--graphite-base);
+}
+
+.bot-usage-button {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-inline-start: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-soft);
+  cursor: pointer;
+}
+
+.bot-usage-button:hover {
+  background: var(--chrome-hover);
+  color: var(--graphite-base);
+}
+
+.bot-usage-button.is-active {
+  background: var(--chrome-active);
+  color: var(--graphite-base);
+}
+
+.bot-usage-alert {
+  position: absolute;
+  inset: 4px 4px auto auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--state-warning);
+  box-shadow: 0 0 0 1.5px var(--chrome-canvas);
+  pointer-events: none;
 }
 
 .bot-settings-icon {
@@ -707,6 +763,7 @@
 }
 
 .bot-settings-button:focus-visible,
+.bot-usage-button:focus-visible,
 .bot-sidebar-attention:focus-visible {
   outline: 2px solid var(--azure-seal);
   outline-offset: 2px;
@@ -785,17 +842,44 @@
   overflow: hidden;
 }
 
+.bot-shell.is-sidebar-collapsed {
+  position: relative;
+}
+
 .bot-shell.is-sidebar-collapsed .bot-main {
-  margin-inline-start: var(--resource-collapsed-inline-gap, var(--space-2, 8px));
+  margin: 38px 8px 8px 8px;
 }
 
-:root[data-os='darwin'] .bot-shell.is-sidebar-collapsed .bot-main-head {
-  padding-left: 78px;
+.bot-collapsed-chrome-bar {
+  --motion-enter-from: -4px;
+  position: absolute;
+  inset: 0 0 auto 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 38px;
+  padding: 0 14px;
+  background: var(--chrome-raised);
+  -webkit-app-region: drag;
 }
 
-.bot-sidebar-expand {
-  flex: none;
+:root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar {
+  padding-left: 76px;
+}
+
+.bot-collapsed-chrome-bar .bot-util-btn {
+  width: 26px;
+  height: 26px;
+  margin-block-start: 2px;
   -webkit-app-region: no-drag;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-collapsed-chrome-bar,
+  .bot-column {
+    animation: none;
+    transition: none;
+  }
 }
 
 .bot-main-stage-convo {
@@ -1662,6 +1746,10 @@ html[data-vibrancy='true'] {
 html[data-vibrancy='true'] .bot-shell {
   padding: var(--bot-float-gap);
   background: var(--window-chrome-fill);
+}
+
+html[data-vibrancy='true'] .bot-shell.is-sidebar-collapsed {
+  padding: 0;
 }
 
 /* 负 margin 抵消壳层 padding：左栏贴住窗口左缘与上下，玻璃直达边缘，

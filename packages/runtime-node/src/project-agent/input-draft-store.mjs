@@ -1,4 +1,4 @@
-import { normalizeResourceFeedbackList, restoreResourceFeedbackTransport } from '@peer-agent/protocol';
+import { normalizeProjectInputRuntimeOverride, normalizeResourceFeedbackList, restoreResourceFeedbackTransport } from '@peer-agent/protocol';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -9,6 +9,10 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const SURFACES = new Set(['desktop', 'quick_chat', 'tui']);
 const MAX_PENDING = 32;
 const empty = () => ({ schemaVersion: 1, revision: 0, draft: { text: '', quote: null, attachmentIds: [] }, pending: [], uploads: {} });
+function runtimeOverrideFields(value) {
+  const runtimeOverride = normalizeProjectInputRuntimeOverride(value);
+  return runtimeOverride ? { runtimeOverride } : {};
+}
 function feedback(value, workspaceId, validateInteractiveFeedback) {
   const rows = normalizeResourceFeedbackList(value);
   if (!rows || workspaceId && rows.some(row => row.recipient.workspaceId !== workspaceId)) throw Error('INVALID_DRAFT');
@@ -46,9 +50,10 @@ export function createProjectInputDraftStore({ rootDir = null, validateInteracti
       || !record(saved.draft) || !Array.isArray(saved.pending) || saved.pending.length > MAX_PENDING || !record(saved.uploads)
       || Object.values(saved.uploads).some(value => !/^[a-f0-9]{64}$/.test(value))) throw Error('DRAFT_UNAVAILABLE');
     const known = (value, fields) => record(value) && Object.keys(value).every(key => fields.includes(key));
-    if (!known(saved, ['schemaVersion', 'revision', 'draft', 'pending', 'uploads']) || !known(saved.draft, ['text', 'quote', 'resourceFeedback', 'taskRefs', 'attachmentIds'])
-      || saved.pending.some(item => !known(item, ['inputId', 'text', 'createdAt', 'resourceFeedback', 'taskRefs', 'quoteRefs', 'answerTo', 'attachmentIds']))) throw Error('DRAFT_UNAVAILABLE');
+    if (!known(saved, ['schemaVersion', 'revision', 'draft', 'pending', 'uploads']) || !known(saved.draft, ['text', 'quote', 'resourceFeedback', 'taskRefs', 'attachmentIds', 'runtimeOverride'])
+      || saved.pending.some(item => !known(item, ['inputId', 'text', 'createdAt', 'resourceFeedback', 'taskRefs', 'quoteRefs', 'answerTo', 'attachmentIds', 'runtimeOverride']))) throw Error('DRAFT_UNAVAILABLE');
     if (saved.schemaVersion < 3 && [saved.draft, ...saved.pending].some(item => item.resourceFeedback?.some?.(row => row?.resource?.kind === 'interactive'))) throw Error('DRAFT_UNAVAILABLE');
+    for (const item of [saved.draft, ...saved.pending]) normalizeProjectInputRuntimeOverride(item.runtimeOverride);
     return saved;
   }
   /** @param {import('@peer-agent/protocol').ProjectInputDraftReadRequest} request
@@ -73,7 +78,7 @@ export function createProjectInputDraftStore({ rootDir = null, validateInteracti
           return item;
         });
       };
-      const draft = { text: text(saved.draft.text), quote: quote(saved.draft.quote), ...feedback(saved.draft.resourceFeedback, request.workspaceId, validateInteractiveFeedback), ...taskRefs(saved.draft.taskRefs), attachments: hydrate(saved.draft.attachmentIds) };
+      const draft = { text: text(saved.draft.text), quote: quote(saved.draft.quote), ...feedback(saved.draft.resourceFeedback, request.workspaceId, validateInteractiveFeedback), ...taskRefs(saved.draft.taskRefs), ...runtimeOverrideFields(saved.draft.runtimeOverride), attachments: hydrate(saved.draft.attachmentIds) };
       if (saved.pending.length > MAX_PENDING) throw Error('DRAFT_UNAVAILABLE');
       const pending = saved.pending.map(item => ({ ...envelope(item, request.workspaceId, validateInteractiveFeedback), attachments: hydrate(item.attachmentIds) }));
       if (Buffer.byteLength(JSON.stringify([draft.resourceFeedback ?? [], ...pending.map(item => item.resourceFeedback ?? [])])) > 1024 * 1024) throw Error('DRAFT_UNAVAILABLE');
@@ -139,7 +144,7 @@ export function createProjectInputDraftStore({ rootDir = null, validateInteracti
           || values.some(id => typeof id !== 'string' || !uploads[id])) throw Error('INVALID_DRAFT');
         return [...values];
       };
-      const draft = { text: text(request.draft?.text), quote: quote(request.draft?.quote), ...feedback(request.draft?.resourceFeedback, request.workspaceId, validateInteractiveFeedback), ...taskRefs(request.draft?.taskRefs), attachmentIds: refs(request.draft?.attachmentIds) };
+      const draft = { text: text(request.draft?.text), quote: quote(request.draft?.quote), ...feedback(request.draft?.resourceFeedback, request.workspaceId, validateInteractiveFeedback), ...taskRefs(request.draft?.taskRefs), ...runtimeOverrideFields(request.draft?.runtimeOverride), attachmentIds: refs(request.draft?.attachmentIds) };
       if (!Array.isArray(request.pending) || request.pending.length > MAX_PENDING) throw Error('DRAFT_LIMIT');
       const pending = request.pending.map(item => ({ ...envelope(item, request.workspaceId, validateInteractiveFeedback), attachmentIds: refs(item.attachmentIds) }));
       if (new Set(pending.map(item => item.inputId)).size !== pending.length) throw Error('INVALID_DRAFT');
@@ -152,7 +157,7 @@ export function createProjectInputDraftStore({ rootDir = null, validateInteracti
       atomic(file, { schemaVersion, revision: before.revision + 1, draft, pending,
         uploads: Object.fromEntries([...used].map(id => [id, uploads[id]])) });
       return { ok: true, revision: before.revision + 1 };
-    } catch (error) { return { ok: false, code: ['INVALID_DRAFT', 'DRAFT_LIMIT', 'DRAFT_ATTACHMENT_CONFLICT'].includes(error?.message) ? error.message : 'DRAFT_SAVE_FAILED' }; }
+    } catch (error) { return { ok: false, code: ['INVALID_DRAFT', 'INVALID_INPUT', 'DRAFT_LIMIT', 'DRAFT_ATTACHMENT_CONFLICT'].includes(error?.message) ? error.message : 'DRAFT_SAVE_FAILED' }; }
     finally { lock?.release(); }
   }
   // Hold all surfaces, including those that have never written a draft.
@@ -225,6 +230,6 @@ function taskRefs(value) {
 function envelope(item, workspaceId, validateInteractiveFeedback) {
   if (!ID.test(item?.inputId || '') || !Number.isFinite(Date.parse(item?.createdAt))) throw Error('INVALID_DRAFT');
   if (!Array.isArray(item.quoteRefs) || item.quoteRefs.length > 64) throw Error('INVALID_DRAFT');
-  return { inputId: item.inputId, text: text(item.text), createdAt: item.createdAt, ...feedback(item.resourceFeedback, workspaceId, validateInteractiveFeedback), ...taskRefs(item.taskRefs),
+  return { inputId: item.inputId, text: text(item.text), createdAt: item.createdAt, ...feedback(item.resourceFeedback, workspaceId, validateInteractiveFeedback), ...taskRefs(item.taskRefs), ...runtimeOverrideFields(item.runtimeOverride),
     quoteRefs: item.quoteRefs.map(ref => text(ref)), ...(item.answerTo ? { answerTo: text(item.answerTo, 512) } : {}) };
 }

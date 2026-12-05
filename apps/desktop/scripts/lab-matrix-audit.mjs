@@ -3,17 +3,16 @@
 //
 // 为什么需要它：文档与记忆都会写错。本轮实测就发现文档把 WEB-STALE 记成「缺失」，
 // 而账本里 29f9647d 明明写着 invalidatedReason=web-page-changed:navigate。
-// 运行时真正写下的事实只有四类文件：
+// 运行时使用三类宿主记录：
 //   1. ui-delivery/<sha256(planId)>.json —— 要求 / 观察 / 判定（本章的判据来源）
 //   2. goal-plans/<planId>.json          —— 计划状态与任务（是否被允许收尾）
-//   3. goal-plans/evidence-index.jsonl   —— 证据索引（观察是否真的入索引）
-//   4. conversations/<id>.jsonl          —— 工具回执（授权被拒等无账本的情形）
+//   3. conversations/<id>.jsonl          —— 所属会话的工具回执及授权
 //
 // 判定规则（每条都只用上述事实，不做猜测；推断出的字段会明确标注 certainty）：
 //   BLOCK      : 无账本 + 会话里有该计划的 permission-denied 回执
 //   STALE      : 有 invalidatedReason，或最新判定绑定的是更早的一次捕捉
 //   REPAIR     : 失败判定之后又有通过判定，且通过判定绑在「不同产物」上（即修完重拍）
-//   PASS       : 最新判定通过且绑在最新观察上，且该观察已入证据索引
+//   PASS       : 最新判定通过且绑在最新观察上，且所属会话或 Plan 保存了该观察
 //   UNVERIFIED : 有观察但没有任何判定（拍了却没人复核）
 //   FAILED     : 有判定但不通过，且不是被新捕捉取代
 //
@@ -25,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { createGoalPlanEvidence } from '../../../packages/runtime-node/src/goal-plan-evidence.mjs';
 
 const DEFAULT_LAB_HOME = path.join(os.homedir(), '.peer-agent-lab');
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
@@ -58,43 +58,6 @@ function resolveHost(ledger) {
   return { host: 'unknown', certainty: 'unknown' };
 }
 
-function loadIndexedEvidence(labHome) {
-  const file = path.join(labHome, 'goal-plans', 'evidence-index.jsonl');
-  const indexed = new Set();
-  if (!fs.existsSync(file)) return { indexed, entryCount: 0, present: false };
-  let entryCount = 0;
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-    if (!line.trim()) continue;
-    entryCount += 1;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    // 索引条目的 ref 形状在不同版本略有差异，宽松取所有像是引用的字段。
-    for (const key of ['ref', 'evidenceRef', 'artifactRef', 'url', 'id']) {
-      const value = entry?.[key];
-      if (typeof value === 'string' && value) indexed.add(value);
-    }
-    const blob = JSON.stringify(entry);
-    for (const match of blob.matchAll(/local-(?:desktop-preview|web-ui)-artifact:\/\/[0-9a-f-]{8,}/g)) {
-      indexed.add(match[0]);
-    }
-  }
-  return { indexed, entryCount, present: true };
-}
-
-function isIndexed(indexed, ref) {
-  if (!ref) return false;
-  if (indexed.has(ref)) return true;
-  const bare = ref.replace(/^local-(?:desktop-preview|web-ui)-artifact:\/\//, '');
-  for (const candidate of indexed) {
-    if (candidate.endsWith(bare) || candidate.endsWith(ref)) return true;
-  }
-  return false;
-}
-
 function classifyLedger(ledger, indexed) {
   const { host, certainty } = resolveHost(ledger);
   const observations = Array.isArray(ledger.observations) ? ledger.observations : [];
@@ -119,7 +82,7 @@ function classifyLedger(ledger, indexed) {
   }
 
   const latestArtifact = latest.artifactRef ?? null;
-  const admitted = isIndexed(indexed, latestArtifact);
+  const admitted = typeof latestArtifact === 'string' && indexed.has(latestArtifact);
   const observedAt = latest.capturedAt ?? null;
 
   if (ledger.invalidatedReason) {
@@ -243,7 +206,8 @@ function findBlocked(labHome, ledgerPlanIds) {
 
 function audit(labHome) {
   const ledgerDir = path.join(labHome, 'ui-delivery');
-  const { indexed, entryCount, present } = loadIndexedEvidence(labHome);
+  const storeDir = path.join(labHome, 'goal-plans');
+  const evidence = createGoalPlanEvidence({ storeDir, readPlan: id => readJson(path.join(storeDir, id + '.json')) });
 
   const ledgers = [];
   for (const file of listFiles(ledgerDir, (name) => LEDGER_RE.test(name))) {
@@ -252,7 +216,13 @@ function audit(labHome) {
     ledgers.push({ file: path.basename(file), ledger });
   }
 
-  const cells = ledgers.map(({ ledger, file }) => ({ ...classifyLedger(ledger, indexed), ledgerFile: file }));
+  let entryCount = 0;
+  const cells = ledgers.map(({ ledger, file }) => {
+    const rows = evidence.listEvidenceIndexForPlan(ledger.planId);
+    entryCount += rows.length;
+    const indexed = new Set(rows.flatMap(row => [row.evidenceRef, ...(row.artifactRefs ?? [])]));
+    return { ...classifyLedger(ledger, indexed), ledgerFile: file };
+  });
   const ledgerPlanIds = new Set(cells.map((cell) => cell.planId).filter(Boolean));
   const blocked = findBlocked(labHome, ledgerPlanIds);
   const all = [...cells, ...blocked];
@@ -266,7 +236,7 @@ function audit(labHome) {
 
   return {
     labHome,
-    evidenceIndex: { present, entryCount },
+    planProvenance: { entryCount },
     ledgerCount: cells.length,
     cells: all,
     summary: [...byCell.values()].sort((a, b) => a.cell.localeCompare(b.cell)),
@@ -276,7 +246,7 @@ function audit(labHome) {
 function renderHuman(result) {
   const lines = [];
   lines.push(`实验账本目录: ${result.labHome}`);
-  lines.push(`证据索引: ${result.evidenceIndex.present ? `${result.evidenceIndex.entryCount} 条` : '缺失'}`);
+  lines.push(`会话和 Plan 回执: ${result.planProvenance.entryCount} 条`);
   lines.push(`账本文件: ${result.ledgerCount} 份`);
   lines.push('');
   lines.push(

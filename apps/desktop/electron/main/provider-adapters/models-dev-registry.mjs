@@ -1,7 +1,7 @@
-import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';
+import { bundledModelPricingCatalog } from '@peer-agent/protocol';
 
 const MODELS_DEV_URL = 'https://models.dev/api.json';
-const DEFAULT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 5000;
 
 const PRICING_FIELDS = [
@@ -99,10 +99,65 @@ function buildModelsDevIndex(data) {
   return index;
 }
 
-function lookupModelsDevMetadata(registry, modelId) {
+const domesticCatalogs = new Map([
+  ['https://api.deepseek.com', 'deepseek'],
+  ['https://open.bigmodel.cn', 'zhipuai'],
+  ['https://api.moonshot.cn', 'moonshotai-cn'],
+  ['https://api.kimi.com', 'moonshotai-cn'],
+  ['https://dashscope.aliyuncs.com', 'alibaba-cn'],
+]);
+const directCatalogs = new Map([
+  ...domesticCatalogs,
+  ['https://api.openai.com', 'openai'],
+  ['https://api.anthropic.com', 'anthropic'],
+  ['https://generativelanguage.googleapis.com', 'google'],
+  ['https://openrouter.ai', 'openrouter'],
+  ['https://api.x.ai', 'xai'],
+  ['https://api.z.ai', 'zai'],
+  ['https://api.moonshot.ai', 'moonshotai'],
+  ['https://dashscope-intl.aliyuncs.com', 'alibaba'],
+]);
+const domesticIds = new Set(domesticCatalogs.values());
+const genericProviders = new Set(['openai','anthropic','google','xai','zai','moonshotai','alibaba']);
+let bundledRegistry;
+
+function offlineRegistry() {
+  if (bundledRegistry) return bundledRegistry;
+  bundledRegistry = new Map();
+  const date = bundledModelPricingCatalog.catalogVersion.slice(0, 10);
+  for (const row of bundledModelPricingCatalog.models) {
+    const cny = row.cny?.findLast(rule => rule.effectiveFrom <= date && (!rule.effectiveUntil || date < rule.effectiveUntil));
+    const rate = value => value === undefined ? undefined : finiteNumber(Number(typeof value === 'string' ? value : value.base));
+    const prices = cny?.rates ?? row.reference;
+    const fallback = {
+      id: row.id, label: row.name ?? row.id, contextWindow: row.context, maxOutputTokens: row.maxOutput,
+      supportsVision: row.vision, supportsReasoning: row.reasoning, reasoningEffortValues: row.effort,
+      inputPrice: rate(prices?.input), outputPrice: rate(prices?.output),
+      cacheReadPrice: rate(prices?.cacheRead), cacheWritePrice: rate(prices?.cacheWrite),
+      currency: cny?.currency,
+    };
+    indexEntry(bundledRegistry, `${row.provider}/${row.id}`, fallback);
+    if (genericProviders.has(row.provider)) indexEntry(bundledRegistry, row.id, fallback);
+  }
+  return bundledRegistry;
+}
+
+function catalogProvider(baseUrl) {
+  if (!baseUrl) return undefined;
+  try { return directCatalogs.get(new URL(baseUrl).origin); }
+  catch { return undefined; }
+}
+
+function lookupModelsDevMetadata(registry, modelId, baseUrl) {
   if (!registry || typeof registry.get !== 'function') return undefined;
   const exact = normalizeModelId(modelId);
   if (!exact) return undefined;
+  const provider = catalogProvider(baseUrl);
+  if (provider) {
+    const key = `${provider}/${exact}`;
+    const scoped = registry.get(key) ?? registry.get(canonicalizeModelId(key));
+    if (scoped || domesticIds.has(provider) && registry === bundledRegistry) return scoped;
+  }
   if (registry.has(exact)) return registry.get(exact);
   const canonical = canonicalizeModelId(exact);
   if (canonical && registry.has(canonical)) return registry.get(canonical);
@@ -110,15 +165,15 @@ function lookupModelsDevMetadata(registry, modelId) {
 }
 
 async function fetchModelsDevRegistry({
-  fetchImpl = fetchWithConnectionRecovery,
+  fetchImpl,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   cacheTtlMs = DEFAULT_CACHE_TTL_MS,
   now = Date.now,
 } = {}) {
+  if (typeof fetchImpl !== 'function') return offlineRegistry();
   const timestamp = now();
   if (cachedRegistry && timestamp - cachedAt < cacheTtlMs) return cachedRegistry;
   if (pendingRegistry) return pendingRegistry;
-  if (typeof fetchImpl !== 'function') return cachedRegistry;
 
   pendingRegistry = (async () => {
     const controller = new AbortController();
@@ -134,9 +189,8 @@ async function fetchModelsDevRegistry({
       cachedAt = now();
       return registry;
     } catch {
-      // Enrichment is optional: preserve a stale registry when available, otherwise
-      // return an empty index so the provider's own catalog remains fully usable.
-      return cachedRegistry ?? new Map();
+      // Keep the bundled catalog available if an explicit transport fails.
+      return cachedRegistry ?? offlineRegistry();
     } finally {
       clearTimeout(timeout);
       pendingRegistry = null;
@@ -164,16 +218,17 @@ function resolvePricingSource(model, metadata, providerHasPricing) {
   return undefined;
 }
 
-function enrichModelsWithRegistry(models, registry) {
+function enrichModelsWithRegistry(models, registry, baseUrl) {
   return models.map((model) => {
     const modelId = model?.id ?? model?.model;
-    const metadata = lookupModelsDevMetadata(registry, modelId);
+    const metadata = lookupModelsDevMetadata(registry, modelId, baseUrl);
     if (!metadata) return model;
     const providerHasMetadata = model.metadataSource === 'provider';
-    const preservePricingGaps = ['manual', 'gemini-official-reference'].includes(model.pricingSource);
+    const sourcesDiffer = metadata.currency && (model.currency ?? 'USD') !== metadata.currency && hasAnyPricing(model);
+    const preservePricingGaps = sourcesDiffer || ['manual', 'gemini-official-reference'].includes(model.pricingSource);
     const providerHasPricing = preservePricingGaps || model.pricingSource === 'provider';
     const merged = mergeDefinedFallback(model, preservePricingGaps
-      ? Object.fromEntries(Object.entries(metadata).filter(([key]) => !PRICING_FIELDS.includes(key)))
+      ? Object.fromEntries(Object.entries(metadata).filter(([key]) => !PRICING_FIELDS.includes(key) && key !== 'currency'))
       : metadata);
     // 思考档位声明是渠道/注册表二选一，不允许逐字段混合：
     // 渠道(provider)已声明时保持原值；否则整体采用注册表声明（含「空声明」语义）。
@@ -202,7 +257,7 @@ function enrichModelsWithRegistry(models, registry) {
 function fillMissingPricingFromRegistry(item, registry) {
   if (!item || typeof item !== 'object') return { item, changed: false };
   const modelId = item.model ?? item.id;
-  const metadata = lookupModelsDevMetadata(registry, modelId);
+  const metadata = lookupModelsDevMetadata(registry, modelId, item.baseUrl);
   if (!metadata) return { item, changed: false };
 
   // Do not clobber prices the user explicitly marked as provider-owned.
@@ -215,6 +270,15 @@ function fillMissingPricingFromRegistry(item, registry) {
 
   let changed = false;
   const next = { ...item };
+  const differentCurrency = (metadata.currency ?? 'USD') !== (item.currency ?? 'USD');
+  if (differentCurrency && hasAnyPricing(metadata)) {
+    if (item.currency && !item.pricingSource) return { item, changed: false };
+    // Replace stale reference rates as a set when their currency changes.
+    for (const field of PRICING_FIELDS) delete next[field];
+    if (metadata.currency) next.currency = metadata.currency;
+    else delete next.currency;
+    changed = true;
+  }
   for (const field of PRICING_FIELDS) {
     if (skipCacheWrite && field === 'cacheWritePrice') continue;
     if (next[field] === undefined && metadata[field] !== undefined) {

@@ -7,6 +7,7 @@ pub mod pages;
 pub mod presence;
 pub mod prompt_skill;
 pub mod routine;
+pub mod runtime_harness;
 pub mod vault;
 pub mod workspace;
 pub use bot_direct_step::{BotDirectAction, BotDirectStatus, BotDirectStep};
@@ -52,6 +53,7 @@ pub use compaction::{
 mod coordination;
 mod parent_coordination;
 pub use parent_coordination::*;
+pub mod model_pricing;
 mod spend_budget;
 mod usage;
 pub use spend_budget::*;
@@ -63,8 +65,9 @@ mod native_episode;
 mod native_usage;
 pub use native_episode::normalize_native_episode_recorder;
 pub use native_usage::{
-    NativeUsageRecoveryProgress, NativeUsageSnapshot, native_usage_recovery_batch_limit,
-    normalize_native_usage_snapshot,
+    NativeUsageRecoveryProgress, NativeUsageSnapshot, RUNTIME_USAGE_FIELDS,
+    native_usage_recovery_batch_limit, normalize_native_usage_snapshot,
+    valid_runtime_usage_attribution,
 };
 mod evidence_refs;
 mod goal_facts;
@@ -81,6 +84,7 @@ pub use execution_identity::{
     normalize_session_execution_identity,
 };
 
+pub mod bot_bus;
 mod bounded_json;
 pub mod interactive_result;
 mod permission_digest;

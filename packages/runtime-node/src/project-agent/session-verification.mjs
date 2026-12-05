@@ -44,7 +44,7 @@ export function createSessionVerification({
     if (typeof goalPlanStore?.listEvidenceIndex !== 'function') return [];
     let records = [];
     try {
-      records = goalPlanStore.listEvidenceIndex() || [];
+      records = goalPlanStore.listEvidenceIndex(plan) || [];
     } catch {
       return [];
     }

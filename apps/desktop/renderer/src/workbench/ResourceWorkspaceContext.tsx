@@ -148,7 +148,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     const target = focusArea === 'resource'
       ? root.current?.querySelector<HTMLElement>('.resource-workspace-header [aria-selected="true"], .resource-detail-heading > span')
         ?? root.current?.querySelector<HTMLElement>('.resource-workspace button')
-      : root.current?.querySelector<HTMLElement>('.bot-main textarea, .bot-main button');
+      : root.current?.querySelector<HTMLElement>('.bot-collapsed-chrome-bar button, .bot-main textarea, .bot-main button');
     target?.focus({ preventScroll: true });
   }, [focusRequest, focusArea, workbench.open, compact]);
   const reveal = () => {
@@ -167,7 +167,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   const adapter: ResourceWorkspaceAdapter = {
     ...details, ...conversations, ...interactive,
     owner, ready, reserveProfileWidth, revealPrimary, documentPreviewAccess, open: ready && active && workbench.open,
-    navigationCollapsed: ready && active && workbench.open && navigationCollapsed,
+    navigationCollapsed: ready && active && (workbench.open && navigationCollapsed || closing && !exitLayout?.full && exitLayout?.navigationCollapsed),
     searchIntent: search?.owner === owner?.conversationId ? search : null,
     locate: (query, candidates = []) => {
       if (!ready || !owner?.conversationId || !query.trim()) return;
@@ -263,7 +263,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
       style={{ '--resource-primary-min': `${bounds?.primaryMin ?? MAIN_MIN_WIDTH}px` } as CSSProperties}
       data-resource-measured-width={bounds?.viewport}
       data-resource-compact={compact} data-resource-focus={focusArea}
-      data-resource-navigation-collapsed={ready && active && (workbench.open && navigationCollapsed || closing && !exitLayout?.full && exitLayout?.navigationCollapsed)}
+      data-resource-navigation-collapsed={adapter.navigationCollapsed}
       data-resource-full={ready && active && workbench.open && (compact || workbench.maximized)}
       data-resource-maximized={ready && active && workbench.open && workbench.maximized}>
       {ready && active && workbench.open && (compact || workbench.maximized) ? <div className="resource-navigation-bar">

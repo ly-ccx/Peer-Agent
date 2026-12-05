@@ -493,7 +493,8 @@ pub fn collect_usage_stats(data_home: &Path, generated_at: Option<&str>) -> Valu
             totals.add(&bucket);
 
             let cost = finite_f64(&row["estimatedCostUsd"]);
-            let priced = cost > 0.0 || !row["pricingSource"].is_null();
+            let priced = cost > 0.0
+                || (!row["estimatedCostUsd"].is_null() && !row["pricingSource"].is_null());
 
             let raw_mp_id = trimmed_str(&row["modelProviderId"])
                 .unwrap_or_else(|| UNBOUND_PROVIDER_KEY.to_owned());
@@ -780,6 +781,12 @@ pub fn collect_usage_stats(data_home: &Path, generated_at: Option<&str>) -> Valu
             };
 
         let cost_opt = pricing_provider.as_ref().and_then(|p| {
+            if p["currency"]
+                .as_str()
+                .is_some_and(|currency| currency != "USD")
+            {
+                return None;
+            }
             let ip = optional_f64(&p["inputPrice"]);
             let op = optional_f64(&p["outputPrice"]);
             let cr = optional_f64(&p["cacheReadPrice"]);

@@ -81,7 +81,9 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   await upgrade.waitFor({ state: 'detached' });
   assert.equal(await version.textContent(), `v${initial.currentVersion}`);
   assert.equal(await footer.locator('.bot-version-subtitle').count(), 1);
-  assert.equal(await footer.getByRole('button').count(), 1);
+  assert.equal(await footer.getByRole('button').count(), 2);
+  assert.equal(await footer.locator('button.bot-settings-button').count(), 1);
+  assert.equal(await footer.locator('button.bot-usage-button').count(), 1);
   assert.equal(await footer.locator('.pa-dropdown-trigger').count(), 0);
   assert.equal(await settingsTrigger.locator('svg.bot-settings-icon').count(), 1);
   assert.equal(await settingsTrigger.locator('svg').textContent(), '');
@@ -190,6 +192,8 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
   report.updaterPhaseScope = 'Renderer update phases are synthetic; production updater preferences use real IPC';
   const versionLabel = `v${initial.currentVersion}`;
   const fit = async (locale, theme, width, phase) => {
+    assert.equal(await footer.getByRole('button').count(), phase === 'idle' ? 2 : 3);
+    assert.equal(await footer.locator('.pa-dropdown-trigger').count(), 0);
     const layouts = await footer.evaluate((node, { locale, width, phase }) => {
       const box = element => element?.getBoundingClientRect().toJSON() ?? null;
       const column = node.closest('.bot-column');
@@ -200,6 +204,7 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
         text.selectNodeContents(version);
         return {
           column: box(column), footer: box(node), settings: box(node.querySelector('.bot-settings-button')),
+          usage: box(node.querySelector('.bot-usage-button')),
           spacer: box(node.querySelector('.bot-footer-spacer')), version: box(version), upgrade: box(upgrade),
           newBot: box(column.querySelector('.bot-new')), value: box(upgrade?.querySelector('.bot-upgrade-value')),
           viewport: innerHeight, versionLabel: version.textContent, versionClientWidth: version.clientWidth,
@@ -234,19 +239,21 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
     const center = box => (box.top + box.bottom) / 2;
     for (const layout of layouts) {
       (report.updaterLayouts ??= []).push({ locale, theme, width, phase, ...layout });
-      const boxes = [layout.settings, layout.version, layout.newBot, ...(layout.upgrade ? [layout.upgrade] : [])];
+      const boxes = [layout.settings, layout.usage, layout.version, layout.newBot, ...(layout.upgrade ? [layout.upgrade] : [])];
       assert.equal(layout.footerOverflow, false, 'footer has no horizontal scroll overflow');
       assert.equal(layout.versionClipped, false, JSON.stringify({ locale, theme, width, phase, layout }));
       assert.ok(boxes.every(item => (
         item.width > 0 && item.left >= layout.column.left && item.right <= layout.column.right
         && item.top >= 0 && item.bottom <= layout.viewport
-      )), 'settings, version, update control and toolbar New stay inside the column');
+      )), 'settings, usage, version, update control and toolbar New stay inside the column');
       assert.equal(layout.footer.width, layout.column.width, 'footer spans the column');
       assert.equal(layout.footer.height, 44);
       assert.equal(layout.settings.height, 30);
       assert.ok(layout.spacer.width >= 6);
       assert.ok(layout.newBot.height >= 24);
       assert.ok(layout.settings.right + 6 <= layout.version.left + 0.01, 'settings and version are separated');
+      assert.ok(layout.settings.right <= layout.usage.left && layout.usage.right <= layout.version.left,
+        'usage stays between settings and the version without overlap');
       assert.ok(Math.abs(center(layout.settings) - center(layout.version)) <= 0.5);
       if (phase === 'idle') assert.equal(layout.upgrade, null);
       else {

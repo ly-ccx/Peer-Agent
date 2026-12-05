@@ -15,6 +15,8 @@ use std::{
 };
 pub mod browser;
 mod file;
+#[cfg(test)]
+pub(crate) use file::SCANNED_DIRECTORIES;
 mod git;
 pub(crate) mod goal;
 mod mcp;
@@ -158,6 +160,11 @@ pub trait PreparedEffect {
     }
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {
         self.read_scope()
+    }
+    /// This provider discovers concrete read targets after the tool's initial
+    /// grant, even if no single target was available at preparation time.
+    fn discovers_read_scopes(&self) -> bool {
+        false
     }
     /// Diagnostic for a target the Host could not resolve before dispatch.
     fn read_path_unavailable(&self) -> &'static str {

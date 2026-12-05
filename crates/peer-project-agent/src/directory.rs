@@ -8,8 +8,8 @@ pub(crate) use search::DirectorySearch;
 
 use crate::{
     BotProfile, BotProfileStore, FollowUpProjection, InputQueue, ProjectError, ProjectRegistry,
-    QueuedInputMeta, atomic_write, cards, is_valid_workspace_id, matter::ConversationThreadTarget,
-    now_iso, parse_iso_ms,
+    QueuedInputMeta, SessionSupervisor, atomic_write, cards, is_valid_workspace_id,
+    matter::ConversationThreadTarget, now_iso, parse_iso_ms,
 };
 use peer_runtime::tool_markup::strip_literal_tool_call_blocks;
 use peer_store::{ApprovalStore, ConversationStore, SourceRevision, StoreError};
@@ -1199,6 +1199,59 @@ impl BotDirectory {
         )
     }
 
+    fn project_attention_runtime_identities(
+        &self,
+        workspace_id: &str,
+        attention: &mut [AttentionItem],
+        approvals: &[Value],
+        sessions: &[BotListSession],
+    ) {
+        let mut supervisor = None;
+        let mut plans = HashMap::new();
+        for item in attention
+            .iter_mut()
+            .filter(|item| item.kind == AttentionKind::Approval)
+        {
+            let Some(card) = item.card.as_mut() else {
+                continue;
+            };
+            let Some(id) = card["refs"]["approvalId"].as_str() else {
+                continue;
+            };
+            let Some(approval) = approvals.iter().find(|row| row["approvalId"] == id) else {
+                continue;
+            };
+            let plan_id = sessions
+                .iter()
+                .find(|session| {
+                    item.session_id.as_deref().map_or_else(
+                        || {
+                            session
+                                .plan_id
+                                .as_deref()
+                                .is_some_and(|id| approval["planId"] == id)
+                        },
+                        |id| session.session_id == id,
+                    )
+                })
+                .and_then(|session| session.plan_id.as_deref());
+            let Some(plan_id) = plan_id else { continue };
+            let plan = plans.entry(plan_id).or_insert_with(|| {
+                supervisor
+                    .get_or_insert_with(|| SessionSupervisor::new(&self.data_home, None))
+                    .read_projection_plan(plan_id)
+                    .ok()
+            });
+            if let Some(plan) = plan
+                && plan["delegationOrigin"]["workspaceId"] == workspace_id
+                && let Some(identity) =
+                    crate::session_projection::approval_runtime_identity(plan, approval)
+            {
+                card["runtimeIdentity"] = identity.clone();
+            }
+        }
+    }
+
     fn project_row_inputs(
         &self,
         profile: BotProfile,
@@ -1241,7 +1294,7 @@ impl BotDirectory {
             &waiting_sessions,
             &resolutions,
         );
-        let attention = project_bot_attention_with_cards_and_queued(
+        let mut attention = project_bot_attention_with_cards_and_queued(
             &profile,
             messages,
             &queued,
@@ -1250,6 +1303,12 @@ impl BotDirectory {
             &task_question_cards,
             &resolutions,
             now_ms,
+        );
+        self.project_attention_runtime_identities(
+            &workspace_id,
+            &mut attention,
+            &approvals,
+            sessions,
         );
         let cursor = self.read_cursor(&workspace_id);
         let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));

@@ -5,7 +5,7 @@ use crate::model::{
     ModelConfig,
     wire::{GenerationOptions, Wire},
 };
-use peer_store::EvidenceIndexStore;
+use peer_store::ToolProvenance;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -445,11 +445,12 @@ async fn actual_shell_interruptions_drain_owned_child_keep_facts_and_admit_later
                 original["permissionGrants"][0]["grantId"]
             );
             let call = result["toolCallId"].as_str().unwrap();
+            assert!(result["evidence"]["evidenceId"].is_string());
+            let reference = format!("tool-result://{call}");
             assert!(
-                !peer_store::EvidenceIndexStore::new(root.path())
-                    .find(&[format!("tool-result://{call}")], None)
+                !store
+                    .owns_tool_references(&conversation, &[&reference])
                     .unwrap()
-                    .is_empty()
             );
             assert!(outcome.error.is_some());
         }
@@ -538,8 +539,12 @@ async fn actual_ask_denial_and_explicit_full_grant_have_real_evidence_and_effect
         assert_eq!(result["status"], if full { "success" } else { "denied" });
         let call = result["toolCallId"].as_str().unwrap();
         assert!(
-            !peer_store::EvidenceIndexStore::new(root.path())
-                .find(&[format!("tool-result://{call}")], None)
+            !ToolProvenance::new(root.path())
+                .find_for_conversation(
+                    &outcome.session_id,
+                    &[format!("tool-result://{call}")],
+                    None
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -609,8 +614,12 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
     assert_eq!(result["output"]["content"], "real ordinary source");
     let call = result["toolCallId"].as_str().unwrap();
     assert!(
-        !peer_store::EvidenceIndexStore::new(root.path())
-            .find(&[format!("tool-result://{call}")], None)
+        !ToolProvenance::new(root.path())
+            .find_for_conversation(
+                &outcome.session_id,
+                &[format!("tool-result://{call}")],
+                None
+            )
             .unwrap()
             .is_empty()
     );
@@ -621,13 +630,7 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
             .exists()
     );
     assert!(!root.path().join("execution-resources.json").exists());
-    assert_eq!(
-        std::fs::read_dir(root.path().join("goal-plans"))
-            .unwrap()
-            .count(),
-        1,
-        "only the existing shared Evidence index, never a fabricated Goal"
-    );
+    assert!(!root.path().join("goal-plans").exists());
     let options = ConversationOptions {
         conversation_id: Some(&outcome.session_id),
         prompt: "Continue independently",
@@ -1241,12 +1244,16 @@ async fn delegated_git_query_reads_outside_configuration_without_a_prompt_under_
     );
 }
 
-fn read_only_bot(root: &tempfile::TempDir) -> NativeConversationRuntime {
-    seed_bot_policy(root, "ws-read-scope", LocalAccessLevel::FullLocal);
+fn read_only_bot_at_level(
+    root: &tempfile::TempDir,
+    level: LocalAccessLevel,
+) -> NativeConversationRuntime {
+    seed_bot_policy(root, "ws-read-scope", level);
     let access = ConversationAccess::for_bot(root.path(), "ws-read-scope").unwrap();
     NativeConversationRuntime::new(root.path(), access).with_delegated_contract(
         DelegatedTaskContract {
             session_id: "read-scope-task".into(),
+            plan_id: Some("read-scope-plan".into()),
             title: "Observe paths".into(),
             goal: "Report which paths contain a repository.".into(),
             read_only: true,
@@ -1254,6 +1261,10 @@ fn read_only_bot(root: &tempfile::TempDir) -> NativeConversationRuntime {
             ..Default::default()
         },
     )
+}
+
+fn read_only_bot(root: &tempfile::TempDir) -> NativeConversationRuntime {
+    read_only_bot_at_level(root, LocalAccessLevel::FullLocal)
 }
 
 fn read_scope_options<'a>(workspace: &'a Path, allowlist: &'a [String]) -> ConversationOptions<'a> {
@@ -1270,6 +1281,135 @@ fn read_scope_options<'a>(workspace: &'a Path, allowlist: &'a [String]) -> Conve
         allowlist: Some(allowlist),
         max_turns: Some(3),
     }
+}
+
+#[tokio::test]
+async fn adr152_g07_batch_search_shares_authorized_walks_and_skips_generated_directories() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("example.txt"), "Needle\nneedle\nneedle two\n").unwrap();
+    std::fs::write(outside.path().join("outside.txt"), "needle outside\n").unwrap();
+    for ignored in [
+        "target",
+        "dist",
+        "out",
+        "build",
+        ".next",
+        ".cache",
+        "__pycache__",
+    ] {
+        let dir = source.join(ignored).join("nested");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hidden.txt"), "needle hidden\n").unwrap();
+    }
+    let inputs = json!({"queries":[
+        {"id":"sensitive","query":"Needle","case_sensitive":true,"max_results":2},
+        {"id":"capped","query":"needle","path":"src/..","max_results":1},
+        {"id":"insensitive","query":"nEeDlE","path":root,"max_results":5},
+    ]});
+    let (endpoint, served) = server(vec![
+        tool_batch_stream(&[
+            ("batch_search", inputs),
+            (
+                "search_files",
+                json!({"query":"hidden","path":"src/target"}),
+            ),
+            (
+                "search_files",
+                json!({"query":"needle","path":outside.path()}),
+            ),
+        ]),
+        stream("text"),
+    ]);
+    {
+        let mut trace = crate::providers::SCANNED_DIRECTORIES.lock().unwrap();
+        *trace = Some((root.clone(), Vec::new()));
+    }
+    let result = read_only_bot_at_level(&data, LocalAccessLevel::RestrictedLocal)
+        .execute_delegated(
+            &read_scope_options(
+                &root,
+                &["local.search.aggregate".into(), "local.file.search".into()],
+            ),
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await;
+    let (_, scans) = crate::providers::SCANNED_DIRECTORIES
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    let outcome = result.unwrap();
+    assert_eq!(outcome.error, None);
+    let store = ConversationStore::new(data.path());
+    let committed = canonical_tool(data.path(), &outcome.session_id);
+    let call = committed["segments"][0]["toolCallId"].as_str().unwrap();
+    let reference = format!("tool-result://{call}");
+    assert_eq!(
+        committed["segments"][0]["result"]["evidence"]["hostPlanId"],
+        "read-scope-plan"
+    );
+    assert!(
+        store
+            .owns_tool_references(&outcome.session_id, &[&reference])
+            .unwrap()
+    );
+    assert!(
+        !store
+            .owns_tool_references(&outcome.session_id, &["file:///fabricated-artifact"])
+            .unwrap()
+    );
+    let (endpoint, cross_scope) = server(vec![stream("text")]);
+    let access = ConversationAccess::for_bot(data.path(), "ws-read-scope").unwrap();
+    let other = NativeConversationRuntime::new(data.path(), access)
+        .execute_delegated(
+            &read_scope_options(&root, &[]),
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    cross_scope.join().unwrap();
+    assert_ne!(outcome.session_id, other.session_id);
+    assert!(
+        !store
+            .owns_tool_references(&other.session_id, &[&reference])
+            .unwrap()
+    );
+    assert_eq!(
+        scans,
+        vec![
+            root,
+            source.clone(),
+            source.join("target"),
+            source.join("target/nested")
+        ]
+    );
+    let requests = served.join().unwrap();
+    let results: Vec<Value> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+        .collect();
+    let batch = &results[0]["output"];
+    assert_eq!(batch["completedCount"], 3);
+    assert_eq!(batch["lanes"][0]["matchCount"], 1);
+    assert_eq!(batch["lanes"][1]["matchCount"], 1);
+    assert_eq!(batch["lanes"][1]["truncated"], true);
+    assert_eq!(batch["lanes"][2]["matchCount"], 3);
+    assert_eq!(batch["aggregated"]["totalUniqueMatches"], 3);
+    assert_eq!(results[1]["output"]["matchCount"], 1);
+    assert_eq!(results[2]["status"], "denied");
+    assert!(!requests[1].to_string().contains("needle outside"));
 }
 
 #[tokio::test]
@@ -1335,8 +1475,12 @@ async fn delegated_git_query_settles_missing_path_and_continues_the_same_turn() 
         grants[0]["grantId"]
     );
     let call = result["toolCallId"].as_str().unwrap();
-    let evidence = EvidenceIndexStore::new(root.path())
-        .find(&[format!("tool-result://{call}")], None)
+    let evidence = ToolProvenance::new(root.path())
+        .find_for_conversation(
+            &outcome.session_id,
+            &[format!("tool-result://{call}")],
+            None,
+        )
         .unwrap();
     assert_eq!(evidence.len(), 1);
     assert_eq!(evidence[0]["toolCallId"], call);
@@ -1348,6 +1492,80 @@ async fn delegated_git_query_settles_missing_path_and_continues_the_same_turn() 
     assert!(run.pending_tools.is_empty());
     assert!(run.handles.is_empty());
     assert!(run.permits_new_run(), "{run:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adr152_g07_git_query_reports_only_verified_child_checkouts() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for path in [
+        workspace.path().join("repo-b"),
+        workspace.path().join("repo-a"),
+        outside.path().join("private-repo"),
+    ] {
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["init", "-q"])
+                .current_dir(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::os::unix::fs::symlink(
+        outside.path().join("private-repo"),
+        workspace.path().join("outside-link"),
+    )
+    .unwrap();
+    let fake = workspace.path().join("not-a-repo");
+    std::fs::create_dir_all(fake.join(".git")).unwrap();
+    let pointer = workspace.path().join("outside-gitfile");
+    std::fs::create_dir(&pointer).unwrap();
+    std::fs::write(
+        pointer.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            outside.path().join("private-repo/.git").display()
+        ),
+    )
+    .unwrap();
+    let (endpoint, served) = server(vec![
+        tool_stream("git_query", json!({"path":"."})),
+        stream("text"),
+    ]);
+    let outcome = read_only_bot(&data)
+        .execute_delegated(
+            &read_scope_options(workspace.path(), &["local.git.query".into()]),
+            &model(endpoint),
+            &mut NoInput,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.error, None);
+    let requests = served.join().unwrap();
+    let result: Value = serde_json::from_str(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["error"]["code"], "git_not_repository");
+    assert_eq!(
+        result["output"]["candidateRepositories"],
+        json!([
+            {"repoKey":"repo-a"}, {"repoKey":"repo-b"}
+        ])
+    );
+    assert!(!result.to_string().contains("private-repo"));
 }
 
 #[tokio::test]

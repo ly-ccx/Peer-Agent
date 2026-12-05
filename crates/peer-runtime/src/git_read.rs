@@ -44,15 +44,20 @@ fn limits() -> &'static Limits {
 }
 pub(crate) mod text;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitReadError {
     pub code: &'static str,
     /// False means the real owned process group could not be proved stopped.
     pub ended: bool,
+    pub candidate_repositories: Vec<String>,
 }
 impl GitReadError {
-    fn new(code: &'static str) -> Self {
-        Self { code, ended: true }
+    pub(crate) fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            ended: true,
+            candidate_repositories: Vec::new(),
+        }
     }
 }
 pub type AuthorityFuture<'a> = Pin<Box<dyn Future<Output = Result<(), GitReadError>> + Send + 'a>>;
@@ -243,6 +248,148 @@ impl Query<'_> {
             json!({"head":(head.code==0).then(||peer_protocol::javascript_trim(&head.stdout)),"branch":(branch.code==0).then(||branch.stdout.trim_end_matches(|c:char|{let mut b=[0;4];peer_protocol::javascript_trim(c.encode_utf8(&mut b)).is_empty()}))}),
         )
     }
+
+    async fn repository_metadata(&mut self) -> Result<(PathBuf, PathBuf), GitReadError> {
+        let git = self
+            .run(&["rev-parse", "--absolute-git-dir"], &[0])
+            .await?
+            .stdout;
+        let git = canonical(line(&git).into()).await?;
+        let common = self
+            .run(&["rev-parse", "--git-common-dir"], &[0])
+            .await?
+            .stdout;
+        let common = canonical(self.path.join(line(&common))).await?;
+        Ok((git, common))
+    }
+
+    async fn candidate_repositories(&mut self) -> Result<Vec<String>, GitReadError> {
+        let root = self.path.clone();
+        let paths = tokio::task::spawn_blocking({
+            let root = root.clone();
+            move || child_checkouts(&root)
+        })
+        .await
+        .map_err(|_| GitReadError::new("git_query_failed"))?;
+        let mut candidates = Vec::new();
+        for (key, checkout) in paths {
+            self.guard().await?;
+            self.path = checkout.clone();
+            if self.is_candidate(&root, &checkout).await? {
+                candidates.push(key);
+            }
+        }
+        self.guard().await?;
+        Ok(candidates)
+    }
+
+    async fn is_candidate(&mut self, root: &Path, checkout: &Path) -> Result<bool, GitReadError> {
+        if !canonical(checkout.into())
+            .await
+            .is_ok_and(|path| path == checkout)
+        {
+            return Ok(false);
+        }
+        self.authorize(checkout).await?;
+        let Some((expected_git, expected_common)) = candidate_metadata(root, checkout) else {
+            return Ok(false);
+        };
+        self.authorize(&expected_git).await?;
+        if expected_common != expected_git {
+            self.authorize(&expected_common).await?;
+        }
+        let top = match self.run(&["rev-parse", "--show-toplevel"], &[0]).await {
+            Ok(top) => top.stdout,
+            Err(error)
+                if matches!(
+                    error.code,
+                    "git_not_repository" | "git_repository_untrusted" | "git_worktree_required"
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !canonical(line(&top).into())
+            .await
+            .is_ok_and(|path| path == checkout)
+        {
+            return Ok(false);
+        }
+        let (git, common) = self.repository_metadata().await?;
+        Ok(git == expected_git && common == expected_common)
+    }
+}
+
+// Validate linked worktree pointers before any Git command can resolve them.
+fn candidate_metadata(root: &Path, checkout: &Path) -> Option<(PathBuf, PathBuf)> {
+    use peer_store::BoundDirectory;
+    fn scoped_dir(root: &Path, path: PathBuf) -> Option<PathBuf> {
+        let path = path.canonicalize().ok()?;
+        (path.starts_with(root) && path.is_dir()).then_some(path)
+    }
+    let marker = checkout.join(".git");
+    let metadata = std::fs::symlink_metadata(&marker).ok()?;
+    let git = if metadata.is_dir() {
+        scoped_dir(root, marker)?
+    } else if metadata.is_file() {
+        let directory = BoundDirectory::open(checkout).ok()?;
+        let pointer = directory.read_file(".git", limits().path_bytes).ok()??;
+        let path = std::str::from_utf8(&pointer)
+            .ok()?
+            .strip_prefix("gitdir: ")?;
+        scoped_dir(root, checkout.join(path.trim_end_matches(['\r', '\n'])))?
+    } else {
+        return None;
+    };
+    let directory = BoundDirectory::open(&git).ok()?;
+    let common = match directory.read_file("commondir", limits().path_bytes).ok()? {
+        Some(pointer) => {
+            let path = std::str::from_utf8(&pointer)
+                .ok()?
+                .trim_end_matches(['\r', '\n']);
+            scoped_dir(root, git.join(path))?
+        }
+        None => git.clone(),
+    };
+    Some((git, common))
+}
+
+// ADR 144 uses direct children as explicit checkout choices. Bound both the
+// directory scan and the number of Git probes for an advisory diagnostic.
+fn child_checkouts(root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index == 4096 || paths.len() > 16 {
+            return Vec::new();
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(key) = entry.file_name().into_string().ok().filter(|key| {
+            key.len() <= 256
+                && !key.starts_with('.')
+                && key != "node_modules"
+                && !key
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+                && peer_store::memory_markdown::legacy_memory_secret_reason(key).is_none()
+        }) else {
+            continue;
+        };
+        let path = entry.path();
+        if std::fs::symlink_metadata(path.join(".git"))
+            .is_ok_and(|meta| meta.is_dir() || meta.is_file())
+        {
+            paths.push((key, path));
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    paths
 }
 async fn canonical(path: PathBuf) -> Result<PathBuf, GitReadError> {
     tokio::task::spawn_blocking(move || std::fs::canonicalize(path))
@@ -281,18 +428,16 @@ impl GitRead {
             cancel,
         };
         q.authorize(&q.path).await?;
-        let top = q.run(&["rev-parse", "--show-toplevel"], &[0]).await?.stdout;
+        let top = match q.run(&["rev-parse", "--show-toplevel"], &[0]).await {
+            Ok(top) => top.stdout,
+            Err(mut error) if error.code == "git_not_repository" => {
+                error.candidate_repositories = q.candidate_repositories().await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let repository = canonical(line(&top).into()).await?;
-        let git = q
-            .run(&["rev-parse", "--absolute-git-dir"], &[0])
-            .await?
-            .stdout;
-        let git = canonical(line(&git).into()).await?;
-        let common = q
-            .run(&["rev-parse", "--git-common-dir"], &[0])
-            .await?
-            .stdout;
-        let common = canonical(q.path.join(line(&common))).await?;
+        let (git, common) = q.repository_metadata().await?;
         let mut paths = Vec::new();
         for path in [&repository, &git, &common] {
             if !paths.contains(&path) {

@@ -106,6 +106,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
                 "properties":{
                     "executionMode":{"type":"string","enum":["write","read_only_review","read_only_research"]},
                     "instruction":text,
+                    "resourceTags":{"type":"array","items":text,"maxItems":16},
                     "requiredCapabilities":{"type":"array","items":text,"maxItems":24},
                     "sessionId":text,"expectedEpoch":{"type":"integer","minimum":0},
                     "reviewCommit":text,

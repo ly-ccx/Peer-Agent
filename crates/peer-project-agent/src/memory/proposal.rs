@@ -50,7 +50,11 @@ pub(crate) async fn extract_missed(
     cancel: &peer_runtime::CancellationToken,
 ) {
     let Some((ws, path, epoch, pending)) = state.lock().ok().and_then(|mut state| {
-        if state.cross_project_observation || state.micro_attempted || state.kind != "user" {
+        if state.bus_parent.is_some()
+            || state.cross_project_observation
+            || state.micro_attempted
+            || state.kind != "user"
+        {
             return None;
         }
         let epoch = state.memory_epoch?;

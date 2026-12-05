@@ -36,6 +36,8 @@ pub enum Command {
     Acp,
     CoreStdio,
     CoreMemoryWriterFloor,
+    #[cfg(unix)]
+    ClaudePrivateHook(PathBuf, String),
     CoreDaemon {
         socket: Option<PathBuf>,
         quiet: bool,
@@ -277,6 +279,10 @@ fn parse_core_command(args: &[String]) -> Command {
     };
     match first {
         "--stdio" if args.len() == 1 => Command::CoreStdio,
+        #[cfg(unix)]
+        "claude-private-hook" if args.len() == 3 => {
+            Command::ClaudePrivateHook(PathBuf::from(&args[1]), args[2].clone())
+        }
         "memory-writer-floor" if args.len() == 1 => Command::CoreMemoryWriterFloor,
         "--daemon" => {
             let mut socket = None;

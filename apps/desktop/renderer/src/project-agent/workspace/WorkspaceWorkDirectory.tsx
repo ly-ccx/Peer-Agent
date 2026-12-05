@@ -9,11 +9,10 @@ import { WorkspaceRoutines } from './WorkspaceRoutines';
 export type WorkDirectory = 'pages' | 'routines';
 
 export function WorkspaceWorkDirectory({
-  view, automationId, workspaceId, i18n, onBack, onMatter, onWatch, targetName, renderSchedules, sidebarControl,
+  view, automationId, workspaceId, i18n, onBack, onMatter, onWatch, targetName, renderSchedules,
 }: {
   view: WorkDirectory;
   automationId?: string;
-  sidebarControl: ReactNode;
   workspaceId?: string;
   i18n: I18nRuntime;
   onBack: () => void;
@@ -40,7 +39,6 @@ export function WorkspaceWorkDirectory({
       goBack();
     }}>
       <header className="bot-main-head">
-        {sidebarControl}
         <button type="button" ref={back} className="bot-back" onClick={goBack}>
           <PeerIcon name="arrowLeft" size={15} />{managing ? i18n.t('workspace.routines') : zh ? '返回工作现场' : 'Back to work panel'}
         </button>

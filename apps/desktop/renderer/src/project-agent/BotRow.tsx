@@ -1,3 +1,4 @@
+import { executorKindFromRuntime } from './ExecutorIcon';
 import { memo, type ReactNode } from 'react';
 import { isGlobalBotProfile, type BotListItem } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -58,7 +59,7 @@ export const BotRow = memo(function BotRow({
       onClick={() => onOpen(item.workspaceId)}
     >
       <span className="bot-row-avatar-wrap">
-        <BotAvatar avatar={item.profile.avatar} label={name} workspaceId={item.workspaceId} animate mood={avatarMood ?? botAvatarMood(item.state)} />
+        <BotAvatar executorKind={executorKindFromRuntime(item.profile.runtimeBinding?.kind, item.profile.runtimeBinding?.acpProductId)} avatar={item.profile.avatar} label={name} workspaceId={item.workspaceId} animate mood={avatarMood ?? botAvatarMood(item.state)} />
         {presence}
       </span>
       <span className="bot-row-copy">

@@ -185,6 +185,10 @@ impl FrostPage<'_> {
 
 #[derive(Clone, Copy)]
 pub enum FrostOverlay<'a> {
+    Bus {
+        lines: &'a [String],
+        scroll: u16,
+    },
     Bots {
         query: &'a str,
         indices: &'a [usize],
@@ -202,7 +206,7 @@ pub enum FrostOverlay<'a> {
     },
 }
 
-const FROST_COMMANDS: [(&str, &str, &str); 19] = [
+const FROST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/global-settings",
         "全局助手设置",
@@ -242,13 +246,30 @@ const FROST_COMMANDS: [(&str, &str, &str); 19] = [
     ("/members", "管理群成员", "Manage group members"),
     ("/rules", "查看规则", "View rules"),
     ("/new", "新开对话", "New conversation"),
+    (
+        "/leases",
+        "宿主机租约与协调记录",
+        "Host leases and coordination",
+    ),
+    ("/lease release ", "强制释放租约", "Force release a lease"),
+    ("/bus mute ", "跨 Bot 静音", "Mute inter-bot communication"),
 ];
 
 pub fn frost_commands(_global_chat: bool) -> &'static [(&'static str, &'static str, &'static str)] {
-    &FROST_COMMANDS
+    FROST_COMMANDS
+}
+
+pub struct HostLeaseStatus<'a> {
+    pub resource: &'a str,
+    pub short_resource: &'a str,
+    pub holder: &'a str,
+    pub remaining_seconds: u64,
+    pub draining: bool,
 }
 
 pub struct FrostView<'a> {
+    pub host_lease: Option<HostLeaseStatus<'a>>,
+    pub bus_muted: bool,
     pub compose_label: Option<(&'static str, &'static str)>,
     pub page: FrostPage<'a>,
     pub host_notice: Option<&'a str>,

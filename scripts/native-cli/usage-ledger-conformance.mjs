@@ -32,6 +32,103 @@ check('existing retry may omit optional attribution while preserving the origina
  const f=fixture('retry-omitted'),first=f.store.recordRuntimeTurnUsage(f.id,f.input);
  f.input.attribution={id:'turn-one'};assert.deepEqual(native(f),{ok:true,value:first});assert.deepEqual(nodePeer(f),{ok:true,value:first});
 });
+for (const [name, writer, reader] of [['rust', native, nodePeer], ['js', nodePeer, native]]) {
+  check(`v2 ${name} writer freezes attribution and rejects conflicting retries`, () => {
+    const f = fixture('v2-write-' + name);
+    Object.assign(f.input.attribution, { runtimeKind: 'codex', source: 'runtime_protocol',
+      runId: 'run-a', attemptId: 'attempt-a', botId: 'bot-a', matterId: 'matter-a',
+      accountScope: 'scope-a', accountUsageRevision: 'rev-a' });
+    const first = writer(f);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.value.ledgerRow.schemaVersion, 2);
+    assert.equal(first.value.ledgerRow.attemptId, 'attempt-a');
+    assert.deepEqual(reader(f), first);
+    f.input.attribution.accountUsageRevision = 'rev-b';
+    assert.deepEqual(reader(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+  });
+  check(`v2 ${name} writer accepts equivalent USD forms and rejects a new price`, () => {
+    const f = fixture('v2-price-' + name);
+    Object.assign(f.input.attribution, { runtimeKind: 'peer', source: 'peer_provider', runId: 'run-a', attemptId: 'attempt-a' });
+    delete f.input.attribution.estimatedCostUsd;
+    const request = {
+      id: 'request-a', at: f.input.attribution.at, groupId: 'channel', model: 'test',
+      usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 7, cacheWriteTokens: 4, totalTokens: 131 },
+      estimatedCostUsd: '0.03', pricingSource: 'manual',
+    };
+    f.input.usage.requestBreakdown = [request];
+    if (name === 'rust') Object.assign(request, { currency: 'USD', estimatedCost: '0.03', costBasis: 'api_actual' });
+    const first = writer(f);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    // Retry with the other encoding of the same price.
+    if (name === 'rust') {
+      delete request.currency;
+      delete request.estimatedCost;
+      delete request.costBasis;
+      request.estimatedCostUsd = '0.0300';
+    } else {
+      Object.assign(request, { currency: 'USD', estimatedCost: '0.03', costBasis: 'api_actual' });
+    }
+    assert.deepEqual(reader(f), first);
+    request.estimatedCostUsd = '0.04';
+    if (request.estimatedCost !== undefined) request.estimatedCost = '0.04';
+    assert.deepEqual(reader(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+    assert.equal(f.store.getConversation(f.id).runtimeTurnCount, 1);
+  });
+  check(`v2 ${name} writer freezes non-USD currency and the catalog version`, () => {
+    const f = fixture('v2-currency-' + name);
+    Object.assign(f.input.attribution, { runtimeKind: 'peer', source: 'peer_provider', runId: 'run-a', attemptId: 'attempt-a' });
+    delete f.input.attribution.estimatedCostUsd;
+    const request = {
+      id: 'request-a', at: f.input.attribution.at, groupId: 'channel', model: 'test',
+      usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 7, cacheWriteTokens: 4, totalTokens: 131 },
+      estimatedCostUsd: null, currency: 'CNY', estimatedCost: '0.04',
+      pricingSource: 'models.dev-reference', catalogVersion: '2026-12-05', costBasis: 'api_actual',
+    };
+    f.input.usage.requestBreakdown = [request];
+    const first = writer(f);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.deepEqual(reader(f), first);
+    request.currency = 'EUR';
+    assert.deepEqual(reader(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+    request.currency = 'CNY';
+    request.catalogVersion = '2026-12-06';
+    assert.deepEqual(reader(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+    assert.equal(f.store.getConversation(f.id).runtimeTurnCount, 1);
+  });
+}
+check('a pre-pricing v2 Codex receipt returns unchanged to both readers', () => {
+  const f = fixture('v2-legacy-codex');
+  Object.assign(f.input.attribution, { runtimeKind: 'codex', source: 'runtime_protocol',
+    runId: 'run-a', attemptId: 'attempt-a', accountScope: 'scope-a', accountUsageRevision: 'rev-a' });
+  const first = nodePeer(f);
+  assert.equal(first.ok, true, JSON.stringify(first));
+  delete first.value.ledgerRow.costBasis;
+  const legacy = JSON.stringify(first.value.ledgerRow) + '\n';
+  writeFileSync(f.ledger, legacy);
+  assert.deepEqual(native(f), first);
+  assert.deepEqual(nodePeer(f), first);
+  assert.equal(readFileSync(f.ledger, 'utf8'), legacy);
+  f.input.attribution.accountUsageRevision = 'rev-b';
+  assert.deepEqual(native(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+  assert.deepEqual(nodePeer(f), { ok: false, code: 'USAGE_LEDGER_CONFLICT' });
+});
+for (const [name, reader] of [['rust', native], ['js', nodePeer]]) {
+  check(`cold ${name} reader finishes the exact v2 partial line and preserves the original counters`, () => {
+    const f = fixture('v2-reader-' + name);
+    const intent = pending(f);
+    Object.assign(intent.ledgerRow, { schemaVersion: 2, runtimeKind: 'codex', source: 'runtime_protocol',
+      runId: 'run-a', attemptId: 'attempt-a', accountScope: 'scope-a', accountUsageRevision: 'rev-a' });
+    intent.schemaVersion = 2;
+    intent.ledgerLine = JSON.stringify(intent.ledgerRow) + '\n';
+    writeFileSync(f.intent, JSON.stringify(intent));
+    writeFileSync(f.ledger, Buffer.from(intent.ledgerLine).subarray(0, -5));
+    const result = reader(f);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.value.ledgerRow, intent.ledgerRow);
+    assert.equal(readFileSync(f.ledger, 'utf8'), intent.ledgerLine);
+    assert.equal(result.value.lifetimeUsage.runtimeTurnCount, 1);
+  });
+}
 for(const state of ['missing','partial','complete','auxiliary'])check(`real Node append failure -> native ${state} recovery -> Node cold duplicate and next turn`,()=>{
  const f=fixture(`node-${state}`),intent=pending(f);
  if(state==='partial')writeFileSync(f.ledger,Buffer.from(intent.ledgerLine).subarray(0,155));

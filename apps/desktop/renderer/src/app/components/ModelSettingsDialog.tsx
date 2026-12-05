@@ -22,6 +22,7 @@ interface ModelSettingsForm {
   modelId: string;
   contextWindow: string;
   maxOutputTokens: string;
+  currency: 'USD' | 'CNY';
   inputPrice: string;
   outputPrice: string;
   cacheWritePrice: string;
@@ -69,6 +70,7 @@ export function ModelSettingsDialog({
     modelId: model.model ?? '',
     contextWindow: model.contextWindow ? String(model.contextWindow) : '',
     maxOutputTokens: model.maxOutputTokens ? String(model.maxOutputTokens) : '',
+    currency: model.currency ?? 'USD',
     inputPrice: model.inputPrice != null ? String(model.inputPrice) : '',
     outputPrice: model.outputPrice != null ? String(model.outputPrice) : '',
     cacheWritePrice: model.cacheWritePrice != null ? String(model.cacheWritePrice) : '',
@@ -98,14 +100,14 @@ export function ModelSettingsDialog({
         : undefined;
       const priceFields = ['inputPrice', 'outputPrice', 'cacheWritePrice', 'cacheReadPrice'] as const;
       const prices = Object.fromEntries(priceFields.map(key => [key, asOptionalNumber(form[key])]));
-      const priceChanged = priceFields.some(key => (prices[key] ?? null) !== (model[key] ?? null));
+      const priceChanged = form.currency !== (model.currency ?? 'USD') || priceFields.some(key => (prices[key] ?? null) !== (model[key] ?? null));
       await onSave({
         model: modelId,
         modelLabel: form.nickname.trim() || null,
         contextWindow: asOptionalNumber(form.contextWindow),
         maxOutputTokens: asOptionalNumber(form.maxOutputTokens),
         ...(priceChanged ? {
-          ...prices, pricingSource: 'manual',
+          ...prices, currency: form.currency, pricingSource: 'manual',
           longContextInputThreshold: null, longContextInputPrice: null,
           longContextOutputPrice: null, longContextCacheReadPrice: null,
         } : {}),
@@ -252,8 +254,12 @@ export function ModelSettingsDialog({
               ) : null}
 
               <section className="llm-settings-section">
-                <h4>{zh ? '价格（美元 / 百万 tokens）' : 'Pricing (USD / 1M tokens)'}</h4>
+                <h4>{zh ? '价格（每百万 tokens）' : 'Pricing per 1M tokens'}</h4>
                 <div className="llm-settings-grid">
+                  <label><span>{zh ? '币种' : 'Currency'}</span><Dropdown
+                    ariaLabel={zh ? '币种' : 'Currency'} value={form.currency}
+                    options={[{ value: 'USD', label: 'USD' }, { value: 'CNY', label: 'CNY' }]}
+                    onChange={value => setForm(current => ({ ...current, currency: value === 'CNY' ? 'CNY' : 'USD' }))} /></label>
                   <label><span>{zh ? '输入' : 'Input'}</span><input type="number" min="0" step="any" value={form.inputPrice} placeholder={zh ? '未知' : 'Unknown'} onChange={(event) => setForm((current) => ({ ...current, inputPrice: event.target.value }))} /></label>
                   <label><span>{zh ? '输出' : 'Output'}</span><input type="number" min="0" step="any" value={form.outputPrice} placeholder={zh ? '未知' : 'Unknown'} onChange={(event) => setForm((current) => ({ ...current, outputPrice: event.target.value }))} /></label>
                   <label><span>{zh ? '缓存写入' : 'Cache write'}</span><input type="number" min="0" step="any" value={form.cacheWritePrice} placeholder={zh ? '未知' : 'Unknown'} onChange={(event) => setForm((current) => ({ ...current, cacheWritePrice: event.target.value }))} /></label>

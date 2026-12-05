@@ -130,7 +130,8 @@ export function Sidebar({
   activePage,
   i18n,
   onNewChat,
-  newTaskShortcutLabel,
+  newConversationShortcutLabel,
+  searchShortcutLabel,
   onOpenSearch,
   onSelectConversation,
   onRenameConversation,
@@ -167,7 +168,8 @@ export function Sidebar({
   readonly activePage: SidebarPage;
   readonly i18n: I18nRuntime;
   readonly onNewChat: (workspacePath?: string) => void;
-  readonly newTaskShortcutLabel?: string;
+  readonly newConversationShortcutLabel?: string;
+  readonly searchShortcutLabel?: string;
   readonly onOpenSearch?: () => void;
   readonly onSelectConversation: (id: string) => void;
   readonly onRenameConversation: (id: string, title: string) => void | Promise<void>;
@@ -642,8 +644,8 @@ export function Sidebar({
             type="button"
             className="sidebar-search-icon-btn"
             onClick={onOpenSearch}
-            title={`${i18n.t('searchChats.open')} (${i18n.t('searchChats.shortcut')})`}
-            aria-label={`${i18n.t('searchChats.open')} (${i18n.t('searchChats.shortcut')})`}
+            title={searchShortcutLabel ? `${i18n.t('searchChats.open')} (${searchShortcutLabel})` : i18n.t('searchChats.open')}
+            aria-label={i18n.t('searchChats.open')}
           >
             <PeerIcon name="search" size={16} />
           </button>
@@ -661,11 +663,11 @@ export function Sidebar({
             type="button"
             className="sidebar-new-chat"
             onClick={() => { onNewChat(); }}
-            title={newTaskShortcutLabel ? `${isZh ? '新建任务' : 'New Task'} (${newTaskShortcutLabel})` : (isZh ? '新建任务' : 'New Task')}
+            title={newConversationShortcutLabel ? `${i18n.t('shortcuts.newConversation')} (${newConversationShortcutLabel})` : i18n.t('shortcuts.newConversation')}
           >
             <PeerIcon name="plus" size={16} />
-            <span>{isZh ? '新建任务' : 'New Task'}</span>
-            {newTaskShortcutLabel ? <kbd className="sidebar-new-chat-kbd">{newTaskShortcutLabel}</kbd> : null}
+            <span>{i18n.t('shortcuts.newConversation')}</span>
+            {newConversationShortcutLabel ? <kbd className="sidebar-new-chat-kbd">{newConversationShortcutLabel}</kbd> : null}
           </button>
         )}
         <button
@@ -792,7 +794,7 @@ export function Sidebar({
                   <button
                     type="button"
                     className="sidebar-workspace-new-task"
-                    title={isZh ? '新建任务' : 'New Task'}
+                    title={i18n.t('shortcuts.newConversation')}
                     aria-label={isZh ? `在 ${ws.name} 新建任务` : `New task in ${ws.name}`}
                     onClick={(event) => {
                       event.stopPropagation();
@@ -927,7 +929,7 @@ export function Sidebar({
                   handleNewWorkspaceTask(contextWorkspace.path);
                 }}
               >
-                <span>{isZh ? '新建任务' : 'New Task'}</span>
+                <span>{i18n.t('shortcuts.newConversation')}</span>
               </button>
               <button
                 type="button"

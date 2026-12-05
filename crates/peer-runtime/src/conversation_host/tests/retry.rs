@@ -150,13 +150,17 @@ impl RuntimeFixture {
         assert_eq!(calls[0]["result"]["status"], "success");
         assert!(!json!(messages).to_string().contains("discarded"));
         let call = calls[0]["toolCallId"].as_str().unwrap();
-        let evidence = peer_store::EvidenceIndexStore::new(self.root.path())
+        let evidence = peer_store::ToolProvenance::new(self.root.path())
             .list_for_conversation(&outcome.session_id, None)
             .unwrap();
         assert_eq!(evidence.len(), 1);
         assert_eq!(
-            peer_store::EvidenceIndexStore::new(self.root.path())
-                .find(&[format!("tool-result://{call}")], None)
+            peer_store::ToolProvenance::new(self.root.path())
+                .find_for_conversation(
+                    &outcome.session_id,
+                    &[format!("tool-result://{call}")],
+                    None
+                )
                 .unwrap()
                 .len(),
             1,

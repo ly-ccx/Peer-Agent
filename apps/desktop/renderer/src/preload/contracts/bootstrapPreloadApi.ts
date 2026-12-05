@@ -1,3 +1,4 @@
+import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
 import type {
   CapabilityManifest,
@@ -1085,6 +1086,7 @@ export interface BootstrapPreloadApi {
   readonly mcpReadResource: (params: { mcpId?: string | number; serverId?: string | number; uri: string }) => Promise<unknown>;
   readonly mcpGetPrompt: (params: { mcpId?: string | number; serverId?: string | number; name: string; arguments?: Record<string, unknown> }) => Promise<unknown>;
   readonly mcpConnectAndRegister: (params: { serverUrl: string; serverName: string }) => Promise<McpConnectionProbeResult & { readonly success: boolean; readonly toolCount: number }>;
+  readonly botBus: import('@peer-agent/protocol').BotBusApi;
   readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;
   readonly projectAgentNewConversation: (payload: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').NewBotConversationResult>;
   readonly projectAgentEnsureGlobal: () => Promise<import('@peer-agent/protocol').EnsureGlobalBotResult>;
@@ -1108,7 +1110,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentReadAccessPolicy: (params: import('@peer-agent/protocol').BotAccessPolicyReadRequest) => Promise<import('@peer-agent/protocol').BotAccessPolicyResult>;
   readonly projectAgentUpdateAccessPolicy: (params: import('@peer-agent/protocol').BotAccessPolicyUpdateRequest) => Promise<import('@peer-agent/protocol').BotAccessPolicyResult>;
   readonly projectAgentCreate: (params: { kind: 'bind' } | { kind: 'managed'; name: string }) => Promise<{ ok: boolean; code?: string; workspaceId?: string; path?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
-  readonly projectAgentUpdateProfile: (params: { workspaceId: string; displayName?: string; proactivity?: 'inherit' | 'quiet' | 'low' | 'standard' | 'high' | 'muted'; communicationStyle?: import('@peer-agent/protocol').BotProfileCommunicationStyle; regenerateAvatar?: boolean; avatarColor?: string; avatarParts?: import('@peer-agent/protocol').BotAvatarPartsPatch; chooseAvatar?: boolean; planApproval?: 'never' | 'writes' | 'always'; acceptancePolicy?: 'auto' | 'confirm'; autoHandoffOnPolicyAccept?: boolean; modelPolicy?: import('@peer-agent/protocol').ProjectModelPolicy | null; capabilityPolicy?: import('@peer-agent/protocol').BotCapabilityPolicy | null }) => Promise<{ ok: boolean; code?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
+  readonly projectAgentUpdateProfile: (params: { workspaceId: string; runtimeBinding?: import('@peer-agent/protocol').RuntimeBinding | null; displayName?: string; proactivity?: 'inherit' | 'quiet' | 'low' | 'standard' | 'high' | 'muted'; communicationStyle?: import('@peer-agent/protocol').BotProfileCommunicationStyle; regenerateAvatar?: boolean; avatarColor?: string; avatarParts?: import('@peer-agent/protocol').BotAvatarPartsPatch; chooseAvatar?: boolean; planApproval?: 'never' | 'writes' | 'always'; acceptancePolicy?: 'auto' | 'confirm'; autoHandoffOnPolicyAccept?: boolean; modelPolicy?: import('@peer-agent/protocol').ProjectModelPolicy | null; capabilityPolicy?: import('@peer-agent/protocol').BotCapabilityPolicy | null }) => Promise<{ ok: boolean; code?: string; profile?: import('@peer-agent/protocol').BotProfile }>;
   readonly projectAgentRebindFolder: (params: { workspaceId: string; workspacePath?: string }) => Promise<{ ok: boolean; code?: string; workspaceId?: string; path?: string; previousPath?: string; pathExists?: boolean; unchanged?: boolean; profile?: import('@peer-agent/protocol').BotProfile }>;
   readonly projectAgentDelete: (params: { workspaceId: string; confirmManaged?: boolean }) => Promise<{ ok: boolean; code?: string }>;
   readonly projectAgentReadInputDraft: (params: import('@peer-agent/protocol').ProjectInputDraftReadRequest) => Promise<import('@peer-agent/protocol').ProjectInputDraftReadResult>;
@@ -1116,6 +1118,7 @@ export interface BootstrapPreloadApi {
   readonly projectMatter: import('@peer-agent/protocol').ProjectMatterRpc;
   readonly onProjectMatterChanged: (listener: (event: import('@peer-agent/protocol').MatterChanged) => void) => () => void;
   readonly projectAgentSubmitInput: (params: {
+    runtimeOverride?: import('@peer-agent/protocol').RuntimeBinding;
     workspaceId: string;
     matterId?: string;
     runRef?: import('@peer-agent/protocol').MatterRunRef;
@@ -1246,6 +1249,14 @@ export interface BootstrapPreloadApi {
     folderPath: string;
   }) => Promise<{ ok: boolean; reason?: string; workspace?: unknown }>;
   readonly workspaceInfo: (params: { path: string }) => Promise<{ name: string; absolutePath: string; git?: { branch?: string; isDirty?: boolean } } | null>;
+  readonly runtimeList: () => Promise<{
+    schemaVersion: 1;
+    kinds: readonly import('@peer-agent/protocol').RuntimeKind[];
+    instances: readonly { kind: import('@peer-agent/protocol').RuntimeKind; instanceId: string; protocol: string; default?: boolean }[];
+    diagnostic?: string;
+  }>;
+  readonly runtimeProbe: (params: { kind: import('@peer-agent/protocol').RuntimeKind }) => Promise<import('@peer-agent/protocol').RuntimeProbeResult>;
+  readonly usageGetSnapshot: (query: import('@peer-agent/protocol').UnifiedUsageQuery) => Promise<import('@peer-agent/protocol').UnifiedUsageSnapshot>;
   readonly usageGetStats: () => Promise<UsageStatsSnapshot>;
   readonly modelRoutingGet: () => Promise<ModelRoutingView>;
   readonly modelRoutingUpdate: (partial: ModelRoutingPatch) => Promise<ModelRoutingView>;
@@ -1735,25 +1746,12 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
   readonly updateRemoteAccess: (patch: RemoteAccessPatch) => Promise<RemoteAccessIpcResult>;
   readonly applyRemoteAccess: () => Promise<RemoteAccessIpcResult>;
   readonly onAppearanceChanged: (listener: (appearance: unknown) => void) => () => void;
-  readonly getShortcutStatus: () => Promise<{
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
-  readonly updateShortcut: (
-    action: 'newTask',
-    accelerator: string,
-  ) => Promise<{
-    success?: boolean;
-    error?: string | null;
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
-  readonly resetShortcut: (action: 'newTask') => Promise<{
-    success?: boolean;
-    error?: string | null;
-    newTask: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-    appshot: { configured: string; active: string | null; registered: boolean; error: string | null; isDefault: boolean };
-  }>;
+  readonly getShortcutStatus: () => Promise<ShortcutSnapshot>;
+  readonly updateShortcut: (...change: [WindowShortcut, string] | ['sendMessage', SendMessageShortcut]) => Promise<ShortcutSaveResult>;
+  readonly setShortcutRecording: (active: boolean) => Promise<boolean>;
+  readonly resetShortcut: (action: WindowShortcut | 'all') => Promise<ShortcutSaveResult>;
+  readonly onShortcutsChanged: (listener: (snapshot: ShortcutSnapshot) => void) => () => void;
+  readonly onShortcutAction: (listener: (action: MenuShortcut) => void) => () => void;
   // ── Appshots（P0a：ADR 59，用户手势捕获前台窗口）──
   readonly appshotCapture: () => Promise<{
     ok: boolean;

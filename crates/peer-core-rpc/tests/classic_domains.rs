@@ -583,6 +583,46 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
         .clone();
     assert_eq!(day["hours"][2]["requestCount"], 2);
 
+    let snapshot = client
+        .call("usage.snapshot", json!({"schemaVersion":1}))
+        .await["result"]
+        .clone();
+    assert_eq!(snapshot["schemaVersion"], 1);
+    let totals = &snapshot["l1"]["page"]["totals"];
+    assert_eq!(
+        totals["providerRequestCount"],
+        day["hours"][2]["requestCount"]
+    );
+    assert_eq!(totals["inputTokens"], 150);
+    assert_eq!(totals["outputTokens"], 30);
+    assert_eq!(totals["unknownRequestCounts"], 0);
+    assert!(snapshot.get("daily").is_none());
+    let projection = client
+        .call(
+            "usage.snapshot",
+            json!({
+                "includeDaily":true, "timezone":"UTC",
+                "filters":{"from":"2026-11-21T00:00:00Z","until":"2026-11-22T00:00:00Z"}
+            }),
+        )
+        .await;
+    let buckets = projection["result"]["daily"].as_array().unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0]["date"], "2026-11-21");
+    assert_eq!(buckets[0]["bySource"]["peer"]["inputTokens"], 150);
+    assert_eq!(buckets[0]["bySource"]["peer"]["observations"], 2);
+    let catalog = client.call("runtime.list", json!({})).await;
+    assert_eq!(
+        catalog["result"]["kinds"],
+        json!(["peer", "codex", "claude_code"])
+    );
+    let native = client.call("runtime.probe", json!({"kind":"peer"})).await;
+    assert_eq!(native["result"]["capabilities"]["supportsDirectChat"], true);
+    assert_eq!(native["result"]["admitted"], true);
+    let reserved = client.call("runtime.probe", json!({"kind":"acp"})).await;
+    assert_eq!(reserved["result"]["admitted"], false);
+    assert_eq!(reserved["result"]["admissionCode"], "runtime_kind_reserved");
+
     let cache = client.call("classic.usage.cacheHitRate", json!({})).await["result"].clone();
     assert_eq!(cache["byForm"]["first"]["count"], 1);
     assert_eq!(cache["byForm"]["steady"]["count"], 1);

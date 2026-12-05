@@ -273,14 +273,14 @@ def exercise(binary, output, server, model):
     calls = {segment['args']['path']: (message['permissionGrants'], segment['result'])
              for message in rows(body) for segment in message.get('segments', [])
              if segment['type'] == 'tool-call'}
-    evidence = rows(output / 'data' / 'goal-plans' / 'evidence-index.jsonl')
     for path, authorized, status in (('denied-write.txt', False, 'denied'), ('approved-write.txt', True, 'success')):
         grants, result = calls[path]
         call = result['toolCallId']
         assert grants[-1]['granted'] == authorized and result['status'] == status
         assert grants[-1]['toolCallId'] == call
-        assert any(row['evidenceRef'] == f'tool-result://{call}' and row['conversationId'] == sid
-                   for row in evidence)
+        assert result['evidence']['toolCallId'] == call
+        assert result['evidence']['permissionGrantId'] == grants[-1]['grantId']
+        assert result['evidence']['evidenceId']
         assert any(row.get('tool_call_id') == call
                    for request in model.requests for row in request['messages'])
 

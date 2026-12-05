@@ -50,6 +50,9 @@ impl ManagedTarget {
     pub fn guest_generation(&self) -> Option<&str> {
         self.transport.guest_generation()
     }
+    pub fn desktop_connection(&self) -> Option<&str> {
+        self.transport.desktop_connection()
+    }
     pub async fn begin_observation(&self, cancel: &CancellationToken) -> Result<Option<String>> {
         self.transport.begin_observation(cancel).await
     }
