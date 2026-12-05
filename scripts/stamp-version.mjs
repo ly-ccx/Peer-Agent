@@ -57,6 +57,7 @@ const packageJsonFiles = [
 
 const cargoPackages = [
   ['peer-credential-helper', 'crates/peer-credential-helper/Cargo.toml'],
+  ['peer-browser', 'crates/peer-browser/Cargo.toml'],
   ['peer-protocol', 'crates/peer-protocol/Cargo.toml'],
   ['peer-store', 'crates/peer-store/Cargo.toml'],
   ['peer-runtime', 'crates/peer-runtime/Cargo.toml'],

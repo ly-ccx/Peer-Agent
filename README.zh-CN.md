@@ -56,7 +56,7 @@ peer browser revoke <selection-id> --json
 
 打开机器人档案里的**记忆**，可管理全局和单机器人记忆、自动整理与偏好学习。直接说「记住」可以提出长期记忆，也可以在这里处理待审阅建议。保存后的设置会在下一次模型请求前生效，委派任务也受其约束。
 
-数据目录经过离线迁移后，项目导引 `MEMORY.md` 和主题笔记 `topics/*.md` 位于 `~/.peer-agent/projects/<workspaceId>/memory/`。可以用文本编辑器读写，也可以按正文、标题或路径查找主题。预览版启动时继续使用已有的存储格式。[记忆指南](docs/docs.html?lang=zh#memory)
+数据目录经过离线迁移后，项目导引 `MEMORY.md` 和主题笔记 `topics/*.md` 位于 `~/.peer-agent/projects/<workspaceId>/memory/`。可以用文本编辑器读写，也可以按正文、标题或路径查找主题。预览版启动时继续使用已有的存储格式。[记忆指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#memory)
 
 <a id="-快速开始"></a>
 
@@ -112,7 +112,7 @@ peer vault summary --json
 peer skills save-from-prompt --help
 ```
 
-将 `#12` 换为列表中的任务书编号。Matter 命令默认使用当前目录绑定的 Bot，可通过 `--workspace <id|path>` 选择另一个已注册的工作区。群聊、Pages、Routines 和 Vault 列表由本机后台服务提供。GitHub Releases 同时提供 Apple 芯片 macOS 和 Linux x64 的原生 CLI 压缩包。[CLI 指南](docs/docs.html?lang=zh#cli)
+将 `#12` 换为列表中的任务书编号。Matter 命令默认使用当前目录绑定的 Bot，可通过 `--workspace <id|path>` 选择另一个已注册的工作区。群聊、Pages、Routines 和 Vault 列表由本机后台服务提供。GitHub Releases 同时提供 Apple 芯片 macOS 和 Linux x64 的原生 CLI 压缩包。[CLI 指南](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#cli)
 
 <a id="-架构一览"></a>
 
@@ -122,7 +122,7 @@ peer skills save-from-prompt --help
 
 文件、项目记忆、凭据与权限记录由本机管理。选择云端模型时，服务端会收到 Peer 准许纳入请求的上下文。Shell 输入诊断会标明被拒绝的输入，供执行者修正。恢复流程保留中断记录，对结果不确定的操作可查看工具回执。
 
-Gemini API Key 渠道支持设置本地月度支出预算，可通过独立账单窗口同步 AI Studio 支出，或手动输入金额校准估算。[模型设置与预算](docs/docs.html?lang=zh#model)
+Gemini API Key 渠道支持设置本地月度支出预算，可通过独立账单窗口同步 AI Studio 支出，或手动输入金额校准估算。[模型设置与预算](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#model)
 
 ## 开发与扩展
 
@@ -139,6 +139,6 @@ pnpm dev
 
 在 Linux x64 上，用 `pnpm pack:linux` 构建解包形式的桌面应用，或用 `pnpm dist:linux` 构建 AppImage 和 `.deb`。打包需要 `fakeroot` 和 `dpkg`。
 
-阅读 [MCP](docs/docs.html?lang=zh#mcp)、[Skills](docs/docs.html?lang=zh#skill) 与 [Plugins](docs/docs.html?lang=zh#plugin) 指南。在自定义 Node 宿主中集成可参考 [Runtime SDK](packages/runtime-sdk/README.md)。
+阅读 [MCP](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#mcp)、[Skills](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#skill) 与 [Plugins](https://ly-ccx.github.io/Peer-Agent/docs.html?lang=zh#plugin) 指南。在自定义 Node 宿主中集成可参考 [Runtime SDK](packages/runtime-sdk/README.md)。
 
 贡献前请阅读 [AGENTS.md](AGENTS.md)。架构决策维护于 [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge)。Peer 采用 [MIT 许可证](LICENSE)。
