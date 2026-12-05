@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="Give your Project Bot an outcome. Follow work in Matters, see what the Bot remembers, and keep local execution and decisions under your control.">
+  <meta name="description" content="Start with Peer across projects, bring Bots into group chats, and follow work in Matters with evidence you can inspect.">
   <meta name="theme-color" content="#f4f5f8">
   <link rel="canonical" href="https://ly-ccx.github.io/Peer-Agent/">
   <link rel="icon" href="./favicon.png" type="image/png">
@@ -53,7 +53,7 @@
           <span data-i18n="hero.line1">An AI colleague</span>
           <span class="line-muted" data-i18n="hero.line2">for each project.</span>
         </h1>
-        <p class="intro" data-i18n="hero.body">Connect a model and start chatting with the built-in global Peer Bot. It can summarize activity across projects and, with one-time approval, bind a folder or create a managed Project Bot. Rename Peer, customize its avatar, or choose whether it appears and stays pinned in the Bot list.</p>
+        <p class="intro" data-i18n="hero.body">Start with Peer, the built-in global Bot. Check progress across projects, create a Project Bot with one-time approval, or invite two to six Bots into a group chat. Open a new conversation with Peer whenever you want to change topics.</p>
         <div class="actions">
           <a class="button primary" href="#get">
             <span data-i18n="hero.download">Get the 0.1 preview</span>
@@ -64,7 +64,7 @@
         <ul class="hero-specs">
           <li data-i18n="hero.spec1">MIT Open Source</li>
           <li data-i18n="hero.spec2">Desktop · Native TUI &amp; CLI</li>
-          <li data-i18n="hero.spec3">macOS · Windows · Linux</li>
+          <li data-i18n="hero.spec3">Desktop on macOS, Windows and Linux x64</li>
           <li data-i18n="hero.spec4">0.1 preview · 0.0.18 stable</li>
         </ul>
       </section>
@@ -78,7 +78,7 @@
             </button>
             <button type="button" role="tab" data-stage-tab="cli" aria-selected="false" tabindex="-1" aria-controls="panel-cli" disabled>
               <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#terminal"></use></svg>
-              <span data-i18n="stage.tab.cli">Peer Frost v2 · Terminal</span>
+              <span data-i18n="stage.tab.cli">Native terminal</span>
             </button>
             <button type="button" role="tab" data-stage-tab="capture" aria-selected="false" tabindex="-1" aria-controls="panel-capture" disabled>
               <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg>
@@ -244,7 +244,7 @@
             <div class="cli-sim">
               <div class="cli-chrome">
                 <div class="traffic" aria-hidden="true"><span></span><span></span><span></span></div>
-                <span>peer · Frost v2 Terminal Edition</span>
+                <span>peer · Native terminal</span>
                 <span class="cli-good" data-i18n="sim.cliHost">Desktop holds execution</span>
               </div>
               <div class="cli-grid">
@@ -366,7 +366,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#blocks"></use></svg><span data-i18n="bento.radar.kicker">Work Panel</span></div>
             <h3 data-i18n="bento.radar.title">Start with what needs you.</h3>
-            <p data-i18n="bento.radar.body">The Work Panel on Desktop and in the terminal lists Matters and delegated tasks in compact, single-line rows. Open an item under Needs You, In Progress or Closed to see its details. Approvals for the Bot’s direct tool use appear in the conversation.</p>
+            <p data-i18n="bento.radar.body">Follow delegated work from agreement through verification and delivery in a Matter. Open a Run or an evidence source to see what happened. On Desktop, the Work Panel also opens Pages and scheduled Automations when you need them.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row">
@@ -400,7 +400,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layers"></use></svg><span data-i18n="bento.route.kicker">From the terminal</span></div>
             <h3 data-i18n="bento.route.title">The same work, in a native terminal.</h3>
-            <p data-i18n="bento.route.body">Open Peer Frost v2 Terminal Edition with peer. Read a Matter, open a Run, resolve Needs You or comment in the Matter thread. Use F5 to toggle saved tool steps and Shift+F5 to open earlier ones.</p>
+            <p data-i18n="bento.route.body">Run peer to open the native terminal. Ctrl+B opens Bots, group chats, Pages and Routines. Open a Matter to inspect a Run, answer a decision or message its main Bot. Ctrl+N adds a silent note.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><span data-i18n="bento.route.r1">Open or focus the Work Panel</span><kbd class="mini-tag">F4 / F6</kbd></div>
@@ -412,14 +412,14 @@
 
         <article class="bento-card bento-span-4">
           <div>
-            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg><span data-i18n="bento.pane.kicker">Peer Frost v2 Desktop</span></div>
-            <h3 data-i18n="bento.pane.title">Read the work beside the conversation.</h3>
-            <p data-i18n="bento.pane.body">Open Markdown, source with line numbers and diffs beside the chat. Customize the 19° peek-in cat’s coat, headwear and neckwear for each Bot. The theme color carries through to the avatar backdrop and chat bubbles.</p>
+            <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#layout"></use></svg><span data-i18n="bento.pane.kicker">Desktop work panel</span></div>
+            <h3 data-i18n="bento.pane.title">Watch a browser task or take over.</h3>
+            <p data-i18n="bento.pane.body">Follow a live page beside the conversation and take control when needed. Use a named browser profile, or explicitly approve a connection to a selected tab in your running Chrome 144+.</p>
           </div>
           <div class="bento-artifact">
-            <div class="mini-row"><code>startup.md</code><span class="mini-tag" data-i18n="bento.pane.docs">Markdown preview</span></div>
-            <div class="mini-row"><code>router.rs:42</code><span class="mini-tag" data-i18n="bento.pane.lines">Source lines</span></div>
-            <div class="mini-row"><code>router.diff</code><span class="mini-tag" data-i18n="bento.pane.diff">Review the diff</span></div>
+            <div class="mini-row"><a href="./docs.html#workspace" data-i18n="bento.pane.pages">Markdown and HTML canvases</a></div>
+            <div class="mini-row"><a href="./docs.html#working" data-i18n="bento.pane.matter">Runs and evidence</a></div>
+            <div class="mini-row"><a href="./docs.html#browser-sessions" data-i18n="bento.pane.browser">Browser sessions and profiles</a></div>
           </div>
         </article>
 
@@ -427,7 +427,7 @@
           <div>
             <div class="bento-kicker"><svg aria-hidden="true"><use href="./site/icons.svg#target"></use></svg><span data-i18n="bento.mem.kicker">Project memory</span></div>
             <h3 data-i18n="bento.mem.title">See what the Bot remembers.</h3>
-            <p data-i18n="bento.mem.body">Set memory policy in the Bot profile. The Bot recalls relevant details as needed. The preview keeps the existing store on normal startup. A Markdown-first format provides readable project files after offline migration.</p>
+            <p data-i18n="bento.mem.body">Choose what Peer can remember and review pending suggestions. With Markdown-migrated data, open the project memory guide and topic notes in any text editor.</p>
           </div>
           <div class="bento-artifact">
             <div class="mini-row"><code>MEMORY.md</code><span class="mini-tag" data-i18n="bento.mem.guide">Memory guide</span></div>
@@ -549,7 +549,7 @@
             <span class="badge" data-i18n="release.preview">Project Bot preview</span>
           </div>
           <p class="version" data-i18n="release.preview.ver">0.1 preview</p>
-          <p data-i18n="release.preview.body">Use the Project Bot interface with Matters, memory controls and the native terminal. The release notes identify the features in each build.</p>
+          <p data-i18n="release.preview.body">Use global Peer, Project Bots, group chats, Matters and memory controls on Desktop or in the native terminal. See the release notes for what each build includes.</p>
           <div class="platform-tags">
             <span>macOS (.dmg)</span>
             <span>Windows (.exe)</span>
@@ -559,7 +559,7 @@
             <span data-i18n="release.preview.action">Open preview downloads</span>
             <svg class="icon" aria-hidden="true"><use href="./site/icons.svg#arrow"></use></svg>
           </a>
-          <p class="fine" data-i18n="release.preview.note">Back up ~/.peer-agent before upgrading. Read the release notes for format compatibility.</p>
+          <p class="fine" data-i18n="release.preview.note">Back up ~/.peer-agent before upgrading. Use the same version for Desktop and the native terminal.</p>
         </article>
 
         <article class="release-card">
