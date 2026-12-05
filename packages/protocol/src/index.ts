@@ -94,6 +94,12 @@ export type {
   UnifiedUsageSnapshot,
   UsageObservationPage,
   UsageDailyBucket,
+  UsageCostBasis,
+  UsagePricingSource,
+  CanonicalModelKey,
+  UsageObservationRow,
+  UsageCostTotals,
+  UsageCurrencyTotals,
   UsageDailySourceBucket,
   UsageAmounts,
   UsageScope,
@@ -647,6 +653,7 @@ export interface LlmSubscriptionQuotaWindow {
  * success=false 时用 status/error 表达未登录、过期或拉取失败，UI 应降级展示。
  */
 export * from "./spend-budget.js";
+export { bundledModelPricingCatalog } from "./model-pricing-catalog.js";
 export { default as geminiStandardPricing } from "./gemini-standard-pricing.json" with { type: "json" };
 
 export interface LlmSubscriptionQuota {
@@ -695,6 +702,7 @@ export interface LlmProviderConfig {
   readonly metadataSource?: 'remote' | 'models.dev' | 'builtin' | 'local' | 'manual';
   // models.dev-reference 表示参考模型价格，不代表代理渠道的实际结算价格。
   readonly pricingSource?: 'manual' | 'provider' | 'models.dev-reference' | 'gemini-official-reference';
+  readonly currency?: 'USD' | 'CNY';
   readonly metadataSyncedAt?: string;
   readonly enabled: boolean;
   readonly isDefault: boolean;
@@ -761,6 +769,7 @@ export interface LlmProviderConfigView extends LlmProviderConfig {
 
 // 模型子项：仅承载模型级参数，不含任何鉴权字段。
 export interface LlmModelConfig {
+  readonly currency?: 'USD' | 'CNY';
   // 模型子项在其 provider 组内的唯一标识（组内稳定，不含 provider 前缀）。
   readonly id: string;
   readonly model: string;
@@ -879,6 +888,7 @@ export interface LlmModelInfo {
   readonly metadataSource?: 'provider' | 'models.dev';
   // models.dev 价格是模型参考价，不代表当前代理渠道的实际结算价格。
   readonly pricingSource?: 'manual' | 'provider' | 'models.dev-reference' | 'gemini-official-reference';
+  readonly currency?: 'USD' | 'CNY';
   // USD per 1M tokens unless otherwise noted by the provider.
   readonly inputPrice?: number;
   readonly outputPrice?: number;

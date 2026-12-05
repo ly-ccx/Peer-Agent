@@ -64,7 +64,7 @@ export function ConfiguredModelRow({
   const summary = [
     context ? `${context} ctx` : null,
     output ? `${output} out` : null,
-    model.inputPrice != null && model.outputPrice != null ? `$${model.inputPrice}/${model.outputPrice}` : null,
+    model.inputPrice != null && model.outputPrice != null ? `${model.currency === 'CNY' ? '¥' : '$'}${model.inputPrice}/${model.outputPrice}` : null,
   ].filter(Boolean).join(' · ');
   const oauthNotConnected = model.authMethod.startsWith('oauth_') && model.oauthStatus?.status !== 'connected';
 

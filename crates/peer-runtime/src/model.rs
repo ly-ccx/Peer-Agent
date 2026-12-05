@@ -565,7 +565,7 @@ impl PreparedRequest<'_> {
         let model = self.owner;
         let mut stream = Some(stream::Stream::new(model.wire));
         let mut final_observation = None;
-        let mut spend_facts = pricing::GeminiSpendFacts::default();
+        let mut spend_facts = pricing::SpendFacts::default();
         let mut request_identity = None;
         let mut phase = Connect;
         let mut response_metadata = None;
@@ -665,7 +665,7 @@ impl PreparedRequest<'_> {
                 }
             }
             final_observation = decoder.observed_usage();
-            spend_facts = decoder.gemini_spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(&self.body);
             let mut turn = stream
                 .take()
                 .expect("one request decoder")
@@ -699,15 +699,29 @@ impl PreparedRequest<'_> {
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
         if let Some(decoder) = &stream {
-            spend_facts = decoder.gemini_spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(&self.body);
         }
         let request_spend =
             request_identity
                 .zip(model.pricing.group_id.as_ref())
                 .map(|((id, at), group_id)| {
-                    let price = observation
+                    use peer_protocol::model_pricing::CostBasis;
+                    let price = model
+                        .pricing
+                        .quote(model, observation.as_ref(), &spend_facts, &at);
+                    let cost_basis = if price
                         .as_ref()
-                        .and_then(|u| model.pricing.quote(model, u, &spend_facts, &at));
+                        .is_some_and(|p| p.source == "provider_actual")
+                        || model
+                            .generation
+                            .auth_method
+                            .as_deref()
+                            .is_none_or(|method| method == "api_key")
+                    {
+                        CostBasis::ApiActual
+                    } else {
+                        CostBasis::SubscriptionEquivalent
+                    };
                     Arc::new(peer_protocol::RequestSpend {
                         id,
                         at,
@@ -716,8 +730,18 @@ impl PreparedRequest<'_> {
                         model_version: spend_facts.model_version,
                         raw_prompt_tokens: spend_facts.raw_prompt_tokens,
                         usage: observation.clone(),
-                        estimated_cost_usd: price.map(|(cost, _)| cost),
-                        pricing_source: price.map(|(_, source)| source.to_owned()),
+                        estimated_cost_usd: price
+                            .as_ref()
+                            .filter(|p| p.currency == "USD")
+                            .map(|p| p.amount),
+                        estimated_cost: price.as_ref().map(|p| p.amount),
+                        pricing_source: price.as_ref().map(|p| p.source.to_owned()),
+                        catalog_version: price
+                            .as_ref()
+                            .and_then(|p| p.catalog_version)
+                            .map(str::to_owned),
+                        currency: price.map(|p| p.currency),
+                        cost_basis: Some(cost_basis),
                     })
                 });
         result

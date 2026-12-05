@@ -418,6 +418,7 @@ function normalizeApiModelList(data, wire) {
         outputPrice,
         cacheReadPrice,
         cacheWritePrice,
+        currency: ['USD', 'CNY'].includes(pricing.currency ?? m?.currency) ? (pricing.currency ?? m?.currency) : undefined,
         metadataSource: providerMetadataPresent ? 'provider' : undefined,
         pricingSource: [inputPrice, outputPrice, cacheReadPrice, cacheWritePrice].some((value) => value !== undefined)
           ? 'provider'
@@ -504,14 +505,14 @@ export async function listOpenAICompatibleModels({
     normalizeApiModelList(data, catalogWire).filter((m) => isLikelyChatModel(m.id)),
   );
   // A provider fetch mock should not accidentally become the registry transport too.
-  // Production calls use global fetch; tests can opt in with registryFetchImpl.
+  // Production enrichment uses the bundled pricing catalog.
   const registry = fetchImpl && !registryFetchImpl
     ? new Map()
     : await fetchModelsDevRegistry({ fetchImpl: registryFetchImpl });
   const referenceModels = catalogWire === 'gemini' && new URL(root).origin === 'https://generativelanguage.googleapis.com'
     ? providerModels.map(model => ({ ...model, ...geminiReferencePrice(model.id) }))
     : providerModels;
-  const models = enrichModelsWithRegistry(referenceModels, registry);
+  const models = enrichModelsWithRegistry(referenceModels, registry, root);
   return { models, source: 'remote' };
 }
 

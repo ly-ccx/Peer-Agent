@@ -157,6 +157,13 @@
   line-height: 1.25;
 }
 
+.usage-quota-nav-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px;
+}
+
 .usage-quota-nav-meta strong {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -175,6 +182,7 @@
   color: var(--usage-tone, var(--graphite-fade));
   font-size: 11.5px;
   font-weight: 600;
+  flex: none;
   max-width: 45%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -469,6 +477,7 @@
   background: var(--chrome-glass-input);
 }
 
+.usage-quota-metric select,
 .usage-quota-metric button {
   padding: 3px 10px;
   border: 0;
@@ -593,6 +602,18 @@
   background: transparent;
 }
 
+.usage-quota-day[data-cost="true"] { flex-direction: row; }
+
+.usage-quota-cost-stack {
+  display: flex;
+  flex: 1;
+  flex-direction: column-reverse;
+  gap: 1px;
+  min-width: 0;
+}
+
+.usage-quota-cost-stack[data-cost-basis="subscriptionEquivalentByCurrency"] { opacity: 0.68; }
+
 .usage-quota-day[data-focus="true"] { background: var(--chrome-hover); }
 
 .usage-quota-day span {
@@ -620,7 +641,7 @@
   position: absolute;
   inset-block-start: 2px;
   z-index: 2;
-  width: min(186px, 100%);
+  width: min(226px, 100%);
   padding: 8px 10px;
   border-radius: var(--ui-radius-control-compact);
   background: var(--chrome-keycap-bg);

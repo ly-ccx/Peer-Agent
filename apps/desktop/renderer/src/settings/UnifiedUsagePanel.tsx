@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { RuntimeKind, UnifiedUsageQuery, UnifiedUsageSnapshot, UsageObservationPage } from '@peer-agent/protocol';
+import { formatCurrencyTotals } from '../project-agent/usage/usageQuotaModel';
 import { accountUsageViewIdentity } from '../app/components/accountUsageIdentity';
 import { clientApi } from '../clientApi';
 import { Dropdown } from '../app/components/Dropdown';
@@ -13,14 +14,24 @@ const engines = ['peer', 'codex', 'claude_code'] as const;
 function Layer({ title, children }: { title: string; children: ReactNode }) {
   return <section className="usage-layer settings-card"><h3>{title}</h3>{children}</section>;
 }
+function LedgerCost({ totals, zh }: { totals: NonNullable<UsageObservationPage['page']>['totals']; zh: boolean }) {
+  const locale = zh ? 'zh-CN' : 'en-US';
+  const api = formatCurrencyTotals(totals.apiActualByCurrency, locale);
+  const equivalent = formatCurrencyTotals(totals.subscriptionEquivalentByCurrency, locale);
+  return <>{api && <p>{zh ? 'API 实耗' : 'API spend'} · {api}</p>}
+    {equivalent && <p title={zh ? '按统一模型目录 API 标价折算（订阅制参考）' : 'Estimated at catalog API rates for subscription reference'}>
+      {zh ? '订阅折算' : 'Subscription equivalent'} ≈ {equivalent}
+    </p>}</>;
+}
 function Ledger({ layer, zh }: { layer: UsageObservationPage; zh: boolean }) {
   const totals = layer.page?.totals;
   const metrics = [
     ['inputTokens', '输入', 'Input'], ['outputTokens', '输出', 'Output'], ['cacheReadTokens', '缓存读取', 'Cache read'],
     ['cacheWriteTokens', '缓存写入', 'Cache write'], ['turns', '回合', 'Turns'], ['providerRequestCount', '服务商请求', 'Provider requests'],
-  ];
+  ] as const;
   return <><small>Peer Ledger · tokens · {({ observed: zh ? '已观测' : 'Observed', partial: zh ? '部分覆盖' : 'Partial', unavailable: zh ? '不可用' : 'Unavailable' })[layer.status]}</small>
     {totals ? <dl>{metrics.map(([key, cn, en]) => <div key={key}><dt>{zh ? cn : en}</dt><dd>{totals[key]?.toLocaleString() ?? '—'}</dd></div>)}</dl> : <p>{usageReason(layer.missingReason, zh)}</p>}
+    {totals && <LedgerCost totals={totals} zh={zh} />}
     {Number(totals?.unknownRequestCounts) > 0 && <small>{zh ? '请求数未知' : 'Unknown request counts'} · {totals?.unknownRequestCounts}</small>}
     {Number(totals?.missingPrices) > 0 && <small>{zh ? '缺少价格' : 'Missing prices'} · {totals?.missingPrices}</small>}
   </>;
@@ -31,6 +42,8 @@ function LocalLogs({ items, zh }: { items: UnifiedUsageSnapshot['l2']; zh: boole
     const coverage = observation.coverage, totals = observation.page?.totals;
     return <div key={source}><strong>{engineLabel(source, zh)}</strong>
       {totals && <p>{zh ? '输入 / 输出 tokens' : 'Input / output tokens'} · {totals.inputTokens ?? '—'} / {totals.outputTokens ?? '—'} · {zh ? '去重后记录' : 'Deduplicated observations'} {totals.observations ?? '—'}</p>}
+      {totals && <LedgerCost totals={totals} zh={zh} />}
+      {Number(totals?.missingPrices) > 0 && <small>{zh ? '未定价记录' : 'Unpriced observations'} · {totals?.missingPrices}</small>}
       {coverage && <small>{coverage.files} {zh ? '个文件' : 'files'} · {coverage.scannedBytes} B · {coverage.partial ? (zh ? '部分覆盖' : 'Partial coverage') : (zh ? '已覆盖' : 'Covered')} · {zh ? '损坏行' : 'Damaged lines'} {coverage.damagedLines} · {zh ? '缺口' : 'Gaps'} {coverage.gaps}</small>}
       {observation.missingReason && <small>{usageReason(observation.missingReason, zh)}</small>}</div>;
   })}</>;
@@ -88,7 +101,8 @@ export function UnifiedUsagePanel({ zh, refreshSequence }: { zh: boolean; refres
       <Layer title={zh ? 'L2 · 本机外部 CLI 日志' : 'L2 · Local CLI logs'}><LocalLogs items={snapshot.l2} zh={zh} /></Layer>
       <Layer title={zh ? 'L3 · 官方订阅窗口' : 'L3 · Official subscription windows'}><OfficialWindows layer={snapshot.l3} zh={zh} /></Layer>
       <Layer title={zh ? 'L4 · 渠道余额与月度预算' : 'L4 · Channel balances and monthly budget'}><BudgetAndBalances layer={snapshot.l4} zh={zh} /></Layer>
-    </div>{snapshot.interruptions.length > 0 && <section className="usage-interruptions settings-card"><h3>{zh ? '限流中断' : 'Quota interruptions'}</h3>
+    </div>{snapshot.catalogVersion && <small>{zh ? '定价目录' : 'Pricing catalog'} {snapshot.catalogVersion} · models.dev + genai-prices</small>}
+    {snapshot.interruptions.length > 0 && <section className="usage-interruptions settings-card"><h3>{zh ? '限流中断' : 'Quota interruptions'}</h3>
       {snapshot.interruptions.map(row => {
         const retryAt = row.retryAfterMs == null ? undefined : (Date.parse(row.observedAt) + row.retryAfterMs) / 1000;
         const label = { rate_limited: zh ? '请求限流' : 'Rate limited', quota_exhausted: zh ? '额度用尽' : 'Quota exhausted',

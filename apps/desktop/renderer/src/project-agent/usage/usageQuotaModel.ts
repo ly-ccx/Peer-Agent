@@ -1,4 +1,4 @@
-import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageDailyBucket, UsageDailySourceBucket } from '@peer-agent/protocol';
+import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageDailyBucket, UsageDailySourceBucket, UsageCurrencyTotals } from '@peer-agent/protocol';
 
 export const activitySources = ['peer', 'codex', 'claude_code'] as const;
 export type ActivitySource = typeof activitySources[number];
@@ -138,14 +138,22 @@ export function activeDays(daily: readonly UsageDailyBucket[] | undefined, perio
 
 export type ActivityTotals = {
   readonly tokens: number;
-  readonly costUsd: number | null;
+  readonly apiActual: UsageCurrencyTotals;
+  readonly subscriptionEquivalent: UsageCurrencyTotals;
   readonly sessions: number;
   readonly missingPrices: number;
   readonly observations: number;
 };
 
 export function activityTotals(days: readonly UsageDailyBucket[], source?: ActivitySource): ActivityTotals {
-  let tokens = 0, costUsd: number | null = null, sessions = 0, missingPrices = 0, observations = 0;
+  let tokens = 0, sessions = 0, missingPrices = 0, observations = 0;
+  const apiActual: Record<string, number> = {};
+  const subscriptionEquivalent: Record<string, number> = {};
+  const add = (target: Record<string, number>, costs: UsageCurrencyTotals) => {
+    for (const [currency, amount] of Object.entries(costs)) {
+      if (typeof amount === 'number') target[currency] = (target[currency] ?? 0) + amount;
+    }
+  };
   for (const day of days) {
     const entry: UsageDailyBucket | UsageDailySourceBucket | undefined = source ? day.bySource[source] : day;
     if (!entry) continue;
@@ -153,13 +161,23 @@ export function activityTotals(days: readonly UsageDailyBucket[], source?: Activ
     sessions += entry.sessions;
     observations += entry.observations;
     missingPrices += entry.missingPrices;
-    if (entry.estimatedCostUsd != null) costUsd = (costUsd ?? 0) + entry.estimatedCostUsd;
+    const legacy = entry.estimatedCostUsd == null ? {} : { USD: entry.estimatedCostUsd };
+    const cli = source === 'codex' || source === 'claude_code';
+    add(apiActual, entry.apiActualByCurrency ?? (cli ? {} : legacy));
+    add(subscriptionEquivalent, entry.subscriptionEquivalentByCurrency ?? (cli ? legacy : {}));
   }
-  return { tokens, costUsd, sessions, missingPrices, observations };
+  return { tokens, apiActual, subscriptionEquivalent, sessions, missingPrices, observations };
 }
 
 export function formatTokens(amount: number, locale: string): string {
   return new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(amount);
+}
+
+export function formatCurrencyTotals(totals: UsageCurrencyTotals | undefined, locale: string): string {
+  const rank = (currency: string) => currency === 'USD' ? 0 : currency === 'CNY' ? 1 : 2;
+  return Object.entries(totals ?? {}).sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .flatMap(([currency, amount]) => typeof amount === 'number' ? [formatMoney(amount, currency, locale)] : [])
+    .join(' · ');
 }
 
 export function formatMoney(amount: number, currency: string | undefined, locale: string): string {

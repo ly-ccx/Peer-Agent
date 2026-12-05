@@ -1,4 +1,8 @@
 use super::Source;
+use peer_protocol::{
+    DecimalAmount, UsageAmounts,
+    model_pricing::{CostBasis, PricingContext, PricingDimensions, catalog_quote, valid_currency},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -26,7 +30,124 @@ pub(super) struct Fact {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub estimated_cost_usd: Option<f64>,
+    pub estimated_cost: Option<DecimalAmount>,
+    pub currency: Option<String>,
+    pub model: Option<String>,
+    pub cost_basis: Option<CostBasis>,
+    pub pricing_source: Option<String>,
+    pub catalog_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub costs: Vec<Cost>,
     pub missing_prices: Option<u64>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Cost {
+    pub currency: String,
+    pub amount: DecimalAmount,
+    pub basis: CostBasis,
+}
+
+fn money(v: &Value, default: CostBasis) -> Option<Cost> {
+    let basis = basis(v).unwrap_or(default);
+    if v["currency"].is_null() && v["estimatedCost"].is_null() {
+        return Some(Cost {
+            currency: "USD".into(),
+            amount: price(&v["estimatedCostUsd"])?,
+            basis,
+        });
+    }
+    let currency = v["currency"]
+        .as_str()
+        .filter(|c| valid_currency(c))?
+        .to_owned();
+    let amount = price(&v["estimatedCost"])?;
+    Some(Cost {
+        currency,
+        amount,
+        basis,
+    })
+}
+
+fn basis(v: &Value) -> Option<CostBasis> {
+    match v["costBasis"].as_str()? {
+        "api_actual" => Some(CostBasis::ApiActual),
+        "subscription_equivalent" => Some(CostBasis::SubscriptionEquivalent),
+        _ => None,
+    }
+}
+
+pub(super) fn codex_context(v: &Value, model: &mut Option<String>, session: &mut Option<String>) {
+    let payload = &v["payload"];
+    match v["type"].as_str() {
+        Some("session_meta") => {
+            if let Some(value) = id(&payload["id"]) {
+                if session.as_ref().is_some_and(|previous| *previous != value) {
+                    *model = None;
+                }
+                *session = Some(value);
+            }
+            if let Some(value) = id(&payload["model"]).or_else(|| id(&payload["info"]["model"])) {
+                *model = Some(value);
+            }
+        }
+        Some("turn_context") => {
+            if let Some(value) = id(&payload["model"]).or_else(|| id(&payload["info"]["model"])) {
+                *model = Some(value);
+            }
+        }
+        Some("event_msg") if payload["type"] == "token_count" => {
+            if let Some(value) = id(&payload["info"]["model"]) {
+                *model = Some(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Fact {
+    pub fn price_subscription(&mut self, source: Source, dimensions: PricingDimensions) {
+        self.cost_basis = Some(CostBasis::SubscriptionEquivalent);
+        let provider = match source {
+            Source::Codex => "openai",
+            Source::Claude => "anthropic",
+            Source::Peer => return,
+        };
+        let quote = self.model.as_deref().and_then(|model| {
+            catalog_quote(
+                Some(provider),
+                model,
+                &self.at,
+                &UsageAmounts {
+                    input_tokens: self.input_tokens,
+                    output_tokens: self.output_tokens,
+                    cache_read_tokens: self.cache_read_tokens,
+                    cache_write_tokens: self.cache_write_tokens,
+                    total_tokens: self.input_tokens
+                        + self.output_tokens
+                        + self.cache_read_tokens
+                        + self.cache_write_tokens,
+                },
+                &PricingContext {
+                    dimensions,
+                    ..PricingContext::default()
+                },
+            )
+        });
+        self.missing_prices = Some(u64::from(quote.is_none()));
+        if let Some(quote) = quote.filter(|quote| quote.currency == "USD") {
+            self.estimated_cost_usd = Some(quote.amount.as_f64());
+            self.estimated_cost = Some(quote.amount);
+            self.catalog_version = quote.catalog_version.map(str::to_owned);
+            self.pricing_source = Some(quote.source.to_owned());
+            self.currency = Some(quote.currency.clone());
+            self.costs.push(Cost {
+                currency: quote.currency,
+                amount: quote.amount,
+                basis: CostBasis::SubscriptionEquivalent,
+            });
+        }
+    }
 }
 fn id(v: &Value) -> Option<String> {
     v.as_str()
@@ -40,10 +161,10 @@ fn id(v: &Value) -> Option<String> {
 fn n(v: &Value) -> Result<u64, ()> {
     v.as_u64().filter(|&n| n <= 9_007_199_254_740_991).ok_or(())
 }
-fn price(v: &Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_str()?.parse().ok())
-        .filter(|n| n.is_finite() && *n >= 0.)
+fn price(v: &Value) -> Option<DecimalAmount> {
+    v.as_number()
+        .and_then(DecimalAmount::from_number)
+        .or_else(|| v.as_str().and_then(DecimalAmount::parse))
 }
 fn optional(v: &Value) -> Result<u64, ()> {
     if v.is_null() { Ok(0) } else { n(v) }
@@ -116,25 +237,35 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.output_tokens = n(&v["outputTokens"])?;
             f.cache_read_tokens = optional(&v["cacheReadTokens"])?;
             f.cache_write_tokens = optional(&v["cacheWriteTokens"])?;
-            f.estimated_cost_usd = price(&v["estimatedCostUsd"]);
+            f.model = id(&v["model"]);
+            f.pricing_source = id(&v["pricingSource"]);
+            f.catalog_version = id(&v["catalogVersion"]);
+            let fallback_basis = CostBasis::ApiActual;
+            let default_basis = basis(v).unwrap_or(fallback_basis);
+            f.cost_basis = Some(default_basis);
+            let amount = money(v, default_basis);
+            f.estimated_cost_usd = price(&v["estimatedCostUsd"]).map(DecimalAmount::as_f64);
+            f.estimated_cost = amount.as_ref().map(|m| m.amount);
+            f.currency = amount.as_ref().map(|m| m.currency.clone());
             let details = v["requestBreakdown"].as_array();
             f.detail_count = details.map_or(0, Vec::len);
             if f.detail_count as u64 > count {
                 return Err(());
             }
-            f.missing_prices = if let Some(details) = details {
-                Some(
-                    count
-                        - details
-                            .iter()
-                            .filter(|detail| price(&detail["estimatedCostUsd"]).is_some())
-                            .count() as u64,
-                )
-            } else if f.estimated_cost_usd.is_none() {
-                Some(count)
+            if let Some(details) = details.filter(|details| !details.is_empty()) {
+                f.costs = details
+                    .iter()
+                    .filter_map(|detail| money(detail, default_basis))
+                    .collect();
+                f.missing_prices = Some(count - f.costs.len() as u64);
+                if basis(v).is_none() && f.costs.iter().any(|cost| cost.basis != fallback_basis) {
+                    f.cost_basis = None;
+                }
+            } else if let Some(amount) = amount {
+                f.costs.push(amount);
             } else {
-                None
-            };
+                f.missing_prices = Some(count);
+            }
         }
         Source::Claude => {
             if v["type"] != "assistant" || v["message"]["usage"].is_null() {
@@ -148,13 +279,25 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
                     Some(serde_json::json!(["local:claude", session, f.event_id]).to_string());
             }
             f.runtime_kind = Some("claude_code".into());
+            f.model = id(&v["message"]["model"]);
             let u = &v["message"]["usage"];
             f.input_tokens = n(&u["input_tokens"])?;
             f.output_tokens = n(&u["output_tokens"])?;
             f.cache_read_tokens = optional(&u["cache_read_input_tokens"])?;
             f.cache_write_tokens = optional(&u["cache_creation_input_tokens"])?;
             f.provider_request_count = Some(1);
-            f.missing_prices = Some(1);
+            let cache_write_one_hour = if u["cache_creation"].is_null() {
+                Some(0) // Claude's default cache TTL is five minutes.
+            } else {
+                Some(optional(&u["cache_creation"]["ephemeral_1h_input_tokens"])?)
+            };
+            f.price_subscription(
+                source,
+                PricingDimensions {
+                    cache_write_one_hour,
+                    ..PricingDimensions::default()
+                },
+            );
         }
         Source::Codex => {
             if v["type"] != "event_msg" || v["payload"]["type"] != "token_count" {
@@ -166,6 +309,8 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             }
             f.at = at(&v["timestamp"])?;
             f.runtime_kind = Some("codex".into());
+            f.event_id =
+                id(&v["payload"]["info"]["event_id"]).or_else(|| id(&v["payload"]["event_id"]));
             f.cache_read_tokens = optional(&u["cached_input_tokens"])?;
             f.input_tokens = n(&u["input_tokens"])?
                 .checked_sub(f.cache_read_tokens)

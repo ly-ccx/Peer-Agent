@@ -5,7 +5,7 @@ import { PeerIcon, type PeerIconName } from '../../ui/icons/PeerIcon';
 import { readLocalUsageLogsOptIn, useLocalUsageLogsOptIn, writeLocalUsageLogsOptIn } from '../../settings/unifiedUsage';
 import { UsageActivityChart, type UsageMetric } from './UsageActivityChart';
 import {
-  activeDays, activitySources, activityTotals, balanceTotals, formatMoney, formatTokens,
+  activeDays, activitySources, activityTotals, balanceTotals, formatCurrencyTotals, formatMoney, formatTokens,
   hasQuotaAlert, localLogOff, quotaItems, quotaTone, timestamp,
   type QuotaItem, type UsagePeriod, type UsageScope,
 } from './usageQuotaModel';
@@ -142,22 +142,33 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
     const matching = items.filter(item => item.scope === key);
     const minima = matching.flatMap(item => item.remaining == null ? [] : [item.remaining]);
     const remaining = minima.length === 0 ? undefined : Math.min(...minima);
+    const cli = key === 'codex' || key === 'claude_code';
+    const api = formatCurrencyTotals(rowTotals.apiActual, locale);
+    const equivalent = formatCurrencyTotals(rowTotals.subscriptionEquivalent, locale);
     const detail = noLog ? t('projectAgent.usageQuota.logsOff')
       : key === 'vendor' ? t('projectAgent.usageQuota.balance')
-        : rowTotals.costUsd != null ? money(rowTotals.costUsd)
-          : rowTotals.observations ? `${tokens(rowTotals.tokens)} Tokens` : '—';
+        : cli && equivalent ? `≈ ${equivalent} · ${t('projectAgent.usageQuota.subscriptionEquivalent')}`
+          : api || (rowTotals.observations ? `${tokens(rowTotals.tokens)} Tokens` : '—');
     const summary = remaining !== undefined ? `${Math.round(remaining)}%`
       : key === 'vendor' ? balanceLabel
-        : noLog ? t('projectAgent.usageQuota.disabled') : rowTotals.costUsd != null ? tokens(rowTotals.tokens) : '';
+        : noLog ? t('projectAgent.usageQuota.disabled') : '';
+    const detailTitle = cli && equivalent ? `${detail} · ${t('projectAgent.usageQuota.subscriptionNote')}` : detail;
     return <button key={key} className="usage-quota-nav-row" type="button" aria-pressed={scope === key}
-      onClick={() => setScope(key)} title={key === 'overview' ? names[key] : `${names[key]} · ${detail}${summary ? ` · ${summary}` : ''}`}>
+      onClick={() => setScope(key)} title={key === 'overview' ? names[key] : `${names[key]} · ${detailTitle}${summary ? ` · ${summary}` : ''}`}>
       <PeerIcon name={sourceIcons[key]} size={14} data-series={key} />
-      <span className="usage-quota-nav-meta"><strong>{names[key]}</strong>{key !== 'overview' && <small>{detail}</small>}</span>
-      {key !== 'overview' && summary && <span className="usage-quota-nav-value" data-tone={quotaTone(remaining)}>{summary}</span>}
+      <span className="usage-quota-nav-meta">
+        <span className="usage-quota-nav-title">
+          <strong>{names[key]}</strong>
+          {key !== 'overview' && summary && <span className="usage-quota-nav-value" data-tone={quotaTone(remaining)}>{summary}</span>}
+        </span>
+        {key !== 'overview' && <small>{detail}</small>}
+      </span>
     </button>;
   };
 
   const snapshot = read.snapshot;
+  const apiTotal = formatCurrencyTotals(all.apiActual, locale);
+  const subscriptionTotal = formatCurrencyTotals(all.subscriptionEquivalent, locale);
   const observations = (snapshot ? [snapshot.l1, ...snapshot.l2.map(item => item.observation)] : []);
   const damaged = observations.reduce((sum, item) => sum + (item.coverage?.damagedLines ?? 0), 0);
   const partial = observations.some(item => item.status === 'partial' || item.status === 'unavailable');
@@ -201,9 +212,11 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
         </nav>
         <div className="usage-quota-total">
           <span>{t('projectAgent.usageQuota.total', { period: rangeLabel })}</span>
-          <strong>{all.costUsd != null ? money(all.costUsd) : all.observations ? `${tokens(all.tokens)} Tokens` : '—'}</strong>
+          {apiTotal && <span>{t('projectAgent.usageQuota.apiActual')}</span>}
+          <strong>{apiTotal || (all.observations ? `${tokens(all.tokens)} Tokens` : '—')}</strong>
+          {subscriptionTotal && <span>{t('projectAgent.usageQuota.subscriptionTotal', { amount: subscriptionTotal })}</span>}
           {daily.length > 0 && <span>{t('projectAgent.usageQuota.totalsNote', { tokens: tokens(all.tokens), sessions: all.sessions.toLocaleString(locale) })}</span>}
-          {all.missingPrices > 0 && <span>{t('projectAgent.usageQuota.unpriced')}</span>}
+          {all.missingPrices > 0 && <span>{t('projectAgent.usageQuota.unpriced', { count: all.missingPrices })}</span>}
           {balanceLabel && <span className="usage-quota-balance-total">{t('projectAgent.usageQuota.balance')} · {balanceLabel}</span>}
           <button className="usage-quota-settings" type="button" onClick={() => {
             goToSettings.current = true;
@@ -238,6 +251,7 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
           </div>}
           {!loading && !visibleItems.length && !logDisabled && <p>{t('projectAgent.usageQuota.quotaEmpty')}</p>}
           {read.error && !snapshot && <p role="status">{t('projectAgent.usageQuota.unavailable')}</p>}
+          {logs.some(log => log === scope) && <p>{t('projectAgent.usageQuota.subscriptionNote')}</p>}
           {interruptions.size > 0 && <p className="usage-quota-interruptions" role="status">
             <i aria-hidden="true" />{t('projectAgent.usageQuota.interruptions', { count: interruptions.size })}
           </p>}
@@ -252,8 +266,9 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
             partial ? t('projectAgent.usageQuota.partial') : '',
             stale ? t('projectAgent.usageQuota.stale') : '',
             accounts.partial ? t('projectAgent.usageQuota.accountsPartial') : '',
+            t(balances.size ? 'projectAgent.usageQuota.currencySeparate' : 'projectAgent.usageQuota.localOnly'),
           ].filter(Boolean).join(' · ')}</span>
-          <span>{t(balances.size ? 'projectAgent.usageQuota.currencySeparate' : 'projectAgent.usageQuota.localOnly')}</span>
+          {snapshot?.catalogVersion && <span>{t('projectAgent.usageQuota.catalog', { version: snapshot.catalogVersion })}</span>}
         </footer>
       </main>
     </>}

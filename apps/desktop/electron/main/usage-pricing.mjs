@@ -12,10 +12,13 @@ function optionalPrice(value) {
 
 /**
  * @param {object} usage token bucket
- * @param {{ inputPrice?: number|null, outputPrice?: number|null, cacheReadPrice?: number|null, cacheWritePrice?: number|null }} pricing
+ * @param {{ currency?: string, inputPrice?: number|null, outputPrice?: number|null, cacheReadPrice?: number|null, cacheWritePrice?: number|null }} pricing
  * @returns {{ estimatedCostUsd: number|null, hasPricing: boolean }}
  */
 export function estimateUsageCostUsd(usage, pricing = {}) {
+  if (pricing.currency && pricing.currency !== 'USD') {
+    return { estimatedCostUsd: null, hasPricing: false };
+  }
   const inputPrice = optionalPrice(pricing.inputPrice);
   const outputPrice = optionalPrice(pricing.outputPrice);
   const cacheReadPrice = optionalPrice(pricing.cacheReadPrice);

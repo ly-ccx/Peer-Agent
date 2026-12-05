@@ -4,8 +4,9 @@ use crate::{
     durable_jsonl as log, files, valid_id,
 };
 use peer_protocol::{
-    JsonDecodeError, JsonLimits, RuntimeTurnUsage, approval_args_digest as stable_json_digest,
-    decode_json_bounded, javascript_json_string, javascript_trim,
+    DecimalAmount, JsonDecodeError, JsonLimits, RuntimeTurnUsage,
+    approval_args_digest as stable_json_digest, decode_json_bounded, javascript_json_string,
+    javascript_trim, model_pricing::CostBasis,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -123,28 +124,52 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
     if !usage.valid_breakdown() {
         return Err(invalid());
     }
+    if attribution["source"] == "runtime_protocol"
+        && matches!(
+            attribution["runtimeKind"].as_str(),
+            Some("codex" | "claude_code")
+        )
+    {
+        row["costBasis"] = json!(CostBasis::SubscriptionEquivalent);
+    }
     if !usage.request_breakdown.is_empty() {
-        let mut total: Option<peer_protocol::Usd> = None;
-        let mut source = None;
+        use std::collections::BTreeMap;
+        let mut totals = BTreeMap::<_, DecimalAmount>::new();
+        let mut sources = std::collections::BTreeSet::new();
+        let mut versions = std::collections::BTreeSet::new();
+        let mut bases = std::collections::HashSet::new();
         for request in &usage.request_breakdown {
-            if let Some(cost) = request.estimated_cost_usd {
-                total = Some(
-                    total
-                        .unwrap_or_default()
-                        .checked_add(cost)
-                        .ok_or_else(invalid)?,
-                );
-                let new = request.pricing_source.as_deref();
-                source = if source.is_none() || source == new {
-                    new
-                } else {
-                    Some("mixed")
-                };
+            bases.insert(request.cost_basis.unwrap_or(CostBasis::ApiActual));
+            if let Some((currency, cost)) = request.money() {
+                let total = totals.entry(currency).or_default();
+                *total = total.checked_add(cost).ok_or_else(invalid)?;
+                sources.insert(request.pricing_source.as_deref());
+                versions.insert(request.catalog_version.as_deref());
             }
         }
         row["requestBreakdown"] = json!(usage.request_breakdown);
-        row["estimatedCostUsd"] = json!(total.map(peer_protocol::Usd::as_f64));
-        row["pricingSource"] = json!(source);
+        row["estimatedCostUsd"] = json!(totals.get("USD").copied().map(DecimalAmount::as_f64));
+        if totals.len() == 1
+            && let Some((currency, amount)) = totals.first_key_value()
+        {
+            row["currency"] = json!(currency);
+            row["estimatedCost"] = json!(amount);
+        }
+        row["pricingSource"] = match sources.len() {
+            0 => Value::Null,
+            1 => json!(sources.first().copied().flatten()),
+            _ => json!("mixed"),
+        };
+        if bases.len() == 1
+            && let Some(basis) = bases.iter().next()
+        {
+            row["costBasis"] = json!(basis);
+        }
+        if versions.len() == 1
+            && let Some(Some(version)) = versions.first()
+        {
+            row["catalogVersion"] = json!(version);
+        }
     }
     if row["id"].is_null() {
         row["id"] = json!(format!("runtime_turn_{}", uuid::Uuid::new_v4()));
@@ -173,6 +198,29 @@ fn row(id: &str, usage: &RuntimeTurnUsage, attribution: &Value) -> Result<Value>
                 row[*key] = value.clone();
             }
         }
+    }
+    // An ordinary native stream is both its run and its attempt. Older
+    // unattributed receipts continue to replay with their original shape.
+    if row["schemaVersion"].is_null()
+        && usage
+            .request_breakdown
+            .iter()
+            .any(|request| request.cost_basis.is_some())
+        && let Some(stream) = row["streamId"]
+            .as_str()
+            .filter(|id| {
+                id.len() <= 256
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
+            })
+            .map(str::to_owned)
+    {
+        row["schemaVersion"] = json!(2);
+        row["runtimeKind"] = json!("peer");
+        row["source"] = json!("peer_provider");
+        row["runId"] = json!(stream);
+        row["attemptId"] = json!(stream);
     }
     row["totalTokens"] = total(&row)?;
     validate_row(&row)?;
@@ -601,6 +649,10 @@ impl ConversationStore {
                 "model",
                 "providerName",
                 "estimatedCostUsd",
+                "estimatedCost",
+                "currency",
+                "costBasis",
+                "catalogVersion",
                 "pricingSource",
                 "role",
                 "workspaceId",
@@ -635,5 +687,33 @@ impl ConversationStore {
         Ok(Some(
             json!({"lifetimeUsage":lifetime(&rows[pos])?,"ledgerRow":row}),
         ))
+    }
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    use super::*;
+
+    #[test]
+    fn a_native_stream_freezes_cny_cost_with_v2_attribution() {
+        let amounts = json!({"inputTokens":5000,"outputTokens":0,"cacheReadTokens":0,
+            "cacheWriteTokens":0,"totalTokens":5000});
+        let usage: RuntimeTurnUsage = serde_json::from_value(json!({
+            "usageScope":"runtime_turn","providerRequestCount":1,"inputTokens":5000,"totalTokens":5000,
+            "requestBreakdown":[{
+                "id":"provider-request","at":"2026-12-05T00:00:00Z","groupId":"cn","model":"glm-5.3",
+                "usage":amounts,"estimatedCost":"0.04001","currency":"CNY","estimatedCostUsd":null,
+                "pricingSource":"models.dev-reference","costBasis":"api_actual","catalogVersion":"2026-12-05"
+            }]
+        })).unwrap();
+        let attribution =
+            json!({"id":"stream-1","streamId":"stream-1","at":"2026-12-05T00:00:00Z"});
+        let row = row("chat", &usage, &attribution).unwrap();
+        assert_eq!(row["schemaVersion"], 2);
+        assert_eq!(row["runId"], "stream-1");
+        assert_eq!(row["currency"], "CNY");
+        assert_eq!(row["estimatedCost"], "0.04001");
+        assert!(row["estimatedCostUsd"].is_null());
+        assert_eq!(row["catalogVersion"], "2026-12-05");
     }
 }

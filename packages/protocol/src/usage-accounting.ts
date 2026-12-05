@@ -9,6 +9,12 @@ export type UsageScope =
   | 'runtime_turn'
   | 'conversation_lifetime';
 
+/**
+ * OTel GenAI mapping: inputTokens + cacheReadTokens + cacheWriteTokens → gen_ai.usage.input_tokens;
+ * outputTokens → gen_ai.usage.output_tokens; cacheReadTokens → gen_ai.usage.cache_read.input_tokens;
+ * cacheWriteTokens → gen_ai.usage.cache_creation.input_tokens.
+ * Peer stores the three input buckets disjointly, while OTel input includes cache tokens.
+ */
 export interface UsageAmounts {
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -25,6 +31,28 @@ export interface ProviderRequestUsage extends UsageAmounts {
   readonly requestFingerprint?: string;
 }
 
+/** Model identity normalized by Core for catalog lookup. */
+export interface CanonicalModelKey {
+  readonly provider: string | null;
+  readonly model: string;
+}
+
+export type UsageCostBasis = 'api_actual' | 'subscription_equivalent';
+export type UsagePricingSource = 'provider_actual' | 'manual' | 'provider' | 'official_tiered'
+  | 'gemini-official-reference' | 'models.dev-reference';
+export type UsageCurrencyTotals = Readonly<Partial<Record<string, number>>>;
+
+export interface UsageCostTotals {
+  readonly costByCurrency?: UsageCurrencyTotals;
+  readonly apiActualByCurrency?: UsageCurrencyTotals;
+  readonly subscriptionEquivalentByCurrency?: UsageCurrencyTotals;
+}
+
+/**
+ * model and modelVersion map to gen_ai.request.model and gen_ai.response.model.
+ * Peer extensions: peer.usage.currency, peer.usage.cost_basis, peer.usage.pricing_source,
+ * and peer.usage.catalog_version. Older ledger entries use estimatedCostUsd alone.
+ */
 export interface RequestSpend {
   readonly id: string;
   readonly at: string;
@@ -34,7 +62,11 @@ export interface RequestSpend {
   readonly rawPromptTokens?: number;
   readonly usage: UsageAmounts | null;
   readonly estimatedCostUsd: string | null;
-  readonly pricingSource?: 'manual' | 'provider' | 'gemini-official-reference' | 'models.dev-reference';
+  readonly pricingSource?: UsagePricingSource;
+  readonly currency?: string;
+  readonly estimatedCost?: string | number | null;
+  readonly catalogVersion?: string;
+  readonly costBasis?: UsageCostBasis;
 }
 
 /** Billable sum of every provider request executed by one user/runtime turn. */
@@ -139,19 +171,44 @@ export interface UsageObservationPage {
   readonly unit?: 'tokens';
   readonly coverage?: { files: number; scannedBytes: number; damagedLines: number; gaps: number; partial: boolean };
   readonly page?: {
-    readonly rows: readonly Readonly<Record<string, string | number | null>>[];
-    readonly totals: Readonly<Record<string, number | string | null>>;
+    readonly rows: readonly UsageObservationRow[];
+    readonly totals: UsageObservationTotals;
     readonly nextOffset: number | null;
   };
 }
-export interface UsageDailySourceBucket extends UsageAmounts {
+export interface UsageObservationRow extends Readonly<Record<string, unknown>> {
+  readonly at: string;
+  readonly model?: string | null;
+  readonly currency?: string | null;
+  readonly estimatedCost?: string | number | null;
+  readonly estimatedCostUsd?: number | null;
+  readonly costBasis?: UsageCostBasis | null;
+  readonly pricingSource?: UsagePricingSource | 'mixed' | null;
+  readonly catalogVersion?: string | null;
+}
+
+export interface UsageObservationTotals extends UsageCostTotals {
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheWriteTokens?: number | null;
+  readonly observations?: number | null;
+  readonly turns?: number | null;
+  readonly providerRequestCount?: number | null;
+  readonly unknownRequestCounts?: number | null;
+  readonly detailCount?: number | null;
+  readonly missingPrices?: number | null;
+  readonly from?: string | null;
+  readonly until?: string | null;
+}
+export interface UsageDailySourceBucket extends UsageAmounts, UsageCostTotals {
   readonly estimatedCostUsd: number | null;
   readonly missingPrices: number;
   readonly sessions: number;
   readonly observations: number;
 }
 
-export interface UsageDailyBucket {
+export interface UsageDailyBucket extends UsageCostTotals {
   readonly date: string;
   readonly totalTokens: number;
   readonly estimatedCostUsd: number | null;
@@ -165,6 +222,7 @@ export interface UnifiedUsageSnapshot {
   readonly schemaVersion: 1;
   readonly observedAt: string;
   readonly account: { readonly accountScope: string; readonly accountUsageRevision: string } | null;
+  readonly catalogVersion?: string;
   readonly daily?: readonly UsageDailyBucket[];
   readonly l1: UsageObservationPage;
   readonly l2: readonly { readonly source: 'codex' | 'claude_code'; readonly observation: UsageObservationPage }[];

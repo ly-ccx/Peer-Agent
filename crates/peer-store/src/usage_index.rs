@@ -5,6 +5,7 @@ mod source;
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, TimeZone, Utc};
 use chrono_tz::Tz;
+use peer_protocol::model_pricing::{CostBasis, catalog_digest, catalog_version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BATCH: u64 = 4 * 1024 * 1024;
 const LINE: usize = 256 * 1024;
+const PROJECTION_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +84,10 @@ struct Cursor {
     boundary: String,
     #[serde(default)]
     codex_totals: Option<[u64; 3]>,
+    #[serde(default)]
+    codex_model: Option<String>,
+    #[serde(default)]
+    codex_session: Option<String>,
     damaged: u64,
     gaps: u64,
 }
@@ -100,12 +106,50 @@ const MATCHED: &str = "WITH ranked AS (
             AND (?8 IS NULL OR fact->>'accountUsageRevision'=?8) AND (?9 IS NULL OR fact->>'at'>=?9)
             AND (?10 IS NULL OR fact->>'at'<?10))";
 
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTotals {
+    pub cost_by_currency: BTreeMap<String, f64>,
+    pub api_actual_by_currency: BTreeMap<String, f64>,
+    pub subscription_equivalent_by_currency: BTreeMap<String, f64>,
+}
+
+impl CostTotals {
+    fn record(&mut self, basis: CostBasis, currency: &str, amount: f64) {
+        *self
+            .cost_by_currency
+            .entry(currency.to_owned())
+            .or_default() += amount;
+        let selected = match basis {
+            CostBasis::ApiActual => &mut self.api_actual_by_currency,
+            CostBasis::SubscriptionEquivalent => &mut self.subscription_equivalent_by_currency,
+        };
+        *selected.entry(currency.to_owned()).or_default() += amount;
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (basis, totals) in [
+            (CostBasis::ApiActual, &other.api_actual_by_currency),
+            (
+                CostBasis::SubscriptionEquivalent,
+                &other.subscription_equivalent_by_currency,
+            ),
+        ] {
+            for (currency, amount) in totals {
+                self.record(basis, currency, *amount);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyBucket {
     pub date: String,
     pub total_tokens: u64,
     pub estimated_cost_usd: Option<f64>,
+    #[serde(flatten)]
+    pub costs: CostTotals,
     pub missing_prices: u64,
     pub sessions: usize,
     pub observations: u64,
@@ -121,6 +165,8 @@ pub struct DailySourceBucket {
     pub cache_write_tokens: u64,
     pub total_tokens: u64,
     pub estimated_cost_usd: Option<f64>,
+    #[serde(flatten)]
+    pub costs: CostTotals,
     pub missing_prices: u64,
     pub sessions: usize,
     pub observations: u64,
@@ -144,13 +190,13 @@ impl DailySourceActivity {
             + fact.output_tokens
             + fact.cache_read_tokens
             + fact.cache_write_tokens;
-        if let Some(cost) = fact.estimated_cost_usd {
-            *bucket.estimated_cost_usd.get_or_insert(0.0) += cost;
+        for cost in &fact.costs {
+            bucket
+                .costs
+                .record(cost.basis, &cost.currency, cost.amount.as_f64());
         }
-        // A confirmed Codex delta has an unknown request count and no price.
-        bucket.missing_prices += fact
-            .missing_prices
-            .unwrap_or(u64::from(fact.estimated_cost_usd.is_none()));
+        bucket.estimated_cost_usd = bucket.costs.api_actual_by_currency.get("USD").copied();
+        bucket.missing_prices += fact.missing_prices.unwrap_or_default();
         self.sessions.insert(fact.conversation_id.unwrap_or(stream));
         bucket.sessions = self.sessions.len();
     }
@@ -192,24 +238,42 @@ impl UsageIndex {
         let dir = data_home.canonicalize()?.join("usage");
         fs::create_dir_all(&dir)?;
         crate::path_dev_ino(&dir)?;
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             dir.join("runtime-usage.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(Duration::from_secs(2))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF;
-            CREATE TABLE IF NOT EXISTS cursors(stream TEXT PRIMARY KEY,source TEXT NOT NULL,state TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS observations(stream TEXT NOT NULL,source TEXT NOT NULL,event TEXT NOT NULL,fact TEXT NOT NULL,
-               PRIMARY KEY(stream,event));
-            CREATE INDEX IF NOT EXISTS observations_protocol_key ON observations(source,json_extract(fact,'$.upstreamKey'));")?;
-        db.execute_batch(
-            "BEGIN IMMEDIATE;
-            DELETE FROM observations WHERE source='codex' AND event='cumulative';
-            DELETE FROM cursors WHERE source='codex' AND json_type(state,'$.codex_totals') IS NULL;
-            COMMIT;",
-        )?;
+        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS usage_projection(id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL);")?;
+        let version = format!(
+            "{PROJECTION_VERSION}:{}:{}",
+            catalog_version(),
+            catalog_digest()
+        );
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT version FROM usage_projection WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(&version) {
+            tx.execute_batch("DROP TABLE IF EXISTS observations;
+                DROP TABLE IF EXISTS cursors;
+                CREATE TABLE cursors(stream TEXT PRIMARY KEY,source TEXT NOT NULL,state TEXT NOT NULL);
+                CREATE TABLE observations(stream TEXT NOT NULL,source TEXT NOT NULL,event TEXT NOT NULL,fact TEXT NOT NULL,
+                   PRIMARY KEY(stream,event));
+                CREATE INDEX observations_protocol_key ON observations(source,json_extract(fact,'$.upstreamKey'));")?;
+            tx.execute(
+                "INSERT INTO usage_projection(id,version) VALUES(1,?1)
+                ON CONFLICT(id) DO UPDATE SET version=excluded.version",
+                [version],
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { db })
     }
 
@@ -344,10 +408,12 @@ impl UsageIndex {
             if skipping {
                 c.damaged += 1;
             } else if !line.is_empty() {
-                match serde_json::from_slice(&line)
-                    .map_err(|_| ())
-                    .and_then(|v| facts::project(kind, &v))
-                {
+                match serde_json::from_slice(&line).map_err(|_| ()).and_then(|v| {
+                    if kind == Source::Codex {
+                        facts::codex_context(&v, &mut c.codex_model, &mut c.codex_session);
+                    }
+                    facts::project(kind, &v)
+                }) {
                     Ok(Some(mut f)) => {
                         let key = if kind == Source::Codex {
                             let totals = [f.input_tokens, f.cache_read_tokens, f.output_tokens];
@@ -358,8 +424,22 @@ impl UsageIndex {
                                     f.input_tokens -= previous[0];
                                     f.cache_read_tokens -= previous[1];
                                     f.output_tokens -= previous[2];
-                                    (previous != totals)
-                                        .then(|| format!("{}:{position}", c.generation))
+                                    f.model.clone_from(&c.codex_model);
+                                    f.conversation_id.clone_from(&c.codex_session);
+                                    if let (Some(session), Some(event)) =
+                                        (&f.conversation_id, &f.event_id)
+                                    {
+                                        f.upstream_key = Some(
+                                            serde_json::json!(["local:codex", session, event])
+                                                .to_string(),
+                                        );
+                                    }
+                                    if previous == totals {
+                                        None
+                                    } else {
+                                        f.price_subscription(kind, Default::default());
+                                        Some(format!("{}:{position}", c.generation))
+                                    }
                                 }
                                 _ => {
                                     c.gaps += 1;
@@ -433,6 +513,22 @@ impl UsageIndex {
             'outputTokens',sum(fact->>'outputTokens'),'cacheReadTokens',sum(fact->>'cacheReadTokens'),
             'cacheWriteTokens',sum(fact->>'cacheWriteTokens'),'from',min(fact->>'at'),'until',max(fact->>'at')
             ) FROM matched"),filters,|row|row.get(0))?;
+        let mut costs = CostTotals::default();
+        let mut statement = tx.prepare(&format!("{MATCHED}
+            SELECT cost.value->>'basis', cost.value->>'currency', sum(CAST(cost.value->>'amount' AS REAL))
+            FROM matched, json_each(matched.fact, '$.costs') AS cost GROUP BY 1,2
+        "))?;
+        let mut rows = statement.query(filters)?;
+        while let Some(row) = rows.next()? {
+            let basis = match row.get::<_, String>(0)?.as_str() {
+                "api_actual" => CostBasis::ApiActual,
+                "subscription_equivalent" => CostBasis::SubscriptionEquivalent,
+                _ => continue,
+            };
+            costs.record(basis, &row.get::<_, String>(1)?, row.get(2)?);
+        }
+        drop(rows);
+        drop(statement);
         let mut stmt=tx.prepare(&format!("{MATCHED} SELECT fact FROM matched ORDER BY fact->>'at' DESC,stream,event LIMIT ?11 OFFSET ?12"))?;
         let mut result = Vec::new();
         for row in stmt.query_map(
@@ -456,7 +552,10 @@ impl UsageIndex {
         }
         drop(stmt);
         tx.commit()?;
-        let totals: serde_json::Value = serde_json::from_str(&totals)?;
+        let mut totals: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&totals)?;
+        let cost_fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::to_value(costs)?)?;
+        totals.extend(cost_fields);
         let more = result.len() > limit as usize;
         result.truncate(limit as usize);
         Ok(
@@ -533,13 +632,15 @@ impl UsageIndex {
                     .into_iter()
                     .map(|(source, activity)| (source, activity.bucket))
                     .collect();
+                let mut costs = CostTotals::default();
+                for bucket in by_source.values() {
+                    costs.merge(&bucket.costs);
+                }
                 DailyBucket {
                     date: date.to_string(),
                     total_tokens: by_source.values().map(|bucket| bucket.total_tokens).sum(),
-                    estimated_cost_usd: by_source
-                        .values()
-                        .filter_map(|bucket| bucket.estimated_cost_usd)
-                        .reduce(|total, cost| total + cost),
+                    estimated_cost_usd: costs.api_actual_by_currency.get("USD").copied(),
+                    costs,
                     missing_prices: by_source.values().map(|bucket| bucket.missing_prices).sum(),
                     sessions: by_source.values().map(|bucket| bucket.sessions).sum(),
                     observations: by_source.values().map(|bucket| bucket.observations).sum(),
@@ -805,6 +906,96 @@ mod tests {
             .unwrap();
         assert_eq!(local[0].estimated_cost_usd, None);
         assert_eq!(local[0].total_tokens, 5);
+    }
+
+    #[test]
+    fn priced_cli_deltas_and_multicurrency_totals_rebuild_without_touching_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let claude = fixture(root);
+        let mut claude_event: serde_json::Value = serde_json::from_str(&msg("c")).unwrap();
+        claude_event["message"]["model"] = json!("claude-sonnet-4-5-20250929");
+        fs::write(&claude, format!("{claude_event}\n")).unwrap();
+        let codex_dir = root.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex = codex_dir.join("rollout-session.jsonl");
+        let context = json!({"type":"turn_context", "payload":{"model":"openai/gpt_5_3_codex"}});
+        let sample = |input| {
+            json!({"timestamp":"2026-12-05T01:00:00Z", "type":"event_msg",
+            "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens": input, "output_tokens": 0}}}})
+        };
+        fs::write(&codex, format!("{context}\n{}\n", sample(100))).unwrap();
+        fs::create_dir_all(root.join("usage")).unwrap();
+        let peer = root.join("usage/requests.jsonl");
+        let api = |id, amount, currency| {
+            json!({"id":id,"conversationId":"peer","at":"2026-12-05T01:00:00Z",
+            "inputTokens":3,"outputTokens":2,"estimatedCost":amount,"currency":currency,"costBasis":"api_actual"})
+        };
+        let mut usd = api("api-usd", "2", "USD");
+        usd["estimatedCostUsd"] = json!(2);
+        fs::write(&peer, format!("{usd}\n{}\n", api("api-cny", "11", "CNY"))).unwrap();
+
+        let q = Filter {
+            from: Some("2026-12-05T00:00:00Z".into()),
+            until: Some("2026-12-06T00:00:00Z".into()),
+            ..Filter::default()
+        };
+        let sources = [Source::Peer, Source::Claude, Source::Codex];
+        let mut index = UsageIndex::open(root).unwrap();
+        for source in sources {
+            index.refresh(root, source).unwrap();
+        }
+        drop(index);
+        let mut log = fs::OpenOptions::new().append(true).open(&codex).unwrap();
+        writeln!(log, "{}", sample(1_000_100)).unwrap();
+        drop(log);
+        let mut index = UsageIndex::open(root).unwrap();
+        index.refresh(root, Source::Codex).unwrap();
+        for (source, model) in [
+            (Source::Claude, "claude-sonnet-4-5-20250929"),
+            (Source::Codex, "openai/gpt_5_3_codex"),
+        ] {
+            let page = index.page(source, &q).unwrap();
+            let observed = &page["rows"][0];
+            assert_eq!(observed["model"], model);
+            assert_eq!(observed["currency"], "USD");
+            assert_eq!(observed["costBasis"], "subscription_equivalent");
+            assert_eq!(observed["missingPrices"], 0);
+            assert!(observed["estimatedCostUsd"].as_f64().unwrap() > 0.0);
+            assert!(page["totals"]["apiActualByCurrency"]["USD"].is_null());
+        }
+        let day = index.daily(&sources, &q, "UTC").unwrap().remove(0);
+        assert_eq!(day.costs.api_actual_by_currency["CNY"], 11.0);
+        assert_eq!(day.costs.api_actual_by_currency["USD"], 2.0);
+        assert!(day.costs.subscription_equivalent_by_currency["USD"] > 1.75);
+        assert_eq!(day.missing_prices, 0);
+        let original = [&peer, &claude, &codex].map(|path| fs::read(path).unwrap());
+        index
+            .db
+            .execute(
+                "UPDATE usage_projection SET version='old-catalog' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        drop(index);
+        let mut rebuilt = UsageIndex::open(root).unwrap();
+        assert_eq!(rebuilt.page(Source::Peer, &q).unwrap()["rows"], json!([]));
+        for source in sources {
+            rebuilt.refresh(root, source).unwrap();
+        }
+        let rebuilt_day = rebuilt.daily(&sources, &q, "UTC").unwrap().remove(0);
+        assert_eq!(
+            day.costs.api_actual_by_currency,
+            rebuilt_day.costs.api_actual_by_currency
+        );
+        assert_eq!(
+            day.costs.subscription_equivalent_by_currency,
+            rebuilt_day.costs.subscription_equivalent_by_currency
+        );
+        assert_eq!(
+            original,
+            [&peer, &claude, &codex].map(|path| fs::read(path).unwrap())
+        );
     }
 
     #[test]

@@ -62,12 +62,31 @@ function installUsageFixture() {
   const makeDays = logs => activity.map(([peer, codex, claude], i) => {
     const bySource = { peer: bucket(peer * 8000, Math.max(1, Math.round(peer / 30)), peer * 0.021) };
     if (logs.includes('codex')) bySource.codex = bucket(codex * 8000, Math.round(codex / 38), codex * 0.051);
-    if (logs.includes('claude_code')) bySource.claude_code = bucket(claude * 8000, Math.round(claude / 45), null);
+    if (logs.includes('claude_code')) {
+      const cost = i % 4 !== 0 ? claude * 0.032 : null;
+      bySource.claude_code = {
+        ...bucket(claude * 8000, Math.round(claude / 45), cost),
+        estimatedCostUsd: null,
+        subscriptionEquivalentByCurrency: cost === null ? {} : { USD: cost },
+      };
+    }
+    const apiActualByCurrency = { USD: bySource.peer.estimatedCostUsd, CNY: peer * 0.063 };
+    bySource.peer.apiActualByCurrency = apiActualByCurrency;
+    if (bySource.codex?.estimatedCostUsd != null) {
+      bySource.codex.subscriptionEquivalentByCurrency = { USD: bySource.codex.estimatedCostUsd };
+      bySource.codex.estimatedCostUsd = null;
+    }
+    const subscriptionCosts = [bySource.codex, bySource.claude_code].flatMap(source =>
+      source?.subscriptionEquivalentByCurrency?.USD ?? []);
+    const subscriptionEquivalentByCurrency = subscriptionCosts.length
+      ? { USD: subscriptionCosts.reduce((sum, amount) => sum + amount, 0) } : {};
     const all = Object.values(bySource);
     return {
       date: new Date(Date.UTC(2026, 10, 6 + i)).toISOString().slice(0, 10),
       totalTokens: all.reduce((sum, item) => sum + item.totalTokens, 0),
-      estimatedCostUsd: all.reduce((sum, item) => sum + (item.estimatedCostUsd ?? 0), 0),
+      estimatedCostUsd: apiActualByCurrency.USD,
+      apiActualByCurrency, subscriptionEquivalentByCurrency,
+      costByCurrency: { USD: apiActualByCurrency.USD + (subscriptionEquivalentByCurrency.USD ?? 0), CNY: apiActualByCurrency.CNY },
       sessions: all.reduce((sum, item) => sum + item.sessions, 0),
       observations: all.reduce((sum, item) => sum + item.observations, 0),
       missingPrices: all.reduce((sum, item) => sum + item.missingPrices, 0), bySource,
@@ -133,7 +152,7 @@ function installUsageFixture() {
         status: 'unavailable', vendor: { status: 'observed', balances: [{ currency: 'CNY', total: '186.20' }] },
       } : unavailable;
       return {
-        schemaVersion: 1, observedAt, account: null, l1, l2: localLogs.map(source => ({
+        schemaVersion: 1, catalogVersion: '2026-12-05', observedAt, account: null, l1, l2: localLogs.map(source => ({
           source, observation: { ...l1, source },
         })), l3: windows.length ? { status: 'observed', source: 'official_subscription', observedAt, windows } : unavailable,
         l4, interruptions: [],
@@ -292,7 +311,18 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
     await capture(closedName);
     await show();
     await modal.locator('.usage-quota-balance-total').getByText(/¥186\.20/).waitFor();
-    await saveModal(`${theme === 'light' ? '03' : '04'}-modal-overview-${suffix}.png`, 6);
+    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer 内置引擎' }).getByText(/\$.*¥/).waitFor();
+    await modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }).getByText(/≈.*订阅折算/).waitFor();
+    await modal.getByText('定价目录 2026-12-05 · models.dev + genai-prices').waitFor();
+    await saveModal(`${theme === 'light' ? '01' : '02'}-modal-overview-multi-currency-${suffix}.png`, 6);
+    if (theme === 'dark') {
+      await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
+      await modal.getByText('按统一模型目录 API 标价折算（订阅制参考）', { exact: true }).waitFor();
+      await click(modal.getByRole('button', { name: '费用', exact: true }));
+      await modal.locator('.usage-quota-cost-stack span').first().waitFor();
+      await modal.locator('.usage-quota-refresh:enabled').waitFor();
+      await saveModal('04-modal-codex-equivalent-dark.png', 2);
+    }
   }
   await ready('alert', 'light');
   const baselineStart = await page.evaluate(readIdle);
@@ -304,7 +334,14 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   await modal.locator('.usage-quota-day').nth(20).dispatchEvent('pointerover', { pointerType: 'mouse', bubbles: true });
   await modal.getByRole('tooltip').getByText('当日合计').waitFor();
   assert.equal(await page.locator('.bot-usage-alert').count(), 1);
-  await saveModal('05-modal-cost-hover-light.png', 6);
+  const tooltip = modal.getByRole('tooltip');
+  await tooltip.getByText('API 实耗', { exact: true }).waitFor();
+  await tooltip.getByText('订阅折算', { exact: true }).waitFor();
+  await tooltip.getByText(/不含 \d+ 条未定价记录/).waitFor();
+  assert.match(await tooltip.innerText(), /¥/);
+  await saveModal('03-modal-cost-tooltip-light.png', 6);
+  await modal.getByRole('combobox', { name: '图表币种' }).selectOption('CNY');
+  assert.equal(await modal.locator('[data-cost-basis="subscriptionEquivalentByCurrency"]').count(), 0);
   await modal.evaluate(dialog => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
   await modal.waitFor({ state: 'detached' });
   assert.ok(await trigger.evaluate(button => document.activeElement === button));
