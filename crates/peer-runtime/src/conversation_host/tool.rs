@@ -603,7 +603,6 @@ impl Host<'_> {
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",name,outcome.status),"artifactRefs":outcome.artifacts}});
         if capability == "local.browser.observe" && result["output"]["goalArtifactRef"].is_string()
         {
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["visualEpoch"] = json!({
                 "goalPlanId": result["output"]["goalPlanId"],
                 "documentEpoch": result["output"]["documentEpoch"],
@@ -634,17 +633,13 @@ impl Host<'_> {
                         .ok_or(HostError("evidence_invalid"))?
                         .clone(),
                 );
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["status"] = json!(outcome.status);
         }
-        if is_user_input || grant.admission.is_some() {
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
-        }
+        result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         if outcome.not_dispatched {
             result["evidence"]["dispatchOutcome"] = json!("not_dispatched");
         }
         if let Some(error) = grant.read_path_error {
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
             result["evidence"]["summary"] =
                 json!(format!("{}: not dispatched ({})", name, error.0));
         }
@@ -665,7 +660,6 @@ impl Host<'_> {
         }
         if let Some(binding) = self.foreground_shell_evidence(&call_id, &dispatch)? {
             result["evidence"]["shellSession"] = binding;
-            result["evidence"]["permissionGrantId"] = grant.facts["grantId"].clone();
         }
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;

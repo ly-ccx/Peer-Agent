@@ -435,7 +435,6 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         let mut result = json!({"toolCallId":call_id,"capabilityId":capability,"status":outcome.status,"output":outcome.output,"outputPreview":{"kind":"json"},"completedAt":now(),"evidence":{"evidenceId":format!("evidence-{}",uuid::Uuid::new_v4()),"toolCallId":call_id,"summary":format!("{}: {}",call.name,outcome.status),"artifactRefs":outcome.artifacts}});
         if capability == "local.browser.observe" && result["output"]["goalArtifactRef"].is_string()
         {
-            result["evidence"]["permissionGrantId"] = grant_facts["grantId"].clone();
             result["evidence"]["visualEpoch"] = json!({
                 "goalPlanId": result["output"]["goalPlanId"],
                 "documentEpoch": result["output"]["documentEpoch"],
@@ -459,7 +458,6 @@ impl TurnHost for GoalTurnHost<'_, '_> {
         if let Some(metadata) = provider_evidence {
             let target = result["evidence"].as_object_mut().unwrap();
             target.extend(metadata.as_object().unwrap().clone());
-            target.insert("permissionGrantId".into(), grant_facts["grantId"].clone());
             target.insert("status".into(), json!(outcome.status));
             target.insert("startedAt".into(), json!(started_at));
             target.insert("endedAt".into(), json!(now()));
@@ -479,14 +477,11 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             result["evidence"]["nativeProcess"] =
                 json!(budget.read_process(host, &call_id, &dispatch)?);
         }
-        if background_started {
-            result["evidence"]["permissionGrantId"] = grant_facts["grantId"].clone();
-        }
+        result["evidence"]["permissionGrantId"] = grant_facts["grantId"].clone();
         if foreground_shell
             && let Some(binding) = budget.shell_evidence(host, &call_id, &dispatch)?
         {
             result["evidence"]["shellSession"] = binding;
-            result["evidence"]["permissionGrantId"] = grant_facts["grantId"].clone();
         }
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;

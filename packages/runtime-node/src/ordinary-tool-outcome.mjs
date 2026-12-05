@@ -19,7 +19,8 @@ export function commitOrdinaryToolOutcome({ prepared, execution, completedAt }) 
   const bodyPreview = toolResultEvidencePreview(execution);
   const result = JSON.parse(JSON.stringify({
     ...observed, status: observed.status === 'completed' ? 'success' : observed.status, completedAt,
-    ...(bodyPreview ? { evidence: { ...observed.evidence, bodyPreview } } : {}),
+    ...(observed.evidence ? { evidence: { ...observed.evidence, permissionGrantId: grant.grantId,
+      ...(bodyPreview ? { bodyPreview } : {}) } } : {}),
   }));
   prepared.publishResult(result, grant);
   prepared.settle();
