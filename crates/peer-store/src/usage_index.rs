@@ -260,7 +260,13 @@ impl UsageIndex {
                 |row| row.get(0),
             )
             .optional()?;
-        if current.as_deref() != Some(&version) {
+        let valid_shape = tx
+            .prepare(
+                "SELECT o.stream, o.source, o.event, o.fact, c.stream, c.source, c.state
+             FROM observations o CROSS JOIN cursors c LIMIT 0",
+            )
+            .is_ok();
+        if current.as_deref() != Some(&version) || !valid_shape {
             tx.execute_batch("DROP TABLE IF EXISTS observations;
                 DROP TABLE IF EXISTS cursors;
                 CREATE TABLE cursors(stream TEXT PRIMARY KEY,source TEXT NOT NULL,state TEXT NOT NULL);
@@ -995,6 +1001,20 @@ mod tests {
         assert_eq!(
             original,
             [&peer, &claude, &codex].map(|path| fs::read(path).unwrap())
+        );
+        rebuilt
+            .db
+            .execute(
+                "ALTER TABLE observations RENAME COLUMN fact TO old_fact",
+                [],
+            )
+            .unwrap();
+        drop(rebuilt);
+        let mut rebuilt = UsageIndex::open(root).unwrap();
+        rebuilt.refresh(root, Source::Peer).unwrap();
+        assert_eq!(
+            rebuilt.page(Source::Peer, &q).unwrap()["totals"]["apiActualByCurrency"]["CNY"],
+            11.0
         );
     }
 
