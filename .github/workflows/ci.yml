@@ -82,6 +82,8 @@ jobs:
           package-manager-cache: false
       - run: pnpm check:changelog
       - run: node scripts/ci-changes.mjs --check-docs
+      - name: Check native CI coverage and required jobs
+        run: node --test scripts/ci-native-coverage.test.mjs
       - name: Test routing, smoke coverage, and Linux bootstrap
         if: needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.l2_full == 'true'
         run: node --test scripts/ci-changes.test.mjs scripts/ci-install-linux-deps.test.mjs apps/desktop/scripts/bot-shell-electron-smoke-shards.test.mjs
@@ -137,14 +139,16 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
 
-  windows-rust:
-    name: ci-windows-rust
+  windows-rust-tests:
     needs: changes
     if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: '4'
+      # Match Unix CI's debug-info settings to avoid MSVC PDB generation.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -157,12 +161,14 @@ jobs:
           node-version: 22
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-windows-native-verify
+          shared-key: ci-windows-rust-tests
           cache-on-failure: false
 
       - name: Check native crate boundaries
@@ -217,16 +223,13 @@ jobs:
       - name: Check native shell command contracts
         run: cargo test --locked -p peer-cli --test completions
 
-      - name: Build Windows release binaries (peer-native + peer-credential-helper)
-        run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
-
       - name: Build credential helper test fixture for Windows unit tests
         run: cargo build --locked -p peer-credential-helper --features test-fixtures --example vault-fixture
 
       - name: Run Windows Rust unit tests
         # The full evaluation harness has already run serially above. In particular,
         # shared runner load from the other tests distorts the Published latency gate.
-        run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib -- --skip memory::eval_harness
+        run: cargo test --locked --no-fail-fast -p peer-protocol -p peer-store -p peer-runtime -p peer-project-agent -p peer-core-rpc -p peer-tui -p peer-cli --lib -- --skip memory::eval_harness --test-threads=2
 
       - name: Run Windows cross-platform integration tests
         run: cargo test --locked -p peer-core-rpc --test project_domains --test daemon_shared --test classic_domains
@@ -258,9 +261,43 @@ jobs:
           $env:PEER_AGENT_HOME = Join-Path $policyQa "home"
           cargo test --locked -p peer-core-rpc --test adr140_policy adr140_g02
 
+  windows-release-and-g08:
+    needs: changes
+    if: needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows-release
+          cache-on-failure: false
+
+      - name: Build Windows release binaries (peer-native + peer-credential-helper)
+        run: cargo build --locked --release -p peer-credential-helper --bin peer-credential-helper -p peer-cli --bin peer-native
+
       - name: Run ADR 140 G08 against RC.46 on Windows MSVC
         env:
           GH_TOKEN: ${{ github.token }}
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
         run: node scripts/adr140-rc46-fixture.mjs
 
       - name: Smoke test peer-native.exe
@@ -294,3 +331,15 @@ jobs:
           $env:PEER_AGENT_HOME = Join-Path $daemonQa "home"
           $env:PEER_AGENT_DATA_DIR = $env:PEER_AGENT_HOME
           node --test --test-reporter=tap --test-name-pattern="daemon stderr|daemon upgrade|connects to real peer core --stdio" apps/desktop/electron/main/peer-core-client.test.mjs
+
+  windows-rust:
+    name: ci-windows-rust
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.l2_full == 'true' || needs.changes.outputs.rust == 'true')
+    needs: [changes, windows-rust-tests, windows-release-and-g08]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required Windows jobs
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq --exit-status 'length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
