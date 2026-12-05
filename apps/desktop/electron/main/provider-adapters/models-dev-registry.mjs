@@ -124,7 +124,7 @@ let bundledRegistry;
 function offlineRegistry() {
   if (bundledRegistry) return bundledRegistry;
   bundledRegistry = new Map();
-  const date = new Date().toISOString().slice(0, 10);
+  const date = bundledModelPricingCatalog.catalogVersion.slice(0, 10);
   for (const row of bundledModelPricingCatalog.models) {
     const cny = row.cny?.findLast(rule => rule.effectiveFrom <= date && (!rule.effectiveUntil || date < rule.effectiveUntil));
     const rate = value => value === undefined ? undefined : finiteNumber(Number(typeof value === 'string' ? value : value.base));
