@@ -26,6 +26,14 @@ pub fn windows_system_directory() -> Option<std::path::PathBuf> {
     directory.is_absolute().then_some(directory)
 }
 
+#[cfg(windows)]
+pub fn windows_process_creation_filetime(pid: u32) -> Option<u64> {
+    use winsafe::{HPROCESS, co};
+    let process = HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let (created, _, _, _) = process.GetProcessTimes().ok()?;
+    Some(created.into())
+}
+
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

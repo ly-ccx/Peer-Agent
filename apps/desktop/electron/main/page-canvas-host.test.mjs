@@ -59,7 +59,10 @@ test(
         await cleanupCanvas(app, server, root);
       } catch (cleanupError) {
         if (testFailure) {
-          throw new AggregateError([testFailure, cleanupError], 'Canvas verification and teardown failed');
+          throw new AggregateError(
+            [testFailure, cleanupError],
+            `${testFailure.message}\nCanvas teardown failed. ${cleanupError.message}`,
+          );
         }
         throw cleanupError;
       }

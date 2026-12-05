@@ -160,9 +160,8 @@ fn macos_start(value: &str) -> Option<(u64, u64)> {
 const LEGACY_WINDOWS_BOOT_PREFIX: &str = "win-boottime:";
 const WINDOWS_BOOT_PREFIX: &str = "win-boot-v2:";
 
-fn windows_boot_time(value: &str) -> Option<u64> {
+fn windows_filetime(value: &str) -> Option<u64> {
     let ticks = value.parse::<u64>().ok()?;
-    // UTC FILETIME ticks from Win32_OperatingSystem.LastBootUpTime.
     (ticks > 116_444_736_000_000_000 && value == ticks.to_string()).then_some(ticks)
 }
 
@@ -184,7 +183,7 @@ pub fn classify(recorded: &Recorder, observed: &RecorderObservation) -> Recorder
         || recorded.boot_id.starts_with(LEGACY_WINDOWS_BOOT_PREFIX)
         || [boot, &recorded.boot_id].iter().any(|id| {
             id.strip_prefix(WINDOWS_BOOT_PREFIX)
-                .is_some_and(|ticks| windows_boot_time(ticks).is_none())
+                .is_some_and(|ticks| windows_filetime(ticks).is_none())
         })
     {
         return RecorderProof::Unproven;
@@ -203,6 +202,20 @@ pub fn classify(recorded: &Recorder, observed: &RecorderObservation) -> Recorder
         {
             match (macos_start(&recorded.pid_start), macos_start(start)) {
                 (Some(old), Some(current)) if old == current => RecorderProof::Alive,
+                (Some(_), Some(_)) => RecorderProof::Reused,
+                _ => RecorderProof::Unproven,
+            }
+        }
+        ProcessStart::Present(start)
+            if start.starts_with("win-v") || recorded.pid_start.starts_with("win-v") =>
+        {
+            let current = start.strip_prefix("win-v2:").and_then(windows_filetime);
+            let previous = recorded
+                .pid_start
+                .strip_prefix("win-v2:")
+                .and_then(windows_filetime);
+            match (previous, current) {
+                (Some(old), Some(new)) if old == new => RecorderProof::Alive,
                 (Some(_), Some(_)) => RecorderProof::Reused,
                 _ => RecorderProof::Unproven,
             }
@@ -343,8 +356,17 @@ async fn windows_boot_id() -> Result<String, ()> {
     )
     .await
     .ok_or(())?;
-    let ticks = windows_boot_time(output.trim()).ok_or(())?;
+    let ticks = windows_filetime(output.trim()).ok_or(())?;
     Ok(format!("{WINDOWS_BOOT_PREFIX}{ticks}"))
+}
+
+#[cfg(windows)]
+fn windows_process_start(pid: u32) -> Option<String> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let start = peer_store::windows_process_creation_filetime(pid)?.to_string();
+    windows_filetime(&start).map(|_| format!("win-v2:{start}"))
 }
 
 #[cfg(windows)]
@@ -394,17 +416,12 @@ async fn process_start(pid: u32) -> ProcessStart {
         let Some(sys) = windows_process_snapshot(pid) else {
             return ProcessStart::Unavailable;
         };
-        match sys.process(sysinfo::Pid::from_u32(pid)) {
-            Some(proc) => {
-                let start = proc.start_time();
-                if start > 0 {
-                    ProcessStart::Present(format!("win-v1:{start}"))
-                } else {
-                    ProcessStart::Unavailable
-                }
-            }
-            None => ProcessStart::Absent,
+        if sys.process(sysinfo::Pid::from_u32(pid)).is_none() {
+            return ProcessStart::Absent;
         }
+        windows_process_start(pid)
+            .map(ProcessStart::Present)
+            .unwrap_or(ProcessStart::Unavailable)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -416,6 +433,11 @@ pub async fn local_recorder(host_id: &str, acquired_at: &str) -> Option<Recorder
 }
 pub async fn process_recorder(pid: u32, host_id: &str, acquired_at: &str) -> Option<Recorder> {
     let boot = boot_id().await?;
+    // The owner still holds its child handle even if the process already
+    // exited and no longer appears in the Windows process enumeration.
+    #[cfg(windows)]
+    let pid_start = windows_process_start(pid)?;
+    #[cfg(not(windows))]
     let ProcessStart::Present(pid_start) = process_start(pid).await else {
         return None;
     };
@@ -458,7 +480,7 @@ mod tests {
         let recorded = Recorder {
             boot_id: CURRENT.into(),
             pid: 42,
-            pid_start: "win-v1:1796515200".into(),
+            pid_start: "win-v2:134409889000000032".into(),
             host_id: "test".into(),
             acquired_at: "2026-12-05T00:00:00.000Z".into(),
         };
@@ -485,6 +507,7 @@ mod tests {
         );
         let legacy = Recorder {
             boot_id: "win-boottime:1796515200".into(),
+            pid_start: "win-v1:1796515200".into(),
             ..recorded.clone()
         };
         assert_eq!(prove(&legacy, CURRENT, live()), RecorderProof::Unproven);
@@ -502,6 +525,28 @@ mod tests {
             .expect("Windows recorder");
         assert_eq!(owner.boot_id, first);
         assert_eq!(prove(&owner).await, RecorderProof::Alive);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_can_record_a_quick_child_while_its_owner_holds_the_handle() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(
+            peer_store::windows_system_directory()
+                .unwrap()
+                .join("cmd.exe"),
+        )
+        .args(["/d", "/c", "exit", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let recorder = process_recorder(pid, "test-windows", "2026-12-05T00:00:00.000Z")
+            .await
+            .expect("the retained process handle keeps its creation time queryable");
+        assert_eq!(recorder.pid, pid);
+        assert!(recorder.pid_start.starts_with("win-v2:"));
     }
 
     #[test]
@@ -630,6 +675,12 @@ mod tests {
         let mut changed = r;
         changed.pid_start = if let Some((sec, micros)) = macos_start(&changed.pid_start) {
             format!("macos-v2:{}:{micros}", sec + 1)
+        } else if let Some(ticks) = changed
+            .pid_start
+            .strip_prefix("win-v2:")
+            .and_then(windows_filetime)
+        {
+            format!("win-v2:{}", ticks + 1)
         } else {
             "not-the-current-start".into()
         };
