@@ -105,6 +105,9 @@ impl NativeSessionHost {
                         let valid=if lost{Err(HostError("HOST_LEASE_LOST"))}else if owned.is_cancelled(){Err(HostError("CANCELLED"))}else if a.hooks.is_some_and(|hooks| hooks.check_current().is_err()){Err(HostError("native_hook_source_changed"))}else if let Some(reads)=a.reads.as_ref(){reads.check(self,a.grant,a.args)}else{self.validate_permission(a.grant,a.args,&episode_time())};
                         match request {
                             AdmissionRequest::Check(reply)=>{let _=reply.send(valid);},
+                            AdmissionRequest::GoalPublication(reply)=>{
+                                let _=reply.send(Err(HostError("goal_publication_not_admitted")));
+                            },
                             AdmissionRequest::CommandStarting(reply)=>{
                                 let result=if let Err(error)=valid{Err(error)}else if let Some(command)=a.command{
                                     Box::pin(self.command_starting(command,owned,external)).await

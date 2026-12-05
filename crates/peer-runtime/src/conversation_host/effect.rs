@@ -2,6 +2,7 @@
 //! return. Errors/cancellation never replace an observed completion or child.
 use super::*;
 use crate::{
+    capability::ProviderPermission,
     effect_admission::{AdmissionRequest, EffectAdmission},
     providers::{EffectFuture, EffectOutcome, PreparedEffect, ProviderCall},
     recorder,
@@ -93,6 +94,7 @@ impl Host<'_> {
         let args = effect.args().clone();
         let handle = effect.handle().map(str::to_owned);
         let command = effect.owned_command();
+        let goal_writer = matches!(effect.permission(), ProviderPermission::ConversationGoal);
         let background = effect.background_shell();
         let foreground = effect.foreground_shell();
         if background && !self.can_start_background_shell() {
@@ -283,6 +285,7 @@ impl Host<'_> {
         };
         let mut stopped = None;
         let mut closed = false;
+        let mut publishing_goal = false;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
@@ -318,13 +321,26 @@ impl Host<'_> {
                     // ready tick would preempt the browser's pending admission reply.
                     if browser_grant.is_some(){tick.reset();}
                 },
-                request=requests.recv(),if !closed=>{
+                request=requests.recv(),if !closed && !publishing_goal=>{
                     tokio::task::yield_now().await;
                     let valid=self.validate_grant(grant,&args).and_then(|_| self.validate_pending_browser_grant()).and_then(|_| check_browser()).and_then(|_| self.admit_tool_resources(&grant.call));
                     if let Err(e)=valid {if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}
                     match request {
                         None=>closed=true,
                         Some(AdmissionRequest::Check(reply))=>{let _=reply.send(valid);},
+                        Some(AdmissionRequest::GoalPublication(reply))=>{
+                            let valid = valid.and(if goal_writer { Ok(()) } else { Err(HostError("goal_publication_not_admitted")) });
+                            let approved = valid.is_ok();
+                            if reply.send(valid).is_ok() && approved {
+                                publishing_goal = true;
+                                if let Some(runner) = &mut self.runner {
+                                    // The Goal Store holds its writer lock and has just obtained
+                                    // the final grant check. Its plan and index are published in
+                                    // sequence, so defer only Runner source reads until it returns.
+                                    runner.publishing_goal = true;
+                                }
+                            }
+                        },
                         Some(AdmissionRequest::ReadScope{path,reply})=>{
                             let result=match valid{Err(e)=>Err(e),Ok(())=>self.authorize_read(grant,&args,path,None).await};
                             if let Err(e)=result{if stopped.is_none(){stopped=Some(e);}self.owned.cancel();}let _=reply.send(result);
@@ -401,6 +417,19 @@ impl Host<'_> {
                 result=&mut future=>break result,
             }
         };
+        if publishing_goal {
+            if let Some(runner) = &mut self.runner {
+                runner.publishing_goal = false;
+            }
+            if stopped.is_none() {
+                let current = self.validate_grant(grant, &args);
+                self.check_background_shells();
+                if let Err(error) = current {
+                    self.owned.cancel();
+                    stopped = Some(error);
+                }
+            }
+        }
         if outcome.ended {
             if let Some(handle) = primary {
                 // A oneshot can wake before the completion guard's destructor.

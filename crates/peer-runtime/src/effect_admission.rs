@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) type ConnectionDriver = Pin<Box<dyn Future<Output = Result<(), ()>> + Send>>;
 pub(crate) enum AdmissionRequest {
     Check(oneshot::Sender<Result<(), HostError>>),
+    GoalPublication(oneshot::Sender<Result<(), HostError>>),
     ReadScope {
         path: std::path::PathBuf,
         reply: oneshot::Sender<Result<(), HostError>>,
@@ -107,7 +108,8 @@ impl EffectAdmission {
                     | AdmissionRequest::CommandStarted { reply, .. } => {
                         let _ = reply.send(ok);
                     }
-                    AdmissionRequest::ForegroundShellOpen { reply, .. }
+                    AdmissionRequest::GoalPublication(reply)
+                    | AdmissionRequest::ForegroundShellOpen { reply, .. }
                     | AdmissionRequest::ForegroundShellBind { reply, .. }
                     | AdmissionRequest::BackgroundShellStarted { reply, .. }
                     | AdmissionRequest::Child { reply, .. }
@@ -145,6 +147,10 @@ impl EffectAdmission {
             next: std::cell::Cell::new(std::time::Instant::now()),
             error: std::cell::Cell::new(None),
         }
+    }
+
+    pub(crate) async fn admit_goal_publication(&self) -> Result<(), HostError> {
+        self.request(AdmissionRequest::GoalPublication).await
     }
     pub(crate) fn channel(cancel: &CancellationToken) -> (Self, mpsc::Receiver<AdmissionRequest>) {
         let (sender, receiver) = mpsc::channel(8);

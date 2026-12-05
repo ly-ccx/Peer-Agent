@@ -79,15 +79,8 @@ pub(crate) fn group_absent(pid: u32) -> bool {
         if pid == 0 || pid > i32::MAX as u32 {
             return false;
         }
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-        let mut sys = System::new();
-        let spid = Pid::from_u32(pid);
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[spid]),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        sys.process(spid).is_none()
+        windows_process_snapshot(pid)
+            .is_some_and(|sys| sys.process(sysinfo::Pid::from_u32(pid)).is_none())
     }
 }
 
@@ -163,6 +156,15 @@ fn macos_start(value: &str) -> Option<(u64, u64)> {
     (sec > 0 && micros < 1_000_000 && value == format!("macos-v2:{sec}:{micros}"))
         .then_some((sec, micros))
 }
+
+const LEGACY_WINDOWS_BOOT_PREFIX: &str = "win-boottime:";
+const WINDOWS_BOOT_PREFIX: &str = "win-boot-v2:";
+
+fn windows_filetime(value: &str) -> Option<u64> {
+    let ticks = value.parse::<u64>().ok()?;
+    (ticks > 116_444_736_000_000_000 && value == ticks.to_string()).then_some(ticks)
+}
+
 /// Pure proof classifier over an actual host observation. A failed observation
 /// is distinct from an observed missing process; boot changes during probing fail.
 pub fn classify(recorded: &Recorder, observed: &RecorderObservation) -> RecorderProof {
@@ -175,7 +177,23 @@ pub fn classify(recorded: &Recorder, observed: &RecorderObservation) -> Recorder
     if observed.boot_after.as_deref() != Some(boot) {
         return RecorderProof::Unproven;
     }
+    // The old Windows wall-clock-minus-uptime estimate is not comparable to
+    // the OS boot timestamp. A format change must never prove another boot.
+    if boot.starts_with(LEGACY_WINDOWS_BOOT_PREFIX)
+        || recorded.boot_id.starts_with(LEGACY_WINDOWS_BOOT_PREFIX)
+        || [boot, &recorded.boot_id].iter().any(|id| {
+            id.strip_prefix(WINDOWS_BOOT_PREFIX)
+                .is_some_and(|ticks| windows_filetime(ticks).is_none())
+        })
+    {
+        return RecorderProof::Unproven;
+    }
     if boot != recorded.boot_id {
+        if boot.starts_with(WINDOWS_BOOT_PREFIX)
+            && matches!(&observed.process, ProcessStart::Present(start) if start == &recorded.pid_start)
+        {
+            return RecorderProof::Unproven;
+        }
         return RecorderProof::DifferentBoot;
     }
     match &observed.process {
@@ -184,6 +202,20 @@ pub fn classify(recorded: &Recorder, observed: &RecorderObservation) -> Recorder
         {
             match (macos_start(&recorded.pid_start), macos_start(start)) {
                 (Some(old), Some(current)) if old == current => RecorderProof::Alive,
+                (Some(_), Some(_)) => RecorderProof::Reused,
+                _ => RecorderProof::Unproven,
+            }
+        }
+        ProcessStart::Present(start)
+            if start.starts_with("win-v") || recorded.pid_start.starts_with("win-v") =>
+        {
+            let current = start.strip_prefix("win-v2:").and_then(windows_filetime);
+            let previous = recorded
+                .pid_start
+                .strip_prefix("win-v2:")
+                .and_then(windows_filetime);
+            match (previous, current) {
+                (Some(old), Some(new)) if old == new => RecorderProof::Alive,
                 (Some(_), Some(_)) => RecorderProof::Reused,
                 _ => RecorderProof::Unproven,
             }
@@ -207,10 +239,17 @@ fn bounded_file(path: &std::path::Path) -> Option<String> {
     }
     String::from_utf8(bytes).ok()
 }
-#[cfg(target_os = "macos")]
-async fn command(path: &str, args: &[&str]) -> Option<String> {
+#[cfg(any(target_os = "macos", windows))]
+async fn command(
+    path: &std::path::Path,
+    args: &[&str],
+    budget: Duration,
+    configure: impl FnOnce(&mut tokio::process::Command),
+) -> Option<String> {
     use tokio::io::AsyncReadExt;
-    let mut child = tokio::process::Command::new(path)
+    let mut command = tokio::process::Command::new(path);
+    configure(&mut command);
+    let mut child = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -231,7 +270,7 @@ async fn command(path: &str, args: &[&str]) -> Option<String> {
         }
         String::from_utf8(bytes).ok()
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
+    match tokio::time::timeout(budget, read).await {
         Ok(Some(result)) => Some(result),
         Ok(None) => {
             let _ = child.kill().await;
@@ -254,7 +293,13 @@ async fn boot_id() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let s = command("/usr/sbin/sysctl", &["-n", "kern.boottime"]).await?;
+        let s = command(
+            "/usr/sbin/sysctl".as_ref(),
+            &["-n", "kern.boottime"],
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .await?;
         let sec = s
             .split("sec = ")
             .nth(1)?
@@ -275,13 +320,69 @@ async fn boot_id() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        let sec = sysinfo::System::boot_time();
-        (sec > 0).then(|| format!("win-boottime:{sec}"))
+        static BOOT: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+        // An OS process cannot survive a reboot. Reuse a successful query in
+        // this process and allow a later observation to retry a failed query.
+        BOOT.get_or_try_init(windows_boot_id).await.ok().cloned()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
+}
+
+#[cfg(windows)]
+async fn windows_boot_id() -> Result<String, ()> {
+    // sysinfo's Windows boot_time subtracts a coarse tick count from a sampled
+    // wall clock. Two observations can land on opposite sides of a second.
+    let powershell = peer_store::windows_system_directory()
+        .ok_or(())?
+        .join("WindowsPowerShell/v1.0");
+    let output = command(
+        &powershell.join("powershell.exe"),
+        &[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(CimCmdlets\\Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)",
+        ],
+        Duration::from_secs(10),
+        |command| {
+            command
+                .creation_flags(CREATE_NO_WINDOW)
+                .env("PSModulePath", powershell.join("Modules"));
+        },
+    )
+    .await
+    .ok_or(())?;
+    let ticks = windows_filetime(output.trim()).ok_or(())?;
+    Ok(format!("{WINDOWS_BOOT_PREFIX}{ticks}"))
+}
+
+#[cfg(windows)]
+fn windows_process_start(pid: u32) -> Option<String> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let start = peer_store::windows_process_creation_filetime(pid)?.to_string();
+    windows_filetime(&start).map(|_| format!("win-v2:{start}"))
+}
+
+#[cfg(windows)]
+fn windows_process_snapshot(pid: u32) -> Option<sysinfo::System> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let current = Pid::from_u32(std::process::id());
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid), current]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    // A failed enumeration and an absent target both produce no target row.
+    // Require a known live process from this same enumeration as a witness.
+    sys.process(current)?;
+    Some(sys)
 }
 #[cfg(unix)]
 fn confirmed_absent(pid: u32) -> bool {
@@ -312,25 +413,15 @@ async fn process_start(pid: u32) -> ProcessStart {
     }
     #[cfg(windows)]
     {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-        let mut sys = System::new();
-        let spid = Pid::from_u32(pid);
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[spid]),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        match sys.process(spid) {
-            Some(proc) => {
-                let start = proc.start_time();
-                if start > 0 {
-                    ProcessStart::Present(format!("win-v1:{start}"))
-                } else {
-                    ProcessStart::Unavailable
-                }
-            }
-            None => ProcessStart::Absent,
+        let Some(sys) = windows_process_snapshot(pid) else {
+            return ProcessStart::Unavailable;
+        };
+        if sys.process(sysinfo::Pid::from_u32(pid)).is_none() {
+            return ProcessStart::Absent;
         }
+        windows_process_start(pid)
+            .map(ProcessStart::Present)
+            .unwrap_or(ProcessStart::Unavailable)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -342,6 +433,11 @@ pub async fn local_recorder(host_id: &str, acquired_at: &str) -> Option<Recorder
 }
 pub async fn process_recorder(pid: u32, host_id: &str, acquired_at: &str) -> Option<Recorder> {
     let boot = boot_id().await?;
+    // The owner still holds its child handle even if the process already
+    // exited and no longer appears in the Windows process enumeration.
+    #[cfg(windows)]
+    let pid_start = windows_process_start(pid)?;
+    #[cfg(not(windows))]
     let ProcessStart::Present(pid_start) = process_start(pid).await else {
         return None;
     };
@@ -376,6 +472,83 @@ pub async fn prove(recorded: &Recorder) -> RecorderProof {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_boot_estimates_and_disagreeing_live_identity_never_prove_reboot() {
+        const CURRENT: &str = "win-boot-v2:134409888000000000";
+        const PREVIOUS: &str = "win-boot-v2:134409887000000000";
+        let recorded = Recorder {
+            boot_id: CURRENT.into(),
+            pid: 42,
+            pid_start: "win-v2:134409889000000032".into(),
+            host_id: "test".into(),
+            acquired_at: "2026-12-05T00:00:00.000Z".into(),
+        };
+        let prove = |recorded: &Recorder, boot: &str, process| {
+            classify(
+                recorded,
+                &RecorderObservation {
+                    boot_before: Some(boot.into()),
+                    boot_after: Some(boot.into()),
+                    process,
+                },
+            )
+        };
+        let live = || ProcessStart::Present(recorded.pid_start.clone());
+        assert_eq!(prove(&recorded, CURRENT, live()), RecorderProof::Alive);
+        assert_eq!(prove(&recorded, PREVIOUS, live()), RecorderProof::Unproven);
+        assert_eq!(
+            prove(&recorded, PREVIOUS, ProcessStart::Absent),
+            RecorderProof::DifferentBoot
+        );
+        assert_eq!(
+            prove(&recorded, "win-boot-v2:0", ProcessStart::Absent),
+            RecorderProof::Unproven
+        );
+        let legacy = Recorder {
+            boot_id: "win-boottime:1796515200".into(),
+            pid_start: "win-v1:1796515200".into(),
+            ..recorded.clone()
+        };
+        assert_eq!(prove(&legacy, CURRENT, live()), RecorderProof::Unproven);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_independent_boot_observations_agree_across_tick_boundaries() {
+        let first = windows_boot_id().await.expect("Windows boot timestamp");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = windows_boot_id().await.expect("Windows boot timestamp");
+        assert_eq!(first, second);
+        let owner = local_recorder("test-windows", "2026-12-05T00:00:00.000Z")
+            .await
+            .expect("Windows recorder");
+        assert_eq!(owner.boot_id, first);
+        assert_eq!(prove(&owner).await, RecorderProof::Alive);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_can_record_a_quick_child_while_its_owner_holds_the_handle() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(
+            peer_store::windows_system_directory()
+                .unwrap()
+                .join("cmd.exe"),
+        )
+        .args(["/d", "/c", "exit", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let recorder = process_recorder(pid, "test-windows", "2026-12-05T00:00:00.000Z")
+            .await
+            .expect("the retained process handle keeps its creation time queryable");
+        assert_eq!(recorder.pid, pid);
+        assert!(recorder.pid_start.starts_with("win-v2:"));
+    }
+
     #[test]
     fn macos_start_versions_and_invalid_values_never_masquerade_as_pid_reuse() {
         for (old, current, expected) in [
@@ -502,6 +675,12 @@ mod tests {
         let mut changed = r;
         changed.pid_start = if let Some((sec, micros)) = macos_start(&changed.pid_start) {
             format!("macos-v2:{}:{micros}", sec + 1)
+        } else if let Some(ticks) = changed
+            .pid_start
+            .strip_prefix("win-v2:")
+            .and_then(windows_filetime)
+        {
+            format!("win-v2:{}", ticks + 1)
         } else {
             "not-the-current-start".into()
         };
