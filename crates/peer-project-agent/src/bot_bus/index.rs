@@ -99,9 +99,26 @@ impl BotRuntime {
 #[derive(Default)]
 pub struct ActiveRuntimeIndex {
     pub(super) bots: HashMap<String, BotRuntime>,
+    revision: [Option<(u64, std::time::SystemTime)>; 2],
 }
 impl ActiveRuntimeIndex {
+    fn revision(home: &Path) -> [Option<(u64, std::time::SystemTime)>; 2] {
+        let registry = ProjectRegistry::new(home);
+        [
+            registry.file_path(),
+            &home.join(crate::global_preferences::SETTINGS),
+        ]
+        .map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        })
+    }
+    pub(super) fn changed(&self, home: &Path) -> bool {
+        self.revision != Self::revision(home)
+    }
     pub fn refresh(&mut self, home: &Path) -> Result<()> {
+        let revision = Self::revision(home);
+        let global_visible = crate::global_bot_preferences(home)?.visible;
         let registry = ProjectRegistry::new(home);
         let profiles = BotProfileStore::new(home);
         let teams = crate::bot_teams::read_teams(home)?;
@@ -116,6 +133,9 @@ impl ActiveRuntimeIndex {
             let Some(p) = profiles.read_strict(&id)?.filter(|p| p.is_active()) else {
                 continue;
             };
+            if p.is_global() && !global_visible {
+                continue;
+            }
             let team = members.get(id.as_str());
             let mut repos: Vec<_> = project.remote_alias.into_iter().collect();
             repos.push(project.real_path);
@@ -142,6 +162,7 @@ impl ActiveRuntimeIndex {
             );
         }
         self.bots = bots;
+        self.revision = revision;
         Ok(())
     }
     pub(super) fn bind_workers(&mut self, workers: Vec<WorkerRegistration>) {

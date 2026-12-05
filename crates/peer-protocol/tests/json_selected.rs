@@ -77,7 +77,8 @@ fn null_duplicate_and_byte_node_key_limits_are_explicit() {
         project_json_selected_reader(b"null".as_slice(), &ROOT, limits(), None),
         Err(ProjectionError::InvalidJson)
     ));
-    let root = S::Object(&[("tasks", S::Each(&TASKS))]);
+    let fields = [("tasks", S::Each(&TASKS))];
+    let root = S::Object(&fields);
     assert!(
         project_json_selected_reader(
             br#"{"tasks":[[{"status":"running"}]]}"#.as_slice(),

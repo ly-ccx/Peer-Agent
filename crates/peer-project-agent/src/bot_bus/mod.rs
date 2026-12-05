@@ -125,6 +125,7 @@ impl BotBus {
         if guard
             .1
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            || guard.0.changed(&self.home)
         {
             guard.0.refresh(&self.home)?;
             guard.1 = Some(Instant::now());

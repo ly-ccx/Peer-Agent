@@ -92,7 +92,12 @@ pub(crate) fn execute(
         "local.bus.list_bots" => {
             let _: Empty = args(value, wire::PACKET_BYTES)?;
             let mut result = bus.list()?;
-            let passive = bus.store.transaction(|tx| tx.read_passive(me, now()))?;
+            let (passive, awaiting) = bus.store.transaction(|tx| {
+                Ok((tx.read_passive(me, now())?, tx.awaiting_replies(me, now())?))
+            })?;
+            if !awaiting.is_empty() {
+                result["awaitingReplies"] = json!(awaiting);
+            }
             if !passive.is_empty() {
                 result["passiveInbox"] = json!(passive);
             }

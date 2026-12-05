@@ -224,6 +224,25 @@ fn adr151_g04_g05_g06_real_process_admission() {
             .code,
         "LEASE_WORKERS_STILL_ACTIVE"
     );
+    let eta = || {
+        serde_json::from_value(
+            json!({"deliveryId":env[0].delivery_id,"disposition":"yielding_with_eta","etaMs":500,
+        "fencingTokenAcked":token,"summary":"Finishing the current managed build"}),
+        )
+        .unwrap()
+    };
+    BotMailHub(&f.bus).reply(b, "reply", eta()).unwrap();
+    assert_eq!(
+        BotMailHub(&f.bus).reply(b, "reply", eta()).unwrap()["replayed"],
+        true
+    );
+    assert_eq!(
+        f.bus
+            .store
+            .transaction(|tx| tx.awaiting_replies(b, now()))
+            .unwrap()[0]["deliveryId"],
+        env[0].delivery_id
+    );
     drop(active);
     BotMailHub(&f.bus).reply(b, "reply", ack()).unwrap();
     assert_eq!(
@@ -651,4 +670,87 @@ fn adr151_deadlines_mute_busy_retry_and_causal_hops() {
     }
     let trace = f.bus.store.transaction(|tx| tx.trace(0, 100)).unwrap();
     assert!(trace.iter().any(|e| e.kind == wire::LOOP));
+}
+
+#[test]
+fn adr151_crashing_lease_holder() {
+    let Some(path) = std::env::var_os("PEER_ADR151_LEASE_OWNER_HOME") else {
+        return;
+    };
+    let home = PathBuf::from(path);
+    let bot = std::env::var("PEER_ADR151_LEASE_OWNER_BOT").unwrap();
+    let host = NativeProjectHost::new(&home, "lease-owner", Some(1)).unwrap();
+    host.ensure_lease(&bot).unwrap();
+    let bus = host.supervisor().scheduler().bus().unwrap();
+    let granted = HostResourceLease(bus)
+        .request(
+            &bot,
+            &host.lease_epoch(&bot).unwrap(),
+            HostResourceKind::GpuExclusive,
+            600_000,
+            false,
+        )
+        .unwrap();
+    assert_eq!(granted["lease"]["state"], "active");
+    std::fs::write(home.join("owner-active"), "active").unwrap();
+    std::thread::park_timeout(Duration::from_secs(25));
+}
+#[test]
+fn adr151_g05_owner_process_exit_releases_waiting_host() {
+    let f = Fixture::new(2);
+    let exe = std::env::current_exe().unwrap();
+    let mut holder = Command::new(&exe)
+        .args(["--exact", "bot_bus::tests::adr151_crashing_lease_holder"])
+        .env("PEER_ADR151_LEASE_OWNER_HOME", f.home.path())
+        .env("PEER_ADR151_LEASE_OWNER_BOT", &f.ids[0])
+        .spawn()
+        .unwrap();
+    let wait = |file: &str| {
+        let start = Instant::now();
+        while !f.home.path().join(file).exists() {
+            assert!(start.elapsed() < Duration::from_secs(10), "missing {file}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("owner-active");
+    let mut waiter = Command::new(&exe)
+        .args(["--exact", "bot_bus::tests::adr151_process_participant"])
+        .env("PEER_BUS_TEST_HOME", f.home.path())
+        .env("PEER_BUS_TEST_RECIPIENT", &f.ids[1])
+        .spawn()
+        .unwrap();
+    wait("child-queued");
+    assert!(!f.home.path().join("child-ran").exists());
+    let start = Instant::now();
+    holder.kill().unwrap();
+    assert!(!holder.wait().unwrap().success());
+    assert!(waiter.wait().unwrap().success());
+    assert!(f.home.path().join("child-ran").exists());
+    assert!(
+        f.bus
+            .store
+            .transaction(|tx| tx.active_leases())
+            .unwrap()
+            .is_empty()
+    );
+    println!(
+        "G05 killed_owner_processes=1 resumed_queued_hosts=1 crash_recovery_ms={} deadlocks=0",
+        start.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn adr151_newly_registered_bot_is_immediately_routable() {
+    let f = Fixture::new(1);
+    assert_eq!(f.bus.list().unwrap()["bots"].as_array().unwrap().len(), 1);
+    let host = NativeProjectHost::new(f.home.path(), "fresh", Some(1)).unwrap();
+    let workspace = TempDir::new().unwrap();
+    let (new, _) = host.bind_workspace(workspace.path(), Some("New")).unwrap();
+    let request=serde_json::from_value(json!({"recipientBotId":new.workspace_id,"mailKind":"status","title":"Hello","summary":"Ready","idempotencyKey":"new"})).unwrap();
+    assert!(
+        BotMailHub(&f.bus)
+            .send(&f.ids[0], "run", None, request)
+            .unwrap()["deliveryId"]
+            .is_string()
+    );
 }

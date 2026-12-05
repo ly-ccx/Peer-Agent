@@ -55,6 +55,16 @@ impl BusTransaction<'_> {
         )
     }
 
+    pub fn awaiting_replies(&self, bot: &str, at: i64) -> Result<Vec<serde_json::Value>> {
+        let mut stmt=self.sql.prepare_cached("SELECT id,correlation,deadline FROM bus_deliveries
+            WHERE recipient=?1 AND state='awaiting_async_reply' AND expires>?2 AND deadline>?2 ORDER BY deadline,id LIMIT 64")?;
+        Ok(stmt
+            .query_map(params![bot, at], |r| {
+                Ok(serde_json::json!({"deliveryId":r.get::<_,String>(0)?,
+            "correlationId":r.get::<_,String>(1)?,"replyDeadlineMs":r.get::<_,i64>(2)?}))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn read_passive(&self, bot: &str, at: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
         let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope FROM bus_deliveries d JOIN bus_messages m ON d.message=m.id
             WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=0 AND d.expires>?2 AND d.ready<=?2
@@ -184,7 +194,7 @@ impl BusTransaction<'_> {
         if env.recipient_bot_id != bot {
             return Err("BUS_NOT_RECIPIENT".into());
         }
-        if state == "completed" {
+        if matches!(state.as_str(), "completed" | "awaiting_async_reply") {
             let prior: Option<Vec<u8>> = self.query_row(
                 "SELECT receipt FROM bus_deliveries WHERE id=?1",
                 [&ack.delivery_id],
@@ -208,9 +218,20 @@ impl BusTransaction<'_> {
         {
             return Err("BUS_REPLY_CLOSED".into());
         }
+        let next = if ack.disposition == wire::ReplyDisposition::YieldingWithEta
+            && ack.local_resources_clear != Some(true)
+        {
+            "awaiting_async_reply"
+        } else {
+            "completed"
+        };
         self.execute(
-            "UPDATE bus_deliveries SET state='completed',receipt=?2 WHERE id=?1",
-            params![ack.delivery_id, wire::bounded(ack, wire::REPLY_BYTES)?],
+            "UPDATE bus_deliveries SET state=?3,receipt=?2 WHERE id=?1",
+            params![
+                ack.delivery_id,
+                wire::bounded(ack, wire::REPLY_BYTES)?,
+                next
+            ],
         )?;
         self.audit(now, "replied", &ack.delivery_id, bot)?;
         Ok(Some(DeliveryAction {
