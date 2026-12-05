@@ -305,6 +305,7 @@ pub struct ProjectHostRuntime {
     settings: Mutex<HostRuntimeSettings>,
     groups: groups::ActiveGroups,
     routine_clock: OnceLock<crate::server::RoutineClock>,
+    routine_timeout: OnceLock<Duration>,
     active_routines: Mutex<HashMap<String, CancellationToken>>,
     active_turns: Mutex<HashMap<String, ActiveTurnEntry>>,
     parked_turns: ParkedTurns,
@@ -380,6 +381,7 @@ impl ProjectHostRuntime {
             settings: Mutex::new(HostRuntimeSettings::default()),
             groups: groups::ActiveGroups::default(),
             routine_clock: OnceLock::new(),
+            routine_timeout: OnceLock::new(),
             active_routines: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             parked_turns: ParkedTurns::default(),
@@ -2791,6 +2793,9 @@ mod yielded_turn_tests {
     async fn stop_response_during_yield_handoff_prevents_next_dispatch() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
+        for index in 0..14 {
+            std::fs::create_dir(workspace.path().join(format!("handoff-{index}"))).unwrap();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
@@ -2824,7 +2829,7 @@ mod yielded_turn_tests {
                 }
                 let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
                     "index":0,"id":format!("handoff-{i}"),"type":"function",
-                    "function":{"name":"list_files","arguments":"{\"path\":\".\"}"}
+                    "function":{"name":"list_files","arguments":json!({"path":format!("handoff-{i}")}).to_string()}
                 }]},"finish_reason":"tool_calls"}]});
                 let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
                 let response = format!(

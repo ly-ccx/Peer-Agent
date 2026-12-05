@@ -782,7 +782,7 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
                     &sse_tool_call_response(
                         &format!("rpc-yield-{idx}"),
                         "list_files",
-                        r#"{"path":"."}"#,
+                        &json!({"path":format!("round-{idx}")}).to_string(),
                     ),
                 )
                 .await;
@@ -803,6 +803,9 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
     let ws_dir = temp.path().join("ws-yield");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws_dir).unwrap();
+    for index in 0..14 {
+        fs::create_dir(ws_dir.join(format!("round-{index}"))).unwrap();
+    }
     let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
     client
         .call(

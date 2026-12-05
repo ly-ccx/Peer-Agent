@@ -26,6 +26,7 @@ struct Host {
     cancel_after_wait: bool,
     mutate_after_wait: bool,
     mutate_model_after_wait: bool,
+    estimate_compaction: bool,
     run: peer_store::ConversationExecutionToken,
 }
 impl CognitionHost for Host {
@@ -43,13 +44,18 @@ impl CognitionHost for Host {
         self.admitted += 1;
         Ok(())
     }
+    fn compact_from_wire_estimate(&self) -> bool {
+        self.estimate_compaction
+    }
     fn assemble(&self, continuity: &[Value]) -> Result<Value, HostError> {
         // An explicitly synthetic registered-Source result. The common pipeline
         // has no Goal source to fall back to and cannot invent one for this Host.
-        Ok(
-            json!({"rendered":"Synthetic Context Source: no Goal or capability grant.",
-            "snapshot":{"conversationId":self.conversation},"continuity":continuity}),
-        )
+        let mut rendered = "Synthetic Context Source: no Goal or capability grant.".to_owned();
+        if self.estimate_compaction && !continuity.is_empty() {
+            rendered.push_str(&json!(continuity).to_string());
+        }
+        Ok(json!({"rendered":rendered,
+            "snapshot":{"conversationId":self.conversation},"continuity":continuity}))
     }
     fn observe(
         &mut self,
@@ -181,6 +187,7 @@ fn host() -> (tempfile::TempDir, Host) {
         cancel_after_wait: false,
         mutate_after_wait: false,
         mutate_model_after_wait: false,
+        estimate_compaction: false,
         run,
     };
     (root, host)
@@ -305,6 +312,76 @@ fn request<'a>(
         owned,
         external,
     }
+}
+
+#[tokio::test]
+async fn delegated_wire_pressure_compacts_repeatedly_without_provider_counts() {
+    let (root, mut host) = host();
+    host.estimate_compaction = true;
+    let stream = |text: &str| {
+        let model =
+            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
+        response(
+            "text/event-stream",
+            &format!("data: {model}\n\ndata: [DONE]\n\n"),
+        )
+    };
+    let (base, server) = exchanges(vec![
+        stream("First group of settled facts."),
+        stream("Continue work."),
+        stream("Second group of settled facts."),
+        stream("Finished."),
+    ]);
+    let model = native_model(&base, Wire::Chat).with_context_window(Some(4_000));
+    let mut pipeline =
+        ContextPipeline::open(root.path(), &host.conversation, "fixture", &model).unwrap();
+    let mut accounting = RuntimeUsageAccounting::default();
+    let tools = json!([]);
+    let cancel = CancellationToken::new();
+    let store = ConversationStore::new(root.path());
+    for cycle in 0..2 {
+        let history = store.read_execution_history(&host.conversation).unwrap();
+        let fact = format!("Cycle {cycle} evidence {}", "x".repeat(8_000));
+        store
+            .commit_execution_message(
+                &history,
+                &json!({"id":format!("facts-{cycle}"),"role":"assistant","content":fact}),
+                &now(),
+                None,
+            )
+            .unwrap();
+        let result = pipeline
+            .request(
+                &mut host,
+                &request(root.path(), &model, &tools, &cancel, &cancel),
+                &mut accounting,
+            )
+            .await
+            .unwrap();
+        assert!(!result.turn.content.is_empty());
+    }
+    let captures = server.join().unwrap();
+    for (index, (_, body)) in captures.iter().enumerate() {
+        let wire: Value = serde_json::from_slice(body).unwrap();
+        let rendered = wire["messages"].to_string();
+        if index % 2 == 1 {
+            assert!(rendered.contains("Original saved input"));
+            assert!(rendered.contains("group of settled facts"));
+            assert!(!rendered.contains(&"x".repeat(100)));
+        }
+    }
+    assert_eq!(host.admitted, 4);
+    assert_eq!(accounting.snapshot().provider_request_count, 4);
+    let history = store.read_execution_history(&host.conversation).unwrap();
+    assert_eq!(
+        history
+            .history
+            .messages
+            .iter()
+            .filter(|row| row["_compaction"].is_object())
+            .count(),
+        2,
+    );
 }
 
 #[tokio::test]

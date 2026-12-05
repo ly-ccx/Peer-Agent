@@ -188,6 +188,8 @@ pub struct CodexAppServerHarness {
     items: BTreeMap<String, Value>,
     frames: VecDeque<Value>,
     poisoned: bool,
+    progress: crate::progress::StallDetector,
+    approved_items: BTreeMap<String, Value>,
 }
 fn wire_id(v: &Value) -> Result<String, &'static str> {
     v.as_str()
@@ -217,6 +219,8 @@ impl CodexAppServerHarness {
             items: Default::default(),
             frames: Default::default(),
             poisoned: false,
+            progress: Default::default(),
+            approved_items: BTreeMap::new(),
         })
     }
     pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
@@ -258,6 +262,58 @@ impl CodexAppServerHarness {
     async fn decision(&mut self, id: &Value, allow: bool) -> Result<(), &'static str> {
         self.cli.send(&json!({"jsonrpc":"2.0","id":id,"result":{"decision":if allow{"accept"}else{"decline"}}})).await.map_err(|_|"runtime_disconnected")
     }
+    async fn observe_settled_item(&mut self, id: &str, result: &Value) -> Result<(), &'static str> {
+        use crate::progress::{ProgressDecision, ProgressFact, STALLED};
+        let Some(started) = self.approved_items.remove(id) else {
+            return Ok(());
+        };
+        if started["type"] != result["type"] {
+            return Err("runtime_invalid_frame");
+        }
+        let (name, args, output) = match result["type"].as_str() {
+            Some("commandExecution") => (
+                "codex.commandExecution",
+                json!({"command":started["command"],"cwd":started["cwd"]}),
+                json!({"exitCode":result["exitCode"],"stdout":result["aggregatedOutput"]}),
+            ),
+            Some("fileChange") => (
+                "codex.fileChange",
+                json!({"changes":started["changes"]}),
+                json!({"changes":result["changes"]}),
+            ),
+            _ => return Ok(()),
+        };
+        let status = if result["status"] == "completed" {
+            "success"
+        } else {
+            "failed"
+        };
+        let fact =
+            ProgressFact::settled(name, &args, &json!({"status":status,"output":output}), id);
+        let decision = self.progress.settle_round(fact);
+        self.transcript
+            .as_ref()
+            .ok_or("runtime_receipt_required")?
+            .record_progress(
+                self.attempt.as_ref().ok_or("runtime_invalid_identity")?,
+                &self.progress,
+                decision,
+            )?;
+        match decision {
+            ProgressDecision::Continue => Ok(()),
+            ProgressDecision::Remind => {
+                self.request(
+                    "turn/steer",
+                    json!({"threadId":self.thread,"expectedTurnId":self.turn,
+                    "input":[{"type":"text","text":self.progress.reminder()}]}),
+                )
+                .await?;
+                Ok(())
+            }
+            ProgressDecision::Stalled => Err(STALLED),
+        }
+    }
+
     async fn next(&mut self) -> Result<CodexObservation, &'static str> {
         for _ in 0..256 {
             let frame = match self.frames.pop_front() {
@@ -344,6 +400,7 @@ impl CodexAppServerHarness {
                 self.transcript = None;
                 self.turn = None;
                 self.items.clear();
+                self.approved_items.clear();
                 self.seen.clear();
                 return Ok(CodexObservation::Completed {
                     attempt: self
@@ -368,6 +425,7 @@ impl CodexAppServerHarness {
                         self.items.insert(key, item.clone());
                     } else {
                         self.items.remove(&key);
+                        self.observe_settled_item(&key, item).await?;
                     }
                     return Ok(CodexObservation::Item {
                         completed: method == "item/completed",
@@ -418,6 +476,15 @@ impl CodexAppServerHarness {
                 transcript,
                 input,
             } if self.attempt.is_none() && self.thread.is_some() => {
+                self.progress = transcript.progress(&identity)?;
+                if self.progress.stalled() {
+                    return Err(crate::progress::STALLED);
+                }
+                let input = if self.progress.reminder_pending() {
+                    format!("{input}\n\n{}", self.progress.reminder())
+                } else {
+                    input
+                };
                 let params = json!({"threadId":self.thread,"input":[{"type":"text","text":input}],"model":identity.model,"effort":identity.effort});
                 transcript.begin(
                     &identity,
@@ -480,8 +547,12 @@ impl CodexAppServerHarness {
                             )
                         })
                     });
-                self.decision(&p.rpc_id, valid && permitted && within_scope)
-                    .await?;
+                let allow = valid && permitted && within_scope && self.approved_items.len() < 32;
+                self.decision(&p.rpc_id, allow).await?;
+                if allow {
+                    self.approved_items
+                        .insert(wire_id(&p.proposed["id"])?, p.proposed);
+                }
                 if !valid {
                     return Err("runtime_approval_expired");
                 }
@@ -523,7 +594,9 @@ impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
                 .stop()
                 .await
                 .map_err(|_| "runtime_stop_unconfirmed")?;
-            if self.attempt.is_some() {
+            if self.attempt.is_some()
+                && result.as_ref().err().copied() != Some(crate::progress::STALLED)
+            {
                 return Err("runtime_attempt_effect_unknown");
             }
         }

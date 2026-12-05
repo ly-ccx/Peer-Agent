@@ -50,6 +50,7 @@ pub mod registry;
 pub mod reply;
 pub mod routine_migration;
 pub mod routine_schedule;
+mod routine_tools;
 pub mod routines;
 pub mod runner;
 mod runtime_binding;

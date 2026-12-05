@@ -83,7 +83,7 @@ impl Worker {
         }
     }
 
-    fn includes(&self, row: &Value) -> bool {
+    pub(super) fn includes(&self, row: &Value) -> bool {
         row[self.lease.tag()] == self.lease.id()
     }
 }

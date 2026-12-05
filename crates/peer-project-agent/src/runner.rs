@@ -16,7 +16,7 @@ mod provider_checkpoint;
 mod reply_trace;
 use peer_protocol::reply_trace::{ReplyTraceModelSpan, ReplyTraceTool};
 use reply_trace::ModelTrace;
-mod tool_preview;
+pub(crate) mod tool_preview;
 use provider_checkpoint::ProviderCheckpoint;
 use tool_preview::{INPUT_LIMIT, PreviewBudget, RESULT_LIMIT, ToolPreview};
 
@@ -78,12 +78,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USER_MAX_BOT_ROUNDS: usize = 14;
-const USER_MAX_BOT_TOOL_CALLS: usize = 28;
+// Fair scheduling slice. The next slice continues the same input and has no
+// cumulative default step ceiling.
+const USER_SLICE_ROUNDS: usize = 14;
 // Keep exhaustion bounded across scheduling slices, not just within one slice.
-const MAX_USER_YIELD_RESUMES: u64 = 2;
-const WAKE_MAX_BOT_ROUNDS: usize = 8;
-const WAKE_MAX_BOT_TOOL_CALLS: usize = 16;
 const MAX_BOT_HISTORY_MESSAGES: usize = 40;
 const MAX_STREAM_TEXT_BYTES: usize = 32_000;
 const MAX_PUBLIC_UPDATES: usize = 100;
@@ -276,14 +274,17 @@ pub struct ProjectAgentRunner {
     last_workspace_id: Mutex<Option<String>>,
     retry_delays_ms: Mutex<Vec<u64>>,
     projection_mode: Mutex<ToolProjectionMode>,
-    activities: Mutex<Activities>,
+    activities: Arc<Mutex<Activities>>,
     statuses: Arc<Mutex<HashMap<String, String>>>,
     activity_listener: Mutex<Option<ActivityListener>>,
     page_changed_listener: Mutex<Option<crate::pages::tools::PageChangedListener>>,
+    wake_timeout: Mutex<std::time::Duration>,
+    routine_hooks: Mutex<crate::routines::RoutineToolHooks>,
     direct_permission_factory: Mutex<Option<DirectPermissionFactory>>,
 }
 
 tokio::task_local! {
+    static WAKE_DEADLINE: Arc<peer_runtime::background_deadline::BackgroundDeadline>;
     static TURN_CONVERSATION: String;
 }
 
@@ -323,11 +324,32 @@ impl ProjectAgentRunner {
             last_workspace_id: Mutex::new(None),
             retry_delays_ms: Mutex::new(SAME_PROVIDER_RETRY_DELAYS_MS.to_vec()),
             projection_mode: Mutex::new(ToolProjectionMode::from_env()),
-            activities: Mutex::new(Activities::default()),
+            activities: Arc::default(),
             statuses: Arc::new(Mutex::new(HashMap::new())),
             activity_listener: Mutex::new(None),
             page_changed_listener: Mutex::new(None),
             direct_permission_factory: Mutex::new(None),
+            wake_timeout: Mutex::new(peer_runtime::background_deadline::UNATTENDED_TIMEOUT),
+            routine_hooks: Mutex::default(),
+        }
+    }
+
+    pub fn set_wake_timeout(&self, timeout: std::time::Duration) {
+        if let Ok(mut value) = self.wake_timeout.lock() {
+            *value = timeout;
+        }
+    }
+
+    pub fn set_routine_tool_hooks(
+        &self,
+        clock: crate::routines::RoutineClock,
+        changed: crate::routines::RoutineChanged,
+    ) {
+        if let Ok(mut hooks) = self.routine_hooks.lock() {
+            *hooks = crate::routines::RoutineToolHooks {
+                clock,
+                changed: Some(changed),
+            };
         }
     }
 
@@ -677,17 +699,20 @@ impl ProjectAgentRunner {
             };
         }
         let reason_for_breaker = display_reason.unwrap_or(code);
-        let outcome = self.breaker_store.record_failure(
-            ctx.workspace_id,
-            ctx.turn_id,
-            reason_for_breaker,
-            Some(ctx.provider_scope),
-            None,
-            ctx.now_ms,
-        );
+        let outcome =
+            (code != "WAKE_TIMEOUT" && code != peer_runtime::progress::STALLED).then(|| {
+                self.breaker_store.record_failure(
+                    ctx.workspace_id,
+                    ctx.turn_id,
+                    reason_for_breaker,
+                    Some(ctx.provider_scope),
+                    None,
+                    ctx.now_ms,
+                )
+            });
         let (tripped, open_until) = match outcome {
-            Ok(out) => (out.tripped, out.open_until),
-            Err(_) => (false, None),
+            Some(Ok(out)) => (out.tripped, out.open_until),
+            _ => (false, None),
         };
         let (content, mut meta) = if tripped {
             let mut m = json!({
@@ -1343,6 +1368,8 @@ fn compaction_marker(msg: &Value) -> Option<&Value> {
 
 struct LoadedBotHistory {
     continuity_summary: Option<String>,
+    continuity_memory_free: bool,
+    continuity_refs: Vec<peer_protocol::memory::MemoryRef>,
     compaction_epoch: u64,
     live_messages: Vec<Value>,
     committed_message_ids: Vec<Option<String>>,
@@ -1351,25 +1378,57 @@ struct LoadedBotHistory {
 fn load_bot_history(
     data_home: &Path,
     workspace_id: &str,
+    conversation_id: &str,
     history_messages: &[Value],
 ) -> LoadedBotHistory {
     let mut continuity_summary = None;
+    let mut continuity_memory_free = false;
+    let mut continuity_refs = Vec::new();
     let mut compaction_epoch = 0u64;
     let selected: Vec<&Value> = if let Some(boundary) = history_messages
         .iter()
         .rposition(|m| compaction_marker(m).is_some())
     {
         let marker = compaction_marker(&history_messages[boundary]).unwrap();
-        continuity_summary = [
-            marker["summary"].as_str(),
-            marker["handoffContent"].as_str(),
-            history_messages[boundary]["content"].as_str(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .map(str::to_owned);
+        let source = &history_messages[boundary]["meta"]["compactionSource"];
+        continuity_memory_free = source["memoryFree"] == true;
+        let admitted_refs = (|| {
+            let epoch = source["memoryEpoch"].as_u64()?;
+            let policy = crate::memory::policy::effective_memory_policy(data_home, workspace_id);
+            if !policy.use_memory || policy.policy_epoch != epoch {
+                return None;
+            }
+            let refs: Vec<peer_protocol::memory::MemoryRef> =
+                serde_json::from_value(source["refs"].clone()).ok()?;
+            let workspace = crate::ProjectRegistry::new(data_home)
+                .get(workspace_id)
+                .ok()??;
+            if !crate::memory::proposal::refs_current(
+                data_home,
+                workspace_id,
+                Path::new(&workspace.path),
+                &refs,
+            ) || crate::matter::MatterService::new(data_home)
+                .admits_memory(&refs)
+                .is_err()
+            {
+                return None;
+            }
+            Some(refs)
+        })();
+        if continuity_memory_free || admitted_refs.is_some() {
+            continuity_refs = admitted_refs.unwrap_or_default();
+            continuity_summary = [
+                marker["summary"].as_str(),
+                marker["handoffContent"].as_str(),
+                history_messages[boundary]["content"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_owned);
+        }
         compaction_epoch = marker["historySelection"]["compactionEpoch"]
             .as_u64()
             .unwrap_or(0);
@@ -1391,9 +1450,17 @@ fn load_bot_history(
         history_messages.iter().collect()
     };
 
+    let own_global_conversation = BotProfileStore::new(data_home)
+        .read(workspace_id)
+        .is_some_and(|p| {
+            p.is_global() && p.agent_conversation_id.as_deref() == Some(conversation_id)
+        });
     let filtered: Vec<&Value> = selected
         .into_iter()
-        .filter(|message| history::model_row(message))
+        .filter(|message| {
+            history::model_row(message)
+                && (message["meta"]["crossProjectObservation"] != true || own_global_conversation)
+        })
         .rev()
         .take(MAX_BOT_HISTORY_MESSAGES)
         .collect::<Vec<_>>()
@@ -1419,16 +1486,21 @@ fn load_bot_history(
             if cleaned.trim().is_empty() {
                 continue;
             }
-            live_messages.push(json!({
-                "role": m["role"],
-                "content": cleaned,
-            }));
+            let mut projected = json!({"role": m["role"], "content": cleaned});
+            if history::public_observation_reply(m) {
+                projected["meta"] = m["meta"].clone();
+                projected["kind"] = m["kind"].clone();
+                projected["memorySourceAdmission"] = json!("blocked");
+            }
+            live_messages.push(projected);
             committed_message_ids.push(m["id"].as_str().map(str::to_owned));
         }
     }
 
     LoadedBotHistory {
         continuity_summary,
+        continuity_memory_free,
+        continuity_refs,
         compaction_epoch,
         live_messages,
         committed_message_ids,
@@ -1673,14 +1745,6 @@ fn flatten_history_for_prose_synthesis(messages: &[Value]) -> Vec<Value> {
     }
     flush_observations(&mut out, &mut pending_observations);
     out
-}
-
-fn estimate_prompt_chars(system_prompt: &str, messages: &[Value]) -> usize {
-    let mut total = system_prompt.len();
-    for msg in messages {
-        total += msg.to_string().len();
-    }
-    total
 }
 
 enum NaturalReplyOutcome {
@@ -1948,12 +2012,13 @@ struct TurnCompactionOutcome {
     memory_free: bool,
 }
 
+const COMPACTION_DUE: &str = "bot_context_compaction_due";
 const MEMORY_ADMISSION_CHANGED: &str = "memory_policy_changed_before_send";
 
 #[derive(Clone, Copy)]
 enum ModelRequestShape {
     Standard,
-    FinalToolRound,
+    CompactAtContextPressure,
     Synthesis,
     ProseSynthesisRetry,
 }
@@ -1961,12 +2026,11 @@ enum ModelRequestShape {
 impl ModelRequestShape {
     fn system_prompt(self, base: &str) -> std::borrow::Cow<'_, str> {
         let instruction = match self {
-            Self::Standard => return std::borrow::Cow::Borrowed(base),
-            Self::FinalToolRound => {
-                "FINAL TOOL ROUND NOTICE:\nThis is your last tool round for this turn. Do NOT start further exploratory reads. For new delegated work, call `create_matter` if needed. If the Matter already exists and is your frozen target, call `dispatch_matter_run`. Report only confirmed receipts. Use `spawn_session` for explicit without-Matter or legacy continuations. Deliver your final reply directly in natural language, or output NO_REPLY for a quiet background wake."
+            Self::Standard | Self::CompactAtContextPressure => {
+                return std::borrow::Cow::Borrowed(base);
             }
             Self::Synthesis | Self::ProseSynthesisRetry => {
-                "FINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response because the per-turn tool-round limit has been reached. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
+                "FINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
             }
         };
         std::borrow::Cow::Owned(format!("{base}\n\n{instruction}"))
@@ -2039,7 +2103,7 @@ impl MemorySendContext {
         self.memory_free_calls
             .extend(calls.iter().filter_map(|call| {
                 let name = call["name"].as_str()?;
-                if name.starts_with("memory_") {
+                if name.starts_with("memory_") || name.starts_with("local.memory.") {
                     return None;
                 }
                 call["id"].as_str().map(str::to_owned)
@@ -2098,6 +2162,9 @@ impl MemorySendContext {
             .iter()
             .filter_map(|message| match message["role"].as_str() {
                 Some("user") => Some(message.clone()),
+                Some("assistant") if history::public_observation_reply(message) => {
+                    Some(json!({"role":"assistant","content":message["content"]}))
+                }
                 Some("assistant") => {
                     let calls: Vec<_> = message["toolCalls"]
                         .as_array()?
@@ -2213,6 +2280,11 @@ impl ProjectAgentRunner {
                         }),
                     )
                     .await?;
+                if matches!(shape, ModelRequestShape::CompactAtContextPressure)
+                    && request.project_context_pressure()
+                {
+                    return Err(ModelError::new(COMPACTION_DUE));
+                }
                 request.check_project_context_estimate()?;
                 prepared = Some(request);
             }
@@ -2435,7 +2507,7 @@ impl ProjectAgentRunner {
         model: &NativeModel,
         conv_store: &ConversationStore,
         conversation_id: &str,
-        continuity_summary: Option<&str>,
+        continuity: (Option<&str>, bool),
         compaction_epoch: &mut u64,
         live_messages: &mut Vec<Value>,
         committed_ids: &mut Vec<Option<String>>,
@@ -2445,32 +2517,56 @@ impl ProjectAgentRunner {
         workspace_id: &str,
         memory: &MemorySendContext,
     ) -> Result<Option<TurnCompactionOutcome>, ModelError> {
-        let Some(last_user_idx) = live_messages.iter().rposition(|m| m["role"] == "user") else {
+        let Some(anchor_start) = live_messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, row)| row["role"] == "user" && row["hostProgressReminder"] != true)
+            .map(|(index, _)| {
+                let mut start = index;
+                while start > 0 && live_messages[start - 1]["role"] == "user" {
+                    start -= 1;
+                }
+                start
+            })
+        else {
             return Ok(None);
         };
-        let split_at = if last_user_idx > 0 {
-            last_user_idx
+        // First move older turns to the summary. Later rounds can also move
+        // earlier same-turn tool batches, leaving every current input and the
+        // latest complete batch in the native history window.
+        let compact = if anchor_start > 0 {
+            0..anchor_start
         } else {
-            // Same-turn tool-loop overflow: retain initial user prompt and latest round pair.
-            let Some(tail_start) = live_messages[1..]
+            let first_tool = live_messages
                 .iter()
-                .rposition(|m| m["role"] == "assistant")
-                .map(|i| i + 1)
-                .filter(|&idx| idx > 1)
-            else {
+                .position(|row| row["toolCalls"].is_array());
+            let last_tool = live_messages
+                .iter()
+                .rposition(|row| row["toolCalls"].is_array());
+            let (Some(first), Some(last)) = (first_tool, last_tool) else {
                 return Ok(None);
             };
-            tail_start
+            first..last
         };
-        let old_slice = if last_user_idx > 0 {
-            live_messages[..split_at].to_vec()
-        } else {
-            live_messages[1..split_at].to_vec()
-        };
+        if compact.is_empty() {
+            return Ok(None);
+        }
+        let old_slice: Vec<_> = live_messages[compact.clone()]
+            .iter()
+            .filter(|row| {
+                row["memorySourceAdmission"] != "blocked" && row["hostProgressReminder"] != true
+            })
+            .cloned()
+            .collect();
         let current = || memory.is_current(&self.data_home, workspace_id);
         let structural_without_memory = || {
             let messages = prepare_summary_messages(&memory.safe_history(&old_slice));
-            let input = build_compaction_summary_input(None, messages).ok()?;
+            let prior = continuity
+                .0
+                .filter(|_| continuity.1)
+                .map(|summary| json!({"summary":summary}));
+            let input = build_compaction_summary_input(prior.as_ref(), messages).ok()?;
             build_structural_compaction_summary(&input).ok()
         };
         let normal = if current() {
@@ -2478,7 +2574,7 @@ impl ProjectAgentRunner {
             if summary_msgs.is_empty() {
                 return Ok(None);
             }
-            let continuity_val = continuity_summary.map(|s| json!({ "summary": s }));
+            let continuity_val = continuity.0.map(|s| json!({ "summary": s }));
             let Ok(input) = build_compaction_summary_input(continuity_val.as_ref(), summary_msgs)
             else {
                 return Ok(None);
@@ -2554,68 +2650,51 @@ impl ProjectAgentRunner {
             return Ok(None);
         };
 
-        let retained_id = if last_user_idx > 0 {
-            committed_ids
-                .get(last_user_idx)
-                .and_then(|id| id.as_deref())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        } else {
-            committed_ids
-                .first()
-                .and_then(|id| id.as_deref())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        };
+        let retained_ids: Vec<_> = committed_ids
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !compact.contains(index))
+            .filter_map(|(_, id)| id.as_deref())
+            .collect();
         let next_epoch = compaction_epoch.saturating_add(1);
-        let mut marker_input = json!({
+        let marker_input = json!({
             "method": method,
             "summary": summary,
             "originalMessageCount": live_messages.len(),
+            "historySelection": {
+                "version": 1, "compactionEpoch": next_epoch, "retainedMessageIds": retained_ids,
+            },
         });
-        if let Some(ref rid) = retained_id {
-            marker_input["historySelection"] = json!({
-                "version": 1,
-                "compactionEpoch": next_epoch,
-                "retainedMessageIds": [rid],
-            });
-        }
         let Ok(marker) = build_compaction_marker(&marker_input) else {
             return Ok(None);
         };
 
         let at = now_iso();
         let compact_id = format!("compact-{}", uuid::Uuid::new_v4());
-        let _ = conv_store.append_message_idempotent(
-            conversation_id,
-            &json!({
-                "id": compact_id,
-                "role": "user",
-                "content": summary,
-                "createdAt": at,
-                "_compaction": marker,
-            }),
-            &at,
-            None,
-        );
+        let source = if memory_free {
+            json!({"memoryFree":true})
+        } else {
+            json!({"memoryFree":false,"memoryEpoch":memory.epoch,"refs":memory.memory_refs})
+        };
+        conv_store
+            .append_message_idempotent(
+                conversation_id,
+                &json!({
+                    "id": compact_id,
+                    "role": "user",
+                    "content": summary,
+                    "createdAt": at,
+                    "_compaction": marker,
+                    "meta":{"compactionSource":source},
+                }),
+                &at,
+                None,
+            )
+            .map_err(|_| ModelError::new("compaction_marker_unsettled"))?;
 
         *compaction_epoch = next_epoch;
-        if last_user_idx > 0 {
-            *live_messages = live_messages[split_at..].to_vec();
-            if committed_ids.len() >= split_at {
-                *committed_ids = committed_ids[split_at..].to_vec();
-            } else {
-                committed_ids.clear();
-            }
-        } else {
-            let mut compacted_msgs = Vec::with_capacity(1 + (live_messages.len() - split_at));
-            compacted_msgs.push(live_messages[0].clone());
-            compacted_msgs.extend_from_slice(&live_messages[split_at..]);
-            *live_messages = compacted_msgs;
-            let first_id = committed_ids.first().cloned().unwrap_or(None);
-            committed_ids.clear();
-            committed_ids.push(first_id);
-        }
+        live_messages.drain(compact.clone());
+        committed_ids.drain(compact);
 
         Ok(Some(TurnCompactionOutcome {
             summary,
@@ -2649,6 +2728,31 @@ impl ProjectAgentRunner {
         admission: TurnAdmission<'_>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
+        if opts.kind == "wake" {
+            let timeout = self
+                .wake_timeout
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(peer_runtime::background_deadline::UNATTENDED_TIMEOUT);
+            let deadline = Arc::new(peer_runtime::background_deadline::BackgroundDeadline::new(
+                cancel, timeout,
+            ));
+            return deadline
+                .run(WAKE_DEADLINE.scope(
+                    Arc::clone(&deadline),
+                    TURN_CONVERSATION.scope(
+                        opts.conversation_id.to_owned(),
+                        Box::pin(self.run_thread_turn(
+                            opts,
+                            model,
+                            verifier_model,
+                            admission,
+                            deadline.token(),
+                        )),
+                    ),
+                ))
+                .await;
+        }
         TURN_CONVERSATION
             .scope(
                 opts.conversation_id.to_owned(),
@@ -3008,12 +3112,6 @@ impl ProjectAgentRunner {
         }
 
         let mut activity_preview_budget = PreviewBudget::default();
-        let (max_rounds, max_tool_calls) = if opts.kind == "user" {
-            (USER_MAX_BOT_ROUNDS, USER_MAX_BOT_TOOL_CALLS)
-        } else {
-            (WAKE_MAX_BOT_ROUNDS, WAKE_MAX_BOT_TOOL_CALLS)
-        };
-
         match conv_store.recover_pending_runtime_usage() {
             // An active foreign writer already owns the shared settlement.
             Ok(()) | Err(peer_store::StoreError::LockBusy) => {}
@@ -3044,6 +3142,12 @@ impl ProjectAgentRunner {
                 &current_input_anchors,
                 &deferred_ids,
                 opts.user_inputs,
+                &intake_digest,
+                global
+                    && profile
+                        .as_ref()
+                        .and_then(|p| p.agent_conversation_id.as_deref())
+                        == Some(opts.conversation_id),
             )?
         } else {
             history::TurnHistory::new(opts.user_inputs)
@@ -3476,6 +3580,8 @@ impl ProjectAgentRunner {
 
         let LoadedBotHistory {
             mut continuity_summary,
+            mut continuity_memory_free,
+            continuity_refs,
             mut compaction_epoch,
             mut live_messages,
             mut committed_message_ids,
@@ -3483,10 +3589,13 @@ impl ProjectAgentRunner {
             let home = self.data_home.clone();
             let ws = opts.workspace_id.to_owned();
             let msgs = selected.model_rows;
-            tokio::task::spawn_blocking(move || load_bot_history(&home, &ws, &msgs))
+            let conversation = opts.conversation_id.to_owned();
+            tokio::task::spawn_blocking(move || load_bot_history(&home, &ws, &conversation, &msgs))
                 .await
                 .unwrap_or(LoadedBotHistory {
                     continuity_summary: None,
+                    continuity_memory_free: false,
+                    continuity_refs: Vec::new(),
                     compaction_epoch: 0,
                     live_messages: Vec::new(),
                     committed_message_ids: Vec::new(),
@@ -3624,6 +3733,10 @@ impl ProjectAgentRunner {
         })
         .await
         .flatten();
+        let remote = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
         let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
             let prior = self.context_tracker.prior(&context_id, epoch);
             crate::system_context::assemble_thread_context(
@@ -3656,6 +3769,7 @@ impl ProjectAgentRunner {
                     skill_pack_catalog: skill_pack_catalog.as_deref().filter(|_| include_memory),
                     mounted_capabilities_summary: mounted_capabilities_summary.as_deref(),
                     host_surface,
+                    routine_capable: !remote && isolated.is_none(),
                     interactive_publishing_available,
                     interactive_catalog_prompt: interactive_catalog_prompt.as_deref(),
                 },
@@ -3672,6 +3786,7 @@ impl ProjectAgentRunner {
                     .iter()
                     .filter_map(crate::matter::memory::legacy_ref),
             )
+            .chain(continuity_refs)
             .collect();
         memory_refs.sort_unstable();
         memory_refs.dedup();
@@ -3683,13 +3798,26 @@ impl ProjectAgentRunner {
                 && current.policy_epoch == memory_epoch
                 && matter.admits_memory(&memory_refs).is_ok()
         };
-        let build_system_prompt = |continuity: Option<&str>, epoch| {
+        let build_system_prompt = |continuity: Option<&str>, epoch, memory_free| {
             let current = memory_is_current();
-            build_context(continuity.filter(|_| current), epoch, current)
+            build_context(
+                continuity.filter(|_| current || memory_free),
+                epoch,
+                current,
+            )
         };
-        let (safe_prompt, safe_dynamic, _) = build_context(None, compaction_epoch, false);
-        let (mut system_prompt, dynamic, mut fingerprints) =
-            build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
+        let (safe_prompt, safe_dynamic, _) = build_context(
+            continuity_summary
+                .as_deref()
+                .filter(|_| continuity_memory_free),
+            compaction_epoch,
+            false,
+        );
+        let (mut system_prompt, dynamic, mut fingerprints) = build_system_prompt(
+            continuity_summary.as_deref(),
+            compaction_epoch,
+            continuity_memory_free,
+        );
         let catalog = if group_context {
             Value::Null
         } else {
@@ -3828,7 +3956,13 @@ impl ProjectAgentRunner {
                 Arc::clone(&turn_state),
             )
             .with_verifier_model(verifier_model.unwrap_or(model).clone())
-            .with_memory_epoch(memory_epoch),
+            .with_memory_epoch(memory_epoch)
+            .with_routine_hooks(
+                self.routine_hooks
+                    .lock()
+                    .map(|hooks| hooks.clone())
+                    .unwrap_or_default(),
+            ),
         )];
         if let Some(bridge) = interactive_bridge {
             let direct_plan_id = format!("bot-reply:{turn_id}");
@@ -3864,10 +3998,6 @@ impl ProjectAgentRunner {
                 || Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
                 |factory| factory(opts.workspace_id),
             );
-        let remote = opts
-            .user_inputs
-            .iter()
-            .any(|input| input.surface == "remote");
         providers.push(Box::new(crate::pages::tools::PageTools {
             home: self.data_home.clone(),
             workspace: opts.workspace_id.to_owned(),
@@ -3901,6 +4031,7 @@ impl ProjectAgentRunner {
                 main_conversation_id,
                 supervisor: Arc::clone(&self.supervisor),
                 statuses: Arc::clone(&self.statuses),
+                activities: Arc::clone(&self.activities),
                 coordination: Arc::clone(&self.coordination),
                 epoch: host_epoch.clone(),
                 review_available: permission_port.supports_project_creation_review(),
@@ -3931,6 +4062,10 @@ impl ProjectAgentRunner {
                 if global_tools::CAPABILITIES.contains(&id.as_str()) && !capabilities.contains(id) {
                     capabilities.push(id.clone());
                 }
+            }
+            if remote || isolated.is_some() {
+                capabilities
+                    .retain(|id| !crate::routine_tools::CAPABILITIES.contains(&id.as_str()));
             }
             if remote {
                 capabilities.retain(|id| {
@@ -4063,56 +4198,17 @@ impl ProjectAgentRunner {
         let mut live = LiveHistory::default();
         let mut accounting = RuntimeUsageAccounting::default();
         let mut model_trace = ModelTrace::default();
-        let mut compacted_this_turn = false;
+
         let mut total_tool_calls = 0usize;
         let mut final_end = TurnEndKind::Yielded;
         let mut rounds_record: Vec<Value> = Vec::new();
         let mut public_updates: Vec<Value> = Vec::new();
         let mut public_update_chars = 0usize;
         let mut opening = None;
-        let mut budget_exhausted = false;
+        let mut cooperative_yield = false;
         let mut observed_projects = false;
 
-        // Pre-flight proactive compaction if conversation history is already >= 85% of context window.
-        if let Some(window) = model.context_window()
-            && live_messages.len() > 2
-            && !cancel.is_cancelled()
-        {
-            let est_tokens = estimate_prompt_chars(&system_prompt, &live_messages) / 3;
-            let threshold = ((window as usize).saturating_mul(85)) / 100;
-            if est_tokens >= threshold
-                && let Ok(Some(done)) = self
-                    .compact_bot_history(
-                        model,
-                        &conv_store,
-                        opts.conversation_id,
-                        continuity_summary.as_deref(),
-                        &mut compaction_epoch,
-                        &mut live_messages,
-                        &mut committed_message_ids,
-                        &mut accounting,
-                        &mut model_trace,
-                        cancel,
-                        opts.workspace_id,
-                        &memory_send,
-                    )
-                    .await
-            {
-                continuity_summary = Some(done.summary);
-                compaction_epoch = done.compaction_epoch;
-                if done.memory_free {
-                    let (prompt, tail, _) =
-                        build_context(continuity_summary.as_deref(), compaction_epoch, false);
-                    memory_send.safe_prompt = prompt;
-                    memory_send.safe_dynamic = tail;
-                }
-                (system_prompt, memory_send.dynamic, fingerprints) =
-                    build_system_prompt(continuity_summary.as_deref(), compaction_epoch);
-                compacted_this_turn = true;
-            }
-        }
-
-        // Restore after proactive compaction: saved pairs are not historical summaries.
+        // Saved pairs belong to the current attempt window.
         let resumed = recovered_approval
             .map(|saved| {
                 let checkpoint = saved.provider_checkpoint;
@@ -4122,6 +4218,28 @@ impl ProjectAgentRunner {
             .or(resumed);
         let (mut provider_checkpoint, replay_reads) = match resumed {
             Some((checkpoint, messages)) => {
+                for id in checkpoint.memory_free_ids(&messages) {
+                    memory_send.memory_free_calls.insert(id);
+                }
+                let same_memory = memory_enabled
+                    && checkpoint.memory_epoch == Some(memory_epoch)
+                    && crate::memory::proposal::refs_current(
+                        &self.data_home,
+                        opts.workspace_id,
+                        opts.workspace_path,
+                        &checkpoint.memory_refs,
+                    )
+                    && matter.admits_memory(&checkpoint.memory_refs).is_ok();
+                let messages = if same_memory {
+                    for reference in &checkpoint.memory_refs {
+                        if !memory_send.memory_refs.contains(reference) {
+                            memory_send.memory_refs.push(reference.clone());
+                        }
+                    }
+                    messages
+                } else {
+                    memory_send.safe_history(&messages)
+                };
                 let reads = provider_checkpoint::completed_reads(&messages);
                 committed_message_ids.extend(std::iter::repeat_n(None, messages.len()));
                 live_messages.extend(messages);
@@ -4133,6 +4251,7 @@ impl ProjectAgentRunner {
                 let mut checkpoint =
                     ProviderCheckpoint::new(model, opts.conversation_id, &current_input_anchors);
                 checkpoint.wake_event_ids = wake_event_ids;
+                checkpoint.memory_epoch = memory_enabled.then_some(memory_epoch);
                 (Some(checkpoint), Vec::new())
             }
             None => (None, Vec::new()),
@@ -4162,7 +4281,7 @@ impl ProjectAgentRunner {
         let mut delivery_repair_used = false;
         let mut protocol_repair_attempts = 0usize;
         let mut round = 0usize;
-        let mut wake_budget_nudged = false;
+
         // Never restart a yielded turn from scratch if its native history is
         // missing or no longer matches the selected route.
         if has_yielded_slice && resumed_from.is_none() && recovered_tool.is_none() {
@@ -4173,7 +4292,9 @@ impl ProjectAgentRunner {
         let mut recovered_tool = recovered_tool;
         let mut recovered_call_id = None;
         let mut lease_interrupted = false;
-        while round < max_rounds && matches!(final_end, TurnEndKind::Yielded) {
+        let mut progress = selected.progress.unwrap_or_default();
+        let mut pending_progress_reminder = progress.reminder_pending();
+        while matches!(final_end, TurnEndKind::Yielded) {
             round += 1;
             if cancel.is_cancelled() {
                 final_end = if is_preempted() {
@@ -4184,26 +4305,26 @@ impl ProjectAgentRunner {
                 break;
             }
             self.set_activity_phase(opts.workspace_id, "thinking", None, false);
-            let can_deliver = turn_state
-                .lock()
-                .is_ok_and(|s| s.reply_committed_id.is_none() && s.waiting_session_ids.is_empty());
-            if opts.kind == "wake"
-                && can_deliver
-                && !wake_budget_nudged
-                && (max_rounds - round <= 2 || max_tool_calls.saturating_sub(total_tool_calls) <= 4)
-            {
-                wake_budget_nudged = true;
+            if progress.stalled() {
+                final_end = self.record_turn_failure_with_detail(
+                    &failure_ctx,
+                    peer_runtime::progress::STALLED,
+                    Some("连续操作未取得新进展。已停止这个执行分支，保留最后有效结果。"),
+                    None,
+                    None,
+                    cancel,
+                );
+                break;
+            }
+            if pending_progress_reminder {
                 live_messages.push(json!({
-                    "role": "user",
-                    "content": "This background review is approaching its safety limit. If the Worker report is sufficient, stop extra file reads and deliver the result directly in natural language. If a detail genuinely needs investigation, use message_session to ask the original Worker to check it with its full context. Do not redo the research during this wake.",
+                    "role":"user","content":progress.reminder(),"hostProgressReminder":true,
                 }));
                 committed_message_ids.push(None);
+                pending_progress_reminder = false;
             }
-            let near_cutoff = opts.kind == "user"
-                && can_deliver
-                && (round >= max_rounds || max_tool_calls.saturating_sub(total_tool_calls) <= 2);
-            let round_shape = if near_cutoff {
-                ModelRequestShape::FinalToolRound
+            let round_shape = if !observed_projects && live_messages.len() > 2 {
+                ModelRequestShape::CompactAtContextPressure
             } else {
                 ModelRequestShape::Standard
             };
@@ -4233,19 +4354,18 @@ impl ProjectAgentRunner {
                 {
                     Ok(t) => Some(t),
                     Err(err)
-                        if err.context_overflow_status.is_some()
-                            && !compacted_this_turn
+                        if (err.code == COMPACTION_DUE
+                            || err.code == "context_length_exceeded"
+                            || err.context_overflow_status.is_some())
                             && !observed_projects
-                            && resumed_from.is_none()
                             && live_messages.len() > 1 =>
                     {
-                        compacted_this_turn = true;
                         match self
                             .compact_bot_history(
                                 model,
                                 &conv_store,
                                 opts.conversation_id,
-                                continuity_summary.as_deref(),
+                                (continuity_summary.as_deref(), continuity_memory_free),
                                 &mut compaction_epoch,
                                 &mut live_messages,
                                 &mut committed_message_ids,
@@ -4259,6 +4379,7 @@ impl ProjectAgentRunner {
                         {
                             Ok(Some(done)) => {
                                 continuity_summary = Some(done.summary);
+                                continuity_memory_free = done.memory_free;
                                 compaction_epoch = done.compaction_epoch;
                                 if done.memory_free {
                                     let (prompt, tail, _) = build_context(
@@ -4273,38 +4394,11 @@ impl ProjectAgentRunner {
                                     build_system_prompt(
                                         continuity_summary.as_deref(),
                                         compaction_epoch,
+                                        continuity_memory_free,
                                     );
                                 live = LiveHistory::default();
-                                match self
-                                    .call_model_with_retry(
-                                        model,
-                                        opts.workspace_id,
-                                        opts.conversation_id,
-                                        &system_prompt,
-                                        round_shape,
-                                        &live_messages,
-                                        &tools_json,
-                                        &live,
-                                        &mut accounting,
-                                        &mut model_trace,
-                                        cancel,
-                                        (&context_id, compaction_epoch, &fingerprints),
-                                        &memory_send,
-                                    )
-                                    .await
-                                {
-                                    Ok(t) => Some(t),
-                                    Err(retry_err) => {
-                                        trial_guard.active = false;
-                                        final_end = self.record_model_turn_failure(
-                                            &failure_ctx,
-                                            &retry_err,
-                                            cancel,
-                                        );
-                                        break;
-                                    }
-                                }
                             }
+                            Ok(None) if err.code == COMPACTION_DUE => {}
                             Ok(None) => {
                                 trial_guard.active = false;
                                 final_end =
@@ -4316,6 +4410,35 @@ impl ProjectAgentRunner {
                                 final_end = self.record_model_turn_failure(
                                     &failure_ctx,
                                     &compact_err,
+                                    cancel,
+                                );
+                                break;
+                            }
+                        }
+                        match self
+                            .call_model_with_retry(
+                                model,
+                                opts.workspace_id,
+                                opts.conversation_id,
+                                &system_prompt,
+                                ModelRequestShape::Standard,
+                                &live_messages,
+                                &tools_json,
+                                &live,
+                                &mut accounting,
+                                &mut model_trace,
+                                cancel,
+                                (&context_id, compaction_epoch, &fingerprints),
+                                &memory_send,
+                            )
+                            .await
+                        {
+                            Ok(turn) => Some(turn),
+                            Err(retry_err) => {
+                                trial_guard.active = false;
+                                final_end = self.record_model_turn_failure(
+                                    &failure_ctx,
+                                    &retry_err,
                                     cancel,
                                 );
                                 break;
@@ -4468,6 +4591,7 @@ impl ProjectAgentRunner {
             let mut round_tool_records = Vec::new();
             let mut executed_ids = Vec::new();
             let mut stop_loop = false;
+            let mut round_progress = Vec::new();
             let mut all_pack_activations = true;
 
             let Some(direct) = direct.as_mut() else {
@@ -4476,17 +4600,6 @@ impl ProjectAgentRunner {
             let calls = std::mem::take(&mut model_turn.calls);
             let had_reply_draft = calls.iter().any(|call| call.name == "post_reply");
             for mut call in calls {
-                if observed_projects
-                    && !matches!(
-                        call.name.as_str(),
-                        "list_project_bots" | "inspect_project_bot"
-                    )
-                {
-                    // Keep observation-derived data in the read/reply path.
-                    budget_exhausted = true;
-                    stop_loop = true;
-                    break;
-                }
                 if cancel.is_cancelled() {
                     final_end = if is_preempted() {
                         TurnEndKind::Preempted
@@ -4496,13 +4609,9 @@ impl ProjectAgentRunner {
                     stop_loop = true;
                     break;
                 }
-                if total_tool_calls >= max_tool_calls {
-                    budget_exhausted = true;
-                    final_end = TurnEndKind::Yielded;
-                    stop_loop = true;
-                    break;
+                if call.name != "read_tool_result" {
+                    total_tool_calls = total_tool_calls.saturating_add(1);
                 }
-                total_tool_calls += 1;
                 let is_reissued = recovered_call_id.is_some();
                 let call_id = recovered_call_id
                     .take()
@@ -4523,6 +4632,9 @@ impl ProjectAgentRunner {
                     .capability(&call.name)
                     .unwrap_or("unknown")
                     .to_owned();
+                // The projection is narrowed as soon as an observation settles.
+                // Calls from the same model batch must respect that boundary as well.
+                let blocked_observation_call = observed_projects && cap_id == "unknown";
                 let record =
                     peer_runtime::providers::browser::argument_record(&cap_id, &call.arguments);
                 let (native_id, native_args) = match (call.native_chat.take(), record.as_ref()) {
@@ -4548,6 +4660,16 @@ impl ProjectAgentRunner {
                         .iter()
                         .find(|(args, _)| args == &call.arguments)
                 {
+                    if let Ok(replayed) = serde_json::from_str::<Value>(content)
+                        && let Some(fact) = peer_runtime::progress::ProgressFact::settled(
+                            &call.name,
+                            &call.arguments,
+                            &json!({"status":"success","output":replayed}),
+                            &call_id,
+                        )
+                    {
+                        round_progress.push(fact);
+                    }
                     assistant_tool_calls
                         .push(json!({"id": call_id, "name": call.name, "arguments": native_args}));
                     tool_results.push(json!({"role": "tool", "toolCallId": call_id, "name": call.name, "content": content}));
@@ -4677,7 +4799,13 @@ impl ProjectAgentRunner {
                         requested_mounts,
                     });
                 }
+                let progress_args = call.arguments.clone();
                 let direct_result = match handoff_receipt {
+                    _ if blocked_observation_call => {
+                        direct
+                            .reject(call_id.clone(), &call_name, "source_not_admitted")
+                            .await
+                    }
                     Ok(receipt) => {
                         let handoff = if let Some((facts, receipt)) = receipt {
                             conv_store.append_message_idempotent(
@@ -4850,16 +4978,43 @@ impl ProjectAgentRunner {
                 {
                     output.insert("evidenceRef".into(), json!(direct_result.evidence_ref));
                 }
+                if !direct_result.background
+                    && let Some(fact) = peer_runtime::progress::ProgressFact::settled(
+                        &call_name,
+                        &progress_args,
+                        result,
+                        &call_id,
+                    )
+                {
+                    round_progress.push(fact);
+                }
                 let is_project_observation =
                     matches!(cap_id.as_str(), global_tools::LIST | global_tools::INSPECT)
                         || (cap_id == "local.bus.list_bots"
-                            && tool_output["passiveInbox"].is_array());
+                            && (global || tool_output["passiveInbox"].is_array()));
                 let completed_observation = is_project_observation
                     && success
                     && (tool_output["ok"] == true
                         || tool_output["candidates"].is_array()
-                        || tool_output["passiveInbox"].is_array());
+                        || cap_id == "local.bus.list_bots");
+                if is_project_observation && success {
+                    // A provider result is authoritative even if Memory was revoked.
+                    // Mask model-supplied arguments from a memory-bearing request.
+                    memory_send
+                        .dispatch_receipts
+                        .insert(call_id.clone(), tool_output.to_string());
+                }
                 if completed_observation {
+                    if !observed_projects {
+                        let packs = turn_state
+                            .lock()
+                            .map(|state| state.activated_packs.clone())
+                            .unwrap_or_default();
+                        let mut approved = projection_allowlist(allowlist(&packs));
+                        approved.retain(|id| global_tools::observation_follow_up(id));
+                        tools_json =
+                            direct_projection::reproject(direct, model, &approved, &[], &[])?;
+                    }
                     observed_projects = true;
                     provider_checkpoint = None;
                     model_trace.suppress_narration();
@@ -4994,14 +5149,18 @@ impl ProjectAgentRunner {
             }));
 
             if !assistant_tool_calls.is_empty() {
-                if !observed_projects {
-                    memory_send.remember_calls(&assistant_tool_calls);
-                }
+                memory_send.remember_calls(&assistant_tool_calls);
                 let sanitized = neutralize_tool_call_syntax(&strip_literal_tool_call_blocks(
                     &peer_runtime::canonical_history::sanitize_assistant(&model_turn.content),
                 ));
                 let trimmed = peer_protocol::javascript_trim(&sanitized);
                 if let Some(checkpoint) = &mut provider_checkpoint {
+                    checkpoint.memory_refs.clone_from(&memory_send.memory_refs);
+                    if memory_send.memory_free_attempt.load(Ordering::Relaxed) {
+                        for result in &mut native_results {
+                            result["memoryFree"] = json!(true);
+                        }
+                    }
                     checkpoint.messages.push(json!({"role": "assistant", "content": if trimmed.is_empty() { Value::Null } else { json!(trimmed) }, "tool_calls": native_calls}));
                     checkpoint.messages.extend(native_results);
                 }
@@ -5069,18 +5228,48 @@ impl ProjectAgentRunner {
                 round = round.saturating_sub(1);
             }
 
-            if observed_projects && !stop_loop {
-                let reading = [
-                    global_tools::LIST.to_owned(),
-                    global_tools::INSPECT.to_owned(),
-                ];
-                tools_json = direct_projection::reproject(direct, model, &reading, &[], &[])?;
-            }
-            if opts.kind == "wake" && (total_tool_calls >= max_tool_calls || round == max_rounds) {
-                budget_exhausted = true;
+            if stop_loop || cancel.is_cancelled() {
                 break;
             }
-            if stop_loop {
+            if !round_progress.is_empty() {
+                use peer_runtime::progress::ProgressDecision;
+                let decision = progress.settle_round(round_progress);
+                let at = now_iso();
+                let mut row = json!({
+                    "id":format!("progress-{}", uuid::Uuid::new_v4()),
+                    "kind":"execution_progress","role":"assistant","content":"","createdAt":at,
+                    "turnId":turn_id,"workId":work_id,"progressKey":intake_digest,"hostProgress":progress,
+                });
+                if decision != ProgressDecision::Continue {
+                    row["diagnostic"] = progress.diagnostic();
+                }
+                conv_store.append_message_idempotent(opts.conversation_id, &row, &at, None)?;
+                pending_progress_reminder = decision == ProgressDecision::Remind;
+                if decision == ProgressDecision::Stalled {
+                    final_end = self.record_turn_failure_with_detail(
+                        &failure_ctx,
+                        peer_runtime::progress::STALLED,
+                        Some("连续操作未取得新进展。已停止这个执行分支，保留最后有效结果。"),
+                        None,
+                        None,
+                        cancel,
+                    );
+                    break;
+                }
+            }
+            cooperative_yield = opts.kind == "user"
+                && isolated.is_none()
+                && round >= USER_SLICE_ROUNDS
+                && !current_input_anchors.is_empty()
+                && provider_checkpoint.as_ref().is_some_and(|checkpoint| {
+                    checkpoint.canonical_messages().is_some()
+                        && serde_json::to_vec(checkpoint)
+                            .is_ok_and(|bytes| bytes.len() as u64 <= provider_checkpoint::MAX_BYTES)
+                })
+                && turn_state.lock().is_ok_and(|s| {
+                    s.reply_committed_id.is_none() && s.waiting_session_ids.is_empty()
+                });
+            if cooperative_yield {
                 break;
             }
         }
@@ -5093,26 +5282,7 @@ impl ProjectAgentRunner {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
 
-        let wake_synthesis = opts.kind == "wake"
-            && budget_exhausted
-            && turn_state.lock().is_ok_and(|state| {
-                has_undelivered_wake_result(&self.supervisor, &state, opts.wake_events)
-            });
-        let cooperative_yield = opts.kind == "user"
-            && !cancel.is_cancelled()
-            && matches!(final_end, TurnEndKind::Yielded)
-            && (budget_exhausted || round >= max_rounds)
-            && yield_count < MAX_USER_YIELD_RESUMES
-            && !current_input_anchors.is_empty()
-            && provider_checkpoint.as_ref().is_some_and(|checkpoint| {
-                checkpoint.canonical_messages().is_some()
-                    && serde_json::to_vec(checkpoint)
-                        .is_ok_and(|bytes| bytes.len() as u64 <= provider_checkpoint::MAX_BYTES)
-            })
-            && turn_state
-                .lock()
-                .is_ok_and(|s| s.reply_committed_id.is_none() && s.waiting_session_ids.is_empty());
-        let needs_synthesis = (opts.kind == "user" || wake_synthesis || observed_projects)
+        let needs_synthesis = (opts.kind == "user" || observed_projects)
             && !cooperative_yield
             && !cancel.is_cancelled()
             && !matches!(
@@ -5134,11 +5304,7 @@ impl ProjectAgentRunner {
             let mut synthesis_messages = live_messages.clone();
             synthesis_messages.push(json!({
                 "role": "user",
-                "content": if wake_synthesis {
-                    "Tools are disabled. Deliver the pending Worker result to the user in natural plain text using the Worker reports and verified facts already in this turn. State any uncertainty. Do not output NO_REPLY, tool syntax, or mention the runtime limit."
-                } else {
-                    "Tool rounds for this turn are now exhausted and tools are disabled. Do not call post_reply or any tool, do not output DSML/XML tool-call markup, and do not mention internal tool names or runtime round limits. Write your final natural plain-text reply directly to the user summarizing verified findings so far and what still remains if incomplete."
-                },
+                "content": "Write the final natural plain-text reply directly to the user. Summarize verified findings and state what remains if incomplete. Do not output tool-call markup.",
             }));
             match self
                 .call_model_with_retry(
@@ -5159,8 +5325,7 @@ impl ProjectAgentRunner {
                 .await
             {
                 Ok(first_turn) => {
-                    let turn_to_finalize = if !wake_synthesis
-                        && has_literal_tool_call_syntax(&first_turn.content)
+                    let turn_to_finalize = if has_literal_tool_call_syntax(&first_turn.content)
                         && !cancel.is_cancelled()
                     {
                         rounds_record.push(json!({
@@ -5199,11 +5364,7 @@ impl ProjectAgentRunner {
                                 "text": t.content,
                                 "toolCalls": [],
                             }));
-                            if wake_synthesis
-                                && (!t.calls.is_empty() || has_literal_tool_call_syntax(&t.content))
                             {
-                                final_end = TurnEndKind::Yielded;
-                            } else {
                                 let delivery = match turn_state.lock() {
                                     Ok(mut state) => commit_natural_reply(
                                         &self.data_home,
@@ -5250,13 +5411,6 @@ impl ProjectAgentRunner {
                         }
                     }
                 }
-                Err(err)
-                    if wake_synthesis
-                        && err.code == "model_empty_response"
-                        && !has_durable_matter_wake(opts.wake_events) =>
-                {
-                    final_end = TurnEndKind::Yielded;
-                }
                 Err(err) => {
                     trial_guard.active = false;
                     final_end = self.record_model_turn_failure(&failure_ctx, &err, cancel);
@@ -5301,6 +5455,24 @@ impl ProjectAgentRunner {
         }
 
         drop(direct);
+
+        if WAKE_DEADLINE
+            .try_with(|deadline| deadline.timed_out())
+            .unwrap_or(false)
+            && turn_state
+                .lock()
+                .is_ok_and(|state| state.reply_committed_id.is_none())
+        {
+            let receipt = CancellationToken::new();
+            final_end = self.record_turn_failure_with_detail(
+                &failure_ctx,
+                "WAKE_TIMEOUT",
+                Some("后台唤醒回合达到墙钟时限，已停止执行。"),
+                None,
+                None,
+                &receipt,
+            );
+        }
 
         if observed_projects {
             // Keep the committed user reply, but clear derived process text
@@ -5381,8 +5553,7 @@ impl ProjectAgentRunner {
             {
                 // Synthesis may return neither a reply nor a terminal state.
                 // Do not let that look like another schedulable yield.
-                final_end =
-                    self.record_turn_failure(&failure_ctx, "user_turn_budget_exhausted", cancel);
+                final_end = self.record_turn_failure(&failure_ctx, "empty_model_response", cancel);
             }
             if cooperative_yield && matches!(final_end, TurnEndKind::Yielded) {
                 if let Some(text) = opening {
@@ -5572,9 +5743,6 @@ impl ProjectAgentRunner {
                     .all(|call| call["effectStatus"].as_str().is_none_or(|status| status == "success")
                         && call["dispatchOutcome"].as_str().is_none_or(|outcome| outcome != "unknown")) ,
             "wakeReportReadDegraded": wake_report_read_degraded,
-            "wakeBudgetNudged": wake_budget_nudged,
-            "wakeBudgetExhausted": opts.kind == "wake" && budget_exhausted,
-            "wakeWrapUpAttempted": wake_synthesis && needs_synthesis,
         });
         let coordination_sources: Vec<_> = opts
             .wake_events
@@ -6145,7 +6313,7 @@ mod tests {
                 "content": "Part one done.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search_files\"></｜DSML｜ invoke>\n</｜DSML｜ calls>"
             }),
         ];
-        let loaded = load_bot_history(Path::new("."), "ws-test", &messages);
+        let loaded = load_bot_history(Path::new("."), "ws-test", "conv", &messages);
         assert_eq!(loaded.live_messages.len(), 3);
         assert_eq!(loaded.live_messages[0]["content"], "hi");
         assert_eq!(loaded.live_messages[1]["content"], "next?");
@@ -6168,7 +6336,7 @@ mod tests {
             json!({ "id": "input-b2", "role": "user", "kind": "user_input", "content": "still there?" }),
             json!({ "id": "reply-a", "role": "assistant", "kind": "agent_reply", "content": "detailed answer to A" }),
         ];
-        let mut loaded = load_bot_history(Path::new("."), "ws-test", &messages);
+        let mut loaded = load_bot_history(Path::new("."), "ws-test", "conv", &messages);
         assert!(reposition_committed_user_input_if_present(
             &mut loaded.live_messages,
             &mut loaded.committed_message_ids,

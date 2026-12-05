@@ -50,11 +50,11 @@ impl NativeSessionHost {
         plan_id: &str,
         model: &NativeModel,
         permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: Option<usize>,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, HostError> {
         self.mcp_credentials = None;
-        if max_turns == 0 || max_turns > 1000 {
+        if max_turns.is_some_and(|limit| limit == 0 || limit > 1000) {
             return Err(HostError("invalid_max_turns"));
         }
         self.prepare_episode_usage(cancel).await?;
@@ -316,8 +316,9 @@ impl NativeSessionHost {
                 binding,
                 usage: &mut usage_accounting,
                 system: None,
+                reminder: None,
             };
-            crate::turn_loop::run(&mut host, Some(max_turns), &cancellation, cancel).await
+            crate::turn_loop::run(&mut host, max_turns, &cancellation, cancel).await
         };
         // Completion owns the actual attempt. Stop drains its real handles;
         // errors leave canonical pending dispatches/unknown intact.

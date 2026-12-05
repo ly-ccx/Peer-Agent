@@ -74,6 +74,7 @@ pub struct CoreServerConfig {
     pub reverse_request_timeout: Duration,
     pub model_loader: Option<ModelLoader>,
     pub routine_clock: Option<RoutineClock>,
+    pub routine_timeout: Duration,
 }
 
 impl fmt::Debug for CoreServerConfig {
@@ -95,6 +96,7 @@ impl CoreServerConfig {
             reverse_request_timeout: DEFAULT_REVERSE_TIMEOUT,
             model_loader: None,
             routine_clock: None,
+            routine_timeout: peer_runtime::background_deadline::UNATTENDED_TIMEOUT,
         }
     }
 }
@@ -813,6 +815,8 @@ impl CoreEngine {
         if let Some(clock) = config.routine_clock.clone() {
             project_host.set_routine_clock(clock);
         }
+        project_host.set_routine_timeout(config.routine_timeout);
+        project_host.bind_routine_tools(Arc::clone(&routine_wake));
         if daemon_meta.is_some() {
             project_host
                 .start_bot_bus()

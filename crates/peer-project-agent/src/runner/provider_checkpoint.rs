@@ -55,6 +55,10 @@ pub(super) struct ProviderCheckpoint {
     model: String,
     route: String,
     pub(super) messages: Vec<Value>,
+    #[serde(default)]
+    pub(super) memory_epoch: Option<u64>,
+    #[serde(default)]
+    pub(super) memory_refs: Vec<peer_protocol::memory::MemoryRef>,
 }
 
 impl ProviderCheckpoint {
@@ -68,6 +72,8 @@ impl ProviderCheckpoint {
             model: model.model_id().into(),
             route: model.checkpoint_route(),
             messages: Vec::new(),
+            memory_epoch: None,
+            memory_refs: Vec::new(),
         }
     }
 
@@ -89,6 +95,31 @@ impl ProviderCheckpoint {
         self.messages
             .iter()
             .any(|message| message["tool_call_id"] == id)
+    }
+
+    pub(super) fn memory_free_ids(&self, canonical: &[Value]) -> impl Iterator<Item = String> + '_ {
+        let ids: HashSet<_> = canonical
+            .iter()
+            .filter(|row| row["role"] == "tool")
+            .filter_map(|row| {
+                let native = row["browserProviderCallId"]
+                    .as_str()
+                    .or_else(|| row["toolCallId"].as_str())?;
+                let core = row["toolCallId"].as_str()?;
+                let tool = row["name"].as_str()?;
+                (!tool.starts_with("memory_") && !tool.starts_with("local.memory."))
+                    .then_some((native.to_owned(), core.to_owned()))
+            })
+            .collect();
+        self.messages
+            .iter()
+            .filter(|row| row["role"] == "tool" && row["memoryFree"] == true)
+            .filter_map(move |row| {
+                let native = row["tool_call_id"].as_str()?;
+                ids.iter()
+                    .find(|(n, _)| n == native)
+                    .map(|(_, core)| core.clone())
+            })
     }
 
     /// Admit only structurally complete, adjacent batches. Rebuild a narrow

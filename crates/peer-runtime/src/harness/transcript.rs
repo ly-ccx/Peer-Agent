@@ -94,6 +94,51 @@ impl HarnessTranscript {
         }
         Ok(None)
     }
+    pub(super) fn progress(
+        &self,
+        f: &RuntimeFrozenIdentity,
+    ) -> Result<crate::progress::StallDetector, &'static str> {
+        self.store
+            .fold_committed(
+                &self.conversation,
+                crate::progress::StallDetector::default,
+                |state, row, _| {
+                    if row["kind"] == "execution_progress"
+                        && row["runtimeIdentity"]["runId"] == f.run_id
+                        && row["workspaceId"] == self.bot
+                        && let Ok(saved) = serde_json::from_value(row["hostProgress"].clone())
+                    {
+                        *state = saved;
+                    }
+                    Ok(())
+                },
+            )
+            .map(|(state, _)| state)
+            .map_err(|_| "runtime_receipt_unavailable")
+    }
+
+    pub(super) fn record_progress(
+        &self,
+        f: &RuntimeFrozenIdentity,
+        state: &crate::progress::StallDetector,
+        decision: crate::progress::ProgressDecision,
+    ) -> Result<(), &'static str> {
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| "runtime_clock_unavailable")?;
+        let mut row = json!({"id":format!("harness-progress-{}",uuid::Uuid::new_v4()),
+            "role":"assistant","kind":"execution_progress","content":"","createdAt":at,
+            "workspaceId":self.bot,"runtimeIdentity":f,"hostProgress":state,
+        });
+        if decision != crate::progress::ProgressDecision::Continue {
+            row["diagnostic"] = state.diagnostic();
+        }
+        self.store
+            .append_message_idempotent(&self.conversation, &row, &at, None)
+            .map(|_| ())
+            .map_err(|_| "runtime_receipt_unconfirmed")
+    }
+
     pub(super) fn settle_usage(
         &self,
         f: &RuntimeFrozenIdentity,

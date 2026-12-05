@@ -2217,7 +2217,7 @@ impl NativeProjectHost {
         worker_model: &NativeModel,
         verifier_model: Option<&NativeModel>,
         worker_permission: &mut impl PermissionInput,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
         Box::pin(self.run_promoted_session_with_output(
@@ -2243,7 +2243,7 @@ impl NativeProjectHost {
         verifier_model: Option<&NativeModel>,
         worker_permission: &mut impl PermissionInput,
         output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
-        max_turns: usize,
+        max_turns: impl Into<Option<usize>>,
         cancel: &CancellationToken,
     ) -> Result<EpisodeOutcome, ProjectError> {
         if !self.holds_lease(workspace_id) {
@@ -2269,7 +2269,7 @@ impl NativeProjectHost {
             verifier_model,
             worker_permission,
             output,
-            max_turns,
+            max_turns.into(),
             cancel,
             || {
                 is_legacy

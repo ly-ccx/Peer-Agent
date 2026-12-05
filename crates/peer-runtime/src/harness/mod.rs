@@ -62,7 +62,7 @@ impl RuntimeCatalog {
                     Err("runtime_not_installed")
                 } else {
                     match binding.kind {
-                        RuntimeKind::Codex => Err("runtime_hard_round_limit_unverified"),
+                        RuntimeKind::Codex => Err("runtime_tree_containment_unverified"),
                         _ => Err("runtime_private_approval_unverified"),
                     }
                 }
@@ -142,7 +142,6 @@ impl RuntimeCatalog {
                     result.admission_blockers = [
                         ("runtime_private_approval_unverified","fail_closed_hook","The installed CLI has not demonstrated a blocking command hook on all tool paths."),
                         ("runtime_tree_containment_unverified","process_tree_containment","Containment of all descendant processes has not been verified for this installation."),
-                        ("runtime_hard_round_limit_unverified","pre_dispatch_round_limit","The handshake alone does not prove the semantics of the model-round limit."),
                     ].into_iter().map(|(code,capability,reason)| RuntimeAdmissionDiagnostic {
                         code:code.into(),missing_capability:capability.into(),reason:reason.into(),
                     }).collect();
@@ -159,16 +158,7 @@ impl RuntimeCatalog {
 }
 fn codex_blockers(version: &str) -> Vec<RuntimeAdmissionDiagnostic> {
     let known = version == "0.174.0";
-    let mut reasons = vec![RuntimeAdmissionDiagnostic {
-        code: "runtime_hard_round_limit_unverified".into(),
-        missing_capability: "pre_dispatch_round_limit".into(),
-        reason: if known {
-            "Codex 0.174.0 exposes token budgets but no enforced model-round ceiling."
-        } else {
-            "This version has no verified pre-dispatch model-round ceiling."
-        }
-        .into(),
-    }];
+    let mut reasons = Vec::new();
     if cfg!(unix) {
         reasons.push(RuntimeAdmissionDiagnostic {
             code: "runtime_tree_containment_unverified".into(),

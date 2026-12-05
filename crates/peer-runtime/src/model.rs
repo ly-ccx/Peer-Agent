@@ -137,7 +137,7 @@ impl NativeModel {
     pub fn context_window(&self) -> Option<u64> {
         self.context_window
     }
-    pub(crate) fn with_context_window(mut self, window: Option<u64>) -> Self {
+    pub fn with_context_window(mut self, window: Option<u64>) -> Self {
         self.context_window = window;
         self
     }

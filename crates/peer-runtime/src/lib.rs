@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod background_deadline;
 pub mod capability;
 mod cognition;
 pub mod conversation_host;
@@ -7,6 +8,7 @@ pub mod input_diagnostic;
 mod mcp;
 mod mcp_auth;
 pub mod mcp_oauth;
+pub mod progress;
 mod read_scope;
 mod tool_result_content;
 mod turn_loop;

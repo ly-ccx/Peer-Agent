@@ -1,5 +1,5 @@
 //! Production admission. Neither PATH discovery nor a working wire protocol
-//! proves confinement of an external process or a bound on provider rounds.
+//! proves confinement of an external process or that approvals are enforced.
 use super::RuntimeCatalog;
 use peer_protocol::runtime_harness::*;
 use serde::Serialize;
@@ -61,6 +61,9 @@ impl RuntimeCatalog {
         let mut probe = probe
             .cloned()
             .ok_or_else(|| denied("runtime_probe_failed"))?;
+        probe
+            .admission_blockers
+            .retain(|blocker| blocker.missing_capability != "pre_dispatch_round_limit");
         if let Some(caps) = &probe.capabilities {
             let mut require = |ok: bool, capability: &str, reason: &str| {
                 if !ok
@@ -83,11 +86,6 @@ impl RuntimeCatalog {
                     "Direct input requires a supported chat session.",
                 );
             }
-            require(
-                caps.supports_pre_dispatch_round_limit,
-                "pre_dispatch_round_limit",
-                "The host must enforce the round ceiling before sampling.",
-            );
             require(
                 caps.supports_process_tree_containment,
                 "process_tree_containment",
@@ -127,5 +125,66 @@ impl RuntimeCatalog {
             version: probe.version,
             blockers: probe.admission_blockers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adr152_g04_round_probe_is_advisory_and_real_constraints_remain() {
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Codex,
+            model: Some("unlisted-model".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let caps = RuntimeCapabilities {
+            supports_direct_chat: false,
+            supports_persistent_thread: false,
+            supports_mid_turn_steer: false,
+            supports_approval_bridge: ApprovalBridge::ReadOnly,
+            supports_mcp_passthrough: false,
+            supports_browser_native: false,
+            supports_resume: false,
+            supports_cancel: false,
+            supports_pre_dispatch_round_limit: false,
+            supports_process_tree_containment: false,
+            quota_source: QuotaSource::Log,
+            models: vec![],
+            efforts: vec![],
+        };
+        let probe = RuntimeProbeResult {
+            kind: RuntimeKind::Codex,
+            instance_id: "fixture".into(),
+            version: Some("0.174.0".into()),
+            protocol: Some("codex_app_server".into()),
+            capabilities: Some(caps),
+            diagnostic: None,
+            admission_blockers: vec![RuntimeAdmissionDiagnostic {
+                code: "runtime_hard_round_limit_unverified".into(),
+                missing_capability: "pre_dispatch_round_limit".into(),
+                reason: "Legacy probe".into(),
+            }],
+        };
+        let denied = RuntimeCatalog::admit_observed(&binding, HarnessRole::Direct, Some(&probe))
+            .unwrap_err();
+        assert_eq!(denied.code, "runtime_capability_mismatch");
+        let missing: Vec<_> = denied
+            .blockers
+            .iter()
+            .map(|blocker| blocker.missing_capability.as_str())
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                "direct_chat",
+                "process_tree_containment",
+                "cancel",
+                "model",
+                "effort"
+            ]
+        );
     }
 }

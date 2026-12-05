@@ -1,7 +1,6 @@
 //! Durable intent precedes effects; only actual Provider outcomes and local
 //! decisions become canonical Tool Result/Grant/Evidence facts.
 use super::*;
-use crate::turn_loop::TurnHost;
 use crate::{
     capability::ProviderPermission,
     input_diagnostic::{InputDiagnostic, PrepareError},
@@ -133,8 +132,7 @@ impl Host<'_> {
         // run. These rejections happen before any intent, grant or dispatch
         // exists; policy, admission and capability rejections stay terminal
         // (ADR 137 D3).
-        let verification_args = self
-            .is_delegated_verification()
+        let verification_args = (self.surface == ExecutionSurface::DelegatedVerification)
             .then(|| call.arguments.clone());
         let unprojected_detail = delegated_args.as_ref().map(|_| {
             let names = projection.tool_names();
@@ -820,11 +818,17 @@ impl Host<'_> {
                     .map_err(|_| HostError("coordination_question_invalid"))?,
             });
         }
-        if outcome.status == "denied" && (self.is_delegated_verification() || self.repairing_goal())
+        if outcome.status == "denied"
+            && (self.surface == ExecutionSurface::DelegatedVerification || self.repairing_goal())
         {
             return Err(HostError("permission_denied"));
         }
-        Ok(ToolStep::Continue(call_id))
+        Ok(
+            match crate::progress::ProgressFact::settled(&name, &args, &result, &call_id) {
+                Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+                None => ToolStep::Continue(call_id),
+            },
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn tool_facts(
@@ -1205,7 +1209,15 @@ impl Host<'_> {
         }
         Ok(match rejection.input {
             Some(input) => ToolStep::RejectedInput(call_id, input),
-            None => ToolStep::Continue(call_id),
+            None => match crate::progress::ProgressFact::settled(
+                tool_name,
+                &json!({}),
+                &result,
+                &call_id,
+            ) {
+                Some(fact) => ToolStep::Settled(call_id, Box::new(fact)),
+                None => ToolStep::Continue(call_id),
+            },
         })
     }
 }

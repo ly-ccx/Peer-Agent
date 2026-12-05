@@ -32,7 +32,8 @@ pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str
 #[cfg(unix)]
 pub(super) async fn handshake(exe: &Path, dir: &Path) -> Result<(), &'static str> {
     let helper = std::env::current_exe().map_err(|_| "runtime_private_hook_unavailable")?;
-    let mut session = ClaudeCodeHarness::connect(exe, &helper, dir, dir, "probe", 1, None).await?;
+    let mut session =
+        ClaudeCodeHarness::connect(exe, &helper, dir, dir, "probe", None, None).await?;
     session.stop().await
 }
 async fn initialize(cli: &mut ManagedCli) -> Result<(), &'static str> {
@@ -106,10 +107,11 @@ mod session {
             home: &Path,
             scope: &Path,
             lease: &str,
-            rounds: usize,
+            rounds: impl Into<Option<usize>>,
             resume: Option<uuid::Uuid>,
         ) -> Result<Self, &'static str> {
-            if rounds == 0 || lease.is_empty() {
+            let rounds = rounds.into();
+            if rounds == Some(0) || lease.is_empty() {
                 return Err("runtime_scope_unverified");
             }
             let scope = scope
@@ -120,39 +122,38 @@ mod session {
                 .settings(helper)
                 .map_err(|_| "runtime_private_hook_unavailable")?;
             let session = resume.unwrap_or_else(uuid::Uuid::new_v4).to_string();
-            let rounds = rounds.to_string();
-            let mut cli = ManagedCli::spawn(
-                exe,
-                &[
-                    "-p",
-                    "--verbose",
-                    "--input-format",
-                    "stream-json",
-                    "--output-format",
-                    "stream-json",
-                    "--tools",
-                    "Read",
-                    "--strict-mcp-config",
-                    "--setting-sources",
-                    "",
-                    "--settings",
-                    &settings,
-                    "--permission-mode",
-                    "dontAsk",
-                    "--max-turns",
-                    &rounds,
-                    if resume.is_some() {
-                        "--resume"
-                    } else {
-                        "--session-id"
-                    },
-                    &session,
-                ],
-                &scope,
-                home,
-            )
-            .await
-            .map_err(|_| "runtime_spawn_failed")?;
+            let limit = rounds.map(|limit| limit.to_string());
+            let mut args = vec![
+                "-p",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--tools",
+                "Read",
+                "--strict-mcp-config",
+                "--setting-sources",
+                "",
+                "--settings",
+                &settings,
+                "--permission-mode",
+                "dontAsk",
+            ];
+            if let Some(limit) = &limit {
+                args.extend(["--max-turns", limit]);
+            }
+            args.extend([
+                if resume.is_some() {
+                    "--resume"
+                } else {
+                    "--session-id"
+                },
+                &session,
+            ]);
+            let mut cli = ManagedCli::spawn(exe, &args, &scope, home)
+                .await
+                .map_err(|_| "runtime_spawn_failed")?;
             if let Err(code) = super::initialize(&mut cli).await {
                 cli.stop().await.map_err(|_| "runtime_stop_unconfirmed")?;
                 return Err(code);
@@ -181,26 +182,42 @@ mod session {
                 .await
                 .map_err(|_| "runtime_stop_unconfirmed")
         }
-        async fn stream(&mut self, turn: &mut ClaudeTurn<'_>) -> Result<Value, &'static str> {
+        async fn stream(
+            &mut self,
+            turn: &mut ClaudeTurn<'_>,
+            mut progress: crate::progress::StallDetector,
+        ) -> Result<Value, &'static str> {
+            use crate::progress::{ProgressDecision, ProgressFact, STALLED};
+            let prompt = if progress.reminder_pending() {
+                format!("{}\n\n{}", turn.prompt, progress.reminder())
+            } else {
+                turn.prompt.to_owned()
+            };
             self.cli
                 .send(
                     &json!({"type":"user","session_id":self.session,"parent_tool_use_id":null,
-                "message":{"role":"user","content":turn.prompt}}),
+                "message":{"role":"user","content":prompt}}),
                 )
                 .await
                 .map_err(|_| "runtime_disconnected")?;
             let mut observed = std::collections::BTreeSet::new();
-            for _ in 0..8192 {
+            let mut admitted = std::collections::BTreeSet::new();
+            let mut calls = std::collections::BTreeMap::new();
+            loop {
                 let group = self.cli.group();
                 let mut authorize = |identity: &RuntimeFrozenIdentity,
                                      lease: &str,
                                      id: &str,
                                      tool: &str,
                                      digest: &str| {
-                    tool == "Read"
+                    let allowed = tool == "Read"
                         && (turn.authorize)(identity, lease, id, tool, digest).is_some_and(
                             |grant| grant.permits(identity, id, "local.file.read", digest),
-                        )
+                        );
+                    if allowed {
+                        admitted.insert(id.to_owned());
+                    }
+                    allowed
                 };
                 let line = tokio::select! {
                     biased;
@@ -234,6 +251,12 @@ mod session {
 
                         if let Some(content) = event["message"]["content"].as_array() {
                             for block in content.iter().filter(|b| b["type"] == "tool_use") {
+                                if block["name"] == "Read"
+                                    && calls.len() < 32
+                                    && let Some(id) = block["id"].as_str()
+                                {
+                                    calls.insert(id.to_owned(), block["input"].clone());
+                                }
                                 self.bridge
                                     .observe(
                                         block["id"].as_str().ok_or("runtime_invalid_frame")?,
@@ -244,6 +267,48 @@ mod session {
                             }
                         }
                         (turn.output)(&event)?;
+                    }
+                    Some("user") => {
+                        let observations: Vec<_> = event["message"]["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|block| block["type"] == "tool_result")
+                            .filter_map(|block| {
+                                let id = block["tool_use_id"].as_str()?;
+                                let args = calls.remove(id)?;
+                                if !admitted.remove(id) {
+                                    return None;
+                                }
+                                let status = if block["is_error"] == true {
+                                    "failed"
+                                } else {
+                                    "success"
+                                };
+                                ProgressFact::settled(
+                                    "claude.Read",
+                                    &args,
+                                    &json!({
+                                        "status":status,"output":block["content"],
+                                    }),
+                                    id,
+                                )
+                            })
+                            .collect();
+                        if !observations.is_empty() {
+                            let decision = progress.settle_round(observations);
+                            turn.transcript
+                                .record_progress(&turn.identity, &progress, decision)?;
+                            match decision {
+                                ProgressDecision::Continue => {}
+                                ProgressDecision::Remind => {
+                                    self.cli.send(&json!({"type":"user","session_id":self.session,"parent_tool_use_id":null,
+                                        "message":{"role":"user","content":progress.reminder()}})).await
+                                        .map_err(|_| "runtime_disconnected")?;
+                                }
+                                ProgressDecision::Stalled => return Err(STALLED),
+                            }
+                        }
                     }
                     Some("stream_event" | "rate_limit_event") => (turn.output)(&event)?,
                     Some("result") => {
@@ -300,7 +365,6 @@ mod session {
                     _ => (),
                 }
             }
-            Err("runtime_message_limit")
         }
     }
     impl HarnessRuntime<ClaudeTurn<'_>> for ClaudeCodeHarness {
@@ -312,17 +376,29 @@ mod session {
             if turn.cancel.is_cancelled() {
                 return Err("runtime_cancelled");
             }
+            let progress = turn.transcript.progress(&turn.identity)?;
+            if progress.stalled() {
+                return Err(crate::progress::STALLED);
+            }
             turn.transcript.begin(&turn.identity, &self.session)?;
             self.dispatched = Some(turn.identity.clone());
-            match tokio::time::timeout(Duration::from_secs(300), self.stream(&mut turn)).await {
+            match tokio::time::timeout(Duration::from_secs(300), self.stream(&mut turn, progress))
+                .await
+            {
                 Ok(Ok(result)) => {
                     self.bridge.revoke();
                     self.dispatched = None;
                     Ok(result)
                 }
-                _ => {
+                result => {
                     self.stop().await?;
-                    Err("runtime_attempt_effect_unknown")
+                    if turn.cancel.is_cancelled()
+                        || !matches!(result, Ok(Err(crate::progress::STALLED)))
+                    {
+                        Err("runtime_attempt_effect_unknown")
+                    } else {
+                        Err(crate::progress::STALLED)
+                    }
                 }
             }
         }

@@ -2,6 +2,7 @@ export type RoutineTrigger =
   | { readonly kind: 'manual' }
   | { readonly kind: 'cron'; readonly expression: string; readonly timezone: string }
   | { readonly kind: 'interval_secs'; readonly seconds: number; readonly anchorAt?: string | null }
+  | { readonly kind: 'once'; readonly at: string }
   | { readonly kind: 'event' };
 export type RoutineTargetKind = 'bot' | 'group_chat';
 export type RoutineRunStatus = 'queued' | 'preparing' | 'running' | 'waiting_permission'

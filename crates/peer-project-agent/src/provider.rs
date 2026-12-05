@@ -28,7 +28,10 @@ use peer_runtime::{
     CancellationToken,
     capability::{CapabilityError as HostError, ProviderPermission},
     model::NativeModel,
-    providers::{CapabilityProvider, EffectFuture, EffectOutcome, PreparedEffect, ProviderCall},
+    providers::{
+        CapabilityProvider, EffectFuture, EffectOutcome, PreparedEffect, ProviderCall,
+        ToolOutputKind,
+    },
 };
 use peer_store::ConversationStore;
 use peer_store::delegation_handoff::DelegationHandoff;
@@ -112,6 +115,7 @@ pub struct ProjectCapabilityProvider {
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
+    routine_hooks: crate::routines::RoutineToolHooks,
 }
 
 impl ProjectCapabilityProvider {
@@ -146,7 +150,13 @@ impl ProjectCapabilityProvider {
             state,
             memory_epoch: None,
             lease_epoch,
+            routine_hooks: Default::default(),
         }
+    }
+
+    pub(crate) fn with_routine_hooks(mut self, hooks: crate::routines::RoutineToolHooks) -> Self {
+        self.routine_hooks = hooks;
+        self
     }
 
     pub(crate) fn with_memory_epoch(mut self, epoch: u64) -> Self {
@@ -957,6 +967,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
         manifests.extend(crate::matter::tools::manifests());
+        manifests.extend(crate::routine_tools::manifests());
         manifests.extend(crate::bot_bus::tools::manifests());
         manifests
     }
@@ -968,6 +979,17 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         _workspace: &Path,
         _home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        if crate::routine_tools::CAPABILITIES.contains(&capability) {
+            return crate::routine_tools::RoutineEffect::prepare(
+                capability,
+                args,
+                self.data_home.clone(),
+                Arc::clone(&self.coordination),
+                Arc::clone(&self.state),
+                self.routine_hooks.clone(),
+                self.lease_epoch.clone(),
+            );
+        }
         if !capability.starts_with("local.delegation.")
             && !capability.starts_with("local.memory.")
             && !capability.starts_with("local.objective.")
@@ -1012,6 +1034,20 @@ impl PreparedEffect for PreparedProjectEffect {
     fn requires_once_approval(&self) -> bool {
         self.capability == "local.host.lease.request"
             && self.args["ttlMs"].as_u64().is_some_and(|ms| ms > 900_000)
+    }
+
+    fn output_kind(&self) -> ToolOutputKind {
+        if self.capability == "local.bus.list_bots"
+            && self.state.lock().is_ok_and(|state| {
+                BotProfileStore::new(&self.data_home)
+                    .read(&state.workspace_id)
+                    .is_some_and(|profile| profile.is_global())
+            })
+        {
+            ToolOutputKind::TurnObservation
+        } else {
+            ToolOutputKind::Structured
+        }
     }
 
     fn permission(&self) -> ProviderPermission {
@@ -1433,6 +1469,13 @@ pub(crate) fn commit_composed_reply(
     let text = args["text"]
         .as_str()
         .ok_or_else(|| ProjectError::code("invalid_input"))?;
+    let redacted;
+    let text = if state.cross_project_observation && !natural {
+        redacted = crate::runner::tool_preview::redacted_observation_reply(text);
+        &redacted
+    } else {
+        text
+    };
     let mut proactive = args["proactive"].as_bool().unwrap_or(false);
     let raw_reply_to: Vec<String> = args["replyTo"]
         .as_array()
