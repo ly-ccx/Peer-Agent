@@ -53,6 +53,7 @@ pub use compaction::{
 mod coordination;
 mod parent_coordination;
 pub use parent_coordination::*;
+pub mod model_pricing;
 mod spend_budget;
 mod usage;
 pub use spend_budget::*;

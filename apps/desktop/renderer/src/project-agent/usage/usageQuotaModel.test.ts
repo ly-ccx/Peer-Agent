@@ -29,7 +29,7 @@ test('official balances are aggregated independently by currency, and stay out o
   assert.deepEqual([...balances], [['CNY', 186.2], ['USD', 45]]);
   assert.equal(formatMoney(balances.get('CNY')!, 'CNY', 'en-US'), '¥186.20');
   assert.equal(formatMoney(balances.get('USD')!, 'USD', 'en-US'), '$45.00');
-  assert.equal(activityTotals([]).costUsd, null);
+  assert.deepEqual(activityTotals([]).apiActual, {});
   assert.equal(items.find(item => item.kind === 'balance')?.remaining, undefined);
 });
 
@@ -47,10 +47,10 @@ test('period and source scopes preserve complete counts and distinguish missing 
   assert.equal(activityTotals(activeDays(days, '7d')).tokens, 105);
   assert.equal(activityTotals(activeDays(days, 'daily')).tokens, 15);
   const unpriced = activityTotals(activeDays(days, '7d'), 'claude_code');
-  assert.equal(unpriced.costUsd, null);
+  assert.deepEqual(unpriced.subscriptionEquivalent, {});
   assert.equal(unpriced.missingPrices, 7);
   assert.equal(unpriced.sessions, 7);
-  assert.equal(activityTotals(days, 'peer').costUsd, 0);
+  assert.equal(activityTotals(days, 'peer').apiActual.USD, 0);
 });
 
 test('ring thresholds and the footer alert have distinct rules', () => {
@@ -76,4 +76,17 @@ test('local log opt-in is per source and is independent of the subscription view
   assert.equal(localLogOff('codex', ['codex']), false);
   assert.equal(createI18n('zh-CN').t('projectAgent.usageQuota.title'), '额度与用量');
   assert.equal(createI18n('en-US').t('projectAgent.usageQuota.title'), 'Usage & Quotas');
+});
+
+test('cost activity keeps currency and settlement basis independent', () => {
+  const day = {
+    ...days[0],
+    estimatedCostUsd: 2,
+    costByCurrency: { USD: 9, CNY: 12 },
+    apiActualByCurrency: { USD: 2, CNY: 12 },
+    subscriptionEquivalentByCurrency: { USD: 7 },
+  };
+  const total = activityTotals([day]);
+  assert.deepEqual(total.apiActual, { USD: 2, CNY: 12 });
+  assert.deepEqual(total.subscriptionEquivalent, { USD: 7 });
 });

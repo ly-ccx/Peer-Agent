@@ -318,6 +318,12 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.budgetAvailable'
   | 'projectAgent.usageQuota.partial'
   | 'projectAgent.usageQuota.cost'
+  | 'projectAgent.usageQuota.currency'
+  | 'projectAgent.usageQuota.catalog'
+  | 'projectAgent.usageQuota.subscriptionNote'
+  | 'projectAgent.usageQuota.subscriptionTotal'
+  | 'projectAgent.usageQuota.subscriptionEquivalent'
+  | 'projectAgent.usageQuota.apiActual'
   | 'projectAgent.usageQuota.metric'
   | 'projectAgent.usageQuota.activity'
   | 'projectAgent.usageQuota.noActivity'
@@ -2481,11 +2487,17 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.budgetAvailable': '预算充裕',
     'projectAgent.usageQuota.partial': '部分覆盖',
     'projectAgent.usageQuota.cost': '费用',
+    'projectAgent.usageQuota.currency': '图表币种',
+    'projectAgent.usageQuota.catalog': '定价目录 {version} · models.dev + genai-prices',
+    'projectAgent.usageQuota.subscriptionNote': '按统一模型目录 API 标价折算（订阅制参考）',
+    'projectAgent.usageQuota.subscriptionTotal': '含订阅折算 ≈ {amount}',
+    'projectAgent.usageQuota.subscriptionEquivalent': '订阅折算',
+    'projectAgent.usageQuota.apiActual': 'API 实耗',
     'projectAgent.usageQuota.metric': '活动指标',
     'projectAgent.usageQuota.activity': '每日活动',
     'projectAgent.usageQuota.noActivity': '此周期暂无活动',
     'projectAgent.usageQuota.noDailyCost': '此周期暂无已定价活动',
-    'projectAgent.usageQuota.unpriced': '不含未定价条目',
+    'projectAgent.usageQuota.unpriced': '不含 {count} 条未定价记录',
     'projectAgent.usageQuota.unknownPrice': '未定价',
     'projectAgent.usageQuota.dayTotal': '当日合计',
     'projectAgent.usageQuota.ledgerSource': '来源 · Peer 内置账本（L1）',
@@ -4382,11 +4394,17 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.budgetAvailable': 'Budget on track',
     'projectAgent.usageQuota.partial': 'Partial coverage',
     'projectAgent.usageQuota.cost': 'Cost',
+    'projectAgent.usageQuota.currency': 'Chart currency',
+    'projectAgent.usageQuota.catalog': 'Pricing catalog {version} · models.dev + genai-prices',
+    'projectAgent.usageQuota.subscriptionNote': 'Estimated at catalog API rates for subscription reference',
+    'projectAgent.usageQuota.subscriptionTotal': 'Subscription equivalent ≈ {amount}',
+    'projectAgent.usageQuota.subscriptionEquivalent': 'Subscription equivalent',
+    'projectAgent.usageQuota.apiActual': 'API spend',
     'projectAgent.usageQuota.metric': 'Activity metric',
     'projectAgent.usageQuota.activity': 'Daily activity',
     'projectAgent.usageQuota.noActivity': 'No activity in this period',
     'projectAgent.usageQuota.noDailyCost': 'No priced activity in this period',
-    'projectAgent.usageQuota.unpriced': 'Excludes unpriced activity',
+    'projectAgent.usageQuota.unpriced': 'Excludes {count} unpriced observations',
     'projectAgent.usageQuota.unknownPrice': 'Unpriced',
     'projectAgent.usageQuota.dayTotal': 'Daily total',
     'projectAgent.usageQuota.ledgerSource': 'Source · Peer ledger (L1)',

@@ -33,6 +33,7 @@ pub struct Query {
 pub struct UnifiedUsageSnapshot {
     schema_version: u8,
     observed_at: String,
+    catalog_version: &'static str,
     account: Option<AccountGeneration>,
     l1: Value,
     l2: Vec<Value>,
@@ -229,6 +230,7 @@ pub async fn snapshot(
     Ok(UnifiedUsageSnapshot {
         schema_version: 1,
         observed_at: now(),
+        catalog_version: peer_protocol::model_pricing::catalog_version(),
         account: first,
         l1,
         l2,
@@ -253,7 +255,8 @@ mod tests {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         std::fs::write(ledger.join("requests.jsonl"), format!("{}\n", json!({
-            "id":"request", "conversationId":"chat", "at":at, "inputTokens":7, "outputTokens":3
+            "id":"request", "conversationId":"chat", "at":at, "inputTokens":7, "outputTokens":3,
+            "estimatedCost":"1.25", "currency":"CNY", "costBasis":"api_actual", "pricingSource":"manual"
         }))).unwrap();
         let cancel = CancellationToken::new();
         for flag in [None, Some(false), Some(true)] {
@@ -264,6 +267,13 @@ mod tests {
             let query = serde_json::from_value(params).unwrap();
             let result =
                 serde_json::to_value(snapshot(root.path(), query, &cancel).await.unwrap()).unwrap();
+            assert_eq!(result["catalogVersion"], "2026-12-05");
+            assert_eq!(result["l1"]["page"]["rows"][0]["costBasis"], "api_actual");
+            assert_eq!(result["l1"]["page"]["rows"][0]["estimatedCost"], "1.25");
+            assert_eq!(
+                result["l1"]["page"]["totals"]["apiActualByCurrency"]["CNY"],
+                1.25
+            );
             if flag == Some(true) {
                 let days = result["daily"].as_array().unwrap();
                 assert_eq!(days.len(), 7);
